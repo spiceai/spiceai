@@ -1,0 +1,93 @@
+name: duckdb-from-functions
+duration: 3s
+description: >
+  DuckDB FROM functions read CSV, JSON and Parquet files locally and CSV,
+  JSON and Parquet from S3. The source taxi fixture contains vendor IDs 1
+  and 2; local literal fixtures check projection and NULLs. JSON and regexp
+  functions over CSV views agree with the CLI and stay local where required,
+  including a join to an accelerated CSV view.
+sources:
+  src: { kind: files }
+  duck: { kind: duckdb }
+variants:
+  federated: federated
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: duckdb-from-functions
+  datasets:
+    - { from: "duckdb:read_csv('${sources.src.path}/taxi.csv')", name: csv_local }
+    - { from: "duckdb:read_json('${sources.src.path}/taxi.json')", name: json_local }
+    - { from: "duckdb:read_parquet('${sources.src.path}/parquet/*.parquet')", name: parquet_local }
+    - { from: "duckdb:read_csv('s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.csv', HEADER=true)", name: csv_remote }
+    - { from: "duckdb:read_json('s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.json')", name: json_remote }
+    - { from: "duckdb:read_parquet('s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.parquet')", name: parquet_remote }
+    - { from: "duckdb:read_csv('${sources.src.path}/json.csv', header=true)", name: json_test }
+    - { from: "duckdb:read_csv('${sources.src.path}/regions.csv', header=true, nullstr='NULL')", name: regions }
+    - { from: "duckdb:read_csv('${sources.src.path}/regions.csv', header=true, nullstr='NULL')", name: local_regions, acceleration: { enabled: true, engine: cayenne, mode: memory } }
+defaults:
+  expect: { oracle: duck }
+steps:
+  - source-exec:
+      src: |
+        taxi.csv: |
+          id,vendor
+          1,alpha
+          2,beta
+        taxi.json: |
+          [{"id":1,"vendor":"alpha"},{"id":2,"vendor":"beta"}]
+        json.csv: |
+          id,data
+          1,"{""name"":""alice"",""age"":30,""active"":true,""score"":4.5,""tags"":[""a"",""b""]}"
+          2,"{""name"":""bob"",""age"":25,""active"":false,""score"":3.2,""tags"":[""c""]}"
+          3,"{""name"":""charlie"",""age"":35,""active"":true,""score"":4.8,""tags"":[""d"",""e"",""f""]}"
+        regions.csv: |
+          region
+          AMERICA
+          AMERICA AMERICA
+          SOUTH AMERICA
+          EUROPE
+          asia
+          NULL
+  - generate:
+      src:
+        table: parquet
+        rows: 2
+        format: parquet
+        columns: [{ name: id, sequence: 1 }]
+  # The CLI reads the same fixtures independently, before startup; pin the
+  # fixture cardinality and JSON names so a shared CSV inference mistake fails.
+  - source-exec:
+      duck: |
+        CREATE VIEW json_test AS SELECT * FROM read_csv('${sources.src.path}/json.csv', header=true);
+        CREATE VIEW regions AS SELECT * FROM read_csv('${sources.src.path}/regions.csv', header=true, nullstr='NULL');
+  - source-query:
+      duck: SELECT count(*) FROM json_test
+    expect: { rows: [[3]] }
+  - source-query:
+      duck: SELECT json_extract_string(data, '$.name') FROM json_test ORDER BY id
+    expect: { rows: [[alice], [bob], [charlie]] }
+  - source-query:
+      duck: SELECT region FROM regions ORDER BY region NULLS LAST
+    expect: { rows: [[AMERICA], [AMERICA AMERICA], [EUROPE], [SOUTH AMERICA], [asia], [null]] }
+  - start: {}
+  - query: SELECT id, vendor FROM csv_local ORDER BY id
+    expect: { rows: [[1, alpha], [2, beta]] }
+  - query: SELECT id, vendor FROM json_local ORDER BY id
+    expect: { rows: [[1, alpha], [2, beta]] }
+  - query: SELECT id FROM parquet_local ORDER BY id
+    expect: { rows: [[1], [2]] }
+  - query: SELECT DISTINCT "VendorID" FROM csv_remote ORDER BY "VendorID" DESC
+    expect: { rows: [[2], [1]] }
+  - query: SELECT DISTINCT "VendorID" FROM json_remote ORDER BY "VendorID" DESC
+    expect: { rows: [[2], [1]] }
+  - query: SELECT DISTINCT "VendorID" FROM parquet_remote ORDER BY "VendorID" DESC
+    expect: { rows: [[2], [1]] }
+  - corpus: corpus/duckdb-connector-json.sql
+  - corpus: corpus/duckdb-connector-regexp.sql
+  - explain: SELECT json_get_str(data, 'name') AS name FROM json_test ORDER BY id
+    contains: [VirtualExecutionPlan name=adbc, ProjectionExec, json_get_str]
+  - query: SELECT d.region, a.region FROM regions d JOIN local_regions a ON d.region = a.region WHERE regexp_like(d.region, 'america', 'i') AND regexp_like(a.region, 'america', 'i')
+    oracle-sql: SELECT d.region, a.region FROM regions d JOIN regions a ON d.region = a.region WHERE regexp_matches(d.region, 'america', 'i') AND regexp_matches(a.region, 'america', 'i')
+  - explain: SELECT d.region, a.region FROM regions d JOIN local_regions a ON d.region = a.region WHERE regexp_like(d.region, 'america', 'i') AND regexp_like(a.region, 'america', 'i')
+    contains: [HashJoinExec, VirtualExecutionPlan name=adbc, CayenneAccelerationExec, ILIKE]

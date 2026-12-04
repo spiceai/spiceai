@@ -138,6 +138,13 @@ impl DataConnector for FullTextConnector {
         self.inner_connector.metadata_provider(dataset).await
     }
 
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<data_connector_api::ObjectStoreScope>> {
+        self.inner_connector.object_store_scope(dataset).await
+    }
+
     async fn register_object_stores(
         &self,
         dataset: &DatasetSpec,
@@ -150,6 +157,10 @@ impl DataConnector for FullTextConnector {
 
     fn initialization(&self) -> ComponentInitialization {
         self.inner_connector.initialization()
+    }
+
+    fn user_token_client_id(&self) -> Option<&str> {
+        self.inner_connector.user_token_client_id()
     }
 
     fn metrics_provider(&self) -> Option<Arc<dyn MetricsProvider>> {
@@ -279,7 +290,7 @@ mod tests {
     /// will attach — a tier built with `stream_attached = false` keeps deferring commits and a
     /// failed refresh discards change-stream documents for good.
     #[tokio::test]
-    async fn stream_attached_warm_tier_never_defers_commits_through_compound() {
+    async fn stream_attached_warm_tier_does_not_defer_an_append_window_through_compound() {
         let warm = full_text_tier(true);
         let compound = CompoundSearchIndex::try_new(
             Arc::new(warm.clone()) as Arc<dyn SearchIndex>,

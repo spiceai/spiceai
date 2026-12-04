@@ -1237,12 +1237,10 @@ mod tests {
 
     /// Sorted rows as text, with `None` for NULL, so two engines' answers compare
     /// as multisets.
-    #[cfg(feature = "sqlite")]
     type Rows = Vec<Vec<Option<String>>>;
 
     /// What `DataFusion` returns for `plan`: the oracle the unparsed SQL is held
     /// to. Executing a plan shares no code with unparsing it.
-    #[cfg(feature = "sqlite")]
     async fn datafusion_rows(plan: &LogicalPlan) -> Rows {
         use datafusion::arrow::array::{Array, AsArray};
         use datafusion::arrow::compute::cast;
@@ -1278,7 +1276,6 @@ mod tests {
     }
 
     /// What `SQLite` returns for `sql` over `tables`, each `name(id TEXT)`.
-    #[cfg(feature = "sqlite")]
     fn sqlite_rows(tables: &[(&str, &[&str])], sql: &str) -> Rows {
         let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
         for (name, ids) in tables {
@@ -1308,7 +1305,6 @@ mod tests {
 
     /// Unparses `plan` for `SQLite`, runs it over `tables`, and demands the rows
     /// `DataFusion` returns for the plan itself.
-    #[cfg(feature = "sqlite")]
     async fn assert_sqlite_returns_the_plans_rows(
         shape: &str,
         plan: &LogicalPlan,
@@ -1370,7 +1366,6 @@ mod tests {
                 nested(id_table_where("b", b, "1"), JoinType::Left),
             ),
         ];
-        #[cfg(feature = "sqlite")]
         {
             let tables = [("a", a), ("b", b), ("c", c)];
             for (shape, plan) in &shapes {
@@ -1437,7 +1432,6 @@ mod tests {
                 ),
             ),
         ];
-        #[cfg(feature = "sqlite")]
         {
             let tables = [("b", b), ("c", c)];
             for (shape, plan) in &shapes {
@@ -4084,19 +4078,6 @@ mod tests {
         referenced && !declared
     }
 
-    /// Prepares `sql` against an in-memory `DuckDB` holding the two tables the
-    /// plans below read, which binds every reference without running anything.
-    #[cfg(feature = "duckdb")]
-    fn duckdb_binds(sql: &str) -> Result<(), duckdb::Error> {
-        let conn = duckdb::Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE products (category_id INTEGER NOT NULL, name VARCHAR NOT NULL, \
-             price INTEGER NOT NULL); \
-             CREATE TABLE categories (category_id INTEGER NOT NULL, name VARCHAR NOT NULL);",
-        )?;
-        conn.prepare(sql).map(|_| ())
-    }
-
     /// Regression test for the `spiceai/datafusion` fork's Date32 literal fix
     /// (spiceai/datafusion#237, refs spiceai/spiceai#14491): the unparser spelled
     /// every date literal `CAST('…' AS DATE)`, which `SQLite` reads as the number
@@ -4125,7 +4106,6 @@ mod tests {
             "a date literal must not be cast to DATE for SQLite, which reads it as a number: {sql}"
         );
 
-        #[cfg(feature = "sqlite")]
         {
             let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
             conn.execute_batch(
@@ -4353,16 +4333,6 @@ mod tests {
                     assert!(
                         sql[..first_offset_of(&sql, " FROM ")].contains(output),
                         "{dialect_name}/{shape}: the outer SELECT lost its `{output}` output: {sql}"
-                    );
-                }
-            }
-
-            #[cfg(feature = "duckdb")]
-            {
-                let sql = unparse_with("duckdb", &DuckDBDialect::new(), plan);
-                if let Err(error) = duckdb_binds(&sql) {
-                    panic!(
-                        "duckdb/{shape}: DuckDB refused the federated statement: {error}: {sql}"
                     );
                 }
             }

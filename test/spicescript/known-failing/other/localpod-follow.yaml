@@ -1,10 +1,11 @@
 name: localpod-follow
+duration: 376s
 description: >
   Known failing (#15547). `localpod:` children of a Cayenne parent do not follow it
   in four cases (Cayenne, results cache off):
   a grandchild (`localpod:child`) never takes a refresh that reached its
   parent; after the parent's spicepod entry changes its refresh SQL, the
-  children keep the old rows (with an Arrow parent they follow); a
+  children keep the old rows; a
   passthrough child keeps answering the old rows after the parent is
   removed from the spicepod; and once it is added back, the children keep
   the rows from before.
@@ -14,6 +15,9 @@ sources:
 
 variants:
   no-results-cache: { spicepod: { runtime: { caching: { sql_results: { enabled: false } } } } }
+  # Each variant above that keeps an unpartitioned Cayenne file acceleration,
+  # with the prototype object-native Cayenne metastore.
+  no-results-cache-object-native: {spicepod: {runtime: {caching: {sql_results: {enabled: false}}, params: {cayenne_vnext: enabled}}}}
 
 spicepod:
   version: v1

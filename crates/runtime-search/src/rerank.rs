@@ -203,7 +203,8 @@ pub struct RerankTableFuncArgs {
 pub enum RerankVia {
     /// An LLM-as-judge prompt sent as a chat completion ([`LlmRerank`]).
     Chat,
-    /// One "is this relevant" question per candidate ([`EvaluateRerank`]).
+    /// Relevance questions to an evaluation model ([`EvaluateRerank`]): one `noul` per
+    /// candidate (pointwise), or one `choice` over all candidates (listwise).
     Decisions,
 }
 
@@ -603,6 +604,7 @@ fn refusal_error(name: &str, via: RerankVia, refusal: &Refusal) -> DataFusionErr
 /// The UDTF scaffold. Analogous to [`VectorSearchTableFunc`] — holds a weak
 /// reference to the [`QueryEngine`] instance plus the model stores needed to
 /// resolve the requested reranker at scan time.
+#[derive(Clone)]
 pub struct RerankTableFunc {
     df: Weak<dyn QueryEngine>,
     df_ptr: u64,
@@ -644,6 +646,25 @@ impl RerankTableFunc {
 }
 
 impl TableFunctionImpl for RerankTableFunc {
+    /// Reranks once for each row of a `LATERAL` input whose arguments read its columns, as in
+    /// `rerank(docs, query => q.term, ...)`. A nested search call takes literal arguments only.
+    /// A row with a NULL argument gives no rows.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> datafusion::common::Result<
+        Option<datafusion::physical_plan::table_function::TableFunctionBinding>,
+    > {
+        runtime_datafusion_udfs::lateral::bind_per_row(
+            RERANK_UDTF_NAME,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            runtime_datafusion_udfs::lateral::NullRows::Skip,
+        )
+    }
+
     #[expect(deprecated)] // DF54: TableFunctionImpl::call deferred (needs Session); see follow-up
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let parsed = RerankTableFuncArgs::from_udtf_args(args)?;
@@ -1923,7 +1944,7 @@ mod tests {
 
         // Cap at 0 → no batches returned.
         let none = truncate_batches(vec![batch(&["a"])], 0);
-        assert!(none.is_empty());
+        assert_eq!(none, [] as [RecordBatch; 0]);
 
         // Cap ≥ total → all batches returned unchanged.
         let all = truncate_batches(vec![batch(&["a"]), batch(&["b"])], 10);
@@ -2119,8 +2140,10 @@ mod tests {
         Ok(())
     }
 
-    /// Evaluation model that answers every `noul` question from a fixed
-    /// document → score table, and counts the requests it receives.
+    /// Evaluation model that scores each document from a fixed document → score
+    /// table, and counts the requests it receives. A `noul` question gets the score;
+    /// a `choice` question over document ids gets the scores normalized to sum to 1,
+    /// which keeps the same order.
     #[derive(Debug, Default)]
     struct MockEvaluate {
         requests: std::sync::atomic::AtomicUsize,
@@ -2144,27 +2167,55 @@ mod tests {
             &self,
             request: llms::evaluate::EvaluateRequest,
         ) -> llms::evaluate::Result<llms::evaluate::EvaluateResponse> {
+            use llms::evaluate::{Answer, Question};
+
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let llms::evaluate::EvaluateState::Object(state) = &request.state else {
                 panic!("rerank sends an object state");
             };
-            // Pointwise sends `document`; listwise sends `documents` keyed by question id.
+            // Pointwise sends `document` with a noul; listwise sends `documents` keyed by
+            // the options of one choice.
             let answers = request
                 .questions
-                .keys()
-                .map(|id| {
-                    let document = state
-                        .get("document")
-                        .or_else(|| state.get("documents").and_then(|docs| docs.get(id)))
-                        .and_then(serde_json::Value::as_str)
-                        .expect("a document for each question");
-                    (
-                        id.clone(),
-                        llms::evaluate::Answer::Noul {
+                .iter()
+                .map(|(id, question)| {
+                    let answer = if let Question::Choice { criteria, .. } = question {
+                        let documents = state.get("documents").expect("listwise documents");
+                        let scores: std::collections::BTreeMap<String, f64> = criteria
+                            .keys()
+                            .map(|option| {
+                                let document = documents[option.as_str()]
+                                    .as_str()
+                                    .expect("a document for each option");
+                                (option.clone(), Self::score(document))
+                            })
+                            .collect();
+                        let total: f64 = scores.values().sum();
+                        let probabilities: std::collections::BTreeMap<String, f64> = scores
+                            .into_iter()
+                            .map(|(option, score)| (option, score / total))
+                            .collect();
+                        let choice = probabilities
+                            .iter()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map(|(option, _)| option.clone())
+                            .expect("at least one option");
+                        Answer::Choice {
+                            choice,
+                            probabilities,
+                            confidence: 0.5,
+                        }
+                    } else {
+                        let document = state
+                            .get("document")
+                            .and_then(serde_json::Value::as_str)
+                            .expect("a pointwise document");
+                        Answer::Noul {
                             noul: Self::score(document),
-                        },
-                    )
+                        }
+                    };
+                    (id.clone(), answer)
                 })
                 .collect();
             Ok(llms::evaluate::EvaluateResponse {

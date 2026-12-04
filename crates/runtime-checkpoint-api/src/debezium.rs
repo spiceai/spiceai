@@ -56,6 +56,22 @@ pub trait DebeziumCheckpointStore: Send + Sync {
     /// Persist the whole checkpoint — metadata row and offset rows together.
     async fn upsert(&self, checkpoint: &DebeziumCheckpoint) -> Result<(), CheckpointError>;
 
+    /// The stored checkpoint, recording `checkpoint` first when none is stored
+    /// and this instance may write it, so that instances starting together on
+    /// one shared state location all use the one consumer group recorded
+    /// first. `Ok(None)` when none is stored and this instance cannot record
+    /// one: it does not write the dataset (a replica), and the instance that
+    /// does records it.
+    ///
+    /// A recorded checkpoint starts with no offsets: `checkpoint.offsets` must
+    /// be empty, and a store returns an error otherwise. Offsets are advanced
+    /// afterwards with [`Self::upsert_offsets`], so the answer carries the
+    /// stored offsets, not the ones the caller proposed.
+    async fn get_or_record(
+        &self,
+        checkpoint: &DebeziumCheckpoint,
+    ) -> Result<Option<DebeziumCheckpoint>, CheckpointError>;
+
     /// Advance only the offset rows, leaving the metadata row untouched.
     ///
     /// Each row resolves to the **greater** of the stored and the incoming offset, so a

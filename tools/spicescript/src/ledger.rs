@@ -452,8 +452,9 @@ pub fn kind(message: &str) -> String {
 }
 
 /// A failure's first line with what differs from run to run replaced: ports,
-/// paths, durations, attempt and iteration counts, timestamps, ids, file
-/// part numbers, instance namespaces and container names. JSON in the message
+/// paths, durations, attempt, iteration and unserved-partition counts,
+/// timestamps, ids, file part numbers, instance namespaces and container
+/// names. JSON in the message
 /// (a dataset status list, a schema's metadata) is written with sorted keys,
 /// since its key order varies from run to run. Unstructured detail after the
 /// failure itself is dropped: a row dump (` --- `) and a memory report. Error
@@ -476,13 +477,22 @@ fn normalized(message: &str) -> String {
     const DETAIL: &[&str] = &[" --- ", " with top memory consumers"];
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
-            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
-            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
-            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
+            // A UUID first: its tail (`abcd-7000-8000-123456789012`) has the
+            // shape of an instance name.
             (
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                 "<id>",
             ),
+            // The `SPICE_INSTANCE_ID` the runner gives each process:
+            // `<script>-<combination>[-repetition-<r>]-<pid>-<index>`, plus
+            // `-<name>` for an executor or sidecar. The pid varies per run.
+            (
+                r"\b[a-z][a-z0-9_]*-\d+(?:-repetition-\d+)?-\d+-\d+(?:-(?:executor(?:-\d+)?|sidecar))?\b",
+                "<instance>",
+            ),
+            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
+            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
+            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
             (r"spicescript-[a-z0-9_-]+", "<container>"),
             (r"\bi\d+[_-][a-z0-9_-]+", "<namespace>"),
             (r"\b\d+ attempts", "<n> attempts"),
@@ -490,6 +500,10 @@ fn normalized(message: &str) -> String {
             (r"PageType \d+", "PageType <n>"),
             (r"([A-Za-z])\[\d+\]", "$1[<n>]"),
             (r"\d+ of \d+ iterations", "<n> of <m> iterations"),
+            // How many partitions a lost executor held is placement. Both
+            // counts become `<n>`, the form hand-written ledger patterns
+            // accept (`(\d+|<n>) of its (\d+|<n>) partitions`).
+            (r"\b\d+ of its \d+ partitions", "<n> of its <n> partitions"),
             (r"part-\d+", "part-<n>"),
             (r"\b\d+(\.\d+)?\s?(ns|µs|us|ms|s|m|h)\b", "<duration>"),
         ]
@@ -604,12 +618,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signature_drops_the_instance_name_spicescript_generates() {
+        // `SPICE_INSTANCE_ID` is `<script>-<combination>[-repetition-<r>]-<pid>-<index>`,
+        // and an executor's adds `-<name>`; the pid changes every run.
+        assert_eq!(
+            signature(
+                r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"mysql_cdc_parity-0-494-4"}]"#
+            ),
+            r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"<instance>"}]"#
+        );
+        assert_eq!(
+            signature("held by mysql_cdc_parity-2-repetition-3-81234-0-executor-1, not by x"),
+            "held by <instance>, not by x"
+        );
+        assert_eq!(
+            signature("held by feed_chaos-1-555-2-executor and feed_chaos-1-555-2-sidecar"),
+            "held by <instance> and <instance>"
+        );
+        // A date or a plain hyphenated word is not an instance name.
+        assert_eq!(
+            signature("on 2026-11-29 in run-1-2"),
+            "on 2026-11-29 in run-1-2"
+        );
+    }
+
+    #[test]
+    fn signature_replaces_a_uuid_whose_tail_looks_like_an_instance_name() {
+        // The tail of a UUID (`abcd-7000-8000-123456789012`) has the shape of
+        // an instance name; the whole UUID is still one id.
+        assert_eq!(
+            signature("object 019b0001-abcd-7000-8000-123456789012 missing"),
+            "object <id> missing"
+        );
+    }
+
+    #[test]
     fn signature_keeps_the_failure_and_drops_what_varies() {
         assert_eq!(
             signature(
                 "still failing after 61 attempts over 30s: Spice rejected the query: tcp connect error 127.0.0.1:61234 in /Users/x/work/a.log at 2026-10-19T05:05:42.001Z\nmore"
             ),
             "still failing after <n> attempts over <duration>: Spice rejected the query: tcp connect error 127.0.0.1:<port> in <path> at <time>"
+        );
+        assert_eq!(
+            signature(
+                "Cannot query t: no ready executor serves 2 of its 5 partitions; retry the query"
+            ),
+            signature(
+                "Cannot query t: no ready executor serves 3 of its 5 partitions; retry the query"
+            ),
+        );
+        assert_eq!(
+            signature(
+                "Cannot query t: no ready executor serves 2 of its 5 partitions; retry the query"
+            ),
+            "Cannot query t: no ready executor serves <n> of its <n> partitions; retry the query"
         );
         assert_eq!(
             signature(
@@ -800,6 +863,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_written_for_raw_partition_counts_accepts_the_normalized_ones() {
+        let script = script_in("t/known-failing/g");
+        let mut lost = entry("a", false);
+        lost.pattern = Some(
+            r"Cannot query t: (its partitions have not been discovered yet|no ready executor serves (\d+|<n>) of its (\d+|<n>) partitions)".into(),
+        );
+        let ledger = ledger(&script, vec![lost]);
+        let mut run = failure("a");
+        run.message = "Spice rejected the query: Query execution failed. Cannot query t: no ready executor serves 3 of its 5 partitions; retry the query".into();
+        assert_eq!(ledger.judge(&script, &[run]).expected, 1);
+    }
+
+    #[test]
     fn a_pattern_accepts_varying_details_around_its_core_and_nothing_else() {
         let script = script_in("t/known-failing/g");
         let mut torn = entry("a", false);
@@ -865,11 +941,9 @@ mod tests {
         let verdict = ledger(&script, Vec::new()).judge(&script, &[]);
         assert_eq!(verdict.passes_in_known_failing.as_deref(), Some("s"));
         let passing = script_in("t");
-        assert!(
-            ledger(&passing, Vec::new())
-                .judge(&passing, &[])
-                .problems()
-                .is_empty()
+        assert_eq!(
+            ledger(&passing, Vec::new()).judge(&passing, &[]).problems(),
+            [] as [String; 0]
         );
     }
 

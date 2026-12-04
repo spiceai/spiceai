@@ -47,7 +47,7 @@ pub use metrics::{Metrics as ReplicationMetrics, MetricsCollector as Replication
 pub use pgwire_replication::{CaCertificate, PgOutputFormat};
 pub use retention::{SlotRemoval, SlotRetentionPosture};
 pub use slot::{SlotInfo, SlotSetupOutcome};
-pub use xid_registry::{XactStatus, XidEntry, XidRegistry};
+pub use xid_registry::{EchoKeys, EchoReadGuard, XactStatus, XidEntry, XidRegistry};
 
 /// Extracts a human-readable message from a `tokio_postgres::Error`.
 ///
@@ -120,6 +120,17 @@ pub enum Error {
 
     #[snafu(display("Bootstrap stream error: {}", pg_error_detail(source)))]
     Bootstrap { source: tokio_postgres::Error },
+
+    #[snafu(display("PostgreSQL snapshot reader task failed: {source}"))]
+    BootstrapReaderJoin { source: tokio::task::JoinError },
+
+    #[snafu(display("PostgreSQL snapshot reader ended without completing its scan"))]
+    BootstrapReaderMissing,
+
+    #[snafu(display(
+        "Failed to read the initial snapshot of table '{table}': the name now refers to a different table, because the table or its schema was renamed or replaced while the snapshot was read, so the snapshot was discarded"
+    ))]
+    BootstrapRelationChanged { table: String },
 
     #[snafu(display("Invalid Postgres LSN string `{lsn}`: expected `XXXXXXXX/YYYYYYYY`"))]
     InvalidLsn { lsn: String },
@@ -404,6 +415,28 @@ pub fn rebuild_cause(
     }
 }
 
+/// Whether a missing watermark is a gap: the `absence_implies_gap` argument of
+/// [`rebuild_cause`].
+///
+/// An ephemeral acceleration records no position and starts empty, so its snapshot
+/// is a full load. One that starts with rows anyway — a `mode: file_create` Cayenne
+/// table restored from an acceleration snapshot — holds rows its snapshot's upserts
+/// would keep even where the source deleted them, so unless it is observed empty it
+/// is rebuilt.
+#[must_use]
+pub fn absence_implies_gap(
+    ephemeral_accelerator: bool,
+    tracks_positions: bool,
+    load_runs_without_rebuild: bool,
+    acceleration: AccelerationContents,
+) -> bool {
+    if ephemeral_accelerator {
+        !acceleration.is_provably_empty()
+    } else {
+        tracks_positions && !load_runs_without_rebuild
+    }
+}
+
 /// Why an acceleration was rebuilt from the source rather than resumed.
 ///
 /// The causes are genuinely different situations calling for different
@@ -474,6 +507,37 @@ pub enum RebuildCause {
 }
 
 impl RebuildCause {
+    /// Whether the recorded position still holds after this rebuild: it was
+    /// read, it belongs to this source's current history, and the slot can still
+    /// stream from it. Only the two contents causes qualify: the position is
+    /// sound, and the rebuild happens because the acceleration does not hold
+    /// what the position says it does.
+    ///
+    /// Every change at or below a sound position was committed at the source
+    /// before the rebuild re-reads it, so the re-read already reflects it.
+    /// Replaying those changes on top of the re-read cannot add anything, but
+    /// it does pass back through older states of the table: a `TRUNCATE`, a
+    /// refill and a second `TRUNCATE` replayed after the re-read shows the
+    /// refill's rows to every query until the second `TRUNCATE` applies, after
+    /// the dataset is already ready. So the position is seated as the replay
+    /// floor, as on a resume, and only changes after it are replayed.
+    ///
+    /// The other causes have no such position: none was recorded, it cannot be
+    /// read or names another source or a rewound history, or the slot can no
+    /// longer stream from it.
+    #[must_use]
+    pub fn keeps_recorded_position(self) -> bool {
+        match self {
+            Self::EmptyWithUsablePosition | Self::UnprovenContentsWithUsablePosition => true,
+            Self::NoRecord
+            | Self::ForeignSource
+            | Self::Unreadable
+            | Self::RewoundSource
+            | Self::AcknowledgedPast
+            | Self::RetentionLost => false,
+        }
+    }
+
     /// Stable identifier for log queries. Never reworded — renaming one breaks
     /// every saved search that selects on it.
     ///
@@ -890,7 +954,6 @@ pub struct ReplicationStreamInput {
 /// Back-pressure: the returned stream waits for each envelope's `commit()` to
 /// complete before emitting the next one, so the accelerator's write throughput
 /// naturally paces the replication stream.
-#[must_use]
 pub fn start_replication_stream(input: ReplicationStreamInput) -> ChangesStream {
     // Uses the policy already set on `input` (the connector maps the dataset's
     // `on_schema_change`); construct with `policy: SchemaEvolutionPolicy::Block`
@@ -914,7 +977,6 @@ pub fn start_replication_stream(input: ReplicationStreamInput) -> ChangesStream 
 /// per-member [`schema_evolution::RelationSchemaTracker`] for all datasets,
 /// slot-sharing or not. `input.params.shared` governs only slot/publication
 /// naming, not which pump runs.
-#[must_use]
 pub fn start_replication_stream_with_policy(
     mut input: ReplicationStreamInput,
     policy: SchemaEvolutionPolicy,
@@ -948,10 +1010,40 @@ pub(crate) fn err_to_stream(err: Error) -> StreamError {
 mod tests {
     use super::{
         AccelerationContents, AppliedLsn, CONNECTOR_DOCS, CreationCause, CreationInputs,
-        RebuildCause, RecordedPosition, SourceReadPolicy, UnusableReason, creation_cause,
-        creation_log_message, rebuild_cause, rebuild_log_message,
+        RebuildCause, RecordedPosition, SourceReadPolicy, UnusableReason, absence_implies_gap,
+        creation_cause, creation_log_message, rebuild_cause, rebuild_log_message,
         recorded_position_is_ahead_of_source,
     };
+
+    /// An ephemeral acceleration (`mode: file_create` Cayenne) restored from an
+    /// acceleration snapshot starts with rows. Its snapshot only upserts, so a row
+    /// the source deleted while Spice was down would stay: it is rebuilt instead.
+    #[test]
+    fn an_ephemeral_acceleration_that_starts_with_rows_is_rebuilt() {
+        let cause = |contents| {
+            rebuild_cause(
+                &RecordedPosition::Absent,
+                Some(0),
+                0,
+                absence_implies_gap(true, false, false, contents),
+                None,
+            )
+        };
+        assert_eq!(
+            cause(AccelerationContents::NonEmpty),
+            Some(RebuildCause::NoRecord)
+        );
+        assert_eq!(
+            cause(AccelerationContents::Unknown),
+            Some(RebuildCause::NoRecord),
+            "a probe that could not answer does not prove the acceleration empty"
+        );
+        assert_eq!(
+            cause(AccelerationContents::Empty),
+            None,
+            "an empty ephemeral acceleration loads through its snapshot"
+        );
+    }
 
     /// A slot that reaches everything, so a case varies only what it is about.
     ///

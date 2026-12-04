@@ -4,6 +4,7 @@
 # moved row twice or half a transfer, and a partitioned full refresh exposes a
 # partial swap.
 name: cayenne-torn-reads
+duration: 77s
 description: >
   A reader never sees part of a source transaction. While PostgreSQL commits
   transfers between rows (one row down, another up) and moves rows to new
@@ -19,6 +20,8 @@ variants:
   file: {}
   memory: { datasets: { '*': { acceleration: { mode: memory } } } }
   partitioned: { datasets: { '*': { acceleration: { partition_by: [{ bucket: 'bucket(4, id)' }] } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
 
 spicepod:
   version: v1

@@ -32,7 +32,7 @@ mod moved_tests;
 // (`crate::component::dataset::{DatasetSpec, Acceleration, acceleration, ...}`).
 pub use runtime_component::dataset::{
     CheckAvailability, DatasetSpec, Error, FullTextSearchDatasetConfig, InvalidColumnTypeSnafu,
-    InvalidConfigurationSnafu, OnSchemaChange, ReadyState, Result, TimeFormat,
+    InvalidConfigurationSnafu, OnSchemaChange, ReadyState, ResolvedTimeColumns, Result, TimeFormat,
     UnsupportedTypeAction, acceleration, declared_schema, declared_type, metadata, replication,
     schema_inference,
 };
@@ -214,6 +214,17 @@ impl AccelerationSource for Dataset {
         Some(self.on_schema_change)
     }
 
+    fn definition(&self) -> runtime_acceleration::DefinitionFuture<'_> {
+        Box::pin(async move {
+            let connection = crate::dataconnector::parameters::source_identity(self).await?;
+            Ok(Some(runtime_acceleration::SourceDefinition {
+                from: self.from.clone(),
+                connection,
+                reads: Vec::new(),
+            }))
+        })
+    }
+
     fn allows_write(&self) -> bool {
         // A read-write dataset requires BOTH `access: read_write` and a ReadWrite API
         // key, and `access()` is the check that folds those together.
@@ -247,18 +258,6 @@ impl AccelerationSource for Dataset {
                     .into_iter()
                     .map(|ds| ds as Arc<dyn runtime_acceleration::AccelerationSource>)
                     .collect();
-            #[cfg(feature = "duckdb")]
-            {
-                let views: Vec<Arc<dyn runtime_acceleration::AccelerationSource>> =
-                    Arc::clone(&runtime)
-                        .get_initialized_views(&app, crate::LogErrors(false))
-                        .await
-                        .into_iter()
-                        .map(|v| v as Arc<dyn runtime_acceleration::AccelerationSource>)
-                        .collect();
-                datasets.into_iter().chain(views).collect()
-            }
-            #[cfg(not(feature = "duckdb"))]
             datasets
         })
     }

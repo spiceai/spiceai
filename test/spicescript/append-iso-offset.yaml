@@ -1,4 +1,5 @@
 name: append-iso-offset
+duration: 9s
 description: >
   Append refresh with an ISO 8601 text time column compares each value with the
   stored maximum as the instant it names, not by its digits: a value written with
@@ -11,6 +12,8 @@ sources:
 variants:
   zulu: {}
   keyed: { datasets: { events: { acceleration: { primary_key: id, on_conflict: { id: upsert } } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
 spicepod:
   version: v1
   kind: Spicepod

@@ -1,0 +1,143 @@
+name: cluster-not-in-subquery
+duration: 18s
+description: >
+  On a cluster, `NOT IN (subquery)` over nullable columns runs as a
+  distributed `/v1/queries` job without a null-aware anti join. Ballista runs
+  a null-aware join in one task and refuses to plan it once its build side is
+  over `ballista.optimizer.broadcast_join_threshold_bytes`, as TPC-H q16 is at
+  SF100. The distributed plan holds a plain anti join instead, and every answer
+  matches DuckDB's and Flight's: a NULL among the subquery's values selects no
+  row, an empty subquery selects every row with NULL probes included, and
+  otherwise a NULL probe is not selected. The plain anti join reads the
+  subquery twice, so a subquery whose rows can differ between reads (a
+  volatile expression or a LIMIT) keeps the null-aware join.
+
+sources:
+  lake: { kind: files }
+  duck: { kind: duckdb }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-not-in-subquery
+  datasets:
+    - from: 'file://${sources.lake.path}/probes/'
+      name: probes
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/vals/'
+      name: vals
+      params: { file_format: parquet }
+
+defaults:
+  cluster: { executors: 2 }
+  also-async: true
+  expect: { oracle: duck }
+
+steps:
+  - generate:
+      lake:
+        table: probes
+        rows: 20000
+        seed: 16
+        files: 4
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: grp, choice: [a, b, c, d] }
+          - { name: k, int: [1, 2000], nulls: 0.05 }
+    mirror: duck
+  - generate:
+      lake:
+        table: vals
+        rows: 400
+        seed: 17
+        format: parquet
+        columns:
+          - { name: v, int: [1, 2000], nulls: 0.02 }
+          - { name: tag, choice: [x, y] }
+          - { name: grp, choice: [a, b, c, d], nulls: 0.05 }
+    mirror: duck
+  - start: {}
+
+  # The fixtures hold what the cases need: NULL probes, and NULLs among the values.
+  - query: SELECT count(*) > count(k) AS has_null_probes FROM probes
+    expect: { rows: [['true']] }
+  - query: SELECT count(*) > count(v) AS has_null_values FROM vals
+    expect: { rows: [['true']] }
+
+  # No NULL among the values: probes matching a value and NULL probes are not selected.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  - query: SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL) ORDER BY id
+  # A NULL among the values: no row is selected.
+  - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)
+  # An empty subquery: every row is selected, NULL probes included.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v < 0)
+  # Two NOT IN predicates in one filter, and a NOT IN over the probe table itself.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE tag = 'x' AND v IS NOT NULL) AND id NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT k FROM probes WHERE id <= 100 AND k IS NOT NULL)
+  # Correlated NOT IN, which the rewrite leaves to DataFusion's decorrelation: group 'a' keeps a NULL
+  # among its values and selects no row; the other groups select the rows their values miss.
+  - query: SELECT count(*) > 0 AS group_a_has_a_null FROM vals WHERE grp = 'a' AND v IS NULL
+    expect: { rows: [['true']] }
+  - query: SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE vals.grp = probes.grp AND (v IS NOT NULL OR vals.grp = 'a')) ORDER BY id
+    expect-empty: false
+  - query: SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE vals.grp = probes.grp AND v IS NOT NULL) ORDER BY id
+    expect-empty: false
+  # A subquery that keeps only some of its rows keeps the null-aware join and answers the same.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)
+  - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS FIRST LIMIT 50)
+  # The TPC-H q16 shape: a grouped distinct count over the rows the predicate keeps.
+  - query: |
+      SELECT grp, count(DISTINCT k) AS keys, count(*) AS n
+      FROM probes
+      WHERE id % 7 <> 0 AND k NOT IN (SELECT v FROM vals WHERE tag = 'x' AND v IS NOT NULL)
+      GROUP BY grp
+      ORDER BY grp
+
+  # The distributed job plans a plain anti join, not a null-aware one.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)"}' }
+    expect: { status: 202 }
+    capture: { explain: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.explain}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, LeftAnti, __ballista_not_in]
+      body-lacks: [null_aware]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+
+  # A subquery whose rows can differ between reads is not read twice: it keeps the null-aware join.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE random() < 0.5)"}' }
+    expect: { status: 202 }
+    capture: { volatile: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.volatile}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware]
+      body-lacks: [__ballista_not_in]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)"}' }
+    expect: { status: 202 }
+    capture: { limited: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.limited}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware]
+      body-lacks: [__ballista_not_in]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT first_value(v) FROM vals GROUP BY tag)"}' }
+    expect: { status: 202 }
+    capture: { order_dependent: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.order_dependent}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware]
+      body-lacks: [__ballista_not_in]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s

@@ -77,53 +77,26 @@ const DEFAULT_CLIENT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(DEFAULT_CLIENT_TIMEOUT_SECS);
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 
-fn parse_pagination_max_pages(value: &str) -> Option<usize> {
+/// `pagination_max_pages`: a positive number of pages, or `nolimit` (`Ok(None)`). Any
+/// other value is an error, so a limit the operator set is never silently dropped.
+fn parse_pagination_max_pages(value: &str) -> Result<Option<usize>, ()> {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("nolimit") {
-        return None;
+        return Ok(None);
     }
-
-    if let Ok(max_pages) = trimmed.parse::<usize>() {
-        Some(max_pages)
-    } else {
-        tracing::warn!(
-            "Invalid pagination_max_pages value '{}': expected a positive integer or 'nolimit'. The parameter will be ignored.",
-            value
-        );
-        Some(data_components::http::provider::DEFAULT_PAGINATION_MAX_PAGES)
+    match trimmed.parse::<usize>() {
+        Ok(max_pages) if max_pages > 0 => Ok(Some(max_pages)),
+        _ => Err(()),
     }
 }
 
-/// Resolves the hosts a redirect introduced through [`ssrf::redirect_destination_guard`], so a
-/// redirect cannot reach an internal address by name. The dataset's own host and a proxy's
-/// resolve unchecked.
-#[derive(Default)]
-struct RedirectHostResolver {
-    redirect_hosts: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+/// `max_request_partitions`: a positive number of requests. Any other value is an error.
+fn parse_max_request_partitions(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok().filter(|max| *max > 0)
 }
 
-/// `host` as [`RedirectHostResolver`] keys it: `example.com.` and `example.com` name the same host.
-fn redirect_host_key(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
-impl reqwest::dns::Resolve for RedirectHostResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        let guarded = self
-            .redirect_hosts
-            .lock()
-            .contains(&redirect_host_key(&host));
-        Box::pin(async move {
-            let addresses: Vec<std::net::SocketAddr> = if guarded {
-                ssrf::redirect_destination_guard().resolve(&host).await?
-            } else {
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect()
-            };
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
+/// Redirects the JSON API client follows before a request fails.
+const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug)]
 pub struct Https {
@@ -345,7 +318,7 @@ struct HttpProviderParams {
     allowed_paths: Vec<String>,
     request_filters: RequestFilterParams,
     rate_control: HttpRateControlConfig,
-    max_request_partitions: Option<usize>,
+    max_request_partitions: usize,
     cache_max_size_bytes: usize,
     cache_fallback_ttl: Option<Duration>,
     health_probe: Option<String>,
@@ -523,13 +496,26 @@ impl Https {
             None => None,
         };
 
-        let max_request_partitions = self
+        // One request per combination of request filter values, so the bound always
+        // applies; a value that is not a positive integer is refused rather than dropped.
+        let max_request_partitions = match self
             .params
             .get("max_request_partitions")
             .expose()
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|value| *value > 0);
+        {
+            Some(value) => parse_max_request_partitions(value).ok_or_else(|| {
+                DataConnectorError::InvalidConfigurationNoSource {
+                    dataconnector: "https".to_string(),
+                    connector_component: ConnectorComponent::from(dataset),
+                    message: format!(
+                        "`max_request_partitions` must be a positive integer, got '{value}'. Set it to the most requests one query may send, or remove it to use the default of {}. See: https://spiceai.org/docs/components/data-connectors/https",
+                        data_components::http::provider::DEFAULT_MAX_REQUEST_PARTITIONS
+                    ),
+                }
+            })?,
+            None => data_components::http::provider::DEFAULT_MAX_REQUEST_PARTITIONS,
+        };
 
         let health_probe = self
             .params
@@ -576,15 +562,19 @@ impl Https {
                 .ok()
                 .map(std::string::ToString::to_string);
 
-            let max_pages = self
-                .params
-                .get("pagination_max_pages")
-                .expose()
-                .ok()
-                .map_or(
-                    Some(data_components::http::provider::DEFAULT_PAGINATION_MAX_PAGES),
-                    parse_pagination_max_pages,
-                );
+            let max_pages = match self.params.get("pagination_max_pages").expose().ok() {
+                Some(value) => parse_pagination_max_pages(value).map_err(|()| {
+                    DataConnectorError::InvalidConfigurationNoSource {
+                        dataconnector: "https".to_string(),
+                        connector_component: ConnectorComponent::from(dataset),
+                        message: format!(
+                            "`pagination_max_pages` must be a positive integer or 'nolimit', got '{value}'. Set it to the most pages one request may fetch, or remove it to use the default of {}. See: https://spiceai.org/docs/components/data-connectors/https",
+                            data_components::http::provider::DEFAULT_PAGINATION_MAX_PAGES
+                        ),
+                    }
+                })?,
+                None => Some(data_components::http::provider::DEFAULT_PAGINATION_MAX_PAGES),
+            };
 
             let data_map_to_array = self
                 .params
@@ -979,7 +969,18 @@ impl Https {
         )
     }
 
-    async fn build_http_client(&self, dataset: &DatasetSpec) -> DataConnectorResult<Client> {
+    /// The client a JSON API dataset fetches with, and the egress state the provider follows its
+    /// redirects under.
+    ///
+    /// The dataset's own host is trusted as its first DNS answer leaves it, and every host a
+    /// redirect introduces is checked, with the classifier URL tables use. `reqwest` follows no
+    /// redirect itself: the provider follows them through [`http_egress::send`], which keeps the
+    /// dataset's headers and credentials on its origin. An `https` dataset never makes a
+    /// plaintext request.
+    async fn build_http_client(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<(Client, http_egress::Egress)> {
         let client_timeout = self.configured_client_timeout();
         let connect_timeout = self.configured_connect_timeout();
 
@@ -999,39 +1000,22 @@ impl Https {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(90);
 
-        let origin_host = Url::parse(dataset.from.as_str())
-            .ok()
-            .and_then(|url| url.host_str().map(redirect_host_key));
-        let resolver = RedirectHostResolver::default();
-        let redirect_hosts = Arc::clone(&resolver.redirect_hosts);
+        let egress = http_egress::Egress::new(
+            Some(ssrf::redirect_destination_guard().redirects_only()),
+            MAX_REDIRECTS,
+        );
+        let https_only = Url::parse(dataset.from.as_str()).is_ok_and(|url| url.scheme() == "https");
 
-        let mut builder = Client::builder()
-            .user_agent(util::spiceai_user_agent())
-            .connect_timeout(connect_timeout)
-            .timeout(client_timeout)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                const MAX_REDIRECTS: usize = 5;
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    return attempt.error("too many redirects");
-                }
-                // SSRF defense-in-depth: refuse to follow a redirect to an
-                // internal target, with the same classifier URL tables use.
-                if ssrf::redirect_target_is_internal(attempt.url()) {
-                    return attempt.error("redirect to a private address is not allowed");
-                }
-                // This closure cannot resolve DNS, so the resolver checks the
-                // addresses of each new host a redirect names.
-                if let Some(url::Host::Domain(host)) = attempt.url().host() {
-                    let host = redirect_host_key(host);
-                    if origin_host.as_deref() != Some(host.as_str()) {
-                        redirect_hosts.lock().insert(host);
-                    }
-                }
-                attempt.follow()
-            }))
-            .dns_resolver(Arc::new(resolver))
-            .pool_max_idle_per_host(pool_max_idle_per_host)
-            .pool_idle_timeout(Duration::from_secs(pool_idle_timeout_secs));
+        let mut builder = http_egress::configure(
+            Client::builder()
+                .user_agent(util::spiceai_user_agent())
+                .connect_timeout(connect_timeout)
+                .timeout(client_timeout)
+                .pool_max_idle_per_host(pool_max_idle_per_host)
+                .pool_idle_timeout(Duration::from_secs(pool_idle_timeout_secs))
+                .https_only(https_only),
+            &egress,
+        );
 
         if let Some(identity) = self.resolve_client_identity(dataset).await? {
             // `Identity::from_pem` yields a rustls identity, but the workspace transitively
@@ -1044,14 +1028,55 @@ impl Https {
 
         // The provider decodes compressed bodies itself, so it can refuse one that
         // expands like a compression bomb before it is held in memory.
-        http_body_limit::decode_manually(builder)
+        let client = http_body_limit::decode_manually(builder)
             .build()
             .boxed()
             .map_err(|e| DataConnectorError::InternalWithSource {
                 dataconnector: "https".to_string(),
                 connector_component: ConnectorComponent::from(dataset),
                 source: e,
-            })
+            })?;
+        Ok((client, egress))
+    }
+
+    /// Which redirects off the dataset's origin its requests refuse, for the credentials they
+    /// carry.
+    ///
+    /// `http_headers`, an `OAuth2` token header that `auth_header_name` names other than
+    /// `Authorization`, and enabled header filters (which send the headers a query names) are
+    /// custom credential headers meant only for the dataset's origin, so a redirect that leaves
+    /// it is refused. Credentials in the `Authorization` header (`OAuth2` with the default token
+    /// header, or the dataset URL's user info, sent as Basic credentials) follow a redirect off
+    /// the origin, which carries none of the request's headers, but not a redirect chain that
+    /// continues on the host it moved to.
+    fn on_origin_change(&self, dataset: &DatasetSpec) -> http_egress::OnOriginChange {
+        let sends_custom_header = param_is_set(&self.params, "http_headers")
+            || self
+                .params
+                .get("auth_header_name")
+                .expose()
+                .ok()
+                .map(str::trim)
+                .is_some_and(|name| {
+                    !name.is_empty() && !name.eq_ignore_ascii_case("authorization")
+                })
+            || self
+                .params
+                .get("request_header_filters")
+                .expose()
+                .ok()
+                .is_some_and(util::parse_enabled);
+        if sends_custom_header {
+            return http_egress::OnOriginChange::Refuse;
+        }
+        let sends_credentials = any_oauth_param_set(&self.params)
+            || Url::parse(dataset.from.as_str())
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
+        if sends_credentials {
+            http_egress::OnOriginChange::FollowWithCredentials
+        } else {
+            http_egress::OnOriginChange::Follow
+        }
     }
 
     /// Parse `OAuth2` parameters into a config and grant.
@@ -1213,6 +1238,12 @@ impl Https {
                 scopes,
                 client_auth,
                 header,
+                // The token endpoint is the operator's: its host is pinned to its first
+                // DNS answer, and a redirect never takes the token request to another origin.
+                egress: http_egress::Egress::new(
+                    Some(ssrf::redirect_destination_guard().redirects_only()),
+                    MAX_REDIRECTS,
+                ),
             },
             grant,
         )))
@@ -1262,6 +1293,7 @@ impl Https {
         match err {
             AuthErr::InvalidTokenUrl { .. }
             | AuthErr::InsecureTokenUrl { .. }
+            | AuthErr::TokenRedirectRefused { .. }
             | AuthErr::UnsupportedTokenType { .. }
             | AuthErr::TokenEndpointStatus {
                 status: 400 | 401 | 403,
@@ -1294,7 +1326,8 @@ impl Https {
             }
         })?;
 
-        let client = self.build_http_client(dataset).await?;
+        let (client, egress) = self.build_http_client(dataset).await?;
+        let on_origin_change = self.on_origin_change(dataset);
 
         let HttpProviderParams {
             file_format,
@@ -1331,6 +1364,7 @@ impl Https {
             file_format,
             acceleration_enabled,
         )
+        .with_egress(egress, on_origin_change)
         .with_table_reference(dataset.name.clone())
         .with_max_retries(max_retries)
         .with_backoff_method(backoff_method)
@@ -2043,7 +2077,7 @@ static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
         ParameterSpec::runtime("max_request_headers_length")
             .description("Maximum size (in bytes) for request_headers filter values. Default: 16384 (16KiB)."),
         ParameterSpec::runtime("max_request_partitions")
-            .description("Maximum number of HTTP request partitions that can be created from request_path, request_query, request_body, and request_headers filters. If unset, the number of request partitions is not capped."),
+            .description("Maximum number of distinct requests one query may send to this dataset, one for each combination of request_path, request_query, request_body and request_headers values. Each request may fetch up to `pagination_max_pages` pages. Default: 1000."),
         ParameterSpec::runtime("response_cache_max_size_bytes")
             .description("Byte budget for the responses this dataset caches, counting response bodies and the request keys they are held under. Once reached, entries are evicted to stay inside it. Set '0' to disable the response cache. Default: 67108864 (64 MiB), applied per dataset, so raise it only where a dataset earns it. Applies to dynamic JSON API endpoints only; structured HTTP file datasets do not use this cache."),
         ParameterSpec::runtime("response_cache_fallback_ttl")
@@ -2063,7 +2097,7 @@ static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
         ParameterSpec::runtime("pagination_data_pointer")
             .description("JSON pointer (RFC 6901) to the data array in each page's response (e.g., '/data', '/results', '/items'). When set, only the array at this path is returned as data rows."),
         ParameterSpec::runtime("pagination_max_pages")
-            .description("Maximum number of pages to fetch for pagination. Default: 100. Set to 'nolimit' to disable the limit."),
+            .description("Maximum number of pages one request may fetch with pagination: a positive integer, or 'nolimit' to disable the limit. Default: 100."),
         ParameterSpec::runtime("pagination_data_map_to_array")
             .description("When 'enabled', if the data at pagination_data_pointer (or the top-level response) is a JSON object/map, extract its values as rows instead of treating it as a single row. Default: 'disabled'.")
             .one_of(&["enabled", "disabled"]),
@@ -3816,7 +3850,45 @@ uGgYIHbi/F+GaiUPzDyqe5p9
             vec!["x-sandbox-id", "x-region"]
         );
         assert_eq!(params.request_filters.max_headers_length, 2048);
-        assert_eq!(params.max_request_partitions, Some(7000));
+        assert_eq!(params.max_request_partitions, 7000);
+    }
+
+    #[tokio::test]
+    async fn request_and_page_limits_default_and_refuse_values_they_cannot_use() {
+        let connector = test_connector_with(&[]).await;
+        let dataset = test_dataset("http://example.com/api", RefreshMode::Append, None).await;
+        let params = connector
+            .resolve_http_provider_params(&dataset)
+            .expect("defaults resolve");
+        assert_eq!(params.max_request_partitions, 1000);
+
+        for (value, shown) in [("0", "'0'"), ("1k", "'1k'"), ("-5", "'-5'")] {
+            let connector = test_connector_with(&[("max_request_partitions", value)]).await;
+            let Err(error) = connector.resolve_http_provider_params(&dataset) else {
+                panic!("max_request_partitions {value} is refused");
+            };
+            assert!(
+                error.to_string().contains(&format!(
+                    "`max_request_partitions` must be a positive integer, got {shown}. Set it to the most requests one query may send, or remove it to use the default of 1000. See: https://spiceai.org/docs/components/data-connectors/https"
+                )),
+                "{error}"
+            );
+        }
+
+        for value in ["1k", "0"] {
+            let connector =
+                test_connector_with(&[("pagination", "enabled"), ("pagination_max_pages", value)])
+                    .await;
+            let Err(error) = connector.resolve_http_provider_params(&dataset) else {
+                panic!("pagination_max_pages {value} is refused");
+            };
+            assert!(
+                error.to_string().contains(&format!(
+                    "`pagination_max_pages` must be a positive integer or 'nolimit', got '{value}'. Set it to the most pages one request may fetch, or remove it to use the default of 100. See: https://spiceai.org/docs/components/data-connectors/https"
+                )),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4723,12 +4795,12 @@ uGgYIHbi/F+GaiUPzDyqe5p9
     }
 
     #[tokio::test]
-    async fn compression_bomb_is_refused_just_past_the_floor_without_retrying() {
+    async fn compression_bomb_is_refused_without_retrying() {
         let len = http_body_limit::RATIO_CHECK_FLOOR_BYTES + 64 * MIB;
         let body = gzip_json(len, |_| b'A');
         assert!(
-            body.len() * http_body_limit::MAX_COMPRESSION_RATIO < len,
-            "the response expands past the ratio: {} bytes on the wire",
+            body.len() * http_body_limit::Codec::Gzip.max_ratio() < len,
+            "the response expands past gzip's ratio: {} bytes on the wire",
             body.len()
         );
         let (origin, requests) = serve_gzip(body).await;
@@ -4742,40 +4814,21 @@ uGgYIHbi/F+GaiUPzDyqe5p9
             ),
         };
         let (prefix, rest) = message
-            .split_once(" decoded (")
-            .unwrap_or_else(|| panic!("no byte counts in {message}"));
-        let (counts, suffix) = rest
             .split_once(" received)")
-            .unwrap_or_else(|| panic!("no byte counts in {message}"));
+            .unwrap_or_else(|| panic!("no sizes in {message}"));
         assert!(
-            prefix.ends_with(&format!(
+            prefix.contains(&format!(
                 "Failed to read the response from {origin} for dataset 'http_test': the \
-                 gzip-compressed response body expanded more than 100:1 when"
+                 gzip-compressed response expanded more than 400:1 (64."
             )),
             "{message}"
         );
         assert_eq!(
-            suffix,
-            ", which is refused once a body passes 64 MiB decoded. Ask the endpoint for an \
-             uncompressed response by adding `Accept-Encoding: identity` to `http_headers`, \
-             or request less data per call. \
-             See: https://spiceai.org/docs/components/data-connectors/https"
+            rest,
+            ", far past what real data compresses to, so it was refused as a compression \
+             bomb. If the data is genuine, have the origin serve it uncompressed or at a lower \
+             compression level. See: https://spiceai.org/docs/components/data-connectors/https"
         );
-
-        // Refused as soon as it passed the floor: never more than one decode block past it.
-        let (decoded, received) = counts
-            .split_once(" bytes from ")
-            .unwrap_or_else(|| panic!("malformed byte counts in {message}"));
-        let decoded: usize = decoded.parse().expect("decoded byte count");
-        let received: usize = received.parse().expect("received byte count");
-        assert!(
-            decoded > http_body_limit::RATIO_CHECK_FLOOR_BYTES
-                && decoded
-                    <= http_body_limit::RATIO_CHECK_FLOOR_BYTES
-                        + http_body_limit::DECODE_BLOCK_BYTES,
-            "refused at {decoded} decoded bytes"
-        );
-        assert!(decoded > received * http_body_limit::MAX_COMPRESSION_RATIO);
 
         // The refusal is permanent: the origin is asked once, not once per retry.
         assert_eq!(made, 1);
@@ -4787,7 +4840,7 @@ uGgYIHbi/F+GaiUPzDyqe5p9
         let body = gzip_json(len, ids);
         let ratio = len / body.len();
         assert!(
-            (2..http_body_limit::MAX_COMPRESSION_RATIO).contains(&ratio),
+            (2..http_body_limit::Codec::Gzip.max_ratio()).contains(&ratio),
             "the response compresses {ratio}:1"
         );
         let (origin, requests) = serve_gzip(body).await;
@@ -4851,16 +4904,20 @@ uGgYIHbi/F+GaiUPzDyqe5p9
         let origin = format!("http://127.0.0.1:{origin_port}/data");
         let connector = test_connector(Some("json")).await;
         let dataset = test_dataset(&origin, RefreshMode::Append, None).await;
-        let client = connector
+        let (client, egress) = connector
             .build_http_client(&dataset)
             .await
             .expect("build the HTTP client");
 
-        let error = client
-            .get(&origin)
-            .send()
-            .await
-            .expect_err("the redirect is refused");
+        let request = client.get(&origin).build().expect("the request builds");
+        let error = http_egress::send(
+            &client,
+            request,
+            &egress,
+            http_egress::OnOriginChange::Follow,
+        )
+        .await
+        .expect_err("the redirect is refused");
 
         let message =
             std::iter::successors(Some(&error as &(dyn std::error::Error + 'static)), |e| {
@@ -4887,7 +4944,7 @@ uGgYIHbi/F+GaiUPzDyqe5p9
         let origin = format!("http://localhost.:{port}/data");
         let connector = test_connector(Some("json")).await;
         let dataset = test_dataset(&origin, RefreshMode::Append, None).await;
-        let client = connector
+        let (client, _) = connector
             .build_http_client(&dataset)
             .await
             .expect("build the HTTP client");
@@ -4900,5 +4957,169 @@ uGgYIHbi/F+GaiUPzDyqe5p9
 
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Answers `/a` with a redirect to its own `/b`, and every other path with [`OK_RESPONSE`].
+    /// Counts the requests for `/b`, so a request for another path (the endpoint probe) is not
+    /// counted.
+    async fn serve_chain_target() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the test server");
+        let port = listener.local_addr().expect("test server address").port();
+        let second_hops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&second_hops);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let response = if request.starts_with(b"GET /a ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    if request.starts_with(b"GET /b ") {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    OK_RESPONSE
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (port, second_hops)
+    }
+
+    /// Parameters that send a custom credential header.
+    const CUSTOM_HEADER_PARAMS: &[(&str, &str)] = &[
+        ("http_headers", "X-Api-Key: test-key"),
+        ("auth_header_name", "X-Api-Token"),
+        ("request_header_filters", "enabled"),
+    ];
+
+    /// A custom credential header refuses every redirect off the dataset's origin, credentials in
+    /// the `Authorization` header refuse a redirect chain that continues on the host it moved to,
+    /// and a dataset without credentials follows both.
+    #[tokio::test]
+    async fn a_datasets_credentials_choose_which_redirects_off_its_origin_are_refused() {
+        use http_egress::OnOriginChange::{Follow, FollowWithCredentials, Refuse};
+
+        const TOKEN_URL: (&str, &str) = ("auth_token_url", "https://example.com/oauth/token");
+        for (userinfo, params, expected) in [
+            ("", &[][..], Follow),
+            ("", &[CUSTOM_HEADER_PARAMS[0]][..], Refuse),
+            ("", &[TOKEN_URL, CUSTOM_HEADER_PARAMS[1]][..], Refuse),
+            ("", &[CUSTOM_HEADER_PARAMS[2]][..], Refuse),
+            ("svc:s3cret@", &[CUSTOM_HEADER_PARAMS[0]][..], Refuse),
+            ("", &[TOKEN_URL][..], FollowWithCredentials),
+            (
+                "",
+                &[TOKEN_URL, ("auth_header_name", "authorization")][..],
+                FollowWithCredentials,
+            ),
+            ("svc:s3cret@", &[][..], FollowWithCredentials),
+            ("svc@", &[][..], FollowWithCredentials),
+        ] {
+            let connector = test_connector_with(params).await;
+            let dataset = test_dataset(
+                &format!("https://{userinfo}api.example.com/data"),
+                RefreshMode::Append,
+                None,
+            )
+            .await;
+            assert_eq!(
+                connector.on_origin_change(&dataset),
+                expected,
+                "{userinfo:?} {params:?}"
+            );
+        }
+    }
+
+    /// Queries a JSON API dataset at `url` with `params` through the connector's own provider
+    /// and returns the number of rows, or the query's error. Query filters make it a JSON API
+    /// dataset rather than a file.
+    async fn query_rows(url: &str, params: &[(&str, &str)]) -> datafusion::error::Result<usize> {
+        let mut all = vec![
+            ("file_format", "json"),
+            ("request_query_filters", "enabled"),
+        ];
+        all.extend_from_slice(params);
+        let connector = test_connector_with(&all).await;
+        let dataset = test_dataset(url, RefreshMode::Append, None).await;
+        let provider = connector
+            .read_provider(&RuntimeConnectorContext::for_dataset(&dataset), &dataset)
+            .await
+            .expect("build the HTTP provider");
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("origin", provider)
+            .expect("register the table");
+        let batches = ctx.sql("SELECT * FROM origin").await?.collect().await?;
+        Ok(batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum())
+    }
+
+    /// The provider follows its redirects under the dataset's choice: with `http_headers`, a
+    /// redirect to another origin fails the query before the target is resolved; without it,
+    /// the same redirect is followed until the target resolves to loopback. A target that does
+    /// not look internal until it resolves (`localhost.`, with its trailing dot) keeps the two
+    /// refusals apart.
+    #[tokio::test]
+    async fn the_provider_refuses_a_redirect_off_the_origin_for_a_custom_credential_header() {
+        for (params, refused) in [
+            (
+                &[CUSTOM_HEADER_PARAMS[0]][..],
+                "the server redirected to another origin, http://localhost.:{target}, and this \
+                 request carries a credential that is sent only to http://127.0.0.1:{origin}",
+            ),
+            (&[][..], "Refused to connect to localhost."),
+        ] {
+            let (target_port, target_requests) = serve_fixed(OK_RESPONSE.to_string()).await;
+            let (origin_port, origin_requests) = serve_fixed(format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost.:{target_port}/data\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
+            let refused = refused
+                .replace("{target}", &target_port.to_string())
+                .replace("{origin}", &origin_port.to_string());
+
+            let error = query_rows(&format!("http://127.0.0.1:{origin_port}/data"), params)
+                .await
+                .expect_err("the redirect is refused");
+
+            assert!(
+                error.to_string().contains(&refused),
+                "{params:?}: expected {refused:?} in {error}"
+            );
+            assert!(
+                origin_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                "{params:?}: the query reached the origin"
+            );
+            assert_eq!(
+                target_requests.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{params:?}: the redirect target is never requested"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dataset_with_a_custom_credential_header_follows_a_redirect_within_its_origin() {
+        let (port, second_hops) = serve_chain_target().await;
+        let rows = query_rows(
+            &format!("http://127.0.0.1:{port}/a"),
+            &[CUSTOM_HEADER_PARAMS[0]],
+        )
+        .await
+        .expect("the redirect within the origin is followed");
+
+        assert_eq!(rows, 0, "the target answers an empty array");
+        assert_eq!(second_hops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

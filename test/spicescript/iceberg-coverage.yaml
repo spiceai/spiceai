@@ -1,4 +1,6 @@
 name: iceberg-coverage
+duration: 97s
+tags: [long]
 description: >
   Iceberg tables answer the extended corpus and ternary logic partitioning as PostgreSQL answers them over the same generated rows: read through Spice's Iceberg reader, and accelerated into Cayenne.
 
@@ -13,6 +15,8 @@ matrix:
 variants:
   federated: {}
   cayenne: cayenne-file
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
 
 spicepod:
   version: v1

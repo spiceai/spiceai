@@ -41,6 +41,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # The CI cache's anonymous read URL (.github/ci-cache/README.md). setup-rust and
+  # install-cargo-deny read pinned downloads from it, falling back to the source; empty
+  # where the repository has no CI object store, which turns the cache off.
+  CI_CACHE_URL: ${{ vars.TEST_MINIO_ENDPOINT && format('{0}/ci-cache', vars.TEST_MINIO_ENDPOINT) || '' }}
   # CI performance optimizations
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   CARGO_NET_RETRY: 10
@@ -51,6 +55,10 @@ env:
   # and Dependabot never get; those runs pass test archives as artifacts instead.
   HAS_RUSTFS_ACCESS: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
   INTEGRATION_TESTS_ARCHIVE_S3_URI: s3://build/test_binaries/${{ github.run_id }}/integration-tests-archive/integration_tests.tar.zst
+
+# Least privilege by default; a job that needs more declares its own block.
+permissions:
+  contents: read
 
 jobs:
   # The suite runs on `push`, `merge_group` and `workflow_dispatch`. On a pull
@@ -90,12 +98,12 @@ jobs:
 
       - name: Check for code changes
         id: check
-        uses: ./.github/actions/check-code-changes
+        uses: $/.github/actions/check-code-changes
 
       - name: Check for federated source changes
         id: check_sources
         if: github.event_name == 'push'
-        uses: ./.github/actions/check-code-changes
+        uses: $/.github/actions/check-code-changes
         with:
           # The connectors, the test helpers that start the source containers, and
           # the version list itself. Dependency bumps (database drivers, and the
@@ -107,6 +115,7 @@ jobs:
               - 'crates/test-framework/src/source_versions.rs'
               - '.github/workflows/integration.yml'
               - '.github/scripts/docker_pull.sh'
+              - '.github/scripts/mc_cp.sh'
               - 'crates/data-connectors/connector-postgres/**'
               - 'crates/data-connectors/connector-postgres-common/**'
               - 'crates/data-connectors/connector-mysql/**'
@@ -118,19 +127,14 @@ jobs:
               - 'crates/runtime/src/catalogconnector/postgres.rs'
               - 'crates/runtime/src/catalogconnector/postgres_accelerated.rs'
               - 'crates/runtime/src/catalogconnector/mysql.rs'
-              - 'crates/accelerators/accelerator-postgres/**'
               - 'crates/vendor/pgwire-replication/**'
               - 'crates/runtime/tests/docker/**'
               # Every test module the source-versions filters below select.
               - 'crates/runtime/tests/postgres/**'
               - 'crates/runtime/tests/schema_evolution/**'
               - 'crates/runtime/tests/retention/**'
-              - 'crates/runtime/tests/tpcds_postgres/**'
               - 'crates/runtime/tests/hashicorp_vault/**'
               - 'crates/runtime/tests/acceleration/refresh/**'
-              - 'crates/runtime/tests/acceleration/checkpoint_postgres.rs'
-              - 'crates/runtime/tests/acceleration/on_conflict.rs'
-              - 'crates/runtime/tests/acceleration/query_push_down.rs'
               - 'crates/runtime/tests/mysql/**'
               - 'crates/runtime/tests/rehydration/**'
               - 'crates/runtime/tests/refresh_retry/mysql.rs'
@@ -181,8 +185,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         env:
-          DATABRICKS_HOST: ${{ vars.NEW_DATABRICKS_HOST }}
-          DATABRICKS_CLUSTER_ID: ${{ vars.NEW_DATABRICKS_CLUSTER_ID }}
+          DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
         run: bash .github/scripts/databricks_cluster.sh start
@@ -204,24 +208,30 @@ jobs:
 
       - name: Set up Rust
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Set up make
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-make
+        uses: $/.github/actions/setup-make
 
       - name: Set up cc
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-cc
+        uses: $/.github/actions/setup-cc
 
       - name: Install protoc
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/install-protoc
+        uses: $/.github/actions/install-protoc
+
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - name: Set up PDFium
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        uses: $/.github/actions/setup-pdfium
 
       - name: Get RustFS credentials
         id: rustfs
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '12000'
@@ -229,7 +239,7 @@ jobs:
 
       - name: Set up sccache
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-sccache
+        uses: $/.github/actions/setup-sccache
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -238,7 +248,7 @@ jobs:
 
       - name: Set up Nextest
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       # Build the test binaries without running tests
       - name: Build integration test archives
@@ -286,14 +296,14 @@ jobs:
           # Widening the set preserves each target's test selection because this set is a
           # superset of what that target was already built with -- not because the targets
           # are ungated. They are gated: `integration_aws_sdk` gates on
-          # `all(databricks, delta_lake)`, and `snapshot_refresh` gates each backend on
-          # `duckdb`/`sqlite`. Every one of those features is in this set, so every gate
-          # that was satisfied before is still satisfied.
-          # `postgres`/`mysql`/`delta_lake`/`duckdb`/`sqlite` is the combination
-          # `make test-integration` runs.
+          # `all(databricks, delta_lake)`. Every one of those features is in this set, so
+          # every gate that was satisfied before is still satisfied.
+          # `postgres`/`mysql`/`delta_lake`/`adbc` is the combination
+          # `make test-integration` runs; `adbc` compiles the `duckdb:` and DuckLake
+          # source tests, which read the installed DuckDB library.
           # `debezium` compiles the `cdc_ingest` and `cdc_cayenne` Debezium tests, which
           # are gated on it and run nowhere else.
-          FEATURES="postgres,mysql,delta_lake,duckdb,sqlite,spark,databricks,dynamodb,oracle,kafka,debezium,iceberg-write,snapshots,mongodb"
+          FEATURES="postgres,mysql,delta_lake,adbc,spark,databricks,dynamodb,oracle,kafka,debezium,iceberg-write,snapshots,mongodb"
           if [[ "${{ github.event.inputs.run_all_tests }}" == "true" ]]; then
             FEATURES="${FEATURES},extended_tests"
             echo "Including extended_tests"
@@ -307,14 +317,14 @@ jobs:
           # cannot reuse what the previous one built. Seven invocations paid that seven times.
           #
           # `--features` must name its owning package once more than one package is selected.
-          PKGS="-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components"
+          PKGS=(-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
           FEAT="$(echo "${FEATURES}" | tr ',' '\n' | sed 's|^|runtime/|' | paste -sd, -)"
 
-          archive all_targets cargo nextest archive ${PKGS} \
+          archive all_targets cargo nextest archive --locked "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
             --test integration_snapshot_refresh --test credential_provider \
             --test partition_table_provider \
-            --features ${FEAT} --archive-file integration_tests.tar.zst
+            --features "${FEAT}" --archive-file integration_tests.tar.zst
 
           echo "--- archive size ---"
           ls -l integration_tests.tar.zst
@@ -324,7 +334,7 @@ jobs:
 
       - name: Set up MinIO client
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -338,11 +348,11 @@ jobs:
         run: |
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to upload integration test archives}"
-          mc cp ./integration_tests.tar.zst "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}"
+          bash .github/scripts/mc_cp.sh ./integration_tests.tar.zst "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}"
 
       - name: Upload test archive (artifact fallback)
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests.tar.zst
@@ -368,8 +378,8 @@ jobs:
     needs: [build, check_changes]
     if: ${{ github.event_name != 'pull_request' }}
     permissions:
-      id-token: write
-      contents: write
+      id-token: write  # RustFS, AWS, Docker Hub and Databricks credentials over OIDC
+      contents: read
     runs-on: spiceai-dev-runners
     environment: ci
     # Slowest successful job from 2026-08-20 to 2026-09-25 (UTC): 30.7 min (run
@@ -398,16 +408,16 @@ jobs:
 
       - name: Set up Rust
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Install Oracle ODPI-C
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-oracle-odpi
+        uses: $/.github/actions/setup-oracle-odpi
 
       - name: Get RustFS credentials
         id: rustfs
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '5400'
@@ -415,7 +425,7 @@ jobs:
 
       - name: Set up MinIO client
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -430,28 +440,28 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download integration test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download test archive
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       # duckdb: and ducklake: datasets load the installed DuckDB through ADBC.
       - name: Install libduckdb
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/setup-libduckdb
+        uses: $/.github/actions/setup-libduckdb
 
       # Tests also pull images, so the login has to last the whole job.
       - name: Login to DockerHub
         if: needs.check_changes.outputs.relevant_changes == 'true' && github.repository == 'spiceai/spiceai'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
           DOCKERHUB_OIDC_EXPIREIN: '21600'
@@ -483,7 +493,7 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.NEW_AWS_DATABRICKS_DELTA_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN }}
           role-session-name: gha-databricks-delta-${{ github.run_id }}
           role-duration-seconds: 5400
           aws-region: us-east-1
@@ -495,7 +505,7 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.AWS_ICEBERG_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_AWS_ICEBERG_ROLE_ARN }}
           role-session-name: gha-iceberg-${{ github.run_id }}
           role-duration-seconds: 5400
           aws-region: us-east-1
@@ -507,7 +517,7 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.AWS_DYNAMODB_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_AWS_DYNAMODB_ROLE_ARN }}
           role-session-name: gha-dynamodb-${{ github.run_id }}
           role-duration-seconds: 5400
           aws-region: us-east-1
@@ -519,7 +529,7 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.AWS_S3_VECTORS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_AWS_S3_VECTORS_ROLE_ARN }}
           role-session-name: gha-s3-vectors-${{ github.run_id }}
           role-duration-seconds: 5400
           aws-region: us-east-1
@@ -532,8 +542,8 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true' && github.event.inputs.run_all_tests == 'true'
         timeout-minutes: 14
         env:
-          DATABRICKS_HOST: ${{ vars.NEW_DATABRICKS_HOST }}
-          DATABRICKS_CLUSTER_ID: ${{ vars.NEW_DATABRICKS_CLUSTER_ID }}
+          DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
           DATABRICKS_CLUSTER_WAIT_SECONDS: '720'
@@ -569,10 +579,10 @@ jobs:
           AWS_DATABRICKS_DELTA_ACCESS_KEY_ID: ${{ steps.aws-databricks-delta-new.outputs.aws-access-key-id }}
           AWS_DATABRICKS_DELTA_SECRET_ACCESS_KEY: ${{ steps.aws-databricks-delta-new.outputs.aws-secret-access-key }}
           AWS_DATABRICKS_DELTA_SESSION_TOKEN: ${{ steps.aws-databricks-delta-new.outputs.aws-session-token }}
-          TEST_DATABRICKS_HOST: ${{ vars.NEW_DATABRICKS_HOST }}
-          NEW_DATABRICKS_HOST: ${{ vars.NEW_DATABRICKS_HOST }}
-          NEW_DATABRICKS_CLUSTER_ID: ${{ vars.NEW_DATABRICKS_CLUSTER_ID }}
-          NEW_DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.SQL_WAREHOUSE_DATABRICKS_SQL_WAREHOUSE_ID }}
+          TEST_DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          NEW_DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          NEW_DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
+          NEW_DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.CI_DATABRICKS_SQL_WAREHOUSE_ID }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
           SPICEAI_API_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY }}
@@ -580,7 +590,7 @@ jobs:
           AWS_ICEBERG_SECRET_ACCESS_KEY: ${{ steps.aws-iceberg.outputs.aws-secret-access-key }}
           AWS_ICEBERG_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
           AWS_ICEBERG_REGION: ${{ vars.AWS_ICEBERG_REGION }}
-          AWS_ICEBERG_ACCOUNT_ID: ${{ vars.AWS_ICEBERG_ACCOUNT_ID }}
+          AWS_ICEBERG_ACCOUNT_ID: ${{ vars.CI_AWS_ICEBERG_ACCOUNT_ID }}
           AWS_GLUE_KEY: ${{ steps.aws-iceberg.outputs.aws-access-key-id }}
           AWS_GLUE_SECRET: ${{ steps.aws-iceberg.outputs.aws-secret-access-key }}
           AWS_GLUE_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
@@ -606,7 +616,7 @@ jobs:
 
       - name: Configure apt mirrors for the retention OOM test
         if: needs.check_changes.outputs.relevant_changes == 'true' && matrix.partition == 'count:1/3'
-        uses: ./.github/actions/configure-apt
+        uses: $/.github/actions/configure-apt
 
       # The retention OOM test packages its own debug test binary as the Docker build context
       # and runs `strip --strip-debug` on it first. This job installs no C toolchain, so without
@@ -653,7 +663,7 @@ jobs:
         shell: bash
       - name: Store integration snapshots artifact
         if: github.event.inputs.update_snapshots == 'always' && steps.create_snapshot_archive.outputs.created == 'true' && needs.check_changes.outputs.relevant_changes == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-snapshots-part-${{ matrix.label }}
           path: integration-snapshots-part-${{ matrix.label }}.tar.gz
@@ -689,16 +699,16 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       # The archive links the Oracle client library, as in the partitions.
       - name: Install Oracle ODPI-C
-        uses: ./.github/actions/setup-oracle-odpi
+        uses: $/.github/actions/setup-oracle-odpi
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '3600'
@@ -706,7 +716,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -721,26 +731,26 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download integration test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       # duckdb: and ducklake: datasets load the installed DuckDB through ADBC.
       - name: Install libduckdb
-        uses: ./.github/actions/setup-libduckdb
+        uses: $/.github/actions/setup-libduckdb
 
       # Tests also pull images, so the login has to last the whole job.
       - name: Login to DockerHub
         if: github.repository == 'spiceai/spiceai'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
           DOCKERHUB_OIDC_EXPIREIN: '21600'
@@ -771,7 +781,7 @@ jobs:
           case "${SOURCE}" in
             postgres)
               export SPICE_TEST_POSTGRES_VERSION="${VERSION}"
-              filter='(test(/^(postgres|schema_evolution|retention|tpcds_postgres|hashicorp_vault)::/) | test(/^acceleration::(refresh|checkpoint_postgres|on_conflict|query_push_down)::/)) - test(=retention::test_retention_sql)'
+              filter='(test(/^(postgres|schema_evolution|retention|hashicorp_vault)::/) | test(/^acceleration::refresh::/)) - test(=retention::test_retention_sql)'
               ;;
             mysql)
               export SPICE_TEST_MYSQL_VERSION="${VERSION}"
@@ -975,12 +985,15 @@ jobs:
       - test-part-2
       - test-part-3
       - test-github
+      - test-runtime-partition
     permissions:
       contents: write
       pull-requests: write
       # Approves the snapshot PR's held pull_request runs.
       actions: write
-    runs-on: spiceai-dev-runners
+    # GitHub-hosted (a fresh VM per job): the self-hosted pool just ran the
+    # branch's tests, and this is the job that holds the write token.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -990,20 +1003,18 @@ jobs:
       - name: Download integration snapshots artifacts
         id: download_snapshots
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: integration-snapshots-part-*
           merge-multiple: true
           path: integration-snapshots
 
+      # Regular `*.snap` files only, nothing under .github/ or .git/ and nothing
+      # outside the checkout: the archives come from jobs that ran test code,
+      # and this job holds the write token.
       - name: Extract snapshots
         if: steps.download_snapshots.outcome == 'success'
-        run: |
-          shopt -s nullglob
-          for archive in integration-snapshots/*.tar.gz; do
-            tar -xzf "$archive" -C .
-          done
-        shell: bash
+        run: python3 .github/scripts/extract_snapshot_archives.py integration-snapshots .
 
       - name: Configure Git
         if: steps.download_snapshots.outcome == 'success'
@@ -1014,7 +1025,7 @@ jobs:
       - name: Push snapshots to branch
         if: steps.download_snapshots.outcome == 'success'
         timeout-minutes: 10
-        uses: ./.github/actions/push-snap-changes
+        uses: $/.github/actions/push-snap-changes
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -1032,7 +1043,7 @@ jobs:
     # in the job has taken at most 4.7 min in the same window.
     timeout-minutes: 40
     # The Entra app that signs the organization App token trusts this environment.
-    environment: ci-integration
+    environment: ci
     permissions:
       id-token: write
       # GitHub's GraphQL stargazers connection rejects contents: read, including
@@ -1059,12 +1070,12 @@ jobs:
         run: python3 test/github/check_permissions.py --artifacts github-api-results
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '2400'
@@ -1072,7 +1083,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -1087,21 +1098,21 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download GitHub test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download GitHub test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       - name: Set up Github Token
         if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: ./.github/actions/key-vault-app-token
+        uses: $/.github/actions/key-vault-app-token
         id: github-app-token
         with:
           app-id: ${{ vars.ORG_MEMBERS_GITHUB_APP_ID }}
@@ -1135,7 +1146,7 @@ jobs:
       # Pull request and merge-queue checks keep no diagnostic artifacts.
       - name: Upload GitHub permission diagnostics
         if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: github-api-permissions
           path: github-api-results/
@@ -1158,7 +1169,7 @@ jobs:
         shell: bash
       - name: Store integration snapshots artifact
         if: github.event.inputs.update_snapshots == 'always' && steps.create_snapshot_archive.outputs.created == 'true' && needs.check_changes.outputs.relevant_changes == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-snapshots-part-github
           path: integration-snapshots-part-github.tar.gz
@@ -1183,12 +1194,12 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '3600'
@@ -1196,7 +1207,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -1211,23 +1222,23 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download AWS SDK test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download AWS SDK test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       - name: Assume the Databricks Delta role
         id: aws-databricks-delta
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.AWS_DATABRICKS_DELTA_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_AWS_DATABRICKS_DELTA_ROLE_ARN }}
           role-session-name: gha-databricks-delta-${{ github.run_id }}
           aws-region: us-east-1
           output-env-credentials: false
@@ -1263,12 +1274,12 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '3600'
@@ -1276,7 +1287,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -1291,23 +1302,23 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download AWS SDK credential bridge test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download AWS SDK credential bridge test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       - name: Run AWS SDK credential bridge integration test
         env:
           AWS_EC2_METADATA_DISABLED: true
           AWS_REGION: ${{ vars.AWS_REGION }}
-          AWS_ROLE_ARN: ${{ vars.AWS_WEB_IDENTITY_TEST_ROLE_ARN }}
+          AWS_ROLE_ARN: ${{ vars.CI_AWS_WEB_IDENTITY_TEST_ROLE_ARN }}
         # A GitHub OIDC token lives 5 minutes, enough for these tests' STS exchanges.
         run: |
           set -euo pipefail
@@ -1340,12 +1351,12 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '3600'
@@ -1353,7 +1364,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -1368,24 +1379,24 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download snapshot refresh test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download snapshot refresh test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       - name: Assume the Iceberg role
         id: aws-iceberg
         if: env.HAS_RUSTFS_ACCESS == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.AWS_ICEBERG_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_AWS_ICEBERG_ROLE_ARN }}
           role-session-name: gha-iceberg-${{ github.run_id }}
           aws-region: us-east-1
           output-env-credentials: false
@@ -1419,12 +1430,12 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '3600'
@@ -1432,7 +1443,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -1447,17 +1458,17 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download data components test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download data components test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       - name: Run data components integration test
         env:
@@ -1477,10 +1488,11 @@ jobs:
     timeout-minutes: 60
     if: needs.check_changes.outputs.relevant_changes == 'true'
     runs-on: spiceai-dev-runners
+    # Read-only: this job runs the branch's test binary, so its snapshot
+    # changes leave as an artifact for `upload-integration-snapshots`, which
+    # holds the write token and runs no test code.
     permissions:
-      actions: write  # approves the held runs of its snapshot PR
-      contents: write  # push-snap-changes pushes a snapshot branch
-      pull-requests: write  # and opens, auto-merges or closes its PR
+      contents: read
       id-token: write  # RustFS credentials
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1488,12 +1500,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Get RustFS credentials
         id: rustfs
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/rustfs-credentials
+        uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           duration-seconds: '3600'
@@ -1501,7 +1513,7 @@ jobs:
 
       - name: Set up MinIO client
         if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: ./.github/actions/setup-minio
+        uses: $/.github/actions/setup-minio
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
@@ -1516,17 +1528,17 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download partition table test archive}"
           mkdir -p ./integration_tests
-          mc cp "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
 
       - name: Download partition table test archive
         if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: integration-tests-archive
           path: ./integration_tests
 
       - name: Set up Nextest
-        uses: ./.github/actions/setup-nextest
+        uses: $/.github/actions/setup-nextest
 
       - name: Run partition table integration test
         env:
@@ -1534,15 +1546,24 @@ jobs:
         run: |
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime-table-partition::partition_table_provider)'
 
-      - name: Configure Git
+      - name: Upload integration snapshots artifact
+        id: create_snapshot_archive
         if: github.event.inputs.update_snapshots == 'always'
         run: |
-          git config --global user.name 'Spice Snapshot Update Bot'
-          git config --global user.email 'spiceaibot@spice.ai'
+          git diff --name-only -- '*.snap' > snapshot-files
+          git ls-files -o --exclude-standard -- '*.snap' >> snapshot-files
+          if [ -s snapshot-files ]; then
+            tr '\n' '\0' < snapshot-files > snapshot-files-0
+            tar --null -czf integration-snapshots-part-runtime-partition.tar.gz --files-from snapshot-files-0
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No snapshot files found"
+          fi
+          rm -f snapshot-files snapshot-files-0
 
-      - name: Push snapshots to branch
-        if: github.event.inputs.update_snapshots == 'always'
-        timeout-minutes: 10
-        uses: ./.github/actions/push-snap-changes
+      - name: Store integration snapshots artifact
+        if: github.event.inputs.update_snapshots == 'always' && steps.create_snapshot_archive.outputs.created == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          name: integration-snapshots-part-runtime-partition
+          path: integration-snapshots-part-runtime-partition.tar.gz

@@ -48,32 +48,16 @@ use tracing_subscriber::EnvFilter;
 #[test]
 fn accelerator_crates_register_their_engines() {
     let engines = data_accelerator_api::registered_engine_names();
-    #[cfg(feature = "postgres-accel")]
-    assert!(
-        engines.iter().any(|engine| engine == "postgres"),
-        "the postgres accelerator is not registered in this test binary; linked engines: {engines:?}"
-    );
-    #[cfg(feature = "sqlite")]
-    assert!(
-        engines.iter().any(|engine| engine == "sqlite"),
-        "the sqlite accelerator is not registered in this test binary; linked engines: {engines:?}"
-    );
-    #[cfg(feature = "duckdb")]
-    assert!(
-        engines.iter().any(|engine| engine == "duckdb"),
-        "the duckdb accelerator is not registered in this test binary; linked engines: {engines:?}"
-    );
     assert!(
         engines.iter().any(|engine| engine == "cayenne"),
         "the cayenne accelerator is not registered in this test binary; linked engines: {engines:?}"
     );
-    let _ = &engines;
 }
 
 mod abfs;
 mod acceleration;
-#[cfg(feature = "adbc")]
-mod adbc;
+#[cfg(not(windows))]
+mod append_coalescing;
 mod cache;
 mod catalog;
 mod cayenne;
@@ -99,13 +83,13 @@ mod datasets_api;
 #[cfg(feature = "delta_lake")]
 mod delta_lake;
 mod docker;
-#[cfg(feature = "duckdb")]
-mod duckdb;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "adbc")]
 mod ducklake;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 mod endpoint_auth;
+#[cfg(feature = "postgres")]
+mod federation_differential;
 mod file;
 mod flight;
 mod gcs;
@@ -118,7 +102,6 @@ mod hashicorp_vault;
 mod http;
 mod iceberg;
 mod iceberg_api;
-mod json;
 
 mod cayenne_catalog_tuning;
 mod cdc_cayenne;
@@ -157,24 +140,26 @@ mod refresh_retry;
 mod refresh_sql;
 mod refresh_worker_panic;
 mod reload_start_time_only;
-#[cfg(all(feature = "duckdb", feature = "sqlite"))]
 mod result_correctness;
 mod results_cache;
 mod results_cache_warmup;
-#[cfg(all(unix, feature = "duckdb", feature = "postgres"))]
+#[cfg(all(unix, feature = "postgres"))]
 mod retention;
 mod rustfs;
 mod s3;
 mod s3_folder_marker;
 mod s3_location_pruning;
+// Cayenne is not built on Windows.
+#[cfg(not(windows))]
+mod s3_missing_source;
 mod s3_parquet_overwrite;
-#[cfg(any(feature = "postgres", feature = "duckdb", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 mod schema_evolution;
 #[cfg(feature = "sharepoint")]
 mod sharepoint;
 #[cfg(feature = "snapshots")]
 mod snapshot_integration;
-#[cfg(all(feature = "snapshots", feature = "duckdb"))]
+#[cfg(feature = "snapshots")]
 mod snapshot_source;
 #[cfg(feature = "snowflake")]
 mod snowflake;
@@ -184,20 +169,16 @@ mod source_unavailable;
 #[cfg(feature = "spark")]
 mod spark;
 mod spiceai;
-#[cfg(feature = "sqlite")]
-mod sqlite;
 mod tls;
 mod tls_reload;
-#[cfg(feature = "postgres-accel")]
-mod tpcds_postgres;
 mod utils;
 mod view;
 
 mod management;
-// MySQL is required for the rehydration tests (source container); the
-// local-db verification covers whichever persistent engines are enabled.
 mod podswatcher;
-#[cfg(all(feature = "mysql", any(feature = "duckdb", feature = "sqlite")))]
+// MySQL is required for the rehydration tests (source container); they cover Cayenne,
+// and SQLite when that feature is enabled.
+#[cfg(feature = "mysql")]
 mod rehydration;
 mod shutdown;
 

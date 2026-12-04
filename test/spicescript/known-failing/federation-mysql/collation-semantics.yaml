@@ -3,6 +3,7 @@
 # grouping answers.
 # Move this script to test/spicescript/ once it passes.
 name: collation-semantics
+duration: 36s
 description: >
   Comparing, grouping and ordering strings gives the same answer whether a
   dataset is federated (evaluated by the source, under its collation) or
@@ -18,6 +19,8 @@ variants:
   federated: {}
   cayenne:
     datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: { datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
 
 spicepod:
   version: v1

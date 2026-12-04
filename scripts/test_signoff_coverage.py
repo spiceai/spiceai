@@ -302,12 +302,137 @@ inherits = "dev"
         self.assertIn("lint+test passed", result.stdout)
         self.assertFalse((self.root / "status").exists())
 
+    def verdict(self, path):
+        return dict(line.split("=", 1) for line in (self.root / path).read_text().splitlines())
+
+    def test_verdict_file_records_the_full_sha_and_summary(self):
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["sha"], self.run_ok("git", "rev-parse", "HEAD"))
+        self.assertEqual(verdict["verdict"], "success")
+        self.assertEqual(verdict["description"], "lint+test passed")
+
+    def test_verdict_file_names_a_skipped_rust_gate(self):
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.verdict("verdict")["verdict"], "success")
+        self.assertEqual(self.verdict("verdict")["description"], "no Rust changes (lint/test skipped)")
+
+    def test_verdict_file_records_a_classified_failure(self):
+        self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["verdict"], "failure")
+        self.assertRegex(verdict["description"], r"^Sign-off checks failed after \d+s \(triggered by audit\)$")
+
+    def test_verdict_file_classifies_a_full_disk_as_infrastructure(self):
+        # A build that dies on ENOSPC is the box's problem, not the branch's, and
+        # must say so even when the disk has room again by the time it is read.
+        self.write("Makefile", (self.root / "Makefile").read_text().replace(
+            "nextest:\n\t./target/probe\n",
+            "nextest:\n\t@echo 'error: No space left on device (os error 28)' >&2; exit 101\n"))
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["verdict"], "failure")
+        self.assertTrue(verdict["description"].startswith("Runner out of disk after"), verdict)
+
+    def test_signalled_verdict_is_incomplete_and_attests_nothing(self):
+        # A run stopped by a signal judged nothing: its verdict file must say so,
+        # and attest must post nothing from it, not a failure and not a success.
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        result = self.signoff(env={"SIGNOFF_SIGNALLED": "1"}, command="cmd_verify",
+                              args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["verdict"], "incomplete")
+        self.assertIn("the run was signalled", verdict["message"])
+        result = self.signoff(command="cmd_attest", args=(str(self.root / "verdict"), "--via", "amber"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("no status posted", result.stdout)
+        self.assertFalse((self.root / "status").exists(), result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_unwritable_verdict_file_stops_before_the_checks(self):
+        # An earlier success at the same path must not survive a run that cannot
+        # record its own verdict: that success would be attested for this run.
+        self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
+        self.commit()
+        out = self.root / "out"
+        out.mkdir()
+        (out / "verdict").write_text("sha=%s\nverdict=success\nelapsed=1\ndescription=old\nmessage=\n"
+                                     % self.run_ok("git", "rev-parse", "HEAD"))
+        out.chmod(0o500)
+        self.addCleanup(out.chmod, 0o700)
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(out / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("could not write the verdict file", result.stdout)
+        self.assertFalse((self.root / "target").exists(), "checks ran without a recordable verdict")
+        self.assertNotIn("verdict=success", (out / "verdict").read_text())
+
     def test_note_replaces_the_unverified_suffix(self):
         result = self.signoff(args=("-f", "--no-verify", "--note", "verified in batch abc"))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.root / "status").read_text().strip(), "success")
         self.assertEqual((self.root / "description").read_text().strip(),
                          "Signed off by audit — verified in batch abc")
+
+    def test_targeted_steps_select_members_that_share_a_name(self):
+        self.write("Cargo.toml", '[workspace]\nresolver = "2"\n'
+                   'members = ["crates/dup-new", "crates/user"]\nexclude = ["crates/dup-old"]\n')
+        for directory, version, features in (("dup-new", "0.2.0", "std = []\n"),
+                                             ("dup-old", "0.1.0", "")):
+            self.write(f"crates/{directory}/Cargo.toml",
+                       f'[package]\nname = "dup"\nversion = "{version}"\nedition = "2021"\n'
+                       f"\n[features]\ndefault = []\n{features}")
+            self.write(f"crates/{directory}/src/lib.rs", "pub fn version() {}\n")
+        self.write("crates/user/Cargo.toml",
+                   '[package]\nname = "user"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                   '[dependencies]\ndup = { path = "../dup-new", features = ["std"] }\n'
+                   'dup-old = { package = "dup", path = "../dup-old" }\n')
+        self.write("crates/user/src/lib.rs", "pub fn call() { dup::version(); dup_old::version() }\n")
+        self.run_ok("cargo", "generate-lockfile", "--offline")
+        self.commit()
+        script = '''source "$1"
+VCS=git
+packages=$(changed_workspace_packages HEAD)
+libs=$(packages_with_lib_targets "$packages")
+features=$(features_for_packages "$(workspace_features_for_packages "$packages")" "$libs")
+printf 'packages=%s\\nlibs=%s\\nfeatures=%s\\n' "$packages" "$libs" "$features"
+flags=()
+for package in $libs; do flags+=(-p "$package"); done
+cargo check --offline --lib "${flags[@]}" ${features:+--features "$features"}
+'''
+        result = self.run_command("bash", "-c", script, "test", str(SUBJECT))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        selected = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                        if line.split("=", 1)[0] in ("packages", "libs", "features"))
+        self.assertEqual(selected["packages"].split(), ["dup@0.2.0", "user"])
+        self.assertEqual(selected["libs"].split(), ["dup@0.2.0", "user"])
+        self.assertEqual(selected["features"], "dup/std")
+
+    def test_scoped_lint_accepts_a_qualified_package(self):
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-n", "lint-rust", "PACKAGES=chrono@0.4.45"],
+            cwd=REPO, env=self.env, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        commands = {line.split()[1]: shlex.split(line) for line in result.stdout.splitlines()
+                    if line.startswith(("cargo fmt ", "cargo clippy "))}
+        self.assertIn("-p chrono -- --check", " ".join(commands["fmt"]))
+        self.assertIn("-p chrono@0.4.45", " ".join(commands["clippy"]))
+        self.assertIn("--lib", commands["clippy"])
 
     def test_gate_features_match(self):
         result = subprocess.run(

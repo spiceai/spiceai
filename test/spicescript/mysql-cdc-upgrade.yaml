@@ -1,4 +1,5 @@
 name: mysql-cdc-upgrade
+duration: 27s
 description: >
   MySQL change capture resumes across an upgrade in place from each of the last
   two releases: datasets following the binlog apply every
@@ -13,6 +14,8 @@ from: '${matrix.from}'
 sources:
   my: { kind: mysql }
 
+# No `object-native` variant yet: a release writes the SQLite Cayenne
+# metastore, which the object-native metastore does not import (#16187).
 spicepod:
   version: v1
   kind: Spicepod

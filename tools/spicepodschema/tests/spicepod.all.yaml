@@ -410,7 +410,7 @@ datasets:
         index: articles_index
     acceleration:
       enabled: true
-      engine: duckdb
+      engine: cayenne
       mode: file # memory, file, file_create
       refresh_on_startup: auto # always, auto
       refresh_mode: full # full, append, changes, caching
@@ -436,11 +436,7 @@ datasets:
         id: upsert # drop, upsert, upsert_dedup, upsert_dedup_by_row_id
       snapshots: enabled # disabled, enabled, bootstrap_only, create_only
       params:
-        duckdb_file: ./data/postgres.duckdb
-        file_watcher: 'true'
-        connection_pool_size: '5'
-        on_refresh_recompute_statistics: 'true'
-        optimizer_duckdb_aggregate_pushdown: 'true'
+        cayenne_file_path: ./data/postgres.cayenne
       metrics:
         metrics:
           - name: acceleration.refresh_duration_ms
@@ -477,66 +473,6 @@ datasets:
     from: duckdb:data.parquet
     params:
       duckdb_open: data/test.db
-
-  # ---------------------------------------------------------------------------
-  # SQLite accelerator test
-  # ---------------------------------------------------------------------------
-  - name: sqlite_accel
-    from: postgres:public.data
-    params:
-      pg_host: localhost
-      pg_port: '5432'
-      pg_db: db
-      pg_user: user
-      pg_pass: pass
-    acceleration:
-      enabled: true
-      engine: sqlite
-      mode: file
-      params:
-        sqlite_file: ./data/accel.sqlite
-        busy_timeout: '5000'
-        file_watcher: 'true'
-
-  # ---------------------------------------------------------------------------
-  # Arrow accelerator test
-  # ---------------------------------------------------------------------------
-  - name: arrow_accel
-    from: postgres:public.small
-    params:
-      pg_host: localhost
-      pg_port: '5432'
-      pg_db: db
-      pg_user: user
-      pg_pass: pass
-    acceleration:
-      enabled: true
-      engine: arrow
-      params:
-        file_watcher: 'true'
-        arrow_sort_columns: id,created_at
-
-  # ---------------------------------------------------------------------------
-  # PostgreSQL accelerator test
-  # ---------------------------------------------------------------------------
-  - name: postgres_accel
-    from: duckdb:source.parquet
-    params:
-      duckdb_open: data/source.db
-    acceleration:
-      enabled: true
-      engine: postgres
-      params:
-        pg_host: localhost
-        pg_port: '5432'
-        pg_db: accel_db
-        pg_user: postgres
-        pg_pass: secret
-        pg_sslmode: prefer
-        pg_sslrootcert: /path/to/ca.pem
-        pg_connection_pool_min: '2'
-        file_watcher: 'false'
-        connection_pool_size: '15'
 
   # ---------------------------------------------------------------------------
   # Cayenne accelerator test
@@ -1144,7 +1080,7 @@ views:
       GROUP BY 1
     acceleration:
       enabled: true
-      engine: duckdb
+      engine: cayenne
       mode: memory
       refresh_mode: full
       refresh_check_interval: 5m

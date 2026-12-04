@@ -1,4 +1,6 @@
 name: mysql-string-length
+duration: 17s
+tags: [long]
 description: >
   String length counts Unicode characters, including through aliases and
   filters. Binary length counts bytes. Federated results agree with MySQL's
@@ -10,6 +12,8 @@ sources:
 variants:
   federated: {}
   cayenne: cayenne-file
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
 
 spicepod:
   version: v1

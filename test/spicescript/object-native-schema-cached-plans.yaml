@@ -1,0 +1,97 @@
+name: object-native-schema-cached-plans
+duration: 20s
+description: >
+  Two instances share one object-native state location and one Postgres
+  source, under full refresh. The replica caches a plan of a query on a NOT
+  NULL column; the source then lets the column hold NULL and the writer
+  restarts and stores the relaxed schema. The replica takes the schema up as
+  it follows the copy, and its cached plan is planned again rather than reused:
+  reused, the optimizer folds `v IS NULL` to false and the query answers no
+  rows. Checked with the results cache off, and with stale-while-revalidate,
+  whose background revalidation reuses the cached plan too.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+matrix:
+  results_cache: [disabled, stale_while_revalidate]
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-schema-cached-plans
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      on_schema_change: sync_all_columns
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 2s
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id integer PRIMARY KEY, v integer NOT NULL, s text);
+        INSERT INTO t SELECT i, i, 's' || i FROM generate_series(1, 200) i;
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT id, v, s FROM t
+    eventually: 60s
+    only: a
+  - start: {}
+    when: { results_cache: disabled }
+    only: b
+  - start: { patch: { spicepod: { runtime: { caching: { sql_results: { enabled: true, item_ttl: 1s, stale_while_revalidate_ttl: 5m } } } } } }
+    when: { results_cache: stale_while_revalidate }
+    only: b
+  - query: SELECT id, v, s FROM t
+    eventually: 60s
+    only: b
+  # Cached on the replica while `v` is NOT NULL.
+  - query: SELECT count(*) AS n FROM t WHERE v IS NULL
+    only: b
+
+  - source-exec:
+      src: "ALTER TABLE t ALTER COLUMN v DROP NOT NULL; INSERT INTO t VALUES (201, NULL, 's201')"
+    only: a
+  # The writer stores the relaxed schema when it registers the dataset again.
+  - restart: {}
+    only: a
+  - query: SELECT id, v, s FROM t
+    eventually: 60s
+    only: a
+  - query: SELECT count(*) AS n FROM t
+    eventually: 60s
+    only: b
+  - query: SELECT count(*) AS n FROM t WHERE v IS NULL
+    eventually: 30s
+    only: b
+  - query: SELECT id, v, s FROM t WHERE v IS NULL
+    only: [a, b]

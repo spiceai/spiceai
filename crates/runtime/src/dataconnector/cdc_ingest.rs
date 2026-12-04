@@ -45,10 +45,7 @@ use futures::StreamExt;
 use snafu::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::component::dataset::{
-    DatasetSpec,
-    acceleration::{Engine, RefreshMode},
-};
+use crate::component::dataset::{DatasetSpec, acceleration::RefreshMode};
 use data_connector_api::federated::FederatedTableProvider;
 
 use super::{
@@ -268,6 +265,11 @@ impl<T> MutexOption<T> {
 
 #[async_trait]
 impl CommitChange for IngestCommitter {
+    /// A dropped change is reported to the HTTP caller that posted it.
+    fn redelivered_when_dropped(&self) -> bool {
+        true
+    }
+
     async fn commit(&self) -> std::result::Result<(), CommitError> {
         if let Some(tx) = self.result_tx.take() {
             let _ = tx.send(Ok(()));
@@ -409,11 +411,10 @@ impl DataConnector for CdcIngest {
             .unwrap_or_default();
 
         ensure!(
-            !primary_keys.is_empty()
-                || matches!(acceleration.engine.to_unpartitioned(), Engine::Arrow),
+            !primary_keys.is_empty(),
             super::InvalidConfigurationNoSourceSnafu {
                 dataconnector: "cdc",
-                message: "The CDC ingest connector requires acceleration.primary_key (except for the Arrow engine). Configure primary_key so UPDATE and DELETE events can be applied",
+                message: "The CDC ingest connector requires `acceleration.primary_key`, so that UPDATE and DELETE events can be applied to the rows they change. Set `acceleration.primary_key` on the dataset. For details, visit: https://spiceai.org/docs/features/cdc",
                 connector_component: ConnectorComponent::from(dataset),
             }
         );
@@ -660,6 +661,30 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use data_components::cdc::changes_schema;
 
+    /// A posted change an index cannot take is an error reported to its caller, not one
+    /// that stops the stream for every later post.
+    #[test]
+    fn a_posted_change_an_index_cannot_take_is_a_reported_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let data = arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1]))],
+        )
+        .expect("batch builds");
+        let (tx, _rx) = oneshot::channel();
+        let envelope = data_components::cdc::ChangeEnvelope::new(
+            Box::new(IngestCommitter {
+                result_tx: MutexOption::new(tx),
+            }),
+            data_components::cdc::wrap_data_as_change_batch(&schema, &data).expect("rows wrap"),
+            false,
+        );
+        assert!(matches!(
+            crate::changes::unapplied(envelope.redelivered_when_dropped(), "index".to_string()),
+            data_components::cdc::StreamError::External(_)
+        ));
+    }
+
     #[tokio::test]
     async fn json_ingest_applies_and_acks() {
         let data_schema = Arc::new(Schema::new(vec![
@@ -716,5 +741,68 @@ mod tests {
             .await
             .expect_err("should fail");
         assert!(matches!(err, Error::NotRegistered { .. }));
+    }
+
+    #[tokio::test]
+    async fn recursive_avro_schema_header_returns_bad_request() {
+        use axum::{
+            body::Bytes,
+            extract::Path,
+            http::{HeaderMap, HeaderValue, StatusCode, header},
+        };
+        use http_body_util::BodyExt;
+
+        let dataset = "test_recursive_avro_schema";
+        let (tx, _rx) = mpsc::channel::<IngestWork>(1);
+        register_handle(
+            dataset,
+            CdcIngestHandle {
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+                primary_keys: vec!["id".to_string()],
+                schema_registry_url: None,
+                avro_schema_json: None,
+                tx,
+            },
+        );
+
+        let schema = r#"{"type": "record", "name": "Envelope", "fields": [
+            {"name": "after", "type": ["null", {"type": "record", "name": "Node", "fields": [
+                {"name": "id", "type": "long"},
+                {"name": "next", "type": ["null", "Node"]}
+            ]}]},
+            {"name": "op", "type": "string"}
+        ]}"#
+        .replace('\n', " ");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/avro"),
+        );
+        headers.insert(
+            "x-avro-schema",
+            HeaderValue::from_str(&schema).expect("header value"),
+        );
+
+        // A one-byte body: `after` is the null branch and the datum ends there.
+        let response = crate::http::v1::cdc::post(
+            Path(dataset.to_string()),
+            headers,
+            Bytes::from_static(&[0]),
+        )
+        .await;
+        unregister_handle(dataset);
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(
+            body["message"],
+            "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
+        );
     }
 }

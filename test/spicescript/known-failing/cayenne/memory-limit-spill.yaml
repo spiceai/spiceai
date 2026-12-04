@@ -1,4 +1,5 @@
 name: memory-limit-spill
+duration: 106s
 description: >
   Known failing (#15541). Under a small `runtime.query.memory_limit`, work that can
   spill is refused instead: at 64 MiB, a global sort, distinct counts, a
@@ -15,6 +16,8 @@ sources:
 variants:
   cayenne-64mib: {}
   cayenne-256mib: { spicepod: { runtime: { query: { memory_limit: 256MiB } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
 
 spicepod:
   version: v1

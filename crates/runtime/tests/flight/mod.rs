@@ -261,7 +261,8 @@ async fn register_test_table(
         schema,
         None,
         Acceleration {
-            engine: Engine::Arrow,
+            engine: Engine::Cayenne,
+            mode: runtime_acceleration::acceleration::Mode::Memory,
             ..Acceleration::default()
         },
         None,
@@ -282,7 +283,15 @@ async fn write_record_batches(
     client: &mut FlightClient,
     batches: impl IntoIterator<Item = RecordBatch>,
 ) -> Result<Vec<PutResult>, FlightError> {
-    let flight_descriptor = FlightDescriptor::new_path(vec!["my_table".to_string()]);
+    write_record_batches_to(client, "my_table", batches).await
+}
+
+async fn write_record_batches_to(
+    client: &mut FlightClient,
+    table: &str,
+    batches: impl IntoIterator<Item = RecordBatch>,
+) -> Result<Vec<PutResult>, FlightError> {
+    let flight_descriptor = FlightDescriptor::new_path(vec![table.to_string()]);
 
     // collecting avoids a lifetime issue with the stream sending between threads
     #[expect(clippy::needless_collect)]

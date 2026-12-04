@@ -55,7 +55,6 @@ use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use spicepod::acceleration::{Acceleration, Mode, RefreshMode};
 use spicepod::component::access::AccessMode;
 use spicepod::component::dataset::{Dataset as SpicepodDataset, TimeFormat};
-use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status, async_trait};
 use util::tracers::OnceTracer;
 use util::warn_once;
@@ -701,7 +700,7 @@ impl LogsService for LogsIngestService {
 /// Builds the OpenTelemetry logs ingest service.
 ///
 /// Exposed so the handler can be driven directly (e.g. in tests) without a gRPC transport;
-/// production wiring goes through [`create_logs_service`].
+/// production wiring goes through `create_logs_service`.
 #[must_use]
 pub fn build_logs_service(
     datafusion: Arc<dyn QueryEngine>,
@@ -717,13 +716,14 @@ pub fn build_logs_service(
 
 /// Creates the OpenTelemetry `LogsService` server for the Flight gRPC port.
 #[must_use]
-pub fn create_logs_service(
+pub(crate) fn create_logs_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
-) -> LogsServiceServer<LogsIngestService> {
-    LogsServiceServer::new(build_logs_service(datafusion, runtime))
-        .accept_compressed(CompressionEncoding::Gzip)
-        .max_decoding_message_size(MAX_LOGS_MESSAGE_BYTES)
+) -> crate::http::v1::otlp::GrpcService<LogsIngestService> {
+    crate::http::v1::otlp::GrpcService::new(
+        build_logs_service(datafusion, runtime),
+        Some(MAX_LOGS_MESSAGE_BYTES),
+    )
 }
 
 #[cfg(test)]
@@ -1209,11 +1209,11 @@ mod tests {
     fn an_export_with_no_records_builds_no_batch() {
         let request = request_with(vec![s("service.name", "a")], None, vec![]);
         assert_eq!(log_record_count(&request), 0);
-        assert!(
+        assert_eq!(
             export_to_batches(&request, RECEIVED, MAX_LOGS_BATCH_ROWS)
                 .expect("batches")
-                .batches
-                .is_empty()
+                .batches,
+            [] as [RecordBatch; 0]
         );
     }
 

@@ -8,22 +8,29 @@ mod action_compatibility;
 mod commits;
 mod concurrent;
 mod core;
+mod data_files;
 mod dataset_lifecycle;
+mod definitions;
+mod explorer;
 mod floors;
+mod index_runs;
 mod intent_partitioned;
 mod intent_roll_forward;
+mod mem_tier;
 mod object_names;
 mod position_deletes;
 mod read_programs;
 mod reads;
 mod replicas;
 mod retention;
+mod schema;
 mod seq_order;
 mod source_positions;
 mod standby;
 mod state_rules;
 mod transactions;
 mod window;
+mod write_units;
 
 /// A finite checker invocation with an explicit expected downstream failure.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +42,171 @@ pub struct Run {
     seed: Option<u64>,
     failure: &'static str,
 }
+
+/// What a run demonstrates. A run that expects no failure is [`Kind::Holds`]
+/// and one that expects a failure is [`Kind::RuleRequired`], unless it is
+/// listed in [`RULE_NOT_REQUIRED`], [`STRONGER_PROPERTIES`] or
+/// [`CURRENT_DEFECTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// The design's properties hold: exhaustively within the run's bound, or
+    /// not violated on the sampled paths of a simulation run.
+    Holds,
+    /// A safeguard or an assumption is removed and the run must find the named
+    /// failure, which shows the design needs it.
+    RuleRequired,
+    /// A safeguard or an assumption is removed and every property still holds,
+    /// which shows the design does not need it for safety in this graph.
+    RuleNotRequired,
+    /// The run checks a property stronger than the design guarantees and must
+    /// find the named failure: the design does not promise that property, and
+    /// no safeguard is removed.
+    StrongerProperty,
+    /// The model follows the current code rather than the design and must
+    /// find the named failure: a known defect, not a design rule.
+    CurrentDefect,
+}
+impl Kind {
+    pub const ALL: [Kind; 5] = [
+        Kind::Holds,
+        Kind::RuleRequired,
+        Kind::RuleNotRequired,
+        Kind::StrongerProperty,
+        Kind::CurrentDefect,
+    ];
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Holds => "holds",
+            Kind::RuleRequired => "rule-required",
+            Kind::RuleNotRequired => "rule-not-required",
+            Kind::StrongerProperty => "stronger-property",
+            Kind::CurrentDefect => "current-defect",
+        }
+    }
+}
+
+/// Runs that remove a safeguard or an assumption and still hold.
+const RULE_NOT_REQUIRED: [&str; 14] = [
+    "transactions-txn-no-owner-resolve-1-exhaust",
+    "dataset-byte-window-metadata-prefix-no-sealed-floor-without-readers",
+    "dataset-query-expiry-no-delete-selection",
+    "dataset-query-expiry-no-log-expiry",
+    "remote-maintenance-minimal-no-file-set-lease",
+    "remote-maintenance-no-file-set-lease",
+    "remote-maintenance-no-guard-revalidation",
+    "remote-maintenance-minimal-no-guard-revalidation",
+    "read-transaction-minimal-no-overlay-read-keys",
+    "read-transaction-widened-no-overlay-read-keys",
+    "mem-tier-late-stamp",
+    "data-files-retire-prepared-lean-3-retire-ignores-reservation",
+    "standby-early-safety",
+    "intent-roll-forward-partitioned-without-done-2-exhaust",
+];
+
+/// Runs that check a property stronger than the design guarantees, and fail it.
+const STRONGER_PROPERTIES: [&str; 2] = [
+    "replicas-readers-adoption-all-present",
+    "retention-deadline-all-present",
+];
+
+/// Runs that model the current code and reproduce a known defect in it.
+const CURRENT_DEFECTS: [&str; 3] = [
+    "mem-tier-current-3-exhaust",
+    // A writer cut off from the location keeps the source consumer until it
+    // reaches the location again and learns it was demoted (#16757).
+    "standby-partition-current",
+    // A demoted writer keeps serving the rows it applied but never committed
+    // beside the new writer's committed rows: duplicate rows.
+    "standby-demoted-keeps-buffer",
+];
+
+/// Runs whose traces are replayed against the implementation: the trace files
+/// under `crates/cayenne/tests/traces` and `crates/object_store_occ/tests/traces`
+/// (including the data-file replay),
+/// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
+/// this list equal to the runs those files name.
+const REPLAYED_AGAINST_CODE: [&str; 51] = [
+    "commits-restart-no-persist-before-send",
+    "commits-restart-turnover",
+    "data-files",
+    "data-files-retire",
+    "data-files-retire-3",
+    "data-files-retire-3-retires-carried",
+    "data-files-retire-forget-early",
+    "data-files-retire-ignores-restore-hold",
+    "data-files-retire-lean-orphan-commits",
+    "data-files-retire-local-ignores-retention",
+    "data-files-retire-orphan-deletes-directly",
+    "data-files-retire-prepared",
+    "data-files-retire-prepared-orphan-ignores-reservation",
+    "data-files-retire-remote",
+    "data-files-retire-remote-ignores-retention",
+    "data-files-retire-sweep-uncommitted",
+    "data-files-retire-whole-snapshot",
+    "mem-tier-current-3-exhaust",
+    "mem-tier-no-capture-reservation",
+    "mem-tier-no-one-call",
+    "mem-tier-no-pruned-floor",
+    "mem-tier-seal-delete-only",
+    "mem-tier-seal-delete-only-sqlite",
+    "schema",
+    "schema-no-adopt",
+    "schema-no-conform",
+    "schema-positional",
+    "schema-recreate-drops",
+    "schema-replica-commits",
+    "schema-stale-plan",
+    "schema-takeover-narrows",
+    "schema-takeover-trusts-checkpoint",
+    "source-ack-before-acceptance",
+    "source-no-redelivery-skip",
+    "source-position-before-data",
+    "source-positions",
+    "standby-handoff",
+    "standby-handoff-three",
+    "standby-retake",
+    "standby-retake-split-generations",
+    "transactions-txn-1-exhaust",
+    "transactions-txn-no-coordinator-wait-0-exhaust",
+    "transactions-txn-no-create-once-0-exhaust",
+    "transactions-txn-no-fence-check-0-exhaust",
+    "transactions-txn-no-intent-check-1-exhaust",
+    "transactions-txn-no-matching-0-exhaust",
+    "transactions-txn-no-prepared-check-1-exhaust",
+    "transactions-txn-no-reservation-0-exhaust",
+    "window-storage-7-exhaust",
+    "window-storage-gc-early-5-exhaust",
+    "window-storage-no-exists-5-exhaust",
+];
+
+impl Run {
+    /// What this run demonstrates.
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        if CURRENT_DEFECTS.contains(&self.name) {
+            Kind::CurrentDefect
+        } else if RULE_NOT_REQUIRED.contains(&self.name) {
+            Kind::RuleNotRequired
+        } else if STRONGER_PROPERTIES.contains(&self.name) {
+            Kind::StrongerProperty
+        } else if self.failure.is_empty() {
+            Kind::Holds
+        } else {
+            Kind::RuleRequired
+        }
+    }
+    /// Whether the implementation's tests replay this run's traces.
+    #[must_use]
+    pub fn replayed(&self) -> bool {
+        REPLAYED_AGAINST_CODE.contains(&self.name)
+    }
+    /// A sampled (simulation) run, which cannot establish exhaustive safety.
+    #[must_use]
+    pub fn sampled(&self) -> bool {
+        self.seed.is_some()
+    }
+}
 /// Checker threads unless `MODEL_THREADS` says otherwise. Results do not depend
 /// on it; past about six, the shared state set gains little.
 const DEFAULT_THREADS: usize = 6;
@@ -42,6 +214,89 @@ const DEFAULT_THREADS: usize = 6;
 #[must_use]
 pub fn runs() -> Vec<Run> {
     let mut declared = vec![
+        Run {
+            name: "mem-tier-current-3-exhaust",
+            family: "mem-tier",
+            mode: "mem-tier-current",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
+        },
+        Run {
+            name: "mem-tier-seal-delete-only",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "mem-tier-seal-delete-only-sqlite",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-sqlite",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "mem-tier-seal-delete-only-deep",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-deep",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "mem-tier-seal-delete-only-sqlite-deep",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-sqlite-deep",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "mem-tier-no-one-call",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-no-one-call",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
+        },
+        Run {
+            name: "mem-tier-no-insert-records",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-no-insert-records",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
+        },
+        Run {
+            name: "mem-tier-no-capture-reservation",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-no-capture-reservation",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
+        },
+        Run {
+            name: "mem-tier-no-pruned-floor",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-no-pruned-floor",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
+        },
+        Run {
+            name: "mem-tier-late-stamp",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-no-early-stamp",
+            bound: 3,
+            seed: None,
+            // A late stamp never makes a row visible while the snapshot it
+            // describes is live, so this mutation must hold (see the mem-tier
+            // README).
+            failure: "",
+        },
         Run {
             name: "dataset-lifecycle",
             family: "dataset-lifecycle",
@@ -123,6 +378,158 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "definitions",
+            family: "definitions",
+            mode: "definitions",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "definitions-no-connection",
+            family: "definitions",
+            mode: "definitions-no-connection",
+            bound: 0,
+            seed: None,
+            failure: "an instance reads only its own source's rows",
+        },
+        Run {
+            name: "definitions-app-name",
+            family: "definitions",
+            mode: "definitions-app-name",
+            bound: 0,
+            seed: None,
+            failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "definitions-rebuild",
+            family: "definitions",
+            mode: "definitions-rebuild",
+            bound: 0,
+            seed: None,
+            failure: "an instance reads only its own source's rows",
+        },
+        Run {
+            name: "definitions-no-check",
+            family: "definitions",
+            mode: "definitions-no-check",
+            bound: 0,
+            seed: None,
+            failure: "an instance reads only its own source's rows",
+        },
+        Run {
+            name: "definitions-unrecorded",
+            family: "definitions",
+            mode: "definitions-unrecorded",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "definitions-no-recheck-after-acquire",
+            family: "definitions",
+            mode: "definitions-no-recheck-after-acquire",
+            bound: 0,
+            seed: None,
+            failure: "a copy's writer serves it",
+        },
+        Run {
+            name: "definitions-unrecorded-admits",
+            family: "definitions",
+            mode: "definitions-unrecorded-admits",
+            bound: 0,
+            seed: None,
+            failure: "an instance reads only its own source's rows",
+        },
+        Run {
+            name: "definitions-reload-without-check",
+            family: "definitions",
+            mode: "definitions-reload-without-check",
+            bound: 0,
+            seed: None,
+            failure: "an instance reads only its own source's rows",
+        },
+        Run {
+            name: "definitions-failed-takes-lease",
+            family: "definitions",
+            mode: "definitions-failed-takes-lease",
+            bound: 0,
+            seed: None,
+            failure: "a copy's writer serves it",
+        },
+        Run {
+            name: "schema",
+            family: "schema",
+            mode: "schema",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "schema-positional",
+            family: "schema",
+            mode: "schema-positional",
+            bound: 0,
+            seed: None,
+            failure: "a replica never serves rows misaligned with its schema",
+        },
+        Run {
+            name: "schema-recreate-drops",
+            family: "schema",
+            mode: "schema-recreate-drops",
+            bound: 0,
+            seed: None,
+            failure: "no instance drops a copy another serves",
+        },
+        Run {
+            name: "schema-takeover-narrows",
+            family: "schema",
+            mode: "schema-takeover-narrows",
+            bound: 0,
+            seed: None,
+            failure: "a copy's schema never narrows below its data",
+        },
+        Run {
+            name: "schema-replica-commits",
+            family: "schema",
+            mode: "schema-replica-commits",
+            bound: 0,
+            seed: None,
+            failure: "an instance fails only for a change it cannot apply",
+        },
+        Run {
+            name: "schema-stale-plan",
+            family: "schema",
+            mode: "schema-stale-plan",
+            bound: 0,
+            seed: None,
+            failure: "a query answers in the schema its instance serves",
+        },
+        Run {
+            name: "schema-no-conform",
+            family: "schema",
+            mode: "schema-no-conform",
+            bound: 0,
+            seed: None,
+            failure: "a replica never serves rows misaligned with its schema",
+        },
+        Run {
+            name: "schema-takeover-trusts-checkpoint",
+            family: "schema",
+            mode: "schema-takeover-trusts-checkpoint",
+            bound: 0,
+            seed: None,
+            failure: "a copy's schema never narrows below its data",
+        },
+        Run {
+            name: "schema-no-adopt",
+            family: "schema",
+            mode: "schema-no-adopt",
+            bound: 0,
+            seed: None,
+            failure: "a replica that followed the log serves the committed schema",
+        },
+        Run {
             name: "source-positions",
             family: "source-positions",
             mode: "source",
@@ -161,6 +568,30 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "I10 source append prefix exactly once",
+        },
+        Run {
+            name: "source-positions-idle",
+            family: "source-positions",
+            mode: "source-idle",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "source-idle-ack-applied",
+            family: "source-positions",
+            mode: "source-idle-ack-applied",
+            bound: 3,
+            seed: None,
+            failure: "I2 source acknowledgement covered",
+        },
+        Run {
+            name: "source-idle-reconnect-applied",
+            family: "source-positions",
+            mode: "source-idle-reconnect-applied",
+            bound: 3,
+            seed: None,
+            failure: "I2 source acknowledgement covered",
         },
         Run {
             name: "object-names",
@@ -289,6 +720,177 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "healthy holder keeps its lease",
+        },
+        Run {
+            name: "standby-handoff",
+            family: "standby",
+            mode: "standby-handoff",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-handoff-three",
+            family: "standby",
+            mode: "standby-handoff-three",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-handoff-release-first",
+            family: "standby",
+            mode: "standby-handoff-release-first",
+            bound: 0,
+            seed: None,
+            failure: "no data write below the head's generation",
+        },
+        Run {
+            name: "standby-handoff-unnamed",
+            family: "standby",
+            mode: "standby-handoff-unnamed",
+            bound: 0,
+            seed: None,
+            failure: "a handed-over lease is taken without a lapse",
+        },
+        Run {
+            name: "standby-retake",
+            family: "standby",
+            mode: "standby-retake",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-retake-split-generations",
+            family: "standby",
+            mode: "standby-retake-split",
+            bound: 0,
+            seed: None,
+            failure: "a head takeover carries its lease's generation",
+        },
+        Run {
+            name: "standby-reads",
+            family: "standby",
+            mode: "standby-reads",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-response-time",
+            family: "standby",
+            mode: "standby-reads-response-time",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-no-gate",
+            family: "standby",
+            mode: "standby-reads-no-gate",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-from-written",
+            family: "standby",
+            mode: "standby-reads-from-written",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-clock-rate",
+            family: "standby",
+            mode: "standby-reads-clock-rate",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-reclaim",
+            family: "standby",
+            mode: "standby-reads-reclaim",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-reclaim-missing-as-empty",
+            family: "standby",
+            mode: "standby-reads-reclaim-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: "rows or an error",
+        },
+        Run {
+            name: "standby-reads-boot-clock",
+            family: "standby",
+            mode: "standby-reads-boot-clock",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-boot-clock-suspend-monotonic",
+            family: "standby",
+            mode: "standby-reads-boot-clock-suspend-monotonic",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-boot-clock-no-rate-margin",
+            family: "standby",
+            mode: "standby-reads-boot-clock-no-rate-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-boot-clock-short-rate-margin",
+            family: "standby",
+            mode: "standby-reads-boot-clock-short-rate-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-partition",
+            family: "standby",
+            mode: "standby-partition",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-partition-no-self-fence",
+            family: "standby",
+            mode: "standby-partition-no-self-fence",
+            bound: 0,
+            seed: None,
+            failure: "new lease holder not blocked from the source consumer",
+        },
+        // The same graph as `standby-partition-no-self-fence`, declared as the
+        // current code: a cut-off writer releases the consumer only on
+        // reaching the location again (#16757).
+        Run {
+            name: "standby-partition-current",
+            family: "standby",
+            mode: "standby-partition-no-self-fence",
+            bound: 0,
+            seed: None,
+            failure: "new lease holder not blocked from the source consumer",
+        },
+        Run {
+            name: "standby-demoted-keeps-buffer",
+            family: "standby",
+            mode: "standby-demoted-keeps-buffer",
+            bound: 0,
+            seed: None,
+            failure: "every instance reads a source prefix, with no row twice",
         },
         Run {
             name: "commits-restart-turnover",
@@ -537,6 +1139,62 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "a query within the retention never fails",
+        },
+        Run {
+            name: "retention-deadline",
+            family: "retention",
+            mode: "retention-deadline",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "retention-deadline-no-margin",
+            family: "retention",
+            mode: "retention-deadline-no-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-from-start",
+            family: "retention",
+            mode: "retention-deadline-from-start",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-response-time",
+            family: "retention",
+            mode: "retention-deadline-response-time",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-ignores-deadline",
+            family: "retention",
+            mode: "retention-deadline-ignores-deadline",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-missing-as-empty",
+            family: "retention",
+            mode: "retention-deadline-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: "rows or an error",
+        },
+        Run {
+            name: "retention-deadline-all-present",
+            family: "retention",
+            mode: "retention-deadline-all-present",
+            bound: 0,
+            seed: None,
+            failure: "a replica read never finds a deleted object",
         },
         Run {
             name: "naming",
@@ -1067,6 +1725,38 @@ pub fn runs() -> Vec<Run> {
             failure: "I8 visible replay equality",
         },
         Run {
+            name: "transactions-txn-no-fence-check-0-exhaust",
+            family: "transactions",
+            mode: "resolution-txn-no-fence-check",
+            bound: 0,
+            seed: None,
+            failure: "a prepared participant keeps its transaction's records",
+        },
+        Run {
+            name: "transactions-txn-no-prepared-check-1-exhaust",
+            family: "transactions",
+            mode: "resolution-txn-no-prepared-check",
+            bound: 1,
+            seed: None,
+            failure: "a prepared participant keeps its transaction's records",
+        },
+        Run {
+            name: "transactions-txn-no-intent-check-1-exhaust",
+            family: "transactions",
+            mode: "resolution-txn-no-intent-check",
+            bound: 1,
+            seed: None,
+            failure: "the coordinator reports the transaction's decision",
+        },
+        Run {
+            name: "transactions-txn-no-coordinator-wait-0-exhaust",
+            family: "transactions",
+            mode: "resolution-txn-no-coordinator-wait",
+            bound: 0,
+            seed: None,
+            failure: "a prepared participant keeps its transaction's records",
+        },
+        Run {
             name: "transactions-txn-no-roots-0-exhaust",
             family: "transactions",
             mode: "resolution-txn-no-roots",
@@ -1075,10 +1765,10 @@ pub fn runs() -> Vec<Run> {
             failure: "I4 Prepare and visible objects survive",
         },
         Run {
-            name: "window-storage-6-exhaust",
+            name: "window-storage-7-exhaust",
             family: "window",
             mode: "storage",
-            bound: 6,
+            bound: 7,
             seed: None,
             failure: "",
         },
@@ -1137,6 +1827,14 @@ pub fn runs() -> Vec<Run> {
             bound: 5,
             seed: None,
             failure: "I8 recovery replay equality including payload bytes",
+        },
+        Run {
+            name: "window-storage-gc-early-5-exhaust",
+            family: "window",
+            mode: "storage-gc-early",
+            bound: 5,
+            seed: None,
+            failure: "I7 query within retention reads its snapshot",
         },
         Run {
             name: "window-storage-no-final-5-exhaust",
@@ -2307,7 +3005,347 @@ fn additional_runs() -> Vec<Run> {
             failure: "",
         });
     }
+    // Data files uploaded before the commit that names them.
+    for (name, mode, bound, failure) in [
+        ("data-files", "data-files", 2, ""),
+        ("data-files-3", "data-files", 3, ""),
+        (
+            "data-files-no-upload-before-commit",
+            "data-files-no-upload-before-commit",
+            2,
+            "committed files exist",
+        ),
+        (
+            "data-files-no-committed-read",
+            "data-files-no-committed-read",
+            2,
+            "reader sees only committed files",
+        ),
+        (
+            "data-files-no-resolve-by-head",
+            "data-files-no-resolve-by-head",
+            2,
+            "unknown outcome resolves all-or-nothing",
+        ),
+        ("data-files-intent", "data-files-intent", 2, ""),
+        (
+            "data-files-intent-sweep-ignores-intent",
+            "data-files-intent-sweep-ignores-intent",
+            2,
+            "committed files exist",
+        ),
+        (
+            "data-files-intent-adopt-by-listing",
+            "data-files-intent-adopt-by-listing",
+            2,
+            "aborted or abandoned upload never visible to a reader",
+        ),
+        // Per-file retirement of committed data files and reader protection.
+        ("data-files-retire", "data-files-intent-retire", 2, ""),
+        ("data-files-retire-3", "data-files-intent-retire", 3, ""),
+        // The clock, the retention T and a reader on another instance.
+        (
+            "data-files-retire-remote",
+            "data-files-intent-retire-remote",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-remote-3",
+            "data-files-intent-retire-remote",
+            3,
+            "",
+        ),
+        (
+            "data-files-retire-whole-snapshot",
+            "data-files-intent-retire-whole-snapshot",
+            2,
+            "local scan within T finds every file",
+        ),
+        (
+            "data-files-retire-3-retires-carried",
+            "data-files-intent-retire-retires-carried",
+            3,
+            "carried or shared file never deleted while live",
+        ),
+        (
+            "data-files-retire-local-ignores-retention",
+            "data-files-intent-retire-local-ignores-retention",
+            2,
+            "local scan within T finds every file",
+        ),
+        (
+            "data-files-retire-remote-ignores-retention",
+            "data-files-intent-retire-remote-ignores-retention",
+            2,
+            "remote reader within T - S finds every file",
+        ),
+        (
+            "data-files-retire-forget-early",
+            "data-files-intent-retire-forget-early",
+            2,
+            "forgotten file leaves nothing behind",
+        ),
+        (
+            "data-files-retire-ignores-restore-hold",
+            "data-files-intent-retire-ignores-restore-hold",
+            2,
+            "restore point copies every file",
+        ),
+        (
+            "data-files-retire-sweep-uncommitted",
+            "data-files-intent-retire-sweep-uncommitted",
+            2,
+            "committed files exist",
+        ),
+        // The lease holder's orphan sweep modelled in full: a `RetireFiles`
+        // commit, then the retirement sweep's timer, delete and forget.
+        (
+            "data-files-retire-lean-orphan-commits",
+            "data-files-intent-retire-lean-orphan-commits",
+            2,
+            "",
+        ),
+        // A writer another instance's takeover fenced, unaware of it, deletes
+        // what its own stale view does not name instead of retiring it by a
+        // commit the lease generation would refuse.
+        (
+            "data-files-retire-orphan-deletes-directly",
+            "data-files-intent-retire-orphan-deletes-directly",
+            2,
+            "committed files exist",
+        ),
+        (
+            "data-files-retire-prepared",
+            "data-files-intent-retire-prepared",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-prepared-lean-3",
+            "data-files-intent-retire-prepared-lean",
+            3,
+            "",
+        ),
+        (
+            "data-files-retire-prepared-orphan-ignores-reservation",
+            "data-files-intent-retire-prepared-orphan-ignores-reservation",
+            2,
+            "committed files exist",
+        ),
+        // Not a control: the retirement sweep's reservation check is not
+        // needed for these properties (see the README).
+        (
+            "data-files-retire-prepared-lean-3-retire-ignores-reservation",
+            "data-files-intent-retire-prepared-lean-retire-ignores-reservation",
+            3,
+            "",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "data-files",
+            mode,
+            bound,
+            seed: None,
+            failure,
+        });
+    }
+    // Datasets that share a change source's consumer, leased as one unit.
+    for (name, failure) in [
+        ("write-units", ""),
+        (
+            "write-units-per-dataset",
+            "the slot never stalls on a change its consumer cannot apply",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "write-units",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
+    // Instances that may disagree on a write unit's members.
+    for (name, failure) in [
+        ("write-units-grouping", ""),
+        (
+            "write-units-grouping-groups-unopened",
+            "every dataset that opens is written once the leases settle",
+        ),
+        (
+            "write-units-grouping-no-own-lease",
+            "at most one instance has data writes open on each dataset",
+        ),
+        (
+            "write-units-grouping-partial-own-lease",
+            "every dataset that opens is written once the leases settle",
+        ),
+        ("write-units-grouping-declined", ""),
+        (
+            "write-units-grouping-declined-no-own-lease",
+            "a dataset operated on alone has no data writes open elsewhere",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "write-units-grouping",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
+    // Persisted lookup-index runs, named for the data files they cover.
+    for (name, failure) in [
+        ("index-runs", ""),
+        (
+            "index-runs-delete-while-live",
+            "registered run's file exists",
+        ),
+        ("index-runs-skip-retired", "registered run's file exists"),
+        (
+            "index-runs-persist-forgotten",
+            "registered run's file exists",
+        ),
+        (
+            "index-runs-manifest-not-readable",
+            "registered run's file exists",
+        ),
+        (
+            "index-runs-in-flight-unseen",
+            "registered run's file exists",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "index-runs",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
     runs
+}
+
+/// Appends one JSON line to the file named by `TRACE_JSON`, if set: the
+/// action sequences that trace replay maps onto real storage code.
+fn trace_json(line: &str) {
+    use std::io::Write as _;
+    let Ok(path) = std::env::var("TRACE_JSON") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn json_string(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_actions<A: std::fmt::Debug>(actions: &[A]) -> String {
+    let items: Vec<String> = actions
+        .iter()
+        .map(|action| json_string(&format!("{action:?}")))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Seeded random walks over `model` (`WALK=<seed>:<count>:<max_steps>`), each
+/// written as a JSON line with the properties that failed along it, if any.
+fn walk<M>(model: &M, run: &Run, spec: &str) -> bool
+where
+    M: Model,
+    M::State: Clone + std::fmt::Debug,
+    M::Action: Clone + PartialEq + std::fmt::Debug,
+{
+    let mut parts = spec.split(':').map(|part| part.parse::<u64>().unwrap_or(0));
+    let seed = parts.next().unwrap_or(1).max(1);
+    let count = parts.next().unwrap_or(100);
+    let max_steps = parts.next().unwrap_or(50);
+    let mut rng = seed;
+    let mut next = move |bound: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        usize::try_from(rng % (bound as u64).max(1)).unwrap_or(0)
+    };
+    let properties = model.properties();
+    let initials = model.init_states();
+    let mut good = true;
+    for walk_index in 0..count {
+        let initial_index = next(initials.len());
+        let mut state = initials[initial_index].clone();
+        let mut actions = Vec::new();
+        let mut failed: Vec<&str> = Vec::new();
+        for _ in 0..max_steps {
+            // A model may list an action its `next_state` then refuses (the
+            // standby model lists every action of every instance), so the walk
+            // picks among the transitions that step, and ends only where none
+            // does, rather than at the first refused pick.
+            let mut listed = vec![];
+            model.actions(&state, &mut listed);
+            let mut enabled: Vec<(M::Action, M::State)> = listed
+                .into_iter()
+                .filter_map(|action| {
+                    let after = model.next_state(&state, action.clone())?;
+                    Some((action, after))
+                })
+                .collect();
+            if enabled.is_empty() {
+                break;
+            }
+            let (action, after) = enabled.swap_remove(next(enabled.len()));
+            state = after;
+            actions.push(action);
+            for p in &properties {
+                if p.expectation == Expectation::Always
+                    && !(p.condition)(model, &state)
+                    && !failed.contains(&p.name)
+                {
+                    failed.push(p.name);
+                }
+            }
+        }
+        good &= failed.is_empty() || !run.failure.is_empty();
+        let failed: Vec<String> = failed.iter().map(|name| json_string(name)).collect();
+        trace_json(&format!(
+            "{{\"kind\":\"walk\",\"run\":{},\"family\":{},\"mode\":{},\"seed\":{seed},\"walk\":{walk_index},\"initial_index\":{initial_index},\"failed\":[{}],\"actions\":{}}}",
+            json_string(run.name),
+            json_string(run.family),
+            json_string(run.mode),
+            failed.join(","),
+            json_actions(&actions)
+        ));
+    }
+    println!(
+        "WALKS {} seed={seed} count={count} max_steps={max_steps} good={good}",
+        run.name
+    );
+    good
 }
 
 fn replay<M: Model>(model: &M, initial: &M::State, actions: &[M::Action]) -> Option<M::State>
@@ -2400,25 +3438,21 @@ where
         }
     }
 }
-fn check<M>(model: M, run: Run) -> bool
-where
-    M: Model + Send + Sync + 'static,
-    M::State: Clone + std::fmt::Debug + Send + Sync + std::hash::Hash + PartialEq,
-    M::Action: Clone + PartialEq + std::fmt::Debug + Send + Sync,
-{
-    check_with_symmetry(model, run, None)
-}
 type Representative<S> = fn(&S) -> S;
 fn check_with_symmetry<M>(
     model: M,
     run: Run,
     representative: Option<Representative<M::State>>,
-) -> bool
+    explore: Option<&str>,
+) -> Result<bool, String>
 where
-    M: Model + Send + Sync + 'static,
+    M: Model + Clone + Send + Sync + 'static,
     M::State: Clone + std::fmt::Debug + Send + Sync + std::hash::Hash + PartialEq,
     M::Action: Clone + PartialEq + std::fmt::Debug + Send + Sync,
 {
+    if let Ok(spec) = std::env::var("WALK") {
+        return Ok(walk(&model, &run, &spec));
+    }
     println!("START {}", run.name);
     let _simulating = Simulating::start(run.seed.is_some());
     let start = Instant::now();
@@ -2426,12 +3460,22 @@ where
     // broker closure as evidence that the search exhausted its graph.
     let (finished, watch) = std::sync::mpsc::channel::<()>();
     let name = run.name;
+    // Retirement composes local scans and restore points with the retention clock.
+    // Keep the complete graph's bounds while allowing its extra interleavings.
+    let timeout = if run.family == "data-files" && run.mode.contains("retire") {
+        std::time::Duration::from_mins(30)
+    } else {
+        std::time::Duration::from_mins(9)
+    };
     let watchdog = std::thread::spawn(move || {
         if matches!(
-            watch.recv_timeout(std::time::Duration::from_mins(9)),
+            watch.recv_timeout(timeout),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
-            eprintln!("INCOMPLETE {name}: checker exceeded 540 seconds");
+            eprintln!(
+                "INCOMPLETE {name}: checker exceeded {} seconds",
+                timeout.as_secs()
+            );
             std::process::exit(1);
         }
     });
@@ -2456,15 +3500,12 @@ where
     } else {
         stateright::HasDiscoveries::AllOf(targets)
     };
-    let builder = model
-        .checker()
-        .threads(
-            std::env::var("MODEL_THREADS")
-                .ok()
-                .and_then(|t| t.parse().ok())
-                .unwrap_or(DEFAULT_THREADS),
-        )
-        .finish_when(finish);
+    let threads = std::env::var("MODEL_THREADS")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(DEFAULT_THREADS);
+    let explorer_model = explore.map(|_| model.clone());
+    let builder = model.checker().threads(threads).finish_when(finish);
     let builder = if let Some(f) = representative {
         builder.symmetry_fn(f)
     } else {
@@ -2479,6 +3520,7 @@ where
                 .join(),
             &run,
             start,
+            explore,
         )
     } else if run.failure.is_empty()
         || run.family == "dataset-lifecycle"
@@ -2487,16 +3529,32 @@ where
         || run.family == "read-delivery"
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
+        || run.family == "mem-tier"
         || run.family.ends_with("-progress")
         || run.mode.contains("symmetry")
     {
-        output(&builder.spawn_dfs().join(), &run, start)
+        output(&builder.spawn_dfs().join(), &run, start, explore)
     } else {
-        output(&builder.spawn_bfs().join(), &run, start)
+        output(&builder.spawn_bfs().join(), &run, start, explore)
     };
     drop(finished);
     let joined = watchdog.join().is_ok();
-    result && joined
+    if let (Some(address), Some(model)) = (explore, explorer_model) {
+        // The check can run for minutes after `serve` first tried the address,
+        // so try it again just before serving. Stateright binds the address
+        // itself and panics if that fails; this leaves only the instant between
+        // the two binds for another process to take it.
+        if let Err(error) = std::net::TcpListener::bind(address) {
+            return Err(format!("Cannot serve the Explorer on {address}: {error}"));
+        }
+        println!(
+            "EXPLORER {} ({}) serving http://{address}/ (Ctrl-C to stop)",
+            run.name,
+            run.kind().name()
+        );
+        model.checker().threads(threads).serve(address);
+    }
+    Ok(result && joined)
 }
 /// Whether a run must reach the `sometimes` property `name`.
 fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
@@ -2578,10 +3636,14 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
     // including the lost GC commit, the stale delete and the root rebuild.
     let remote_retention_required = run.family == "retention"
         && run.failure.is_empty()
-        && (run.mode.contains("remote-gc") || run.mode.contains("checkpoint"))
+        && (run.mode.contains("remote-gc")
+            || run.mode.contains("checkpoint")
+            || run.mode.contains("deadline"))
         && *expectation == Expectation::Sometimes;
-    let standby_required = matches!(run.family, "standby" | "object-names" | "reads")
-        && run.failure.is_empty()
+    let standby_required = matches!(
+        run.family,
+        "standby" | "object-names" | "reads" | "data-files"
+    ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
     let promotion_required = run.family == "cold-promotion"
         && run.failure.is_empty()
@@ -2597,6 +3659,13 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
     let added_required = run.failure.is_empty()
         && run.seed.is_none()
         && match (run.family, name) {
+            (
+                "transactions",
+                "the coordinator removes the records"
+                | "another process removes the records after a takeover"
+                | "a decision object recreated after removal"
+                | "the coordinator aborts at its deadline and reports it",
+            ) => run.mode == "resolution-txn" && run.bound >= 1,
             (
                 "remote-maintenance",
                 "writer retries original stamps then commits" | "maintenance retries guards",
@@ -2654,7 +3723,38 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             "handoff drained before the new owner ingests" => run.mode.contains("handoff"),
             _ => false,
         };
-    intent_required
+    // The positive window graph must delete below the floor, collect while a
+    // reader of an older head is still within its retention, and collect again
+    // after the collector restarts.
+    let window_required = run.family == "window"
+        && run.failure.is_empty()
+        && run.seed.is_none()
+        && matches!(
+            name,
+            "batches and a checkpoint collected"
+                | "collection deletes while a reader of an older head is within retention"
+                | "expired reader of an older head finds an object collected"
+                | "collector restarted after losing a stamp collects"
+        );
+    window_required
+        || (run.family == "mem-tier"
+            && run.failure.is_empty()
+            && matches!(
+                name,
+                "flush between checkpoint stage and end"
+                    | "crash between checkpoint stage and publish"
+                    | "bake prunes then reinsert checkpoints"
+                    | "bake tag raised to the pruned-delete floor"
+                    | "seal shadow recovered"
+                    | "full rewrite committed"
+                    | "full rewrite interleaves apply"
+                    | "full rewrite retains later protected snapshot"
+            ))
+        || (run.family == "mem-tier"
+            && run.failure.is_empty()
+            && run.mode.contains("deep")
+            && matches!(name, "second crash" | "second full rewrite committed"))
+        || intent_required
         || added_required
         || standby_required
         || remote_retention_required
@@ -2667,13 +3767,19 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         || run.seed.is_none()
             && match run.name {
                 "dataset-lifecycle"
+                | "definitions"
+                | "schema"
                 | "source-positions"
+                | "source-positions-idle"
                 | "retention"
                 | "replicas"
                 | "replicas-readers"
                 | "replicas-readers-source-404-only"
                 | "replicas-orphan-head-age"
                 | "unknown-action-refusal" => *expectation == Expectation::Sometimes,
+                "definitions-unrecorded" => {
+                    name == "the other Spicepod's instance is refused the copy"
+                }
                 "commits-retry-expiry" => name == "unresolved past evidence horizon",
                 "replicas-eu-orphan-no-source-check" => {
                     name == "writer commits an upload the replica already deleted"
@@ -2685,7 +3791,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 _ => false,
             }
 }
-fn output<M: Model, C: Checker<M>>(c: &C, run: &Run, start: Instant) -> bool
+fn output<M: Model, C: Checker<M>>(c: &C, run: &Run, start: Instant, explore: Option<&str>) -> bool
 where
     M::State: Clone + PartialEq + std::fmt::Debug,
     M::Action: Clone + PartialEq + std::fmt::Debug,
@@ -2764,6 +3870,26 @@ where
                 "MINIMIZED enabled={valid} steps={} {action:?}",
                 action.len()
             );
+            if let Some(address) = explore
+                && let Some(path) =
+                    stateright::Path::from_actions(c.model(), initial.clone(), &action)
+            {
+                println!(
+                    "EXPLORE {status} {} http://{address}/#/steps/{}",
+                    p.name,
+                    path.encode(c.model())
+                );
+            }
+            trace_json(&format!(
+                "{{\"kind\":\"witness\",\"run\":{},\"family\":{},\"mode\":{},\"property\":{},\"status\":{},\"valid\":{valid},\"initial_index\":{},\"actions\":{}}}",
+                json_string(run.name),
+                json_string(run.family),
+                json_string(run.mode),
+                json_string(p.name),
+                json_string(status),
+                initial_index.map_or_else(|| "null".to_string(), |i| i.to_string()),
+                json_actions(&action)
+            ));
             if (run.family.ends_with("-progress")
                 || run.family == "read-programs"
                 || run.family == "read-delivery"
@@ -2771,6 +3897,7 @@ where
                 || run.family == "position-deletes"
                 || run.family == "cold-promotion"
                 || run.family == "seq-order"
+                || run.family == "mem-tier"
                 || run.family == "lifecycle-composed"
                 || run.family == "state-rules"
                 || run.name.starts_with("dataset-lifecycle")
@@ -2779,6 +3906,7 @@ where
                 || run.family == "standby"
                 || run.family == "object-names"
                 || run.family == "reads"
+                || run.family == "data-files"
                 || run.family == "intent-roll-forward"
                 || run.family == "replicas"
                 || run.mode.contains("restart")
@@ -2796,8 +3924,9 @@ where
     }
     good &= expected_found;
     println!(
-        "RESULT {} expected={} matched={good} seconds={:.3}",
+        "RESULT {} kind={} expected={} matched={good} seconds={:.3}",
         run.name,
+        run.kind().name(),
         if run.failure.is_empty() {
             "holds"
         } else {
@@ -2812,35 +3941,89 @@ where
 /// # Errors
 /// Returns an error for an unknown run, missing control opt-in, or an unexpected result.
 pub fn run(name: &str) -> Result<(), String> {
+    run_checks(name, None)
+}
+
+/// Check a named configuration as [`run`] does, print a Stateright Explorer
+/// link for each counterexample and witness it finds, then serve the Explorer
+/// on `address` until the process is stopped. Controls do not need
+/// `EXHAUST=1`: their counterexample is usually what is worth showing.
+///
+/// # Errors
+/// Returns an error for an unknown run or an address that cannot be bound.
+pub fn serve(name: &str, address: &str) -> Result<(), String> {
+    // The Explorer panics on a bind failure; check the address first so a busy
+    // port is an error rather than a panic after the check has run.
+    drop(
+        std::net::TcpListener::bind(address)
+            .map_err(|e| format!("Cannot serve the Explorer on {address}: {e}"))?,
+    );
+    run_checks(name, Some(address))
+}
+
+fn run_checks(name: &str, explore: Option<&str>) -> Result<(), String> {
     let r = runs()
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| format!("Unknown run {name}; use list"))?;
-    if (r.mode.contains("-no-") || !r.failure.is_empty())
+    if explore.is_none()
+        && r.kind() != Kind::Holds
         && std::env::var("EXHAUST").as_deref() != Ok("1")
     {
         return Err("Controls require EXHAUST=1".into());
     }
-    let good = match r.family {
-        "remote-maintenance" => check(
+    let mut checker = CheckRun {
+        explore,
+        serve_error: None,
+    };
+    let good = dispatch(r, &mut checker).unwrap_or(false);
+    if let Some(error) = checker.serve_error {
+        return Err(error);
+    }
+    if good {
+        Ok(())
+    } else {
+        Err(format!("Unexpected outcome for {name}"))
+    }
+}
+
+/// Builds the model a run names and hands it to `visitor`; `None` for a run
+/// of an unknown family.
+fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
+    Some(match r.family {
+        "remote-maintenance" => v.visit(
             dataset_lifecycle::remote_maintenance::Protocol::new(r.mode, r.bound),
             r,
+            None,
         ),
-        "position-deletes" => check(position_deletes::Protocol::new(r.mode), r),
-        "lifecycle-composed" => check(
+        "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
+        "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
             r,
+            None,
         ),
-        "dataset-lifecycle" => check(dataset_lifecycle::Protocol::new(r.mode, r.bound), r),
-        "source-positions" => check(source_positions::Protocol::new(r.mode, r.bound), r),
-        "standby" => check(standby::Protocol::new(r.mode), r),
-        "object-names" => check(object_names::Protocol::new(r.mode, r.bound), r),
-        "reads" => check(reads::Protocol::new(r.mode, r.bound), r),
-        "action-compatibility" => check(action_compatibility::Protocol::new(r.mode), r),
-        "retention" => check(retention::Protocol::new(r.mode), r),
-        "replicas" => check(replicas::Protocol::new(r.mode), r),
-        "commits" => check(commits::Protocol::new(r.mode, r.bound), r),
-        "transactions" => check_with_symmetry(
+        "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
+        "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
+        "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
+        "standby" if r.mode.contains("reads") => {
+            v.visit(standby::reads::Protocol::new(r.mode), r, None)
+        }
+        "schema" => v.visit(schema::Protocol::new(r.mode), r, None),
+        "standby" => v.visit(standby::Protocol::new(r.mode), r, None),
+        "write-units" => v.visit(write_units::Protocol::new(r.mode), r, None),
+        "write-units-grouping" => v.visit(write_units::grouping::Protocol::new(r.mode), r, None),
+        "object-names" => v.visit(object_names::Protocol::new(r.mode, r.bound), r, None),
+        "reads" => v.visit(reads::Protocol::new(r.mode, r.bound), r, None),
+        "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
+        "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
+        "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
+        "retention" if r.mode.contains("deadline") => {
+            v.visit(retention::deadline::Protocol::new(r.mode), r, None)
+        }
+        "retention" => v.visit(retention::Protocol::new(r.mode), r, None),
+        "replicas" => v.visit(replicas::Protocol::new(r.mode), r, None),
+        "commits" => v.visit(commits::Protocol::new(r.mode, r.bound), r, None),
+        "transactions" => v.visit(
             transactions::Protocol::new(r.mode, r.bound),
             r,
             r.mode
@@ -2848,20 +4031,27 @@ pub fn run(name: &str) -> Result<(), String> {
                 .then_some(transactions::Protocol::representative),
         ),
         "intent-roll-forward" if r.mode.contains("partitioned") => {
-            check(intent_partitioned::Protocol::new(r.mode, r.bound), r)
+            v.visit(intent_partitioned::Protocol::new(r.mode, r.bound), r, None)
         }
-        "intent-roll-forward" => check(intent_roll_forward::Protocol::new(r.mode, r.bound), r),
-        "window" => check(window::Protocol::new(r.mode, r.bound), r),
-        "floors" => check(floors::Protocol::new(r.mode, r.bound), r),
-        "concurrent" => check(concurrent::Protocol::new(r.mode, r.bound), r),
-        "state-rules" => check(state_rules::Protocol::new(r.mode, r.bound), r),
-        "seq-order" => check(seq_order::Protocol::new(r.mode, r.bound), r),
-        "predicate-progress" => check(read_programs::PredicateProgress::new(r.bound), r),
-        "cold-promotion" => check(dataset_lifecycle::promotion::Protocol::new(r.mode), r),
-        "read-delivery" => check(read_programs::delivery::Protocol::new(r.mode, r.bound), r),
+        "intent-roll-forward" => {
+            v.visit(intent_roll_forward::Protocol::new(r.mode, r.bound), r, None)
+        }
+        "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
+        "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "concurrent" => v.visit(concurrent::Protocol::new(r.mode, r.bound), r, None),
+        "state-rules" => v.visit(state_rules::Protocol::new(r.mode, r.bound), r, None),
+        "mem-tier" => v.visit(mem_tier::Protocol::new(r.mode, r.bound), r, None),
+        "seq-order" => v.visit(seq_order::Protocol::new(r.mode, r.bound), r, None),
+        "predicate-progress" => v.visit(read_programs::PredicateProgress::new(r.bound), r, None),
+        "cold-promotion" => v.visit(dataset_lifecycle::promotion::Protocol::new(r.mode), r, None),
+        "read-delivery" => v.visit(
+            read_programs::delivery::Protocol::new(r.mode, r.bound),
+            r,
+            None,
+        ),
         "read-programs" => {
             let model = read_programs::Protocol::new(r.mode, r.bound);
-            let good = check(model.clone(), r);
+            let good = v.visit(model.clone(), r, None);
             println!("COMMIT_COST_PROFILES {} {:?}", r.name, model.profiles());
             println!(
                 "MODEL_COUNTS {} max_winners={} max_rows_evaluated={}",
@@ -2871,13 +4061,152 @@ pub fn run(name: &str) -> Result<(), String> {
             );
             good
         }
-        _ => false,
-    };
-    if good {
-        Ok(())
-    } else {
-        Err(format!("Unexpected outcome for {name}"))
+        _ => return None,
+    })
+}
+
+/// What to do with a run's model: check it, serve it, or (in tests) render it.
+trait Visitor {
+    fn visit<M>(
+        &mut self,
+        model: M,
+        run: Run,
+        representative: Option<Representative<M::State>>,
+    ) -> bool
+    where
+        M: Model + Clone + Send + Sync + 'static,
+        M::State: Clone + std::fmt::Debug + Send + Sync + std::hash::Hash + PartialEq,
+        M::Action: Clone + PartialEq + std::fmt::Debug + Send + Sync;
+}
+
+/// Checks a run, then serves it in the Explorer when `explore` names an address.
+struct CheckRun<'a> {
+    explore: Option<&'a str>,
+    /// Why serving the Explorer failed after the check, if it did.
+    serve_error: Option<String>,
+}
+impl Visitor for CheckRun<'_> {
+    fn visit<M>(
+        &mut self,
+        model: M,
+        run: Run,
+        representative: Option<Representative<M::State>>,
+    ) -> bool
+    where
+        M: Model + Clone + Send + Sync + 'static,
+        M::State: Clone + std::fmt::Debug + Send + Sync + std::hash::Hash + PartialEq,
+        M::Action: Clone + PartialEq + std::fmt::Debug + Send + Sync,
+    {
+        check_with_symmetry(model, run, representative, self.explore).unwrap_or_else(|error| {
+            self.serve_error = Some(error);
+            false
+        })
     }
+}
+
+/// The head the window run named `run` leaves after `actions`: each listed batch's
+/// end (commit numbers count from 1) and each inline record's symbolic size.
+/// `None` for an unknown run, a run of another family, or an action the run does
+/// not enable at that point.
+#[must_use]
+pub fn window_outcome_after(run: &str, actions: &[String]) -> Option<WindowOutcome> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.family == "window")?;
+    window::outcome_after(run.mode, run.bound, actions)
+}
+pub use window::Outcome as WindowOutcome;
+
+pub use mem_tier::{CatalogView as MemTierCatalogView, Step as MemTierStep};
+
+/// Per-action live rows, durable action lists and crash/recover/replay rows.
+/// Returns `None` for an unknown family/run or a disabled/unknown action.
+#[must_use]
+pub fn mem_tier_steps(run: &str, actions: &[String]) -> Option<Vec<MemTierStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.family == "mem-tier")?;
+    mem_tier::steps(run.mode, run.bound, actions)
+}
+
+/// The `schema` family, for a replay of its traces through the real code
+/// (`crates/cayenne/tests/object_native_schema_replay_test.rs`).
+pub use schema::{
+    Action as SchemaAction, Copy as SchemaCopy, INCOMPATIBLE as SCHEMA_INCOMPATIBLE,
+    INSTANCES as SCHEMA_INSTANCES, Instance as SchemaInstance, Protocol as SchemaProtocol,
+    State as SchemaState, Status as SchemaStatus,
+};
+
+pub use transactions::Step as TransactionStep;
+
+/// What each action of a `transactions` trace from `run` does in the model:
+/// the record that lands or the delivery refused, the decision and every
+/// participant's log after it. `None` for an unknown run, a run of another
+/// family, or an action the run does not enable at that point.
+#[must_use]
+pub fn transaction_steps(run: &str, actions: &[String]) -> Option<Vec<TransactionStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.family == "transactions")?;
+    transactions::steps(run.mode, run.bound, actions)
+}
+
+pub use data_files::{
+    CommitKind as DataFileCommitKind, File as DataFile, Key as DataFileKey, Op as DataFileOp,
+    Prepared as DataFilePrepared, Retired as DataFileRetired, Step as DataFileStep,
+};
+
+/// What each action of a `data-files` trace from `run` does in the model, for a
+/// replay through real storage. `None` for an unknown run, a run of another
+/// family, or an action the run does not enable at that point.
+///
+/// Each action maps to one real operation (see [`DataFileOp`]):
+/// `StartUpload(w)` sends writer `w`'s PUT of a fresh data file to its final
+/// key under the dataset prefix, and `FinishUpload(i)` lands the `i`-th PUT in
+/// flight (acknowledged to the writer only if it still knows the upload).
+/// `Commit(w)` sends the conditional head publication, on the head version the
+/// writer read and its lease generation, naming every file whose upload has
+/// returned; `Deliver(i)` has the store evaluate the `i`-th commit request in
+/// flight, and `Drop(i)` loses it. `Timeout(w)` loses the response, leaving an
+/// unknown outcome; `Retry(w)` resends the identical request; `Resolve(w)`
+/// reads the head and resolves the outcome (committed when the head names the
+/// files, aborted once the head moved past the request's base). `Takeover(w)`
+/// is the head commit that raises the lease generation; `Crash(w)` restarts the
+/// writer process. `Read` reads the head's committed file set; `Fetch` GETs the
+/// next file of it. `Sweep(i)` deletes the `i`-th stored file, which no
+/// committed head names and whose generation is fenced. The `retire` runs add
+/// records that remove files by name and retire them (`Compact`,
+/// `CompactCarry`, `Remove`, `Prepare` with `CommitTx`/`AbortTx`), the
+/// holder's sweep (`Plan`, `DeleteLand`, `DeleteFail`, `Forget`), a logical
+/// clock (`Tick`), local scan pins (`Unpin`), restore points and a reader on
+/// another instance (`RemoteConfirm`, `RemoteStart`, `RemoteFetch`). Each step
+/// also carries the head (version, lease, files), the store's files, and in
+/// the `retire` runs the retired set and the clock after the action, the state
+/// a replay checks after every operation.
+#[must_use]
+pub fn data_file_steps(run: &str, actions: &[String]) -> Option<Vec<DataFileStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.family == "data-files")?;
+    data_files::steps(run.mode, run.bound, actions)
+}
+
+pub use standby::{
+    CommitOutcome as StandbyCommitOutcome, Step as StandbyStep, StepKind as StandbyStepKind,
+};
+
+/// The steps of the `standby` run `run` through `actions`, as a trace prints
+/// them: what each action did (a lease acquired or advanced, a head taken over
+/// or refused, a commit accepted, rebased or fenced) and the lease generation,
+/// head generation and committed changes after it, for a replay to compare
+/// with the implementation. `None` for an unknown run or an action that is not
+/// enabled.
+#[must_use]
+pub fn standby_steps(run: &str, actions: &[String]) -> Option<Vec<StandbyStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.family == "standby")?;
+    standby::steps(run.mode, actions)
 }
 
 /// Problems with the model citations in design documents: a cited run that does
@@ -3027,4 +4356,230 @@ fn citations(block: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    use super::{Representative, Run, Visitor, dispatch, runs};
+    use stateright::{Model, Path};
+    use std::collections::BTreeSet;
+
+    /// Families that show text only; every other family draws its state.
+    const TEXT_ONLY: [&str; 7] = [
+        "action-compatibility",
+        "index-runs",
+        "position-deletes",
+        "predicate-progress",
+        "read-delivery",
+        "schema",
+        "state-rules",
+    ];
+
+    /// Walks each run's model along seeded random paths and renders every
+    /// step the way the Explorer does: every enabled action's label and
+    /// outcome text, and the drawing of the path so far.
+    #[derive(Default)]
+    struct Render {
+        families: BTreeSet<&'static str>,
+        drawn: BTreeSet<&'static str>,
+        steps: usize,
+    }
+    impl Visitor for Render {
+        fn visit<M>(&mut self, model: M, run: Run, _: Option<Representative<M::State>>) -> bool
+        where
+            M: Model + Clone + Send + Sync + 'static,
+            M::State: Clone + std::fmt::Debug + Send + Sync + std::hash::Hash + PartialEq,
+            M::Action: Clone + PartialEq + std::fmt::Debug + Send + Sync,
+        {
+            self.families.insert(run.family);
+            for seed in 1..=3_u64 {
+                let mut rng = seed;
+                let mut next = |bound: usize| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    usize::try_from(rng % u64::try_from(bound).unwrap_or(1)).unwrap_or(0)
+                };
+                let inits = model.init_states();
+                let init = inits[next(inits.len())].clone();
+                let mut state = init.clone();
+                let mut actions = vec![];
+                for _ in 0..30 {
+                    let mut candidates = vec![];
+                    model.actions(&state, &mut candidates);
+                    let enabled: Vec<M::Action> = candidates
+                        .into_iter()
+                        .filter(|a| {
+                            assert!(
+                                !model.format_action(a).is_empty(),
+                                "{}: empty label",
+                                run.name
+                            );
+                            model.next_state(&state, a.clone()).is_some()
+                        })
+                        .collect();
+                    if enabled.is_empty() {
+                        break;
+                    }
+                    for a in &enabled {
+                        let text = model.format_step(&state, a.clone());
+                        assert!(
+                            text.is_some_and(|t| !t.is_empty()),
+                            "{} seed {seed}: no step text for {a:?}",
+                            run.name
+                        );
+                    }
+                    let action = enabled[next(enabled.len())].clone();
+                    state = model
+                        .next_state(&state, action.clone())
+                        .expect("an enabled action has a successor");
+                    actions.push(action);
+                    let path = Path::from_actions(&model, init.clone(), &actions)
+                        .expect("the walk replays");
+                    if let Some(svg) = model.as_svg(path) {
+                        assert!(
+                            svg.starts_with("<svg ") && svg.ends_with("</svg>"),
+                            "{} seed {seed}: not an SVG document",
+                            run.name
+                        );
+                        assert_eq!(
+                            svg.matches("<text").count(),
+                            svg.matches("</text>").count(),
+                            "{} seed {seed}: unbalanced text elements",
+                            run.name
+                        );
+                        assert!(svg.contains("<rect"), "{}: draws nothing", run.name);
+                        self.drawn.insert(run.family);
+                    }
+                    self.steps += 1;
+                }
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn every_run_renders_in_the_explorer() {
+        let mut render = Render::default();
+        for run in runs() {
+            assert_eq!(dispatch(run, &mut render), Some(true), "{}", run.name);
+        }
+        let expected: BTreeSet<&str> = render
+            .families
+            .iter()
+            .copied()
+            .filter(|f| !TEXT_ONLY.contains(f))
+            .collect();
+        assert_eq!(render.drawn, expected);
+        assert_eq!(render.families.len(), 30, "{:?}", render.families);
+        assert!(
+            render.steps > 10_000,
+            "only {} steps rendered",
+            render.steps
+        );
+    }
+}
+
+#[cfg(test)]
+mod run_kind_tests {
+    use super::{
+        CURRENT_DEFECTS, Kind, REPLAYED_AGAINST_CODE, RULE_NOT_REQUIRED, STRONGER_PROPERTIES, runs,
+    };
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// Every quoted name after `marker` in `text`.
+    fn quoted_after<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
+        text.match_indices(marker)
+            .filter_map(|(at, _)| {
+                let rest = &text[at + marker.len()..];
+                rest.find('"').map(|end| &rest[..end])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn listed_runs_exist_and_match_their_expected_outcome() {
+        let all = runs();
+        let find = |name: &str| {
+            all.iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} is listed but is not a run"))
+        };
+        for name in RULE_NOT_REQUIRED {
+            assert!(find(name).failure.is_empty(), "{name} expects a failure");
+            assert_eq!(find(name).kind(), Kind::RuleNotRequired);
+        }
+        for name in STRONGER_PROPERTIES {
+            assert!(!find(name).failure.is_empty(), "{name} expects no failure");
+            assert_eq!(find(name).kind(), Kind::StrongerProperty);
+        }
+        for name in CURRENT_DEFECTS {
+            assert!(!find(name).failure.is_empty(), "{name} expects no failure");
+            assert_eq!(find(name).kind(), Kind::CurrentDefect);
+        }
+        for name in REPLAYED_AGAINST_CODE {
+            assert!(find(name).replayed());
+        }
+    }
+
+    /// A run whose mode names a removal (`-no-`, `-ignores-` or `-without-`) and
+    /// still holds must be classified, so a new one cannot pass as a plain
+    /// positive. Removals named otherwise are listed by hand.
+    #[test]
+    fn every_holding_safeguard_removal_is_rule_not_required() {
+        let unclassified: Vec<&str> = runs()
+            .iter()
+            .filter(|r| {
+                ["-no-", "-ignores-", "-without-"]
+                    .iter()
+                    .any(|marker| r.mode.contains(marker))
+                    && r.failure.is_empty()
+            })
+            .filter(|r| r.kind() != Kind::RuleNotRequired)
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(unclassified, Vec::<&str>::new());
+    }
+
+    /// The replayed list equals the runs the implementation's replay tests name:
+    /// a missing entry or a stale one fails.
+    #[test]
+    fn replayed_runs_are_the_runs_the_replay_tests_name() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates directory");
+        let mut named = BTreeSet::new();
+        for dir in ["cayenne/tests/traces", "object_store_occ/tests/traces"] {
+            let entries =
+                std::fs::read_dir(crates.join(dir)).unwrap_or_else(|e| panic!("{dir}: {e}"));
+            for entry in entries {
+                let path = entry.expect("trace directory entry").path();
+                if path.extension().is_some_and(|e| e == "jsonl") {
+                    let text = std::fs::read_to_string(&path).expect("trace file");
+                    named.extend(
+                        quoted_after(&text, "\"run\":\"")
+                            .into_iter()
+                            .map(String::from),
+                    );
+                }
+            }
+        }
+        let replay = std::fs::read_to_string(
+            crates.join("cayenne/src/provider/table/tests/mem_tier_model_replay.rs"),
+        )
+        .expect("mem-tier replay source");
+        for call in [
+            "mem_tier_steps(\"",
+            "transaction_steps(\"",
+            "window_head_after(\"",
+        ] {
+            named.extend(quoted_after(&replay, call).into_iter().map(String::from));
+        }
+        let listed: BTreeSet<String> = REPLAYED_AGAINST_CODE
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(listed, named);
+    }
 }
