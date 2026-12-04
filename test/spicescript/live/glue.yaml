@@ -1,0 +1,38 @@
+name: glue
+duration: 20s
+requires-env:
+  - AWS_GLUE_KEY
+  - AWS_GLUE_SECRET
+  - AWS_GLUE_SESSION_TOKEN
+description: >
+  `glue:` datasets over an Iceberg table and a Hive table of one AWS Glue
+  database answer a federated join between them. Needs the AWS_GLUE_KEY,
+  AWS_GLUE_SECRET and AWS_GLUE_SESSION_TOKEN of a role that reads the
+  `testdb` database in ap-northeast-2 and its storage.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: glue
+  datasets:
+    - from: glue:testdb.iceberg_table_001
+      name: iceberg
+      params: &glue
+        glue_region: ap-northeast-2
+        glue_key: ${secrets:AWS_GLUE_KEY}
+        glue_secret: ${secrets:AWS_GLUE_SECRET}
+        glue_session_token: ${secrets:AWS_GLUE_SESSION_TOKEN}
+    - from: glue:testdb.hive_table_001
+      name: hive
+      params: *glue
+
+steps:
+  - start: {}
+  - query: >
+      SELECT count(*) AS n FROM
+      (SELECT * FROM hive AS h JOIN iceberg AS i ON h.id = i.id LIMIT 10)
+    expect: { rows: [['10']] }
+  # Every column of both tables, decoded. TODO(before merge): the joined rows,
+  # from the tables' definitions.
+  - query: SELECT * FROM hive AS h JOIN iceberg AS i ON h.id = i.id LIMIT 10
+    expect: {}
