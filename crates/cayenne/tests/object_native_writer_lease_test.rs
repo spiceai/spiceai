@@ -2581,3 +2581,102 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
         "the two runs over a gone file are retired, the registered one unregistered, in one commit"
     );
 }
+
+/// A log writer that keeps what the subscriber formats.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Two live processes of one identity on a `file://` state location: the one
+/// that watches the other renew logs exactly one error, and it names the
+/// configured `runtime.state.location`, not the catalog's object key.
+#[tokio::test]
+async fn two_live_processes_of_one_identity_log_one_error_naming_the_state_location() {
+    const STATE_LOCATION: &str = "file:///var/lib/spice/state";
+    let logs = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open = |process: &'static str| {
+        let objects = Arc::clone(&objects);
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_units(
+                objects,
+                Path::from(crate::common::LOCATION_CATALOG),
+                &format!("{STATE_LOCATION}/cayenne/v1"),
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("a"),
+                        process: Some(process),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+                cayenne::metastore::object_native::WriteUnits::default(),
+            )
+            .await
+            .expect("open the object-native catalog")
+        }
+    };
+    let duplicates = || {
+        logs.text()
+            .lines()
+            .filter(|line| line.contains("Another running instance uses SPICE_INSTANCE_ID"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let first = open(unique_process()).await;
+    let second = open(unique_process()).await;
+    let deadline = Instant::now() + LEASE * 20;
+    while duplicates().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the second process never logged a duplicate identity: {}",
+            logs.text()
+        );
+        tokio::time::sleep(LEASE / 6).await;
+    }
+    // More renewals by both: still the one error.
+    tokio::time::sleep(LEASE * 5).await;
+    let errors = duplicates();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains(&format!("state location '{STATE_LOCATION}'")),
+        "{}",
+        errors[0]
+    );
+    assert!(
+        !errors[0].contains(crate::common::LOCATION_CATALOG),
+        "{}",
+        errors[0]
+    );
+    drop((first, second));
+}

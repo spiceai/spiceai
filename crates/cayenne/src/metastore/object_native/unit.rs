@@ -1429,6 +1429,7 @@ mod tests {
     mod instances {
         use super::super::super::{Access, Domain, LeaseSettings, NativeCatalogConfig, WriteUnits};
         use super::super::{HandoffRequest, Units, request_path};
+        use super::{Captured, capture_logs};
         use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
         use std::sync::Arc;
 
@@ -1902,5 +1903,136 @@ mod tests {
             );
             let _ = y;
         }
+
+        /// The error lines `logs` holds that name a duplicate identity.
+        fn duplicate_errors(logs: &Captured) -> Vec<String> {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains("Another running instance uses SPICE_INSTANCE_ID"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// The leases of one instance identity, as seen by the OS process `process`.
+        fn units_of_process(
+            store: &Arc<dyn ObjectStore>,
+            identity: &'static str,
+            process: &'static str,
+        ) -> Arc<Units> {
+            Units::new(
+                Arc::clone(store),
+                Path::from("leases"),
+                LeaseSettings {
+                    duration: LEASE,
+                    identity: Some(identity),
+                    process: Some(process),
+                },
+                WriteUnits::default(),
+                Arc::from("s3://bucket/state"),
+            )
+        }
+
+        /// A process of an identity another live process renews the lease of
+        /// logs one error, however many times either renews after.
+        #[tokio::test]
+        async fn another_process_renewing_our_identity_logs_exactly_one_error() {
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let first = units_of_process(&store, "x", "p1");
+            let second = units_of_process(&store, "x", "p2");
+            let holder = open(&store, &first, "x", "a", true).await;
+            keep(&holder).await;
+            let standby = open(&store, &second, "x", "a", false).await;
+            assert!(
+                !standby.data_writes.allows(),
+                "the second process stands by"
+            );
+            keep(&standby).await;
+            assert_eq!(
+                duplicate_errors(&logs),
+                Vec::<String>::new(),
+                "nothing renewed yet, so the second process saw only one lease"
+            );
+            for _ in 0..3 {
+                keep(&holder).await;
+                keep(&standby).await;
+            }
+            let errors = duplicate_errors(&logs);
+            assert_eq!(errors.len(), 1, "one error per process, got {errors:?}");
+            assert!(
+                errors[0].contains("'x'") && errors[0].contains("'s3://bucket/state'"),
+                "{}",
+                errors[0]
+            );
+            assert!(
+                errors[0].contains("ERROR"),
+                "a duplicate identity is an error: {}",
+                errors[0]
+            );
+        }
+
+        /// A restart whose previous run's lease stays unchanged, for the whole
+        /// time this process watches it, is no duplicate: it stands by until the lapse.
+        #[tokio::test]
+        async fn a_restart_watching_an_unchanged_lease_logs_no_error() {
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let previous = units_of_process(&store, "x", "p1");
+            let holder = open(&store, &previous, "x", "a", true).await;
+            keep(&holder).await;
+            // The previous run stops renewing: its units go away with it.
+            let restarted = units_of_process(&store, "x", "p2");
+            let standby = open(&store, &restarted, "x", "a", false).await;
+            assert!(!standby.data_writes.allows(), "the restart waits");
+            for _ in 0..5 {
+                keep(&standby).await;
+            }
+            assert_eq!(
+                duplicate_errors(&logs),
+                Vec::<String>::new(),
+                "a lease nobody renews is a previous run, not a duplicate"
+            );
+            let _ = holder;
+        }
+    }
+
+    /// Everything the subscriber of [`capture_logs`] formatted.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Capture this thread's logs, until the guard drops: a `#[tokio::test]`
+    /// runs everything on this thread.
+    fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
+        let logs = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
     }
 }

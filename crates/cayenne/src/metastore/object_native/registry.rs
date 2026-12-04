@@ -40,6 +40,10 @@ pub(super) const REGISTRY: &str = "cayenne:datasets";
 /// The object in a dropped dataset's folder whose time is when it was dropped.
 pub(super) const DROPPED: &str = "dropped";
 
+/// The folder under the state location that holds the Cayenne catalog, which
+/// the location a catalog is opened at ends with.
+const STATE_LAYOUT: &str = "/cayenne/v1";
+
 /// The registry's bookkeeping key holding [`ObjectNativeCatalog::location_id`].
 const LOCATION_ID_KEY: &str = "spice_sys_location_id";
 
@@ -194,6 +198,7 @@ fn units_for(
     config: NativeCatalogConfig,
     groups: super::WriteUnits,
     anchor: Option<&Arc<str>>,
+    location: Option<&Arc<str>>,
 ) -> Option<Arc<super::unit::Units>> {
     match config.access {
         super::Access::Leased(settings) => Some(super::unit::Units::new(
@@ -201,7 +206,9 @@ fn units_for(
             sibling(prefix, "leases"),
             settings,
             groups,
-            anchor.map_or_else(|| Arc::from(prefix.as_ref()), Arc::clone),
+            location
+                .or(anchor)
+                .map_or_else(|| Arc::from(prefix.as_ref()), Arc::clone),
         )),
         super::Access::Writer | super::Access::Replica => None,
     }
@@ -280,7 +287,15 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
-        Self::create_at(store, prefix, config, None, super::WriteUnits::default()).await
+        Self::create_at(
+            store,
+            prefix,
+            config,
+            None,
+            None,
+            super::WriteUnits::default(),
+        )
+        .await
     }
 
     /// Open the catalog kept in a local directory, creating it on first use. The
@@ -334,7 +349,15 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
-        Self::open_at(store, prefix, config, None, super::WriteUnits::default()).await
+        Self::open_at(
+            store,
+            prefix,
+            config,
+            None,
+            None,
+            super::WriteUnits::default(),
+        )
+        .await
     }
 
     /// Open the log of every dataset the registry names, route each table to its
@@ -901,9 +924,17 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
+        location: Option<Arc<str>>,
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
-        let units = units_for(&store, &prefix, config, groups, anchor.as_ref());
+        let units = units_for(
+            &store,
+            &prefix,
+            config,
+            groups,
+            anchor.as_ref(),
+            location.as_ref(),
+        );
         let registry = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -946,18 +977,41 @@ impl ObjectNativeCatalog {
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
         let anchor = location_anchor(location, &prefix);
+        // The configured `runtime.state.location`, which is what the duplicate-identity
+        // error names: `location` is that URL plus the catalog's own `/cayenne/v1`, and
+        // the anchor is `None` for a `file://` location and an object key otherwise.
+        let location = location.trim_end_matches('/');
+        let configured: Arc<str> =
+            Arc::from(location.strip_suffix(STATE_LAYOUT).unwrap_or(location));
+        let shown: Arc<str> = Arc::from(location);
         let (mut catalog, verb) = match store.head(&prefix.clone().join("head")).await {
             Ok(_) => (
-                Self::open_at(store, prefix, config, anchor, groups).await?,
+                Self::open_at(
+                    store,
+                    prefix,
+                    config,
+                    anchor,
+                    Some(Arc::clone(&configured)),
+                    groups,
+                )
+                .await?,
                 "Opened",
             ),
             Err(object_store::Error::NotFound { .. }) => (
-                Self::create_at(store, prefix, config, anchor, groups).await?,
+                Self::create_at(
+                    store,
+                    prefix,
+                    config,
+                    anchor,
+                    Some(Arc::clone(&configured)),
+                    groups,
+                )
+                .await?,
                 "Created",
             ),
             Err(error) => return Err(invalid(error)),
         };
-        catalog.location = Some(Arc::from(location.trim_end_matches('/')));
+        catalog.location = Some(shown);
         let (datasets, tables, replayed) = catalog.summary();
         let OpenSummary { lease, .. } = catalog.registry.opened;
         tracing::info!(
@@ -975,9 +1029,17 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
+        location: Option<Arc<str>>,
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
-        let units = units_for(&store, &prefix, config, groups, anchor.as_ref());
+        let units = units_for(
+            &store,
+            &prefix,
+            config,
+            groups,
+            anchor.as_ref(),
+            location.as_ref(),
+        );
         let registry = Domain::open_with_config(
             Arc::clone(&store),
             prefix.clone(),
