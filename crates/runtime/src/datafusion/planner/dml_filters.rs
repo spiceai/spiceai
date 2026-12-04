@@ -19,6 +19,21 @@ limitations under the License.
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::{Expr, LogicalPlan};
 
+/// The row condition of a distributed `DELETE`/`UPDATE`, as predicate
+/// expressions.
+///
+/// An empty result means the statement had no `WHERE` clause and so affects
+/// every row — which is why no shape may fall through to "empty" by accident.
+/// A restriction this walk does not read is not a narrower delete, it is the
+/// whole table: `runtime_datafusion::dml_guard` documents how the same
+/// conflation destroys data on the non-distributed path. So the shapes whose
+/// condition this walk provably carries are named, and anything else is
+/// refused rather than silently widened.
+///
+/// # Errors
+///
+/// [`DataFusionError::Plan`] when the input plan restricts rows in a way these
+/// predicates cannot express.
 pub fn extract_filters(plan: &LogicalPlan, table_name: &str) -> DFResult<Vec<Expr>> {
     match plan {
         LogicalPlan::Filter(filter) => Ok(vec![filter.predicate.clone()]),

@@ -14,15 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Distributed Cayenne DML handler plus logical-plan extraction helpers.
+//! Distributed Cayenne DML handler.
 //!
 //! The runtime emits generic `datafusion_dml::DmlExtensionNode` values for
 //! distributed Cayenne DML. This module provides:
 //!
 //! - [`DistributedCayenneDmlHandler`] — the catalog-specific handler embedded in
 //!   those nodes.
-//! - [`extract_filters`] and [`extract_update_assignments`] — helpers used while
-//!   rewriting `DataFusion` DML plans into generic extension nodes.
 
 use std::sync::Arc;
 
@@ -42,21 +40,12 @@ use super::physical_plans::{
 use data_accelerator_api::catalog::PartitionExprResolver;
 use runtime_cluster::ExecutorRegistry;
 
-/// The row condition of a distributed `DELETE`/`UPDATE`, as predicate
-/// expressions.
-///
-/// An empty result means the statement had no `WHERE` clause and so affects
-/// every row — which is why no shape may fall through to "empty" by accident.
-/// A restriction this walk does not read is not a narrower delete, it is the
-/// whole table: `runtime_datafusion::dml_guard` documents how the same
-/// conflation destroys data on the non-distributed path. So the shapes whose
-/// condition this walk provably carries are named, and anything else is
-/// refused rather than silently widened.
+/// Renders `filters` as one SQL `WHERE` predicate (their conjunction), or
+/// `None` when there are none.
 ///
 /// # Errors
 ///
-/// [`DataFusionError::Plan`] when the input plan restricts rows in a way these
-/// predicates cannot express.
+/// Returns an error if the predicate cannot be unparsed to SQL.
 fn filters_to_sql(filters: &[Expr]) -> DFResult<Option<String>> {
     if filters.is_empty() {
         return Ok(None);

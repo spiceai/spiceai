@@ -599,16 +599,58 @@ pub struct DrainOutcome {
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    // Lifecycle. The engine's maintenance, budgets and metastore settings are
+    // process-global: each call below applies to every engine table in the
+    // process, whichever runtime makes it.
+
+    /// Applies the engine's `runtime.params` settings (for Cayenne, the
+    /// metastore tunables). Called while the runtime is built; a parameter
+    /// left unset keeps the engine's default.
     fn configure(&self, runtime_params: &HashMap<String, String>);
+
+    /// Installs the process-wide write and memory budgets. They apply to every
+    /// engine table, including ones created later through DDL.
     fn install_budgets(&self, budgets: &EngineBudgets);
+
+    /// The engine's default inline limits, in bytes, as
+    /// `(inline_max_bytes, inline_max_buffer_bytes)`: the largest serialized
+    /// entry kept inline, and the most memory one inline write stream may
+    /// buffer.
     fn inline_buffer_defaults(&self) -> (u64, u64);
+
+    /// The Tokio runtime (and optional `DataFusion` runtime environment) the
+    /// engine's background maintenance runs on.
     fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>);
+
+    /// Bytes the engine's in-memory tier currently mirrors into the query
+    /// memory pool, or `None` when no pool account is installed.
     fn mem_tier_pool_account_bytes(&self) -> Option<usize>;
+
+    /// Resizes the in-memory tier's global budget to `bytes` in place, keeping
+    /// live reservations. Ignored when no budget is installed or `bytes` is 0.
     fn update_mem_tier_total(&self, bytes: u64);
+
+    /// Stops new maintenance passes from starting. Passes already running
+    /// continue; [`Self::drain`] waits for them. Process-wide until
+    /// [`Self::reset_shutdown`].
     fn begin_shutdown(&self);
+
+    /// Waits up to `timeout` for running maintenance passes to finish, after
+    /// [`Self::begin_shutdown`]. On timeout, reports how many are still
+    /// running instead of cancelling them.
     async fn drain(&self, timeout: std::time::Duration) -> DrainOutcome;
+
+    /// Maintenance passes running now.
     fn in_flight_tasks(&self) -> usize;
+
+    /// Clears a [`Self::begin_shutdown`] so maintenance may start again. Called
+    /// while a runtime is built, so a runtime started in a process that shut
+    /// one down earlier still maintains its tables.
     fn reset_shutdown(&self);
+
+    /// Records one completed query's latency against each engine table it
+    /// read (`tables` may include tables of other engines, which are ignored).
+    /// A query touching several engine tables counts once toward throughput.
     fn record_query(&self, tables: &mut dyn Iterator<Item = &TableReference>, latency_ms: f64);
 
     fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler>;
