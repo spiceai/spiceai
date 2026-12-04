@@ -223,3 +223,39 @@ Effects of the controls on the real code:
 - `recreate-drops`: the copy survives, and the instances serving it keep
   answering. The refusal itself is the runtime's, so this witness shows only the
   Cayenne side.
+
+## `unknown-outcome`
+
+Driver output for the `unknown-outcome` family (`unknown_outcome.rs`), replayed
+by `object_native_commit_fault_test.rs` (`data_path::unknown_outcome_replay`)
+through a real table on an object-native location over a fault store.
+
+    cargo build --release -p cayenne-metastore-model
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
+    EXHAUST=1 WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-stale-read.jsonl target/release/cayenne-metastore-model run unknown-outcome-stale-read-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-no-fence.jsonl target/release/cayenne-metastore-model run unknown-outcome-no-fence-2-exhaust
+
+Mapping:
+
+- `Plan`: the refresh's cursor query, `SELECT id`, whose row count gives the
+  batch it plans; it must equal the model's.
+- `Commit`: `INSERT` of the planned batch's ten ids.
+- `CommitLostLanded`: the insert starts, its data commit's head write (the one
+  naming `.vortex` files) is held, head reads start failing, the held write is
+  delivered and its response dropped. The step ends once the dataset reads its
+  state back; the insert keeps waiting to learn its outcome.
+- `CommitLostInFlight`: as above, without delivering the held write.
+- `Deliver`, `Drop`: the held write is delivered (it lands or fails its
+  condition), or never is.
+- `Recover`: the faults are cleared, and the step ends once the dataset no
+  longer reads its state back.
+- `Learn`: the waiting insert returns.
+
+After every step the table must answer exactly the rows the design published,
+or, while a write waits to learn its outcome, the rows the design publishes
+once it learns; during a read-back a query may also wait. A control's FAIL
+witness must break its property in the control, while the real table keeps the
+design's guarantees: in `stale-read` the control's write learns its outcome
+during the read-back, where the real write is still waiting; in `no-fence` the
+late copy fails its condition and the table holds each batch once.
