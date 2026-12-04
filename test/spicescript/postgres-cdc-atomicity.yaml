@@ -1,5 +1,5 @@
 name: postgres-cdc-atomicity
-duration: 73s
+duration: 80s
 tags: [long]
 description: >
   A reader never sees part of a source transaction. While PostgreSQL commits
