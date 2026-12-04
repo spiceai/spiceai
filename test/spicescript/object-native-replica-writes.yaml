@@ -1,5 +1,5 @@
 name: object-native-replica-writes
-duration: 105s
+duration: 47s
 description: >
   Two instances share their accelerations through one state location on
   RustFS (`runtime.params.cayenne_vnext`), and each writes some of the
