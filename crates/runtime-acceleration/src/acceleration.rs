@@ -1222,8 +1222,8 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             snapshot_behavior: SnapshotBehavior::disabled(),
             snapshots_trigger: acceleration.snapshots_trigger,
             snapshots_trigger_threshold: acceleration.snapshots_trigger_threshold,
-            snapshots_compaction: acceleration.snapshots_compaction,
-            snapshots_creation_policy: acceleration.snapshots_creation_policy,
+            snapshots_compaction: acceleration.snapshots_compaction.unwrap_or_default(),
+            snapshots_creation_policy: acceleration.snapshots_creation_policy.unwrap_or_default(),
             settings_rebuild: SettingsRebuild::default(),
         })
     }

@@ -270,21 +270,6 @@ fn is_default_snapshot_behavior(b: &SnapshotBehavior) -> bool {
     *b == SnapshotBehavior::default()
 }
 
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_default_snapshot_compaction(c: &SnapshotsCompaction) -> bool {
-    *c == SnapshotsCompaction::default()
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_default_snapshots_reset_expiry_on_load(c: &SnapshotsResetExpiryOnLoad) -> bool {
-    *c == SnapshotsResetExpiryOnLoad::default()
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_default_snapshots_creation_policy(c: &SnapshotsCreationPolicy) -> bool {
-    *c == SnapshotsCreationPolicy::default()
-}
-
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -659,22 +644,19 @@ pub struct Acceleration {
     pub snapshots_trigger_threshold: Option<String>,
 
     /// Deprecated and ignored: acceleration snapshots are disabled.
-    #[serde(default, skip_serializing_if = "is_default_snapshot_compaction")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
-    pub snapshots_compaction: SnapshotsCompaction,
+    pub snapshots_compaction: Option<SnapshotsCompaction>,
 
     /// Deprecated and ignored: acceleration snapshots are disabled.
-    #[serde(
-        default,
-        skip_serializing_if = "is_default_snapshots_reset_expiry_on_load"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
-    pub snapshots_reset_expiry_on_load: SnapshotsResetExpiryOnLoad,
+    pub snapshots_reset_expiry_on_load: Option<SnapshotsResetExpiryOnLoad>,
 
     /// Deprecated and ignored: acceleration snapshots are disabled.
-    #[serde(default, skip_serializing_if = "is_default_snapshots_creation_policy")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
-    pub snapshots_creation_policy: SnapshotsCreationPolicy,
+    pub snapshots_creation_policy: Option<SnapshotsCreationPolicy>,
 
     /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,16 +767,16 @@ impl Acceleration {
     }
 
     /// Whether this block sets an `acceleration.snapshots*` setting other than
-    /// `snapshots: disabled`. Acceleration snapshots are disabled, so each one is
-    /// ignored.
+    /// `snapshots: disabled`, even to its default value. Acceleration snapshots are
+    /// disabled, so each one is ignored.
     #[must_use]
     pub fn sets_snapshot_settings(&self) -> bool {
         self.snapshots != SnapshotBehavior::default()
             || self.snapshots_trigger.is_some()
             || self.snapshots_trigger_threshold.is_some()
-            || self.snapshots_compaction != SnapshotsCompaction::default()
-            || self.snapshots_reset_expiry_on_load != SnapshotsResetExpiryOnLoad::default()
-            || self.snapshots_creation_policy != SnapshotsCreationPolicy::default()
+            || self.snapshots_compaction.is_some()
+            || self.snapshots_reset_expiry_on_load.is_some()
+            || self.snapshots_creation_policy.is_some()
             || self.snapshots_location.is_some()
             || self.snapshots_params.is_some()
             || self.snapshots_bootstrap_on_failure_behavior.is_some()
@@ -837,9 +819,9 @@ impl Default for Acceleration {
             snapshots: SnapshotBehavior::Disabled,
             snapshots_trigger: None,
             snapshots_trigger_threshold: None,
-            snapshots_compaction: SnapshotsCompaction::Disabled,
-            snapshots_reset_expiry_on_load: SnapshotsResetExpiryOnLoad::Disabled,
-            snapshots_creation_policy: SnapshotsCreationPolicy::default(),
+            snapshots_compaction: None,
+            snapshots_reset_expiry_on_load: None,
+            snapshots_creation_policy: None,
             snapshots_location: None,
             snapshots_params: None,
             snapshots_bootstrap_on_failure_behavior: None,
@@ -1317,6 +1299,44 @@ mod tests {
             assert_eq!(
                 accel.storage_profile, storage,
                 "round-trip failed for '{s}'"
+            );
+        }
+    }
+
+    #[test]
+    fn every_snapshot_key_is_a_snapshot_setting_even_at_its_default() {
+        // Each key a Spicepod can set, at its default value where it has one: the
+        // Enhancement warns for every `acceleration.snapshots*` setting but
+        // `snapshots: disabled`.
+        for spec in [
+            "snapshots: enabled",
+            "snapshots: bootstrap_only",
+            "snapshots: create_only",
+            "snapshots_trigger: refresh_complete",
+            "snapshots_trigger_threshold: 10",
+            "snapshots_compaction: disabled",
+            "snapshots_compaction: enabled",
+            "snapshots_reset_expiry_on_load: disabled",
+            "snapshots_reset_expiry_on_load: enabled",
+            "snapshots_creation_policy: on_change",
+            "snapshots_creation_policy: always",
+            "snapshots_location: s3://bucket/snapshots/",
+            "snapshots_params: { key: value }",
+            "snapshots_bootstrap_on_failure_behavior: warn",
+        ] {
+            assert!(
+                acceleration_from_yaml(spec).sets_snapshot_settings(),
+                "`{spec}` is a snapshot setting"
+            );
+        }
+    }
+
+    #[test]
+    fn no_snapshot_key_or_snapshots_disabled_is_no_snapshot_setting() {
+        for spec in ["enabled: true", "snapshots: disabled", "refresh_mode: full"] {
+            assert!(
+                !acceleration_from_yaml(spec).sets_snapshot_settings(),
+                "`{spec}` sets no snapshot setting"
             );
         }
     }
