@@ -28803,7 +28803,14 @@ impl CayenneTableProvider {
 
     /// The manifest row of `file_name` (`size` bytes) in `snapshot_id`, tagged
     /// with the commit-sequence range `sequences`. `existing` is the snapshot's
-    /// committed row for the file, if it names it already.
+    /// committed row for the file, if it names it already. `known_digest` is
+    /// another snapshot's record for a file of this name and size: `None` when no
+    /// snapshot records one, `Some(None)` for a file written before digests were
+    /// recorded.
+    #[expect(
+        clippy::option_option,
+        reason = "no record, a record without a digest, and a digest are three different cases"
+    )]
     async fn manifest_row(
         &self,
         snapshot_id: &str,
