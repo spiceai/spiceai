@@ -178,7 +178,7 @@ jobs:
           # See `https://github.com/EricLBuehler/mistral.rs/pull/1311`
           MISTRALRS_METAL_PRECOMPILE: 0
         run: |
-          TEST_BINARY_PATH=$(cargo test -p llms --test integration --features metal --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and (.target.kind | contains(["test"])) and .executable != null) | .executable')
+          TEST_BINARY_PATH=$(cargo test --locked -p llms --test integration --features metal --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and (.target.kind | contains(["test"])) and .executable != null) | .executable')
           cp $TEST_BINARY_PATH ./llms_integration_test
 
       - name: Set up spiceio
@@ -427,4 +427,4 @@ jobs:
         # discards every model's queued work, failing tests that did nothing wrong. Four at a
         # time still hangs the M3 Pro runners' GPU.
         run: |
-          cargo test -p llms-llamacpp --features metal --test integration -- --test-threads=1 model:: batching:: content_parts:: differential:: distributed:: greedy:: harmony:: inkling:: mtp:: prefix_reuse:: sequences:: system_messages:: hf_resolution:: unsupported::
+          cargo test --locked -p llms-llamacpp --features metal --test integration -- --test-threads=1 model:: batching:: content_parts:: differential:: distributed:: greedy:: harmony:: inkling:: mtp:: prefix_reuse:: sequences:: system_messages:: hf_resolution:: unsupported::

@@ -109,23 +109,22 @@ impl MetadataCatalog for Domain {
     fn data_write_gate(&self, _table_id: &str) -> crate::catalog::DataWriteGate {
         self.data_writes.clone()
     }
-    async fn follow_commits(&self, _table_id: &str) -> CatalogResult<u64> {
+    async fn follow_commits(
+        &self,
+        _table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
-        self.inner.take().await.follow().await
+        self.inner.take().await.follow(served_revision).await
     }
     async fn init(&self) -> CatalogResult<()> {
         self.read().await?;
         Ok(())
     }
     async fn shutdown(&self) -> CatalogResult<()> {
-        {
-            let mut inner = self.inner.take().await;
-            inner.flush().await?;
-        }
-        // Hand the writer lease back, so another instance takes over at once.
-        self.release_lease().await;
-        Ok(())
+        let mut inner = self.inner.take().await;
+        inner.flush().await
     }
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
         Ok(self.read().await?.list_table_names())
@@ -642,12 +641,24 @@ impl MetadataCatalog for Domain {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(invalid(format!(
+                "Overwrite statistics must belong to table '{table_id}'"
+            )));
+        }
         let manifest = files
             .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
             .transpose()?;
+        // Stored before taking the log's state, so the commit does not wait
+        // for the uploads.
+        let statistics = match table_statistics {
+            Some(stats) => Some(self.store_table_stats_blobs(stats).await?),
+            None => None,
+        };
         let mut inner = self.inner.take().await;
         let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
         // After the flip, so the record checks the new snapshot's files against
@@ -662,6 +673,8 @@ impl MetadataCatalog for Domain {
             ));
         }
         batch.push(actions::add_delete_files(table_id, delete_files));
+        // After the clear, which removes the replaced rows' record.
+        batch.extend(statistics);
         inner.commit(batch).await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
@@ -702,18 +715,8 @@ impl MetadataCatalog for Domain {
         Ok(id)
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
-        let blobs = self.blobs().await?;
-        let (blob, ndv) = futures::try_join!(blobs.put(&stats.statistics_blob), async {
-            match &stats.ndv_sketches {
-                Some(bytes) => blobs.put(bytes).await.map(Some),
-                None => Ok(None),
-            }
-        })?;
-        self.inner
-            .take()
-            .await
-            .commit(vec![table_stats_action(stats, blob, ndv)])
-            .await
+        let action = self.store_table_stats_blobs(stats).await?;
+        self.inner.take().await.commit(vec![action]).await
     }
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
         self.inner
@@ -1679,5 +1682,18 @@ impl Domain {
         let inner = self.inner.take().await;
         inner.ensure_accepting()?;
         Ok(inner.blobs())
+    }
+
+    /// The action that sets `stats`, with its blobs stored before the log's
+    /// state is taken.
+    async fn store_table_stats_blobs(&self, stats: &TableStatistics) -> CatalogResult<Action> {
+        let blobs = self.blobs().await?;
+        let (blob, ndv) = futures::try_join!(blobs.put(&stats.statistics_blob), async {
+            match &stats.ndv_sketches {
+                Some(bytes) => blobs.put(bytes).await.map(Some),
+                None => Ok(None),
+            }
+        })?;
+        Ok(table_stats_action(stats, blob, ndv))
     }
 }

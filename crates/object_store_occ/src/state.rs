@@ -68,6 +68,14 @@ pub enum ModifyError<E> {
     /// Another writer changed the object before each of `attempts` attempts.
     Contention { key: String, attempts: usize },
     /// Reading or writing the object failed.
+    ///
+    /// A failed write ([`Error::ConditionalWrite`]) may still have landed: when
+    /// the connection drops after the request went out, a write the store
+    /// applied looks the same as one it never received. Calling `modify` again
+    /// re-reads the object and runs `change` on whatever is there, so it is safe
+    /// only when the value records evidence of the earlier write, such as an ID
+    /// `change` wrote, and `change` checks for it. Otherwise the outcome stays
+    /// unknown, and the change can apply twice.
     State(Error),
 }
 
@@ -195,11 +203,20 @@ where
     /// `change` runs once per attempt and must compute its result from the value
     /// it is given. `policy` bounds the attempts and the waits between them.
     ///
+    /// An attempt that looks lost may have landed: a write the store applied
+    /// but answered with 408, 429 or 5xx is retried by the object store client,
+    /// and the retry fails its condition (see
+    /// [`ConditionalWriteError::Conflict`]). The next attempt then gives `change`
+    /// the value its own earlier result produced, so the value must record
+    /// evidence of that result, such as an ID `change` wrote, and `change` must
+    /// check for it, or the change applies twice.
+    ///
     /// # Errors
     ///
     /// Returns [`ModifyError::Rejected`] with the error `change` returned,
     /// [`ModifyError::Contention`] when every attempt lost to another writer, and
-    /// [`ModifyError::State`] when a read or write failed.
+    /// [`ModifyError::State`] when a read or write failed. A write that failed
+    /// may still have landed; see [`ModifyError::State`].
     pub async fn modify<R, E, F>(
         &self,
         key: &str,

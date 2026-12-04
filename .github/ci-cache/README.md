@@ -41,6 +41,10 @@ and the source disagree.
   the crate version the pin was taken from. When `Cargo.lock` holds another version, the
   action warns and leaves the download to the build script; move `tag`, `crate_version`
   and the hashes together, taking each hash from the asset's digest on the release.
+- **`wal-e2e-stores`**: the servers `test/object_store_occ/ci_store.sh` runs on the
+  self-hosted Macs for the WAL E2E workflow: the RustFS release binary, and the Go
+  toolchain that builds MinIO, which publishes no binary. The MinIO build itself is kept
+  on each Mac, named by its commit and Go version.
 
 ## How the cache is filled
 
