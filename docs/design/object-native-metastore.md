@@ -677,6 +677,21 @@ metadata. Milestone 1 maps the tier as it is: a promotion is one record, the
 new cold manifest plus the removal of the promoted warm files, and its GC roots
 in the destination. Existing datalake locations keep working.
 
+## PostgreSQL CDC slots across the upgrade
+
+A dataset that uses a **generated** PostgreSQL logical replication slot (no
+`pg_replication_slot`) names that slot for the acceleration's state location
+once object-native Cayenne is in use. The SQLite copy kept for rollback used an
+instance-scoped generated slot, which nothing consumes after the upgrade. Spice
+drops it once the location-scoped slot is in place, so a busy source does not
+retain WAL for it. Rolling back rebuilds the acceleration from the source
+(`rebuild_cause=retention_lost`): it costs a first load, not data. An explicitly
+configured slot is shared by both copies; rolling back after the object-native
+copy has acknowledged past it forces a full re-read
+(`rebuild_cause=acknowledged_past`). Operator guidance is in
+[PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade);
+the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
+
 ## Multi-region
 
 Not in any milestone. Replicating data, and the state one way, is Milestone 1
