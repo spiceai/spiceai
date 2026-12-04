@@ -2120,7 +2120,14 @@ fn read_tokens<'m>(
     // Each span is timed to its computation's end, so the reading's cost and the save's stay
     // apart; sampling, and the save itself, wait for that computation anyway.
     let started = Instant::now();
-    decode_span(target, &mut batch, tokens, start..split, output)?;
+    decode_span(
+        target,
+        &mut batch,
+        tokens,
+        start..split,
+        &output.events,
+        &output.stopping,
+    )?;
     target.context_mut().synchronize();
     let mut read = started.elapsed();
     if let Some(at) = checkpoint {
@@ -2133,7 +2140,14 @@ fn read_tokens<'m>(
         return Ok((batch, start, split));
     }
     let resumed = Instant::now();
-    decode_span(target, &mut batch, tokens, split..tokens.len(), output)?;
+    decode_span(
+        target,
+        &mut batch,
+        tokens,
+        split..tokens.len(),
+        &output.events,
+        &output.stopping,
+    )?;
     target.context_mut().synchronize();
     read += resumed.elapsed();
     cache.read(tokens.len() - start, read);
@@ -2147,10 +2161,11 @@ fn decode_span<'m>(
     batch: &mut Batch,
     tokens: &[Token],
     span: Range<usize>,
-    output: &Output,
+    output_events: &mpsc::Sender<Event>,
+    output_stopping: &Arc<AtomicBool>,
 ) -> std::result::Result<(), String> {
     for from in span.clone().step_by(PROMPT_BATCH) {
-        if output.events.is_closed() || output.stopping.load(Ordering::Relaxed) {
+        if output_events.is_closed() || output_stopping.load(Ordering::Relaxed) {
             return Err(DECODE_STOPPED.to_string());
         }
         let to = (from + PROMPT_BATCH).min(span.end);
