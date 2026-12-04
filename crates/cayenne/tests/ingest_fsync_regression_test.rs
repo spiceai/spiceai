@@ -1081,67 +1081,52 @@ fn position_based_sink_rebuilds_only_changed_deletion_vectors() {
 
 #[test]
 fn checkpoint_inlined_pressure_has_cached_fast_path() {
-    let body = extract_fn_body(
-        TABLE_SRC,
+    // The fast path itself: the cached row count against the bytes-implied
+    // bound.
+    let fast_path = extract_fn_body(TABLE_SRC, "inline_corpus_provably_under_caps")
+        .expect("inline_corpus_provably_under_caps function not found in table.rs");
+    assert!(
+        fast_path.contains("self.inlined_row_count.load"),
+        "inline_corpus_provably_under_caps must decide from the in-process \
+         `self.inlined_row_count` counter. Without the cached-atomic fast path, \
+         every inline write pays a `get_inlined_data_stats` SQL query — ~ms on \
+         SQLite and 10-50 ms on network catalogs — even though the in-process \
+         atomic counter is accurate within a single Cayenne writer."
+    );
+    assert!(
+        fast_path.contains("inline_flush_max_bytes()") && fast_path.contains("inline_max_bytes()"),
+        "inline_corpus_provably_under_caps must compare the cached row count \
+         against the bound the flush and admission byte caps imply \
+         (`inline_flush_max_bytes / inline_max_bytes`). A bare numeric literal \
+         decouples the fast path from the threshold definitions and risks \
+         silent drift."
+    );
+
+    // Both places that read the corpus stats — the pass's check before it
+    // takes the write lock, and the locked pass itself — must consult the
+    // fast path BEFORE the catalog round trip. The call is identified by the
+    // `.get_inlined_data_stats(` token; comments name the function by its
+    // bare identifier, with no preceding period.
+    for fn_name in [
+        "inline_checkpoint_may_be_due",
         "checkpoint_inlined_data_if_memtable_pressure_exceeded",
-    )
-    .expect("checkpoint_inlined_data_if_memtable_pressure_exceeded function not found in table.rs");
-
-    // The fast path must use the cached atomic before the catalog call.
-    assert!(
-        body.contains("inlined_row_count.load"),
-        "checkpoint_inlined_data_if_memtable_pressure_exceeded must consult \
-         `self.inlined_row_count.load(...)` BEFORE the catalog round trip. \
-         Without the cached-atomic fast path, every inline write pays a \
-         `get_inlined_data_stats` SQL query — ~ms on SQLite and 10-50 ms on \
-         network catalogs — even though the in-process atomic counter is \
-         accurate within a single Cayenne writer."
-    );
-
-    // The early-return must happen BEFORE the catalog call. We check
-    // ordering by string position — but the function body's doc comments
-    // may mention `get_inlined_data_stats` by name (e.g. to explain why
-    // the fast path matters), so we search for the actual CALL prefix
-    // `self.catalog` immediately followed by the method, not the bare
-    // function name (which appears in comments).
-    let load_idx = body
-        .find("self.inlined_row_count.load")
-        .or_else(|| body.find("inlined_row_count.load"))
-        .expect("cached load not found");
-    // Look for the actual catalog call. The lib uses `self.catalog` then
-    // a builder-style chain ending in `.get_inlined_data_stats(...)`. The
-    // call is uniquely identified by the `.get_inlined_data_stats(` token
-    // — the doc comment, by contrast, references the function by its bare
-    // identifier `get_inlined_data_stats` with no preceding period.
-    let catalog_idx = body
-        .find(".get_inlined_data_stats(")
-        .expect("catalog call .get_inlined_data_stats(...) not found");
-    assert!(
-        load_idx < catalog_idx,
-        "checkpoint_inlined_data_if_memtable_pressure_exceeded must check \
-         the cached row count BEFORE the `.get_inlined_data_stats(...)` \
-         SQL call (load_idx={load_idx}, catalog_idx={catalog_idx}). \
-         Loading the atomic AFTER the catalog round trip defeats the \
-         purpose — the SQL query has already happened. Reorder so the \
-         fast path returns before any catalog work."
-    );
-
-    // The fast-path threshold should reference at least one inline-flush
-    // threshold constant. The current implementation uses
-    // `INLINE_FLUSH_MAX_BYTES / INLINE_MAX_BYTES` since this is the
-    // tightest of the three (bytes, entries, rows) thresholds when reasoning
-    // about an upper bound from cached_rows alone.
-    assert!(
-        body.contains("INLINE_FLUSH_MAX_BYTES")
-            || body.contains("INLINE_FLUSH_MAX_SEGMENTS")
-            || body.contains("INLINE_FLUSH_MAX_ROWS"),
-        "checkpoint_inlined_data_if_memtable_pressure_exceeded must compare \
-         the cached row count against a meaningful threshold constant \
-         (INLINE_FLUSH_MAX_BYTES / INLINE_FLUSH_MAX_SEGMENTS / \
-         INLINE_FLUSH_MAX_ROWS) for the fast path to be a load-bearing \
-         invariant. A bare numeric literal decouples the fast path from \
-         the threshold definitions and risks silent drift."
-    );
+    ] {
+        let body = extract_fn_body(TABLE_SRC, fn_name)
+            .unwrap_or_else(|| panic!("{fn_name} function not found in table.rs"));
+        let fast_idx = body
+            .find("self.inline_corpus_provably_under_caps()")
+            .unwrap_or_else(|| panic!("{fn_name} must consult the cached fast path"));
+        let catalog_idx = body.find(".get_inlined_data_stats(").unwrap_or_else(|| {
+            panic!("{fn_name}: catalog call .get_inlined_data_stats(...) not found")
+        });
+        assert!(
+            fast_idx < catalog_idx,
+            "{fn_name} must check the cached row count BEFORE the \
+             `.get_inlined_data_stats(...)` SQL call (fast_idx={fast_idx}, \
+             catalog_idx={catalog_idx}). Checking it AFTER the catalog round \
+             trip defeats the purpose — the SQL query has already happened."
+        );
+    }
 }
 
 /// The fused (multi-table transaction) commit takes a directory barrier on the
