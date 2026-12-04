@@ -806,6 +806,11 @@ pub struct Runtime {
     /// The dataset loads still retrying, so a Spicepod change can stop the load
     /// of a configuration it replaces or removes.
     dataset_loads: Arc<init::dataset_loads::DatasetLoads>,
+    /// The datasets a catalog synthesized for its tables (catalog-level
+    /// acceleration), by name. They are not in the Spicepod, so a reload that
+    /// looks a dataset up by name (a change of writer) finds them here.
+    synthesized_datasets:
+        Arc<parking_lot::RwLock<HashMap<TableReference, Arc<crate::component::dataset::Dataset>>>>,
     /// The model loads in progress, so a Spicepod change can stop the load of a
     /// configuration it replaces or removes.
     model_loads: Arc<init::model::LoadTasks>,

@@ -1169,6 +1169,9 @@ impl Runtime {
     // Only the PostgreSQL catalog connector synthesizes datasets today.
     #[cfg(feature = "postgres")]
     pub(crate) async fn load_synthesized_dataset(self: Arc<Self>, ds: Arc<Dataset>) {
+        self.synthesized_datasets
+            .write()
+            .insert(ds.name.clone(), Arc::clone(&ds));
         // Throttle accelerator init to the same `dataset_load_parallelism` budget
         // `load_dataset` enforces. Catalog-level acceleration spawns one
         // `load_synthesized_dataset` task per table (potentially hundreds), and
@@ -2000,10 +2003,12 @@ impl Runtime {
             let Some(app) = this.read_app().await else {
                 continue;
             };
+            // A catalog's tables are synthesized, not declared in the Spicepod.
             let Some(dataset) = Arc::clone(&this)
                 .get_valid_datasets(&app, LogErrors(false))
                 .into_iter()
                 .find(|ds| ds.name == name)
+                .or_else(|| this.synthesized_datasets.read().get(&name).cloned())
             else {
                 continue;
             };

@@ -1,0 +1,172 @@
+name: postgres-catalog-takeover
+duration: 40s
+description: >
+  Two instances run one Spicepod with a PostgreSQL catalog accelerated by
+  change capture on the object-native metastore (`runtime.params.cayenne_vnext`),
+  sharing one state location in an S3 store. The first to start writes every
+  table of the catalog and consumes the catalog's replication slot; the other
+  serves the tables as a replica. When the writer dies, the replica takes over
+  every table and resumes the slot, and changes made before, during and after
+  the takeover are served by both instances, checked against PostgreSQL. The
+  first instance then restarts as a replica of the second.
+
+sources:
+  # The source and the oracle. One database for both instances: they share
+  # the catalog's slot.
+  src: { kind: postgres, shared: true }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-catalog-takeover
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  catalogs:
+    - from: pg:postgres
+      name: pg
+      params: ${sources.src.params}
+      acceleration: { engine: cayenne, refresh_mode: changes, mode: file }
+
+defaults:
+  # The instances work together, so they run side by side; each answers from
+  # the one shared source.
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id int PRIMARY KEY, item_id int, qty int, note text);
+        INSERT INTO orders SELECT i, 1 + i % 20, i % 7, CASE WHEN i % 4 = 0 THEN NULL ELSE 'n' || i END FROM generate_series(1, 300) i;
+        CREATE TABLE items (id int PRIMARY KEY, name text NOT NULL);
+        INSERT INTO items SELECT i, 'item ' || i FROM generate_series(1, 20) i;
+    only: a
+
+  # A starts first and writes the catalog's tables; B serves them as a replica.
+  - start: {}
+    only: a
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    only: a
+
+  # Changes applied by A reach B through the location.
+  - source-exec:
+      src: |
+        INSERT INTO orders VALUES (301, 3, 1, 'late'), (302, 4, 2, NULL);
+        UPDATE orders SET qty = qty + 10, note = 'bumped' WHERE id % 50 = 0;
+        DELETE FROM orders WHERE id BETWEEN 100 AND 110;
+        DELETE FROM items WHERE id = 20;
+    only: a
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
+  # The replica writes nothing: no table of the catalog has passed to it.
+  - assert-log: { lacks: ["is now written by this instance"] }
+    only: b
+
+  # A dies. Changes made while no instance writes are applied once B takes
+  # over each table and resumes the slot from the last commit.
+  - kill-spiced: {}
+    only: a
+  - source-exec:
+      src: |
+        INSERT INTO orders VALUES (400, 1, 1, 'while A is down');
+        UPDATE orders SET note = 'changed while A is down' WHERE id = 1;
+        DELETE FROM orders WHERE id = 2;
+        INSERT INTO items VALUES (21, 'item 21');
+    only: b
+  - assert-log:
+      count:
+        "Dataset '[^']*orders' \\(cayenne\\) is now written by this instance": 1
+        "Dataset '[^']*items' \\(cayenne\\) is now written by this instance": 1
+    eventually: 120s
+    only: b
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 120s
+    only: b
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 120s
+    only: b
+  # B consumes the same slot A did.
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    only: b
+
+  # B keeps following the source as the writer.
+  - source-exec:
+      src: |
+        INSERT INTO orders SELECT i, 1 + i % 20, i % 5, 'after takeover' FROM generate_series(500, 600) i;
+        UPDATE items SET name = 'renamed' WHERE id = 1;
+    only: b
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+    only: b
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
+    only: b
+
+  # A restarts as B's replica and serves what B wrote.
+  - start: {}
+    only: a
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+    only: a
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
+    only: a
+  - source-exec:
+      src: DELETE FROM orders WHERE id BETWEEN 500 AND 520;
+    only: b
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+  - query: >
+      SELECT i.name, count(*), sum(o.qty) FROM pg.public.orders o
+      JOIN pg.public.items i ON o.item_id = i.id GROUP BY i.name
+    oracle-sql: >
+      SELECT i.name, count(*), sum(o.qty) FROM orders o
+      JOIN items i ON o.item_id = i.id GROUP BY i.name
+    eventually: 60s
+  # B stays the writer of every table: A, restarted, took none back.
+  - assert-log:
+      count:
+        "Dataset '[^']*orders' \\(cayenne\\) is now written by this instance": 1
+        "Dataset '[^']*items' \\(cayenne\\) is now written by this instance": 1
+    only: b

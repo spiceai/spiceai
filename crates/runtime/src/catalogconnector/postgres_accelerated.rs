@@ -556,8 +556,17 @@ impl AcceleratedCatalogProvider {
     /// Only meaningful before this catalog owns the slot; callers guard on
     /// "nothing spawned yet" so a periodic refresh never trips over *our own*
     /// active slot.
+    ///
+    /// When the catalog's acceleration is `shared` through a state location
+    /// (the object-native metastore), every instance on that location
+    /// accelerates the catalog on the same slot by design, and only the one
+    /// holding the tables' writer leases consumes it. An active slot then
+    /// means another instance on the location is writing, and this one
+    /// serves the tables as a replica and takes the slot over if that
+    /// instance stops.
     async fn ensure_catalog_slot_available(
         &self,
+        shared: bool,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Size the wait from the server's wal_sender_timeout: that is how long
         // PostgreSQL keeps a crashed consumer's slot marked active before its
@@ -615,7 +624,8 @@ impl AcceleratedCatalogProvider {
                     return Ok(());
                 }
                 // Present but inactive: reused, not created -- no capacity consumed.
-                Some(status) if !status.active => return Ok(()),
+                // Active on a shared location: held by the instance that writes.
+                Some(status) if !status.active || shared => return Ok(()),
                 Some(status) => {
                     let active_consumer = status.active_pid.map_or_else(
                         || "an unknown backend".to_string(),
@@ -895,16 +905,6 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
-        // Before this catalog owns its shared slot, fail loudly if another live
-        // consumer already holds it (its deterministic name means a second Spice
-        // instance would otherwise silently compete for the single-consumer
-        // slot). Guarded to the pre-ownership window -- once we've spawned our own
-        // datasets, the slot is active because *we* hold it, so a periodic refresh
-        // must not re-run this check and trip over ourselves.
-        if self.spawned.read().is_empty() {
-            self.ensure_catalog_slot_available().await?;
-        }
-
         let schema_names = list_schemas(&self.pool)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -921,6 +921,29 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             let plan = self.plan_schema_provider(schema_name).await?;
             summary.add(&plan.summary);
             plans.push((schema_name.clone(), plan));
+        }
+
+        // Before this catalog owns its shared slot, fail loudly if another live
+        // consumer already holds it (its deterministic name means a second Spice
+        // instance would otherwise silently compete for the single-consumer
+        // slot). Guarded to the pre-ownership window -- once we've spawned our own
+        // datasets, the slot is active because *we* hold it, so a periodic refresh
+        // must not re-run this check and trip over ourselves. Planning builds the
+        // datasets without spawning any, so the check can ask whether their
+        // acceleration is shared.
+        if self.spawned.read().is_empty() {
+            // A location that cannot be read now (it may be down at startup)
+            // fails each table's load, which retries until it returns; it must
+            // not fail the catalog first, so only the wait is skipped.
+            let shared = match plans.iter().find_map(|(_, plan)| plan.to_spawn.first()) {
+                Some((_, _, _, dataset)) => {
+                    crate::dataaccelerator::spice_sys::shared_location_id(dataset)
+                        .await
+                        .map_or(true, |id| id.is_some())
+                }
+                None => false,
+            };
+            self.ensure_catalog_slot_available(shared).await?;
         }
 
         // Fail loudly when nothing is eligible: an empty result is a
