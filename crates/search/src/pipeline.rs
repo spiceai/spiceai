@@ -170,7 +170,7 @@ impl<A: CandidateAggregation> SearchPipeline<A> {
                 columns.push(ident(g.value_projection_name()).alias(SEARCH_VALUE_COLUMN_NAME));
 
                 let lp = construct_logical_plan(
-                    g.search(query.clone())
+                    g.search(query.clone(), Some(candidate_limit))
                         .context(SearchRequestConstructionSnafu)?,
                     tbl,
                     columns,

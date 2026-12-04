@@ -969,6 +969,20 @@ impl TableProvider for VectorSearchUDTFProvider {
 
         base_expr.push(score_expr.clone().alias(SEARCH_SCORE_COLUMN_NAME));
 
+        // Rows tied on `_score` (duplicate or identical embeddings) are ordered by primary key so
+        // `limit` keeps the same rows on every run; without a primary key, by the embedded column.
+        let mut tie_break = get_primary_keys(&self.underlying).unwrap_or_default();
+        if tie_break.is_empty() {
+            tie_break.push(embed_col.clone());
+        }
+        for name in &tie_break {
+            if !base_expr.iter().any(|expr| expr.qualified_name().1 == *name) {
+                base_expr.push(ident(name));
+            }
+        }
+        let mut sort_exprs = vec![SortExpr::new(score_expr.clone(), false, false)];
+        sort_exprs.extend(tie_break.iter().map(|name| SortExpr::new(ident(name), true, true)));
+
         // Only project `_score` into the output when the caller asked for it
         // AND either asked for all columns or explicitly projected that index.
         if let Some(idx) = search_field_index
@@ -979,7 +993,7 @@ impl TableProvider for VectorSearchUDTFProvider {
 
         let final_plan = scan
             .project(base_expr)?
-            .sort(vec![SortExpr::new(score_expr, false, false)])?
+            .sort(sort_exprs)?
             .limit(0, Some(resolve_limit(self.args.limit, limit)))?
             // Keep the score calculation and helper columns in a subquery,
             // then project the user-visible output schema.

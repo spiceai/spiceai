@@ -873,11 +873,16 @@ impl ReciprocalRankFusion {
                 }
             }));
 
+            // Rows tied on fused score are ordered by the join key (the primary key, or the
+            // internal row id when there is none), so `limit` keeps the same rows on every run.
             let sorted = joined
                 .select(columns)?
                 .aggregate(vec![join_key], agg_cols)?
-                .drop_columns(&[RRF_ROW_ID_COLUMN_NAME])?
-                .sort(vec![col(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)])?;
+                .sort(vec![
+                    col(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false),
+                    ident(&join_key_name).sort(true, true),
+                ])?
+                .drop_columns(&[RRF_ROW_ID_COLUMN_NAME])?;
 
             // Apply the RRF-level limit so `FROM rrf(..., limit => N)` alone is
             // sufficient — users don't have to add an outer LIMIT clause.
@@ -963,6 +968,10 @@ impl ReciprocalRankFusion {
             .clone()
             .or(Self::infer_join_key(per_table_pks.as_slice()));
 
+        let rank_tie_break = join_key
+            .clone()
+            .unwrap_or_else(|| col(RRF_ROW_ID_COLUMN_NAME));
+
         let prepared_dfs: Vec<DataFrame> = search_dfs
             .into_iter()
             .enumerate()
@@ -1041,7 +1050,8 @@ impl ReciprocalRankFusion {
                 // subqueries carry conflicting pre-existing sort orders.
                 .repartition(Partitioning::RoundRobinBatch(1))?;
 
-                Self::with_rank(df_with_id).and_then(|df| df.alias(&format!("search_{i}")))
+                Self::with_rank(df_with_id, rank_tie_break.clone())
+                    .and_then(|df| df.alias(&format!("search_{i}")))
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -1113,9 +1123,12 @@ impl ReciprocalRankFusion {
     }
 
     // Window and rank a search subquery by its `_score` field.
-    fn with_rank(df: DataFrame) -> Result<DataFrame> {
+    // Rank rows by `_score` descending. Rows tied on score are ranked by `tie_break` ascending
+    // (the join key), not by the order the search returned them in: a full-text index orders
+    // tied rows by where it wrote them, which differs between builds of the same data.
+    fn with_rank(df: DataFrame, tie_break: Expr) -> Result<DataFrame> {
         let rank_expr = row_number()
-            .order_by(vec![col("_score").sort(false, false)])
+            .order_by(vec![col("_score").sort(false, false), tie_break.sort(true, true)])
             .build()?
             .alias("rank");
 
