@@ -1091,7 +1091,11 @@ async fn writes(turns: &mut Turns) {
         );
     }
     if compact_samples > 0 {
-        report(&label, &format!("{APPENDS} appends + compaction wall"), &mut compact_wall);
+        report(
+            &label,
+            &format!("{APPENDS} appends + compaction wall"),
+            &mut compact_wall,
+        );
         report(
             &label,
             &format!("{APPENDS} appends + compaction process CPU"),
@@ -1115,7 +1119,10 @@ struct TraceWriter(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl Write for TraceWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("trace buffer").extend_from_slice(bytes);
+        self.0
+            .lock()
+            .expect("trace buffer")
+            .extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -1142,7 +1149,10 @@ fn install_trace_capture() {
 fn trace_note(note: &str) {
     if let Some(buffer) = TRACE.get() {
         let line = format!("{:?} BENCH {note}\n", std::time::SystemTime::now());
-        buffer.lock().expect("trace buffer").extend_from_slice(line.as_bytes());
+        buffer
+            .lock()
+            .expect("trace buffer")
+            .extend_from_slice(line.as_bytes());
     }
 }
 

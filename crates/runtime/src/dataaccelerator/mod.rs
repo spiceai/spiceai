@@ -192,7 +192,7 @@ mod test {
                 unset,
                 Some(crate::builder::spicepod_dataset_source(from)),
             )
-                .expect("the cayenne engine is linked in this test binary");
+            .expect("the cayenne engine is linked in this test binary");
 
             // Post-init: the same pod as an initialized dataset, classified by the engine
             // the way it configures the table.

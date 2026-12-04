@@ -4429,6 +4429,12 @@ mod tests {
         );
     }
 
+    /// Cayenne logical rules registered whatever `cayenne_optimizer_rules` selects. The
+    /// JSON key rewrite reads a key from the column a Cayenne table stores it in rather
+    /// than parsing the document, so it belongs to how Cayenne reads that layout and is
+    /// not one of the selectable rewrites.
+    const UNSELECTABLE_CAYENNE_LOGICAL_RULES: &[&str] = &["cayenne_json_key_rewrite"];
+
     #[test]
     fn test_built_datafusion_uses_conservative_cayenne_optimizer_defaults() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -4449,7 +4455,9 @@ mod tests {
             .optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("cayenne_"))
+            .filter(|name| {
+                name.starts_with("cayenne_") && !UNSELECTABLE_CAYENNE_LOGICAL_RULES.contains(name)
+            })
             .collect();
         let physical_rule_names: Vec<&str> = state
             .physical_optimizers()
@@ -4571,12 +4579,18 @@ mod tests {
 
         let state = df.ctx.state();
         assert!(
-            !state
-                .optimizers()
-                .iter()
-                .any(|r| r.name().starts_with("cayenne_")),
+            !state.optimizers().iter().any(|r| {
+                r.name().starts_with("cayenne_")
+                    && !UNSELECTABLE_CAYENNE_LOGICAL_RULES.contains(&r.name())
+            }),
             "No Cayenne logical optimizer rules should be registered when rule selection is none"
         );
+        for name in UNSELECTABLE_CAYENNE_LOGICAL_RULES {
+            assert!(
+                state.optimizers().iter().any(|r| r.name() == *name),
+                "{name} is not one of the selectable rewrites, so selecting none keeps it"
+            );
+        }
         assert!(
             !state
                 .physical_optimizers()
@@ -5280,7 +5294,11 @@ mod tests {
             .map(|rule| rule.name().to_string())
             // Cayenne-gated logical rules are `cayenne_*`, plus `reorder_join`
             // (the join-reorder rule, which keeps its DataFusion-style name).
-            .filter(|rule_name| rule_name.starts_with("cayenne_") || rule_name == "reorder_join")
+            .filter(|rule_name| {
+                (rule_name.starts_with("cayenne_")
+                    && !UNSELECTABLE_CAYENNE_LOGICAL_RULES.contains(&rule_name.as_str()))
+                    || rule_name == "reorder_join"
+            })
             .collect();
         let physical_rule_names = state
             .physical_optimizers()

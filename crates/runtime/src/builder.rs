@@ -1539,9 +1539,11 @@ pub(crate) fn cayenne_write_profile(
         .iter()
         .find(|registration| registration.engine == runtime_acceleration::Engine::Cayenne)
         .and_then(|registration| {
-            registration
-                .build_with_defaults()?
-                .spicepod_write_profile(acceleration, unset_refresh_mode, connector)
+            registration.build_with_defaults()?.spicepod_write_profile(
+                acceleration,
+                unset_refresh_mode,
+                connector,
+            )
         })
 }
 
