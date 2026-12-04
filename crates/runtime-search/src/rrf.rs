@@ -1128,9 +1128,10 @@ impl ReciprocalRankFusion {
         a.join_on(b, JoinType::Full, vec![key_a.eq(key_b)])
     }
 
-    // Window and rank a search subquery: by `_score` descending. Rows tied on score are ranked by `tie_break` ascending
-    // (the join key), not by the order the search returned them in: a full-text index orders
-    // tied rows by where it wrote them, which differs between builds of the same data.
+    // Window and rank a search subquery by `_score` descending. Rows tied on score are ranked by
+    // `tie_break` ascending (the join key), not by the order the search returned them in: a
+    // full-text index orders tied rows by where it wrote them, which differs between builds of
+    // the same data.
     fn with_rank(df: DataFrame, tie_break: Option<Expr>) -> Result<DataFrame> {
         let mut order = vec![col("_score").sort(false, false)];
         order.extend(tie_break.map(|key| key.sort(true, true)));
