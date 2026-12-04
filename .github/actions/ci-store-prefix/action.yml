@@ -61,7 +61,7 @@ runs:
           # A literal replacement, not sed: a ref may hold `&`, `#` or `\`. bash 5.2 reads `&` in
           # a replacement as the match unless patsub_replacement is off; bash 3.2 has no such option.
           shopt -u patsub_replacement 2>/dev/null || true
-          content="$(cat "$SPICEPOD"; printf x)"
+          content="$(cat "$SPICEPOD" && printf x)"
           content="${content%x}"
           for fixed in cold_start cayenne-cold-sf10 cayenne-cold-sf1000; do
             from="s3://benchmarks/${fixed}/"
