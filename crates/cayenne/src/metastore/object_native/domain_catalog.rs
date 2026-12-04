@@ -950,6 +950,25 @@ impl MetadataCatalog for Domain {
         batch.push(actions::add_cold(ObjRef::of, table_id, cold_files));
         inner.commit(batch).await
     }
+    fn supports_cold_promotion_commit(&self) -> bool {
+        false
+    }
+
+    async fn commit_cold_promotion(
+        &self,
+        _table_id: &str,
+        _replaced_snapshot_id: &str,
+        _new_snapshot_id: &str,
+        _cutoff: i64,
+        _folded_protected_snapshot_ids: &[String],
+        _cold_files: &[ColdTierFile],
+    ) -> CatalogResult<()> {
+        // `supports_cold_promotion_commit` is false, so a promotion on this
+        // metastore holds writers off and commits with `commit_overwrite_to_cold`.
+        Err(invalid(
+            "the object-native metastore commits a datalake promotion only while writers are held off",
+        ))
+    }
     async fn swap_cold_tier_files(
         &self,
         table_id: &str,

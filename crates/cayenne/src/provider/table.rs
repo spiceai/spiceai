@@ -3349,6 +3349,18 @@ pub struct CayenneTableProvider {
     /// first fire.
     #[cfg(test)]
     pub(crate) test_rewrite_post_capture_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only hook run by an off-lock cold promotion after it releases `write_lock`,
+    /// before it builds its plan from the captured view. Consumed on first fire.
+    #[cfg(test)]
+    pub(crate) test_cold_promotion_post_capture_hook:
+        Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only hook after the first carry, before writers are held off.
+    #[cfg(test)]
+    pub(crate) test_cold_promotion_post_carry_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only: fail the next read-back of the snapshot pointer after an off-lock
+    /// cold promotion's commit reported an error, so its outcome stays unknown.
+    #[cfg(test)]
+    pub(crate) test_fail_cold_promotion_readback: Arc<AtomicBool>,
     /// Protected snapshot IDs that should skip deletion filtering.
     ///
     /// When data is inserted while pending deletions exist, the new data is written
@@ -3910,6 +3922,12 @@ pub struct CayenneTableProvider {
     /// committed. Its files are kept, and every later write fails until the
     /// table is reopened from the catalog.
     publication_outcome_unknown: Arc<AtomicBool>,
+    /// Set with [`Self::publication_outcome_unknown`] when an off-lock datalake
+    /// promotion could not learn whether its commit landed: the catalog may then
+    /// hold the promoted rows in its cold manifest while this provider still
+    /// serves them from its warm snapshot, so its queries are refused too, on
+    /// every location, until the table is reopened from the catalog.
+    cold_promotion_outcome_unknown: Arc<AtomicBool>,
     /// For a table in the object-native location: the files its writers have put
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
@@ -4175,6 +4193,12 @@ pub struct CayenneTableProvider {
     /// every `cold_tier_gc_interval_ms` regardless of the (finer) promotion tick
     /// cadence. `None` until the first sweep.
     cold_gc_last_run: Arc<ParkingMutex<Option<Instant>>>,
+    /// Set when a cold promotion that encoded without holding `write_lock` found
+    /// the table changed beyond appends and discarded its output, so the next
+    /// promotion holds `write_lock` throughout and is certain to commit rather than
+    /// repeat the same loss against a table that keeps changing. Cleared by the
+    /// promotion it forces. See [`Self::promote_warm_to_cold`].
+    cold_promotion_locked_next: Arc<AtomicBool>,
     /// `DataFusion` table constraints advertising the primary key (unverified),
     /// so runtime features gated on `TableProvider::constraints()` — e.g.
     /// append-mode refresh's primary-key dedup path — can see it. `None` when
@@ -4238,6 +4262,49 @@ pub(crate) enum RewriteScope {
         cutoff: i64,
         folded: std::collections::HashSet<String>,
     },
+}
+
+/// What a cold promotion that encodes without holding `write_lock` captured while it
+/// held it, and what must still be true when it commits.
+///
+/// The promotion reads the current snapshot's files and the protected snapshots in
+/// its scan view. Its commit retires exactly those, so everything else the warm tier
+/// holds when it commits stays: a file appended to the snapshot is carried into the
+/// new warm snapshot, and a protected snapshot the scan did not read stays
+/// registered. Any other change since the capture — a delete or replacement of a row,
+/// a different snapshot, schema or in-memory tier, a read file that is gone — is not
+/// one the commit can fold in exactly, so the promotion discards its output.
+///
+/// A table takes this path only while it holds no tombstone, insert record, position
+/// delete, inline row or in-memory CDC tier row, so the clear its commit makes of the
+/// deletion state removes nothing that was not folded into the cold files.
+struct ColdPromotionCapture {
+    /// The current snapshot the scan read; its directory takes the appends.
+    snapshot_id: String,
+    /// Forced file removal or schema evolution invalidates the captured scan.
+    structural_version: u64,
+    /// The stored schema the cold files were written under.
+    schema: SchemaRef,
+    /// Names of the files of `snapshot_id` the scan reads.
+    scanned_files: HashSet<String>,
+    /// The protected snapshots the scan reads.
+    folded: HashSet<String>,
+    /// The sequence high-water at capture: every row the scan reads is at or below it.
+    cutoff: i64,
+}
+
+/// A file appended to the captured snapshot during a promotion, linked into the new
+/// warm snapshot.
+struct CarriedWarmFile {
+    name: String,
+}
+
+/// The outcome of [`CayenneTableProvider::reconcile_cold_promotion`].
+enum ColdPromotionReconcile {
+    /// Writers are held off and the carried files are linked: the commit may proceed.
+    Ready(PositionRewriteGuards),
+    /// The table changed in a way the commit cannot fold in; the promotion is discarded.
+    Changed(&'static str),
 }
 
 /// Builder for constructing a `CayenneTableProvider` with optional configuration.
@@ -7973,8 +8040,17 @@ impl CayenneTableProvider {
         ensure_outcome_known(
             &self.publication_outcome_unknown,
             self.table_name(),
-            self.data_in_object_native_location(),
+            self.refuses_queries_until_reload(),
         )
+    }
+
+    /// Whether an unknown publication outcome refuses this table's queries as
+    /// well as its writes: always in the object-native location, and on every
+    /// location after an off-lock datalake promotion whose commit outcome is
+    /// unknown (see [`Self::cold_promotion_outcome_unknown`]).
+    fn refuses_queries_until_reload(&self) -> bool {
+        self.data_in_object_native_location()
+            || self.cold_promotion_outcome_unknown.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -13070,6 +13146,12 @@ impl CayenneTableProvider {
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_post_capture_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_cold_promotion_post_capture_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_cold_promotion_post_carry_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_fail_cold_promotion_readback: Arc::new(AtomicBool::new(false)),
             table_schema: Arc::new(ArcSwap::from_pointee(LiveSchema::new(Arc::clone(
                 &table_metadata.schema,
             )))),
@@ -13221,6 +13303,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
+            cold_promotion_outcome_unknown: Arc::new(AtomicBool::new(false)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
@@ -13280,6 +13363,7 @@ impl CayenneTableProvider {
             background_cold_tier_promoter: Arc::new(std::sync::OnceLock::new()),
             cold_gc_orphaned_first_seen: Arc::new(ParkingMutex::new(HashMap::new())),
             cold_gc_last_run: Arc::new(ParkingMutex::new(None)),
+            cold_promotion_locked_next: Arc::new(AtomicBool::new(false)),
             pk_constraints,
         };
 
@@ -15729,6 +15813,16 @@ impl CayenneTableProvider {
             test_rewrite_capture_probe: Arc::clone(&self.test_rewrite_capture_probe),
             #[cfg(test)]
             test_rewrite_post_capture_hook: Arc::clone(&self.test_rewrite_post_capture_hook),
+            #[cfg(test)]
+            test_cold_promotion_post_capture_hook: Arc::clone(
+                &self.test_cold_promotion_post_capture_hook,
+            ),
+            #[cfg(test)]
+            test_cold_promotion_post_carry_hook: Arc::clone(
+                &self.test_cold_promotion_post_carry_hook,
+            ),
+            #[cfg(test)]
+            test_fail_cold_promotion_readback: Arc::clone(&self.test_fail_cold_promotion_readback),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
             reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
@@ -15799,6 +15893,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::clone(&self.staging_wal_present),
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
+            cold_promotion_outcome_unknown: Arc::clone(&self.cold_promotion_outcome_unknown),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
@@ -15861,6 +15956,7 @@ impl CayenneTableProvider {
             background_cold_tier_promoter: Arc::clone(&self.background_cold_tier_promoter),
             cold_gc_orphaned_first_seen: Arc::clone(&self.cold_gc_orphaned_first_seen),
             cold_gc_last_run: Arc::clone(&self.cold_gc_last_run),
+            cold_promotion_locked_next: Arc::clone(&self.cold_promotion_locked_next),
             pk_constraints: self.pk_constraints.clone(),
         }
     }
@@ -30261,8 +30357,7 @@ impl CayenneTableProvider {
                     table = self.table_metadata.table_name.as_str(),
                     %error,
                     new_snapshot_id = new_snapshot_id.as_str(),
-                    "Failed to populate snapshot manifest before compaction commit; \
-                     scan falls back to directory listing"
+                    "Failed to populate snapshot manifest before compaction commit; scan falls back to directory listing"
                 );
                 None
             }
@@ -30661,22 +30756,6 @@ impl CayenneTableProvider {
         let (scan_view, generation_before, input_epoch) = self.rewrite_scan_view(ctx, true).await?;
         let (stream, ordered) = self.rewrite_stream_from_view(ctx, order, scan_view).await?;
         Ok((stream, generation_before, input_epoch, ordered))
-    }
-
-    /// The full visible scan plan of the datalake move, and the current-dir
-    /// generation sampled before it listed its files. Flushes the inline
-    /// memtable first, so the plan covers every visible row. Starts no
-    /// statistics epoch.
-    async fn rewrite_scan_plan(
-        &self,
-        ctx: &SessionContext,
-    ) -> Result<(Arc<dyn ExecutionPlan>, u64)> {
-        let generation_before = self.prepare_rewrite_scan(ctx).await?;
-        let scan_view = self
-            .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
-            .await?;
-        let plan = self.rewrite_plan_from_view(ctx, scan_view).await?;
-        Ok((plan, generation_before))
     }
 
     /// The unordered scan plan of a rewrite over `scan_view`.
@@ -31305,8 +31384,11 @@ impl CayenneTableProvider {
     /// Returns an error if flushing the mem/inline tiers, the canonical visible
     /// read, the cold object-store write, or the atomic catalog commit fails.
     ///
-    /// Holds `compaction_lock` for the whole graduation, then `write_lock` for
-    /// capture→write→commit. The compaction lock is the primary protection against
+    /// Holds `compaction_lock` for the whole graduation. It takes `write_lock` for the
+    /// capture and the commit; between them a table that holds no deletion state
+    /// encodes without holding writers off, and its commit carries the files appended
+    /// meanwhile (see [`ColdPromotionCapture`]). Any other table holds `write_lock` from
+    /// capture to commit. The compaction lock is the primary protection against
     /// promotion-vs-compaction interleavings: it serializes promotion against
     /// current-snapshot rewrites, protected-snapshot merges, and seq-prefix bakes.
     /// The full rewrite's snapshot-id publish check remains only as a
@@ -31530,6 +31612,258 @@ impl CayenneTableProvider {
         })
     }
 
+    /// Capture the inputs of a cold promotion that will encode without holding
+    /// `write_lock`, or `None` when the table must hold writers off for the whole
+    /// promotion. The caller holds `write_lock` and took `scan_view` under it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the delete files cannot be listed.
+    async fn capture_cold_promotion(
+        &self,
+        scan_view: &ScanView,
+        cutoff: i64,
+    ) -> Result<Option<ColdPromotionCapture>> {
+        let raw = &scan_view.raw;
+        // The commit retires only snapshot files and protected snapshots, so a view
+        // that also reads inline rows or the RAM tier cannot be committed off-lock.
+        let reads_only_files = raw.inlined_view.is_empty()
+            && scan_view.visible_segments.is_empty()
+            && raw.mem_tier_shards.iter().all(|shard| shard.is_empty());
+        if !reads_only_files || self.cached_inlined_row_count() != 0 {
+            return Ok(None);
+        }
+        let scanned_files = raw
+            .warm_files
+            .files
+            .iter()
+            .filter_map(|file| file.object_meta.location.filename().map(str::to_string))
+            .collect();
+        let capture = ColdPromotionCapture {
+            snapshot_id: raw.current_snapshot_id.clone(),
+            structural_version: scan_view.structural_version,
+            schema: self.table_schema(),
+            scanned_files,
+            folded: raw.protected_map.keys().cloned().collect(),
+            cutoff,
+        };
+        if self.cold_promotion_inputs_changed(&capture).is_some() {
+            return Ok(None);
+        }
+        let delete_files = self
+            .catalog
+            .get_table_delete_files(&self.table_metadata.table_id)
+            .await?;
+        Ok(delete_files.is_empty().then_some(capture))
+    }
+
+    /// Why `capture` no longer describes the table, if it does not: something other
+    /// than an append landed since it was taken. Synchronous, so it can be judged
+    /// under `listing_fence`.
+    fn cold_promotion_inputs_changed(
+        &self,
+        capture: &ColdPromotionCapture,
+    ) -> Option<&'static str> {
+        if self
+            .structural_version
+            .read_validated(|| ())
+            .is_none_or(|(version, ())| version != capture.structural_version)
+        {
+            return Some("files were removed or the schema changed during the data move");
+        }
+        if self.get_current_snapshot_id() != capture.snapshot_id {
+            return Some("the table's data was replaced during the data move");
+        }
+        if self.table_schema() != capture.schema {
+            return Some("the table's schema changed during the data move");
+        }
+        if !self.mem_tier.is_empty() {
+            return Some("rows entered the in-memory tier during the data move");
+        }
+        let deletions = self.pk_deletion_snapshot();
+        if self.has_rows_hidden_from_file_statistics()
+            || deletions.delete_len() != 0
+            || deletions.insert_len() != 0
+        {
+            return Some("rows were deleted or replaced during the data move");
+        }
+        let protected = self.protected_snapshot_ids();
+        if !capture.folded.iter().all(|id| protected.contains(id)) {
+            return Some("a protected snapshot the data move read was merged during it");
+        }
+        None
+    }
+
+    /// Link the files appended to the captured snapshot since the last call into
+    /// `new_snapshot_id`, recording each in `carried` with its footer row count.
+    /// Returns `false` when a file the scan read or a previously carried file is no
+    /// longer in the snapshot: committing could restore rows removed in the meantime.
+    async fn carry_appended_warm_files(
+        &self,
+        capture: &ColdPromotionCapture,
+        new_snapshot_id: &str,
+        carried: &mut Vec<CarriedWarmFile>,
+    ) -> Result<bool> {
+        let listed = self
+            .list_snapshot_files_with_sizes(&capture.snapshot_id)
+            .await?;
+        let present: HashSet<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        if capture
+            .scanned_files
+            .iter()
+            .any(|name| !present.contains(name.as_str()))
+            || carried
+                .iter()
+                .any(|file| !present.contains(file.name.as_str()))
+        {
+            return Ok(false);
+        }
+        let already: HashSet<&str> = carried.iter().map(|file| file.name.as_str()).collect();
+        // An empty file is a write in progress, which the scan's listing skips as well.
+        let fresh: Vec<&str> = listed
+            .iter()
+            .filter(|(name, size)| {
+                *size > 0
+                    && !capture.scanned_files.contains(name)
+                    && !already.contains(name.as_str())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if fresh.is_empty() {
+            return Ok(true);
+        }
+        self.link_or_copy_snapshot_files(&capture.snapshot_id, new_snapshot_id, &fresh)
+            .await?;
+        // The links are directory entries of the new snapshot, so they are durable
+        // before the catalog points at it, as encoded files are.
+        if !self.table_metadata.path.starts_with("s3://") {
+            Self::sync_snapshot_dir(&self.snapshot_dir_path_for(new_snapshot_id))
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+        }
+        carried.extend(fresh.into_iter().map(|name| CarriedWarmFile {
+            name: name.to_string(),
+        }));
+        Ok(true)
+    }
+
+    /// Hold writers off and bring the captured promotion up to date with the table:
+    /// wait out in-flight staged writes, flush inline rows a small append left in the
+    /// metastore, check that nothing but appends has landed since `capture`, and link
+    /// the files appended since the last [`Self::carry_appended_warm_files`].
+    ///
+    /// Writers are held off by `write_lock` and `visibility_lock`, the pair every
+    /// append publishes under, so nothing but a background inline flush, which
+    /// publishes a protected snapshot under `listing_fence` alone, can change what is
+    /// checked here before the caller commits. The caller checks that once more under
+    /// the fence it commits under.
+    async fn reconcile_cold_promotion(
+        &self,
+        capture: &ColdPromotionCapture,
+        new_snapshot_id: &str,
+        carried: &mut Vec<CarriedWarmFile>,
+    ) -> Result<ColdPromotionReconcile> {
+        let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
+        let write = loop {
+            if Instant::now() >= deadline
+                || !self
+                    .drain_inflight_staged_writes(
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await
+            {
+                return Ok(ColdPromotionReconcile::Changed(
+                    "in-flight staged writes did not drain before the data move committed",
+                ));
+            }
+            let write = self.write_lock_arc().lock_owned().await;
+            if !self.has_inflight_staging_appends() {
+                break write;
+            }
+            // An append reserved between the wait and the lock; let it publish.
+            drop(write);
+        };
+        // Small appends left in the metastore as inline rows are visible there, and
+        // the commit does not clear them: flush them to files, which then stay.
+        if self.cached_inlined_row_count() > 0 {
+            self.checkpoint_inlined_data().await?;
+        }
+        let visibility = self.visibility_lock_arc().lock_owned().await;
+        let guards = PositionRewriteGuards {
+            _write: write,
+            _visibility: visibility,
+        };
+        if !self.maintenance_still_admitted() {
+            return Ok(ColdPromotionReconcile::Changed(
+                "the table's maintenance was closed during the data move",
+            ));
+        }
+        if self.cached_inlined_row_count() != 0 {
+            return Ok(ColdPromotionReconcile::Changed(
+                "inline rows could not be flushed before the data move committed",
+            ));
+        }
+        if let Some(reason) = self.cold_promotion_inputs_changed(capture) {
+            return Ok(ColdPromotionReconcile::Changed(reason));
+        }
+        if !self
+            .catalog
+            .get_table_delete_files(&self.table_metadata.table_id)
+            .await?
+            .is_empty()
+        {
+            return Ok(ColdPromotionReconcile::Changed(
+                "rows were deleted or replaced during the data move",
+            ));
+        }
+        if !self
+            .carry_appended_warm_files(capture, new_snapshot_id, carried)
+            .await?
+        {
+            return Ok(ColdPromotionReconcile::Changed(
+                "a file the data move read was removed from the warm tier",
+            ));
+        }
+        Ok(ColdPromotionReconcile::Ready(guards))
+    }
+
+    /// Record that a cold promotion discarded its output because the table changed
+    /// beyond appends while it encoded. The warm tier is intact and the uploaded
+    /// objects are left to the cold GC; the next promotion holds writers off, so it
+    /// commits however the table is written.
+    fn discard_cold_promotion(&self, reason: &str) {
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            reason,
+            "Discarding the data move to the datalake; the next move holds writers off until it commits"
+        );
+        maintenance_metrics::track_compaction(
+            self.table_metadata.table_name.as_str(),
+            CompactionKind::Datalake,
+            CompactionOutcome::AbortedConcurrentChange,
+        );
+        self.cold_promotion_locked_next
+            .store(true, Ordering::Release);
+    }
+
+    /// The in-memory visibility flip of a cold promotion that kept the warm content
+    /// it did not read. CALLER MUST HOLD `listing_fence.write()`. Like
+    /// [`Self::publish_overwrite_snapshot_fenced`], but the protected snapshots outside
+    /// `folded` stay registered: their rows were not part of the promotion.
+    fn publish_cold_promotion_fenced(
+        &self,
+        new_snapshot_id: &str,
+        new_listing_table: Arc<ListingTable>,
+        folded: &HashSet<String>,
+    ) {
+        self.update_current_snapshot_id(new_snapshot_id);
+        self.clear_deletion_caches_retaining_unfolded_snapshots(folded);
+        self.invalidate_inlined_cache();
+        self.mark_maintained_aggregates_stale();
+        self.listing_table.store(new_listing_table);
+    }
+
     async fn promote_warm_to_cold_inner(&self) -> Result<bool> {
         // Committed/failed belong to the tracked wrapper (which counts only
         // `Ok(true) | Err`); every non-committed exit below reports itself, so a
@@ -31626,8 +31960,11 @@ impl CayenneTableProvider {
             "Moving warm-tier data to the datalake (Hilbert clustered)"
         );
 
-        // Exclude writers for the whole graduation (mirrors begin_overwrite).
-        let _write_guard = self.write_lock_arc().lock_owned().await;
+        // Exclude writers while the input is captured. A table that holds no deletion
+        // state, in-memory tier or inline rows releases them once the capture is taken
+        // and encodes without holding writers off (see [`ColdPromotionCapture`]); any
+        // other table keeps them out for the whole graduation, as `begin_overwrite` does.
+        let mut write_guard = Some(self.write_lock_arc().lock_owned().await);
 
         // Drain in-flight pipelined Stage-B publishes before capturing the
         // visible set.
@@ -31688,6 +32025,11 @@ impl CayenneTableProvider {
             retain_tombstones_above = ?retention.retain_above,
             "Decided which tombstones the datalake move keeps"
         );
+        // Encoding without holding writers off needs a commit that only folds in
+        // appends, so the table may hold no tombstone the promotion keeps or clears.
+        let no_tombstones = retention.tombstones == 0
+            && retention.retain_above.is_none()
+            && retention.kept_keys.is_none();
 
         // Canonical visible read of the warm tier (all deletes applied,
         // single-version per key) — reuses the proven rewrite read. The
@@ -31698,10 +32040,47 @@ impl CayenneTableProvider {
                 super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
             )),
         );
-        let (plan, _generation_before) = self.rewrite_scan_plan(&ctx).await?;
+        // The full visible view of the data move: the inline memtable is flushed
+        // first, so it covers every visible row, and no statistics epoch starts. It
+        // is taken apart from the plan so the promotion can capture its inputs
+        // before planning.
+        self.prepare_rewrite_scan(&ctx).await?;
+        let scan_view = self
+            .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
+            .await?;
+        // The previous promotion discarded its output because the table changed beyond
+        // appends: this one holds writers off throughout, so it commits.
+        let hold_writers_off = self
+            .cold_promotion_locked_next
+            .swap(false, Ordering::AcqRel);
+        // A table in the object-native location names a snapshot's files from what
+        // its writer recorded, never from a listing, and the appended files carried
+        // below are found by listing; a metastore that cannot commit a promotion
+        // that keeps them leaves nothing to commit off-lock either. Both hold
+        // writers off for the whole promotion.
+        let may_release_writers =
+            !self.data_in_object_native_location() && self.catalog.supports_cold_promotion_commit();
+        let capture = if no_tombstones && may_release_writers && !hold_writers_off {
+            self.capture_cold_promotion(&scan_view, max_sequence)
+                .await?
+        } else {
+            None
+        };
+        if capture.is_some() {
+            drop(write_guard.take());
+        }
+        #[cfg(test)]
+        {
+            let hook = self.test_cold_promotion_post_capture_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let plan = self.rewrite_plan_from_view(&ctx, scan_view).await?;
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
+            writers_held_off = capture.is_none(),
             "Planned the cross-tier read stream for the data move"
         );
 
@@ -31772,6 +32151,60 @@ impl CayenneTableProvider {
             let dir = self.snapshot_dir_path_for(&new_snapshot_id);
             Self::ensure_snapshot_dir_exists(&dir).await?;
         }
+        // The files appended to the captured snapshot while the data was encoded stay
+        // in the warm tier: they are carried into the new warm snapshot. The first
+        // pass links what has landed so far without holding writers off, so the held
+        // pass below carries only what lands after it.
+        let mut carried_warm_files: Vec<CarriedWarmFile> = Vec::new();
+        let _held_guards = if let Some(capture) = capture.as_ref() {
+            #[cfg(test)]
+            self.run_test_pre_rewrite_commit_hook().await;
+            match self
+                .carry_appended_warm_files(capture, &new_snapshot_id, &mut carried_warm_files)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    self.discard_cold_promotion(
+                        "a file the data move read was removed from the warm tier",
+                    );
+                    return Ok(false);
+                }
+                Err(error) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Err(error);
+                }
+            }
+            #[cfg(test)]
+            {
+                let hook = self.test_cold_promotion_post_carry_hook.lock().take();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
+            match self
+                .reconcile_cold_promotion(capture, &new_snapshot_id, &mut carried_warm_files)
+                .await
+            {
+                Ok(ColdPromotionReconcile::Ready(guards)) => Some(guards),
+                Ok(ColdPromotionReconcile::Changed(reason)) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    self.discard_cold_promotion(reason);
+                    return Ok(false);
+                }
+                Err(error) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         // The kept key tombstones, rewritten into delete files of the new
         // snapshot, which the commit registers in place of every existing one.
         // A table on a remote path keeps every tombstone above the cutoff
@@ -31794,10 +32227,36 @@ impl CayenneTableProvider {
         // visibility flip. The hold is BOUNDED: the commit's write-conflict
         // retry loop is capped at DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS (4)
         // short transactions with ~10ms-base Fibonacci backoff (worst case
-        // tens of ms of sleep), and conflicts are rare here — promotion
-        // already serializes with this table's writers via `write_lock`.
+        // tens of ms of sleep), and conflicts are rare here — the commit runs
+        // with this table's writers excluded via `write_lock`.
         // Briefly blocked scans beat the double-count.
         let new_listing_table = self.build_overwrite_listing_table(&new_snapshot_id)?;
+        if !carried_warm_files.is_empty() {
+            // The new warm snapshot holds the carried files, so its manifest is
+            // authored before the commit makes it current. `min = 0` is the
+            // conservative tag (always eligible for a seq-prefix bake); a manifest
+            // failure leaves the scan on the directory listing.
+            let high_water = self.sequence_high_water().await;
+            if let Err(error) = self
+                .upsert_snapshot_manifest_from_files(
+                    &new_snapshot_id,
+                    ManifestSequenceTag::Uniform {
+                        min: 0,
+                        max: high_water,
+                    },
+                )
+                .await
+            {
+                tracing::warn!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    %error,
+                    new_snapshot_id = new_snapshot_id.as_str(),
+                    "Failed to populate snapshot manifest before compaction commit; \
+                     scan falls back to directory listing"
+                );
+            }
+        }
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
@@ -31839,41 +32298,144 @@ impl CayenneTableProvider {
         // authoritative count; if it never lands, staying inexact is the right
         // resting state anyway.
         self.table_statistics.write().count_exact = false;
+        // Whether the commit left protected snapshots the scan did not read, whose
+        // rows the re-baseline below cannot count.
+        let mut kept_unread_protected = false;
         {
             let fence = self.listing_fence.write().await;
-            if let Err(error) = self
-                .catalog
-                .commit_overwrite_to_cold(
-                    &self.table_metadata.table_id,
-                    &new_snapshot_id,
-                    &cold_files,
-                    keep,
-                )
-                .await
-            {
-                drop(fence);
-                if let Some(files) = rewritten_delete_files.as_deref() {
-                    let paths: Vec<std::path::PathBuf> = files
-                        .iter()
-                        .map(|file| std::path::PathBuf::from(&file.path))
-                        .collect();
-                    super::delete::cleanup_uncommitted_delete_paths(
-                        &paths,
-                        self.dataset_storage.as_deref(),
-                    )
-                    .await;
+            if let Some(capture) = capture.as_ref() {
+                // A background inline flush publishes a protected snapshot under the
+                // fence without `write_lock`, so what the held checks saw is judged
+                // once more here, where nothing can change it before the commit.
+                if let Some(reason) = self.cold_promotion_inputs_changed(capture) {
+                    drop(fence);
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    self.discard_cold_promotion(reason);
+                    return Ok(false);
                 }
-                return Err(error.into());
-            }
-            // Cold graduation's content is the registered cold files; the overwrite
-            // clear drops the warm tier's inline corpus with nothing to replace it,
-            // so there are no inline rows to republish.
-            self.publish_overwrite_snapshot_fenced(&new_snapshot_id, new_listing_table, None, None);
-            // The publish cleared the whole deletion index; restore the tombstones
-            // the commit kept, under the same fence, so no scan pairs the new cold
-            // manifest with an index missing them.
-            if let Some(retained) = retained_tombstones {
-                self.install_retained_tombstones(retained);
+                kept_unread_protected = self.protected_snapshot_ids().len() > capture.folded.len();
+                let folded_ids: Vec<String> = capture.folded.iter().cloned().collect();
+                if let Err(error) = self
+                    .catalog
+                    .commit_cold_promotion(
+                        &self.table_metadata.table_id,
+                        &capture.snapshot_id,
+                        &new_snapshot_id,
+                        capture.cutoff,
+                        &folded_ids,
+                        &cold_files,
+                    )
+                    .await
+                {
+                    if matches!(
+                        error,
+                        CatalogError::SnapshotReplaced { .. }
+                            | CatalogError::ProtectedSnapshotsReplaced { .. }
+                    ) {
+                        drop(fence);
+                        self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                            .await;
+                        self.discard_cold_promotion(
+                            "the metastore moved to another warm snapshot during the data move",
+                        );
+                        return Ok(false);
+                    }
+                    // A failed COMMIT response is not evidence of a rollback.
+                    // Read the authoritative snapshot pointer before deleting
+                    // files that may already be serving as the new warm tier.
+                    let readback = self
+                        .catalog
+                        .get_table(&self.table_metadata.table_name)
+                        .await;
+                    #[cfg(test)]
+                    let readback = if self
+                        .test_fail_cold_promotion_readback
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        Err(CatalogError::InvalidOperationNoSource {
+                            message: "injected cold-promotion read-back failure".to_string(),
+                        })
+                    } else {
+                        readback
+                    };
+                    match readback {
+                        Ok(table)
+                            if table.table_id == self.table_metadata.table_id
+                                && table.current_snapshot_id == new_snapshot_id => {}
+                        Ok(table)
+                            if table.table_id == self.table_metadata.table_id
+                                && table.current_snapshot_id == capture.snapshot_id =>
+                        {
+                            drop(fence);
+                            self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                                .await;
+                            return Err(Error::Catalog { source: error });
+                        }
+                        _ => {
+                            // The shared flag first: a scan that sees the cold one
+                            // then also sees it, and refuses.
+                            self.publication_outcome_unknown
+                                .store(true, Ordering::Release);
+                            self.cold_promotion_outcome_unknown
+                                .store(true, Ordering::Release);
+                            drop(fence);
+                            return Err(Error::IncompleteWrite {
+                                table: self.table_metadata.table_name.clone(),
+                                message: format!(
+                                    "the datalake data move's commit failed ({error}), and its outcome could not be confirmed. Its files are kept, and the table must be reloaded from its catalog. Restart Spice to reload it"
+                                ),
+                            });
+                        }
+                    }
+                }
+                self.publish_cold_promotion_fenced(
+                    &new_snapshot_id,
+                    new_listing_table,
+                    &capture.folded,
+                );
+                self.new_files_since_last_compaction
+                    .store(carried_warm_files.len(), Ordering::Release);
+            } else {
+                if let Err(error) = self
+                    .catalog
+                    .commit_overwrite_to_cold(
+                        &self.table_metadata.table_id,
+                        &new_snapshot_id,
+                        &cold_files,
+                        keep,
+                    )
+                    .await
+                {
+                    drop(fence);
+                    if let Some(files) = rewritten_delete_files.as_deref() {
+                        let paths: Vec<std::path::PathBuf> = files
+                            .iter()
+                            .map(|file| std::path::PathBuf::from(&file.path))
+                            .collect();
+                        super::delete::cleanup_uncommitted_delete_paths(
+                            &paths,
+                            self.dataset_storage.as_deref(),
+                        )
+                        .await;
+                    }
+                    return Err(error.into());
+                }
+                // Cold graduation's content is the registered cold files; the overwrite
+                // clear drops the warm tier's inline corpus with nothing to replace it,
+                // so there are no inline rows to republish.
+                self.publish_overwrite_snapshot_fenced(
+                    &new_snapshot_id,
+                    new_listing_table,
+                    None,
+                    None,
+                );
+                // The publish cleared the whole deletion index; restore the tombstones
+                // the commit kept, under the same fence, so no scan pairs the new cold
+                // manifest with an index missing them.
+                if let Some(retained) = retained_tombstones {
+                    self.install_retained_tombstones(retained);
+                }
             }
             // The third publication step, under the same fence: hand the manifest
             // this commit just wrote to the scan path as the cold half of the new
@@ -31913,45 +32475,61 @@ impl CayenneTableProvider {
         // undercount as exact. An overflowing total reads as unknown like any other
         // unreadable count. (Unreachable for a real table — it needs more live rows
         // than `i64::MAX` — but the exactness claim should not rest on that.)
-        let mut live_rows: Option<i64> = Some(0);
-        let mut counts_known = true;
-        for file in cold_files.iter() {
-            live_rows = live_rows.and_then(|sum| sum.checked_add(file.row_count.max(0)));
-            counts_known &= file.row_count > 0;
-        }
-        let counts_known = counts_known && live_rows.is_some();
-        let live_rows = live_rows.unwrap_or(0);
-        if !counts_known {
-            tracing::debug!(
-                target: "cayenne::compaction",
-                table = self.table_metadata.table_name.as_str(),
-                manifest_files = cold_files.len(),
-                "Datalake manifest carries an unknown row count; leaving the maintained count inexact"
-            );
-        }
-        if retention.retain_above.is_some() {
-            // Kept tombstones still hide rows the manifest counts, so its sum
-            // over-counts and nothing here knows by how much. The promotion moved
-            // rows without changing which are live, so the record captured before
-            // the commit (which deleted it) still describes the live count; it is
-            // written back held inexact, as `has_pending_deletions()` also holds
-            // the served count while those tombstones remain.
-            self.write_rebaselined_row_count(
-                stats_baseline,
-                RowCountUpdate::Delta {
-                    delta: 0,
-                    exact: false,
-                },
-            )
-            .await;
-        } else if counts_known {
-            self.set_persisted_row_count(stats_baseline, live_rows)
+        if capture.is_some() {
+            // An off-lock promotion moved rows and changed none's liveness: no
+            // tombstone existed to clear, and nothing but appends landed. The record
+            // captured before the commit (which deleted it) still counts every write
+            // whose delta maintenance applied, and the deltas still queued add the
+            // rest, with their column statistics, so it is written back unchanged.
+            // Setting the count to the rows this promotion moved and carried would
+            // count a still-queued delta's rows twice.
+            self.write_rebaselined_row_count(stats_baseline, RowCountUpdate::Unchanged)
                 .await;
         } else {
-            self.taint_persisted_row_count_exactness().await;
+            let mut live_rows: Option<i64> = Some(0);
+            let mut counts_known = true;
+            for file in cold_files.iter() {
+                live_rows = live_rows.and_then(|sum| sum.checked_add(file.row_count.max(0)));
+                counts_known &= file.row_count > 0;
+            }
+            let counts_known = counts_known && live_rows.is_some();
+            let live_rows = live_rows.unwrap_or(0);
+            if !counts_known {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    manifest_files = cold_files.len(),
+                    "Datalake manifest carries an unknown row count; leaving the maintained count inexact"
+                );
+            }
+            if retention.retain_above.is_some() {
+                // Kept tombstones still hide rows the manifest counts, so its sum
+                // over-counts and nothing here knows by how much. The promotion moved
+                // rows without changing which are live, so the record captured before
+                // the commit (which deleted it) still describes the live count; it is
+                // written back held inexact, as `has_pending_deletions()` also holds
+                // the served count while those tombstones remain.
+                self.write_rebaselined_row_count(
+                    stats_baseline,
+                    RowCountUpdate::Delta {
+                        delta: 0,
+                        exact: false,
+                    },
+                )
+                .await;
+            } else if counts_known {
+                self.set_persisted_row_count(stats_baseline, live_rows)
+                    .await;
+            } else {
+                self.taint_persisted_row_count_exactness().await;
+            }
         }
 
-        if let Err(error) = self.prune_snapshot_manifest_to(&new_snapshot_id).await {
+        // The prune drops every other snapshot's manifest rows, which would include
+        // a kept protected snapshot's; its scans then list its directory instead.
+        if !kept_unread_protected
+            && let Err(error) = self.prune_snapshot_manifest_to(&new_snapshot_id).await
+        {
             tracing::warn!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
@@ -32087,6 +32665,11 @@ impl CayenneTableProvider {
         let _cold_merge_guard = self.cold_merge_lock.lock().await;
         let _compaction_guard = self.compaction_lock.read().await;
         if !self.maintenance_still_admitted() {
+            return Ok(false);
+        }
+        // It publishes the catalog's manifest as the cold half of this provider's
+        // snapshot, which an unknown earlier outcome may no longer match.
+        if self.ensure_publication_outcome_known().is_err() {
             return Ok(false);
         }
 
@@ -50176,8 +50759,9 @@ impl TableProvider for CayenneTableProvider {
         // A table in the object-native location whose write could not learn
         // whether it committed may hold in memory a view its state no longer
         // has, so it answers no query until it is reloaded rather than return
-        // rows that may be wrong.
-        if self.data_in_object_native_location() {
+        // rows that may be wrong; so does any table after an off-lock datalake
+        // promotion whose outcome is unknown.
+        if self.refuses_queries_until_reload() {
             self.ensure_publication_outcome_known()
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
         }
@@ -50203,6 +50787,12 @@ impl TableProvider for CayenneTableProvider {
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
+        // A datalake promotion's commit may have become unknown while this capture
+        // waited for the listing fence; the view it captured is not served then.
+        if self.refuses_queries_until_reload() {
+            self.ensure_publication_outcome_known()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        }
         // A table that serves another instance's writes reads files that
         // instance reclaims on its own schedule, so its scans stop at the
         // retention counted from the latest head read that found the view's
@@ -91818,6 +92408,8 @@ mod tests {
     mod append_only_compaction;
 
     mod auto_deletion_mode;
+
+    mod cold_promotion_off_lock;
 
     mod bake_isolation;
 
