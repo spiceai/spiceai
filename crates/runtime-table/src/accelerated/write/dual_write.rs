@@ -996,6 +996,15 @@ mod tests {
         }
     }
 
+    /// A target no other instance writes, so the sinks' recheck allows it.
+    fn unshared_target() -> super::CayenneWriteTarget {
+        super::CayenneWriteTarget::Partitioned(Arc::new(
+            datafusion::datasource::empty::EmptyTable::new(Arc::new(
+                arrow::datatypes::Schema::empty(),
+            )),
+        ))
+    }
+
     // ── DualWriteDeletionSink ─────────────────────────────────────────
 
     #[tokio::test]
@@ -1004,6 +1013,7 @@ mod tests {
             federated_plan: count_exec(5),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let count = sink
@@ -1019,6 +1029,7 @@ mod tests {
             federated_plan: ErrorExec::new_arc("federated delete failed"),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1034,6 +1045,7 @@ mod tests {
             federated_plan: count_exec(5),
             accelerator_plan: ErrorExec::new_arc("accelerator delete failed"),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1051,6 +1063,7 @@ mod tests {
             federated_plan: count_exec(3),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let count = sink
@@ -1066,6 +1079,7 @@ mod tests {
             federated_plan: ErrorExec::new_arc("federated update failed"),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1081,6 +1095,7 @@ mod tests {
             federated_plan: count_exec(3),
             accelerator_plan: ErrorExec::new_arc("accelerator update failed"),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink

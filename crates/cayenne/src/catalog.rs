@@ -477,7 +477,10 @@ impl DataWriteGate {
         own: std::sync::Arc<str>,
     ) {
         let named = self.state.names.set(WriterNames { writer, own });
-        debug_assert!(named.is_ok(), "a gate's writers are named once, as its log opens");
+        debug_assert!(
+            named.is_ok(),
+            "a gate's writers are named once, as its log opens"
+        );
     }
 
     /// The error for a write this gate does not allow now, to `dataset`.

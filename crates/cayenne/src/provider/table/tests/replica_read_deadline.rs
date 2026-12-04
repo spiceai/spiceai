@@ -626,11 +626,7 @@ async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
         "expected '{expected}', got: {refused}"
     );
 
-    let other = Arc::new(
-        Arc::new(tokio::sync::Mutex::new(()))
-            .lock_owned()
-            .await,
-    );
+    let other = Arc::new(Arc::new(tokio::sync::Mutex::new(())).lock_owned().await);
     let rows = tokio::time::timeout(
         Duration::from_secs(30),
         crate::provider::write_lock_held::scope(other, plan_and_run(&replica)),

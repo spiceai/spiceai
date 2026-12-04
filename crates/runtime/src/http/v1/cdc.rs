@@ -135,12 +135,14 @@ pub(crate) async fn post(
                 }),
             )
                 .into_response(),
-            Err(e @ IngestError::NotRegistered { .. }) => match refused_off_writer(&app, &name).await {
-                Some(message) => {
-                    (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
+            Err(e @ IngestError::NotRegistered { .. }) => {
+                match refused_off_writer(&app, &name).await {
+                    Some(message) => {
+                        (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
+                    }
+                    None => ingest_error_response(&e),
                 }
-                None => ingest_error_response(&e),
-            },
+            }
             Err(e) => ingest_error_response(&e),
         }
     }
@@ -149,21 +151,20 @@ pub(crate) async fn post(
 /// The refusal of a push to `name` on an instance that does not write it: the
 /// change stream that applies pushes runs only on the instance that writes the
 /// dataset's shared acceleration. `None` unless `name` is a `from: cdc:…`
-/// dataset whose shared acceleration another instance writes.
+/// dataset whose shared acceleration another instance, named by its lease,
+/// writes.
 #[cfg(feature = "debezium")]
 async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<String> {
-    use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
     use datafusion::common::TableReference;
 
-    let requested =
-        TableReference::parse_str(name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
+    // The names the ingest registry accepts: a dataset's own name and its
+    // bare table name, so the writer accepts the push the refusal points to.
     let dataset = {
         let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
             .await
             .ok()?;
         let dataset = app.as_ref()?.datasets.iter().find(|d| {
-            TableReference::parse_str(&d.name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
-                == requested
+            d.name == name || d.name.rsplit('.').next().is_some_and(|bare| bare == name)
         })?;
         if !dataset.from.starts_with("cdc:") {
             return None;
@@ -178,12 +179,14 @@ async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Optio
         .runtime_status()
         .dataset_writer(&TableReference::parse_str(&dataset))
     {
-        runtime_status::WriterKnown::Shared(writer)
-            if writer.as_deref() != Some(util::instance_id::instance_id()) =>
+        // Only a writer the lease names: while none is known this instance may
+        // be about to take the dataset over, so the push is not refused.
+        runtime_status::WriterKnown::Shared(Some(writer))
+            if writer != util::instance_id::instance_id() =>
         {
             Some(runtime_status::write_refused_off_writer_message(
                 &dataset,
-                writer.as_deref(),
+                Some(&writer),
             ))
         }
         _ => None,

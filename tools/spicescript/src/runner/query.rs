@@ -231,7 +231,14 @@ pub(super) async fn answer_attempt(
     {
         Ok(batches) => batches,
         Err(e) if q.expect_error => {
-            check_error_text(&e, q.error_contains.as_deref().map(|text| instance.sql(text)).transpose()?.as_deref())?;
+            check_error_text(
+                &e,
+                q.error_contains
+                    .as_deref()
+                    .map(|text| instance.sql(text))
+                    .transpose()?
+                    .as_deref(),
+            )?;
             return Ok(None);
         }
         Err(e) if q.protocols.is_some() => {
