@@ -120,7 +120,8 @@ impl PreparedResolvedAppend {
         }
         // The commit names the new snapshot's files with their digests; hash
         // them now, before the locks scans also take.
-        self.table
+        let _prehashed = self
+            .table
             .prehash_new_snapshot_digests(&self.snapshot_id)
             .await;
         let lock_start = Instant::now();
@@ -152,9 +153,8 @@ impl PreparedResolvedAppend {
         let manifest = self
             .table
             .new_protected_snapshot_manifest(&self.snapshot_id, sequence)
-            .await;
-        self.table.forget_prehashed_digests(&self.snapshot_id);
-        let manifest = manifest.map_err(Failure::discard)?;
+            .await
+            .map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
         commit_metadata(catalog, &mut prepared, &manifest).await?;
         self.table.uncommitted_files().forget(&self.snapshot_id);

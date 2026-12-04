@@ -287,10 +287,21 @@ impl CayenneStagedAppend {
         self.write_wal().await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_wal_write", wal_start);
 
+        // The appended files' digests, hashed before the locks scans also take
+        // and recorded below before the append is acknowledged.
+        let staged_digests = if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
+            self.table
+                .hash_staged_plain_append(&self.staging_snapshot_id)
+                .await
+        } else {
+            Vec::new()
+        };
+
         let lock_start = Instant::now();
-        let _visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
-        let _fence = self.table.lock_listing_fence_write_owned().await;
+        let visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
+        let fence = self.table.lock_listing_fence_write_owned().await;
         record_cayenne_write_phase(self.table.table_name(), "publish_lock_wait", lock_start);
+        let moved_into = self.table.get_current_snapshot_id();
 
         let move_start = Instant::now();
         self.move_staged_files().await?;
@@ -302,6 +313,21 @@ impl CayenneStagedAppend {
             .publish_current_snapshot_files_changed_under_held_fence();
         self.table.mark_maintained_aggregates_stale();
         record_cayenne_write_phase(self.table.table_name(), "publish_commit", commit_start);
+        drop(fence);
+        drop(visibility_guard);
+
+        // The rows are already visible, so a failure here does not fail the
+        // append: post-write maintenance records the files, hashing them then.
+        if let Err(error) = self
+            .table
+            .record_staged_plain_append_digests(&moved_into, staged_digests)
+            .await
+        {
+            tracing::warn!(
+                "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
+                self.table.table_name(),
+            );
+        }
         Ok(())
     }
 
