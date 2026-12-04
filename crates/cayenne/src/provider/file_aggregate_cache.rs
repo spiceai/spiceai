@@ -79,8 +79,8 @@ limitations under the License.
 //! evicted least recently used first, across all tables. A file whose state
 //! exceeds [`MAX_ENTRY_BYTES`] is not kept, and its plan shape stops being
 //! cached: a high-cardinality grouping gains little from a cache. Entries of
-//! retired files are dropped when Cayenne retires the files, and a table's
-//! entries are dropped with the table.
+//! retired files are the first evicted (see [`FileAggregateCache::retire`] for
+//! why they are not dropped), and a table's entries are dropped with the table.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -244,11 +244,17 @@ struct StoreEntry {
     last_used: u64,
 }
 
+/// Where a store's clock starts. Uses count up from here; a retired entry takes
+/// a tick below every other (see [`Store::demote`]), counting down from here.
+const CLOCK_START: u64 = 1 << 62;
+
 /// Cached states under a byte budget, evicted least recently used first.
 struct Store {
     budget: usize,
     bytes: usize,
     clock: u64,
+    /// The tick the last demoted entry took; every use's tick is above it.
+    front: u64,
     entries: HashMap<EntryKey, StoreEntry>,
     /// `last_used` → key, oldest first.
     recency: BTreeMap<u64, EntryKey>,
@@ -259,7 +265,8 @@ impl Store {
         Self {
             budget,
             bytes: 0,
-            clock: 0,
+            clock: CLOCK_START,
+            front: CLOCK_START,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
         }
@@ -314,6 +321,18 @@ impl Store {
             self.recency.remove(&entry.last_used);
             self.bytes -= entry.bytes;
         }
+    }
+
+    /// Makes `key` the next entry evicted, ahead of every entry not demoted;
+    /// a later use moves it back like any other.
+    fn demote(&mut self, key: &EntryKey) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        self.recency.remove(&entry.last_used);
+        self.front -= 1;
+        entry.last_used = self.front;
+        self.recency.insert(self.front, key.clone());
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&EntryKey) -> bool) {
@@ -404,8 +423,8 @@ pub struct FileAggregateCacheCounters {
     /// Files a run read with its ordinary scan rather than from or into the
     /// cache, including `unproven_files`.
     pub fresh_files: u64,
-    /// Entries of this table the store holds now (eviction and retirement
-    /// remove them).
+    /// Entries of this table the store holds now (eviction removes them;
+    /// retirement only puts them first in line for it).
     pub resident_entries: u64,
 }
 
@@ -471,16 +490,32 @@ pub(crate) enum Lookup {
 }
 
 impl FileAggregateCache {
-    /// Drops the entries of files Cayenne retired.
+    /// Makes the entries of files Cayenne retired the first to be evicted.
+    ///
+    /// They are not dropped, because a retired path need not be the file's
+    /// last name. A subset compaction hard-links the files it leaves unchanged
+    /// into the new snapshot's directory, so the sweep that later unlinks the
+    /// old directory retires names the live snapshot still reads; an entry
+    /// describes the file's rows, which never change, so it stays exact.
+    /// Dropping it made the first run after each sweep aggregate every
+    /// unchanged file again. A demoted entry a later run uses is moved back by
+    /// that use; one no run uses again goes before any other.
     pub(crate) fn retire<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
         let names: HashSet<&str> = paths.into_iter().map(file_name).collect();
         if names.is_empty() {
             return;
         }
         let id = self.id;
-        self.store
-            .lock()
-            .retain(|key| key.cache != id || !names.contains(key.name.as_ref()));
+        let mut store = self.store.lock();
+        let retired: Vec<EntryKey> = store
+            .entries
+            .keys()
+            .filter(|key| key.cache == id && names.contains(key.name.as_ref()))
+            .cloned()
+            .collect();
+        for key in &retired {
+            store.demote(key);
+        }
     }
 
     /// Every entry of this table as `(file name, file size)`, sorted.
@@ -771,6 +806,46 @@ mod tests {
         assert_eq!(store.bytes, 300);
         assert!(!store.insert(key(1, "e", &shape), batch(1), 301));
         assert_eq!(store.bytes, 300);
+    }
+
+    /// Retiring a path keeps the file's entries, since the same file may be
+    /// live under another directory, but makes them the first evicted, ahead
+    /// of an entry used before them.
+    #[test]
+    fn retiring_a_path_keeps_its_entries_first_in_line_for_eviction() {
+        let store: &'static Mutex<Store> = Box::leak(Box::new(Mutex::new(Store::new(300))));
+        let cache = FileAggregateCache {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            store,
+            seen: Mutex::default(),
+            fills: Mutex::default(),
+            counters: Counters::default(),
+        };
+        let shape = shape("s");
+        {
+            let mut store = store.lock();
+            for name in ["a.vortex", "b.vortex", "c.vortex"] {
+                assert!(store.insert(key(cache.id, name, &shape), batch(1), 100));
+            }
+            // `a` is now the most recently used.
+            assert!(store.get(&key(cache.id, "a.vortex", &shape)).is_some());
+        }
+        // A sweep unlinked `a`'s old name; the live snapshot may still read it.
+        cache.retire([&Path::from("table/snapshot/a.vortex")]);
+        let names = |cache: &FileAggregateCache| -> Vec<String> {
+            cache.entries().into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(names(&cache), vec!["a.vortex", "b.vortex", "c.vortex"]);
+        assert!(
+            store
+                .lock()
+                .insert(key(cache.id, "d.vortex", &shape), batch(1), 100)
+        );
+        assert_eq!(
+            names(&cache),
+            vec!["b.vortex", "c.vortex", "d.vortex"],
+            "the retired entry is evicted before the least recently used one"
+        );
     }
 
     /// A shape is cached from its second run, and never again once a file's

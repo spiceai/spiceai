@@ -73,8 +73,9 @@ limitations under the License.
 //! Entries live in one process-wide store bounded by [`BUDGET_BYTES`] and
 //! evicted least recently used first, across all tables. The bound is fixed:
 //! the store is an accelerator for repeated filters, never a place data must
-//! fit. Entries for retired files are dropped when Cayenne retires the files,
-//! and a table's entries are dropped with the table.
+//! fit. Entries for retired files are the first evicted (see
+//! [`PredicateCache::retire`] for why they are not dropped), and a table's
+//! entries are dropped with the table.
 //!
 //! Only conjuncts the Vortex scan evaluates reach a file's open: a regular
 //! expression or a `json_get*` predicate is evaluated above the scan today, so
@@ -187,11 +188,17 @@ struct StoreEntry {
     last_used: u64,
 }
 
+/// Where a store's clock starts. Uses count up from here; a retired entry takes
+/// a tick below every other (see [`Store::demote`]), counting down from here.
+const CLOCK_START: u64 = 1 << 62;
+
 /// Cached positions under a byte budget, evicted least recently used first.
 struct Store {
     budget: usize,
     bytes: usize,
     clock: u64,
+    /// The tick the last demoted entry took; every use's tick is above it.
+    front: u64,
     entries: HashMap<EntryKey, StoreEntry>,
     /// `last_used` → key, oldest first.
     recency: BTreeMap<u64, EntryKey>,
@@ -203,7 +210,8 @@ impl Store {
         Self {
             budget,
             bytes: 0,
-            clock: 0,
+            clock: CLOCK_START,
+            front: CLOCK_START,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             evictions: 0,
@@ -261,6 +269,18 @@ impl Store {
             self.recency.remove(&entry.last_used);
             self.bytes -= entry.bytes;
         }
+    }
+
+    /// Makes `key` the next entry evicted, ahead of every entry not demoted;
+    /// a later use moves it back like any other.
+    fn demote(&mut self, key: &EntryKey) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        self.recency.remove(&entry.last_used);
+        self.front -= 1;
+        entry.last_used = self.front;
+        self.recency.insert(self.front, key.clone());
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&EntryKey) -> bool) {
@@ -431,16 +451,32 @@ impl Drop for PredicateCache {
 }
 
 impl PredicateCache {
-    /// Drops the entries of files Cayenne retired.
+    /// Makes the entries of files Cayenne retired the first to be evicted.
+    ///
+    /// They are not dropped, because a retired path need not be the file's
+    /// last name. A subset compaction hard-links the files it leaves unchanged
+    /// into the new snapshot's directory, so the sweep that later unlinks the
+    /// old directory retires names the live snapshot still reads; an entry
+    /// describes the file's bytes, which never change, so it stays exact.
+    /// Dropping it made the first scan after each sweep evaluate every
+    /// unchanged file again. A demoted entry a later scan uses is moved back by
+    /// that use; one no scan uses again goes before any other.
     pub(crate) fn retire<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
         let names: std::collections::HashSet<&str> = paths.into_iter().map(file_name).collect();
         if names.is_empty() {
             return;
         }
         let id = self.id;
-        self.store
-            .lock()
-            .retain(|key| key.cache != id || !names.contains(key.name.as_ref()));
+        let mut store = self.store.lock();
+        let retired: Vec<EntryKey> = store
+            .entries
+            .keys()
+            .filter(|key| key.cache == id && names.contains(key.name.as_ref()))
+            .cloned()
+            .collect();
+        for key in &retired {
+            store.demote(key);
+        }
     }
 
     /// Every entry of this table: file path, file size, conjunct, positions.
@@ -1230,35 +1266,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn retiring_a_path_drops_the_entries_of_that_file_name() {
+    fn retiring_a_path_makes_its_entries_the_first_evicted() {
         let cache = PredicateCache::default();
         let conjunct = Arc::new(ConjunctKey {
             conjunct: physical(&col("body").like(lit("%a%"))),
             columns: Vec::new(),
         });
+        let other_table = cache.id + 1_000_000;
         {
             let mut store = cache.store.lock();
             for name in ["a.vortex", "b.vortex"] {
                 assert!(store.insert(entry(cache.id, name, &conjunct), positions(0..4)));
             }
-            // Another table's file of the same name is not this table's to drop.
-            assert!(store.insert(
-                entry(cache.id + 1_000_000, "a.vortex", &conjunct),
-                positions(0..4)
-            ));
+            // Another table's file of the same name is not this table's to retire.
+            assert!(store.insert(entry(other_table, "a.vortex", &conjunct), positions(0..4)));
         }
-        // A write staged the file; the snapshot directory holds it under the same name.
+        // A sweep unlinked the file's old name; another directory may still hold it.
         cache.retire([&Path::from("table/snapshot/a.vortex")]);
         let names: Vec<String> = cache.entries().into_iter().map(|entry| entry.0).collect();
-        assert_eq!(names, vec!["b.vortex".to_string()]);
-        let mut store = cache.store.lock();
-        assert!(
-            store
-                .entries
-                .keys()
-                .any(|key| key.cache == cache.id + 1_000_000)
+        assert_eq!(
+            names,
+            vec!["a.vortex".to_string(), "b.vortex".to_string()],
+            "a retired file's entry is kept"
         );
-        store.retain(|key| key.cache != cache.id + 1_000_000);
+        let mut store = cache.store.lock();
+        // `a` was used after `b`, yet the retirement put it first in line.
+        let order: Vec<(u64, String)> = store
+            .recency
+            .values()
+            .map(|key| (key.cache, key.name.to_string()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (cache.id, "a.vortex".to_string()),
+                (cache.id, "b.vortex".to_string()),
+                (other_table, "a.vortex".to_string()),
+            ]
+        );
+        // A use moves it back behind the entries used before it.
+        assert!(store.get(&entry(cache.id, "a.vortex", &conjunct)).is_some());
+        let first = store
+            .recency
+            .values()
+            .next()
+            .map(|key| key.name.to_string());
+        assert_eq!(first.as_deref(), Some("b.vortex"));
+        store.retain(|key| key.cache != other_table);
+    }
+
+    #[test]
+    fn a_full_store_evicts_retired_entries_before_any_other() {
+        let conjunct = Arc::new(ConjunctKey {
+            conjunct: physical(&col("body").like(lit("%a%"))),
+            columns: Vec::new(),
+        });
+        let one = entry_bytes(&positions(0..10));
+        let mut store = Store::new(2 * one);
+        assert!(store.insert(entry(1, "a", &conjunct), positions(0..10)));
+        assert!(store.insert(entry(1, "b", &conjunct), positions(0..10)));
+        store.demote(&entry(1, "b", &conjunct));
+        assert!(store.insert(entry(1, "c", &conjunct), positions(0..10)));
+        assert!(
+            store.get(&entry(1, "b", &conjunct)).is_none(),
+            "the demoted entry went first"
+        );
+        assert!(store.get(&entry(1, "a", &conjunct)).is_some());
+        assert!(store.get(&entry(1, "c", &conjunct)).is_some());
+        assert_eq!((store.evictions, store.bytes), (1, 2 * one));
     }
 
     #[test]

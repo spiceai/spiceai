@@ -41,11 +41,10 @@ limitations under the License.
 
 use crate::common;
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, StringArray, TimestampNanosecondArray,
-};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, TimestampNanosecondArray};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use cayenne::json_shred::CayenneJsonKeyRewrite;
@@ -363,6 +362,23 @@ struct Fixture {
 
 impl Fixture {
     async fn new(fixture: &TestFixture) -> TestResult<Self> {
+        Self::with_config(
+            fixture,
+            VortexConfig {
+                // A 600-row insert writes a file of its own; a
+                // 40-row insert stays inline, the in-memory rows a
+                // run always reads.
+                inline_max_rows: 100,
+                compaction_background_interval_ms: 0,
+                compaction_trigger_files: 1000,
+                dynamic_tuning: false,
+                ..VortexConfig::default()
+            },
+        )
+        .await
+    }
+
+    async fn with_config(fixture: &TestFixture, vortex_config: VortexConfig) -> TestResult<Self> {
         let name = "otel_logs";
         let table = Arc::new(
             fixture
@@ -377,20 +393,14 @@ impl Fixture {
                         on_conflict: None,
                         base_path: fixture.data_store.base_path(name),
                         partition_column: None,
-                        vortex_config: VortexConfig {
-                            // A 600-row insert writes a file of its own; a
-                            // 40-row insert stays inline, the in-memory rows a
-                            // run always reads.
-                            inline_max_rows: 100,
-                            compaction_background_interval_ms: 0,
-                            compaction_trigger_files: 1000,
-                            dynamic_tuning: false,
-                            ..VortexConfig::default()
-                        },
+                        vortex_config,
                     },
                 )
                 .await?,
         );
+        // As the accelerator does: without the evictor, the last scan's cached view
+        // keeps its snapshot directory from the sweep for as long as the table lives.
+        table.init_scan_view_cache();
         let ctx = session(true)?;
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
         Ok(Self {
@@ -797,4 +807,239 @@ async fn a_volatile_aggregate_is_not_cached(fixture: TestFixture) -> TestResult 
 #[test]
 fn a_volatile_aggregate_is_not_cached_sqlite() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::Sqlite, a_volatile_aggregate_is_not_cached)
+}
+
+/// Rows `ids` as [`rows`] makes them, each `body` but the timeouts given 32
+/// hexadecimal digits of noise, so a file's size follows its row count rather
+/// than how well its values compress.
+fn noisy_rows(ids: std::ops::Range<i64>) -> TestResult<RecordBatch> {
+    let batch = rows(ids.clone())?;
+    let body: StringArray = batch
+        .column(3)
+        .as_string::<i32>()
+        .iter()
+        .zip(ids)
+        .map(|(body, id)| {
+            body.map(|body| {
+                if body.contains("timeout") {
+                    return body.to_string();
+                }
+                let u = id.cast_unsigned();
+                format!(
+                    "{body} {:016x}{:016x}",
+                    u.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    u.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                )
+            })
+        })
+        .collect();
+    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+    columns[3] = Arc::new(body);
+    Ok(RecordBatch::try_new(schema(), columns)?)
+}
+
+/// Paths of the `.vortex` files under `dir`, at any depth, with their link
+/// counts.
+#[cfg(unix)]
+fn vortex_links(dir: &std::path::Path) -> TestResult<Vec<(std::path::PathBuf, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "vortex") {
+                let links = std::fs::metadata(&path)?.nlink();
+                found.push((path, links));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The statements of the carried-files check: the window holds every row, so
+/// every file is cacheable. The first two are aggregates the per-file
+/// aggregate cache answers; the third selects rows, so only the predicate
+/// cache's positions serve it.
+const CARRY_STATEMENTS: &[&str] = &[
+    "SELECT count(*) AS n FROM otel_logs WHERE body LIKE '%timeout%' \
+     AND timestamp > TIMESTAMP '2025-12-31 00:00:00'",
+    "SELECT service_name, count(*) AS n FROM otel_logs \
+     WHERE timestamp > TIMESTAMP '2025-12-31 00:00:00' \
+     GROUP BY 1 ORDER BY n DESC, service_name NULLS FIRST",
+    "SELECT timestamp, service_name FROM otel_logs WHERE body LIKE '%timeout%' \
+     ORDER BY timestamp, service_name NULLS FIRST",
+];
+
+/// The aggregates among [`CARRY_STATEMENTS`].
+const CARRY_AGGREGATES: u64 = 2;
+
+impl Fixture {
+    /// Runs [`CARRY_STATEMENTS`] and compares each answer with the oracle's.
+    async fn run_carry_statements(&self, label: &str) -> TestResult {
+        let oracle = self.oracle()?;
+        for sql in CARRY_STATEMENTS {
+            let actual = rendered(&self.ctx, sql).await?;
+            let expected = rendered(&oracle, sql).await?;
+            if expected.is_empty() {
+                return Err(format!("{label}: the oracle found no rows for {sql}").into());
+            }
+            if actual != expected {
+                return Err(format!(
+                    "{label}: {sql} answered\n{actual:?}\nbut the oracle answered\n{expected:?}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_file_names(&self) -> HashSet<String> {
+        self.table
+            .file_aggregate_cache_entries()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
+/// A subset compaction rewrites the small files and hard-links the others,
+/// unchanged, into the new snapshot's directory; the sweep of the retired
+/// directory then unlinks their old names. They are the same files, so the
+/// next run must still answer them from the per-file aggregate cache and the
+/// predicate cache, and compute only the file the compaction wrote.
+#[cfg(unix)]
+async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
+    fixture: TestFixture,
+) -> TestResult {
+    let mut table = Fixture::with_config(
+        &fixture,
+        VortexConfig {
+            // Small below 256 KiB, settled from 1 MiB: an 8,000-row file sits
+            // between them, so a compaction of the small files leaves it out.
+            target_vortex_file_size_mb: 1,
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 4,
+            inline_max_rows: 100,
+            compaction_background_interval_ms: 0,
+            dynamic_tuning: false,
+            ..VortexConfig::default()
+        },
+    )
+    .await?;
+    for k in 0..3 {
+        table
+            .insert(noisy_rows(k * 8_000..(k + 1) * 8_000)?)
+            .await?;
+    }
+    table.table.drain_in_flight_maintenance().await?;
+    let table_dir = std::path::PathBuf::from(fixture.data_store.base_path("otel_logs"));
+    let sizes: Vec<u64> = vortex_links(&table_dir)?
+        .iter()
+        .map(|(path, _)| std::fs::metadata(path).map(|m| m.len()))
+        .collect::<Result<_, _>>()?;
+    assert!(
+        sizes.len() == 3
+            && sizes
+                .iter()
+                .all(|&size| (256 * 1024..1024 * 1024).contains(&size)),
+        "precondition: three files between the small and settled sizes, so no compaction picks them: {sizes:?}"
+    );
+
+    // The second run admits and fills; the third is answered from the caches.
+    for run in ["first", "second", "third"] {
+        table.run_carry_statements(run).await?;
+    }
+    let cached = table.cached_file_names();
+    assert_eq!(
+        cached.len(),
+        3,
+        "precondition: all three files cached: {cached:?}"
+    );
+
+    // Four small files: a compaction of the small tier, which leaves the
+    // three larger files as they are.
+    for k in 0..4 {
+        let start = 24_000 + k * 2_000;
+        table.insert(noisy_rows(start..start + 2_000)?).await?;
+    }
+    for _ in 0..20 {
+        if table.table.last_small_file_compact_path() == cayenne::LastSmallFileCompactPath::Subset {
+            break;
+        }
+        table.table.maybe_compact_small_files().await?;
+    }
+    table.table.drain_in_flight_maintenance().await?;
+    assert_eq!(
+        table.table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "precondition: a subset compaction ran"
+    );
+    let linked = vortex_links(&table_dir)?
+        .into_iter()
+        .filter(|(_, links)| *links >= 2)
+        .count();
+    assert!(
+        linked >= 2,
+        "precondition: the compaction hard-linked the files it left unchanged ({linked} names with a second link)"
+    );
+    // The compaction scheduled the sweep of the directory it retired; that sweep
+    // defers a directory inside the cleanup grace and comes back after it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let still_linked = loop {
+        let still_linked: Vec<_> = vortex_links(&table_dir)?
+            .into_iter()
+            .filter(|(_, links)| *links >= 2)
+            .collect();
+        if still_linked.is_empty() || std::time::Instant::now() >= deadline {
+            break still_linked;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(
+        still_linked.is_empty(),
+        "precondition: within 60 s the sweep unlinked the retired directory's names: {still_linked:?}"
+    );
+    table.table.drain_in_flight_maintenance().await?;
+
+    let aggregates = table.table.file_aggregate_cache_counters();
+    let positions = table.table.predicate_cache_counters();
+    table.run_carry_statements("after the sweep").await?;
+    let aggregates = (table.table.file_aggregate_cache_counters(), aggregates);
+    let positions = (table.table.predicate_cache_counters(), positions);
+    let now = table.cached_file_names();
+    let carried = now.intersection(&cached).count();
+    let written = u64::try_from(now.difference(&cached).count())?;
+    assert!(
+        written >= 1,
+        "precondition: the compaction's output is cached too: before {cached:?}, after {now:?}"
+    );
+    // Each aggregate answers the three carried files from the cache and computes
+    // only the files the compaction wrote; no file's filter is evaluated again,
+    // since the carried files keep their positions and the compaction recorded
+    // its output's.
+    assert_eq!(
+        (
+            carried,
+            aggregates.0.hits - aggregates.1.hits,
+            aggregates.0.fills - aggregates.1.fills,
+            positions.0.fills - positions.1.fills,
+        ),
+        (3, 3 * CARRY_AGGREGATES, written * CARRY_AGGREGATES, 0),
+        "(carried files, aggregate hits, aggregate fills, filter fills) on the run after the sweep: \
+         aggregates {aggregates:?}, positions {positions:?}, before {cached:?}, after {now:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries_sqlite() -> Result<(), String>
+{
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries,
+    )
 }
