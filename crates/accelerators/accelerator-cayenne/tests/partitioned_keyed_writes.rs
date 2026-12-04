@@ -436,7 +436,17 @@ async fn crash_partitioned_append(
         drop(fence);
         receipt.prepare_deferred_manifest().await.expect("manifest");
         // Every file the deferred manifest names carries the content digest the
-        // open-time check compares, the files this append wrote included.
+        // open-time check compares, the files this append wrote included. An
+        // overlay commits one too, so its files are checked from the moment it
+        // is visible.
+        if receipt.publishes_overlay() {
+            assert!(
+                receipt
+                    .deferred_manifest()
+                    .is_some_and(|manifest| !manifest.is_empty()),
+                "an overlay commits a manifest of the files it wrote"
+            );
+        }
         for file in receipt.deferred_manifest().unwrap_or_default() {
             assert!(
                 file.digest.is_some(),
@@ -481,7 +491,8 @@ async fn crash_partitioned_append(
                     )
                     .await
                     .expect("manifest");
-            } else if receipt.publishes_overlay() {
+            }
+            if receipt.publishes_overlay() {
                 catalog
                     .clear_table_statistics_in_txn(&mut *txn, receipt.table_id())
                     .await
@@ -558,6 +569,68 @@ async fn a_restart_rolls_forward_a_partitioned_append_the_catalog_committed() {
         [(1, 1, 7), (2, 0, 7), (3, 1, 0), (4, 0, 7)]
     );
     assert_eq!(partitioned_wals(dir.path()), 0);
+}
+
+/// Every `.vortex` data file under `dir`.
+fn vortex_files(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(next).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "vortex") {
+                found.insert(path);
+            }
+        }
+    }
+    found
+}
+
+/// A data file an overlay committed whose bytes changed but whose size did not
+/// is found on the next open: the overlay commits a digest for each file it
+/// wrote, so the open-time check has one to compare from the moment the overlay
+/// is visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_rejects_a_same_size_damaged_file_of_a_committed_overlay() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ctx = SessionContext::new();
+    let table = partitioned_table(&ctx, dir.path(), true).await;
+    ctx.register_table("t", Arc::clone(&table))
+        .expect("register");
+    sql(&ctx, "INSERT INTO t VALUES (1, 1, 0), (2, 0, 0), (3, 1, 0)").await;
+    let before = vortex_files(dir.path());
+
+    let overlays = crash_partitioned_append(
+        dir.path(),
+        &table,
+        &[(0, vec![(2, 0, 7), (4, 0, 7)]), (1, vec![(1, 1, 7)])],
+        true,
+    )
+    .await;
+    assert_eq!(overlays, [true, true]);
+    let added: Vec<_> = vortex_files(dir.path())
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert!(!added.is_empty(), "the overlays wrote data files");
+    for file in &added {
+        let mut bytes = std::fs::read(file).expect("read an overlay file");
+        let size = bytes.len();
+        let start = size / 3;
+        for byte in &mut bytes[start..(start + 64).min(size)] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(file, &bytes).expect("damage it, keeping its size");
+    }
+
+    drop(table);
+    ctx.deregister_table("t").expect("deregister");
+    let error = try_partitioned_table(&ctx, dir.path(), true, &[])
+        .await
+        .expect_err("a table with a damaged overlay file must not open as it is");
+    assert!(error.contains("damaged"), "{error}");
 }
 
 /// One write can commit an overlay in one partition and move another

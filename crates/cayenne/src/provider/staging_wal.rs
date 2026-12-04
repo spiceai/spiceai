@@ -684,10 +684,7 @@ impl PreparedStagedAppend {
     /// cannot be loaded, or the target manifest is inconsistent.
     pub async fn prepare_deferred_manifest(&mut self) -> Result<()> {
         if self.overlay {
-            // A protected snapshot records no manifest, as the single-table write's
-            // does not: its files are listed from its own directory.
-            self.deferred_manifest = None;
-            return Ok(());
+            return self.prepare_overlay_manifest().await;
         }
         let source_snapshot_id =
             self.source_snapshot_id
@@ -708,16 +705,7 @@ impl PreparedStagedAppend {
             .into_iter()
             .map(|(file, _)| file)
             .collect::<std::collections::HashSet<_>>();
-        let new_sequence = if let Some(prepared) = &self.prepared_on_conflict {
-            prepared.snapshot_sequence
-        } else if let Some(sequence) = self.append_sequence {
-            sequence
-        } else {
-            return Err(Error::Internal {
-                table: self.table.table_name().to_string(),
-                message: "Deferred append manifest has no reserved append sequence".to_string(),
-            });
-        };
+        let new_sequence = self.manifest_sequence()?;
         let listed_files = self
             .table
             .list_snapshot_files_with_sizes(&self.target_snapshot_id)
@@ -803,13 +791,76 @@ impl PreparedStagedAppend {
             });
         }
         if self.table.records_data_file_digests() {
-            for file in manifest.iter_mut().filter(|file| file.digest.is_none()) {
+            // Only the files this append wrote are hashed. A file the source
+            // snapshot already had keeps the digest its row records, or none when
+            // it was written before digests were recorded: hashing it now would
+            // take whatever it holds at this moment as its true contents.
+            for file in manifest
+                .iter_mut()
+                .filter(|file| file.digest.is_none() && !source_names.contains(&file.file_path))
+            {
                 file.digest = self
                     .table
                     .data_file_digest(&self.target_snapshot_id, &file.file_path)
                     .await;
             }
         }
+        self.deferred_manifest = Some(manifest);
+        Ok(())
+    }
+
+    /// The sequence this append's files are tagged with in its manifest.
+    fn manifest_sequence(&self) -> Result<i64> {
+        if let Some(prepared) = &self.prepared_on_conflict {
+            Ok(prepared.snapshot_sequence)
+        } else if let Some(sequence) = self.append_sequence {
+            Ok(sequence)
+        } else {
+            Err(Error::Internal {
+                table: self.table.table_name().to_string(),
+                message: "Deferred append manifest has no reserved append sequence".to_string(),
+            })
+        }
+    }
+
+    /// The manifest of an overlay's protected snapshot, which holds only the files
+    /// this append wrote, each tagged `[sequence, sequence]` as the post-write
+    /// rebuild tags a protected snapshot. A table that records data-file digests
+    /// commits it with the overlay, so the open-time check has a digest for every
+    /// file the append added from the moment it is visible; a table that does not
+    /// records no manifest here, and the post-write rebuild lists the snapshot's
+    /// directory.
+    async fn prepare_overlay_manifest(&mut self) -> Result<()> {
+        self.deferred_manifest = None;
+        if !self.table.records_data_file_digests() {
+            return Ok(());
+        }
+        let sequence = self.manifest_sequence()?;
+        let mut manifest = Vec::new();
+        for (file_path, file_size_bytes) in self
+            .table
+            .list_snapshot_files_with_sizes(&self.target_snapshot_id)
+            .await?
+        {
+            let (row_count, recorded_statistics) =
+                self.table.file_statistics_to_record(&file_path, None);
+            let digest = self
+                .table
+                .data_file_digest(&self.target_snapshot_id, &file_path)
+                .await;
+            manifest.push(SnapshotFile {
+                table_id: self.table.table_id().to_string(),
+                snapshot_id: self.target_snapshot_id.clone(),
+                row_count,
+                file_path,
+                file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
+                min_sequence: sequence,
+                max_sequence: sequence,
+                digest,
+                recorded_statistics,
+            });
+        }
+        manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
         self.deferred_manifest = Some(manifest);
         Ok(())
     }

@@ -755,7 +755,22 @@ impl CayenneSchemaProvider {
                     &metadata.vortex_config,
                 );
 
-                match builder.open(table_name).await {
+                // `open` does not go through `create_table`, so the table's stored
+                // data files are checked here, as a dataset's are when it opens:
+                // a file that is missing, resized, or whose bytes no longer match
+                // the digest recorded for it is not served as rows.
+                let opened = match builder.open(table_name).await {
+                    Ok(provider) => catalog
+                        .verify_existing_stored_data_files(
+                            table_name,
+                            metadata.vortex_config.verifies_data_file_digests(),
+                        )
+                        .await
+                        .map(|()| provider)
+                        .map_err(crate::provider::Error::from),
+                    Err(e) => Err(e),
+                };
+                match opened {
                     Ok(provider) => Ok(Some(Arc::new(provider) as Arc<dyn TableProvider>)),
                     Err(e) => {
                         tracing::warn!("Failed to open Cayenne table '{table_name}': {e}");
