@@ -1,5 +1,5 @@
 name: postgres-cdc-edge-values
-duration: 71s
+duration: 60s
 tags: [long]
 description: >
   The boundary values of each type (as in edge-values.yaml) arriving through

@@ -466,7 +466,7 @@ jobs:
           CARGO_INCREMENTAL: 0
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
-          cargo build --release -p testoperator
+          cargo build --locked --release -p testoperator
           mkdir -p "$RUNNER_TEMP/spicescript-bin"
           cp "$CARGO_TARGET_DIR/release/testoperator" "$RUNNER_TEMP/spicescript-bin/testoperator"
 

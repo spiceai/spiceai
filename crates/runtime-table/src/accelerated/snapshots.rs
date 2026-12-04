@@ -539,6 +539,15 @@ enum SnapshotAttemptError {
         dataset: TableReference,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// Before step 1: writing Cayenne's in-memory CDC changes to data files, so the
+    /// archive holds every change the snapshot's timestamp counts.
+    #[snafu(display(
+        "Failed to write the in-memory changes of dataset {dataset} to its data files, so no snapshot was created; the next snapshot retries. Cause: {source}"
+    ))]
+    MemTierCheckpoint {
+        dataset: TableReference,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// Step 2: archiving the acceleration and uploading it to the snapshot store.
     #[snafu(display("{source}"))]
     Upload { source: SnapshotUploadError },
@@ -547,7 +556,7 @@ enum SnapshotAttemptError {
 impl SnapshotAttemptError {
     fn is_retriable(&self) -> bool {
         match self {
-            Self::Checkpoint { .. } => true,
+            Self::Checkpoint { .. } | Self::MemTierCheckpoint { .. } => true,
             Self::Upload { source } => source.is_retriable(),
         }
     }
@@ -634,6 +643,30 @@ async fn create_checkpoint_and_snapshot_once(
         Some(CayenneWriteTarget::Staged(table)) => Some(table),
         _ => None,
     };
+    let load_updated_at = || match last_updated_at.load(Ordering::Acquire) {
+        0 => None,
+        i => Some(i),
+    };
+    // CDC changes sit in the in-memory tier until a checkpoint writes them to data
+    // files, and the archive holds only files. The timestamp is read first, so every
+    // change it counts is in the archive and `on_change` never skips a snapshot that
+    // still misses one. Runs before the write lock: CDC applies do not take it, and the
+    // checkpoint acknowledges the source. `mode: memory` tables have no files to add.
+    let mut updated_at_before_checkpoint = None;
+    if snapshot_manager.is_some()
+        && let Some(table) = &cayenne_table
+        && table.is_cdc_memory_mode()
+        && !table.is_memory_resident_mode()
+    {
+        updated_at_before_checkpoint = Some(load_updated_at());
+        table
+            .checkpoint_mem_tier()
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .context(MemTierCheckpointSnafu {
+                dataset: dataset_name.clone(),
+            })?;
+    }
     // Keeps Cayenne maintenance from deleting files until the archive is written.
     // Taken before the write lock, so writers never wait on a sweep batch.
     let file_deletion_hold = match &cayenne_table {
@@ -665,10 +698,8 @@ async fn create_checkpoint_and_snapshot_once(
     let Some(snapshot_manager) = snapshot_manager else {
         return Ok(());
     };
-    let updated_at = match last_updated_at.load(Ordering::Acquire) {
-        0 => None,
-        i => Some(i),
-    };
+    // Otherwise read under the write lock, so it describes the archived data.
+    let updated_at = updated_at_before_checkpoint.unwrap_or_else(load_updated_at);
     // Counted under the write lock so it describes the archived data.
     let row_count = if let Some(accelerator) = accelerator {
         get_row_count(accelerator, dataset_name).await

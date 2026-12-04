@@ -90,7 +90,7 @@ pub async fn writes_shared_acceleration(
     let registry = dataset.runtime.accelerator_engine_registry();
     let accelerator = accelerator_for(dataset, &registry).await?;
     let role = accelerator.writer_role(dataset).await?;
-    let writes = *role.borrow();
+    let writes = *role.writes.borrow();
     Some(writes)
 }
 

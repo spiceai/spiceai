@@ -22,9 +22,9 @@ use std::time::Duration;
 /// 1,000 samples, P99.9 10,000.
 const BEYOND_PERCENTILE: usize = 10;
 
-/// The latency below which `per_mille`/1000 of `sorted` fall (nearest rank),
+/// The sample below which `per_mille`/1000 of `sorted` fall (nearest rank),
 /// when there are at least [`BEYOND_PERCENTILE`] samples beyond it.
-pub(super) fn percentile(sorted: &[Duration], per_mille: usize) -> Option<Duration> {
+pub(super) fn percentile<T: Copy>(sorted: &[T], per_mille: usize) -> Option<T> {
     let beyond = sorted.len() * (1000 - per_mille) / 1000;
     if beyond < BEYOND_PERCENTILE {
         return None;
@@ -40,8 +40,18 @@ pub(super) fn needed_for(per_mille: usize) -> usize {
 
 /// A percentile as reported, or why it is not: `n/a (needs 1000 <noun>)`.
 pub(super) fn shown(latency: Option<Duration>, per_mille: usize, noun: &str) -> String {
-    match latency {
-        Some(d) => ms(d),
+    shown_with(latency, per_mille, noun, ms)
+}
+
+/// [`shown`] for a percentile of any sample, formatted by `format`.
+pub(super) fn shown_with<T>(
+    value: Option<T>,
+    per_mille: usize,
+    noun: &str,
+    format: impl FnOnce(T) -> String,
+) -> String {
+    match value {
+        Some(value) => format(value),
         None => format!("n/a (needs {} {noun})", needed_for(per_mille)),
     }
 }

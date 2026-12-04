@@ -582,12 +582,30 @@ impl CayenneAccelerator {
         cell: &OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>,
         source: &dyn AccelerationSource,
     ) -> Result<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>> {
+        let app = source.app();
         let location = object_native_location(source)?;
         let location_url = location.location.clone();
         let instance_local = caches_locally(source);
         let secrets = source.secrets();
         let catalog = cell
             .get_or_try_init(move || async move {
+                // Datasets that share a change source's consumer are written
+                // by one instance together, so a consumer is never split. The
+                // consumer is named by the resolved slot, so it is decided
+                // before any store is opened.
+                let mut groups = cayenne::metastore::object_native::WriteUnits::default();
+                for dataset in &app.datasets {
+                    if let Some(consumer) =
+                        runtime_acceleration::acceleration::shared_change_consumer(
+                            dataset, &secrets,
+                        )
+                        .await
+                        .boxed()
+                        .context(AccelerationInitializationFailedSnafu)?
+                    {
+                        groups.insert(dataset.name.clone(), consumer);
+                    }
+                }
                 // One client for the location.
                 let (store, prefix) = runtime_state_location::build_unmetered_object_store(
                     Arc::clone(&secrets),
@@ -633,11 +651,12 @@ impl CayenneAccelerator {
                     access,
                     ..cayenne::metastore::object_native::NativeCatalogConfig::default()
                 };
-                let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_config(
+                let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_units(
                         log_store,
                         prefix.join("v1").join("catalog"),
                         &format!("{}/cayenne/v1", location.location.trim_end_matches('/')),
                         config,
+                        groups,
                     )
                     .await
                     .map(|native| native.with_data_store(data_store));

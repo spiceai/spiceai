@@ -136,9 +136,10 @@ jobs:
     # at once could publish the PR's evidence out of order. The group names the
     # same inputs as the branch key; an unpinned run is keyed by its own run id. So
     # only duplicates share a group, and a pending duplicate GitHub replaces loses
-    # nothing.
+    # nothing. A PostgreSQL Spicepod's source version is part of the workload, so
+    # the versions of one Spicepod do not replace each other while they wait.
     concurrency:
-      group: testoperator-bench-${{ github.event.inputs.spiced_commit || github.run_id }}-${{ github.event.inputs.query_set }}-sf${{ github.event.inputs.scale_factor }}-${{ github.event.inputs.spicepod_path }}-${{ github.event.inputs.layout }}-${{ github.event.inputs.scenario_query_file }}-${{ github.event.inputs.query_overrides }}
+      group: testoperator-bench-${{ github.event.inputs.spiced_commit || github.run_id }}-${{ github.event.inputs.query_set }}-sf${{ github.event.inputs.scale_factor }}-${{ github.event.inputs.spicepod_path }}-${{ github.event.inputs.layout }}-${{ github.event.inputs.scenario_query_file }}-${{ github.event.inputs.query_overrides }}-${{ contains(github.event.inputs.spicepod_path, 'postgres') && (github.event.inputs.postgres_version || '16') || '' }}
       cancel-in-progress: false
     name: Run benchmark e2e tests
     runs-on: ${{ github.event.inputs.runner_type }}
@@ -821,6 +822,7 @@ jobs:
           if [ -n "${WL_LAYOUT}" ]; then WORKLOAD="${WORKLOAD} layout=${WL_LAYOUT}"; fi
           if [ -n "${WL_SCENARIO}" ]; then WORKLOAD="${WORKLOAD} queries=${WL_SCENARIO}"; fi
           if [ -n "${WL_OVERRIDES}" ]; then WORKLOAD="${WORKLOAD} overrides=${WL_OVERRIDES}"; fi
+          if [ -n "${WL_POSTGRES_VERSION}" ]; then WORKLOAD="${WORKLOAD} postgres=${WL_POSTGRES_VERSION}"; fi
           WORKLOAD_KEY="$(printf '%s' "${WORKLOAD}" | git hash-object --stdin | cut -c1-12)"
           BASE_BRANCH="testoperator-snapshot-update/${BRANCH_ID}-${WORKLOAD_KEY}"
           BRANCH_NAME="${BASE_BRANCH}"
@@ -938,6 +940,7 @@ jobs:
           WL_LAYOUT: ${{ github.event.inputs.layout }}
           WL_SCENARIO: ${{ github.event.inputs.scenario_query_file }}
           WL_OVERRIDES: ${{ github.event.inputs.query_overrides }}
+          WL_POSTGRES_VERSION: ${{ contains(github.event.inputs.spicepod_path, 'postgres') && (github.event.inputs.postgres_version || '16') || '' }}
           # Never fall back to an interactive prompt; fail fast if auth is rejected.
           GIT_TERMINAL_PROMPT: '0'
           GCM_INTERACTIVE: 'never'

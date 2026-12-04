@@ -78,7 +78,7 @@ pub(super) fn start_background(
     let sql = instance.sql(&sql.replace("${round}", ROUND).replace("${now_us}", NOW))?;
     let mut tasks = Vec::new();
     for _ in 0..spec.concurrency {
-        let (halt, stats, round, sql, target, endpoint, every, expect, lag) = (
+        let (halt, stats, round, sql, target, endpoint, every, expect, measure, lag) = (
             Arc::clone(&halt),
             Arc::clone(&stats),
             Arc::clone(&round),
@@ -87,6 +87,7 @@ pub(super) fn start_background(
             endpoint.clone(),
             spec.every,
             spec.expect.clone(),
+            spec.measure.as_ref().map(|measure| measure.column.clone()),
             lag.clone(),
         );
         tasks.push(tokio::spawn(async move {
@@ -105,6 +106,10 @@ pub(super) fn start_background(
                             let body = post_sql(&client, &endpoint, &sql).await?;
                             if let Some(expect) = &expect {
                                 check_invariant(&body, expect)?;
+                            }
+                            if let Some(column) = &measure {
+                                let value = measured_value(&body, column)?;
+                                stats.lock().measured.push(value);
                             }
                             Ok(())
                         }
@@ -133,6 +138,7 @@ pub(super) fn start_background(
             stop: halt,
             tasks,
             stats,
+            measure: spec.measure.clone(),
             lag,
             started: Instant::now(),
             every: spec.every,
@@ -300,6 +306,39 @@ pub(super) fn check_invariant(body: &str, expect: &BTreeMap<String, Option<Strin
     Ok(())
 }
 
+/// The number in `column` of a `/v1/sql` JSON answer of exactly one row.
+fn measured_value(body: &str, column: &str) -> Result<f64> {
+    let rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(body)
+        .with_context(|| format!("not a JSON row array: {}", one_line(body, 200)))?;
+    let [row] = rows.as_slice() else {
+        bail!(
+            "expected one row, got {}: {}",
+            rows.len(),
+            one_line(body, 200)
+        );
+    };
+    match row.get(column) {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .with_context(|| format!("'{column}' = {n} is not a finite number")),
+        Some(Value::String(s)) => s
+            .parse()
+            .with_context(|| format!("'{column}' = {s:?} is not a number")),
+        other => bail!("'{column}' is {other:?}, not a number"),
+    }
+}
+
+/// A percentile of a measured column's sorted `samples`, or why it is not
+/// reported: the same sample-count rule as latencies.
+fn measured_percentile(samples: &[f64], per_mille: usize) -> String {
+    super::timing::shown_with(
+        super::timing::percentile(samples, per_mille),
+        per_mille,
+        "samples",
+        |value| value.to_string(),
+    )
+}
+
 /// Stops a background task, waiting for each loop's iteration in flight, and
 /// fails if any iteration failed with an error no `allow` pattern matches.
 ///
@@ -334,6 +373,7 @@ pub(super) async fn stop_background(
         .background
         .remove(id)
         .ok_or_else(|| anyhow!("no background '{id}' is running"))?;
+    let measure = background.measure.clone();
     background
         .stop
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -372,7 +412,7 @@ pub(super) async fn stop_background(
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
-    let (shown, per_second) = report(id, &stats, ran, background.every)?;
+    let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
     let Some(lag) = background.lag else {
         instance
             .stopped_background
@@ -435,6 +475,7 @@ fn report(
     stats: &BackgroundStats,
     ran: Duration,
     every: Option<Duration>,
+    measure: Option<&crate::script::Measure>,
 ) -> Result<(String, f64)> {
     ensure!(
         stats.iterations > 0,
@@ -461,6 +502,27 @@ fn report(
     for (kind, n) in kinds.iter().take(2) {
         let _ = write!(common, "; {n}× {kind}");
     }
+    let mut measured = String::new();
+    if let Some(measure) = &measure {
+        let mut samples = stats.measured.clone();
+        samples.sort_unstable_by(f64::total_cmp);
+        let max = samples.last().copied().unwrap_or(f64::NAN);
+        let _ = write!(
+            measured,
+            "; {}: n={}, p99 {}, p99.9 {}, max {max}",
+            measure.column,
+            samples.len(),
+            measured_percentile(&samples, 990),
+            measured_percentile(&samples, 999),
+        );
+        if let Some(below) = measure.below {
+            ensure!(
+                !samples.is_empty() && max < below,
+                "{} reached {max}, at or above {below}{measured}",
+                measure.column
+            );
+        }
+    }
     let latencies = super::timing::percentiles(&stats.latencies, "successful iterations");
     #[expect(
         clippy::cast_precision_loss,
@@ -473,7 +535,7 @@ fn report(
         None => format!("{per_second:.1}/s"),
     };
     let shown = format!(
-        "{} iterations over {:.1}s, {} allowed errors, {latencies} (of {} successful iterations, {rate}){common}",
+        "{} iterations over {:.1}s, {} allowed errors, {latencies} (of {} successful iterations, {rate}){measured}{common}",
         stats.iterations,
         ran.as_secs_f64(),
         stats.errors.len(),
@@ -493,11 +555,13 @@ mod tests {
             iterations: 3,
             latencies: Vec::new(),
             errors: vec![(at, "503 not ready".into()); 3],
+            measured: Vec::new(),
         };
         assert_eq!(
             format!(
                 "{:#}",
-                report("b", &failed, Duration::from_secs(1), None).expect_err("nothing measured")
+                report("b", &failed, Duration::from_secs(1), None, None)
+                    .expect_err("nothing measured")
             ),
             "background 'b' had no successful iteration: all 3 failed with allowed errors, so it measured nothing"
         );
@@ -505,12 +569,14 @@ mod tests {
             iterations: 2,
             latencies: vec![Duration::from_millis(4), Duration::from_millis(6)],
             errors: Vec::new(),
+            measured: Vec::new(),
         };
         let (shown, per_second) = report(
             "b",
             &paced,
             Duration::from_secs(1),
             Some(Duration::from_millis(500)),
+            None,
         )
         .expect("measured");
         assert!((per_second - 2.0).abs() < f64::EPSILON, "{per_second}");
@@ -519,6 +585,45 @@ mod tests {
                 "max 6.0ms (of 2 successful iterations, 2.0/s, paced at one per 500ms a loop)"
             ),
             "{shown}"
+        );
+    }
+
+    /// A measured column's tail percentiles follow the same sample-count rule
+    /// as latencies: ten samples beyond the percentile, so P99 needs 1,000 and
+    /// P99.9 10,000.
+    #[test]
+    fn a_measured_column_reports_a_percentile_only_with_ten_samples_beyond_it() {
+        let measure = crate::script::Measure {
+            column: "lag".into(),
+            below: None,
+        };
+        let stats = |n: u32| BackgroundStats {
+            iterations: 1,
+            latencies: vec![Duration::from_millis(1)],
+            errors: Vec::new(),
+            measured: (1..=n).map(f64::from).collect(),
+        };
+        let shown = |n| {
+            report("b", &stats(n), Duration::from_secs(1), None, Some(&measure))
+                .expect("measured")
+                .0
+        };
+        let few = shown(384);
+        assert!(
+            few.contains(
+                "; lag: n=384, p99 n/a (needs 1000 samples), p99.9 n/a (needs 10000 samples), max 384"
+            ),
+            "{few}"
+        );
+        let between = shown(1_000);
+        assert!(
+            between.contains("; lag: n=1000, p99 990, p99.9 n/a (needs 10000 samples), max 1000"),
+            "{between}"
+        );
+        let enough = shown(10_000);
+        assert!(
+            enough.contains("; lag: n=10000, p99 9900, p99.9 9990, max 10000"),
+            "{enough}"
         );
     }
 

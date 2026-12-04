@@ -33,8 +33,35 @@ limitations under the License.
 //! tombstones. The bound keeps the index from growing without limit, and every
 //! reclaim measures again, so a table that starts deleting for real is back on
 //! its configured trigger after one reclaim.
+//!
+//! A reclaim is not the only rewrite that removes the rows tombstones hide. A
+//! subset merge of protected snapshots, and a small-file rewrite of the current
+//! snapshot, read their inputs through the same deletion filters and leave the
+//! superseded rows out of their output, but they keep the tombstones: a
+//! tombstone may still hide a row in a file they did not rewrite. Under steady
+//! upserts those merges remove nearly every row before the reclaim that takes
+//! the tombstones out of the index reaches them, and a reclaim that counted only
+//! its own rows would read real upserts as tombstones that hide nothing. So the
+//! rows such a rewrite removes are carried to the next reclaim and counted as
+//! that reclaim's yield.
+//!
+//! The carried count lives in memory, so it misses the rows removed before the
+//! process started. A reclaim that takes out a tombstone loaded at open could
+//! read its yield low for that reason alone, so it records no yield and the one
+//! before it stands. A reload of the index from the catalog is the same case: a
+//! prune drops tombstones from memory while their deletion vectors stay in the
+//! catalog, so a reload can bring back tombstones whose rows are already gone.
+//! The table tracks the newest sequence of those loaded tombstones, and before a
+//! reclaim asks the index whether it still holds one at or below it; once it
+//! holds none, the table stops tracking them. Tombstones recorded since carry
+//! higher sequences, so none of them is mistaken for a loaded one.
+//!
+//! Sibling partitions share one context, and with it the yield and the trigger it
+//! scales. The carried rows and the loaded tombstones are each table's own
+//! ([`ReclaimYieldInputs`]): each partition has its own deletion index, rewrites
+//! and delete sequences.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// The yield of a reclaim that removed a row for every tombstone, in rows per
 /// thousand tombstones. Also the yield a table starts at, which keeps its
@@ -43,6 +70,9 @@ const FULL_YIELD: u32 = 1_000;
 
 /// The most a low yield multiplies the configured trigger by.
 pub(crate) const MAX_BACKOFF: u32 = 16;
+
+/// Marks that the index holds no tombstone loaded from the catalog.
+const NO_LOADED_TOMBSTONES: i64 = i64::MIN;
 
 /// The last measured yield of one table's deletion-index reclaims.
 #[derive(Debug)]
@@ -65,7 +95,9 @@ impl DeletionIndexYield {
     ///
     /// A tombstone can hide more than one row, so the yield is capped at a row per
     /// tombstone: more than that cannot make a reclaim more urgent than the
-    /// configured trigger already does.
+    /// configured trigger already does. The cap also bounds the error of counting
+    /// carried rows whose tombstones the reclaim left in the index (see
+    /// [`ReclaimYieldInputs::rows_for_reclaim`]).
     pub(crate) fn record(&self, rows_removed: u64, tombstones_reclaimed: u64) {
         if tombstones_reclaimed == 0 {
             return;
@@ -103,9 +135,101 @@ impl DeletionIndexYield {
     }
 }
 
+/// What one table's reclaims need, besides their own scans, to measure their
+/// yield: the rows its rewrites removed before the next reclaim, and the newest
+/// sequence of the tombstones it loaded from the catalog that it may still hold.
+#[derive(Debug)]
+pub(crate) struct ReclaimYieldInputs {
+    /// Rows rewrites that keep their tombstones removed since the last reclaim
+    /// that measured its yield.
+    rows_removed_before_reclaim: AtomicU64,
+    /// The newest delete sequence of the tombstones loaded from the catalog,
+    /// until the index is found to hold none at or below it; otherwise
+    /// [`NO_LOADED_TOMBSTONES`].
+    loaded_tombstones_through: AtomicI64,
+}
+
+impl Default for ReclaimYieldInputs {
+    fn default() -> Self {
+        Self {
+            rows_removed_before_reclaim: AtomicU64::new(0),
+            loaded_tombstones_through: AtomicI64::new(NO_LOADED_TOMBSTONES),
+        }
+    }
+}
+
+impl ReclaimYieldInputs {
+    /// Record a committed rewrite whose deletion filters removed `rows` rows and
+    /// which left their tombstones in the index: the next reclaim counts them.
+    pub(crate) fn record_rows_removed_before_reclaim(&self, rows: u64) {
+        self.rows_removed_before_reclaim
+            .fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// The rows a reclaim that removed `rows_removed` rows and took
+    /// `tombstones_reclaimed` tombstones out of the index measures its yield
+    /// with, or `None` when it records no yield.
+    ///
+    /// A reclaim that took no tombstone out measured nothing. Neither did an
+    /// `unmeasurable` one: its scan applied position deletes, which remove rows
+    /// before a key filter counts them, or it took out loaded tombstones. Either
+    /// way the rows removed before it carry to the next reclaim, which errs toward
+    /// the configured trigger: some of them may belong to tombstones this reclaim
+    /// took out, and the cap of a row per tombstone bounds that. Any other reclaim
+    /// counts them with its own rows, and the next starts from none.
+    pub(crate) fn rows_for_reclaim(
+        &self,
+        rows_removed: u64,
+        tombstones_reclaimed: u64,
+        unmeasurable: bool,
+    ) -> Option<u64> {
+        if tombstones_reclaimed == 0 || unmeasurable {
+            return None;
+        }
+        let removed_before = self.rows_removed_before_reclaim.swap(0, Ordering::Relaxed);
+        Some(rows_removed.saturating_add(removed_before))
+    }
+
+    /// Record that the index now holds tombstones loaded from the catalog up to
+    /// delete sequence `max_delete_seq`, whose rows rewrites this process did
+    /// not count may already have removed.
+    pub(crate) fn record_tombstones_loaded(&self, max_delete_seq: Option<i64>) {
+        if let Some(max_delete_seq) = max_delete_seq {
+            self.loaded_tombstones_through
+                .fetch_max(max_delete_seq, Ordering::Relaxed);
+        }
+    }
+
+    /// The newest delete sequence of the loaded tombstones the index may still
+    /// hold.
+    #[must_use]
+    pub(crate) fn loaded_tombstones_through(&self) -> Option<i64> {
+        let through = self.loaded_tombstones_through.load(Ordering::Relaxed);
+        (through != NO_LOADED_TOMBSTONES).then_some(through)
+    }
+
+    /// Stop tracking loaded tombstones through `through`, which the index was
+    /// found to hold none at or below. A reload that raised the sequence since
+    /// keeps its tombstones tracked.
+    pub(crate) fn forget_loaded_tombstones_through(&self, through: i64) {
+        let _ = self.loaded_tombstones_through.compare_exchange(
+            through,
+            NO_LOADED_TOMBSTONES,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Rows carried to the next reclaim.
+    #[cfg(test)]
+    pub(crate) fn rows_removed_before_reclaim(&self) -> u64 {
+        self.rows_removed_before_reclaim.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeletionIndexYield, MAX_BACKOFF};
+    use super::{DeletionIndexYield, MAX_BACKOFF, ReclaimYieldInputs};
 
     const TRIGGER: usize = 50_000;
 
@@ -158,5 +282,60 @@ mod tests {
         yield_.record(0, 50_000);
         yield_.record(10, 0);
         assert_eq!(yield_.rows_per_thousand(), 0);
+    }
+
+    #[test]
+    fn rows_merges_removed_before_a_reclaim_count_toward_its_yield() {
+        let inputs = ReclaimYieldInputs::default();
+        let yield_ = DeletionIndexYield::default();
+        inputs.record_rows_removed_before_reclaim(288_000);
+        inputs.record_rows_removed_before_reclaim(15_000);
+        assert_eq!(
+            inputs.rows_for_reclaim(1_500, 304_877, false),
+            Some(304_500)
+        );
+        yield_.record(304_500, 304_877);
+        assert_eq!(yield_.rows_per_thousand(), 998);
+        assert_eq!(yield_.scale_trigger(TRIGGER), 50_100);
+        // Counted once: the next reclaim starts from its own rows.
+        assert_eq!(inputs.rows_for_reclaim(0, 50_000, false), Some(0));
+    }
+
+    #[test]
+    fn rows_removed_before_a_reclaim_that_took_no_tombstones_carry_to_the_next() {
+        let inputs = ReclaimYieldInputs::default();
+        inputs.record_rows_removed_before_reclaim(25_000);
+        assert_eq!(inputs.rows_for_reclaim(0, 0, false), None);
+        assert_eq!(inputs.rows_for_reclaim(0, 0, true), None);
+        assert_eq!(inputs.rows_for_reclaim(0, 50_000, false), Some(25_000));
+    }
+
+    #[test]
+    fn an_unmeasured_reclaim_records_no_yield_and_carries_the_rows_on() {
+        let inputs = ReclaimYieldInputs::default();
+        inputs.record_rows_removed_before_reclaim(50_000);
+        assert_eq!(inputs.rows_for_reclaim(10, 50_000, true), None);
+        assert_eq!(inputs.rows_for_reclaim(0, 50_000, false), Some(50_000));
+    }
+
+    #[test]
+    fn loaded_tombstones_are_tracked_until_forgotten() {
+        let inputs = ReclaimYieldInputs::default();
+        assert_eq!(inputs.loaded_tombstones_through(), None);
+        inputs.record_tombstones_loaded(None);
+        assert_eq!(inputs.loaded_tombstones_through(), None);
+        inputs.record_tombstones_loaded(Some(42));
+        // A later load of older tombstones keeps the newest.
+        inputs.record_tombstones_loaded(Some(40));
+        assert_eq!(inputs.loaded_tombstones_through(), Some(42));
+        // A reload that raised the sequence after the index was read keeps it.
+        inputs.record_tombstones_loaded(Some(50));
+        inputs.forget_loaded_tombstones_through(42);
+        assert_eq!(inputs.loaded_tombstones_through(), Some(50));
+        inputs.forget_loaded_tombstones_through(50);
+        assert_eq!(inputs.loaded_tombstones_through(), None);
+        // A reload tracks anew.
+        inputs.record_tombstones_loaded(Some(7));
+        assert_eq!(inputs.loaded_tombstones_through(), Some(7));
     }
 }
