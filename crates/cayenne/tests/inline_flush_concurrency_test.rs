@@ -286,11 +286,12 @@ fn appends_and_a_flush_keep_the_inline_cache_without_refills_object_native() -> 
 }
 
 /// Once a scan has filled the inline cache of a table without a primary key,
-/// the table's own appends and a flush keep it current: each append's publish
-/// adds the entry it committed, and the flush's publish drops the entries it
-/// wrote to its file. The scans after every step read each acknowledged row
-/// once without refilling the cache from the metastore, and the rows read
-/// after reopen, from the metastore alone, are the same.
+/// the table's own appends and a flush keep it current: each append's entry
+/// is added after its publish, and the flush's publish drops the entries it
+/// wrote to its file. The scans after every step (each first waiting for the
+/// appends' background stores) read each acknowledged row once without
+/// refilling the cache from the metastore, and the rows read after reopen,
+/// from the metastore alone, are the same.
 async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     fixture: common::TestFixture,
 ) -> TestResult {
@@ -302,6 +303,7 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     let mut hold = table.hold_inline_flush_encode().await;
 
     common::insert_batch(&table, logs_batch(&schema, 0..1_000)).await?;
+    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..1_000),
@@ -317,6 +319,7 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     // the first scan's fill once it has.
     let mut refills = Vec::new();
     common::insert_batch(&table, logs_batch(&schema, 1_000..2_000)).await?;
+    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..2_000)
@@ -326,6 +329,7 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     // The third append makes a flush due; it holds in its encode with the
     // three entries as its input.
     common::insert_batch(&table, logs_batch(&schema, 2_000..3_000)).await?;
+    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..3_000)
@@ -336,6 +340,7 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
         .map_err(|_| "the inline flush never reached its encode step")??;
 
     common::insert_batch(&table, logs_batch(&schema, 3_000..4_000)).await?;
+    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..4_000)
@@ -357,6 +362,7 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     refills.push(("the flush's publish", table.inline_cache_refills() - filled));
 
     common::insert_batch(&table, logs_batch(&schema, 4_000..5_000)).await?;
+    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..5_000)

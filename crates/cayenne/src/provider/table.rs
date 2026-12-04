@@ -3349,13 +3349,17 @@ pub struct CayenneTableProvider {
     /// The sequences of inline appends reserved and not yet published, so a
     /// publish can tell whether the inline cache may take its rows directly
     /// (see [`InlineAppendSlot`] and
-    /// [`CayenneTableProvider::inline_cache_with_own_append`]). Shared
+    /// [`CayenneTableProvider::inline_cache_extension_point`]). Shared
     /// across `clone_for_write` clones, like the allocator the sequences come
     /// from.
     inline_appends_in_flight: Arc<ParkingMutex<std::collections::BTreeSet<i64>>>,
     /// How many times the inline cache was refilled from the metastore, by the
     /// delta or a full rebuild ([`Self::inline_cache_refills`]).
     inline_cache_refills: Arc<AtomicU64>,
+    /// Appends' entries being added to the inline cache after their publish
+    /// ([`Self::spawn_own_append_cache_store`]). Shared across
+    /// `clone_for_write` clones.
+    inline_cache_stores: Arc<InlineCacheStores>,
     /// In-memory sequence allocator (lever B2). The single source of truth for
     /// every sequence number this table hands out — the staged/sync on-conflict
     /// paths, the inline-insert path, the checkpoint flush, the publish path,
@@ -12632,6 +12636,7 @@ impl CayenneTableProvider {
                 ParkingMutex::new(std::collections::BTreeSet::new()),
             ),
             inline_cache_refills: Arc::new(AtomicU64::new(0)),
+            inline_cache_stores: Arc::new(InlineCacheStores::default()),
             seq_allocator,
             inlined_locally_published: Arc::new(ParkingMutex::new(HashSet::new())),
             inlined_tombstones_awaiting_publish: Arc::new(ParkingMutex::new(HashSet::new())),
@@ -15209,6 +15214,7 @@ impl CayenneTableProvider {
             published_inlined_seq: Arc::clone(&self.published_inlined_seq),
             inline_appends_in_flight: Arc::clone(&self.inline_appends_in_flight),
             inline_cache_refills: Arc::clone(&self.inline_cache_refills),
+            inline_cache_stores: Arc::clone(&self.inline_cache_stores),
             // Shared so every writer clone of the same table allocates from one
             // monotone source (lever B2) — memory and the DB row never diverge.
             seq_allocator: Arc::clone(&self.seq_allocator),
@@ -20715,24 +20721,26 @@ impl CayenneTableProvider {
         );
     }
 
-    /// [`Self::publish_inlined_mutation`] for a write that hands over its own
-    /// appended entry: when the inline cache can take it
-    /// ([`Self::inline_cache_with_own_append`]), the publish stores the cache
-    /// with the entry in it, so the scans that follow read neither the entry
-    /// back from the metastore nor decode it again.
+    /// [`Self::publish_inlined_mutation`] for a write that hands over a copy of
+    /// its own appended entry, as the catalog stores it: when the inline cache
+    /// can take it ([`Self::inline_cache_extension_point`]), the entry is
+    /// decoded after the publish and added to the cache
+    /// ([`Self::spawn_own_append_cache_store`]), so the scans that follow read
+    /// neither the entry back from the metastore nor decode it again. The write
+    /// does not wait for that.
     fn publish_inlined_mutation_with_own_append(
         &self,
         appended_rows: usize,
         removed_rows: i64,
         published_seq: Option<i64>,
-        own_append: Option<InlineOwnAppend>,
+        own_append: Option<InlinedData>,
     ) {
         // Judged before the watermark moves: the cache must hold everything
         // published so far.
-        let extended = match (own_append, published_seq) {
-            (Some(own), Some(sequence)) if removed_rows == 0 => {
-                self.inline_cache_with_own_append(own, sequence)
-            }
+        let extension = match (own_append, published_seq) {
+            (Some(envelope), Some(sequence)) if removed_rows == 0 => self
+                .inline_cache_extension_point(sequence)
+                .map(|point| (point, envelope)),
             _ => None,
         };
         let appended_rows = i64::try_from(appended_rows).unwrap_or(i64::MAX);
@@ -20772,15 +20780,19 @@ impl CayenneTableProvider {
             self.bump_inlined_structural_epoch();
         } else {
             let previous_generation = self.bump_inlined_generation();
-            if let Some(extended) = extended {
-                self.store_extended_inlined_cache(extended, previous_generation);
+            // A bump in between belongs to a change the extended cache would not
+            // hold, so the entry is left to the readers.
+            if let Some((point, envelope)) = extension
+                && previous_generation == point.from_generation
+            {
+                self.spawn_own_append_cache_store(point, envelope);
             }
         }
     }
 
-    /// The inline cache as it is once a pure inline append at `sequence` is
-    /// published, built from the append's own decoded entry (`own`) — or `None`
-    /// when the current cache cannot show that it is exactly what
+    /// The inline cache a pure inline append at `sequence` may extend with its
+    /// own entry once it is published — or `None` when the current cache cannot
+    /// show that adding the entry to it is exactly what
     /// [`Self::extend_inlined_cache_delta`] would build after this publish.
     ///
     /// That holds when the delta would extend the current cache and fetch only
@@ -20795,16 +20807,11 @@ impl CayenneTableProvider {
     ///   entry the delta could fetch belongs to one. An entry at or below the
     ///   watermark is in the cache already;
     /// - the table has no primary key, so the deletion filter keeps every row
-    ///   and the decode the writer ran is the reader's, and the schema it
-    ///   decoded against is still the live one.
+    ///   and the readers' decode of the entry needs no deletion state.
     ///
     /// Called under the publish's scan fences, before the watermark advances.
-    fn inline_cache_with_own_append(
-        &self,
-        own: InlineOwnAppend,
-        sequence: i64,
-    ) -> Option<ExtendedInlinedCache> {
-        if !self.is_position_based() || !Arc::ptr_eq(&own.schema, &self.table_schema()) {
+    fn inline_cache_extension_point(&self, sequence: i64) -> Option<InlineCacheExtensionPoint> {
+        if !self.is_position_based() {
             return None;
         }
         let generation = self.inlined_generation.load(Ordering::Acquire);
@@ -20835,33 +20842,74 @@ impl CayenneTableProvider {
                 return None;
             }
         }
-        let mut view = Vec::with_capacity(base.view.len() + 1);
-        view.extend(base.view.iter().map(Arc::clone));
-        view.push(own.entry);
-        Some(ExtendedInlinedCache {
+        Some(InlineCacheExtensionPoint {
+            base,
             from_generation: generation,
-            cache: Self::assemble_inlined_cache(
-                generation.saturating_add(1),
-                base.structural_epoch,
-                sequence,
-                base.tombstone_delta_seq,
-                view,
-            ),
+            sequence,
+            schema: self.table_schema(),
         })
     }
 
-    /// Store `extended` as the inline cache when the bump that made it current
-    /// was the publish's own: `previous_generation` is the generation that bump
-    /// replaced. A bump in between belongs to a change the cache does not
-    /// hold, so it is left to the readers.
-    fn store_extended_inlined_cache(
+    /// Decode an append's entry (`envelope`, a copy of it as the catalog stores
+    /// it) with the readers' own decode on the blocking pool, and add it to the
+    /// inline cache at `point` ([`Self::store_own_append_in_inline_cache`]).
+    /// Detached, so the write returns without waiting for the decode; a scan
+    /// before the store refills the cache itself, as it would without it. A
+    /// decode that fails leaves the entry to the readers, whose own decode then
+    /// reports the failure.
+    fn spawn_own_append_cache_store(
         &self,
-        extended: ExtendedInlinedCache,
-        previous_generation: u64,
+        point: InlineCacheExtensionPoint,
+        envelope: InlinedData,
     ) {
-        if previous_generation == extended.from_generation {
-            self.inlined_cache.store(Arc::new(extended.cache));
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let in_flight = InlineCacheStores::enter(&self.inline_cache_stores);
+        let table = self.shared_handle();
+        drop(runtime.spawn_blocking(move || {
+            let _in_flight = in_flight;
+            if let Ok(entry) =
+                table.decode_and_filter_inlined_entry(envelope, &InlinedDeletionMaps::default())
+            {
+                table.store_own_append_in_inline_cache(point, entry);
+            }
+        }));
+    }
+
+    /// Store the cache at `point` plus the append's decoded `entry`, stamped for
+    /// the generation the append's publish bumped to and through its sequence,
+    /// if the cache is still the one the publish judged (`point.base`) and the
+    /// live schema is still the one it judged under. That cache is exactly what
+    /// the delta would have built at that generation, so it stays valid for its
+    /// stamp whatever changed since: a later change makes the readers extend or
+    /// rebuild it, as they would the cache it replaces. A cache a reader stored
+    /// in the meantime is at least as new, and stays.
+    fn store_own_append_in_inline_cache(
+        &self,
+        point: InlineCacheExtensionPoint,
+        entry: InlinedViewEntry,
+    ) {
+        let InlineCacheExtensionPoint {
+            base,
+            from_generation,
+            sequence,
+            schema,
+        } = point;
+        if !Arc::ptr_eq(&schema, &self.table_schema()) {
+            return;
         }
+        let mut view = Vec::with_capacity(base.view.len() + 1);
+        view.extend(base.view.iter().map(Arc::clone));
+        view.push(Arc::new(entry));
+        let extended = Arc::new(Self::assemble_inlined_cache(
+            from_generation.saturating_add(1),
+            base.structural_epoch,
+            sequence,
+            base.tombstone_delta_seq,
+            view,
+        ));
+        drop(self.inlined_cache.compare_and_swap(&base, extended));
     }
 
     /// Make a delete whose catalog change has committed visible: its key
@@ -25925,8 +25973,10 @@ impl CayenneTableProvider {
             // Fire-and-forget compaction / orphan-DV sweep / inline checkpoint
             // each mark themselves scheduled BEFORE spawning and clear that mark
             // when done, so spin until all are clear — no scheduled-or-running
-            // detached pass remains.
+            // detached pass remains. An append's entry being added to the inline
+            // cache after its publish counts itself in the same way.
             while self.post_write_compaction_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
+                || !self.inline_cache_stores.is_idle()
                 || self.orphan_dv_sweep_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
                 || self.snapshot_cleanup_scheduled.load(Ordering::Acquire)
                 || self.inline_checkpoint_scheduled.load(Ordering::Acquire)
@@ -37168,11 +37218,11 @@ impl CayenneTableProvider {
         );
         appended.inlined_id = uuid::Uuid::now_v7().to_string();
         // A pure append to a table without a primary key, while scans keep its
-        // inline cache current: its publish may add the entry to the cache
-        // itself (`inline_cache_with_own_append`), decoded from the bytes it
-        // commits by the reader's own decode, on the blocking pool while the
-        // commit runs. A cache no scan has filled could not take it.
-        let own_entry = (self.is_position_based()
+        // inline cache current: its publish may have the entry added to the
+        // cache (`inline_cache_extension_point`), decoded after the write
+        // returns from a copy of the entry as the catalog stores it. A cache no
+        // scan has filled could not take it.
+        let own_append = (self.is_position_based()
             && rewrite.is_empty()
             && !has_file_deletions
             && self.inlined_cache.load().generation
@@ -37180,12 +37230,7 @@ impl CayenneTableProvider {
         .then(|| {
             let mut envelope = appended.clone();
             envelope.sequence_number = inline_seq;
-            let schema = self.table_schema();
-            let table = self.shared_handle();
-            let decode = tokio::task::spawn_blocking(move || {
-                table.decode_and_filter_inlined_entry(envelope, &InlinedDeletionMaps::default())
-            });
-            (schema, decode)
+            envelope
         });
 
         // Durably commit the inlined data WITHOUT publishing visibility yet, so
@@ -37223,19 +37268,6 @@ impl CayenneTableProvider {
                 return Err(error);
             }
         };
-        // A decode that failed leaves the entry to the readers, whose own
-        // decode then reports the failure.
-        let own_entry = match own_entry {
-            Some((schema, decode)) => match decode.await {
-                Ok(Ok(entry)) => Some(InlineOwnAppend {
-                    entry: Arc::new(entry),
-                    schema,
-                }),
-                Ok(Err(_)) | Err(_) => None,
-            },
-            None => None,
-        };
-
         // Until the publish adds them to the deletion index, a later write
         // treats the keys this write supersedes in files as tombstoned already.
         let unpublished_deletes = if crate::catalog::commit_left_to_scope_owner() {
@@ -37259,18 +37291,27 @@ impl CayenneTableProvider {
             awaiting_publish,
             _unpublished_deletes: unpublished_deletes,
             append_slot: Some(append_slot),
-            own_entry,
+            own_append,
         }))
     }
 
     /// How many times the inline cache has been refilled from the metastore —
-    /// a delta extension or a full rebuild — since the table was opened. A
-    /// publish that adds its own appended entry to the cache, or a flush that
+    /// a delta extension or a full rebuild — since the table was opened. An
+    /// append's entry added to the cache after its publish, or a flush that
     /// carries the cache over, does not count. Exposed for tests.
     #[doc(hidden)]
     #[must_use]
     pub fn inline_cache_refills(&self) -> u64 {
         self.inline_cache_refills.load(Ordering::Relaxed)
+    }
+
+    /// Wait until no append's entry is still being added to the inline cache
+    /// after its publish ([`Self::spawn_own_append_cache_store`]), so a test's
+    /// next scan finds the cache as the appends before it left it. Exposed for
+    /// tests.
+    #[doc(hidden)]
+    pub async fn wait_for_inline_cache_stores(&self) {
+        self.inline_cache_stores.wait_idle().await;
     }
 
     #[must_use]
@@ -43472,6 +43513,18 @@ impl CayenneTableProvider {
             }
         );
         self.wait_for_held_publishes().await?;
+        // The append that makes a flush due is usually still adding its entry
+        // to the inline cache ([`Self::spawn_own_append_cache_store`]): waiting
+        // for that is shorter than reading the entry back from the metastore
+        // below, and leaves the cache current for the flush's publish to carry
+        // over. The stores take no lock, so the wait cannot deadlock; it is
+        // bounded so that stores from publishes outside this write lock cannot
+        // hold the flush, which past the bound reads the entry back itself.
+        let _ = tokio::time::timeout(
+            INLINE_FLUSH_CACHE_STORE_WAIT,
+            self.inline_cache_stores.wait_idle(),
+        )
+        .await;
         let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
         // The view built for the current generation, never an older one another
         // reader stored in the shared slot: the flush removes the entries of
@@ -50121,7 +50174,7 @@ impl Drop for InlineFlushPublication<'_> {
 /// it. While it is registered above the watermark, a publish of a later
 /// sequence does not add its own entry to the inline cache: the cache could not
 /// show it holds this one, which that publish makes visible
-/// ([`CayenneTableProvider::inline_cache_with_own_append`]).
+/// ([`CayenneTableProvider::inline_cache_extension_point`]).
 ///
 /// Dropping the slot does not release it: an append that fails or is cancelled
 /// may still have committed its entry. Its sequence stays registered until the
@@ -50151,15 +50204,70 @@ impl InlineAppendSlot {
     }
 }
 
-/// An inline append's entry as the inline cache holds it, decoded by the
-/// writer from the bytes it committed, and the live schema it was decoded
-/// against.
-pub(crate) struct InlineOwnAppend {
-    entry: Arc<InlinedViewEntry>,
+/// The inline cache an append's publish judged it may extend with the
+/// append's own entry ([`CayenneTableProvider::inline_cache_extension_point`]):
+/// `base`, current at `from_generation` and the live `schema`, plus the
+/// entry at `sequence`.
+struct InlineCacheExtensionPoint {
+    base: Arc<InlinedCache>,
+    from_generation: u64,
+    sequence: i64,
     schema: SchemaRef,
 }
 
-/// An inline cache built by a publish for the generation after
+/// How long an inline flush waits for appends' entries still being added to the
+/// inline cache before it captures its input (`capture_inline_flush`); far
+/// longer than one entry's decode.
+const INLINE_FLUSH_CACHE_STORE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The appends' entries being added to the inline cache after their publish
+/// ([`CayenneTableProvider::spawn_own_append_cache_store`]): how many are in
+/// flight, and a wake-up for whoever waits for none to be.
+#[derive(Default)]
+struct InlineCacheStores {
+    in_flight: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl InlineCacheStores {
+    fn enter(stores: &Arc<Self>) -> InlineCacheStoreInFlight {
+        stores.in_flight.fetch_add(1, Ordering::AcqRel);
+        InlineCacheStoreInFlight(Arc::clone(stores))
+    }
+
+    fn is_idle(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) == 0
+    }
+
+    /// Return once no store is in flight.
+    async fn wait_idle(&self) {
+        loop {
+            // Registered before the check, so a store that ends between the
+            // check and the await still wakes this waiter.
+            let notified = self.idle.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_idle() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// One append's entry being added to the inline cache after its publish,
+/// counted in [`InlineCacheStores`] until dropped.
+struct InlineCacheStoreInFlight(Arc<InlineCacheStores>);
+
+impl Drop for InlineCacheStoreInFlight {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// An inline cache built by a flush's publish for the generation after
 /// `from_generation`, which it stores only if its own bump replaced that one.
 struct ExtendedInlinedCache {
     from_generation: u64,
@@ -50195,9 +50303,9 @@ pub(crate) struct InlinedWritePublish {
     _unpublished_deletes: Option<UnpublishedKeyDeletesHold>,
     /// The appended entry's sequence, registered until this publish.
     append_slot: Option<InlineAppendSlot>,
-    /// The appended entry as the inline cache would hold it, for a pure
-    /// append the cache may take directly.
-    own_entry: Option<InlineOwnAppend>,
+    /// A copy of the appended entry as the catalog stores it, for a pure
+    /// append whose entry the inline cache may take after the publish.
+    own_append: Option<InlinedData>,
 }
 
 impl InlinedWritePublish {
@@ -50216,7 +50324,7 @@ impl InlinedWritePublish {
             awaiting_publish: HeldInlinedEntries::default(),
             _unpublished_deletes: None,
             append_slot: None,
-            own_entry: None,
+            own_append: None,
         }
     }
 
@@ -50244,14 +50352,14 @@ impl InlinedWritePublish {
                 // inlined supersedes (prior inline entries rewritten), NOT
                 // file-backed supersedes. The file-backed supersede netting is
                 // handled by `live_rows_delta` in `try_inline_or_restream`.
-                let own_entry = self
-                    .own_entry
+                let own_append = self
+                    .own_append
                     .filter(|_| commit.removed_rows == 0 && !self.has_file_deletions);
                 table.publish_inlined_mutation_with_own_append(
                     self.total_rows,
                     commit.removed_rows,
                     commit.published_seq,
-                    own_entry,
+                    own_append,
                 );
             }
             if let Some(slot) = self.append_slot {
@@ -87690,11 +87798,12 @@ mod tests {
         );
     }
 
-    /// A publish of an inline append adds its own entry to the inline cache
-    /// only when no other inline append is reserved, unpublished, between the
-    /// cache's boundary and it: that append's entry may already be committed,
-    /// and this publish makes it visible, so the cache has to read it from the
-    /// metastore. A reservation the cache has since read past stops counting.
+    /// An inline append's own entry is added to the inline cache after its
+    /// publish only when no other inline append is reserved, unpublished,
+    /// between the cache's boundary and it: that append's entry may already be
+    /// committed, and this publish makes it visible, so the cache has to read
+    /// it from the metastore. A reservation the cache has since read past stops
+    /// counting. Each scan waits for the appends' background stores first.
     #[tokio::test]
     async fn test_inline_own_append_defers_to_an_unpublished_append_below_it() {
         let ctx = SessionContext::new();
@@ -87733,6 +87842,7 @@ mod tests {
         assert!(provider.is_position_based(), "precondition: no primary key");
 
         insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[10])).await;
+        provider.wait_for_inline_cache_stores().await;
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, "own_append_gap").await,
             vec![(1, 10)]
@@ -87740,6 +87850,7 @@ mod tests {
         let filled = provider.inline_cache_refills();
 
         insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[2], &[20])).await;
+        provider.wait_for_inline_cache_stores().await;
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, "own_append_gap").await,
             vec![(1, 10), (2, 20)]
@@ -87774,6 +87885,7 @@ mod tests {
         // A later append's publish advances the watermark past that entry, so
         // its rows are visible from then on.
         insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[4], &[40])).await;
+        provider.wait_for_inline_cache_stores().await;
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, "own_append_gap").await,
             vec![(1, 10), (2, 20), (3, 30), (4, 40)],
@@ -87785,6 +87897,7 @@ mod tests {
         // above read past it.
         drop(slot);
         insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[5], &[50])).await;
+        provider.wait_for_inline_cache_stores().await;
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, "own_append_gap").await,
             vec![(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]
