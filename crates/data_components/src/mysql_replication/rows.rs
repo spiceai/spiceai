@@ -805,21 +805,13 @@ fn value_to_signed<T>(value: &Value, target: &str) -> Result<T>
 where
     T: TryFrom<i64> + TryFrom<u64> + TryFrom<i128> + std::str::FromStr,
 {
-    let out_of_range = |v: &dyn std::fmt::Debug| Error::Decode {
-        message: format!(
-            "value {v:?} does not fit dataset column type {target}. UNSIGNED source columns \
-             map to signed Arrow types on this connector; values above the signed maximum \
-             cannot be represented — widen the dataset column via `columns:` or alter the \
-             source column."
-        ),
-    };
     match value {
-        Value::Int(v) => T::try_from(*v).map_err(|_| out_of_range(v)),
-        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v)),
+        Value::Int(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
+        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
         Value::Bytes(b) => std::str::from_utf8(b)
             .ok()
             .and_then(|s| s.trim().parse::<T>().ok())
-            .ok_or_else(|| out_of_range(&RedactedValue(b.len()))),
+            .ok_or_else(|| out_of_range(&RedactedValue(b.len()), target)),
         Value::Float(_) | Value::Double(_) => {
             exact_integer(value).ok_or_else(|| not_exact(value, target))
         }
@@ -866,19 +858,38 @@ fn not_exact(value: &Value, target: &str) -> Error {
     }
 }
 
+/// A value the dataset column's type cannot hold. The column was typed from the
+/// source column, so the source column's type has changed since, and the
+/// dataset keeps the type it registered.
+fn out_of_range(value: &dyn std::fmt::Debug, target: &str) -> Error {
+    Error::Decode {
+        message: format!(
+            "value {value:?} does not fit dataset column type {target}: the source column's \
+             type changed after the acceleration was built, and the dataset keeps the type it \
+             registered. To load the dataset with the new column type, remove the dataset's \
+             acceleration data, including its saved binlog position, and restart Spice. A \
+             dataset with `mysql_replication_initial_snapshot: disabled` or acceleration \
+             snapshots needs a setting changed for that restart. See: \
+             https://spiceai.org/docs/features/cdc/mysql-replication#column-type-changes"
+        ),
+    }
+}
+
 fn value_to_unsigned<T>(value: &Value, target: &str) -> Result<T>
 where
     T: TryFrom<u64> + TryFrom<i128> + std::fmt::Debug,
 {
-    let out_of_range = |v: &dyn std::fmt::Debug| Error::Decode {
-        message: format!("value {v:?} does not fit dataset column type {target}"),
-    };
     match value {
-        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v)),
-        Value::Int(v) => u64::try_from(*v)
-            .ok()
-            .and_then(|v| T::try_from(v).ok())
-            .ok_or_else(|| out_of_range(v)),
+        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
+        // A negative value for an unsigned column can also be an UNSIGNED value
+        // decoded without the binlog's signedness metadata, so it names no cause.
+        Value::Int(v) => match u64::try_from(*v) {
+            Ok(unsigned) => T::try_from(unsigned).map_err(|_| out_of_range(v, target)),
+            Err(_) => DecodeSnafu {
+                message: format!("value {v:?} does not fit dataset column type {target}"),
+            }
+            .fail(),
+        },
         // BIT(n) values arrive as raw big-endian bytes (up to 8).
         Value::Bytes(bytes) => {
             if bytes.len() > 8 {
@@ -891,7 +902,7 @@ where
             for b in bytes {
                 acc = (acc << 8) | u64::from(*b);
             }
-            T::try_from(acc).map_err(|_| out_of_range(&acc))
+            T::try_from(acc).map_err(|_| out_of_range(&acc, target))
         }
         Value::Float(_) | Value::Double(_) => {
             exact_integer(value).ok_or_else(|| not_exact(value, target))
@@ -1251,6 +1262,51 @@ mod tests {
         );
     }
 
+    /// A value outside its dataset column's type comes from a source column whose
+    /// type changed, and the error names the reload that applies the new type.
+    #[test]
+    fn a_value_outside_its_column_type_names_the_reload() {
+        for (column, value, change) in [
+            (DataType::Int32, Value::Int(5_000_000_000), "INT to BIGINT"),
+            (
+                DataType::Int8,
+                Value::UInt(200),
+                "an UNSIGNED value in a signed column",
+            ),
+            (
+                DataType::UInt32,
+                Value::UInt(5_000_000_000),
+                "INT UNSIGNED to BIGINT UNSIGNED",
+            ),
+            (
+                DataType::UInt32,
+                Value::Int(5_000_000_000),
+                "INT UNSIGNED to BIGINT",
+            ),
+        ] {
+            let message = FieldBuilder::new(&column)
+                .expect("builder")
+                .append(&value)
+                .expect_err(change)
+                .to_string();
+            assert!(
+                message.contains("the source column's type changed")
+                    && message.contains("remove the dataset's acceleration data"),
+                "{change}: {message}"
+            );
+            assert!(!message.contains("UNSIGNED"), "{change}: {message}");
+        }
+
+        // A negative value for an unsigned column can be an UNSIGNED value read
+        // without signedness metadata, so it names no type change.
+        let message = FieldBuilder::new(&DataType::UInt32)
+            .expect("builder")
+            .append(&Value::Int(-1))
+            .expect_err("a negative value in an unsigned column")
+            .to_string();
+        assert!(!message.contains("type changed"), "{message}");
+    }
+
     #[test]
     fn normalizes_enum_index_to_label() {
         let mut col = source_column("size");
@@ -1286,15 +1342,6 @@ mod tests {
         let empty = normalize_binlog_value(&col, BinlogValue::Value(Value::Bytes(vec![0])))
             .expect("empty mask");
         assert_eq!(empty, Value::Bytes(Vec::new()));
-    }
-
-    #[test]
-    fn signed_builder_rejects_overflow_with_actionable_message() {
-        let mut b = FieldBuilder::new(&DataType::Int8).expect("builder");
-        let err = b
-            .append(&Value::UInt(200))
-            .expect_err("200 does not fit i8");
-        assert!(err.to_string().contains("UNSIGNED"), "got: {err}");
     }
 
     #[test]
