@@ -118,6 +118,11 @@ impl PreparedResolvedAppend {
         if let Some(pause) = test_seams::take_pause(self.table.table_id()) {
             pause().await;
         }
+        // The commit names the new snapshot's files with their digests; hash
+        // them now, before the locks scans also take.
+        self.table
+            .prehash_new_snapshot_digests(&self.snapshot_id)
+            .await;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
@@ -147,8 +152,9 @@ impl PreparedResolvedAppend {
         let manifest = self
             .table
             .new_protected_snapshot_manifest(&self.snapshot_id, sequence)
-            .await
-            .map_err(Failure::discard)?;
+            .await;
+        self.table.forget_prehashed_digests(&self.snapshot_id);
+        let manifest = manifest.map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
         commit_metadata(catalog, &mut prepared, &manifest).await?;
         self.table.uncommitted_files().forget(&self.snapshot_id);

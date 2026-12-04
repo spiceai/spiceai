@@ -4086,6 +4086,10 @@ pub struct CayenneTableProvider {
     /// so CDC catch-up bursts do not synchronously pay metastore/listing work
     /// on every append.
     post_write_maintenance: Arc<PostWriteMaintenance>,
+    /// Digests of a new snapshot's files computed before its commit takes the
+    /// publication locks (see [`Self::prehash_new_snapshot_digests`]), by
+    /// `(snapshot id, file name)`, taken by the commit that names the files.
+    prehashed_digests: Arc<parking_lot::Mutex<HashMap<(String, String), String>>>,
     /// Holds the single superseded-snapshot-dir sweep slot: set before the task
     /// spawns and released when it finishes, so a burst of commits produces one
     /// sweep.
@@ -13293,6 +13297,7 @@ impl CayenneTableProvider {
             in_memory_sample_gate: Arc::new(SampleGate::default()),
             last_write_shape: Arc::new(AtomicU64::new(0)),
             post_write_maintenance: Arc::new(PostWriteMaintenance::default()),
+            prehashed_digests: Arc::default(),
             snapshot_cleanup_scheduled: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_pending: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_retry_scheduled: Arc::new(AtomicBool::new(false)),
@@ -15868,6 +15873,7 @@ impl CayenneTableProvider {
             in_memory_sample_gate: Arc::clone(&self.in_memory_sample_gate),
             last_write_shape: Arc::clone(&self.last_write_shape),
             post_write_maintenance: Arc::clone(&self.post_write_maintenance),
+            prehashed_digests: Arc::clone(&self.prehashed_digests),
             snapshot_cleanup_scheduled: Arc::clone(&self.snapshot_cleanup_scheduled),
             manifest_rebuild_pending: Arc::clone(&self.manifest_rebuild_pending),
             manifest_rebuild_retry_scheduled: Arc::clone(&self.manifest_rebuild_retry_scheduled),
@@ -28453,6 +28459,13 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         file_name: &str,
     ) -> Option<String> {
+        if let Some(digest) = self
+            .prehashed_digests
+            .lock()
+            .remove(&(snapshot_id.to_string(), file_name.to_string()))
+        {
+            return Some(digest);
+        }
         let digest = if self.data_in_store() {
             self.read_data_file_bytes(snapshot_id, file_name)
                 .await
@@ -28490,6 +28503,37 @@ impl CayenneTableProvider {
     /// the snapshot-relative name as returned by
     /// [`Self::list_snapshot_files_with_sizes`]. This is a whole-file read, so
     /// it runs only when `integrity_checksums` is enabled.
+    /// Hash the files of `snapshot_id`, a new protected snapshot this write
+    /// commits next, before the commit takes the publication locks, so the
+    /// commit that names them with their digests
+    /// ([`Self::new_protected_snapshot_manifest`]) reads each digest from memory
+    /// instead of hashing while scans wait on the listing fence. Does nothing for
+    /// a table that does not name a protected snapshot's digested files in its
+    /// commit.
+    pub(crate) async fn prehash_new_snapshot_digests(&self, snapshot_id: &str) {
+        if self.data_in_object_native_location() || !self.records_data_file_digests() {
+            return;
+        }
+        let Ok(files) = self.list_snapshot_files_with_sizes(snapshot_id).await else {
+            return;
+        };
+        for (file_name, _) in files {
+            if let Some(digest) = self.data_file_digest(snapshot_id, &file_name).await {
+                self.prehashed_digests
+                    .lock()
+                    .insert((snapshot_id.to_string(), file_name), digest);
+            }
+        }
+    }
+
+    /// Drop the digests [`Self::prehash_new_snapshot_digests`] computed for
+    /// `snapshot_id` that no commit took, as when the commit failed.
+    pub(crate) fn forget_prehashed_digests(&self, snapshot_id: &str) {
+        self.prehashed_digests
+            .lock()
+            .retain(|(snapshot, _), _| snapshot != snapshot_id);
+    }
+
     /// Open a local data file for a read that streams or collects its bytes:
     /// the one place a local dataset's data-file bytes are read for a digest.
     fn open_local_data_file(path: &std::path::Path) -> std::io::Result<impl std::io::Read> {
