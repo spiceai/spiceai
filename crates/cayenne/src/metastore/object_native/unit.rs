@@ -69,6 +69,8 @@ pub struct WriteUnits {
     /// Consumers whose datasets are known only by how their names start: the
     /// tables a catalog accelerates, found once it loads.
     prefixes: BTreeMap<String, Arc<str>>,
+    /// Datasets the Spicepod declares, which no prefix names.
+    declared: BTreeSet<String>,
 }
 
 impl WriteUnits {
@@ -96,13 +98,22 @@ impl WriteUnits {
         self.prefixes.insert(prefix.into(), consumer.into());
     }
 
+    /// Dataset `dataset` is declared by name, so no prefix names it.
+    pub fn declare(&mut self, dataset: impl Into<String>) {
+        self.declared.insert(dataset.into());
+    }
+
     fn consumer_of(&self, dataset: &str) -> Option<&Arc<str>> {
-        self.consumers.get(dataset).or_else(|| {
-            self.prefixes
-                .iter()
-                .find(|(prefix, _)| dataset.starts_with(prefix.as_str()))
-                .map(|(_, consumer)| consumer)
-        })
+        if let Some(consumer) = self.consumers.get(dataset) {
+            return Some(consumer);
+        }
+        if self.declared.contains(dataset) {
+            return None;
+        }
+        self.prefixes
+            .iter()
+            .find(|(prefix, _)| dataset.starts_with(prefix.as_str()))
+            .map(|(_, consumer)| consumer)
     }
 
     fn members_of(&self, consumer: &str) -> BTreeSet<String> {
@@ -1571,6 +1582,11 @@ mod tests {
                 Arc::ptr_eq(unit, held_b.unit.as_ref().expect("a leased log has a unit")),
                 "the datasets a prefix names are written under one lease"
             );
+            assert_eq!(
+                unit.expected.lock().clone(),
+                std::collections::BTreeSet::from(["cat__a".to_string(), "cat__b".to_string()]),
+                "each dataset a prefix names joins its unit as it opens"
+            );
             let asker_a = open(&store, &asker_units, "r", "cat__a", false).await;
             let asker_b = open(&store, &asker_units, "r", "cat__b", false).await;
             store
@@ -1595,6 +1611,22 @@ mod tests {
                 "the datasets did not move to the instance that asked, together"
             );
             let _ = (holder_units, asker_units);
+        }
+
+        /// A dataset the Spicepod declares is never named by a prefix, whatever
+        /// its name.
+        #[test]
+        fn a_declared_dataset_is_never_named_by_a_prefix() {
+            let mut groups = WriteUnits::default();
+            groups.insert_prefix("cat__", "s");
+            groups.declare("cat__declared");
+            assert_eq!(
+                (
+                    groups.consumer_of("cat__table").map(AsRef::as_ref),
+                    groups.consumer_of("cat__declared").map(AsRef::as_ref),
+                ),
+                (Some("s"), None)
+            );
         }
 
         /// Two instances that disagree on whether a dataset shares a consumer

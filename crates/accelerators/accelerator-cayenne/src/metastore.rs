@@ -606,13 +606,20 @@ impl CayenneAccelerator {
                         groups.insert(dataset.name.clone(), consumer);
                     }
                 }
-                // A catalog's tables share the catalog's one slot.
+                // A catalog's tables share the catalog's one slot. A dataset
+                // the Spicepod declares is never one of them, whatever its name.
                 for catalog in &app.catalogs {
                     if let Some((prefix, consumer)) =
-                        runtime_acceleration::acceleration::shared_catalog_change_consumer(catalog)
+                        runtime_acceleration::acceleration::shared_catalog_change_consumer(
+                            catalog,
+                            runtime_component::catalog::CatalogSpec::provider(&catalog.from),
+                        )
                     {
                         groups.insert_prefix(prefix, consumer);
                     }
+                }
+                for dataset in &app.datasets {
+                    groups.declare(dataset.name.clone());
                 }
                 // One client for the location.
                 let (store, prefix) = runtime_state_location::build_unmetered_object_store(

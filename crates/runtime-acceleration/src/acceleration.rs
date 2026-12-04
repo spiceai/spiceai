@@ -242,20 +242,20 @@ pub async fn shared_change_consumer(
 /// catalog's slot joins the same group.
 ///
 /// Only a catalog whose tables the object-native metastore holds is named: a
-/// `cayenne` acceleration in a file mode.
+/// `cayenne` acceleration in a file mode, of a catalog whose `provider` (the
+/// part of `from` its connector is chosen by) is `pg`.
 ///
 /// [`catalog_dataset_name_prefix`]: data_components::postgres_replication::config::catalog_dataset_name_prefix
 #[must_use]
 pub fn shared_catalog_change_consumer(
     catalog: &spicepod::component::catalog::Catalog,
+    provider: &str,
 ) -> Option<(String, String)> {
     use data_components::postgres_replication::config::{
         catalog_dataset_name_prefix, catalog_slot_name,
     };
     let acceleration = catalog.acceleration.as_ref()?;
-    if matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
-        || catalog.from.split(':').next() != Some("pg")
-    {
+    if matches!(acceleration.mode, spicepod_acceleration::Mode::Memory) || provider != "pg" {
         return None;
     }
     Some((
