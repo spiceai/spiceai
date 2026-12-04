@@ -192,6 +192,9 @@ impl DataSink for DualWriteDataSink {
         let CayenneWriteTarget::Staged(accelerator) = &self.accelerator else {
             unreachable!("partitioned Cayenne path is handled before staged writes")
         };
+        // Checked again before the source is written: the plan may run after
+        // this instance stopped writing the acceleration.
+        accelerator.ensure_writes_allowed()?;
 
         let source_task =
             spawn_federated_insert(Arc::clone(&self.federated), Arc::clone(&schema), source_rx);
@@ -768,6 +771,7 @@ pub(crate) async fn delete_dual_write(
             federated_plan,
             accelerator_plan,
             session_state,
+            accelerator: cayenne_target.clone(),
         },
     ))))
 }
@@ -776,6 +780,9 @@ struct DualWriteDeletionSink {
     federated_plan: Arc<dyn ExecutionPlan>,
     accelerator_plan: Arc<dyn ExecutionPlan>,
     session_state: SessionState,
+    /// Checked again before the source is changed: the plan may run after
+    /// this instance stopped writing the acceleration.
+    accelerator: CayenneWriteTarget,
 }
 
 #[async_trait]
@@ -784,6 +791,7 @@ impl DeletionSink for DualWriteDeletionSink {
         &self,
         context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.accelerator.ensure_writes_allowed()?;
         let federated_batches = datafusion::physical_plan::collect(
             Arc::clone(&self.federated_plan),
             self.session_state.task_ctx(),
@@ -831,6 +839,7 @@ pub(crate) async fn update_dual_write(
         federated_plan,
         accelerator_plan,
         session_state,
+        accelerator: cayenne_target.clone(),
     }))))
 }
 
@@ -838,6 +847,9 @@ struct DualWriteUpdateSink {
     federated_plan: Arc<dyn ExecutionPlan>,
     accelerator_plan: Arc<dyn ExecutionPlan>,
     session_state: SessionState,
+    /// Checked again before the source is changed: the plan may run after
+    /// this instance stopped writing the acceleration.
+    accelerator: CayenneWriteTarget,
 }
 
 #[async_trait]
@@ -846,6 +858,7 @@ impl DeletionSink for DualWriteUpdateSink {
         &self,
         context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.accelerator.ensure_writes_allowed()?;
         let federated_batches = datafusion::physical_plan::collect(
             Arc::clone(&self.federated_plan),
             self.session_state.task_ctx(),

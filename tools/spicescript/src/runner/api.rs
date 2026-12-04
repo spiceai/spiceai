@@ -338,6 +338,11 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
     let path = with_query(&instance.sql(&step.path)?, &query);
+    let body_contains = step
+        .body_contains
+        .as_deref()
+        .map(|text| instance.sql(text))
+        .transpose()?;
     let instance_ref = &*instance;
     let outcome = loop {
         let result = async {
@@ -379,7 +384,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                     problems.push(format!("header {name} should be absent, got '{v}'"));
                 }
             }
-            if let Some(needle) = &step.body_contains
+            if let Some(needle) = &body_contains
                 && !text.contains(needle.as_str())
             {
                 problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
