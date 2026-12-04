@@ -2119,8 +2119,9 @@ fn read_tokens<'m>(
     let split = checkpoint.or(stash_at).unwrap_or(start);
     // Each span is timed to its computation's end, so the reading's cost and the save's stay
     // apart; sampling, and the save itself, wait for that computation anyway.
+    let stopped = || output.events.is_closed() || output.stopping.load(Ordering::Relaxed);
     let started = Instant::now();
-    decode_span(target, &mut batch, tokens, start..split, output)?;
+    decode_span(target, &mut batch, tokens, start..split, &stopped)?;
     target.context_mut().synchronize();
     let mut read = started.elapsed();
     if let Some(at) = checkpoint {
@@ -2133,7 +2134,7 @@ fn read_tokens<'m>(
         return Ok((batch, start, split));
     }
     let resumed = Instant::now();
-    decode_span(target, &mut batch, tokens, split..tokens.len(), output)?;
+    decode_span(target, &mut batch, tokens, split..tokens.len(), &stopped)?;
     target.context_mut().synchronize();
     read += resumed.elapsed();
     cache.read(tokens.len() - start, read);
@@ -2141,16 +2142,16 @@ fn read_tokens<'m>(
 }
 
 /// Decodes `tokens[span]` at their positions, in batches of at most `PROMPT_BATCH`, asking for
-/// logits only at the prompt's last token.
+/// logits only at the prompt's last token. Stops before the next batch once `stopped` is true.
 fn decode_span<'m>(
     target: &mut impl Target<'m>,
     batch: &mut Batch,
     tokens: &[Token],
     span: Range<usize>,
-    output: &Output,
+    stopped: impl Fn() -> bool,
 ) -> std::result::Result<(), String> {
     for from in span.clone().step_by(PROMPT_BATCH) {
-        if output.events.is_closed() || output.stopping.load(Ordering::Relaxed) {
+        if stopped() {
             return Err(DECODE_STOPPED.to_string());
         }
         let to = (from + PROMPT_BATCH).min(span.end);
