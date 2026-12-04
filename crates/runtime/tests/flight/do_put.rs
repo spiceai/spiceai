@@ -186,7 +186,7 @@ async fn test_flight_do_put_no_auth() -> Result<(), anyhow::Error> {
                     }
                 }
 
-                Ok(())
+                Ok::<(), anyhow::Error>(())
             })
             .await?;
     }
