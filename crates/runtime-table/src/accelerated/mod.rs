@@ -67,6 +67,8 @@ use synchronized_table::SynchronizedTable;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::task::JoinHandle;
+use util::tracers::SpacedTracer;
+use util::warn_spaced;
 
 pub mod caching;
 pub mod caching_eviction;
@@ -556,6 +558,10 @@ const STOPPED_REFRESH_RELOAD_RETRY: Duration = Duration::from_secs(5);
 /// completed.
 const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
 
+/// How often a replica repeats the same warning about following its writer's
+/// committed state, while the problem persists.
+const REPLICA_FOLLOW_WARNING_INTERVAL: Duration = Duration::from_mins(1);
+
 /// Mark a replica's dataset ready once the instance that writes its
 /// acceleration has recorded its completed initial load in the shared
 /// location, then keep sidecar search indexes in step with that committed
@@ -574,31 +580,55 @@ async fn wait_for_writer_load(
         tokio::time::sleep(SHARED_LOAD_POLL).await;
     }
 
+    // One problem that persists (an unreachable location, a failing index) is
+    // retried every poll; report it once per interval rather than per retry.
+    let warnings = SpacedTracer::new(REPLICA_FOLLOW_WARNING_INTERVAL);
+
     refresher.prepare_replica_indexes();
-    if !refresher.has_replica_following_indexes() {
-        // Nothing outside the acceleration to keep in step: Cayenne's own replica
-        // view refresh follows the head, at its idle cadence when no query runs.
+    let mut last_revision = if refresher.has_replica_following_indexes() {
+        let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
         refresher.set_initial_load_completed(true);
         runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
-        return;
-    }
+        revision
+    } else {
+        // Nothing outside the acceleration to keep in step yet: Cayenne's own
+        // replica view refresh follows the head, at its idle cadence when no
+        // query runs. Readiness does not wait on the source.
+        refresher.set_initial_load_completed(true);
+        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        // An index layered over a deferred source (an embedding connector's)
+        // attaches only once that source resolves; follow it from then on.
+        if !refresher.resolve_deferred_source().await {
+            return;
+        }
+        refresher.prepare_replica_indexes();
+        if !refresher.has_replica_following_indexes() {
+            return;
+        }
+        catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await
+    };
 
-    let mut last_revision = catch_up_replica_indexes(&refresher, &dataset_name).await;
-
-    refresher.set_initial_load_completed(true);
-    runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
-
+    // A deferred source that resolves later can attach more indexes; prepare
+    // and fill them on the first poll after it does.
+    let mut source_pending = refresher.source_pending();
     loop {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
+        let source_resolved = source_pending && !refresher.source_pending();
+        if source_resolved {
+            source_pending = false;
+            refresher.prepare_replica_indexes();
+        }
         match refresher.follow_committed_revision().await {
-            Ok(next_revision) if next_revision == last_revision => {}
+            Ok(next_revision) if next_revision == last_revision && !source_resolved => {}
             Ok(next_revision) => match refresher.replace_sidecar_indexes_from_accelerator().await {
                 Ok(()) => last_revision = next_revision,
-                Err(error) => tracing::warn!("{error}"),
+                Err(error) => warn_spaced!(warnings, key = "replay", "{error}"),
             },
             // The head is unreadable, so a replay would scan it and roll back. Keep
             // `last_revision`: the next follow that sees a changed revision replays.
-            Err(error) => tracing::warn!(
+            Err(error) => warn_spaced!(
+                warnings,
+                key = "follow",
                 "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
             ),
         }
@@ -614,12 +644,15 @@ async fn wait_for_writer_load(
 async fn catch_up_replica_indexes(
     refresher: &refresh::Refresher,
     dataset_name: &TableReference,
+    warnings: &SpacedTracer,
 ) -> Option<u64> {
     loop {
         let before = match refresher.follow_committed_revision().await {
             Ok(revision) => revision,
             Err(error) => {
-                tracing::warn!(
+                warn_spaced!(
+                    warnings,
+                    key = "follow",
                     "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
                 );
                 tokio::time::sleep(SHARED_LOAD_POLL).await;
@@ -628,7 +661,7 @@ async fn catch_up_replica_indexes(
         };
         match refresher.replace_sidecar_indexes_from_accelerator().await {
             Ok(()) => return before,
-            Err(error) => tracing::warn!("{error}"),
+            Err(error) => warn_spaced!(warnings, key = "replay", "{error}"),
         }
         tokio::time::sleep(SHARED_LOAD_POLL).await;
     }

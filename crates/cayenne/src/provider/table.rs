@@ -37241,6 +37241,10 @@ impl CayenneTableProvider {
     /// state cannot be reloaded.
     pub async fn follow_committed_revision(&self) -> Result<u64> {
         let _guard = self.write_lock.lock().await;
+        // Match the query/rewrite lock order, as the replica view refresh does:
+        // keep scan-view captures out while the reload awaits I/O, so a capture
+        // never sees catalog state change under it and exhausts its retries.
+        let _build_permit = self.scan_view_cache.build_lock.lock().await;
         self.confirm_head().await?;
         Ok(self.loaded_revision.load(Ordering::Acquire))
     }

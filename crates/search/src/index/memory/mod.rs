@@ -1398,4 +1398,73 @@ mod tests {
             .expect("writer embeds");
         assert_eq!(embedder.0.load(Ordering::SeqCst), 1);
     }
+
+    fn counting_chunked_memory_index(embedder: &Arc<CountingEmbed>) -> Arc<MemoryVectorIndex> {
+        Arc::new(
+            MemoryVectorIndex::try_new(
+                "content".to_string(),
+                ChunkedSearchIndex::augment_primary_key(vec![Field::new(
+                    "id",
+                    DataType::Int64,
+                    false,
+                )]),
+                MetadataColumns::none(),
+                Arc::clone(embedder) as Arc<dyn Embed>,
+                embed_udf(),
+                "model_name".to_string(),
+                MemoryDistanceMetric::Cosine,
+            )
+            .expect("valid memory index"),
+        )
+    }
+
+    /// A chunked replica passes each committed chunk vector through to the memory index, so a
+    /// replay stores every chunk without calling the model.
+    #[tokio::test]
+    async fn a_chunked_replica_reuses_saved_chunk_vectors() {
+        let writer = ChunkedSearchIndex::new(
+            chunked_memory_index() as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        let committed = writer
+            .write(content_rows(&[(1, "aaa bbb"), (2, "ddd eee fff")]))
+            .await
+            .expect("the writer embeds every chunk");
+        assert!(committed.column_by_name("content_embedding").is_some());
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let inner = counting_chunked_memory_index(&embedder);
+        let replica = ChunkedSearchIndex::new(
+            Arc::clone(&inner) as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        replica.replica_has_no_stream();
+        replica.write(committed).await.expect("the replica replays");
+
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "no model call");
+        assert_eq!(stored_chunk_ids(&inner, 1), vec![0, 1]);
+        assert_eq!(stored_chunk_ids(&inner, 2), vec![0, 1, 2]);
+    }
+
+    /// Off a replica the chunked index drops incoming vectors and embeds every chunk.
+    #[tokio::test]
+    async fn a_chunked_writer_embeds_even_when_the_batch_carries_vectors() {
+        let writer = ChunkedSearchIndex::new(
+            chunked_memory_index() as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        let committed = writer
+            .write(content_rows(&[(1, "aaa bbb")]))
+            .await
+            .expect("the writer embeds every chunk");
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let inner = counting_chunked_memory_index(&embedder);
+        let second = ChunkedSearchIndex::new(
+            Arc::clone(&inner) as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        second.write(committed).await.expect("the write embeds");
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 1);
+    }
 }

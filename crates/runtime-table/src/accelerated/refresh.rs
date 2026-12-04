@@ -1338,6 +1338,23 @@ impl Refresher {
             .collect()
     }
 
+    /// Whether the source provider is still deferred, so indexes layered over it
+    /// have not attached yet.
+    pub(crate) fn source_pending(&self) -> bool {
+        self.federated.try_table_provider_sync().is_none()
+    }
+
+    /// Waits for a deferred source provider to resolve. Returns `true` only when
+    /// the provider was still deferred and resolved to a real one: the one case in
+    /// which indexes layered over the source can appear after the replica's first
+    /// look.
+    pub(crate) async fn resolve_deferred_source(&self) -> bool {
+        if !self.source_pending() {
+            return false;
+        }
+        self.federated.try_wait_table_provider().await.is_ok()
+    }
+
     /// Whether any index of this dataset needs a replica to replay the
     /// committed acceleration into it. When none does, the replica has nothing
     /// to follow beyond what Cayenne's own view refresh already does.

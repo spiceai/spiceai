@@ -84,6 +84,10 @@ pub struct ChunkedSearchIndex {
     /// is open therefore evicts nothing and leaves that row's previous chunks searchable; #13727
     /// owns scoping the suppression to the replacing write's own batches.
     replace_window: Arc<AtomicBool>,
+    /// Set by [`Index::replica_has_no_stream`]: every write replays committed rows, whose
+    /// per-chunk vectors are passed through to the inner index (flattened alongside the chunks)
+    /// so it can reuse them instead of embedding every chunk again.
+    replica: Arc<AtomicBool>,
     /// Set once [`Self::remove_superseded_chunks`] has told the user that the inner index cannot
     /// remove the chunks a shorter text no longer produces, so the write path says it once per
     /// index rather than on every write. Shared by clones for the same reason as
@@ -218,6 +222,7 @@ impl Index for ChunkedSearchIndex {
     }
 
     fn replica_has_no_stream(&self) {
+        self.replica.store(true, Ordering::Release);
         self.inner.replica_has_no_stream();
     }
 
@@ -414,6 +419,7 @@ impl ChunkedSearchIndex {
             inner,
             chunker,
             replace_window: Arc::new(AtomicBool::new(false)),
+            replica: Arc::new(AtomicBool::new(false)),
             superseded_chunks_unreachable_warned: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -719,8 +725,20 @@ impl ChunkedSearchIndex {
             .enumerate()
             .filter_map(|(i, arr)| {
                 let field = schema.field(i).clone();
-                if field.name() == &self.embedding_col_name || field.name() == &self.offset_col_name
-                {
+                if field.name() == &self.embedding_col_name {
+                    // A replica passes the committed per-chunk vectors through, one per chunk,
+                    // so the inner index can reuse them; otherwise they are recomputed.
+                    if !self.replica.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    return flatten_saved_chunk_vectors(arr, group_repeats).map(|flat| {
+                        Ok((
+                            Field::new(field.name(), flat.data_type().clone(), true),
+                            flat,
+                        ))
+                    });
+                }
+                if field.name() == &self.offset_col_name {
                     return None;
                 }
                 let result = if i == search_field_idx {
@@ -768,6 +786,32 @@ impl ChunkedSearchIndex {
             .context(WriteFailedConstructRecordBatchSnafu)
             .boxed()
     }
+}
+
+/// The committed per-chunk vectors of `saved` (one list of chunk vectors per row) flattened to
+/// one vector per chunk, or `None` when they do not line up with this write's chunks: a row
+/// whose list is null or holds a different number of vectors than it now has chunks, or a value
+/// type other than a fixed-size list of `f32`.
+fn flatten_saved_chunk_vectors(saved: &ArrayRef, repeats: &[usize]) -> Option<ArrayRef> {
+    let list = saved.as_any().downcast_ref::<ListArray>()?;
+    if list.len() != repeats.len() {
+        return None;
+    }
+    if !matches!(list.value_type(), DataType::FixedSizeList(inner, _) if inner.data_type() == &DataType::Float32)
+    {
+        return None;
+    }
+    for (row, &chunks) in repeats.iter().enumerate() {
+        // A null row must also span no values, or the flat slice below would shift.
+        let saved_chunks = usize::try_from(list.value_length(row)).ok()?;
+        if saved_chunks != chunks || (list.is_null(row) && saved_chunks != 0) {
+            return None;
+        }
+    }
+    let offsets = list.value_offsets();
+    let start = usize::try_from(*offsets.first()?).ok()?;
+    let end = usize::try_from(*offsets.last()?).ok()?;
+    Some(list.values().slice(start, end - start))
 }
 
 /// Group consecutive input rows into slices `(start, length)` such that each slice's
@@ -1308,7 +1352,8 @@ impl Index for ChunkedVectorIndex {
     }
 
     fn replica_has_no_stream(&self) {
-        self.inner.replica_has_no_stream();
+        // The delegate wraps the same inner index and records the replica for chunked writes.
+        self.delegate.replica_has_no_stream();
     }
 
     fn as_any(&self) -> &dyn Any {
