@@ -85,7 +85,7 @@ impl SegmentCollector for ScoreAtLeastSegment {
 }
 
 /// One primary-key column value, ordered within its column.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum KeyPart {
     Null,
     Bool(bool),
@@ -121,6 +121,12 @@ impl KeyPart {
             Some(OwnedValue::Date(d)) => KeyPart::I64(d.into_timestamp_nanos()),
             Some(other) => KeyPart::Str(format!("{other:?}")),
         }
+    }
+}
+
+impl PartialEq for KeyPart {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
     }
 }
 
