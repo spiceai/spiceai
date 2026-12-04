@@ -1,5 +1,5 @@
 name: acceleration-source-change
-duration: 194s
+duration: 187s
 description: >
   Check source changes across a restart, during a live edit, and after removing
   and re-declaring the dataset. Object-native Cayenne refuses a copy built from
