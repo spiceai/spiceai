@@ -28,7 +28,7 @@ use anyhow::Context as _;
 use app::AppBuilder;
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_flight::{FlightInfo, sql::client::FlightSqlServiceClient};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{Field, Schema};
 use axum::{Json, Router, routing::post};
 use futures::TryStreamExt as _;
 use runtime::{Runtime, auth::EndpointAuth};
