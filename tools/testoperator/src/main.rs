@@ -55,6 +55,16 @@ async fn main() -> ExitCode {
         // could not finish), so it sets the exit code itself.
         #[cfg(unix)]
         Commands::Script(args) => return spicescript::exit_code(&spicescript::run(args).await),
+        #[cfg(unix)]
+        Commands::ObjectStore(args) => {
+            return match spicescript::serve_object_store(args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {e:?}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         subcommand => subcommand,
     };
     match run(subcommand).await {

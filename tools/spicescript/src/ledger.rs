@@ -477,13 +477,22 @@ fn normalized(message: &str) -> String {
     const DETAIL: &[&str] = &[" --- ", " with top memory consumers"];
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
-            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
-            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
-            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
+            // A UUID first: its tail (`abcd-7000-8000-123456789012`) has the
+            // shape of an instance name.
             (
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                 "<id>",
             ),
+            // The `SPICE_INSTANCE_ID` the runner gives each process:
+            // `<script>-<combination>[-repetition-<r>]-<pid>-<index>`, plus
+            // `-<name>` for an executor or sidecar. The pid varies per run.
+            (
+                r"\b[a-z][a-z0-9_]*-\d+(?:-repetition-\d+)?-\d+-\d+(?:-(?:executor(?:-\d+)?|sidecar))?\b",
+                "<instance>",
+            ),
+            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
+            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
+            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
             (r"spicescript-[a-z0-9_-]+", "<container>"),
             (r"\bi\d+[_-][a-z0-9_-]+", "<namespace>"),
             (r"\b\d+ attempts", "<n> attempts"),
@@ -607,6 +616,41 @@ fn sorted_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_drops_the_instance_name_spicescript_generates() {
+        // `SPICE_INSTANCE_ID` is `<script>-<combination>[-repetition-<r>]-<pid>-<index>`,
+        // and an executor's adds `-<name>`; the pid changes every run.
+        assert_eq!(
+            signature(
+                r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"mysql_cdc_parity-0-494-4"}]"#
+            ),
+            r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"<instance>"}]"#
+        );
+        assert_eq!(
+            signature("held by mysql_cdc_parity-2-repetition-3-81234-0-executor-1, not by x"),
+            "held by <instance>, not by x"
+        );
+        assert_eq!(
+            signature("held by feed_chaos-1-555-2-executor and feed_chaos-1-555-2-sidecar"),
+            "held by <instance> and <instance>"
+        );
+        // A date or a plain hyphenated word is not an instance name.
+        assert_eq!(
+            signature("on 2026-11-29 in run-1-2"),
+            "on 2026-11-29 in run-1-2"
+        );
+    }
+
+    #[test]
+    fn signature_replaces_a_uuid_whose_tail_looks_like_an_instance_name() {
+        // The tail of a UUID (`abcd-7000-8000-123456789012`) has the shape of
+        // an instance name; the whole UUID is still one id.
+        assert_eq!(
+            signature("object 019b0001-abcd-7000-8000-123456789012 missing"),
+            "object <id> missing"
+        );
+    }
 
     #[test]
     fn signature_keeps_the_failure_and_drops_what_varies() {

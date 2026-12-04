@@ -1,0 +1,115 @@
+name: object-native-replicas-fts
+duration: 60s
+description: >
+  Two instances run the same Spicepod against one state location and one
+  Postgres source. The first to start writes a full-refresh dataset with
+  full-text search; the second serves it as a replica. The search index lives
+  on each instance rather than in the location, so the replica builds its own
+  index from the committed acceleration. `text_search` and `/v1/search` on the
+  replica match the source, before and after the writer refreshes with an
+  insert and a delete.
+
+sources:
+  # One database for both instances.
+  src: { kind: postgres, shared: true }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replicas-fts
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: d_id
+      columns:
+        - name: d_body
+          full_text_search: { enabled: true, row_id: [d_id] }
+
+defaults:
+  # The instances work together, so they run side by side; each answers from
+  # the one shared source.
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (d_id bigint PRIMARY KEY, d_body text);
+        INSERT INTO docs VALUES
+          (1, 'apple pie'),
+          (2, 'banana bread'),
+          (3, 'apple tart'),
+          (4, 'green apple'),
+          (5, 'orange juice'),
+          (6, 'pear tart');
+    only: a
+
+  # A starts first and writes the dataset; B then serves it as a replica.
+  - start: {}
+    only: a
+  - query: SELECT d_id FROM docs ORDER BY d_id
+    only: a
+    eventually: 60s
+  - start: {}
+    only: b
+
+  # The replica rebuilds its index from the committed acceleration rather than
+  # answering empty while count(*) is full.
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: a
+    eventually: 60s
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: b
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 3 } ] }
+    only: b
+    eventually: 60s
+
+  # A refresh on the writer replaces the table; the replica follows, dropping
+  # the deleted row and adding the inserted one.
+  - source-exec:
+      src: |
+        INSERT INTO docs VALUES (7, 'apple cider');
+        DELETE FROM docs WHERE d_id = 1;
+    only: a
+  - refresh: docs
+    only: a
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: a
+    eventually: 60s
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: b
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 3 } ] }
+    only: b
+    eventually: 60s

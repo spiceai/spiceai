@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use spicepod::{
     acceleration::{Acceleration, Mode, ZeroResultsAction},
     component::embeddings::Embeddings,
+    component::runtime::{Runtime as SpicepodRuntime, RuntimeState},
     fts::FtsStore,
     param::ParamValue,
     vector::VectorStore,
@@ -118,6 +119,9 @@ enum AccelerationOptions {
     /// Cayenne acceleration with `on_zero_results: use_source`, so a warm search
     /// tier that returns nothing falls through to the external vector engine index.
     CayenneWithZeroResults,
+    /// Cayenne file mode with `runtime.params.cayenne_vnext: enabled`, so the dataset is on the
+    /// object-native metastore in a local `runtime.state.location`.
+    CayenneVnext,
 }
 
 impl fmt::Display for AccelerationOptions {
@@ -127,6 +131,7 @@ impl fmt::Display for AccelerationOptions {
             AccelerationOptions::CayenneMemory => "cayenne_memory",
             AccelerationOptions::Cayenne => "cayenne",
             AccelerationOptions::CayenneWithZeroResults => "cayenne_with_zero_results",
+            AccelerationOptions::CayenneVnext => "cayenne_vnext",
         };
         write!(f, "{s}")
     }
@@ -146,6 +151,14 @@ impl AccelerationOptions {
             AccelerationOptions::CayenneMemory => Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
+                ..Default::default()
+            },
+            // Under `cayenne_vnext` the data files go to `runtime.state.location`, which
+            // `runtime` sets per permutation; `cayenne_file_path` would be ignored.
+            AccelerationOptions::CayenneVnext => Acceleration {
+                enabled: true,
+                engine: Some("cayenne".to_string()),
+                mode: Mode::File,
                 ..Default::default()
             },
             AccelerationOptions::Cayenne | AccelerationOptions::CayenneWithZeroResults => {
@@ -177,6 +190,29 @@ impl AccelerationOptions {
                     ..Default::default()
                 }
             }
+        }
+    }
+}
+
+impl AccelerationOptions {
+    /// The Spicepod runtime config this option needs, if any.
+    ///
+    /// `CayenneVnext` gets its own state location: permutations run in parallel in one process,
+    /// and two runtimes must not share one object-native metastore.
+    fn spicepod_runtime(&self, unique_id: &str) -> Option<SpicepodRuntime> {
+        match self {
+            AccelerationOptions::CayenneVnext => Some(SpicepodRuntime {
+                params: HashMap::from([("cayenne_vnext".to_string(), "enabled".to_string())]),
+                state: Some(RuntimeState {
+                    location: format!(
+                        "file://{}/cayenne_vnext_state_{unique_id}/",
+                        runtime::spice_data_base_path()
+                    ),
+                    params: None,
+                }),
+                ..SpicepodRuntime::default()
+            }),
+            _ => None,
         }
     }
 }
@@ -342,7 +378,8 @@ async fn test_megascience_permutations(
         AccelerationOptions::NoAcceleration,
         AccelerationOptions::CayenneMemory,
         AccelerationOptions::Cayenne,
-        AccelerationOptions::CayenneWithZeroResults
+        AccelerationOptions::CayenneWithZeroResults,
+        AccelerationOptions::CayenneVnext
     )]
     acceleration_opt: AccelerationOptions,
     #[values(
@@ -391,6 +428,9 @@ async fn test_megascience_permutations(
         acceleration_opt.to_acceleration(&unique_id, table_option.table_to_search_on());
 
     let mut app = AppBuilder::new(slug);
+    if let Some(runtime) = acceleration_opt.spicepod_runtime(&unique_id) {
+        app = app.with_runtime(runtime);
+    }
     let (views, datasets) = table_option.to_tables();
 
     // Prepare vector store for AWS tests if needed.
