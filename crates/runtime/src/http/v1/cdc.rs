@@ -163,8 +163,12 @@ async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Optio
         let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
             .await
             .ok()?;
-        let dataset = app.as_ref()?.datasets.iter().find(|d| {
-            d.name == name || d.name.rsplit('.').next().is_some_and(|bare| bare == name)
+        // An exact name wins over another dataset's bare table name.
+        let datasets = &app.as_ref()?.datasets;
+        let dataset = datasets.iter().find(|d| d.name == name).or_else(|| {
+            datasets
+                .iter()
+                .find(|d| d.name.rsplit('.').next().is_some_and(|bare| bare == name))
         })?;
         if !dataset.from.starts_with("cdc:") {
             return None;
