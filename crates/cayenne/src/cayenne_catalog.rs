@@ -4489,7 +4489,7 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
         tracing::warn!(
-            "Cayenne catalog table '{table_name}': its data files do not match its Cayenne metastore ({damage}), so queries do not return the rows those files held. Restore the table's data files, or drop and recreate the table; a catalog table has no source to reload it from."
+            "Cayenne catalog table '{table_name}': its data files do not match its Cayenne metastore ({damage}), so queries do not return the rows those files held. Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
         );
         Ok(())
     }

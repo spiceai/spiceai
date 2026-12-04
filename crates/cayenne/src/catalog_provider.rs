@@ -47,9 +47,57 @@ use crate::{CayenneCatalog, CayenneContext, CayenneTableProviderBuilder, Metadat
 /// A table that is dropped and recreated, or that moves to another snapshot,
 /// has another key and is checked again; files restored in place are picked
 /// up by a restart.
-static DAMAGED_CATALOG_TABLES: std::sync::LazyLock<
-    Mutex<std::collections::HashSet<(String, String)>>,
-> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+static DAMAGED_CATALOG_TABLES: std::sync::LazyLock<Mutex<HashMap<(String, String), String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Open the catalog table `table_name` (stored as `metadata`) and check its
+/// stored data files, as a dataset's are checked when it opens: a file that is
+/// missing, resized, or whose bytes no longer match the digest recorded for it
+/// is not served as rows. Every path that loads a catalog table outside
+/// `create_table` goes through here: discovery, a lazy lookup, and
+/// `CREATE TABLE IF NOT EXISTS` re-registering an existing table.
+///
+/// # Errors
+///
+/// Returns [`CatalogError::CatalogTableDataFilesDamaged`] when the files are
+/// damaged (also for a table whose current state was already found damaged in
+/// this process, without checking again), or the error opening it reports.
+pub(crate) async fn open_catalog_table(
+    catalog: &Arc<dyn MetadataCatalog>,
+    runtime_env: &Arc<RuntimeEnv>,
+    table_name: &str,
+    metadata: &crate::metadata::TableMetadata,
+) -> std::result::Result<crate::CayenneTableProvider, crate::provider::Error> {
+    let state = (
+        metadata.table_id.clone(),
+        metadata.current_snapshot_id.clone(),
+    );
+    if let Some(damage) = DAMAGED_CATALOG_TABLES.lock().get(&state) {
+        return Err(CatalogError::CatalogTableDataFilesDamaged {
+            table_name: table_name.to_string(),
+            damage: damage.clone(),
+        }
+        .into());
+    }
+    let provider = catalog_table_builder(catalog, runtime_env, table_name, &metadata.vortex_config)
+        .open(table_name)
+        .await?;
+    match catalog
+        .verify_catalog_table_data_files(
+            table_name,
+            metadata.vortex_config.verifies_data_file_digests(),
+        )
+        .await
+    {
+        Ok(()) => Ok(provider),
+        Err(error) => {
+            if let CatalogError::CatalogTableDataFilesDamaged { damage, .. } = &error {
+                DAMAGED_CATALOG_TABLES.lock().insert(state, damage.clone());
+            }
+            Err(error.into())
+        }
+    }
+}
 
 /// Configuration for constructing a [`CayenneCatalogProvider`].
 #[derive(Debug, Clone)]
@@ -785,47 +833,19 @@ impl CayenneSchemaProvider {
         // Check if the table exists in the catalog
         match catalog.get_table(table_name).await {
             Ok(metadata) => {
-                let builder = catalog_table_builder(
-                    catalog,
-                    runtime_env,
-                    table_name,
-                    &metadata.vortex_config,
-                );
-
-                let state = (
+                let known_damaged = DAMAGED_CATALOG_TABLES.lock().contains_key(&(
                     metadata.table_id.clone(),
                     metadata.current_snapshot_id.clone(),
-                );
-                if DAMAGED_CATALOG_TABLES.lock().contains(&state) {
-                    tracing::debug!(
-                        "Cayenne catalog table '{table_name}' is not loaded: its data files were found damaged"
-                    );
-                    return Ok(None);
-                }
-                // `open` does not go through `create_table`, so the table's stored
-                // data files are checked here, as a dataset's are when it opens:
-                // a file that is missing, resized, or whose bytes no longer match
-                // the digest recorded for it is not served as rows.
-                let opened = match builder.open(table_name).await {
-                    Ok(provider) => match catalog
-                        .verify_catalog_table_data_files(
-                            table_name,
-                            metadata.vortex_config.verifies_data_file_digests(),
-                        )
-                        .await
-                    {
-                        Ok(()) => Ok(provider),
-                        Err(error) => {
-                            if matches!(error, CatalogError::CatalogTableDataFilesDamaged { .. }) {
-                                DAMAGED_CATALOG_TABLES.lock().insert(state);
-                            }
-                            Err(crate::provider::Error::from(error))
-                        }
-                    },
-                    Err(e) => Err(e),
-                };
+                ));
+                let opened = open_catalog_table(catalog, runtime_env, table_name, &metadata).await;
                 match opened {
                     Ok(provider) => Ok(Some(Arc::new(provider) as Arc<dyn TableProvider>)),
+                    // Reported when it was found; a later refresh or lookup does
+                    // not repeat the WARN.
+                    Err(e) if known_damaged => {
+                        tracing::debug!("Cayenne table '{table_name}' is not loaded: {e}");
+                        Ok(None)
+                    }
                     Err(e) => {
                         tracing::warn!("Failed to open Cayenne table '{table_name}': {e}");
                         Ok(None)

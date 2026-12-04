@@ -177,5 +177,40 @@ async fn a_catalog_table_with_a_same_size_damaged_data_file_is_not_loaded() -> T
             .table_exist("orders"),
         "a table with a same-size damaged data file is not loaded"
     );
+
+    // `CREATE TABLE IF NOT EXISTS` re-registers an existing table it finds
+    // missing from the schema; it refuses the damaged one too.
+    #[cfg(feature = "partition-table-provider")]
+    {
+        use cayenne::ddl::operations::{CreateTableParams, create_table};
+        let error = create_table(
+            CreateTableParams {
+                table_name: "orders".to_string(),
+                schema_name: "public".to_string(),
+                catalog_name: "cayenne".to_string(),
+                arrow_schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                primary_key: vec![],
+                partition_expr_sql: None,
+                cluster_by: vec![],
+                if_not_exists: true,
+                like_source_table: None,
+                ctx: None,
+            },
+            &provider,
+            Arc::new(RuntimeEnv::default()),
+        )
+        .await
+        .expect_err("re-registering a damaged table is refused");
+        assert!(error.to_string().contains("is not loaded"), "{error}");
+        let schema = provider.schema("public").expect("the namespace");
+        assert!(!schema.table_exist("orders"));
+        assert!(
+            schema.table("orders").await?.is_none(),
+            "a query naming the table does not load it either"
+        );
+    }
     Ok(())
 }

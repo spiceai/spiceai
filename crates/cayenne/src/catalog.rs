@@ -263,7 +263,7 @@ pub enum CatalogError {
     /// files the metastore records for it, so serving it would answer queries
     /// with wrong or missing rows. A catalog table has no source to reload from.
     #[snafu(display(
-        "Cayenne catalog table '{table_name}' is not loaded: its data files do not match its Cayenne metastore ({damage}). Restore the table's data files, or drop and recreate the table; a catalog table has no source to reload it from."
+        "Cayenne catalog table '{table_name}' is not loaded: its data files do not match its Cayenne metastore ({damage}). Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
     ))]
     CatalogTableDataFilesDamaged { table_name: String, damage: String },
 
