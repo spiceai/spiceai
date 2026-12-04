@@ -947,15 +947,10 @@ where
 {
     match value {
         Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
-        // A negative value for an unsigned column can also be an UNSIGNED value
-        // decoded without the binlog's signedness metadata, so it names no cause.
-        Value::Int(v) => match u64::try_from(*v) {
-            Ok(unsigned) => T::try_from(unsigned).map_err(|_| out_of_range(v, target)),
-            Err(_) => DecodeSnafu {
-                message: format!("value {v:?} does not fit dataset column type {target}"),
-            }
-            .fail(),
-        },
+        Value::Int(v) => u64::try_from(*v)
+            .ok()
+            .and_then(|unsigned| T::try_from(unsigned).ok())
+            .ok_or_else(|| out_of_range(v, target)),
         // BIT(n) values arrive as raw big-endian bytes (up to 8).
         Value::Bytes(bytes) => {
             if bytes.len() > 8 {
@@ -1349,6 +1344,7 @@ mod tests {
                 Value::Int(5_000_000_000),
                 "INT UNSIGNED to BIGINT",
             ),
+            (DataType::UInt32, Value::Int(-1), "INT UNSIGNED to INT"),
         ] {
             let message = FieldBuilder::new(&column)
                 .expect("builder")
@@ -1362,15 +1358,6 @@ mod tests {
             );
             assert!(!message.contains("UNSIGNED"), "{change}: {message}");
         }
-
-        // A negative value for an unsigned column can be an UNSIGNED value read
-        // without signedness metadata, so it names no type change.
-        let message = FieldBuilder::new(&DataType::UInt32)
-            .expect("builder")
-            .append(&Value::Int(-1))
-            .expect_err("a negative value in an unsigned column")
-            .to_string();
-        assert!(!message.contains("type changed"), "{message}");
     }
 
     #[test]
