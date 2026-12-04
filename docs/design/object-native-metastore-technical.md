@@ -720,7 +720,13 @@ Within a dataset, a transaction is one record. Across datasets, it is two-phase
 commit, each participant's records written by its own head CAS:
 
 1. Write `transactions/<id>/intent`, listing each participant with the lease
-   generation the coordinator holds on it, and a deadline.
+   generation the coordinator holds on it, and a deadline. That is the
+   generation its writer writes the participant's log at when the transaction
+   begins, not the one its catalog opened the log at: an executor takes over the
+   partitions it is assigned after its open, and an intent naming the older
+   generation reads as taken over, so another instance's catalog open aborts
+   the transaction under its live coordinator. Model:
+   `partition-logs-takeover-txn-holder-aborts-at-takeover-late-takeover-other-open*`.
 2. **Prepare:** a record on each participant, written only by the coordinator
    under the generation the intent names. A takeover fences it, so no other
    process ever prepares the transaction.

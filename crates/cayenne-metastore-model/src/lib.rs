@@ -121,8 +121,12 @@ const STRONGER_PROPERTIES: [&str; 3] = [
 ];
 
 /// Runs that model the current code and reproduce a known defect in it.
-const CURRENT_DEFECTS: [&str; 7] = [
+const CURRENT_DEFECTS: [&str; 8] = [
     "mem-tier-current-3-exhaust",
+    // A catalog open aborted a live coordinator's transaction across partition
+    // logs it took over after its own open: the intent named each log's
+    // generation at that open.
+    "partition-logs-takeover-txn-holder-aborts-at-takeover-late-takeover-other-open-intent-at-open",
     "partition-logs-takeover-txn-holder-reads-without-takeover",
     "partition-logs-takeover-txn-current",
     "partition-logs-takeover-txn-current-coordinator-crash",
@@ -2441,6 +2445,21 @@ fn partition_log_runs() -> Vec<Run> {
             "partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash",
             1,
             "",
+        ),
+        // Another instance opens its catalog while the transaction runs, with
+        // the coordinator writing logs it took over after its own open: the
+        // intent names the generation it writes each log at.
+        (
+            "partition-logs-takeover-txn-holder-aborts-at-takeover-late-takeover-other-open",
+            1,
+            "",
+        ),
+        // The code before the fix: the intent named the generation the
+        // coordinator opened each log at, so the other open aborted it.
+        (
+            "partition-logs-takeover-txn-holder-aborts-at-takeover-late-takeover-other-open-intent-at-open",
+            1,
+            "a catalog open aborts no transaction its live coordinator still writes",
         ),
         (
             "partition-logs-takeover-txn-holder-resolves-coordinator-crash",

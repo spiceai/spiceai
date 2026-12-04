@@ -37,6 +37,18 @@
 //! the decision's create can race, and create-if-absent returns whichever
 //! decision stands. A catalog open (the coordinator's restart) is unchanged.
 //!
+//! `-late-takeover` starts the coordinator writing both logs at generation 2,
+//! taken over after its catalog opened them at generation 1, as an executor
+//! takes over the partitions it is assigned after opening its catalog.
+//! `-other-open` adds instance Z, which opens its catalog while the
+//! transaction runs: the open's recovery (`ObjectNativeCatalog::recover`)
+//! aborts a transaction with no decision once every participant's head is past
+//! the lease the intent names, and resolves only logs it writes (none here).
+//! The intent names the generation the coordinator writes each log at; the
+//! code before the fix named the generation it opened each log at
+//! (`-intent-at-open`), so Z's open aborted a transaction whose coordinator
+//! still wrote every participant.
+//!
 //! The reader reads each partition log's head separately and resolves and
 //! closes over the transaction as `partition-logs` does; `holder-reads` adds a
 //! scan of what each holder serves from its own state, which the code does for
@@ -113,6 +125,9 @@ struct Coordinator {
     recovered: bool,
     /// The generation its writer writes each log at.
     gens: [usize; 2],
+    /// The generation its catalog opened each log at: below `gens` for a log
+    /// taken over after the open (`-late-takeover`).
+    open_gens: [usize; 2],
     /// Each `Prepare`'s result.
     prepared: [Option<bool>; 2],
     /// `decision-checks-leases`: each participant's head lease, read before
@@ -181,6 +196,14 @@ pub(crate) struct State {
     aborted_at_takeover: bool,
     read_resolved_prepare: bool,
     closed: bool,
+    /// Z opened its catalog (`-other-open`).
+    z_opened: bool,
+    /// Z opened its catalog with the transaction's intent written and no
+    /// decision.
+    z_opened_undecided: bool,
+    /// Z's open aborted the transaction while its coordinator was live, wrote
+    /// both participants, and had not decided.
+    open_aborted_live: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -194,6 +217,8 @@ pub(crate) enum Action {
     CoordinatorCrash,
     CoordinatorRestart,
     RecoverAtOpen,
+    /// Z opens its catalog and recovers the transactions under `transactions/`.
+    OtherOpen,
     Takeover(usize),
     ResolveAtTakeover(usize),
     HolderResolve(usize),
@@ -230,6 +255,12 @@ impl Protocol {
     }
     fn holder_reads(&self) -> bool {
         self.has("holder-reads")
+    }
+    fn late_takeover(&self) -> bool {
+        self.has("-late-takeover")
+    }
+    fn other_open(&self) -> bool {
+        self.has("-other-open")
     }
     /// Whether a `Resolve` with `commit` is accepted on `p`'s log now.
     fn admits_resolve(&self, s: &State, p: usize, commit: bool) -> bool {
@@ -298,11 +329,18 @@ impl Model for Protocol {
     type State = State;
     type Action = Action;
     fn init_states(&self) -> Vec<State> {
+        let (logs, gens) = if self.late_takeover() {
+            let taken = vec![Rec::Takeover { generation: 2 }];
+            ([taken.clone(), taken], [2, 2])
+        } else {
+            ([vec![], vec![]], [1, 1])
+        };
         vec![State {
-            logs: [vec![], vec![]],
+            logs,
             holder: [C, C],
             c: Coordinator {
-                gens: [1, 1],
+                gens,
+                open_gens: [1, 1],
                 ..Coordinator::default()
             },
             x: Holder::default(),
@@ -320,6 +358,9 @@ impl Model for Protocol {
             aborted_at_takeover: false,
             read_resolved_prepare: false,
             closed: false,
+            z_opened: false,
+            z_opened_undecided: false,
+            open_aborted_live: false,
         }]
     }
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
@@ -336,6 +377,9 @@ impl Model for Protocol {
                 Action::CoordinatorRestart,
                 Action::RecoverAtOpen,
             ]);
+        }
+        if self.other_open() {
+            actions.push(Action::OtherOpen);
         }
         for p in 0..2 {
             actions.extend([
@@ -371,7 +415,11 @@ impl Model for Protocol {
                 if !live || s.txn.intent_written {
                     return None;
                 }
-                next.txn.intent = Some(s.c.gens);
+                next.txn.intent = Some(if self.has("-intent-at-open") {
+                    s.c.open_gens
+                } else {
+                    s.c.gens
+                });
                 next.txn.intent_written = true;
             }
             Action::Prepare(p) => {
@@ -507,6 +555,25 @@ impl Model for Protocol {
                     }
                 } else if s.txn.decision.is_some() {
                     next.txn.decision = None;
+                }
+            }
+            Action::OtherOpen => {
+                if !self.other_open() || s.z_opened {
+                    return None;
+                }
+                next.z_opened = true;
+                let undecided = s.txn.intent_written && s.txn.decision.is_none();
+                next.z_opened_undecided = undecided;
+                if let Some(intent) = s.txn.intent {
+                    let fenced = (0..2).all(|p| generation(&s.logs[p]) > intent[p]);
+                    if s.txn.decision.is_none() && fenced {
+                        let coordinator_writes = live
+                            && s.c.decided.is_none()
+                            && (0..2)
+                                .all(|p| s.holder[p] == C && s.c.gens[p] == generation(&s.logs[p]));
+                        next.open_aborted_live |= coordinator_writes;
+                        Protocol::create_decision(&mut next, false);
+                    }
                 }
             }
             Action::Takeover(p) => {
@@ -784,6 +851,18 @@ impl Model for Protocol {
                 |_, s: &State| !s.holder_torn,
             ));
         }
+        if self.other_open() {
+            properties.extend([
+                Property::always(
+                    "a catalog open aborts no transaction its live coordinator still writes",
+                    |_, s: &State| !s.open_aborted_live,
+                ),
+                Property::sometimes(
+                    "another instance opens its catalog while the transaction is undecided",
+                    |_, s: &State| s.z_opened_undecided,
+                ),
+            ]);
+        }
         properties
     }
     fn format_action(&self, action: &Action) -> String {
@@ -805,6 +884,10 @@ impl Model for Protocol {
                 "coordinator restarts and takes over the logs still assigned to it".into()
             }
             Action::RecoverAtOpen => "coordinator's catalog open recovers the transaction".into(),
+            Action::OtherOpen => {
+                "instance Z opens its catalog and recovers the transactions under `transactions/`"
+                    .into()
+            }
             Action::Takeover(p) => format!(
                 "instance {} takes {}'s lease: head commit on {}'s log",
                 if *p == P { X } else { Y },
@@ -930,6 +1013,7 @@ impl Model for Protocol {
                 | Action::CoordinatorCrash
                 | Action::CoordinatorRestart
                 | Action::RecoverAtOpen => (0, None),
+                Action::OtherOpen => (3, None),
                 Action::Takeover(p)
                 | Action::ResolveAtTakeover(p)
                 | Action::HolderResolve(p)

@@ -2534,6 +2534,123 @@ mod parent {
         (ids, stepped)
     }
 
+    /// The leases the one transaction intent under `transactions/` names.
+    async fn intent_leases(location: &Location) -> std::collections::BTreeSet<u64> {
+        use prost::Message;
+        let objects: Vec<object_store::ObjectMeta> = location
+            .objects
+            .list(Some(&Path::from("state/cayenne/v1/transactions")))
+            .try_collect()
+            .await
+            .expect("list transactions");
+        let intents: Vec<&object_store::ObjectMeta> = objects
+            .iter()
+            .filter(|meta| meta.location.filename() == Some("intent"))
+            .collect();
+        assert_eq!(intents.len(), 1, "one intent: {objects:?}");
+        let bytes = location
+            .objects
+            .get(&intents[0].location)
+            .await
+            .expect("read the intent")
+            .bytes()
+            .await
+            .expect("the intent's bytes");
+        cayenne_metastore_actions::proto::Intent::decode(bytes)
+            .expect("decode the intent")
+            .participants
+            .into_iter()
+            .map(|participant| participant.lease)
+            .collect()
+    }
+
+    /// The lease in partition `value`'s log head.
+    async fn head_lease(location: &Location, value: &str) -> u64 {
+        let (reader, _) = object_store_occ::headlog::Reader::open(
+            Arc::clone(&location.objects),
+            location.partition_log(value).await,
+        )
+        .await
+        .expect("read the partition's log");
+        reader.state().head.lease
+    }
+
+    /// regression test: C opens its catalog while A writes `east`, then takes
+    /// `west` and later `east` over, so each partition's log is at a newer lease
+    /// than C opened it at. C overwrites both partitions; with its decision in
+    /// flight, Z opens its catalog, which recovers the transactions a stopped
+    /// process left behind. C still writes both participants, so Z leaves C's
+    /// transaction to C: C's write commits, and both partitions serve its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_catalog_open_leaves_a_live_coordinator_its_transaction_across_partitions_taken_over_after_its_open()
+     {
+        for local in [false, true] {
+            let location = Location::new(local);
+            let (a, c) = a_writes_east_and_c_west(&location).await;
+            a.hold(&[]).await.expect("A hands east back");
+            c.hold(&[EAST, WEST]).await.expect("C takes east over");
+            wait_for(WAIT, "C writes both partitions", || {
+                c.writes(EAST) && c.writes(WEST)
+            })
+            .await;
+            c.requests.arm(Op::Create, is_decision, Fault::Hold);
+            let write = tokio::spawn({
+                let c = Arc::clone(&c);
+                async move { overwrite(&c, &[10, 11], &[20]).await }
+            });
+            let decision = tokio::time::timeout(WAIT, c.requests.wait_held(None))
+                .await
+                .expect("C sends its decision");
+            assert_eq!(
+                prepared(&location, EAST).await,
+                1,
+                "local={local}: east prepared"
+            );
+            assert_eq!(
+                prepared(&location, WEST).await,
+                1,
+                "local={local}: west prepared"
+            );
+            // As the model's intent does, C's names the lease it writes each
+            // partition's log under: each log's head lease now.
+            assert_eq!(
+                intent_leases(&location).await,
+                [
+                    head_lease(&location, EAST).await,
+                    head_lease(&location, WEST).await
+                ]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+                "local={local}: the intent's leases"
+            );
+            let z = Instance::start(&location, "z", LONG_LEASE).await;
+            c.requests.clear_rules();
+            c.requests
+                .deliver(decision)
+                .await
+                .expect("C's decision is delivered");
+            c.requests.respond(decision).expect("answer C's decision");
+            let written = tokio::time::timeout(WAIT, write)
+                .await
+                .expect("C's write finishes")
+                .expect("C's write task");
+            assert!(
+                written.is_ok(),
+                "local={local}: C's write commits: {written:?}"
+            );
+            assert_eq!(
+                served(&z.catalog, EAST).await.0,
+                [10, 11],
+                "local={local}: east"
+            );
+            assert_eq!(
+                served(&z.catalog, WEST).await.0,
+                [20],
+                "local={local}: west"
+            );
+        }
+    }
+
     /// A writes `east` and serves `west`, which C writes, so each query of the
     /// partitioned table on A reads `west`'s state as a replica under its write
     /// lock. Many such queries at once, with nothing written meanwhile, are

@@ -53,6 +53,16 @@ impl Domain {
 
     /// The generation this process writes the log at, while it writes it and
     /// the log accepts changes.
+    /// [`Self::writer_generation`], for the transaction across datasets that
+    /// holds this log's reservation.
+    pub(super) async fn reserved_writer_generation(&self) -> Option<u64> {
+        let inner = self.inner.take_reserved().await;
+        match &inner.head {
+            Head::Writer(writer) if inner.stop.is_none() => Some(writer.state().head.lease),
+            _ => None,
+        }
+    }
+
     pub(super) async fn writer_generation(&self) -> Option<u64> {
         let inner = self.inner.take().await;
         match &inner.head {

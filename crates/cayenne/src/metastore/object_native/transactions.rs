@@ -645,12 +645,28 @@ impl ObjectNativeCatalog {
         }
         let txn = uuid::Uuid::now_v7().to_string();
         let deadline = tokio::time::Instant::now() + self.config.transaction_deadline;
+        // The lease each log's writer writes it under now, which its `Prepare`
+        // carries: a log taken over after it was opened is at a newer lease
+        // than it was opened at, and another process's recovery takes a
+        // participant whose head is past the intent's lease as taken over from
+        // this coordinator. A log this process does not write keeps the lease
+        // it was opened at; its `Prepare` is refused.
+        let mut leases = Vec::with_capacity(groups.len());
+        for (domain, _) in &groups {
+            leases.push(
+                domain
+                    .reserved_writer_generation()
+                    .await
+                    .unwrap_or(domain.opened.lease),
+            );
+        }
         let intent = proto::Intent {
             participants: groups
                 .iter()
-                .map(|(domain, _)| proto::Participant {
+                .zip(&leases)
+                .map(|((domain, _), lease)| proto::Participant {
                     folder: domain.folder.clone(),
-                    lease: domain.opened.lease,
+                    lease: *lease,
                 })
                 .collect(),
             deadline_unix_millis: (chrono::Utc::now()
@@ -686,7 +702,8 @@ impl ObjectNativeCatalog {
             .collect();
         let logs: ParticipantLogs = groups
             .iter()
-            .map(|(domain, _)| (self.log_of(&domain.folder), domain.opened.lease))
+            .zip(&leases)
+            .map(|((domain, _), lease)| (self.log_of(&domain.folder), *lease))
             .collect();
         let commit = match decide_by(
             &self.store,
