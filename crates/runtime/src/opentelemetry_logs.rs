@@ -51,6 +51,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::{
 };
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
+use rayon::prelude::*;
 use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use spicepod::acceleration::{Acceleration, Mode, RefreshMode};
 use spicepod::component::access::AccessMode;
@@ -474,7 +475,42 @@ pub fn export_to_batches(
         max_rows,
         MAX_LOGS_BATCH_STRING_BYTES,
         MAX_LOGS_EXPORT_STRING_BYTES,
+        PARALLEL_PREPARE_MIN_RECORDS,
     )
+}
+
+/// The most records prepared at once ([`prepare_records`]): one batch's worth, so the prepared
+/// strings held beside the builders stay about the size of one batch.
+const PREPARE_WINDOW_RECORDS: usize = MAX_LOGS_BATCH_ROWS;
+
+/// A window of fewer records is prepared on the calling thread: for a small export, handing the
+/// records to the pool costs about what preparing them in parallel saves.
+const PARALLEL_PREPARE_MIN_RECORDS: usize = 512;
+
+/// The fewest records one rayon task prepares.
+const MIN_RECORDS_PER_PREPARE_TASK: usize = 128;
+
+/// Every record of `window`, in order, prepared for appending ([`PreparedRecord::new`]); in
+/// parallel on the rayon pool when the window holds at least `parallel_min_records`. Preparing a
+/// record reads only that record and its resource and scope, so the order the pool prepares them
+/// in cannot change what each one becomes.
+fn prepare_records<'a>(
+    resource: &ResourceColumns<'_>,
+    scope: &ScopeColumns<'_>,
+    window: &'a [LogRecord],
+    received_unix_nano: u64,
+    parallel_min_records: usize,
+) -> Vec<Option<PreparedRecord<'a>>> {
+    let prepare =
+        |record: &'a LogRecord| PreparedRecord::new(resource, scope, record, received_unix_nano);
+    if window.len() < parallel_min_records {
+        return window.iter().map(prepare).collect();
+    }
+    window
+        .par_iter()
+        .with_min_len(MIN_RECORDS_PER_PREPARE_TASK)
+        .map(prepare)
+        .collect()
 }
 
 fn export_to_batches_with_limits(
@@ -483,6 +519,7 @@ fn export_to_batches_with_limits(
     max_rows: usize,
     max_string_bytes: usize,
     max_export_string_bytes: usize,
+    parallel_min_records: usize,
 ) -> Result<LogsBatches, ArrowError> {
     let max_rows = max_rows.max(1);
     let max_string_bytes = max_string_bytes.max(1);
@@ -509,36 +546,46 @@ fn export_to_batches_with_limits(
                     .to_string(),
                 schema_url: non_empty(&scope_logs.schema_url),
             };
-            for record in &scope_logs.log_records {
-                let Some(prepared) =
-                    PreparedRecord::new(&resource, &scope, record, received_unix_nano)
-                else {
-                    rejected += 1;
-                    continue;
-                };
-                if prepared.string_bytes > max_string_bytes {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "The OpenTelemetry logs export contains one record that expands to {} string bytes, above the per-batch limit of {max_string_bytes} bytes; reduce the record's body or attributes",
-                        prepared.string_bytes
-                    )));
-                }
-                export_string_bytes = export_string_bytes.saturating_add(prepared.string_bytes);
-                if export_string_bytes > max_export_string_bytes {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "The OpenTelemetry logs export expands to more than {max_export_string_bytes} string bytes, with resource and scope attributes repeated on every record; send its records in smaller exports"
-                    )));
-                }
-                if builders.len() > 0
-                    && batch_string_bytes.saturating_add(prepared.string_bytes) > max_string_bytes
-                {
-                    batches.push(builders.finish()?);
-                    batch_string_bytes = 0;
-                }
-                builders.append(&resource, &scope, record, &prepared);
-                batch_string_bytes = batch_string_bytes.saturating_add(prepared.string_bytes);
-                if builders.len() == max_rows {
-                    batches.push(builders.finish()?);
-                    batch_string_bytes = 0;
+            // Records are prepared a window at a time, possibly in parallel; the limits, the
+            // batch boundaries and the appends below still run once per record, in order.
+            for window in scope_logs.log_records.chunks(PREPARE_WINDOW_RECORDS) {
+                let prepared_window = prepare_records(
+                    &resource,
+                    &scope,
+                    window,
+                    received_unix_nano,
+                    parallel_min_records,
+                );
+                for (record, prepared) in window.iter().zip(prepared_window) {
+                    let Some(prepared) = prepared else {
+                        rejected += 1;
+                        continue;
+                    };
+                    if prepared.string_bytes > max_string_bytes {
+                        return Err(ArrowError::InvalidArgumentError(format!(
+                            "The OpenTelemetry logs export contains one record that expands to {} string bytes, above the per-batch limit of {max_string_bytes} bytes; reduce the record's body or attributes",
+                            prepared.string_bytes
+                        )));
+                    }
+                    export_string_bytes = export_string_bytes.saturating_add(prepared.string_bytes);
+                    if export_string_bytes > max_export_string_bytes {
+                        return Err(ArrowError::InvalidArgumentError(format!(
+                            "The OpenTelemetry logs export expands to more than {max_export_string_bytes} string bytes, with resource and scope attributes repeated on every record; send its records in smaller exports"
+                        )));
+                    }
+                    if builders.len() > 0
+                        && batch_string_bytes.saturating_add(prepared.string_bytes)
+                            > max_string_bytes
+                    {
+                        batches.push(builders.finish()?);
+                        batch_string_bytes = 0;
+                    }
+                    builders.append(&resource, &scope, record, &prepared);
+                    batch_string_bytes = batch_string_bytes.saturating_add(prepared.string_bytes);
+                    if builders.len() == max_rows {
+                        batches.push(builders.finish()?);
+                        batch_string_bytes = 0;
+                    }
                 }
             }
         }
@@ -746,6 +793,7 @@ mod tests {
     use runtime_query_engine::query_engine::QueryRequest;
     use runtime_query_engine::query_engine::Result as QueryEngineResult;
     use runtime_request_context::{Protocol, RequestContext, RequestContextBuilder};
+    use std::fmt::Write as _;
 
     const RECEIVED: u64 = 1_700_000_000_000_000_000;
 
@@ -1136,9 +1184,16 @@ mod tests {
     fn expanded_strings_split_batches_at_the_byte_limit() {
         let request = request_with(vec![], None, vec![LogRecord::default(); 5]);
         // Each empty record adds "{}" to its record, resource and scope attribute columns.
-        let batches = export_to_batches_with_limits(&request, RECEIVED, usize::MAX, 12, usize::MAX)
-            .expect("batches")
-            .batches;
+        let batches = export_to_batches_with_limits(
+            &request,
+            RECEIVED,
+            usize::MAX,
+            12,
+            usize::MAX,
+            PARALLEL_PREPARE_MIN_RECORDS,
+        )
+        .expect("batches")
+        .batches;
         let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
         assert_eq!(sizes, vec![2, 2, 1]);
     }
@@ -1146,9 +1201,14 @@ mod tests {
     #[test]
     fn a_record_larger_than_the_byte_limit_is_invalid() {
         let request = request_with(vec![], None, vec![LogRecord::default()]);
-        let Err(error) =
-            export_to_batches_with_limits(&request, RECEIVED, usize::MAX, 5, usize::MAX)
-        else {
+        let Err(error) = export_to_batches_with_limits(
+            &request,
+            RECEIVED,
+            usize::MAX,
+            5,
+            usize::MAX,
+            PARALLEL_PREPARE_MIN_RECORDS,
+        ) else {
             panic!("three empty attribute objects use six string bytes");
         };
         let ArrowError::InvalidArgumentError(message) = error else {
@@ -1168,13 +1228,26 @@ mod tests {
             None,
             vec![LogRecord::default(); 5],
         );
-        let at_limit = export_to_batches_with_limits(&request, RECEIVED, 2, usize::MAX, 500)
-            .expect("an export at the limit is stored");
+        let at_limit = export_to_batches_with_limits(
+            &request,
+            RECEIVED,
+            2,
+            usize::MAX,
+            500,
+            PARALLEL_PREPARE_MIN_RECORDS,
+        )
+        .expect("an export at the limit is stored");
         let sizes: Vec<usize> = at_limit.batches.iter().map(RecordBatch::num_rows).collect();
         assert_eq!(sizes, vec![2, 2, 1]);
 
-        let Err(error) = export_to_batches_with_limits(&request, RECEIVED, 2, usize::MAX, 499)
-        else {
+        let Err(error) = export_to_batches_with_limits(
+            &request,
+            RECEIVED,
+            2,
+            usize::MAX,
+            499,
+            PARALLEL_PREPARE_MIN_RECORDS,
+        ) else {
             panic!("an export one byte over the limit must be rejected");
         };
         let ArrowError::InvalidArgumentError(message) = error else {
@@ -1578,5 +1651,240 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
         assert_eq!(status.message(), "API key does not allow write access");
         assert!(engine.writes.lock().is_empty());
+    }
+
+    /// `SplitMix64`, seeded, so a failure names the seed that reproduces it.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(n).expect("fits")).expect("fits")
+        }
+
+        fn text(&mut self) -> String {
+            const WORDS: [&str; 6] = ["", "checkout", "GET /api/v1", "é", "a\"b", "timeout"];
+            (0..self.below(4))
+                .map(|_| WORDS[self.below(WORDS.len())])
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        fn value(&mut self, depth: usize) -> AnyValue {
+            let kind = if depth == 0 {
+                self.below(5)
+            } else {
+                self.below(7)
+            };
+            let value = match kind {
+                0 => any_value::Value::StringValue(self.text()),
+                1 => any_value::Value::IntValue(i64::from_le_bytes(self.next().to_le_bytes())),
+                2 => any_value::Value::DoubleValue(f64::from_bits(self.next())),
+                3 => any_value::Value::BoolValue(self.next().is_multiple_of(2)),
+                4 => any_value::Value::BytesValue(
+                    self.next().to_le_bytes()[..self.below(9)].to_vec(),
+                ),
+                5 => any_value::Value::ArrayValue(ArrayValue {
+                    values: (0..self.below(3)).map(|_| self.value(depth - 1)).collect(),
+                }),
+                _ => any_value::Value::KvlistValue(KeyValueList {
+                    values: self.attributes(depth - 1),
+                }),
+            };
+            AnyValue { value: Some(value) }
+        }
+
+        fn attributes(&mut self, depth: usize) -> Vec<KeyValue> {
+            (0..self.below(5))
+                .map(|_| KeyValue {
+                    key: self.text(),
+                    value: Some(self.value(depth)),
+                    key_strindex: 0,
+                })
+                .collect()
+        }
+
+        fn record(&mut self) -> LogRecord {
+            LogRecord {
+                // About one record in twenty has a time no timestamp holds, and is rejected.
+                time_unix_nano: match self.below(20) {
+                    0 => u64::MAX,
+                    1 => 0,
+                    _ => self.next() >> 2,
+                },
+                observed_time_unix_nano: if self.below(3) == 0 {
+                    0
+                } else {
+                    self.next() >> 2
+                },
+                severity_number: 9,
+                severity_text: self.text(),
+                body: (self.below(10) != 0).then(|| self.value(2)),
+                attributes: self.attributes(2),
+                dropped_attributes_count: 0,
+                flags: 1,
+                trace_id: if self.below(4) == 0 {
+                    vec![]
+                } else {
+                    self.next().to_le_bytes().repeat(2)
+                },
+                span_id: self.next().to_le_bytes().to_vec(),
+                event_name: self.text(),
+            }
+        }
+
+        fn export(&mut self, records: usize) -> ExportLogsServiceRequest {
+            let mut remaining = records;
+            let resources = 1 + self.below(3);
+            let resource_logs = (0..resources)
+                .map(|r| {
+                    let scopes = 1 + self.below(3);
+                    let resource = Resource {
+                        attributes: self.attributes(1),
+                        dropped_attributes_count: 0,
+                        entity_refs: vec![],
+                    };
+                    let scope_logs = (0..scopes)
+                        .map(|s| {
+                            let n = if r + 1 == resources && s + 1 == scopes {
+                                remaining
+                            } else {
+                                self.below(remaining + 1)
+                            };
+                            remaining -= n;
+                            ScopeLogs {
+                                scope: Some(InstrumentationScope {
+                                    name: self.text(),
+                                    version: self.text(),
+                                    attributes: self.attributes(1),
+                                    dropped_attributes_count: 0,
+                                }),
+                                log_records: (0..n).map(|_| self.record()).collect(),
+                                schema_url: self.text(),
+                            }
+                        })
+                        .collect();
+                    ResourceLogs {
+                        resource: Some(resource),
+                        scope_logs,
+                        schema_url: self.text(),
+                    }
+                })
+                .collect();
+            ExportLogsServiceRequest { resource_logs }
+        }
+    }
+
+    /// The span ids the batches must hold, in order: every record whose time a timestamp holds
+    /// (the generator's only out-of-range time is `u64::MAX`), hex-encoded, with an all-zero id
+    /// stored as null. Derived from the request alone, not from the builder.
+    fn expected_span_ids(request: &ExportLogsServiceRequest) -> Vec<Option<String>> {
+        request
+            .resource_logs
+            .iter()
+            .flat_map(|resource| &resource.scope_logs)
+            .flat_map(|scope| &scope.log_records)
+            .filter(|record| record.time_unix_nano != u64::MAX)
+            .map(|record| {
+                (!record.span_id.iter().all(|byte| *byte == 0)).then(|| {
+                    record.span_id.iter().fold(String::new(), |mut hex, byte| {
+                        write!(hex, "{byte:02x}").expect("writing to a String does not fail");
+                        hex
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Preparing records in parallel builds exactly the batches, rejections and errors preparing
+    /// them one by one does: across batch boundaries set by rows and by string bytes, a scope
+    /// longer than one preparation window, and both expansion limits. Every export that builds
+    /// also holds each accepted record exactly once, in request order.
+    #[test]
+    fn parallel_preparation_builds_what_sequential_preparation_builds() {
+        let (mut split, mut rejected_some, mut errors, mut crossed_windows) = (0, 0, 0, 0);
+        for seed in 0..48_u64 {
+            let mut rng = TestRng(seed);
+            let two_windows = seed == 47;
+            let request = if two_windows {
+                // One scope across two preparation windows.
+                let records = (0..PREPARE_WINDOW_RECORDS + 900)
+                    .map(|_| rng.record())
+                    .collect();
+                request_with(vec![s("service.name", "svc")], None, records)
+            } else {
+                let records = 1 + rng.below(3_000);
+                rng.export(records)
+            };
+            let (max_rows, max_string_bytes, max_export_string_bytes) = match seed % 4 {
+                // Batches of 1,000 rows split inside each window and across the boundary.
+                _ if two_windows => (1_000, usize::MAX, usize::MAX),
+                0 => (
+                    MAX_LOGS_BATCH_ROWS,
+                    MAX_LOGS_BATCH_STRING_BYTES,
+                    MAX_LOGS_EXPORT_STRING_BYTES,
+                ),
+                1 => (1 + rng.below(700), usize::MAX, usize::MAX),
+                2 => (usize::MAX, 1_000 + rng.below(40_000), usize::MAX),
+                _ => (512, usize::MAX, 20_000 + rng.below(400_000)),
+            };
+            let build = |parallel_min_records| {
+                export_to_batches_with_limits(
+                    &request,
+                    RECEIVED,
+                    max_rows,
+                    max_string_bytes,
+                    max_export_string_bytes,
+                    parallel_min_records,
+                )
+                .map(|built| (built.batches, built.rejected))
+                .map_err(|error| error.to_string())
+            };
+            let sequential = build(usize::MAX);
+            assert_eq!(
+                build(1),
+                sequential,
+                "seed {seed}: every window prepared in parallel"
+            );
+            assert_eq!(
+                build(PARALLEL_PREPARE_MIN_RECORDS),
+                sequential,
+                "seed {seed}: the production threshold"
+            );
+            match &sequential {
+                Ok((batches, rejected)) => {
+                    let span_ids: Vec<_> = batches
+                        .iter()
+                        .flat_map(|batch| strings(batch, "span_id"))
+                        .collect();
+                    let expected = expected_span_ids(&request);
+                    assert_eq!(
+                        *rejected,
+                        log_record_count(&request) - expected.len(),
+                        "seed {seed}: rejected records"
+                    );
+                    assert_eq!(
+                        span_ids, expected,
+                        "seed {seed}: the stored records, in order"
+                    );
+                    split += usize::from(batches.len() > 1);
+                    rejected_some += usize::from(*rejected > 0);
+                    crossed_windows += usize::from(two_windows);
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        // Each behavior the comparison covers must actually have occurred.
+        assert!(
+            split > 0 && rejected_some > 0 && errors > 0 && crossed_windows == 1,
+            "split {split}, rejected {rejected_some}, errors {errors}, two windows built {crossed_windows}"
+        );
     }
 }

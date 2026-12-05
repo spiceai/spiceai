@@ -67,6 +67,7 @@ members = [
     "crates/object_store_sim",
     "crates/object_store_spawn",
     "crates/otel-arrow",
+    "crates/otlp-logs-decode",
     "crates/podswatcher",
     "crates/cayenne",
     "crates/cayenne-metastore-actions",

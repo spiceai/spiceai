@@ -14748,6 +14748,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-logs-decode"
+version = "2.5.0-unstable"
+dependencies = [
+ "criterion 0.7.0",
+ "opentelemetry-proto 0.32.0",
+ "prost 0.14.3",
+ "rayon",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17726,6 +17736,7 @@ dependencies = [
  "opentelemetry-proto 0.33.1",
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
+ "otlp-logs-decode",
  "package",
  "parking_lot",
  "paste",

@@ -57,6 +57,9 @@ pub(crate) trait Signal: Send + Sync + 'static {
     /// The signal's name in messages, e.g. `metrics`.
     const NAME: &'static str;
 
+    /// Decodes an OTLP protobuf export of this signal. Runs on the blocking pool.
+    fn decode_protobuf(body: &[u8]) -> Result<Self::Request, prost::DecodeError>;
+
     /// Decodes an OTLP JSON export of this signal.
     fn decode_json(body: &[u8]) -> Result<Self::Request, String>;
 
@@ -74,6 +77,10 @@ impl Signal for MetricsIngestService {
     type Request = ExportMetricsServiceRequest;
     type Response = ExportMetricsServiceResponse;
     const NAME: &'static str = "metrics";
+
+    fn decode_protobuf(body: &[u8]) -> Result<Self::Request, prost::DecodeError> {
+        Self::Request::decode(body)
+    }
 
     fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
         decode_json(body)
@@ -102,6 +109,12 @@ impl Signal for LogsIngestService {
     type Request = ExportLogsServiceRequest;
     type Response = ExportLogsServiceResponse;
     const NAME: &'static str = "logs";
+
+    /// A large export's log records decode in parallel (`otlp_logs_decode`), to the request and
+    /// errors prost's own decode gives.
+    fn decode_protobuf(body: &[u8]) -> Result<Self::Request, prost::DecodeError> {
+        otlp_logs_decode::decode_export(body)
+    }
 
     fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
         decode_json_as::<
@@ -491,7 +504,7 @@ pub(crate) fn decode<S: Signal>(
 ) -> Result<S::Request, String> {
     match encoding_kind {
         Encoding::Protobuf => {
-            S::Request::decode(body).map_err(|e| format!("Invalid OTLP protobuf body: {e}"))
+            S::decode_protobuf(body).map_err(|e| format!("Invalid OTLP protobuf body: {e}"))
         }
         Encoding::Json => S::decode_json(body),
     }
