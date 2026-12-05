@@ -1344,7 +1344,11 @@ mod tests {
                 Value::Int(5_000_000_000),
                 "INT UNSIGNED to BIGINT",
             ),
-            (DataType::UInt32, Value::Int(-1), "INT UNSIGNED to INT"),
+            (
+                DataType::UInt32,
+                Value::Int(-1),
+                "a negative value after INT UNSIGNED to BIGINT",
+            ),
         ] {
             let message = FieldBuilder::new(&column)
                 .expect("builder")
