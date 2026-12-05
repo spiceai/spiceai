@@ -90,6 +90,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 #[cfg(feature = "openapi")]
 #[derive(OpenApi)]
 #[openapi(
+    // utoipa defaults `info` to the deriving crate's package name and description; the
+    // published document keeps the runtime's.
+    info(title = "runtime", description = "The spiced runtime"),
     servers(
         (url = "http://localhost:8090", description = "Local development server. Configure with `--http`."),
     ),
