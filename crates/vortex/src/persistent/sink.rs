@@ -69,6 +69,7 @@ use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::synthetic_object_meta;
 use crate::persistent::upload::FileUpload;
 use crate::persistent::upload::StagedObjectWrite;
+use crate::persistent::upload::StagingBudget;
 
 /// How [`VortexSink`] fans a single input stream into N concurrent file writers.
 ///
@@ -463,6 +464,13 @@ const PUBLISH_CONCURRENCY: usize = 16;
 /// (`out.vortex`, `out_00001.vortex`, ...). It is published only after every
 /// sibling did, so a failed sibling aborts it rather than deleting it, and the
 /// object it would have replaced stays intact.
+///
+/// A single-file write's numbered siblings are not unique to the write either:
+/// an earlier write to the same destination can have left `out_00001.vortex`
+/// in place. So with a `destination`, a sibling whose publish fails is not
+/// deleted (`clean_failed` false), and the object it would have replaced stays
+/// intact too. Only a write-unique path (`{write_id}_{index}`) is cleaned
+/// after a failed publish.
 async fn publish_staged_files(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
@@ -471,7 +479,9 @@ async fn publish_staged_files(
     let (last, files): (Vec<StagedFile>, Vec<StagedFile>) = files
         .into_iter()
         .partition(|file| destination.is_some_and(|destination| &file.path == destination));
-    let mut published = match publish_concurrently(object_store, files, true).await {
+    // Paths of a single-file write may hold objects from an earlier write.
+    let clean_failed = destination.is_none();
+    let mut published = match publish_concurrently(object_store, files, clean_failed).await {
         Ok(published) => published,
         Err(err) => {
             abort_staged_files(last).await;
@@ -514,8 +524,9 @@ async fn delete_published(
 /// A `complete` or PUT can make its object visible and still return an error,
 /// so with `clean_failed` the paths whose publish failed are deleted too. That
 /// is right only for paths unique to this write: the exact destination of a
-/// single-file write is published with `clean_failed` false, because deleting
-/// it could remove the object a failed overwrite left in place.
+/// single-file write and its numbered siblings are published with
+/// `clean_failed` false, because deleting one could remove the object a failed
+/// overwrite left in place.
 async fn publish_concurrently(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
@@ -572,6 +583,9 @@ pub(super) struct FileWriterConfig {
     pub(super) strategy: Option<Arc<dyn LayoutStrategy>>,
     /// How each file reaches the object store.
     pub(super) upload: FileUpload,
+    /// The memory the staged small files of this write may hold until it
+    /// publishes them.
+    pub(super) staging_budget: StagingBudget,
 }
 
 impl FileWriterConfig {
@@ -1612,7 +1626,8 @@ fn start_file_writer(
                 .await
                 .map_err(|e| {
                     exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
-                })?;
+                })?
+                .with_staging_budget(writer.staging_budget.clone());
 
         let array_session = writer.session.clone();
         let stream = receiver.map(move |rb| {
@@ -3443,6 +3458,7 @@ mod tests {
                 session,
                 strategy: None,
                 upload,
+                staging_budget: super::StagingBudget::default(),
             },
             store,
             dtype,
@@ -5337,6 +5353,7 @@ mod tests {
                 session,
                 strategy: None,
                 upload: FileUpload::Multipart,
+                staging_budget: super::StagingBudget::default(),
             },
             store,
             dtype,
@@ -5617,6 +5634,15 @@ mod tests {
         )
         .await?;
         let original = store.get(&path).await?.bytes().await?;
+        // An earlier write left a numbered sibling, the path whose publish fails below.
+        let sibling = Path::from("out_00001.vortex");
+        let sibling_bytes: &[u8] = b"an earlier write's sibling";
+        store
+            .put(
+                &sibling,
+                object_store::PutPayload::from(sibling_bytes.to_vec()),
+            )
+            .await?;
 
         // A 1-byte target rolls a file after every batch.
         let batches: Vec<RecordBatch> = (0i64..3)
@@ -5649,15 +5675,27 @@ mod tests {
             .bytes()
             .await?;
         assert_eq!(current, original, "the destination must keep its object");
-        let listed: Vec<String> = store
+        let current_sibling = store
+            .get(&sibling)
+            .await
+            .map_err(|e| anyhow::anyhow!("a failed publish deleted an existing sibling: {e}"))?
+            .bytes()
+            .await?;
+        assert_eq!(
+            current_sibling.as_ref(),
+            sibling_bytes,
+            "the sibling whose publish failed must keep its existing object"
+        );
+        let mut listed: Vec<String> = store
             .list(None)
             .map_ok(|meta| meta.location.to_string())
             .try_collect()
             .await?;
+        listed.sort();
         assert_eq!(
             listed,
-            vec!["out.vortex".to_string()],
-            "no sibling may remain"
+            vec!["out.vortex".to_string(), "out_00001.vortex".to_string()],
+            "no sibling this write published may remain, and the existing one must"
         );
         assert!(
             events.aborts() >= 1,

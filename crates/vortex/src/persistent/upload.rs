@@ -5,6 +5,8 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use object_store::MultipartUpload;
 use object_store::ObjectStore;
@@ -36,6 +38,41 @@ pub(super) const PART_SIZE: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 pub(super) const PART_SIZE: usize = 64 * 1024;
 
+/// The most bytes the staged small files of one write
+/// ([`FileUpload::SinglePutWhenSmall`]) hold in memory until the write
+/// publishes them: four parts. A file staged past it becomes a one-part
+/// multipart upload instead, which holds only its upload handle, so it is
+/// still not visible until it is published.
+pub(super) const MAX_STAGED_BUFFER_BYTES: usize = 4 * PART_SIZE;
+
+/// The bytes the staged small files of one write hold in memory, shared by
+/// every file of that write, and bounded by [`MAX_STAGED_BUFFER_BYTES`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct StagingBudget(Arc<AtomicUsize>);
+
+impl StagingBudget {
+    /// Takes `bytes` from the budget, or nothing and `false` when they would
+    /// exceed it.
+    fn try_reserve(&self, bytes: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes)
+                    .filter(|total| *total <= MAX_STAGED_BUFFER_BYTES)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// The bytes held now.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Parts uploading at once. Besides the caller's input, a writer holds at most
 /// one more part-sized buffer: the tail it fills, or a part waiting for a slot.
 const MAX_PARTS_IN_FLIGHT: usize = 8;
@@ -60,7 +97,9 @@ enum UploadState {
 ///
 /// A file of at most one [`PART_SIZE`] part, with [`FileUpload::SinglePutWhenSmall`],
 /// sends no request until it is published, so a staged small file holds its
-/// bytes in memory until then. Any other file holds only its upload handle.
+/// bytes in memory until then, within the write's [`StagingBudget`]. A small
+/// file that would exceed the budget is staged as a one-part multipart upload
+/// instead. Any other file holds only its upload handle.
 ///
 /// An upload that is never published is aborted: explicitly by
 /// [`Self::abort`], or on drop (a cancelled writer task, an early return) by an
@@ -70,6 +109,9 @@ pub(super) struct StagedObjectWrite {
     location: Path,
     state: UploadState,
     staged: bool,
+    /// Where a staged small file's bytes are counted, and how many it holds.
+    budget: StagingBudget,
+    reserved: usize,
 }
 
 impl StagedObjectWrite {
@@ -92,7 +134,16 @@ impl StagedObjectWrite {
             location,
             state,
             staged: false,
+            budget: StagingBudget::default(),
+            reserved: 0,
         })
+    }
+
+    /// Counts the bytes this file holds once staged against `budget`, shared
+    /// with the other files of the same write.
+    pub(super) fn with_staging_budget(mut self, budget: StagingBudget) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// Make the staged file visible at its location: complete its multipart
@@ -179,13 +230,39 @@ impl VortexWrite for StagedObjectWrite {
             return Err(finished(&self.location));
         }
         match &mut self.state {
-            // Held until it is published.
-            UploadState::Buffering(_) => {}
+            // Held until it is published, while the write's budget allows.
+            UploadState::Buffering(pending) => {
+                if self.budget.try_reserve(pending.len()) {
+                    self.reserved = pending.len();
+                } else {
+                    // Over the budget: stage it as a one-part multipart upload,
+                    // which holds no bytes and is still published only by
+                    // `publish`. A failure leaves the writer finished.
+                    let pending = std::mem::take(pending);
+                    self.state = UploadState::Finished;
+                    let upload = self
+                        .store
+                        .put_multipart_opts(&self.location, PutMultipartOptions::default())
+                        .await?;
+                    let mut parts = PartUploads::new(upload, self.location.clone());
+                    parts.send(pending).await?;
+                    parts.stage().await?;
+                    self.state = UploadState::Multipart(parts);
+                }
+            }
             UploadState::Multipart(parts) => parts.stage().await?,
             UploadState::Finished => return Err(finished(&self.location)),
         }
         self.staged = true;
         Ok(())
+    }
+}
+
+impl Drop for StagedObjectWrite {
+    /// Returns a staged small file's bytes to the write's budget once it is
+    /// published, aborted or dropped.
+    fn drop(&mut self) {
+        self.budget.release(std::mem::take(&mut self.reserved));
     }
 }
 
@@ -576,6 +653,7 @@ pub(super) mod recording_store {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
     use object_store::ObjectStoreExt;
 
     use super::recording_store::RecordingStore;
@@ -900,5 +978,73 @@ mod tests {
             );
             assert_eq!(stored(&store).await, None, "{case}: no object is stored");
         }
+    }
+
+    /// The staged small files of one write hold at most
+    /// [`MAX_STAGED_BUFFER_BYTES`] in memory until they are published. Each
+    /// file past the budget is staged as a one-part multipart upload instead,
+    /// so nothing is visible before publish, every file lands whole after it,
+    /// and the budget is empty once every file is published.
+    #[tokio::test]
+    async fn staged_small_files_past_the_write_budget_hold_no_bytes() -> io::Result<()> {
+        const FILES: usize = 12;
+        let file_len = PART_SIZE / 2;
+        let within_budget = MAX_STAGED_BUFFER_BYTES / file_len;
+        assert!(within_budget < FILES, "the test must cross the budget");
+
+        let store = Arc::new(RecordingStore::default());
+        let budget = StagingBudget::default();
+        let mut staged = Vec::new();
+        for i in 0..FILES {
+            let location = Path::from(format!("t/file_{i:05}.vortex"));
+            let as_dyn = Arc::clone(&store) as Arc<dyn ObjectStore>;
+            let mut writer =
+                StagedObjectWrite::new(as_dyn, location, FileUpload::SinglePutWhenSmall)
+                    .await?
+                    .with_staging_budget(budget.clone());
+            VortexWrite::write_all(&mut writer, file_bytes(file_len)).await?;
+            VortexWrite::shutdown(&mut writer).await?;
+            assert!(
+                budget.held() <= MAX_STAGED_BUFFER_BYTES,
+                "after staging file {i}, the write holds {} bytes, over the {MAX_STAGED_BUFFER_BYTES}-byte budget",
+                budget.held()
+            );
+            staged.push(writer);
+        }
+        assert_eq!(budget.held(), within_budget * file_len);
+        for i in 0..FILES {
+            let path = format!("t/file_{i:05}.vortex");
+            let expected: Vec<String> = if i < within_budget {
+                Vec::new()
+            } else {
+                vec!["begin".to_string(), format!("part {file_len}")]
+            };
+            assert_eq!(store.requests_for(&path), expected, "{path} before publish");
+        }
+        assert!(
+            store.inner.list(None).next().await.is_none(),
+            "a staged file is not visible before it is published"
+        );
+
+        for writer in staged {
+            writer.publish().await?;
+        }
+        assert_eq!(budget.held(), 0, "published files return their bytes");
+        for i in 0..FILES {
+            let path = Path::from(format!("t/file_{i:05}.vortex"));
+            let bytes = store
+                .inner
+                .get(&path)
+                .await
+                .expect("published")
+                .bytes()
+                .await;
+            assert_eq!(
+                bytes.expect("read").to_vec(),
+                file_bytes(file_len),
+                "{path}"
+            );
+        }
+        Ok(())
     }
 }
