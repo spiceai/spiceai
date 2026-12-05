@@ -394,6 +394,9 @@ pub struct StoreCounters {
     /// Slabs dropped at open because one of their files did not verify or
     /// could not be read.
     pub quarantined_slabs: u64,
+    /// Bytes of [`BlockStore::disk_bytes`] given back since the open; never
+    /// decreases.
+    pub freed_bytes: u64,
 }
 
 /// A place to keep immutable blocks on local disk.

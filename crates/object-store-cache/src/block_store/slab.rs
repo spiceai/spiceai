@@ -237,10 +237,32 @@ impl Slabs {
 /// `put` was cancelled, or its write panicked), it still ends the reservation,
 /// after the write itself finished, so the slab can be reclaimed but is never
 /// deleted under a running write.
+/// Bytes on disk, and the bytes given back since the open. `freed` never
+/// decreases, so a reader comparing two of its values knows whether, and by
+/// how much at most, the use went down between them.
+#[derive(Debug, Default)]
+struct DiskUse {
+    used: AtomicU64,
+    freed: AtomicU64,
+}
+
+impl DiskUse {
+    fn add(&self, bytes: u64) {
+        self.used.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// `used` goes down before `freed` goes up: a reader that loads `freed`
+    /// first, then `used`, never sees the drop without the count.
+    fn sub(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::SeqCst);
+        self.freed.fetch_add(bytes, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug)]
 struct Reservation {
     slabs: Arc<Mutex<Slabs>>,
-    disk: Arc<AtomicU64>,
+    disk: Arc<DiskUse>,
     id: u32,
     open: bool,
 }
@@ -250,7 +272,7 @@ impl Drop for Reservation {
         if self.open
             && let Some(gone) = self.slabs.lock().end_write(self.id)
         {
-            self.disk.fetch_sub(gone.reserved_end, Ordering::Relaxed);
+            self.disk.sub(gone.reserved_end);
         }
     }
 }
@@ -338,7 +360,7 @@ pub struct SlabStore {
     /// Sum of every slab's reserved region: bytes on disk, dead entries and
     /// padding included. Shared with reservations: the last write of a
     /// discarded slab stops counting it.
-    disk: Arc<AtomicU64>,
+    disk: Arc<DiskUse>,
     /// The part of `disk` reserved by puts that have not returned.
     pending: AtomicU64,
     corrupt: AtomicU64,
@@ -1041,7 +1063,10 @@ impl SlabStore {
             fds: Arc::new(Mutex::new(Lru::new(FD_CACHE))),
             tombstones: Arc::new(Mutex::new(())),
             resident: AtomicU64::new(resident),
-            disk: Arc::new(AtomicU64::new(disk)),
+            disk: Arc::new(DiskUse {
+                used: AtomicU64::new(disk),
+                freed: AtomicU64::new(0),
+            }),
             pending: AtomicU64::new(0),
             corrupt: AtomicU64::new(0),
             corrupt_bytes: AtomicU64::new(0),
@@ -1249,7 +1274,7 @@ impl SlabStore {
             gone
         };
         if let Some(state) = gone {
-            self.disk.fetch_sub(state.reserved_end, Ordering::Relaxed);
+            self.disk.sub(state.reserved_end);
         }
         Ok(())
     }
@@ -1275,7 +1300,7 @@ impl SlabStore {
             self.slabs.lock().map.insert(id, state);
             return Err(e);
         }
-        self.disk.fetch_sub(state.reserved_end, Ordering::Relaxed);
+        self.disk.sub(state.reserved_end);
         Ok(())
     }
 
@@ -1447,7 +1472,7 @@ impl SlabStore {
         }
         drop(slabs);
         let size = state.reserved_end;
-        self.disk.fetch_sub(size, Ordering::Relaxed);
+        self.disk.sub(size);
         Ok(Some(size))
     }
 
@@ -1479,7 +1504,7 @@ impl SlabStore {
         let state = slabs.map.entry(id).or_default();
         let offset = state.reserved_end;
         state.reserved_end += entry_len;
-        self.disk.fetch_add(entry_len, Ordering::Relaxed);
+        self.disk.add(entry_len);
         state.pending += 1;
         let reservation = Reservation {
             slabs: Arc::clone(&self.slabs),
@@ -1552,7 +1577,7 @@ impl SlabStore {
             }
         }
         if let Some(gone) = slabs.end_write(id) {
-            self.disk.fetch_sub(gone.reserved_end, Ordering::Relaxed);
+            self.disk.sub(gone.reserved_end);
         }
         out.ready = slabs.map.get_mut(&id).and_then(|s| s.take_ready(id));
         out
@@ -2125,7 +2150,7 @@ impl BlockStore for SlabStore {
     }
 
     fn disk_bytes(&self) -> u64 {
-        self.disk.load(Ordering::Relaxed)
+        self.disk.used.load(Ordering::SeqCst)
     }
 
     fn pending_bytes(&self) -> u64 {
@@ -2167,6 +2192,7 @@ impl BlockStore for SlabStore {
             corrupt_reads: self.corrupt.load(Ordering::Relaxed),
             corrupt_bytes: self.corrupt_bytes.load(Ordering::Relaxed),
             quarantined_slabs: self.quarantined,
+            freed_bytes: self.disk.freed.load(Ordering::SeqCst),
         }
     }
 

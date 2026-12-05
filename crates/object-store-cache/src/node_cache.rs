@@ -179,6 +179,10 @@ const VOLUME_RESERVE_MAX_BYTES: u64 = 64 << 30;
 const VOLUME_REFILL_PERMILLE: u64 = 50;
 /// The low watermark, in thousandths of the budget.
 const LOW_WATERMARK_PERMILLE: u64 = 900;
+
+/// Volume reads one watermark computation makes at most while the cache frees
+/// bytes during them; the last one is used with the bound it allows.
+const VOLUME_READ_ATTEMPTS: u32 = 3;
 /// Uploaded blocks admitted and not yet written: each waits for a permit,
 /// so write-through holds at most this many blocks beyond the upload's own
 /// payload, and the upload lane never overflows.
@@ -794,6 +798,8 @@ struct Core {
     /// Bytes held in multipart staging files. They share the cache's capacity
     /// with resident entries even though the block store does not own them.
     staged_bytes: AtomicU64,
+    /// Bytes `staged_bytes` gave back since the open; never decreases.
+    staging_freed: AtomicU64,
     /// The next staged upload's file name.
     next_stage: AtomicU64,
     /// Set once the discard marker is durable.
@@ -1388,6 +1394,7 @@ impl NodeCache {
             stage_permits,
             stage_backlog: AtomicU64::new(0),
             staged_bytes: AtomicU64::new(0),
+            staging_freed: AtomicU64::new(0),
             next_stage: AtomicU64::new(0),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
@@ -2564,21 +2571,28 @@ impl Core {
                 return limits.marks;
             }
         }
-        // The volume's free space and the cache's own use must be of one
-        // instant: bytes reclaimed or written between the two reads would be
-        // counted twice or not at all. A volume read during which the cache's
-        // use changed is made again.
+        // The capacity adds the cache's own use to the volume's free space,
+        // so the use must be no more than it was at the volume read, or bytes
+        // freed during the read are counted twice. Writes during the read only
+        // make the use counted smaller; frees are counted by `freed_bytes`,
+        // which never decreases, so the use before the read less what was
+        // freed during it is at most the use at the read. A read during
+        // which bytes were freed is made again, a bounded number of times,
+        // to keep that bound tight.
+        let mut attempt = 1;
         let (space, own) = loop {
+            let freed = self.freed_bytes();
             let before = self.disk_bytes();
             let volume = Arc::clone(&self.config.volume);
             let dir = self.config.dir.clone();
             let space = tokio::task::spawn_blocking(move || volume.space(&dir))
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-            let own = self.disk_bytes();
-            if own == before || space.is_err() {
-                break (space, own);
+            let freed_during = self.freed_bytes().saturating_sub(freed);
+            if freed_during == 0 || space.is_err() || attempt >= VOLUME_READ_ATTEMPTS {
+                break (space, before.saturating_sub(freed_during));
             }
+            attempt += 1;
         };
         let space = match space {
             Ok(space) => space,
@@ -2619,7 +2633,7 @@ impl Core {
     fn disk_bytes(&self) -> u64 {
         self.store
             .disk_bytes()
-            .saturating_add(self.staged_bytes.load(Ordering::Acquire))
+            .saturating_add(self.staged_bytes.load(Ordering::SeqCst))
     }
 
     /// Disk use counting staged uploads and entry writes admitted but not
@@ -2648,13 +2662,22 @@ impl Core {
         };
         // Counted as staged before the admission ends, so the bytes are never
         // missing from the committed use.
-        self.staged_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.staged_bytes.fetch_add(bytes, Ordering::SeqCst);
         drop(room);
         true
     }
 
     fn release_staging(&self, bytes: u64) {
-        self.staged_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.staged_bytes.fetch_sub(bytes, Ordering::SeqCst);
+        self.staging_freed.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Bytes of [`Core::disk_bytes`] given back since the open; never
+    /// decreases.
+    fn freed_bytes(&self) -> u64 {
+        self.staging_freed
+            .load(Ordering::SeqCst)
+            .saturating_add(self.store.counters().freed_bytes)
     }
 
     /// Admits an entry of `entry_bytes` if it keeps committed disk use within
@@ -3560,5 +3583,177 @@ mod tests {
             "a write of version B after a write of A"
         );
         assert!(put(Arc::clone(&ticket), object.block(1), meta("A")).await);
+    }
+
+    type VolumeHook = Box<dyn Fn(&Arc<Core>) + Send + Sync>;
+
+    /// A volume of `total` bytes holding `others` bytes besides the cache,
+    /// whose free space follows the cache's use at the moment it is read.
+    /// The next `armed` reads run `before` and `after` around taking the free
+    /// space.
+    struct SharedVolume {
+        total: u64,
+        others: u64,
+        core: std::sync::OnceLock<std::sync::Weak<Core>>,
+        armed: AtomicU64,
+        before: VolumeHook,
+        after: VolumeHook,
+        reads: AtomicU64,
+    }
+
+    impl fmt::Debug for SharedVolume {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("SharedVolume")
+        }
+    }
+
+    impl VolumeSpace for SharedVolume {
+        fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let core = self.core.get().and_then(std::sync::Weak::upgrade);
+            let armed = self
+                .armed
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if let Some(core) = core.as_ref().filter(|_| armed) {
+                (self.before)(core);
+            }
+            let own = core.as_ref().map_or(0, |c| c.disk_bytes());
+            let available = self.total - self.others - own;
+            if let Some(core) = core.as_ref().filter(|_| armed) {
+                (self.after)(core);
+            }
+            Ok(Space {
+                total: self.total,
+                available,
+            })
+        }
+    }
+
+    /// While the volume is read, the cache reclaims a slab and writes as many
+    /// bytes again, so its use is the same before and after the read but was
+    /// lower when the free space was taken. The capacity must be the volume's
+    /// room for the cache, never that plus the bytes reclaimed, and the reads
+    /// made again are bounded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capacity_comes_from_a_consistent_volume_read() {
+        const MIB: u64 = 1 << 20;
+        let total = 1 << 30;
+        let reserved = 8 * MIB;
+        let room = 40 * MIB;
+        // Bytes the reclaim during the read freed; written again after it.
+        let freed = Arc::new(AtomicU64::new(0));
+        let refills = Arc::new(AtomicU64::new(0));
+        let volume = Arc::new(SharedVolume {
+            total,
+            others: total - reserved - room,
+            core: std::sync::OnceLock::new(),
+            armed: AtomicU64::new(0),
+            before: Box::new({
+                let freed = Arc::clone(&freed);
+                move |core| {
+                    let core = Arc::clone(core);
+                    let got = tokio::runtime::Handle::current().block_on(async move {
+                        let _one = core.reclaim.lock().await;
+                        let target = core.disk_bytes() - 1;
+                        core.reclaim_while(|c| c.disk_bytes() > target).await
+                    });
+                    freed.store(got, Ordering::SeqCst);
+                }
+            }),
+            after: Box::new({
+                let freed = Arc::clone(&freed);
+                let refills = Arc::clone(&refills);
+                move |core| {
+                    let core = Arc::clone(core);
+                    let freed = freed.load(Ordering::SeqCst);
+                    let round = refills.fetch_add(1, Ordering::SeqCst);
+                    tokio::runtime::Handle::current().block_on(async move {
+                        let b = core.tuning.block_bytes;
+                        assert_eq!(freed % entry_len(b), 0, "whole entries reclaimed");
+                        let ns = core.namespace("s3://bucket/");
+                        let path = Path::from(format!("t/refill-{round}.vortex"));
+                        let n = freed / entry_len(b);
+                        let object = object_key(&ns, &path, n * b, b);
+                        let ticket = core.enter(&ns, path.as_ref());
+                        for i in 0..n {
+                            let bytes = Bytes::from(vec![3u8; to_usize(b)]);
+                            assert!(
+                                core.put_entry(&ticket, &object.block(i), bytes, &meta("R"))
+                                    .await
+                                    .expect("refill write")
+                            );
+                        }
+                    });
+                }
+            }),
+            reads: AtomicU64::new(0),
+        });
+        let config = NodeCacheConfig {
+            dir: tempfile::tempdir().expect("tempdir").keep(),
+            budget_bytes: 64 * MIB,
+            volume: Arc::clone(&volume) as Arc<dyn VolumeSpace>,
+            in_container: false,
+        };
+        let dir = config.dir.clone();
+        let tuning = Tuning {
+            budget_check_interval: Duration::from_secs(3600),
+            volume_reserve: Some(Reserve {
+                permille: 0,
+                min_bytes: reserved,
+                max_bytes: reserved,
+                refill_permille: 0,
+            }),
+            ..Tuning::default()
+        };
+        let cache = open_with(config, tuning).await.expect("open");
+        let core = &cache.core;
+        volume
+            .core
+            .set(Arc::downgrade(core))
+            .expect("set the volume's cache");
+        let ns = core.namespace("s3://bucket/");
+        let b = core.tuning.block_bytes;
+        let path = Path::from("t/resident.vortex");
+        let object = object_key(&ns, &path, 30 * b, b);
+        let ticket = core.enter(&ns, path.as_ref());
+        for i in 0..30 {
+            let bytes = Bytes::from(vec![1u8; to_usize(b)]);
+            assert!(
+                core.put_entry(&ticket, &object.block(i), bytes, &meta("A"))
+                    .await
+                    .expect("entry write")
+            );
+        }
+        drop(ticket);
+
+        // Only the first read overlaps a reclaim, then every read does.
+        for (round, (armed, want_reads)) in [(1, 2), (u64::MAX, 3)].into_iter().enumerate() {
+            let reads = volume.reads.load(Ordering::SeqCst);
+            let used_before = core.disk_bytes();
+            volume.armed.store(armed, Ordering::SeqCst);
+            let marks = core.watermarks(true).await;
+            volume.armed.store(0, Ordering::SeqCst);
+            assert!(
+                freed.load(Ordering::SeqCst) > 0,
+                "round {round}: a slab was reclaimed"
+            );
+            assert_eq!(
+                core.disk_bytes(),
+                used_before,
+                "round {round}: the use is back"
+            );
+            assert_eq!(
+                marks.high, room,
+                "round {round}: the volume's room for the cache"
+            );
+            assert_eq!(
+                volume.reads.load(Ordering::SeqCst) - reads,
+                want_reads,
+                "round {round}: volume reads"
+            );
+        }
+        drop(cache);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
