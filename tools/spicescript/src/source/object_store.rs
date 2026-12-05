@@ -287,10 +287,7 @@ impl ObjectStore {
                 .with_context(|| format!("Lease '{key}' is not JSON"))?;
             records.push((key, record));
         }
-        let groups = groups
-            .iter()
-            .map(|group| SharedConsumer::parse(group))
-            .collect::<Result<Vec<_>>>()?;
+        let groups = SharedConsumer::parse_all(groups)?;
         let counts = count_lease_holders(&records, &groups)?;
         Ok(TextResult {
             columns: vec!["writes".into()],
@@ -392,7 +389,32 @@ impl<'a> SharedConsumer<'a> {
             !consumer.is_empty() && !members.is_empty(),
             "`{group}` must name a consumer and its datasets: `<consumer>=<dataset>,<dataset>...`"
         );
+        // Cayenne cuts a consumer's slug at 40 characters and tells consumers
+        // apart by the digest after it, so a slug that long may name several.
+        anyhow::ensure!(
+            consumer.len() < 40,
+            "`{consumer}` may name several consumers: Cayenne cuts a consumer's slug at 40 characters"
+        );
         Ok(Self { consumer, members })
+    }
+
+    /// Every group of a `lease-holders` query. No two members, in one group
+    /// or two, may share a folder slug: one dataset's lease could then stand
+    /// for both.
+    fn parse_all(groups: &[&'a str]) -> Result<Vec<Self>> {
+        let groups = groups
+            .iter()
+            .map(|group| Self::parse(group))
+            .collect::<Result<Vec<_>>>()?;
+        let mut slugs = std::collections::BTreeMap::<String, &str>::new();
+        for member in groups.iter().flat_map(|group| &group.members) {
+            if let Some(other) = slugs.insert(folder_slug(member), member) {
+                bail!(
+                    "datasets '{other}' and '{member}' share a folder name in the state location, so their leases cannot be told apart; name only one"
+                );
+            }
+        }
+        Ok(groups)
     }
 }
 
@@ -1145,10 +1167,7 @@ mod tests {
     }
 
     fn groups(groups: &[&'static str]) -> Vec<SharedConsumer<'static>> {
-        groups
-            .iter()
-            .map(|group| SharedConsumer::parse(group).expect("group"))
-            .collect()
+        SharedConsumer::parse_all(groups).expect("groups")
     }
 
     /// Standalone units: `a` for A, then `b` for B.
@@ -1290,6 +1309,23 @@ mod tests {
             vec![4]
         );
         assert_eq!(count_lease_holders(&records, &[]).expect("count"), vec![7]);
+    }
+
+    /// Names one lease could stand for are refused: two members with one
+    /// folder slug, or a consumer slug Cayenne may have cut short.
+    #[test]
+    fn ambiguous_names_are_refused() {
+        let error = SharedConsumer::parse_all(&["postgres-slot-x=sales.orders,sales-orders"])
+            .expect_err("one slug");
+        assert!(error.to_string().contains("share a folder name"), "{error}");
+        let error = SharedConsumer::parse_all(&["postgres-slot-x=s1", "postgres-slot-y=S1"])
+            .expect_err("one slug across groups");
+        assert!(error.to_string().contains("share a folder name"), "{error}");
+        let long = format!("{}=s1", "x".repeat(40));
+        let error = SharedConsumer::parse_all(&[long.as_str()]).expect_err("cut slug");
+        assert!(error.to_string().contains("40 characters"), "{error}");
+        SharedConsumer::parse_all(&[&format!("{}=s1", "x".repeat(39))])
+            .expect("a 39-character consumer slug is unambiguous");
     }
 
     #[test]
