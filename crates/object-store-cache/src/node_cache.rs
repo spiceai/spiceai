@@ -95,7 +95,9 @@ limitations under the License.
 //!   wrapper of a cacheable path first evicts the path durably, and fills of
 //!   it are refused until the store's call returns. An eviction that cannot
 //!   be made durable turns the cache off for the namespace (reads go to the
-//!   store, nothing is filled) and the store's call still goes ahead.
+//!   store, nothing is filled) and writes the discard marker, so the next
+//!   open starts empty; the store's call goes ahead even when the marker
+//!   cannot be written (see [`crate::Cacheable`]).
 //! - **Per-object ordering.** Every read of an object holds a ticket with the
 //!   object's eviction generation, and its entry writes carry it. Evicting an
 //!   object advances the generation and waits for writes of the object already
@@ -2242,14 +2244,13 @@ impl Core {
             Err(e) => {
                 self.disable(ns, &e);
                 // Survives a restart, which forgets the namespace is off.
-                match self.mark_for_discard(&e).await {
-                    Ok(()) => Err(e),
-                    Err(source) => Err(crate::Error::DiscardNotRecorded {
-                        dir: self.config.dir.clone(),
-                        eviction: e.to_string(),
-                        source,
-                    }),
+                if let Err(source) = self.mark_for_discard(&e).await {
+                    self.record_error(ErrorOp::Evict, format!(
+                        "Failed to record in {} that the node cache must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the cache directory's disk is writable: {source}",
+                        self.config.dir.display()
+                    ));
                 }
+                Err(e)
             }
         }
     }

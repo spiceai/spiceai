@@ -17,9 +17,9 @@ limitations under the License.
 //! Writes, renames and deletes through the wrapper: a cached object is
 //! evicted durably before the store changes it, so a deleted or replaced
 //! object is never served, not even after a restart; a failed eviction turns
-//! the cache off for the namespace, is discarded at the next open, and still
-//! lets the delete through unless that cannot be recorded; and the
-//! wrapper remembers the objects uploaded through it.
+//! the cache off for the namespace, is discarded at the next open, and the
+//! change goes through even when that cannot be recorded; and the wrapper
+//! remembers the objects uploaded through it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -638,11 +638,80 @@ async fn failed_eviction_is_not_forgotten_by_a_restart() {
     assert_eq!(cache.stats().entries, 2, "only the new bytes are cached");
 }
 
-/// When neither the eviction nor the record that the cache must be
-/// discarded can be made durable, the change is refused with an error and
-/// never reaches the store.
+/// The same guarantee through the real slab store, with nothing injected:
+/// the slab directory accepts no new file and no removal, so the tombstone
+/// append fails and so does dropping the slab whole. The overwrite goes
+/// ahead, the discard marker is written beside the slabs, and the reopened
+/// cache discards the entries and reads the new bytes from the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn change_is_refused_when_a_failed_eviction_cannot_be_recorded() {
+async fn failed_slab_eviction_is_not_forgotten_by_a_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = Arc::new(TestStore::default());
+    let a = Path::from("t/a.vortex");
+    let (old, new) = (data(10, 2 * MIB), data(11, 2 * MIB));
+    put(&store, a.as_ref(), &old).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab_dir = tmp.path().join("slabs");
+    {
+        let cache = open(tmp.path()).await;
+        let cached = wrap(&cache, &store);
+        read_all(&cached, &a, &old).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 2);
+        assert!(
+            std::fs::read_dir(&slab_dir)
+                .expect("slab dir")
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".del")),
+            "no tombstone file yet, so the append must create one"
+        );
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&slab_dir, mode(0o500)).expect("read-only slabs");
+        let put = cached.put(&a, PutPayload::from_bytes(new.clone())).await;
+        std::fs::set_permissions(&slab_dir, mode(0o700)).expect("writable slabs");
+        put.expect("the overwrite is forwarded although the eviction failed");
+        assert_eq!(cache.disabled().len(), 1, "the namespace is off");
+        assert!(
+            tmp.path().join("DISCARD").exists(),
+            "the discard marker is written"
+        );
+        let slab_files = std::fs::read_dir(&slab_dir)
+            .expect("slab dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".dat"))
+            .count();
+        assert_eq!(slab_files, 1, "the old entries are still on disk");
+        let gets = store.gets();
+        read_all(&cached, &a, &new).await;
+        assert_eq!(store.gets() - gets, 1, "the running cache reads the store");
+        drop(cached);
+        drop(cache);
+    }
+    let cache = open(tmp.path()).await;
+    assert_eq!(
+        cache.stats().entries,
+        0,
+        "the reopened cache discarded every entry"
+    );
+    assert!(
+        !tmp.path().join("DISCARD").exists(),
+        "the marker is cleared"
+    );
+    let cached = wrap(&cache, &store);
+    let gets = store.gets();
+    read_all(&cached, &a, &new).await;
+    assert_eq!(store.gets() - gets, 1, "read from the store");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 2, "only the new bytes are cached");
+}
+
+/// When neither the eviction nor the record that the cache must be
+/// discarded can be made durable, the overwrite and the delete still reach
+/// the store: the cache never blocks a change. The namespace is off, so the
+/// running cache serves the new bytes from the store, and the failure is
+/// counted and recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
     use std::os::unix::fs::PermissionsExt;
     let store = Arc::new(TestStore::default());
     let a = Path::from("t/a.vortex");
@@ -653,19 +722,16 @@ async fn change_is_refused_when_a_failed_eviction_cannot_be_recorded() {
     let cached = wrap(&cache, &store);
     read_all(&cached, &a, &old).await;
     cache.wait_idle().await;
+    let errors = cache.stats().evict_errors;
     failing.fail_remove.store(true, Ordering::SeqCst);
     // A directory nothing can be created in: the record cannot be written.
     let mode = |m| std::fs::Permissions::from_mode(m);
     std::fs::set_permissions(tmp.path(), mode(0o500)).expect("read-only");
-    let put = cached.put(&a, PutPayload::from_bytes(new)).await;
-    let delete = cached.delete(&a).await;
+    let put = cached.put(&a, PutPayload::from_bytes(new.clone())).await;
+    let marker_written = tmp.path().join("DISCARD").exists();
     std::fs::set_permissions(tmp.path(), mode(0o700)).expect("writable");
-    let err = put.expect_err("the overwrite is refused");
-    assert!(
-        err.to_string().contains("refused"),
-        "the error says the change was refused: {err}"
-    );
-    delete.expect_err("the delete is refused");
+    put.expect("the overwrite reaches the store although its eviction failed");
+    assert!(!marker_written, "the discard marker could not be written");
     let in_store = store
         .inner
         .get(&a)
@@ -674,5 +740,33 @@ async fn change_is_refused_when_a_failed_eviction_cannot_be_recorded() {
         .bytes()
         .await
         .expect("bytes");
-    assert_same(&in_store, &old, "the store still holds the old bytes");
+    assert_same(&in_store, &new, "the store holds the new bytes");
+    let gets = store.gets();
+    read_all(&cached, &a, &new).await;
+    assert_eq!(
+        store.gets() - gets,
+        1,
+        "the namespace is off: read from the store"
+    );
+    assert_eq!(cache.disabled().len(), 1, "the namespace is off");
+    assert_eq!(
+        cache.stats().evict_errors - errors,
+        2,
+        "the failed eviction and the unwritten record are both counted"
+    );
+    let last = cache.last_error().expect("an error is recorded");
+    assert!(
+        last.contains("discarded when it next opens"),
+        "the recorded error names the unwritten record: {last}"
+    );
+    cached
+        .delete(&a)
+        .await
+        .expect("the delete reaches the store");
+    let gone = store
+        .inner
+        .get(&a)
+        .await
+        .expect_err("deleted from the store");
+    assert!(is_not_found(&gone), "{gone}");
 }

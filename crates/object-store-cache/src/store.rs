@@ -31,8 +31,10 @@ limitations under the License.
 //! completes or is aborted or dropped). A deleted, renamed or overwritten
 //! object is never served from blocks of what it was, before or after a
 //! restart. An eviction that cannot be made durable turns the cache off for
-//! the namespace and the store's call still goes ahead, so the cache never
-//! blocks a delete.
+//! the namespace and writes a discard marker, so the next open starts empty;
+//! the store's call goes ahead either way, even when the marker cannot be
+//! written: the cache never blocks a change. See [`Cacheable`] for what the
+//! cache relies on instead.
 //!
 //! Write-through caching (cache on write): the store write completes first;
 //! only then are the bytes admitted. A successful put or completed multipart
@@ -125,6 +127,15 @@ use crate::node_cache::{
 /// another size is not served from old blocks, but a rewrite with the same
 /// size would be. Reject every path that can be rewritten in place (table
 /// heads, manifests, logs).
+///
+/// The wrapper never refuses or delays a change to keep that promise: when
+/// an eviction and the discard marker both fail, the change is forwarded and
+/// the entries it could not remove may be listed again after a restart.
+/// Under the contract they are blocks of a path that is never written again,
+/// so they are never served as another object's bytes; they stay until the
+/// caller's next [`NodeCache::evict_unreferenced`] or a reclaim removes them.
+///
+/// [`NodeCache::evict_unreferenced`]: crate::NodeCache::evict_unreferenced
 pub type Cacheable = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// Objects whose sizes one namespace keeps beyond those noted for live
@@ -572,36 +583,18 @@ impl CachedObjectStore {
             .boxed()
     }
 
-    /// Holds the cacheable paths of `paths` and evicts them durably. An
-    /// eviction that fails has turned the cache off for the namespace and
-    /// the caller's change goes ahead, unless not even the discard marker
-    /// could be written: then the change is refused with that error.
-    async fn hold(&self, paths: &[&Path]) -> Result<Hold> {
+    /// Holds the cacheable paths of `paths` and evicts them durably. A
+    /// failed eviction is counted, recorded and has turned the cache off for
+    /// the namespace; the caller's change goes ahead either way.
+    async fn hold(&self, paths: &[&Path]) -> Hold {
         let hold = self.cache.hold(&self.ns);
         let cacheable: Vec<Arc<str>> = paths
             .iter()
             .filter(|p| (self.cacheable)(p))
             .map(|p| Arc::from(p.as_ref()))
             .collect();
-        refusal(hold.evict(cacheable).await).map_or(Ok(hold), Err)
-    }
-}
-
-/// The error to refuse a change with, when its eviction failed and the
-/// discard marker could not be written either.
-fn refusal(evicted: crate::Result<u64>) -> Option<object_store::Error> {
-    match evicted {
-        Err(e @ crate::Error::DiscardNotRecorded { .. }) => Some(refused_error(e.to_string())),
-        // Any other failure is counted, recorded, has turned the namespace
-        // off, and is recorded durably for the next open.
-        _ => None,
-    }
-}
-
-fn refused_error(message: String) -> object_store::Error {
-    object_store::Error::Generic {
-        store: "NodeCache",
-        source: message.into(),
+        let _evicted = hold.evict(cacheable).await;
+        hold
     }
 }
 
@@ -928,7 +921,7 @@ impl ObjectStore for CachedObjectStore {
         if !(self.cacheable)(location) {
             return self.inner.put_opts(location, payload, opts).await;
         }
-        let hold = self.hold(&[location]).await?;
+        let hold = self.hold(&[location]).await;
         let size = payload.content_length() as u64;
         // A refcounted clone of the caller's payload, not a copy.
         let kept = (size > 0).then(|| UploadBytes::Payload(payload.clone()));
@@ -948,7 +941,7 @@ impl ObjectStore for CachedObjectStore {
         if !(self.cacheable)(location) {
             return self.inner.put_multipart_opts(location, opts).await;
         }
-        let hold = self.hold(&[location]).await?;
+        let hold = self.hold(&[location]).await;
         let inner = self.inner.put_multipart_opts(location, opts).await?;
         let staging = Some(self.cache.begin_staging());
         Ok(Box::new(HeldUpload {
@@ -1001,18 +994,9 @@ impl ObjectStore for CachedObjectStore {
                             .filter(|p| cacheable(p))
                             .map(|p| Arc::from(p.as_ref()))
                             .collect();
-                        // A failure has turned the namespace off and the delete
-                        // goes ahead, unless it must be refused.
-                        let batch = match refusal(hold.evict(paths).await) {
-                            None => batch,
-                            Some(refused) => {
-                                let message = refused.to_string();
-                                batch
-                                    .into_iter()
-                                    .map(|_| Err(refused_error(message.clone())))
-                                    .collect()
-                            }
-                        };
+                        // A failure has turned the namespace off; the delete
+                        // goes ahead.
+                        let _evicted = hold.evict(paths).await;
                         stream::iter(batch)
                     }
                 })
@@ -1050,12 +1034,12 @@ impl ObjectStore for CachedObjectStore {
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        let _hold = self.hold(&[to]).await?;
+        let _hold = self.hold(&[to]).await;
         self.inner.copy_opts(from, to, options).await
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
-        let _hold = self.hold(&[from, to]).await?;
+        let _hold = self.hold(&[from, to]).await;
         self.inner.rename_opts(from, to, options).await
     }
 }

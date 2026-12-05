@@ -24,16 +24,6 @@ use snafu::Snafu;
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
-    #[snafu(display(
-        "Failed to evict objects from the node cache in {}, and failed to record that the cache must be discarded when it next opens, so the change was refused to keep the cache from serving replaced data after a restart. Check that the cache directory's disk is writable. Eviction error: {eviction}. Record error: {source}",
-        dir.display()
-    ))]
-    DiscardNotRecorded {
-        dir: PathBuf,
-        eviction: String,
-        source: std::io::Error,
-    },
-
     #[snafu(display("Failed to {action} cache file {}: {source}", path.display()))]
     Io {
         action: &'static str,

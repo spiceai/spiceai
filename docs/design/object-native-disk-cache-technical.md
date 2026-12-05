@@ -366,8 +366,14 @@ the wrapper's remembered size for the paths it changes.
   writes and syncs `<cache dir>/DISCARD`, and forwards the delete. The next
   open finds the marker, removes every slab and staged part, then the marker,
   and starts empty, so entries that should have been removed are never served
-  after a restart. Only if the marker cannot be written either is the change
-  refused with an error (the disk accepts no writes).
+  after a restart. If the marker cannot be written either (the disk accepts no
+  writes), the failure is counted and recorded and the change still goes
+  ahead: the cache never blocks a delete or overwrite. It relies on the
+  write-once contract instead: entries left behind belong to a path that is
+  never written again, so they cannot be served as another object's bytes,
+  and the next reconcile or reclaim removes them. A same-size rewrite around
+  the wrapper breaks the contract and is not detected in general; the
+  allowlist must admit only write-once paths.
 - **Put, upload or copy onto a resident path.** The target is evicted durably
   first, and no fill of it is written until the store's call returns (an
   upload: until it completes, is aborted or is dropped). Allowlisted paths are
@@ -677,7 +683,8 @@ other once scans bypassed admission (refetch ratio 1.127 against 1.125, spread
 0.013). Among the analytics engines' disk caches studied (ClickHouse,
 StarRocks, Doris, Velox, Trino, Alluxio), none uses W-TinyLFU on disk; they
 use LRU, SLRU or region scores, and rely on a read-path hint to keep scans out.
-This design keeps the cheap part, a frequency estimate, and the read-path rule.
+This design keeps the cheap part, a frequency estimate; it has no scan rule,
+and every fetched block is admitted.
 
 ### Kubernetes and sizing
 
@@ -1035,7 +1042,7 @@ rather than a `cayenne_` one. That scope is part of the same review.
 | Part | Where |
 |---|---|
 | Slab store, entry codec, index, tombstones, recovery, quarantine, permissions, directory lock | `crates/object-store-cache` |
-| Read path: blocks, merging, single flight, bounded waits, the write queue, scan bypass, size and metadata from resident blocks | `crates/object-store-cache` |
+| Read path: blocks, merging, single flight, bounded waits, the write queue, size and metadata from resident blocks | `crates/object-store-cache` |
 | Watermarks with the `max(4 GiB, min(15 %, 64 GiB))` reserve, frequency sketch, reclaim by slab value per byte | `crates/object-store-cache` |
 | Eviction fences, prefix-scoped `evict_unreferenced`, evict before delete, put, copy and rename eviction, per-label statistics, last error | `crates/object-store-cache` |
 | Backend namespace | `StoreIdentity` in `crates/runtime-state-location` |
