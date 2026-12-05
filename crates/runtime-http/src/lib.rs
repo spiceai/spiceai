@@ -43,6 +43,36 @@ use runtime::http_server::{
 };
 use runtime_search::search_engine::SearchEngine;
 
+// The routes these features gate live here, but the features are usually turned on through
+// `runtime` (`runtime/distributed` implies `runtime/models`, for one). Refuse to build when the
+// two crates disagree, rather than serve a `spiced` that silently lacks those routes.
+const _: () = {
+    assert!(
+        runtime::http_features::DEBEZIUM == cfg!(feature = "debezium"),
+        "`runtime` and `runtime-http` disagree on feature `debezium`: forward `runtime-http/debezium` wherever `runtime/debezium` is enabled"
+    );
+    assert!(
+        runtime::http_features::DEV == cfg!(feature = "dev"),
+        "`runtime` and `runtime-http` disagree on feature `dev`: forward `runtime-http/dev` wherever `runtime/dev` is enabled"
+    );
+    assert!(
+        runtime::http_features::MCP == cfg!(feature = "mcp"),
+        "`runtime` and `runtime-http` disagree on feature `mcp`: forward `runtime-http/mcp` wherever `runtime/mcp` is enabled"
+    );
+    assert!(
+        runtime::http_features::MODELS == cfg!(feature = "models"),
+        "`runtime` and `runtime-http` disagree on feature `models`: forward `runtime-http/models` wherever `runtime/models` is enabled"
+    );
+    assert!(
+        runtime::http_features::OPENAPI == cfg!(feature = "openapi"),
+        "`runtime` and `runtime-http` disagree on feature `openapi`: forward `runtime-http/openapi` wherever `runtime/openapi` is enabled"
+    );
+    assert!(
+        runtime::http_features::SNAPSHOTS == cfg!(feature = "snapshots"),
+        "`runtime` and `runtime-http` disagree on feature `snapshots`: forward `runtime-http/snapshots` wherever `runtime/snapshots` is enabled"
+    );
+};
+
 #[cfg(feature = "openapi")]
 pub use routes::get_api_doc;
 #[cfg(test)]

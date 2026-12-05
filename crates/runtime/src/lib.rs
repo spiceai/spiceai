@@ -167,6 +167,20 @@ pub mod udtfs;
 mod view;
 pub mod worker;
 
+/// The features `runtime-http` mirrors, as this build of `runtime` has them. `runtime-http`
+/// checks at compile time that its own features match, so a `spiced` feature that turns one
+/// on in `runtime` without forwarding it to `runtime-http` fails the build instead of
+/// silently dropping the HTTP routes it gates.
+#[doc(hidden)]
+pub mod http_features {
+    pub const DEBEZIUM: bool = cfg!(feature = "debezium");
+    pub const DEV: bool = cfg!(feature = "dev");
+    pub const MCP: bool = cfg!(feature = "mcp");
+    pub const MODELS: bool = cfg!(feature = "models");
+    pub const OPENAPI: bool = cfg!(feature = "openapi");
+    pub const SNAPSHOTS: bool = cfg!(feature = "snapshots");
+}
+
 pub type PartitionAssignments =
     HashMap<ResolvedTableReference, Vec<::datafusion::logical_expr::Expr>>;
 pub type SharedPartitionAssignments = Arc<RwLock<PartitionAssignments>>;
