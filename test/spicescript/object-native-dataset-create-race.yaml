@@ -1,10 +1,7 @@
-# Known failing on the object-native metastore: two instances that start
-# together and both find a dataset not created yet each choose a new folder for
-# its data files. The one whose create is second finds the dataset the other
-# registered, with a data location that is not its own, and refuses it as a
-# settings change it cannot adopt ("This instance does not load the dataset"),
-# then loads it on a later attempt. Which instance loses varies, so each
-# instance's entry may pass.
+# Regression for the object-native dataset create race: an instance that loses
+# the race to create a dataset opens the folder the winner registered, rather
+# than refusing the minted folder it proposed as a changed data location. The
+# metastore model's `dataset-create` runs check the rule.
 name: object-native-dataset-create-race
 duration: 20s
 description: >

@@ -532,6 +532,7 @@ impl ObjectNativeCatalog {
                 .datasets
                 .get(&name)
                 .is_some_and(|own| Arc::ptr_eq(own, &domain));
+            let mut options = options;
             if own {
                 self.serve_only_its_definition(
                     &name,
@@ -539,6 +540,9 @@ impl ObjectNativeCatalog {
                     options.vortex_config.definition.as_deref(),
                 )
                 .await?;
+                options.base_path = self
+                    .adopt_stored_folder(&name, &domain, options.base_path)
+                    .await?;
             }
             let id = domain.create_table(options).await?;
             let tables = domain.tables().await;
@@ -616,6 +620,30 @@ impl ObjectNativeCatalog {
         routes.refresh(&domain, tables);
         routes.datasets.insert(name, domain);
         Ok(id)
+    }
+
+    /// The table path dataset `name` opens at, for a create that asked for
+    /// `base_path`. A caller that found the dataset unregistered minted a folder of
+    /// its own for it ([`new_dataset_folder`]). When another instance registered the
+    /// dataset between that lookup and this create, the minted folder is a proposal
+    /// that lost: the folder is not part of the dataset's definition, so the dataset
+    /// opens in the folder it is stored in, as a lookup after the other create would
+    /// have found. Any other path is returned as given, so a data location the
+    /// Spicepod moved is still compared as a setting.
+    async fn adopt_stored_folder(
+        &self,
+        name: &str,
+        domain: &Domain,
+        base_path: String,
+    ) -> CatalogResult<String> {
+        if self.folder_named_by(name, &base_path).is_none() {
+            return Ok(base_path);
+        }
+        match domain.get_table(name).await {
+            Ok(stored) if self.folder_named_by(name, &stored.path).is_some() => Ok(stored.path),
+            Ok(_) | Err(CatalogError::TableNotFound { .. }) => Ok(base_path),
+            Err(error) => Err(error),
+        }
     }
 
     /// Serve the copy of `name` in `domain` only when it was built from `requested`.
