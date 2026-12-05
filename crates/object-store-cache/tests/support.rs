@@ -37,10 +37,10 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
 use object_store_cache::testing::{
-    BlockHeat, BlockKey, BlockStore, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
-    StoreCounters, StoredMeta,
+    self, BlockHeat, BlockKey, BlockStore, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
+    StoreCounters, StoredMeta, Tuning,
 };
-use object_store_cache::{Cacheable, Error, NodeCacheConfig, Space, VolumeSpace};
+use object_store_cache::{Cacheable, Error, NodeCache, NodeCacheConfig, Space, VolumeSpace};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -247,6 +247,22 @@ pub(crate) async fn poll_until(timeout: Duration, what: &str, mut cond: impl FnM
             "{what}: not reached within {timeout:?}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Opens a cache with `config` and `tuning`. A cache dropped just before
+/// releases the directory once its last write has finished, so `Locked` is
+/// retried for a bounded time.
+pub(crate) async fn open_retrying(config: NodeCacheConfig, tuning: Tuning) -> Arc<NodeCache> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match testing::open_with(config.clone(), tuning.clone()).await {
+            Ok(cache) => return cache,
+            Err(Error::Locked { .. }) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("open cache: {e:?}"),
+        }
     }
 }
 

@@ -36,7 +36,8 @@ use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, assert_same, config, data, poll_until, put, reclaim_one,
+    FaultStore, MIB, TestStore, assert_same, config, data, open_retrying, poll_until, put,
+    reclaim_one,
 };
 
 const NS: &str = "s3://bucket/";
@@ -45,20 +46,9 @@ fn tuning() -> Tuning {
     Tuning::default()
 }
 
-/// Opens a cache in `dir`. A cache dropped just before releases the
-/// directory once its last write has finished, so `Locked` is retried for a
-/// bounded time.
+/// Opens a cache in `dir`, retrying `Locked` for a bounded time.
 async fn open(dir: &std::path::Path) -> Arc<NodeCache> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match testing::open_with(config(dir), tuning()).await {
-            Ok(cache) => return cache,
-            Err(Error::Locked { .. }) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Err(e) => panic!("open cache: {e:?}"),
-        }
-    }
+    open_retrying(config(dir), tuning()).await
 }
 
 /// `.vortex` paths only, as the integration caches immutable data files.

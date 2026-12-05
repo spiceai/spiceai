@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 
 use crate::support::{
     FaultStore, MIB, TestStore, TestVolume, all_paths, assert_same, data, find_in_slabs,
-    ThreadGate, poll_until, put,
+    ThreadGate, open_retrying, poll_until, put,
 };
 
 // ---------------------------------------------------------------------------
@@ -118,9 +118,7 @@ async fn open(dir: &std::path::Path, budget: u64, block: u64, tuning: Tuning) ->
     open_on(dir, budget, block, Arc::new(TestVolume::roomy()), tuning).await
 }
 
-/// Opens a cache on `volume`. A cache dropped just before releases the
-/// directory once its last write has finished, so `Locked` is retried for a
-/// bounded time.
+/// Opens a cache on `volume`, retrying `Locked` for a bounded time.
 async fn open_on(
     dir: &std::path::Path,
     budget: u64,
@@ -138,16 +136,7 @@ async fn open_on(
         block_bytes: block,
         ..tuning
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match testing::open_with(config.clone(), tuning.clone()).await {
-            Ok(cache) => return cache,
-            Err(Error::Locked { .. }) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Err(e) => panic!("open cache: {e:?}"),
-        }
-    }
+    open_retrying(config, tuning).await
 }
 
 /// A volume with plenty of room whose `space` blocks, once the gate is
