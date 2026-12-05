@@ -137,7 +137,11 @@ const BLOCK_BYTES: u64 = 1 << 20;
 const SHARED_FETCH_WAIT: Duration = Duration::from_secs(1);
 /// Largest ranged GET a run of missing blocks is split into.
 const MAX_GET_BYTES: u64 = 8 << 20;
-/// Ranged GETs one read keeps in flight.
+/// Ranged GETs one read keeps in flight. One S3 GET streams at about 100 MB/s,
+/// so a single large read needs this many 8 MiB GETs at once to reach the
+/// instance's network throughput. The bound is fixed per stream, not shared
+/// across streams: each streamed read holds at most this many chunks
+/// (128 MiB by default) fetched but not yet handed to its caller.
 const GETS_IN_FLIGHT: usize = 16;
 /// Entry writes queued behind the read path.
 const WRITE_QUEUE: usize = 64;
