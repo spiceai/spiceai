@@ -809,7 +809,7 @@ published at 0 when the cache opens.
 
 Store requests stay in `state_store_request_duration_ms{feature="cayenne_data"}`,
 which with the cache on counts misses only, so it no longer tracks query
-load. The crate's statistics also count bypassed reads, scans, dropped fills,
+load. The crate's statistics also count bypassed reads, dropped fills,
 shared-wait timeouts, quarantined slabs and the watermarks; these are not published as metrics.
 
 Log lines (**for review**), each built in a function whose text a unit test
