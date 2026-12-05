@@ -1355,7 +1355,8 @@ impl NodeCache {
     /// has the directory open (including a dropped cache in this process
     /// whose last entry writes are still finishing); an I/O error creating
     /// or listing the directory (for example, a directory that is not
-    /// writable); [`crate::Error::UnsupportedPlatform`] on a platform without
+    /// writable), or reading a slab's files, which are kept for the next
+    /// open; [`crate::Error::UnsupportedPlatform`] on a platform without
     /// Unix file APIs.
     pub async fn open(config: NodeCacheConfig) -> Result<Arc<Self>> {
         open_with(config, Tuning::default()).await

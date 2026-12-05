@@ -37,10 +37,12 @@ limitations under the License.
 //!   at open, its `.dat` deleted first, and the other slabs open normally. An
 //!   unverifiable tombstone file fails closed: skipping the bad record could
 //!   bring a removed block back. A slab whose files cannot be read (an I/O
-//!   error, too many open files, a permission) is left in place and not
-//!   loaded for this run; a later open loads it. Slab numbers are never
-//!   reused, so a slab whose deletion failed, or that was left unloaded, is
-//!   retried at the next open rather than overwritten.
+//!   error, too many open files, a permission) fails the open and keeps
+//!   every file, so the cache stays off for the run and the next open tries
+//!   again: serving without it would leave its entries out of the budget and
+//!   out of every removal made meanwhile. Slab numbers are never reused, so a
+//!   slab whose deletion failed is retried at the next open rather than
+//!   overwritten.
 //! - **Removal is durable.** `remove`, `remove_objects`, an entry found
 //!   corrupt on read, and a copy of a block superseded by a newer copy append
 //!   the entry's offset to the slab's tombstone file (`slab-<id>.del`, 12-byte
@@ -796,7 +798,7 @@ fn quarantine_slab(root: &Path, id: u32) {
 /// objects, and the length of its `.dat`. An `.idx` or `.del` that does not
 /// verify is an [`std::io::ErrorKind::InvalidData`] error, and the caller
 /// quarantines the slab; a file that cannot be read is any other error, and
-/// the caller leaves the slab for a later open.
+/// fails the open.
 fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
     let idx = idx_path(root, id);
     let dat = dat_path(root, id);
@@ -856,12 +858,11 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
     Ok((id, entries, metas, len))
 }
 
-/// The slabs of `ids` that load, and the number of those that could not be
-/// read. A slab whose files do not verify is quarantined; one that could not
-/// be read is left in place, since the error may pass.
-fn load_slabs(root: &Path, ids: &[u32]) -> (Vec<Loaded>, u64) {
+/// The slabs of `ids` that load; a slab whose files do not verify is
+/// quarantined. The first slab that could not be read is an error, and its
+/// files are left in place, since the error may pass.
+fn load_slabs(root: &Path, ids: &[u32]) -> Result<Vec<Loaded>> {
     let mut out = Vec::with_capacity(ids.len());
-    let mut unread = 0;
     for &id in ids {
         match load_slab(root, id) {
             Ok(loaded) => out.push(loaded),
@@ -870,20 +871,21 @@ fn load_slabs(root: &Path, ids: &[u32]) -> (Vec<Loaded>, u64) {
             {
                 quarantine_slab(root, id);
             }
-            Err(_) => unread += 1,
+            Err(error) => return Err(error),
         }
     }
-    (out, unread)
+    Ok(out)
 }
 
 impl SlabStore {
     /// Opens (creating if needed) the layout under `dir` and rebuilds the index
-    /// from the slab indexes, scanning any slab without one. A slab that does
-    /// not load is quarantined (see the module documentation).
+    /// from the slab indexes, scanning any slab without one. A slab whose
+    /// files do not verify is quarantined (see the module documentation).
     ///
     /// # Errors
     ///
-    /// An I/O error creating or listing the slab directory.
+    /// An I/O error creating or listing the slab directory, or reading a
+    /// slab's files; the files are kept for the next open.
     pub async fn open(dir: &Path, slab_bytes: u64) -> Result<Arc<Self>> {
         let root = dir.join(SLAB_DIR);
         let r = root.clone();
@@ -944,33 +946,31 @@ impl SlabStore {
             tasks.push(tokio::task::spawn_blocking(move || load_slabs(&r, &group)));
         }
         let mut loaded = Vec::with_capacity(ids.len());
-        let mut unread = 0;
+        let mut unreadable = None;
+        // Every load ends before the open returns, so none runs on after it.
         for t in tasks {
-            let (group, group_unread) = t.await.context(JoinSnafu)?;
-            loaded.extend(group);
-            unread += group_unread;
+            match t.await.context(JoinSnafu)? {
+                Ok(group) => loaded.extend(group),
+                Err(error) => unreadable = unreadable.or(Some(error)),
+            }
+        }
+        if let Some(error) = unreadable {
+            return Err(error);
         }
         // Building the maps of a full cache of small entries takes seconds of
         // CPU, so it runs on a blocking thread like the loads.
         tokio::task::spawn_blocking(move || {
-            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded, unread))
+            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded))
         })
         .await
         .context(JoinSnafu)
     }
 
     /// The store [`Self::open`] builds from the slabs `loaded` of the slab
-    /// numbers `ids`, `unread` of which could not be read: the entry index,
-    /// the object table and the slab table.
-    fn assemble(
-        root: PathBuf,
-        slab_bytes: u64,
-        ids: &[u32],
-        mut loaded: Vec<Loaded>,
-        unread: u64,
-    ) -> Self {
+    /// numbers `ids`: the entry index, the object table and the slab table.
+    fn assemble(root: PathBuf, slab_bytes: u64, ids: &[u32], mut loaded: Vec<Loaded>) -> Self {
         loaded.sort_unstable_by_key(|(id, _, _, _)| *id);
-        let mut quarantined = ((ids.len() - loaded.len()) as u64).saturating_sub(unread);
+        let mut quarantined = (ids.len() - loaded.len()) as u64;
         // Past every slab found, quarantined ones included: a slab whose
         // files could not be deleted keeps its number.
         let mut slabs = Slabs {

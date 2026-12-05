@@ -1207,14 +1207,13 @@ async fn slab_id_at_u32_max_does_not_overflow() {
 }
 
 /// A slab whose files cannot be read at open (an I/O error, not a file that
-/// does not verify) is left in place and not loaded, and a later open that
-/// can read it serves its blocks.
+/// does not verify) fails the open, as a cache open too, and nothing in the
+/// directory changes; a later open that can read it serves every block.
 #[tokio::test]
-async fn unreadable_slab_files_are_kept_for_a_later_open() {
+async fn unreadable_slab_files_fail_the_open_and_are_kept() {
     // Three slabs of three entries. Slab 0's index cannot be read (a
     // directory is in its place) and slab 1 has no index and a `.dat` that
-    // cannot be opened: neither is loaded nor deleted, and slab 2 opens as
-    // it was.
+    // cannot be opened.
     let tmp = tempfile::tempdir().expect("tempdir");
     let len = 4096;
     let slab = 3 * entry_len(len as u64);
@@ -1233,48 +1232,27 @@ async fn unreadable_slab_files_are_kept_for_a_later_open() {
     std::fs::create_dir(slabs.join("slab-00000000.idx")).expect("idx 0 dir");
     std::fs::remove_file(slabs.join("slab-00000001.idx")).expect("rm idx 1");
     set_mode(&slabs.join("slab-00000001.dat"), 0o000);
+    let names = slab_names(tmp.path());
+    let dats = slab_files(tmp.path(), "dat");
 
-    let store = SlabStore::open(tmp.path(), slab)
-        .await
-        .expect("open with two unreadable slabs");
-    assert_eq!(store.counters().quarantined_slabs, 0);
-    assert_eq!(store.len(), 3);
-    for i in 0..6 {
-        assert!(
-            store.get(&key(i)).await.expect("get").is_none(),
-            "block {i} of an unread slab was served"
-        );
-    }
-    for i in 6..9 {
-        assert!(
-            same(
-                store.get(&key(i)).await.expect("get").as_ref(),
-                &block(i, len)
-            ),
-            "block {i}"
-        );
-    }
-    assert!(slabs.join("slab-00000000.dat").exists());
-    assert!(slabs.join("slab-00000001.dat").exists());
-    // A new slab takes a new number.
-    store
-        .put(&key(20), block(20, len), &StoredMeta::NONE)
-        .await
-        .expect("put beside the unread slabs");
-    assert!(
-        slabs.join("slab-00000003.dat").exists(),
-        "{:?}",
-        slab_names(tmp.path())
-    );
-    store.close().await.expect("close");
-    drop(store);
+    let opened = SlabStore::open(tmp.path(), slab).await;
+    assert!(opened.is_err(), "the open must fail with two unreadable slabs");
+    assert_eq!(slab_names(tmp.path()), names, "no file changed");
+    let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
+        tmp.path(),
+        64 * MIB as u64,
+    ))
+    .await;
+    assert!(cache.is_err(), "the cache stays off: {:?}", cache.err());
+    assert_eq!(slab_names(tmp.path()), names, "no file changed");
+    assert_eq!(slab_files(tmp.path(), "dat"), dats, "no slab changed");
 
     // Once the files can be read, every block is served again.
     std::fs::remove_dir(slabs.join("slab-00000000.idx")).expect("rm idx 0 dir");
     set_mode(&slabs.join("slab-00000001.dat"), 0o600);
     let store = SlabStore::open(tmp.path(), slab).await.expect("reopen");
     assert_eq!(store.counters().quarantined_slabs, 0);
-    for i in (0..9).chain([20]) {
+    for i in 0..9 {
         assert!(
             same(
                 store.get(&key(i)).await.expect("get").as_ref(),
