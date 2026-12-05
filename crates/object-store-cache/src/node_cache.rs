@@ -102,7 +102,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -164,10 +164,11 @@ const LOW_WATERMARK_PERMILLE: u64 = 900;
 /// so write-through holds at most this many blocks beyond the upload's own
 /// payload, and the upload lane never overflows.
 const UPLOAD_BLOCKS_IN_FLIGHT: usize = 64;
-/// Blocks of multipart upload parts being written to the staging directory
-/// at once, across the cache: bounds the part payloads a slow disk holds.
+/// Blocks of uploaded bytes being written to the staging directory at once,
+/// across the cache: bounds the payloads a slow disk holds. A write that finds
+/// no permit free is not started, and its upload caches nothing.
 const STAGE_BLOCKS_IN_FLIGHT: u32 = 64;
-/// Where multipart upload parts are staged until the upload completes;
+/// Where uploaded bytes are staged until they are admitted;
 /// cleared when the cache opens.
 const STAGING_DIR: &str = "staging";
 /// Written, and synced, before a change goes ahead whose eviction could not
@@ -236,6 +237,7 @@ pub struct Tuning {
     pub gets_in_flight: usize,
     pub write_queue: usize,
     pub concurrent_writes: usize,
+    pub stage_blocks_in_flight: u32,
     pub budget_check_interval: Duration,
     pub volume_reserve: Reserve,
     pub low_watermark_permille: u64,
@@ -250,6 +252,7 @@ impl Default for Tuning {
             gets_in_flight: GETS_IN_FLIGHT,
             write_queue: WRITE_QUEUE,
             concurrent_writes: CONCURRENT_WRITES,
+            stage_blocks_in_flight: STAGE_BLOCKS_IN_FLIGHT,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: default_reserve(false),
             low_watermark_permille: LOW_WATERMARK_PERMILLE,
@@ -678,7 +681,7 @@ struct Core {
     /// the memory write-through holds, and the upload lane never overflows.
     upload_permits: Arc<Semaphore>,
     /// One permit per block of a part being staged ([`Staging::write`]).
-    stage_permits: Semaphore,
+    stage_permits: Arc<Semaphore>,
     /// The next staged upload's file name.
     next_stage: AtomicU64,
     /// Set once the discard marker is durable.
@@ -1130,6 +1133,7 @@ impl NodeCache {
         let sketch = Arc::new(FrequencySketch::new(
             config.budget_bytes / tuning.block_bytes,
         ));
+        let stage_permits = Arc::new(Semaphore::new(tuning.stage_blocks_in_flight as usize));
         let core = Arc::new(Core {
             config,
             tuning,
@@ -1154,7 +1158,7 @@ impl NodeCache {
             turned_off: Notify::new(),
             next_upload: AtomicU64::new(0),
             upload_permits: Arc::new(Semaphore::new(UPLOAD_BLOCKS_IN_FLIGHT)),
-            stage_permits: Semaphore::new(STAGE_BLOCKS_IN_FLIGHT as usize),
+            stage_permits,
             next_stage: AtomicU64::new(0),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
@@ -1392,8 +1396,9 @@ impl NodeCache {
     /// `bytes` (`None` to admit no bytes) as the object's blocks, through the
     /// same budget admission, fencing and entry writes as fetched blocks.
     /// Admits nothing when another change of the path overlapped the upload.
-    /// Blocks are cut or read off the async executor, one staged block at a
-    /// time, and each block waits for an upload permit before it is queued.
+    /// A put's payload is staged first; once every staging write landed, the
+    /// blocks are read back off the async executor one at a time, and each
+    /// waits for an upload permit before it is queued.
     pub(crate) fn admit_upload(
         &self,
         ns: &Arc<Namespace>,
@@ -1439,28 +1444,7 @@ impl NodeCache {
     /// `None` (counted as a fill error) when it cannot be created, and the
     /// upload then admits no bytes.
     pub(crate) async fn begin_staging(&self) -> Option<Arc<Staging>> {
-        let core = Arc::clone(&self.core);
-        let id = core.next_stage.fetch_add(1, Ordering::Relaxed);
-        let dir = core.config.dir.join(STAGING_DIR);
-        let path = dir.join(format!("{id}.part"));
-        let target = path.clone();
-        let created = tokio::task::spawn_blocking(move || create_staging(&dir, &target)).await;
-        let file = match created {
-            Ok(Ok(file)) => file,
-            Ok(Err(e)) => {
-                core.record_error(ErrorOp::Fill, staging_error("create", &path, &e));
-                return None;
-            }
-            Err(e) => {
-                core.record_error(ErrorOp::Fill, staging_error("create", &path, &e));
-                return None;
-            }
-        };
-        Some(Arc::new(Staging {
-            core,
-            path,
-            file: Arc::new(file),
-        }))
+        begin_staging(&self.core).await
     }
 
     /// The size and metadata of an object with resident blocks: what lets a
@@ -2361,36 +2345,10 @@ async fn run_budget(core: Weak<Core>) {
     }
 }
 
-/// `payloads`, uploaded in order, cut into blocks of `block_bytes` aligned
-/// to the object's start, as a read keys them. Copies only the blocks that
-/// span payload chunks.
-fn upload_blocks(payloads: &[PutPayload], block_bytes: u64) -> Vec<Bytes> {
-    let block = to_usize(block_bytes).max(1);
-    let mut blocks = Vec::new();
-    let mut partial = bytes::BytesMut::new();
-    for chunk in payloads.iter().flat_map(|p| p.iter()) {
-        let mut chunk = chunk.clone();
-        while !chunk.is_empty() {
-            if partial.is_empty() && chunk.len() >= block {
-                blocks.push(chunk.split_to(block));
-                continue;
-            }
-            let take = (block - partial.len()).min(chunk.len());
-            partial.extend_from_slice(&chunk.split_to(take));
-            if partial.len() == block {
-                blocks.push(partial.split().freeze());
-            }
-        }
-    }
-    if !partial.is_empty() {
-        blocks.push(partial.freeze());
-    }
-    blocks
-}
-
-/// The background half of [`NodeCache::admit_upload`]: cuts the uploaded
-/// bytes into blocks on a blocking thread, hands each to the reads waiting
-/// on its slot, and queues its entry write.
+/// The background half of [`NodeCache::admit_upload`]: stages a put's
+/// payload (a multipart upload's parts are staged as they upload), waits for
+/// the staging writes, then reads each block back, hands it to the reads
+/// waiting on its slot, and queues its entry write.
 struct AdmitUpload {
     core: Arc<Core>,
     uploads: mpsc::Sender<WriteJob>,
@@ -2412,20 +2370,20 @@ pub(crate) enum UploadBytes {
     Staged(Arc<Staging>),
 }
 
-/// Where [`AdmitUpload`] takes each block from.
-enum BlockSource {
-    Cut(Vec<Bytes>),
-    Staged(Arc<Staging>),
-}
-
-/// A multipart upload's parts, written at their offsets as each part's
-/// upload runs, until the upload completes. Reads look up final keys only,
-/// so staged bytes are never served. The file is removed when the last
-/// reference is dropped: on admission, abort, failure or a dropped upload.
+/// An upload's bytes, written at their offsets in the background (a
+/// multipart upload's parts as each part's upload runs) until they are
+/// admitted. Reads look up final keys only, so staged bytes are never served.
+/// The file is removed when the last reference is dropped: on admission,
+/// abort, failure or a dropped upload.
 pub(crate) struct Staging {
     core: Arc<Core>,
     path: PathBuf,
     file: Arc<std::fs::File>,
+    /// Writes started and not yet finished.
+    writing: AtomicUsize,
+    /// Set when a write found no permit or failed: the upload admits no bytes.
+    abandoned: AtomicBool,
+    written: Notify,
 }
 
 impl fmt::Debug for Staging {
@@ -2435,31 +2393,58 @@ impl fmt::Debug for Staging {
 }
 
 impl Staging {
-    /// Writes `payload` at `offset`; false (counted as a fill error) when it
-    /// could not be. Waits for staging permits first, so a disk slower than
-    /// the uploads paces the parts instead of holding their payloads.
-    pub(crate) async fn write(&self, offset: u64, payload: PutPayload) -> bool {
+    /// Starts writing `payload` at `offset` in the background and never
+    /// waits: when staging permits are short (the disk is behind), the write
+    /// is not started, `payload` is released, and the upload admits no bytes.
+    /// A failed write (counted as a fill error) abandons the upload the same way.
+    pub(crate) fn start_write(self: &Arc<Self>, offset: u64, payload: PutPayload) {
+        if self.abandoned.load(Ordering::Acquire) {
+            return;
+        }
+        let limit = self.core.tuning.stage_blocks_in_flight.max(1);
         let blocks = (payload.content_length() as u64)
             .div_ceil(self.core.tuning.block_bytes)
-            .clamp(1, u64::from(STAGE_BLOCKS_IN_FLIGHT));
-        let Ok(_permit) = self
-            .core
-            .stage_permits
-            .acquire_many(u32::try_from(blocks).unwrap_or(STAGE_BLOCKS_IN_FLIGHT))
-            .await
+            .clamp(1, u64::from(limit));
+        let Ok(permit) = Arc::clone(&self.core.stage_permits)
+            .try_acquire_many_owned(u32::try_from(blocks).unwrap_or(limit))
         else {
-            return false;
+            self.abandoned.store(true, Ordering::Release);
+            return;
         };
-        let file = Arc::clone(&self.file);
-        let written =
-            tokio::task::spawn_blocking(move || write_staged(&file, offset, &payload)).await;
-        let failed = match written {
-            Ok(Ok(())) => return true,
-            Ok(Err(e)) => staging_error("write", &self.path, &e),
-            Err(e) => staging_error("write", &self.path, &e),
-        };
-        self.core.record_error(ErrorOp::Fill, failed);
-        false
+        self.writing.fetch_add(1, Ordering::AcqRel);
+        let staging = Arc::clone(self);
+        drop(self.core.runtime.spawn(async move {
+            let file = Arc::clone(&staging.file);
+            let written =
+                tokio::task::spawn_blocking(move || write_staged(&file, offset, &payload)).await;
+            drop(permit);
+            let failed = match written {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(staging_error("write", &staging.path, &e)),
+                Err(e) => Some(staging_error("write", &staging.path, &e)),
+            };
+            if let Some(failed) = failed {
+                staging.core.record_error(ErrorOp::Fill, failed);
+                staging.abandoned.store(true, Ordering::Release);
+            }
+            if staging.writing.fetch_sub(1, Ordering::AcqRel) == 1 {
+                staging.written.notify_waiters();
+            }
+        }));
+    }
+
+    /// Waits for every write started; true when each one landed and none was
+    /// skipped.
+    async fn finished(&self) -> bool {
+        loop {
+            let written = self.written.notified();
+            let mut written = std::pin::pin!(written);
+            written.as_mut().enable();
+            if self.writing.load(Ordering::Acquire) == 0 {
+                return !self.abandoned.load(Ordering::Acquire);
+            }
+            written.await;
+        }
     }
 
     /// The `len` staged bytes at `offset`; `None` (counted as a fill error)
@@ -2486,6 +2471,35 @@ impl Drop for Staging {
             let _ = std::fs::remove_file(path);
         }));
     }
+}
+
+/// A file to stage an upload's bytes in; `None` (counted as a fill error)
+/// when it cannot be created.
+async fn begin_staging(core: &Arc<Core>) -> Option<Arc<Staging>> {
+    let id = core.next_stage.fetch_add(1, Ordering::Relaxed);
+    let dir = core.config.dir.join(STAGING_DIR);
+    let path = dir.join(format!("{id}.part"));
+    let target = path.clone();
+    let created = tokio::task::spawn_blocking(move || create_staging(&dir, &target)).await;
+    let file = match created {
+        Ok(Ok(file)) => file,
+        Ok(Err(e)) => {
+            core.record_error(ErrorOp::Fill, staging_error("create", &path, &e));
+            return None;
+        }
+        Err(e) => {
+            core.record_error(ErrorOp::Fill, staging_error("create", &path, &e));
+            return None;
+        }
+    };
+    Some(Arc::new(Staging {
+        core: Arc::clone(core),
+        path,
+        file: Arc::new(file),
+        writing: AtomicUsize::new(0),
+        abandoned: AtomicBool::new(false),
+        written: Notify::new(),
+    }))
 }
 
 fn staging_error(action: &str, path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
@@ -2625,37 +2639,31 @@ impl AdmitUpload {
             _pending,
         } = self;
         let b = core.tuning.block_bytes;
-        let source = match bytes {
+        let staging = match bytes {
             UploadBytes::Payload(payload) => {
-                let cut = tokio::task::spawn_blocking(move || {
-                    upload_blocks(std::slice::from_ref(&payload), b)
-                })
-                .await;
-                match cut {
-                    Ok(blocks) if blocks.len() == keys.len() => BlockSource::Cut(blocks),
-                    // Dropping the slots fails them: waiting reads go to the store.
-                    _ => {
-                        add(&core.counters.dropped_fills, keys.len() as u64);
-                        return;
-                    }
-                }
+                let Some(staging) = begin_staging(&core).await else {
+                    add(&core.counters.dropped_fills, keys.len() as u64);
+                    return;
+                };
+                staging.start_write(0, payload);
+                staging
             }
-            UploadBytes::Staged(staging) => BlockSource::Staged(staging),
+            UploadBytes::Staged(staging) => staging,
         };
+        // Dropping the slots fails them: waiting reads go to the store.
+        if !staging.finished().await {
+            add(&core.counters.dropped_fills, keys.len() as u64);
+            return;
+        }
         for (j, slot) in lead {
             let Some(key) = keys.get(j) else {
                 add(&core.counters.dropped_fills, 1);
                 continue;
             };
-            let block = match &source {
-                BlockSource::Cut(blocks) => blocks.get(j).cloned(),
-                BlockSource::Staged(staging) => {
-                    let offset = (j as u64).saturating_mul(b);
-                    staging
-                        .read(offset, to_usize(b.min(size.saturating_sub(offset))))
-                        .await
-                }
-            };
+            let offset = (j as u64).saturating_mul(b);
+            let block = staging
+                .read(offset, to_usize(b.min(size.saturating_sub(offset))))
+                .await;
             let Some(block) = block else {
                 add(&core.counters.dropped_fills, 1);
                 continue;

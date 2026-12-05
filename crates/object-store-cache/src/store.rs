@@ -715,11 +715,10 @@ struct UploadParts {
     /// Bytes of every part started: the next part's offset.
     size: u64,
     started: usize,
-    /// Parts whose upload resolved successfully and whose bytes are staged.
+    /// Parts whose upload resolved successfully.
     succeeded: usize,
     /// Set when a part failed or its future was dropped before it resolved
-    /// (what the store holds is then unknown), or its bytes could not be
-    /// staged: the upload then admits nothing.
+    /// (what the store holds is then unknown): the upload then admits nothing.
     failed: bool,
 }
 
@@ -752,9 +751,10 @@ impl Drop for PartGuard {
 
 /// A multipart upload through the wrapper: its path stays held until the
 /// upload completes, is aborted or is dropped. Each part is staged on disk
-/// as its upload runs and its payload released once both finish; a completed
-/// upload whose every part resolved successfully is admitted from the staged
-/// bytes ([`NodeCache::admit_upload`]).
+/// in the background as its upload runs, and its payload released once
+/// staged; a completed upload whose every part resolved successfully is
+/// admitted from the staged bytes ([`NodeCache::admit_upload`]) once every
+/// staging write landed, and admits no bytes if one was skipped or failed.
 #[derive(Debug)]
 struct HeldUpload {
     inner: Box<dyn MultipartUpload>,
@@ -778,22 +778,19 @@ impl MultipartUpload for HeldUpload {
             parts.size = parts.size.saturating_add(data.content_length() as u64);
             offset
         };
-        // A refcounted clone, held only until the part is staged.
-        let stage = self.staging.clone().map(|s| (s, data.clone()));
+        // A refcounted clone, held only until it is staged. The part never
+        // waits for it: staging that cannot keep up abandons caching instead.
+        if let Some(staging) = &self.staging {
+            staging.start_write(offset, data.clone());
+        }
         let part = self.inner.put_part(data);
         let mut guard = PartGuard {
             parts: Arc::clone(&self.parts),
             resolved: false,
         };
         async move {
-            let staged = async move {
-                match stage {
-                    Some((staging, payload)) => staging.write(offset, payload).await,
-                    None => true,
-                }
-            };
-            let (done, staged) = futures::join!(part, staged);
-            guard.resolve(done.is_ok() && staged);
+            let done = part.await;
+            guard.resolve(done.is_ok());
             done
         }
         .boxed()

@@ -155,7 +155,12 @@ impl ObjectStore for UploadStore {
         if let Some(hook) = hook {
             hook().await;
         }
-        self.inner.put_opts(location, payload, opts).await
+        // Copied, as a remote store sends the bytes rather than keep them.
+        let copied: Vec<u8> = payload.iter().flat_map(|b| b.iter().copied()).collect();
+        drop(payload);
+        self.inner
+            .put_opts(location, PutPayload::from(Bytes::from(copied)), opts)
+            .await
     }
 
     async fn put_multipart_opts(
@@ -816,12 +821,23 @@ async fn change_during_an_upload_admits_nothing() {
 }
 
 /// Objects far larger than 64 MiB, put whole or uploaded in parts, are
-/// admitted whole and served without a GET.
+/// admitted whole and served without a GET. The in-memory store finishes
+/// parts faster than any disk stages them, so staging is given room for
+/// every block in flight (`multipart_upload_does_not_wait_for_staging` covers
+/// staging that cannot keep up).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_puts_and_multipart_uploads_are_admitted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path()).await;
+    let cache = testing::open_with(
+        config(tmp.path()),
+        Tuning {
+            stage_blocks_in_flight: 256,
+            ..Tuning::default()
+        },
+    )
+    .await
+    .expect("cache");
     let cached = wrap(&cache, &store);
     let single = Path::from("t/large.vortex");
     let multi = Path::from("t/large-multi.vortex");
@@ -1052,6 +1068,94 @@ async fn part_payload_is_released_once_the_part_succeeds() {
         staging_files(tmp.path()).is_empty()
     })
     .await;
+}
+
+/// A part never waits for its staging write: when staging cannot keep up,
+/// the upload proceeds, caches nothing, and its blocks are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_upload_does_not_wait_for_staging() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = testing::open_with(
+        config(tmp.path()),
+        Tuning {
+            stage_blocks_in_flight: 0,
+            ..Tuning::default()
+        },
+    )
+    .await
+    .expect("cache");
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/unstaged.vortex");
+    let parts = [data(60, 5 * MIB + 3), data(61, 2 * MIB)];
+    let all: Bytes = parts.concat().into();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut upload = cached.put_multipart(&p).await.expect("multipart");
+        for part in &parts {
+            upload
+                .put_part(PutPayload::from_bytes(part.clone()))
+                .await
+                .expect("part");
+        }
+        upload.complete().await.expect("complete");
+    })
+    .await
+    .expect("the upload finishes although no part can be staged");
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
+    assert_eq!(stats.entries, 0, "{stats:?}");
+    assert_eq!(
+        stats.dropped_fills,
+        (all.len() as u64).div_ceil(MIB),
+        "every block of the upload is counted: {stats:?}"
+    );
+    assert_same(&get_all(&cached, &p).await, &all, "whole object, from the store");
+}
+
+/// A put's payload is released once its bytes are staged, while its blocks
+/// still wait for entry writes, and the put is still admitted whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_payload_is_released_before_its_blocks_are_written() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore {
+        gate_puts: AtomicBool::new(true),
+        ..FaultStore::new(slabs)
+    });
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning::default(),
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/put-released.vortex");
+    let bytes = data(62, 5 * MIB + 3);
+    let dropped = Arc::new(AtomicBool::new(false));
+    cached
+        .put(
+            &p,
+            PutPayload::from_bytes(Bytes::from_owner(Tracked {
+                bytes: bytes.to_vec(),
+                dropped: Arc::clone(&dropped),
+            })),
+        )
+        .await
+        .expect("put");
+    poll_until(
+        Duration::from_secs(5),
+        "the put's payload released while every entry write is stuck",
+        || dropped.load(Ordering::SeqCst),
+    )
+    .await;
+    assert_eq!(cache.stats().written_through_bytes, 0, "{:?}", cache.stats());
+    gated.open_gate();
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().written_through_bytes, bytes.len() as u64, "{:?}", cache.stats());
+    assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
+    assert_eq!(gets(&store), 0, "served from the cache");
 }
 
 /// Parts that resolve in another order than they were started are admitted
