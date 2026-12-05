@@ -2897,8 +2897,8 @@ static TEST_POST_DELETION_ROWS_READ_HOOKS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| ParkingMutex::new(HashMap::new()));
 
 /// Test-only probe of the writer-concurrent full rewrite's capture: the first
-/// sender fires once the rewrite holds `write_lock` to capture, the second once it
-/// has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
+/// sender fires as the rewrite begins to wait for `write_lock` to capture, the
+/// second once it has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
 #[cfg(test)]
 type TestRewriteCaptureProbe = (
     tokio::sync::oneshot::Sender<()>,
@@ -3353,6 +3353,11 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after an inline flush's commit and before it lists
+    /// the flushed files for scans, so a test can cancel the flush there.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_pre_listing_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after an append has read the snapshot it will write
     /// into at final keys and before it begins that write, so a test can run a
     /// compaction in between. Consumed on first fire.
@@ -7512,7 +7517,18 @@ impl CayenneTableProvider {
             })?;
 
         let started = Instant::now();
-        let _write_guard = self.write_lock.lock().await;
+        // Step 2: `write_lock`, once the Stage-B publishes in flight have run;
+        // no new ones can start while it is held.
+        let Some(_write_guard) = self
+            .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
+            .await
+        else {
+            return Err(Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: "Timed out draining in-flight staged writes before schema evolution"
+                    .to_string(),
+            });
+        };
 
         // Bracket the widen in the scan-view seqlock: unlike a fenced snapshot
         // publish, the all-shards mem-tier FLUSH below runs OFF the listing fence
@@ -7522,19 +7538,6 @@ impl CayenneTableProvider {
         // discard-and-retry. Held under `write_lock`, so no two forced events
         // overlap; dropped at fn end. Inert at N == 1 (single-shard capture is atomic).
         let _structural_guard = self.structural_version.begin_mutation();
-
-        // Step 2: drain Stage-B publishes. They complete without `write_lock`
-        // (visibility lock + listing fence only), and no new ones can start.
-        if !self
-            .drain_inflight_staged_writes(STAGED_WRITE_DRAIN_TIMEOUT)
-            .await
-        {
-            return Err(Error::Internal {
-                table: self.table_metadata.table_name.clone(),
-                message: "Timed out draining in-flight staged writes before schema evolution"
-                    .to_string(),
-            });
-        }
 
         // Step 3: flush. This block already holds `write_lock` (acquired above) and
         // takes `mem_checkpoint_lock`, then calls the caller-holds-both variant
@@ -8100,14 +8103,7 @@ impl CayenneTableProvider {
     /// [`Self::key_tombstones_wait_for_staged_appends`]) or an overwrite, which
     /// replaces them. `write` names the waiting write in the timeout error.
     ///
-    /// The wait holds [`Self::append_admission`], so no new append stages
-    /// meanwhile, and not `write_lock`, which an append into the current
-    /// snapshot takes to commit. A same-record scope that already holds
-    /// unpublished changes to this table writes past it: the wait is for that
-    /// scope's record, which commits only after the scope's last write. Such a
-    /// write can stage while the wait holds admission, so the lock is taken
-    /// only once nothing is in flight under it, which no append can change
-    /// while it is held.
+    /// The wait is [`Self::lock_write_once_staged_writes_publish`]'s.
     ///
     /// # Errors
     ///
@@ -8117,28 +8113,55 @@ impl CayenneTableProvider {
         &self,
         write: &str,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
+            .await
+            .ok_or_else(|| Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "A change-stream write did not commit within {} s, so {write} was not applied; retry it",
+                    STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
+                ),
+            })
+    }
+
+    /// `write_lock`, taken once no change another write staged or committed
+    /// is unpublished ([`Self::drain_inflight_staged_writes`]), waiting at most
+    /// `timeout`; `None` when the wait times out.
+    ///
+    /// The wait holds [`Self::append_admission`], so no new append stages
+    /// meanwhile, and not `write_lock`, which an append into the current
+    /// snapshot takes to publish: a wait that held it would wait for a publish
+    /// that cannot run until the wait gives up. A same-record scope that
+    /// already holds unpublished changes to this table writes past admission:
+    /// the wait is for that scope's record, which commits only after the
+    /// scope's last write. Such a write, or one under an outer `write_lock`
+    /// hold, can stage while the wait holds admission, so the lock is kept only
+    /// once nothing is in flight under it, which no append can change while it
+    /// is held.
+    ///
+    /// The caller must not hold `write_lock`: an append holds admission until
+    /// it has taken `write_lock`, so taking admission under `write_lock`
+    /// deadlocks against it.
+    async fn lock_write_once_staged_writes_publish(
+        &self,
+        timeout: Duration,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let _admission = if self.scope_has_unpublished_changes() {
             None
         } else {
             Some(self.append_admission.write().await)
         };
-        let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             if !self
                 .drain_inflight_staged_writes(deadline.saturating_duration_since(Instant::now()))
                 .await
             {
-                return Err(Error::Internal {
-                    table: self.table_metadata.table_name.clone(),
-                    message: format!(
-                        "A change-stream write did not commit within {} s, so {write} was not applied; retry it",
-                        STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
-                    ),
-                });
+                return None;
             }
             let write_guard = self.write_lock_arc().lock_owned().await;
             if !self.staged_writes_inflight_by_others() {
-                return Ok(write_guard);
+                return Some(write_guard);
             }
         }
     }
@@ -8177,10 +8200,10 @@ impl CayenneTableProvider {
     /// every earlier write of its scope, so it hides their rows of its keys as
     /// it would once they publish.
     ///
-    /// Callers must hold `write_lock`: it blocks new Stage-A commits, so the
-    /// pending set can only shrink, while Stage-B needs only the visibility
-    /// lock + listing fence and therefore completes under the held lock.
-    pub(crate) async fn drain_inflight_staged_writes(&self, timeout: Duration) -> bool {
+    /// Its one caller, [`Self::lock_write_once_staged_writes_publish`], holds
+    /// [`Self::append_admission`] so the pending set can only shrink, and not
+    /// `write_lock`, which a publish into the current snapshot takes.
+    async fn drain_inflight_staged_writes(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.staged_writes_inflight_by_others() {
             if Instant::now() >= deadline {
@@ -10581,29 +10604,29 @@ impl CayenneTableProvider {
             .await
     }
 
-    /// Whether the commit that records `files` in `snapshot_id`'s manifest
-    /// landed, read back from the catalog after the commit reported a failure:
-    /// it commits in one record, so it landed exactly when the manifest names
-    /// every file. The read waits while the dataset reads its state back after
-    /// a commit whose outcome is unknown, for up to a minute.
+    /// Whether a commit that records the files `names` in `snapshot_id`'s
+    /// manifest landed, read back from the catalog after the commit reported a
+    /// failure: it commits in one record, so it landed exactly when the manifest
+    /// names every file. The read waits while the dataset reads its state back
+    /// after a commit whose outcome is unknown, for up to a minute.
     ///
     /// # Errors
     ///
     /// The catalog's error when the outcome cannot be read within that time.
-    async fn final_key_write_landed(
+    async fn manifest_names_every_file<'n>(
         &self,
         snapshot_id: &str,
-        files: &[(String, u64)],
+        mut names: impl Iterator<Item = &'n str>,
     ) -> std::result::Result<bool, crate::catalog::CatalogError> {
         let table_id = self.table_metadata.table_id.as_str();
-        let named: HashSet<String> = super::append_commit::once_readable(|| {
+        let in_manifest: HashSet<String> = super::append_commit::once_readable(|| {
             self.catalog.get_snapshot_files(table_id, snapshot_id)
         })
         .await?
         .into_iter()
         .map(|row| row.file_path)
         .collect();
-        Ok(files.iter().all(|(name, _)| named.contains(name)))
+        Ok(names.all(|name| in_manifest.contains(name)))
     }
 
     /// Records `files` (`(file name, size)` in `snapshot_id`'s directory) in the
@@ -12016,6 +12039,11 @@ impl CayenneTableProvider {
                 ),
             }
         );
+        // Under the listing fence, which a commit marked unknown held until it
+        // was marked: the catalog may have replaced the snapshot this table
+        // still serves as current, and a commit into it would name files no
+        // reader of the catalog sees.
+        self.ensure_publication_outcome_known()?;
         let files = self.uncommitted_files.files(write_key);
         // Its caller publishes the commit in memory without suspending once
         // this returns, so this covers the commit until its publish.
@@ -12030,7 +12058,10 @@ impl CayenneTableProvider {
                 return Err(error);
             }
             match self
-                .final_key_write_landed(target_snapshot_id, &files)
+                .manifest_names_every_file(
+                    target_snapshot_id,
+                    files.iter().map(|(name, _)| name.as_str()),
+                )
                 .await
             {
                 Ok(true) => {
@@ -13486,6 +13517,8 @@ impl CayenneTableProvider {
             test_post_scan_input_validation_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_inline_flush_pre_listing_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
@@ -16196,6 +16229,10 @@ impl CayenneTableProvider {
             ),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
+            #[cfg(test)]
+            test_inline_flush_pre_listing_hook: Arc::clone(
+                &self.test_inline_flush_pre_listing_hook,
+            ),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
@@ -30625,26 +30662,26 @@ impl CayenneTableProvider {
             )
         } else {
             let (scan_view, scope, generation_before, input_epoch, snapshot_id_before) = {
-                let _capture_guard = self.write_lock_arc().lock_owned().await;
                 #[cfg(test)]
                 let capture_probe = self.test_rewrite_capture_probe.lock().take().map(
-                    |(write_lock_held, captured)| {
-                        let _ = write_lock_held.send(());
+                    |(capture_begun, captured)| {
+                        let _ = capture_begun.send(());
                         captured
                     },
                 );
                 // A pipelined staged write reserves its sequences under `write_lock`
-                // (stage A) and publishes its rows and tombstones later without it
-                // (stage B). One that reserved before the cutoff below and published
-                // after it would land tombstones at or below that cutoff, which the
-                // commit then prunes, while the rows they hide sit in this rewrite's
-                // output. Holding `write_lock` blocks new stage A commits and stage B
-                // needs only the visibility lock and listing fence, so draining here
-                // leaves no write straddling the cutoff.
-                if !self
-                    .drain_inflight_staged_writes(STAGED_WRITE_DRAIN_TIMEOUT)
+                // (stage A) and publishes its rows and tombstones later (stage B),
+                // one into the current snapshot under `write_lock` again. One that
+                // reserved before the cutoff below and published after it would land
+                // tombstones at or below that cutoff, which the commit then prunes,
+                // while the rows they hide sit in this rewrite's output. So the
+                // capture takes `write_lock` once every staged write has published,
+                // with no new one staging meanwhile, and no write straddles the
+                // cutoff.
+                let Some(_capture_guard) = self
+                    .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
                     .await
-                {
+                else {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
@@ -30656,7 +30693,7 @@ impl CayenneTableProvider {
                         CompactionOutcome::AbortedConcurrentChange,
                     );
                     return Ok(false);
-                }
+                };
                 // Defense-in-depth for table replacement while this pass encodes.
                 // Promotion is serialized by `compaction_lock`; overwrite/reopened
                 // providers may still flip `current_snapshot_id` without moving the
@@ -32393,21 +32430,19 @@ impl CayenneTableProvider {
             "Moving warm-tier data to the datalake (Hilbert clustered)"
         );
 
-        // Exclude writers for the whole graduation (mirrors begin_overwrite).
-        let _write_guard = self.write_lock_arc().lock_owned().await;
-
-        // Drain in-flight pipelined Stage-B publishes before capturing the
-        // visible set.
-        if !self
-            .drain_inflight_staged_writes(STAGED_WRITE_DRAIN_TIMEOUT)
+        // Exclude writers for the whole graduation (mirrors begin_overwrite),
+        // once the pipelined Stage-B publishes in flight have run, so the
+        // visible set captured below holds them.
+        let Some(_write_guard) = self
+            .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
             .await
-        {
+        else {
             return Err(Error::Internal {
                 table: self.table_metadata.table_name.clone(),
                 message: "Timed out draining in-flight staged writes before moving data to the datalake; warm tier left intact (next cycle retries)"
                     .to_string(),
             });
-        }
+        };
 
         // Flush the in-RAM mem tier + inline into durable so the canonical visible
         // read below captures the whole live set.
@@ -37841,6 +37876,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_post_maintained_aggregate_scan_hook(&self) {
         let hook = self.test_post_maintained_aggregate_scan_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only inline-flush hook, if one is
+    /// installed. See [`Self::test_inline_flush_pre_listing_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_pre_listing_hook(&self) {
+        let hook = self.test_inline_flush_pre_listing_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -44074,6 +44119,17 @@ impl CayenneTableProvider {
                 .await;
             #[cfg(test)]
             self.test_mem_tier_step("CkPrecompute").await;
+            // The commit names the new snapshot and the tier's rows in it, and the
+            // tier keeps those rows until the fenced publish below clears them. A
+            // checkpoint stopped in between, cancelled or failed, leaves rows the
+            // next checkpoint would commit a second time, so from the commit until
+            // that publish the table's outcome is unknown, unless the commit is
+            // known not to have landed.
+            let committed_files: Vec<String> = manifest_files
+                .iter()
+                .map(|row| row.file_path.clone())
+                .collect();
+            let outcome = CommitOutcomeGuard::arm(self);
             let committed = self
                 .commit_mem_tier_checkpoint_metadata(
                     &snapshot,
@@ -44103,10 +44159,32 @@ impl CayenneTableProvider {
                     update
                 }
                 Err(error) => {
-                    // Nothing was recorded: the supersedes stay owed to the
-                    // next checkpoint's count.
+                    // Nothing was recorded, or the table reloads: the
+                    // supersedes stay owed to the next checkpoint's count.
                     self.mem_tier_pending_superseded
                         .fetch_add(pending_superseded, Ordering::Relaxed);
+                    // A commit to a catalog outside the object-native location
+                    // fails whole. One in it landed exactly when the snapshot's
+                    // manifest names its files; a checkpoint that wrote none
+                    // cannot be read back, and stays unknown.
+                    let landed = if !self.data_in_object_native_location() {
+                        Some(false)
+                    } else if committed_files.is_empty() {
+                        None
+                    } else {
+                        self.manifest_names_every_file(
+                            &new_snapshot_id,
+                            committed_files.iter().map(String::as_str),
+                        )
+                        .await
+                        .ok()
+                    };
+                    if landed == Some(false) {
+                        outcome.disarm();
+                    } else {
+                        // Marked unknown when the guard drops armed.
+                        drop(outcome);
+                    }
                     return Err(error.into());
                 }
             };
@@ -44176,6 +44254,7 @@ impl CayenneTableProvider {
                 self.refresh_listing_table_under_held_fence_with(false)
                     .await?;
             }
+            outcome.disarm();
             // Sweep previously-retired snapshot dirs (event-anchored, graceful,
             // backgrounded). A checkpoint must NOT drive the uuid7-anchored
             // sweep: its snapshot is registered as PROTECTED, not current, so a
@@ -45060,14 +45139,21 @@ impl CayenneTableProvider {
         }
         // The source is acknowledged below, so the metastore changes this
         // checkpoint made must be committed first. A failed commit acknowledges
-        // nothing: the source replays from its last acknowledged position.
+        // nothing: the source replays from its last acknowledged position. The
+        // checkpoint published those changes in memory before this commit, so
+        // until it commits the table's outcome is unknown: stopped before then,
+        // cancelled or failed, the table could serve changes its catalog never
+        // holds, and a later checkpoint would acknowledge the source past them.
+        let outcome = CommitOutcomeGuard::arm(self);
         if let Err(error) = self.catalog().commit_pending_for(self.table_id()).await {
             tracing::error!(
                 "Dataset '{}' could not commit its checkpoint to the metastore, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
+            // Marked unknown when the guard drops armed.
             return;
         }
+        outcome.disarm();
         // Record the durable high-watermark (encoded `epoch + 1`, monotone via
         // `fetch_max`) so the `nothing_to_flush` path can RE-fire the advancer for
         // a source committer queued after this flush already drained its epoch —
@@ -45904,10 +45990,12 @@ impl CayenneTableProvider {
             } else {
                 Vec::new()
             };
-            if inline_cleared {
+            let outcome = if inline_cleared {
                 self.clear_inlined_state_after_checkpoint();
+                None
             } else if flushed_into_current.is_empty() {
                 self.clear_inlined_metadata_after_checkpoint().await?;
+                None
             } else {
                 let (recorded, deletes) = crate::catalog::with_same_record_commits(async {
                     self.record_files_in_manifest(&current_snapshot_id, &flushed_into_current)
@@ -45916,13 +46004,23 @@ impl CayenneTableProvider {
                 })
                 .await;
                 recorded?;
+                // The inline rows are cleared in memory and the flushed files
+                // are not listed yet, so from the commit until the listing
+                // below serves them the table serves neither.
+                let outcome = CommitOutcomeGuard::arm(self);
                 self.catalog
                     .commit_pending_for(&self.table_metadata.table_id)
                     .await?;
                 deletes.run().await;
                 self.uncommitted_files.forget(&current_snapshot_id);
-            }
+                Some(outcome)
+            };
+            #[cfg(test)]
+            self.run_test_inline_flush_pre_listing_hook().await;
             self.refresh_listing_table_under_held_fence().await?;
+            if let Some(outcome) = outcome {
+                outcome.disarm();
+            }
             // The flush moved every inline row to a file, but the keyset still tags
             // those rows `Inlined`. Without this flip a later upsert will lead to duplicate record.
             self.flip_inlined_keyset_entries_to_file_unlocated();
@@ -93281,5 +93379,6 @@ mod tests {
     mod repeated_keys;
     mod replica_read_deadline;
     mod scan_deletes_across_compaction;
+    mod staged_publish_drain;
     mod update_visibility;
 }

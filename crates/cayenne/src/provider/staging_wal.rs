@@ -554,6 +554,13 @@ impl PreparedStagedAppend {
             && self.table.is_final_key_write(&self.staging_snapshot_id)
     }
 
+    /// Whether this write publishes into the current snapshot, which it does
+    /// under `write_lock`.
+    #[cfg(test)]
+    pub(crate) fn publishes_into_current_snapshot(&self) -> bool {
+        self.target_kind == StagingWalTargetKind::CurrentSnapshot
+    }
+
     /// The files this write put at their final keys, with their sizes.
     pub(crate) fn final_key_files(&self) -> Vec<(String, u64)> {
         self.table
