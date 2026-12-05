@@ -3353,6 +3353,11 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after an append has read the snapshot it will write
+    /// into at final keys and before it begins that write, so a test can run a
+    /// compaction in between. Consumed on first fire.
+    #[cfg(test)]
+    test_append_target_chosen_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a small-file pass has listed the current
     /// snapshot and before it picks, so a test can land a file the listing did
     /// not see. Consumed on first fire.
@@ -7240,6 +7245,33 @@ const fn subset_rewrite_eligibility(
     candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
 }
 
+/// The files of `files` whose key holds another file of their tier: the files a
+/// partitioned table's small-file pass can merge. A file whose key was not
+/// recorded, or of no tier, never merges.
+fn files_that_can_merge(
+    files: &[(String, u64)],
+    tags: &HashMap<String, Vec<String>>,
+    tiers: &super::compaction::CompactionTiers,
+) -> Vec<(String, u64)> {
+    let group = |(path, size): &(String, u64)| {
+        Some((
+            tags.get(path)?.as_slice(),
+            super::compaction::Tier::classify(*size, tiers)?,
+        ))
+    };
+    let mut counts: HashMap<(&[String], super::compaction::Tier), usize> = HashMap::new();
+    for file in files {
+        if let Some(group) = group(file) {
+            *counts.entry(group).or_default() += 1;
+        }
+    }
+    files
+        .iter()
+        .filter(|file| group(file).is_some_and(|group| counts.get(&group) > Some(&1)))
+        .cloned()
+        .collect()
+}
+
 /// Write-amplification ×100 (integer percent) of a full rewrite vs rewriting
 /// only the candidate: `100 * total_bytes / candidate_bytes`. Returns 0 when
 /// `candidate_bytes` is 0 (picker should not produce empty candidates; defensive).
@@ -7693,21 +7725,72 @@ impl CayenneTableProvider {
         self.data_in_store()
     }
 
-    /// Starts the staged append `staging_snapshot_id` as a write at final keys
-    /// into `target_snapshot_id`'s directory when the table writes at final
-    /// keys ([`Self::writes_at_final_keys`]); returns whether it did. Call it
-    /// before the append writes its first file.
-    pub(crate) fn begin_final_key_write(
+    /// The snapshot the staged append `staging_snapshot_id` commits into: the
+    /// current one. When the table writes at final keys
+    /// ([`Self::writes_at_final_keys`]) the append's final-key write into it
+    /// begins here as well, and the guard returned ends it if the append stops
+    /// before it commits. Call it before the append writes its first file; with
+    /// no guard returned, the append stages its files.
+    ///
+    /// The snapshot is read and the write begun under `listing_fence.read()`.
+    /// A compaction checks for such writes and flips the current snapshot inside
+    /// one `listing_fence.write()` ([`Self::final_key_append_open_into`]), so an
+    /// append that begins here either begins before that check, which then
+    /// sees it, or after the flip, and writes into the new snapshot.
+    pub(crate) async fn begin_append_into_current_snapshot(
+        &self,
+        staging_snapshot_id: &str,
+    ) -> (String, Option<super::uncommitted_files::FinalKeyWriteGuard>) {
+        if !self.writes_at_final_keys() {
+            return (self.get_current_snapshot_id(), None);
+        }
+        let _fence = self.listing_fence.read().await;
+        let target_snapshot_id = self.get_current_snapshot_id();
+        #[cfg(test)]
+        self.run_test_append_target_chosen_hook().await;
+        let write = super::uncommitted_files::FinalKeyWriteGuard::begin(
+            Arc::clone(&self.uncommitted_files),
+            staging_snapshot_id,
+            &target_snapshot_id,
+        );
+        (target_snapshot_id, Some(write))
+    }
+
+    /// Begins the staged append `staging_snapshot_id` as a write at final keys
+    /// into the snapshot `target_snapshot_id`, which it creates and nothing else
+    /// names yet, when the table writes at final keys
+    /// ([`Self::writes_at_final_keys`]); the guard returned ends the write if
+    /// the append stops before it commits. Call it before the append writes its
+    /// first file; with no guard returned, the append stages its files.
+    pub(crate) fn begin_append_into_new_snapshot(
         &self,
         staging_snapshot_id: &str,
         target_snapshot_id: &str,
-    ) -> bool {
-        if !self.writes_at_final_keys() {
-            return false;
-        }
+    ) -> Option<super::uncommitted_files::FinalKeyWriteGuard> {
+        self.writes_at_final_keys().then(|| {
+            super::uncommitted_files::FinalKeyWriteGuard::begin(
+                Arc::clone(&self.uncommitted_files),
+                staging_snapshot_id,
+                target_snapshot_id,
+            )
+        })
+    }
+
+    /// Whether a compaction that replaces `source_snapshot_id` must not commit
+    /// now, because an append is writing at final keys into that snapshot's
+    /// directory: such an append commits into that snapshot and no other, so the
+    /// replacement would leave its files outside the table and refuse its commit.
+    ///
+    /// An append chooses the current snapshot as its directory and begins its
+    /// final-key write under `listing_fence.read()`
+    /// ([`Self::begin_append_into_current_snapshot`]). A caller that checks
+    /// under the `listing_fence.write()` it holds through its in-memory pointer
+    /// flip therefore orders every append either before the check, where it is
+    /// seen, or after the flip, where it writes into the new snapshot, and waits
+    /// for no writer.
+    pub(crate) fn final_key_append_open_into(&self, source_snapshot_id: &str) -> bool {
         self.uncommitted_files
-            .begin_final_key_write(staging_snapshot_id, target_snapshot_id);
-        true
+            .has_final_key_write_into(source_snapshot_id)
     }
 
     /// Whether the staged append `staging_snapshot_id` writes at final keys and
@@ -13271,6 +13354,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
@@ -15978,6 +16063,8 @@ impl CayenneTableProvider {
             ),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
+            #[cfg(test)]
+            test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::clone(&self.test_after_small_file_list_hook),
             #[cfg(test)]
@@ -24901,16 +24988,15 @@ impl CayenneTableProvider {
                 CompactionKind::SubsetCurrent,
                 CompactionOutcome::DeclinedNoQualifyingTier,
             );
-            // Nothing a table with no primary key holds can merge until new files
-            // arrive; stop listing it on every trigger until they do.
-            if self.pk_deletion_strategy.is_position_based() {
-                self.retire_listed_small_file_credits(
-                    &snapshot_id,
-                    credits_seen,
-                    cfg.trigger_files,
-                )
+            // The selection reads only the listed files, their keys and the
+            // picker's settings, so the same listing declines again until a file
+            // arrives or the snapshot is replaced: stop listing the table on every
+            // trigger until then. The credits kept let the next write's file admit
+            // a pass that re-checks (with any retuned settings). A partitioned
+            // table whose keys each hold one small file stays in this state,
+            // however many keys it has.
+            self.retire_listed_small_file_credits(&snapshot_id, credits_seen, cfg.trigger_files)
                 .await;
-            }
             return Ok(false);
         };
 
@@ -25127,6 +25213,14 @@ impl CayenneTableProvider {
     /// that tier's files, the next tier is tried. A file recorded without its key
     /// is never merged: files of different keys would be written back as many
     /// files, so every pass would pick them again.
+    ///
+    /// A pass that takes the full rewrite whatever it merges
+    /// ([`Self::small_file_pass_rewrites_whole_snapshot`]) costs the whole table,
+    /// and each key's lone file keeps the table's tiers qualified, so counting
+    /// those files would rewrite the table each time any key gains a second one.
+    /// Such a pass qualifies only from the files that can merge
+    /// ([`files_that_can_merge`]), as an unpartitioned table's qualifies from files
+    /// its rewrite merges.
     async fn small_file_merge_set<'a>(
         &self,
         snapshot_id: &str,
@@ -25142,7 +25236,11 @@ impl CayenneTableProvider {
                 }));
         }
         let tags = self.snapshot_file_partition_tags(snapshot_id).await?;
-        let mut qualifying: Vec<(String, u64)> = files.to_vec();
+        let mut qualifying: Vec<(String, u64)> = if self.small_file_pass_rewrites_whole_snapshot() {
+            files_that_can_merge(files, &tags, &cfg.tiers)
+        } else {
+            files.to_vec()
+        };
         while let Some(trigger) = self.pick_small_file_candidates(&qualifying, cfg) {
             let tier = trigger.tier;
             let unpartitioned = self.append_only_merge_set(trigger, &qualifying, cfg);
@@ -25226,21 +25324,63 @@ impl CayenneTableProvider {
         candidate: &CompactionCandidate<&str>,
         files: &[(String, u64)],
     ) -> bool {
-        // A table with no primary key holds only file-scoped position deletes. While it
-        // holds none it is an append-only table, and the subset rewrite's commit re-checks
-        // that with writers held off (`rewrite_current_snapshot_small_file_subset`), so a
-        // delete that lands during the pass aborts it rather than being lost.
-        let file_scoped_tombstones = self.should_capture_positions()
-            || (self.pk_deletion_strategy.is_position_based()
-                && self.has_rows_hidden_from_file_statistics());
         subset_rewrite_eligibility(
-            file_scoped_tombstones,
-            self.context.has_sort_columns() || self.context.has_cluster_by(),
+            self.current_snapshot_holds_file_scoped_tombstones(),
+            self.subset_rewrite_breaks_the_table_order(),
             self.protected_snapshots.load().len(),
             candidate.paths.len(),
             files.len(),
             self.pk_deletion_strategy.is_position_based(),
         )
+    }
+
+    /// Whether the current snapshot holds deletes scoped to a file, which only the full
+    /// rewrite folds.
+    ///
+    /// A table with no primary key holds only file-scoped position deletes. While it holds
+    /// none it is an append-only table, and the subset rewrite's commit re-checks that with
+    /// writers held off (`rewrite_current_snapshot_small_file_subset`), so a delete that lands
+    /// during the pass aborts it rather than being lost.
+    fn current_snapshot_holds_file_scoped_tombstones(&self) -> bool {
+        self.should_capture_positions()
+            || (self.pk_deletion_strategy.is_position_based()
+                && self.has_rows_hidden_from_file_statistics())
+    }
+
+    /// Whether merging some of the current snapshot's files would break the order the table's
+    /// sort or clustering asks for.
+    ///
+    /// An unpartitioned table's full rewrite writes the whole snapshot as one run in that order,
+    /// which a merged subset beside the files it carries would break. A partitioned table's
+    /// files overlap across keys whatever its order, since each key's rows go to files of their
+    /// own, so its subset rewrite orders the rows it merges ([`Self::subset_rewrite_order`]) and
+    /// every file stays in order, as each of its full rewrite's files is.
+    fn subset_rewrite_breaks_the_table_order(&self) -> bool {
+        self.partition_key.is_none()
+            && (self.context.has_sort_columns() || self.context.has_cluster_by())
+    }
+
+    /// The order the subset rewrite writes the rows it merges in: a partitioned table's
+    /// clustering or sort, so each file it writes is in that order. An unpartitioned table with
+    /// an order never takes the subset rewrite
+    /// ([`Self::subset_rewrite_breaks_the_table_order`]), so it is unordered there.
+    fn subset_rewrite_order(&self) -> RewriteOrder {
+        if self.partition_key.is_none() {
+            return RewriteOrder::Unordered;
+        }
+        RewriteOrder::new(
+            self.configured_clustering_indices(),
+            self.context.sort_columns().to_vec(),
+        )
+    }
+
+    /// Whether every small-file pass over the current snapshot takes the full rewrite, whatever
+    /// it merges: the snapshot holds deletes or protected snapshots that only the full rewrite
+    /// folds, or the table's order rules out the subset rewrite.
+    fn small_file_pass_rewrites_whole_snapshot(&self) -> bool {
+        self.current_snapshot_holds_file_scoped_tombstones()
+            || self.subset_rewrite_breaks_the_table_order()
+            || !self.protected_snapshots.load().is_empty()
     }
 
     /// Re-encode only the picker's small-file subset and carry the remaining
@@ -25378,8 +25518,23 @@ impl CayenneTableProvider {
             }
         };
         let with_deletes_for_metrics = Arc::clone(&with_deletes);
-        let stream = match datafusion_physical_plan::execute_stream(with_deletes, state.task_ctx())
-        {
+        let order = self.subset_rewrite_order();
+        let ordered = if order.is_ordered() {
+            match self.order_rewrite_plan(with_deletes, &order, &state.task_ctx()) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    self.cleanup_failed_subset_snapshots(
+                        &new_snapshot_id,
+                        staging_snapshot_id.as_deref(),
+                    )
+                    .await;
+                    return Err(e);
+                }
+            }
+        } else {
+            with_deletes
+        };
+        let stream = match datafusion_physical_plan::execute_stream(ordered, state.task_ctx()) {
             Ok(s) => s,
             Err(source) => {
                 self.cleanup_failed_subset_snapshots(
@@ -25398,7 +25553,9 @@ impl CayenneTableProvider {
         // Its merge encodes on one writer, as the full rewrite does. A fan-out merge of files
         // that each filled a writer's first roll — the common shape once a table has been
         // compacted — emits as many such files as it read, so the tier it merged qualifies
-        // again at once; one writer's files grow past it.
+        // again at once; one writer's files grow past it. An ordered merge, which only a
+        // partitioned table makes, keeps its order under either shape: its write splits rows
+        // by key in one sink, which keeps each key's rows in arrival order.
         let (target_partitions, estimated_bytes, write_policy) = if append_only {
             (
                 1,
@@ -25557,6 +25714,23 @@ impl CayenneTableProvider {
             let snapshot_id_now = self.get_current_snapshot_id();
             if snapshot_id_now != source_snapshot_id {
                 drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                return Ok(false);
+            }
+            // Checked under the fence held through the flip, so no append begins
+            // writing at final keys into the snapshot this pass replaces between
+            // the check and the flip (`final_key_append_open_into`).
+            if self.final_key_append_open_into(source_snapshot_id) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    source_snapshot_id,
+                    "Aborting subset small-file rewrite: an append is writing into the \
+                     snapshot it would replace"
+                );
+                drop(listing_guard);
+                drop(writer_guards);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
                 return Ok(false);
@@ -28302,16 +28476,15 @@ impl CayenneTableProvider {
                 CompactionKind::SubsetCurrent,
                 CompactionOutcome::DeclinedNoQualifyingTier,
             );
-            // Nothing a table with no primary key holds can merge until new files
-            // arrive; stop listing it on every trigger until they do.
-            if self.pk_deletion_strategy.is_position_based() {
-                self.retire_listed_small_file_credits(
-                    &snapshot_id,
-                    credits_seen,
-                    cfg.trigger_files,
-                )
+            // The selection reads only the listed files, their keys and the
+            // picker's settings, so the same listing declines again until a file
+            // arrives or the snapshot is replaced: stop listing the table on every
+            // trigger until then. The credits kept let the next write's file admit
+            // a pass that re-checks (with any retuned settings). A partitioned
+            // table whose keys each hold one small file stays in this state,
+            // however many keys it has.
+            self.retire_listed_small_file_credits(&snapshot_id, credits_seen, cfg.trigger_files)
                 .await;
-            }
             return Ok(false);
         };
 
@@ -30743,6 +30916,28 @@ impl CayenneTableProvider {
                     generation_now,
                     "Aborting current-snapshot compaction: a concurrent append \
                      landed during the re-encode; discarding output and retrying"
+                );
+                drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Full,
+                    CompactionOutcome::AbortedConcurrentChange,
+                );
+                return Ok(false);
+            }
+            // Checked under the fence held through the flip, so no append begins
+            // writing at final keys into the snapshot this pass replaces between
+            // the check and the flip (`final_key_append_open_into`).
+            if self.final_key_append_open_into(&snapshot_id_before) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    new_snapshot_id = new_snapshot_id.as_str(),
+                    snapshot_id_before = snapshot_id_before.as_str(),
+                    "Aborting current-snapshot compaction: an append is writing into the \
+                     snapshot it would replace; discarding output and retrying"
                 );
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
@@ -37466,6 +37661,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_pre_rewrite_commit_hook(&self) {
         let hook = self.test_pre_rewrite_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only append-target hook, if one is
+    /// installed. See [`Self::test_append_target_chosen_hook`].
+    #[cfg(test)]
+    async fn run_test_append_target_chosen_hook(&self) {
+        let hook = self.test_append_target_chosen_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -92854,10 +93059,13 @@ mod tests {
         );
     }
 
+    mod final_key_append_compaction;
     mod layered_upsert_state;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod object_native_unknown_outcome_reopen;
+    mod partitioned_compaction_path;
+    mod partitioned_compaction_trigger;
     mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;

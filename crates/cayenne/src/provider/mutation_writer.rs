@@ -276,6 +276,9 @@ struct PreparedStagedAppendTarget {
     target_snapshot_id: String,
     target_kind: StagingWalTargetKind,
     estimated_bytes: Option<u64>,
+    /// The append's write at final keys, held until the prepared append takes
+    /// it over.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
 }
 
 pub(super) fn take_post_validation(
@@ -335,6 +338,9 @@ struct StagedPlainAppend {
     rows: u64,
     writer_ops: usize,
     stats_acc: Arc<ColumnStatsAccumulator>,
+    /// The append's write at final keys, which ends if the append is dropped
+    /// before its publish ends it.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
 }
 
 pub(super) struct AppendMutationWriter<'a> {
@@ -673,31 +679,40 @@ impl<'a> AppendMutationWriter<'a> {
                 // bare ProtectedSnapshot).
                 let stage_on_conflict = may_have_on_conflict_deletions || pending_pk_deletions;
 
-                let (staging_snapshot_id, target_snapshot_id, target_kind) = if stage_on_conflict {
-                    let (staging_snapshot_id, target_snapshot_id) =
-                        CayenneTableProvider::new_staging_snapshot_id_pair();
-                    (
-                        staging_snapshot_id,
-                        target_snapshot_id,
-                        StagingWalTargetKind::ProtectedSnapshot,
-                    )
-                } else {
-                    (
-                        CayenneTableProvider::new_staging_snapshot_id(),
-                        self.table.get_current_snapshot_id(),
-                        StagingWalTargetKind::CurrentSnapshot,
-                    )
-                };
                 let target_size_bytes = self.context.target_file_size_bytes();
                 // On an object store a table in the object-native location writes
                 // each file once, at its final key in the snapshot it commits to.
                 // A new protected snapshot then commits once, at finalize, in one
                 // record with the deletes that hide the rows it replaces
                 // (`CayenneCdcWrite::finish`); nothing below commits it.
-                if !self
-                    .table
-                    .begin_final_key_write(&staging_snapshot_id, &target_snapshot_id)
-                {
+                let (staging_snapshot_id, target_snapshot_id, target_kind, final_key_write) =
+                    if stage_on_conflict {
+                        let (staging_snapshot_id, target_snapshot_id) =
+                            CayenneTableProvider::new_staging_snapshot_id_pair();
+                        let final_key_write = self.table.begin_append_into_new_snapshot(
+                            &staging_snapshot_id,
+                            &target_snapshot_id,
+                        );
+                        (
+                            staging_snapshot_id,
+                            target_snapshot_id,
+                            StagingWalTargetKind::ProtectedSnapshot,
+                            final_key_write,
+                        )
+                    } else {
+                        let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
+                        let (target_snapshot_id, final_key_write) = self
+                            .table
+                            .begin_append_into_current_snapshot(&staging_snapshot_id)
+                            .await;
+                        (
+                            staging_snapshot_id,
+                            target_snapshot_id,
+                            StagingWalTargetKind::CurrentSnapshot,
+                            final_key_write,
+                        )
+                    };
+                if final_key_write.is_none() {
                     self.table
                         .clear_new_staging_snapshot_dir(&staging_snapshot_id)
                         .await?;
@@ -728,6 +743,7 @@ impl<'a> AppendMutationWriter<'a> {
                             target_snapshot_id: target_snapshot_id.clone(),
                             target_kind,
                             estimated_bytes,
+                            final_key_write,
                         },
                     )
                     .await?;
@@ -1986,10 +2002,11 @@ impl<'a> AppendMutationWriter<'a> {
         estimated_bytes: Option<u64>,
     ) -> Result<StagedPlainAppend> {
         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
-        if !self
+        let (_, final_key_write) = self
             .table
-            .begin_final_key_write(&staging_snapshot_id, &self.table.get_current_snapshot_id())
-        {
+            .begin_append_into_current_snapshot(&staging_snapshot_id)
+            .await;
+        if final_key_write.is_none() {
             self.table
                 .clear_new_staging_snapshot_dir(&staging_snapshot_id)
                 .await?;
@@ -2038,6 +2055,7 @@ impl<'a> AppendMutationWriter<'a> {
             rows,
             writer_ops,
             stats_acc,
+            final_key_write,
         })
     }
 
@@ -2058,6 +2076,7 @@ impl<'a> AppendMutationWriter<'a> {
             rows,
             writer_ops,
             stats_acc,
+            final_key_write,
         } = staged;
 
         // Zero rows publishes nothing, so there is nothing for a transaction to
@@ -2090,7 +2109,8 @@ impl<'a> AppendMutationWriter<'a> {
             None,
             staging_snapshot_id,
             rows,
-        );
+        )
+        .holding_final_key_write(final_key_write);
         let publish_start = Instant::now();
         staged_append.finalize_staged_write().await?;
         record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);
@@ -2193,7 +2213,8 @@ impl<'a> AppendMutationWriter<'a> {
             target.target_snapshot_id,
             target.target_kind,
             rows,
-        );
+        )
+        .holding_final_key_write(target.final_key_write);
         let prepare_start = Instant::now();
         let mut prepared_append = match staged_append.prepare().await {
             Ok(prepared_append) => prepared_append,

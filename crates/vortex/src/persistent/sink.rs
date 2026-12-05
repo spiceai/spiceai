@@ -1087,6 +1087,172 @@ struct PartitionSlice {
     batch: RecordBatch,
 }
 
+/// The most variable-width key bytes a write split by partition key encodes in
+/// the row format at once ([`key_row_runs`]).
+///
+/// The row format copies each row's key, so a batch whose rows share one wide
+/// value, such as a view array whose rows all point at one long string, encodes
+/// to that value's size once per row: 8,192 rows of a 64 KiB key encode to
+/// more than 512 MiB, which no reservation would see. A batch whose keys hold
+/// more is encoded in runs of rows that hold at most this much, so a write
+/// encodes at most this many key bytes, or one row's key when that is larger,
+/// beside the rows it already holds.
+const MAX_ROUTED_KEY_BYTES: usize = 16 * 1024 * 1024;
+
+/// The variable-width bytes each row's value in `array` holds, which the row
+/// format copies for that row; `None` for a fixed-width type, whose rows encode
+/// to a few bytes each.
+///
+/// A nested value holds what its children hold for it: a struct row its
+/// fields' values, a list row the values of its elements. The row format copies
+/// each of those for the row, so a struct of a view over one long string costs
+/// that string once per row, as the view alone does. A nested type this does
+/// not walk charges each row the whole array, more than any one of its rows
+/// can copy.
+fn row_value_bytes(array: &dyn Array) -> Option<Vec<usize>> {
+    use datafusion_common::arrow::array::AsArray;
+    fn offset_lengths<O: datafusion_common::arrow::array::OffsetSizeTrait>(
+        offsets: &[O],
+    ) -> Vec<usize> {
+        offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_usize())
+            .collect()
+    }
+    fn view_lengths(views: &[u128]) -> Vec<usize> {
+        // The low 32 bits of a view are its value's length.
+        views
+            .iter()
+            .map(|view| usize::try_from(*view & u128::from(u32::MAX)).unwrap_or(usize::MAX))
+            .collect()
+    }
+    /// The bytes of the elements `values[start..end]` of each row's range: the
+    /// variable-width bytes of each element, or its width when it has none.
+    fn element_range_lengths(
+        ranges: impl Iterator<Item = (usize, usize)>,
+        values: &dyn Array,
+    ) -> Vec<usize> {
+        let elements = row_value_bytes(values).unwrap_or_else(|| {
+            let width = values.data_type().primitive_width().unwrap_or(1);
+            vec![width; values.len()]
+        });
+        let mut prefix = Vec::with_capacity(elements.len() + 1);
+        prefix.push(0_usize);
+        for bytes in &elements {
+            let total = prefix.last().copied().unwrap_or(0);
+            prefix.push(total.saturating_add(*bytes));
+        }
+        // An offset past the values (which arrow does not produce) costs the
+        // whole child, more than any row could copy.
+        let at = |index: usize| prefix.get(index).copied().unwrap_or(usize::MAX);
+        ranges
+            .map(|(start, end)| at(end).saturating_sub(at(start)))
+            .collect()
+    }
+    fn offset_ranges<O: datafusion_common::arrow::array::OffsetSizeTrait>(
+        offsets: &[O],
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        offsets
+            .windows(2)
+            .map(|pair| (pair[0].as_usize(), pair[1].as_usize()))
+    }
+    Some(match array.data_type() {
+        DataType::Utf8 => offset_lengths(array.as_string::<i32>().value_offsets()),
+        DataType::LargeUtf8 => offset_lengths(array.as_string::<i64>().value_offsets()),
+        DataType::Binary => offset_lengths(array.as_binary::<i32>().value_offsets()),
+        DataType::LargeBinary => offset_lengths(array.as_binary::<i64>().value_offsets()),
+        DataType::Utf8View => view_lengths(array.as_string_view().views()),
+        DataType::BinaryView => view_lengths(array.as_binary_view().views()),
+        DataType::Dictionary(_, _) => {
+            let dictionary = array.as_any_dictionary();
+            let values = row_value_bytes(dictionary.values().as_ref())?;
+            dictionary
+                .normalized_keys()
+                .into_iter()
+                .map(|key| values.get(key).copied().unwrap_or(0))
+                .collect()
+        }
+        DataType::FixedSizeBinary(width) => {
+            vec![usize::try_from(*width).unwrap_or(0); array.len()]
+        }
+        DataType::Struct(_) => {
+            let mut rows = vec![0_usize; array.len()];
+            let mut holds_any = false;
+            for field in array.as_struct().columns() {
+                if let Some(bytes) = row_value_bytes(field.as_ref()) {
+                    holds_any = true;
+                    for (row, field_bytes) in rows.iter_mut().zip(bytes) {
+                        *row = row.saturating_add(field_bytes);
+                    }
+                }
+            }
+            if !holds_any {
+                return None;
+            }
+            rows
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            element_range_lengths(offset_ranges(list.value_offsets()), list.values().as_ref())
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            element_range_lengths(offset_ranges(list.value_offsets()), list.values().as_ref())
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            element_range_lengths(offset_ranges(map.value_offsets()), map.entries())
+        }
+        DataType::FixedSizeList(_, size) => {
+            // A slice of a fixed-size list slices its values with it.
+            let size = usize::try_from(*size).unwrap_or(0);
+            element_range_lengths(
+                (0..array.len()).map(|row| (row * size, (row + 1) * size)),
+                array.as_fixed_size_list().values().as_ref(),
+            )
+        }
+        data_type if !data_type.is_nested() => return None,
+        _ => vec![array.get_array_memory_size(); array.len()],
+    })
+}
+
+/// Runs of `num_rows` rows, in order and covering every row, whose key `arrays`
+/// hold at most `budget` variable-width bytes together; a row whose key holds
+/// more is a run of its own. A batch within `budget` is one run.
+fn key_row_runs(
+    arrays: &[ArrowArrayRef],
+    num_rows: usize,
+    budget: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let lengths: Vec<Vec<usize>> = arrays
+        .iter()
+        .filter_map(|array| row_value_bytes(array.as_ref()))
+        .collect();
+    let row_bytes = |row: usize| -> usize {
+        lengths
+            .iter()
+            .fold(0, |sum, rows| sum.saturating_add(rows[row]))
+    };
+    let total = (0..num_rows).fold(0_usize, |sum, row| sum.saturating_add(row_bytes(row)));
+    if total <= budget {
+        return std::iter::once(0..num_rows).collect();
+    }
+    let mut runs = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0_usize;
+    for row in 0..num_rows {
+        let this = row_bytes(row);
+        if row > start && bytes.saturating_add(this) > budget {
+            runs.push(start..row);
+            start = row;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(this);
+    }
+    runs.push(start..num_rows);
+    runs
+}
+
 /// Split `batch` by the value of the partition key `arrays` (one per key
 /// expression, evaluated over `batch`), keeping each key's rows in arrival order.
 ///
@@ -1204,8 +1370,17 @@ async fn write_partitioned_files(
                 .iter()
                 .map(|expr| expr.evaluate(&batch)?.into_array(num_rows))
                 .collect::<DFResult<Vec<_>>>()?;
-            for slice in split_by_partition(&batch, &arrays, &converter)? {
-                files.write(slice, &arrays).await?;
+            // Encoded in runs whose keys fit `MAX_ROUTED_KEY_BYTES`, in order,
+            // so each key's rows still arrive in order.
+            for run in key_row_runs(&arrays, num_rows, MAX_ROUTED_KEY_BYTES) {
+                let rows = batch.slice(run.start, run.len());
+                let keys: Vec<ArrowArrayRef> = arrays
+                    .iter()
+                    .map(|array| array.slice(run.start, run.len()))
+                    .collect();
+                for slice in split_by_partition(&rows, &keys, &converter)? {
+                    files.write(slice, &keys).await?;
+                }
             }
         }
         files.finish().await
@@ -6531,6 +6706,343 @@ mod tests {
             "the unreported key's two rows share its file"
         );
         Ok(())
+    }
+
+    /// A nested key holds what its children hold for each row: a struct row
+    /// its fields' bytes, a list or map row its elements' bytes (a fixed-width
+    /// element its width), a fixed-size list row its slice of the values. A
+    /// struct of a view over one shared long string costs that string per row.
+    #[test]
+    fn a_nested_key_holds_what_its_children_hold_for_each_row() {
+        use datafusion::arrow::array::{
+            Array as _, FixedSizeListArray, ListArray, MapArray, StringArray, StringViewArray,
+            StringViewBuilder, StructArray, UnionArray,
+        };
+        use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+        use datafusion::arrow::datatypes::Int64Type;
+        use datafusion::arrow::datatypes::UnionFields;
+        let wide = "w".repeat(1_000);
+        let views: super::ArrowArrayRef = Arc::new(StringViewArray::from_iter_values(
+            std::iter::repeat_n(wide.as_str(), 3),
+        ));
+        let shared = StructArray::from(vec![
+            (Arc::new(Field::new("s", DataType::Utf8View, false)), views),
+            (
+                Arc::new(Field::new("i", DataType::Int64, false)),
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as super::ArrowArrayRef,
+            ),
+        ]);
+        assert_eq!(
+            super::row_value_bytes(&shared),
+            Some(vec![1_000, 1_000, 1_000]),
+            "each struct row holds the shared string; its fixed-width field adds nothing"
+        );
+        let fixed_only = StructArray::from(vec![(
+            Arc::new(Field::new("i", DataType::Int64, false)),
+            Arc::new(Int64Array::from(vec![1, 2])) as super::ArrowArrayRef,
+        )]);
+        assert_eq!(
+            super::row_value_bytes(&fixed_only),
+            None,
+            "a struct of fixed-width fields is fixed-width"
+        );
+        let strings = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, false)),
+            OffsetBuffer::from_lengths([2, 0, 1]),
+            Arc::new(StringArray::from(vec!["ab", "cde", "fghi"])),
+            None,
+        );
+        assert_eq!(
+            super::row_value_bytes(&strings),
+            Some(vec![5, 0, 4]),
+            "a list row holds its elements' bytes"
+        );
+        assert_eq!(
+            super::row_value_bytes(&strings.slice(1, 2)),
+            Some(vec![0, 4]),
+            "a slice of a list counts its own rows' elements"
+        );
+        let ints = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(1), Some(2), Some(3)]),
+            Some(vec![]),
+        ]);
+        assert_eq!(
+            super::row_value_bytes(&ints),
+            Some(vec![24, 0]),
+            "a list of fixed-width elements holds their widths"
+        );
+        let pairs = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, false)),
+            2,
+            Arc::new(StringArray::from(vec!["a", "bb", "ccc", "dddd", "e", "f"])),
+            None,
+        );
+        assert_eq!(
+            super::row_value_bytes(&pairs),
+            Some(vec![3, 7, 2]),
+            "a fixed-size list row holds its slice of the values"
+        );
+        assert_eq!(
+            super::row_value_bytes(&pairs.slice(1, 2)),
+            Some(vec![7, 2]),
+            "a slice of a fixed-size list counts its own rows' values"
+        );
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["k1", "k22", "k333"])) as super::ArrowArrayRef,
+            ),
+            (
+                Arc::new(Field::new("values", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as super::ArrowArrayRef,
+            ),
+        ]);
+        let map = MapArray::try_new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([1, 2]),
+            entries,
+            None,
+            false,
+        )
+        .expect("a map array");
+        assert_eq!(
+            super::row_value_bytes(&map),
+            Some(vec![2, 7]),
+            "a map row holds its entries' key bytes"
+        );
+        // Many rows over one copy of the value, so its buffers spread over them
+        // would charge each row far less than the value.
+        let mut shared_values = StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..1_000 {
+            shared_values.append_value(&wide);
+        }
+        let union = UnionArray::try_new(
+            UnionFields::from_iter([(0_i8, Arc::new(Field::new("s", DataType::Utf8View, false)))]),
+            ScalarBuffer::from(vec![0_i8; 1_000]),
+            None,
+            vec![Arc::new(shared_values.finish()) as super::ArrowArrayRef],
+        )
+        .expect("a union array");
+        let charged = super::row_value_bytes(&union).expect("a union is charged");
+        assert!(
+            charged.iter().all(|bytes| *bytes >= 1_000),
+            "a nested type not walked charges each row at least what any row holds: {charged:?}"
+        );
+    }
+
+    /// Runs cut where the next row's key would take the run past the budget, a
+    /// key wider than the budget is a run of its own, and a batch within the
+    /// budget, or of fixed-width keys only, is one run.
+    #[test]
+    fn key_row_runs_cut_at_the_budget_and_give_a_wider_key_its_own_run() {
+        use datafusion::arrow::array::StringArray;
+        let lengths = [4, 4, 4, 10, 1, 1];
+        let keys: super::ArrowArrayRef = Arc::new(StringArray::from(
+            lengths
+                .iter()
+                .map(|len| "k".repeat(*len))
+                .collect::<Vec<_>>(),
+        ));
+        let ints: super::ArrowArrayRef = Arc::new(Int64Array::from_iter_values(0..6));
+        assert_eq!(
+            super::key_row_runs(&[Arc::clone(&keys), Arc::clone(&ints)], 6, 8),
+            vec![0..2, 2..3, 3..4, 4..6],
+            "cut before the row that would pass 8 bytes; the 10-byte key alone"
+        );
+        assert_eq!(
+            super::key_row_runs(&[Arc::clone(&keys)], 6, 24),
+            vec![0..6],
+            "24 bytes fit a budget of 24"
+        );
+        assert_eq!(
+            super::key_row_runs(&[ints], 6, 0),
+            vec![0..6],
+            "fixed-width keys hold no variable-width bytes"
+        );
+        // A slice counts only its own rows' bytes.
+        assert_eq!(
+            super::key_row_runs(&[keys.slice(3, 3)], 3, 11),
+            vec![0..2, 2..3],
+            "the slice's 10-byte and 1-byte keys fit 11; its last key starts a run"
+        );
+        assert_eq!(
+            super::key_row_runs(&[keys.slice(3, 2)], 2, 8),
+            vec![0..1, 1..2],
+            "a first key wider than the budget is a run of its own, with no empty run before it"
+        );
+    }
+
+    /// The most memory this process has held at once, in bytes.
+    fn peak_resident_bytes() -> u64 {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `getrusage` fills the zeroed struct it is given, which outlives the call.
+        let filled = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        assert_eq!(filled, 0, "getrusage reports this process's usage");
+        // SAFETY: `getrusage` succeeded, so every field is initialized.
+        let usage = unsafe { usage.assume_init() };
+        let max_rss = u64::try_from(usage.ru_maxrss).expect("a resident size is not negative");
+        // Linux reports KiB, macOS bytes.
+        if cfg!(target_os = "macos") {
+            max_rss
+        } else {
+            max_rss * 1024
+        }
+    }
+
+    /// Set in the process a wide-key test runs itself in
+    /// ([`in_own_process`]).
+    const WIDE_KEY_PROBE: &str = "SPICE_VORTEX_TEST_WIDE_KEY_PROBE";
+
+    /// Whether this is the process a wide-key test runs itself in. Otherwise
+    /// runs the test `name` of this module in a new process and requires it to
+    /// pass: a process's peak memory is shared by every test it has run, so
+    /// one measured with another test, before or beside it, could be masked by
+    /// that test's peak or charged with its memory.
+    fn in_own_process(name: &str) -> bool {
+        if std::env::var_os(WIDE_KEY_PROBE).is_some() {
+            return true;
+        }
+        // libtest names a test by its path without the crate.
+        let module = module_path!().split_once("::").map_or("", |(_, path)| path);
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+                .env(WIDE_KEY_PROBE, "1")
+                .status()
+                .expect("the test runs in its own process");
+        assert!(
+            status.success(),
+            "{name} failed in its own process: {status}"
+        );
+        false
+    }
+
+    /// The `v` values of the Vortex file at `path` in `store`, in file order.
+    async fn values_in_file_order(
+        store: &Arc<dyn object_store::ObjectStore>,
+        path: &Path,
+    ) -> anyhow::Result<Vec<i64>> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        use futures::StreamExt;
+        use object_store::ObjectStoreExt as _;
+        use vortex::array::VortexSessionExecute;
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::file::OpenOptionsSessionExt;
+        let bytes = store.get(path).await?.bytes().await?;
+        let session = VortexSession::default();
+        let file = session.open_options().open_buffer(bytes.to_vec())?;
+        let stream = file.scan()?.into_array_stream()?;
+        futures::pin_mut!(stream);
+        let mut values = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let mut ctx = session.create_execution_ctx();
+            let arrow_session = ctx.session().clone();
+            let arrow = arrow_session
+                .arrow()
+                .execute_arrow(chunk?, None, &mut ctx)?;
+            let batch = RecordBatch::from(arrow.as_struct().clone());
+            let column = batch
+                .column_by_name("v")
+                .ok_or_else(|| anyhow::anyhow!("the file holds no column v"))?;
+            values.extend(column.as_primitive::<Int64Type>().values().iter().copied());
+        }
+        Ok(values)
+    }
+
+    /// Rows whose key shares one wide value: the key `k` of each row holds
+    /// [`WIDE_KEY_BYTES`] bytes, all in one buffer.
+    const WIDE_KEY_ROWS: usize = 8_192;
+    const WIDE_KEY_BYTES: usize = 64 * 1024;
+
+    /// Writes `keys` (every row of one wide key) split by `k`, with `v` the
+    /// row's index, and requires the write's peak memory to stay far below the
+    /// key's size times its rows and the key's one file to hold every row in
+    /// order.
+    async fn assert_a_shared_wide_key_encodes_in_bounded_runs(
+        keys: super::ArrowArrayRef,
+    ) -> anyhow::Result<()> {
+        use datafusion::arrow::array::Array as _;
+        let held = keys.get_array_memory_size();
+        assert!(
+            held < 4 * 1024 * 1024,
+            "premise: the rows share one copy of the value ({held} bytes)"
+        );
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", keys.data_type().clone(), false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let rows = i64::try_from(WIDE_KEY_ROWS)?;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![keys, Arc::new(Int64Array::from_iter_values(0..rows))],
+        )?;
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let before = peak_resident_bytes();
+        let files = run_partitioned_write(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), vec![batch]),
+            None,
+            vec![k],
+            4,
+            None,
+        )
+        .await?;
+        let grew = peak_resident_bytes().saturating_sub(before);
+        eprintln!("the write's peak memory grew {grew} bytes");
+        // Encoding every row's copy at once takes 512 MiB.
+        let encoded_whole = u64::try_from(WIDE_KEY_ROWS * WIDE_KEY_BYTES)?;
+        assert!(
+            grew < encoded_whole / 4,
+            "the write's peak memory grew {grew} bytes; encoding every row's copy at once takes {encoded_whole}"
+        );
+        assert_eq!(files.len(), 1, "one file holds the one key");
+        assert_eq!(
+            values_in_file_order(&ctx.store, &files[0].path).await?,
+            (0..rows).collect::<Vec<_>>(),
+            "the key's file holds every row once, in arrival order"
+        );
+        Ok(())
+    }
+
+    /// Rows that share one wide key value (a view array whose rows all point at
+    /// one long string) hold that value once, but the row format copies it for
+    /// every row. The write encodes them in runs, so its memory stays near what
+    /// the batch holds rather than the value's size times its rows, and every
+    /// row still reaches the key's one file.
+    #[tokio::test]
+    async fn rows_sharing_one_wide_key_encode_it_in_bounded_runs() -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringViewBuilder;
+        if !in_own_process("rows_sharing_one_wide_key_encode_it_in_bounded_runs") {
+            return Ok(());
+        }
+        let wide = "w".repeat(WIDE_KEY_BYTES);
+        let mut keys = StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..WIDE_KEY_ROWS {
+            keys.append_value(&wide);
+        }
+        assert_a_shared_wide_key_encodes_in_bounded_runs(Arc::new(keys.finish())).await
+    }
+
+    /// [`rows_sharing_one_wide_key_encode_it_in_bounded_runs`] with the wide
+    /// value inside a struct key: the struct's rows hold what their fields hold.
+    #[tokio::test]
+    async fn rows_sharing_one_wide_nested_key_encode_it_in_bounded_runs() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{StringViewBuilder, StructArray};
+        if !in_own_process("rows_sharing_one_wide_nested_key_encode_it_in_bounded_runs") {
+            return Ok(());
+        }
+        let wide = "w".repeat(WIDE_KEY_BYTES);
+        let mut values = StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..WIDE_KEY_ROWS {
+            values.append_value(&wide);
+        }
+        let keys = StructArray::from(vec![(
+            Arc::new(Field::new("s", DataType::Utf8View, false)),
+            Arc::new(values.finish()) as super::ArrowArrayRef,
+        )]);
+        assert_a_shared_wide_key_encodes_in_bounded_runs(Arc::new(keys)).await
     }
 
     /// A held key's own values count against the write's memory pool with its

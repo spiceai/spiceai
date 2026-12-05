@@ -117,6 +117,51 @@ pub(crate) enum DiscardedFinalKeyWrite {
     },
 }
 
+/// Ends a write at final keys whose owner stops without committing or
+/// discarding it, above all an append whose future is dropped mid-upload.
+///
+/// A begun write blocks every compaction of the snapshot it writes into
+/// ([`UncommittedFiles::has_final_key_write_into`]) until it ends, so one that
+/// never ends would stop that snapshot's compaction for the life of the process.
+/// Dropped armed, the guard discards the write and deletes nothing: the write may
+/// have committed, and a file no commit names is the orphan sweep's to reclaim.
+/// A write that already ended is unknown to the registry by then, so dropping
+/// the guard after it changes nothing. [`Self::disarm`] hands the write to an
+/// owner that ends it on every path, such as a prepared staged append.
+#[derive(Debug)]
+pub(crate) struct FinalKeyWriteGuard {
+    files: Arc<UncommittedFiles>,
+    write_key: String,
+    armed: bool,
+}
+
+impl FinalKeyWriteGuard {
+    /// Begins the write `write_key` into `directory` in `files`
+    /// ([`UncommittedFiles::begin_final_key_write`]) and guards it.
+    pub(crate) fn begin(files: Arc<UncommittedFiles>, write_key: &str, directory: &str) -> Self {
+        files.begin_final_key_write(write_key, directory);
+        Self {
+            files,
+            write_key: write_key.to_string(),
+            armed: true,
+        }
+    }
+
+    /// Hands the write to an owner that ends it on every path.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FinalKeyWriteGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Nothing is deleted, whatever the write's state (see the type's doc).
+            let _ended = self.files.discard_final_key_write(&self.write_key);
+        }
+    }
+}
+
 impl UncommittedFiles {
     /// Records `name` (`size` bytes, with what its writer learned about it) as
     /// written into `snapshot_id`, or into the write at final keys whose key
@@ -197,6 +242,18 @@ impl UncommittedFiles {
                 committed: false,
             },
         );
+    }
+
+    /// Whether a write that puts its files at their final keys in `directory`'s
+    /// directory has begun and not yet ended. Such a write commits into that
+    /// snapshot and no other (its files are already in its directory), so a pass
+    /// that replaces the snapshot while one is open leaves the write's files
+    /// outside the table and its commit refused.
+    pub(crate) fn has_final_key_write_into(&self, directory: &str) -> bool {
+        self.final_key_writes
+            .lock()
+            .values()
+            .any(|write| write.directory == directory)
     }
 
     /// The snapshot directory the write `write_key` puts its files in, when it

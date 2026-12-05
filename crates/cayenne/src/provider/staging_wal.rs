@@ -96,6 +96,9 @@ pub struct CayenneStagedAppend {
     target_snapshot_id: String,
     target_kind: StagingWalTargetKind,
     row_count: u64,
+    /// The append's write at final keys, until [`Self::prepare`] hands it to the
+    /// prepared append; dropped with this handle, it ends the write.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
 }
 
 impl std::fmt::Debug for CayenneStagedAppend {
@@ -108,6 +111,7 @@ impl std::fmt::Debug for CayenneStagedAppend {
             .field("target_snapshot_id", &self.target_snapshot_id)
             .field("target_kind", &self.target_kind)
             .field("row_count", &self.row_count)
+            .field("writes_at_final_keys", &self.final_key_write.is_some())
             .finish()
     }
 }
@@ -177,6 +181,7 @@ impl CayenneStagedAppend {
             target_snapshot_id,
             target_kind: StagingWalTargetKind::CurrentSnapshot,
             row_count,
+            final_key_write: None,
         }
     }
 
@@ -197,7 +202,22 @@ impl CayenneStagedAppend {
             target_snapshot_id,
             target_kind,
             row_count,
+            final_key_write: None,
         }
+    }
+
+    /// Holds the append's write at final keys (its guard from
+    /// [`CayenneTableProvider::begin_append_into_current_snapshot`] or
+    /// [`CayenneTableProvider::begin_append_into_new_snapshot`]), so that
+    /// dropping this handle before it is prepared or finalized ends the write
+    /// rather than leaving it to block compaction of its snapshot.
+    #[must_use]
+    pub(crate) fn holding_final_key_write(
+        mut self,
+        write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+    ) -> Self {
+        self.final_key_write = write;
+        self
     }
 
     /// Returns the number of rows staged for commit.
@@ -374,6 +394,10 @@ impl CayenneStagedAppend {
         // WAL is durable; hand the in-flight registration to the receipt, whose
         // `Drop` now owns the unregister.
         inflight_guard.disarm();
+        // Likewise the write at final keys: the receipt's `Drop` ends it.
+        if let Some(write) = self.final_key_write {
+            write.disarm();
+        }
         Ok(PreparedStagedAppend {
             table: self.table,
             // Retain the per-table write guard through finalize ONLY for the
@@ -1330,7 +1354,10 @@ impl CayenneTableProvider {
         }
 
         let staging_snapshot_id = Self::new_staging_snapshot_id();
-        if !self.begin_final_key_write(&staging_snapshot_id, &self.get_current_snapshot_id()) {
+        let (_, final_key_write) = self
+            .begin_append_into_current_snapshot(&staging_snapshot_id)
+            .await;
+        if final_key_write.is_none() {
             self.clear_new_staging_snapshot_dir(&staging_snapshot_id)
                 .await?;
             self.mark_staging_may_have_files(&staging_snapshot_id);
@@ -1368,7 +1395,8 @@ impl CayenneTableProvider {
             Some(write_guard),
             staging_snapshot_id,
             row_count,
-        ))
+        )
+        .holding_final_key_write(final_key_write))
     }
 
     /// Begin a staged append whose visibility a cross-partition commit decides.

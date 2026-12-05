@@ -24087,6 +24087,7 @@ dependencies = [
  "futures",
  "insta",
  "itertools 0.14.0",
+ "libc",
  "moka",
  "object_store 0.13.2",
  "opentelemetry 0.32.0",
