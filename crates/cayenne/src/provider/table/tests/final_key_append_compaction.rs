@@ -4334,22 +4334,20 @@ async fn the_inline_flush_that_reaches_the_protected_snapshot_trigger_schedules_
 }
 
 /// A table with a primary key on position deletes compacts its protected
-/// snapshots only while no writer holds `write_lock`, and the automatic inline
-/// flush holds it as its fold makes the protected-snapshot pass due and
-/// schedules it, so a pass that starts then declines. The flush asks for the
-/// pass again once it releases the lock, so the pass runs though nothing writes
-/// after.
+/// snapshots only while no writer holds `write_lock`, so a pass that a flush
+/// makes due while its caller holds the lock (the automatic inline flush, a
+/// delete that checkpoints the tier first) declines. The pass waits for that
+/// writer, and for a writer queued behind it, and runs once they release the
+/// lock, though nothing writes after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_automatic_inline_flush_schedules_its_pass_again_once_it_releases_the_write_lock() {
-    const NAME: &str = "automatic_inline_flush_schedules_after_release";
+async fn a_pass_that_declines_for_a_writer_runs_once_the_writer_releases_the_lock() {
+    const NAME: &str = "pass_declined_for_a_writer_runs_after_release";
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (provider, _uploads) = table_in(
         NAME,
         vec!["id".to_string()],
         VortexConfig {
             deletion_mode: DeletionMode::Position,
-            // Each insert below brings the inline tier to its flush threshold.
-            inline_flush_max_rows: 50,
             ..inline_config_compacting_at_four()
         },
         Arc::clone(&bucket),
@@ -4357,87 +4355,121 @@ async fn the_automatic_inline_flush_schedules_its_pass_again_once_it_releases_th
         NativeCatalogConfig::default(),
     )
     .await;
-    // Where the automatic flush that makes the pass due is about to release
-    // `write_lock`, it waits for the insert's own maintenance to finish, which
-    // may ask for the pass too, then for the pass to finish, and records
-    // whether that pass declined.
-    let declined = Arc::new(std::sync::Mutex::new(None::<bool>));
+    for i in 0..3 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+        provider
+            .checkpoint_inlined_data()
+            .await
+            .expect("flush the inline tier");
+    }
+    assert_eq!(
+        (
+            provider.position_rewrites_exclude_writers(),
+            provider.protected_snapshot_ids().len()
+        ),
+        (true, 3),
+        "premise: the table's passes exclude writers, and three flushes left three protected snapshots"
+    );
+    insert_batch(&provider, rows(150..200)).await;
+    // The insert's own maintenance finishes before the flush, so nothing but
+    // the two writers below holds `write_lock` while the pass waits.
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while provider
+            .post_write_maintenance
+            .scheduled
+            .load(Ordering::Acquire)
+            || !provider.post_write_maintenance.state.lock().is_empty()
+            || provider.post_write_compaction_state.load(Ordering::Acquire)
+                != super::super::COALESCED_TASK_IDLE
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(settled, "premise: the insert's maintenance finished");
+
+    // Where the pass that declined is about to wait for the writer, a second
+    // writer queues for `write_lock` first and holds it for a while once it has
+    // it, so the pass waits for both. The queued writer's place is taken by
+    // polling its lock request once before the pass makes its own.
+    let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let protected_at_first_wait = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let queued_writer = Arc::new(std::sync::Mutex::new(None::<tokio::task::JoinHandle<()>>));
     {
         let table = provider.clone_for_write();
-        let declined = Arc::clone(&declined);
+        let waits = Arc::clone(&waits);
+        let protected_at_first_wait = Arc::clone(&protected_at_first_wait);
+        let queued_writer = Arc::clone(&queued_writer);
         *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
             let table = table.clone_for_write();
-            let declined = Arc::clone(&declined);
-            let at_release = step == "AutoFlushRelease";
+            let waits = Arc::clone(&waits);
+            let protected_at_first_wait = Arc::clone(&protected_at_first_wait);
+            let queued_writer = Arc::clone(&queued_writer);
             Box::pin(async move {
-                if !at_release || table.protected_snapshot_ids().len() < 4 {
+                if step != "CompactionWaitsForWriter" || waits.fetch_add(1, Ordering::AcqRel) > 0 {
                     return;
                 }
-                let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                    while table
-                        .post_write_maintenance
-                        .scheduled
-                        .load(Ordering::Acquire)
-                        || !table.post_write_maintenance.state.lock().is_empty()
-                        || table.post_write_compaction_state.load(Ordering::Acquire)
-                            != super::super::COALESCED_TASK_IDLE
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .is_ok();
-                *declined.lock().expect("the decline record") =
-                    Some(finished && table.protected_snapshot_ids().len() >= 4);
+                *protected_at_first_wait
+                    .lock()
+                    .expect("the first wait's record") = Some(table.protected_snapshot_ids().len());
+                let mut lock = Box::pin(table.write_lock_arc().lock_owned());
+                if futures::poll!(lock.as_mut()).is_ready() {
+                    // The flush's caller holds the lock until the test releases
+                    // it; a lock granted here leaves the queued writer unset.
+                    return;
+                }
+                *queued_writer.lock().expect("the queued writer") =
+                    Some(tokio::spawn(async move {
+                        let guard = lock.await;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        drop(guard);
+                    }));
             })
         }));
     }
-    for i in 0..4 {
-        if i == 3 {
-            assert_eq!(
-                (
-                    provider.position_rewrites_exclude_writers(),
-                    provider.protected_snapshot_ids().len()
-                ),
-                (true, 3),
-                "premise: the table's passes exclude writers, and three flushes left three protected snapshots"
-            );
+
+    // The flush's caller holds `write_lock`, as the automatic flush does.
+    let caller = provider.write_lock_arc().lock_owned().await;
+    let flushed = provider.checkpoint_inlined_data().await;
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while queued_writer.lock().expect("the queued writer").is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
-        provider.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
-        let flushed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while provider.cached_inlined_row_count() > 0
-                || provider.inline_checkpoint_scheduled.load(Ordering::Acquire)
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .is_ok();
-        assert!(
-            flushed,
-            "premise: the automatic flush moved the rows out of the inline tier"
-        );
-    }
-    let recorded = *declined.lock().expect("the decline record");
+    })
+    .await
+    .is_ok();
     assert_eq!(
-        recorded,
-        Some(true),
-        "premise: the pass the flush scheduled while it held `write_lock` declined"
+        (
+            flushed.ok(),
+            waited,
+            *protected_at_first_wait
+                .lock()
+                .expect("the first wait's record"),
+        ),
+        (Some(50), true, Some(4)),
+        "the flush folds a fourth protected snapshot, and the pass it makes due declines while the caller holds the lock and waits for it, a second writer queued ahead of the pass"
     );
-    // Nothing writes after the fourth flush: only a pass asked for once that
-    // flush released the lock can compact what the flushes left.
-    let done = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    drop(caller);
+
+    // Nothing writes after: only the pass that waited for both writers can
+    // compact what the flushes left.
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while provider.protected_snapshot_ids().len() >= 4 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
     .is_ok();
+    let writer = queued_writer.lock().expect("the queued writer").take();
+    if let Some(writer) = writer {
+        writer.await.expect("the queued writer finishes");
+    }
     *provider.test_mem_tier_step_hook.lock() = None;
-    assert!(
-        done,
-        "a pass compacts the protected snapshots once the flush releases the lock (protected snapshots: {})",
+    assert_eq!(
+        (done, waits.load(Ordering::Acquire)),
+        (true, 1),
+        "a pass compacts the protected snapshots once both writers release the lock, after one wait (protected snapshots: {})",
         provider.protected_snapshot_ids().len()
     );
     // Expected rows come from the generated ids, never from the table.
@@ -4598,21 +4630,19 @@ async fn assert_a_delete_of_every_row_records_its_position_after(
     let advancer = Arc::new(PositionSavingAdvancer::new(&native, name));
     provider.install_slot_advancer(Arc::clone(&advancer) as _);
     let first = write_into_the_mem_tier(&provider, 0..100).await;
-    // Signalled at the checkpoint's publish, where `BeforeItsRecord` holds it,
-    // and as the delete is about to wait for the checkpoint.
+    // Signalled at the checkpoint's publish, where `BeforeItsRecord` holds it;
+    // the flag is set as the delete is about to wait for the checkpoint.
     let (reached, reaching) = tokio::sync::oneshot::channel::<()>();
     let reached = Arc::new(std::sync::Mutex::new(Some(reached)));
-    let (purging, purge_waiting) = tokio::sync::oneshot::channel::<()>();
-    let purging = Arc::new(std::sync::Mutex::new(Some(purging)));
+    let at_purge_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     let holds_publish = matches!(hold, CheckpointHold::BeforeItsRecord);
     {
         let release = Arc::clone(&release);
+        let at_purge_wait = Arc::clone(&at_purge_wait);
         *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
-            if step == "PurgeWait"
-                && let Some(signal) = purging.lock().expect("the purge signal").take()
-            {
-                let _ = signal.send(());
+            if step == "PurgeWait" {
+                at_purge_wait.store(true, Ordering::Release);
             }
             let at_publish = (holds_publish && step == "CkPublish")
                 .then(|| reached.lock().expect("the publish signal").take())
@@ -4661,40 +4691,42 @@ async fn assert_a_delete_of_every_row_records_its_position_after(
     })
     .await
     .expect("premise: a write lands while the checkpoint is held");
-    let deleting = {
-        let provider = provider.clone_for_write();
-        tokio::spawn(async move {
-            let _write = provider.write_lock_arc().lock_owned().await;
-            provider
-                .purge_mem_tier_all()
+    // The delete runs in this task under `write_lock`, as the delete sinks run
+    // it, so the test sees where it stands: polled once, it has passed its
+    // `PurgeWait` step and waits for the checkpoint's lock.
+    let write = provider.write_lock_arc().lock_owned().await;
+    let mut deleting = Box::pin(provider.purge_mem_tier_all());
+    let first_poll = futures::poll!(deleting.as_mut());
+    let waiting_at_the_lock = first_poll.is_pending() && at_purge_wait.load(Ordering::Acquire);
+    // A delete that does not wait for the checkpoint finishes, telling its
+    // source, at the first poll or within the second it is driven after.
+    let early = match first_poll {
+        std::task::Poll::Ready(deleted) => Some(deleted),
+        std::task::Poll::Pending => {
+            tokio::time::timeout(std::time::Duration::from_secs(1), deleting.as_mut())
                 .await
-                .map_err(|error| error.to_string())
-        })
-    };
-    let at_its_wait = tokio::time::timeout(std::time::Duration::from_secs(30), purge_waiting)
-        .await
-        .is_ok_and(|signal| signal.is_ok());
-    assert!(
-        at_its_wait,
-        "premise: the delete is about to wait for the checkpoint"
-    );
-    // The delete either tells its source meanwhile or waits.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !advancer.acknowledged().contains(&later) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                .ok()
         }
-    })
-    .await;
+    };
+    let waited = early.is_none();
     release.notify_one();
-    let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        (checkpointing.await.ok(), deleting.await.ok())
-    })
-    .await;
+    let deleted = match early {
+        Some(deleted) => Some(deleted),
+        None => tokio::time::timeout(std::time::Duration::from_secs(30), deleting)
+            .await
+            .ok(),
+    }
+    .map(|deleted| deleted.map_err(|error| error.to_string()));
+    drop(write);
+    let checkpointed = tokio::time::timeout(std::time::Duration::from_secs(30), checkpointing)
+        .await
+        .ok()
+        .and_then(std::result::Result::ok);
     *provider.test_mem_tier_step_hook.lock() = None;
     assert_eq!(
-        finished,
-        Ok((Some(Ok(100)), Some(Ok(100)))),
-        "premise: the checkpoint flushed the first rows and the delete discarded the later ones"
+        (waiting_at_the_lock, waited, checkpointed, deleted),
+        (true, true, Some(Ok(100)), Some(Ok(100))),
+        "the delete waits for the checkpoint at its lock; the checkpoint flushed the first rows and the delete discarded the later ones"
     );
     assert_eq!(
         (advancer.acknowledged(), advancer.saved().await),
@@ -4741,20 +4773,18 @@ async fn assert_a_delete_of_every_row_waits_for_a_checkpoint_in_flight(
     // CDC rows wait in the in-memory tier only while a source callback is installed.
     provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
     write_into_the_mem_tier(provider, 0..100).await;
-    // Signalled where the checkpoint is held, committed and unpublished, and as
-    // the delete is about to wait for it.
+    // Signalled where the checkpoint is held, committed and unpublished; the
+    // flag is set as the delete is about to wait for it.
     let (staged, staging) = tokio::sync::oneshot::channel::<()>();
     let staged = Arc::new(std::sync::Mutex::new(Some(staged)));
-    let (purging, purge_waiting) = tokio::sync::oneshot::channel::<()>();
-    let purging = Arc::new(std::sync::Mutex::new(Some(purging)));
+    let at_purge_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     {
         let release = Arc::clone(&release);
+        let at_purge_wait = Arc::clone(&at_purge_wait);
         *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
-            if step == "PurgeWait"
-                && let Some(signal) = purging.lock().expect("the purge signal").take()
-            {
-                let _ = signal.send(());
+            if step == "PurgeWait" {
+                at_purge_wait.store(true, Ordering::Release);
             }
             let at_stage = (step == "CkStage")
                 .then(|| staged.lock().expect("the stage signal").take())
@@ -4784,23 +4814,14 @@ async fn assert_a_delete_of_every_row_waits_for_a_checkpoint_in_flight(
         checkpoint_held,
         "premise: the checkpoint committed the rows it captured and has not published them"
     );
-    let deleting = {
-        let provider = provider.clone_for_write();
-        tokio::spawn(async move {
-            let _write = provider.write_lock_arc().lock_owned().await;
-            provider
-                .purge_mem_tier_all()
-                .await
-                .map_err(|error| error.to_string())
-        })
-    };
-    let at_its_wait = tokio::time::timeout(std::time::Duration::from_secs(30), purge_waiting)
-        .await
-        .is_ok_and(|signal| signal.is_ok());
-    assert!(
-        at_its_wait,
-        "premise: the delete is about to wait for the checkpoint"
-    );
+    // The delete runs in this task under `write_lock`, as the delete sinks run
+    // it, so the test sees where it stands: polled once, it has passed its
+    // `PurgeWait` step and waits for the checkpoint's lock.
+    let mut write = Some(provider.write_lock_arc().lock_owned().await);
+    let mut deleting = Box::pin(provider.purge_mem_tier_all());
+    let first_poll = futures::poll!(deleting.as_mut());
+    let waiting_at_the_lock = first_poll.is_pending() && at_purge_wait.load(Ordering::Acquire);
+    // Later rows, written once the delete releases `write_lock`.
     let writing = {
         let provider = provider.clone_for_write();
         tokio::spawn(async move {
@@ -4814,33 +4835,56 @@ async fn assert_a_delete_of_every_row_waits_for_a_checkpoint_in_flight(
             Ok::<bool, String>(in_the_tier)
         })
     };
-    // A delete that does not wait returns at once, and the later rows reach the
-    // tier before the checkpoint clears it.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !writing.is_finished() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let early = match first_poll {
+        std::task::Poll::Ready(deleted) => Some(deleted),
+        std::task::Poll::Pending => {
+            tokio::time::timeout(std::time::Duration::from_secs(1), deleting.as_mut())
+                .await
+                .ok()
         }
-    })
-    .await;
+    };
+    let waited = early.is_none();
+    if !waited {
+        // A delete that does not wait for the checkpoint returns at once, and
+        // the later rows reach the tier before the checkpoint clears it.
+        drop(write.take());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !writing.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
     release.notify_one();
+    let deleted = match early {
+        Some(deleted) => Some(deleted),
+        None => tokio::time::timeout(std::time::Duration::from_secs(30), deleting)
+            .await
+            .ok(),
+    }
+    .map(|deleted| deleted.map_err(|error| error.to_string()));
+    drop(write.take());
     let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        (
-            checkpointing.await.ok(),
-            deleting.await.ok(),
-            writing.await.ok(),
-        )
+        (checkpointing.await.ok(), writing.await.ok())
     })
     .await;
     *provider.test_mem_tier_step_hook.lock() = None;
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = (0..150).collect();
     assert_eq!(
-        (finished, ids_served(provider).await),
         (
-            Ok((Some(Ok(100)), Some(Ok(0)), Some(Ok(true)))),
+            (waiting_at_the_lock, waited),
+            finished,
+            deleted,
+            ids_served(provider).await
+        ),
+        (
+            (true, true),
+            Ok((Some(Ok(100)), Some(Ok(true)))),
+            Some(Ok(0)),
             Ok(expected.clone())
         ),
-        "the checkpoint flushed the first rows, the delete after it found none left in the tier, and the checkpoint's rows and the later rows are served"
+        "the delete waits for the checkpoint at its lock; the checkpoint flushed the first rows, the delete after it found none left in the tier, and the checkpoint's rows and the later rows are served"
     );
     let drained = provider
         .checkpoint_mem_tier()
@@ -4898,20 +4942,18 @@ async fn a_delete_of_every_row_cancelled_while_it_waits_for_a_checkpoint_changes
     let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
     provider.install_slot_advancer(Arc::clone(&advancer) as _);
     let first = write_into_the_mem_tier(&provider, 0..100).await;
-    // Signalled where the checkpoint is held, committed and unpublished, and as
-    // the delete is about to wait for it.
+    // Signalled where the checkpoint is held, committed and unpublished; the
+    // flag is set as the delete is about to wait for it.
     let (staged, staging) = tokio::sync::oneshot::channel::<()>();
     let staged = Arc::new(std::sync::Mutex::new(Some(staged)));
-    let (purging, purge_waiting) = tokio::sync::oneshot::channel::<()>();
-    let purging = Arc::new(std::sync::Mutex::new(Some(purging)));
+    let at_purge_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     {
         let release = Arc::clone(&release);
+        let at_purge_wait = Arc::clone(&at_purge_wait);
         *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
-            if step == "PurgeWait"
-                && let Some(signal) = purging.lock().expect("the purge signal").take()
-            {
-                let _ = signal.send(());
+            if step == "PurgeWait" {
+                at_purge_wait.store(true, Ordering::Release);
             }
             let at_stage = (step == "CkStage")
                 .then(|| staged.lock().expect("the stage signal").take())
@@ -4956,32 +4998,27 @@ async fn a_delete_of_every_row_cancelled_while_it_waits_for_a_checkpoint_changes
     })
     .await
     .expect("premise: a write lands while the checkpoint is held");
-    let deleting = {
-        let provider = provider.clone_for_write();
-        tokio::spawn(async move {
-            let _write = provider.write_lock_arc().lock_owned().await;
-            provider
-                .purge_mem_tier_all()
+    // The delete runs in this task under `write_lock`, as the delete sinks run
+    // it, so the test sees where it stands: polled once, it has passed its
+    // `PurgeWait` step and waits for the checkpoint's lock, and dropping it
+    // there cancels it.
+    let write = provider.write_lock_arc().lock_owned().await;
+    let mut deleting = Box::pin(provider.purge_mem_tier_all());
+    let first_poll = futures::poll!(deleting.as_mut());
+    let waiting_at_the_lock = first_poll.is_pending() && at_purge_wait.load(Ordering::Acquire);
+    // A delete that discards before it waits has emptied the tier at the first
+    // poll or within the second it is driven after, and one that does not wait
+    // finishes.
+    let cancelled_while_waiting = match first_poll {
+        std::task::Poll::Ready(_) => false,
+        std::task::Poll::Pending => {
+            tokio::time::timeout(std::time::Duration::from_secs(1), deleting.as_mut())
                 .await
-                .map_err(|error| error.to_string())
-        })
-    };
-    let at_its_wait = tokio::time::timeout(std::time::Duration::from_secs(30), purge_waiting)
-        .await
-        .is_ok_and(|signal| signal.is_ok());
-    assert!(
-        at_its_wait,
-        "premise: the delete is about to wait for the checkpoint"
-    );
-    // A delete that discards before it waits empties the tier meanwhile.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !provider.mem_tier.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                .is_err()
         }
-    })
-    .await;
-    deleting.abort();
-    let cancelled = deleting.await;
+    };
+    drop(deleting);
+    drop(write);
     release.notify_one();
     let checkpointed = tokio::time::timeout(std::time::Duration::from_secs(30), checkpointing)
         .await
@@ -4989,14 +5026,9 @@ async fn a_delete_of_every_row_cancelled_while_it_waits_for_a_checkpoint_changes
         .and_then(std::result::Result::ok);
     *provider.test_mem_tier_step_hook.lock() = None;
     assert_eq!(
-        (
-            cancelled
-                .as_ref()
-                .is_err_and(tokio::task::JoinError::is_cancelled),
-            checkpointed
-        ),
-        (true, Some(Ok(100))),
-        "premise: the delete was cancelled, and the checkpoint flushed the first rows"
+        checkpointed,
+        Some(Ok(100)),
+        "premise: the checkpoint flushed the first rows"
     );
     let drained = provider
         .checkpoint_mem_tier()
@@ -5006,12 +5038,18 @@ async fn a_delete_of_every_row_cancelled_while_it_waits_for_a_checkpoint_changes
     let expected: Vec<i64> = (0..200).collect();
     assert_eq!(
         (
+            (waiting_at_the_lock, cancelled_while_waiting),
             drained,
             ids_served(&provider).await,
             advancer.acknowledged()
         ),
-        (Ok(100), Ok(expected.clone()), vec![first, later]),
-        "the cancelled delete discarded nothing: the next checkpoint makes the later rows durable and records their position"
+        (
+            (true, true),
+            Ok(100),
+            Ok(expected.clone()),
+            vec![first, later]
+        ),
+        "the delete is cancelled while it waits for the checkpoint at its lock, having discarded nothing: the next checkpoint makes the later rows durable and records their position"
     );
     assert_eq!(
         (
@@ -5020,6 +5058,148 @@ async fn a_delete_of_every_row_cancelled_while_it_waits_for_a_checkpoint_changes
         ),
         (expected, Some(later)),
         "every row, and the later position, after a reopen"
+    );
+}
+
+/// A SQL delete of every row, through the deletion sink the runtime builds for
+/// it, while a checkpoint has committed the rows it captured and not yet
+/// published them, then rows written once the delete returns. The delete waits
+/// for the checkpoint under `write_lock` and makes the tier durable, so its purge
+/// of the tier finds it empty and does not wait; it removes the checkpoint's rows
+/// from the durable tier and reports their count, and the later rows are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sql_delete_of_every_row_during_a_checkpoint_removes_its_rows_and_keeps_later_ones() {
+    const NAME: &str = "sql_delete_of_every_row_during_a_checkpoint";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    // CDC rows wait in the in-memory tier only while a source callback is installed.
+    provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+    write_into_the_mem_tier(&provider, 0..100).await;
+    let (staged, staging) = tokio::sync::oneshot::channel::<()>();
+    let staged = Arc::new(std::sync::Mutex::new(Some(staged)));
+    let release = Arc::new(tokio::sync::Notify::new());
+    // Set if the delete's purge of the tier gets as far as waiting for the
+    // checkpoint's lock, which it does only with rows still in the tier.
+    let at_purge_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let release = Arc::clone(&release);
+        let at_purge_wait = Arc::clone(&at_purge_wait);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            if step == "PurgeWait" {
+                at_purge_wait.store(true, Ordering::Release);
+            }
+            let at_stage = (step == "CkStage")
+                .then(|| staged.lock().expect("the stage signal").take())
+                .flatten();
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if let Some(signal) = at_stage {
+                    let _ = signal.send(());
+                    release.notified().await;
+                }
+            })
+        }));
+    }
+    let checkpointing = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            provider
+                .checkpoint_mem_tier()
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let checkpoint_held = tokio::time::timeout(std::time::Duration::from_secs(30), staging)
+        .await
+        .is_ok_and(|signal| signal.is_ok());
+    assert!(
+        checkpoint_held,
+        "premise: the checkpoint committed the rows it captured and has not published them"
+    );
+    let deleting = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .delete_from(&ctx.state(), vec![datafusion_expr::lit(true)])
+                .await
+                .map_err(|error| error.to_string())?;
+            let batches = collect(plan, ctx.task_ctx())
+                .await
+                .map_err(|error| error.to_string())?;
+            let counts: Vec<u64> = batches
+                .iter()
+                .filter_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::UInt64Array>()
+                })
+                .flat_map(|counts| counts.iter().flatten())
+                .collect();
+            Ok::<Vec<u64>, String>(counts)
+        })
+    };
+    // The delete takes `write_lock` before it waits for the checkpoint; nothing
+    // else here holds it.
+    let delete_holds_the_lock = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while provider.write_lock_arc().try_lock().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        delete_holds_the_lock && !deleting.is_finished(),
+        "premise: the delete holds `write_lock` and waits for the checkpoint"
+    );
+    let writing = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            let ctx = SessionContext::new();
+            let write = provider
+                .write_cdc_append_stream(single_batch_stream(rows(100..150)), &ctx.task_ctx())
+                .await
+                .map_err(|error| error.to_string())?;
+            let in_the_tier = write.in_memory_epoch().is_some();
+            write.finish().await.map_err(|error| error.to_string())?;
+            Ok::<bool, String>(in_the_tier)
+        })
+    };
+    release.notify_one();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        (
+            checkpointing.await.ok(),
+            deleting.await.ok(),
+            writing.await.ok(),
+        )
+    })
+    .await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (100..150).collect();
+    assert_eq!(
+        (
+            finished,
+            at_purge_wait.load(Ordering::Acquire),
+            ids_served(&provider).await
+        ),
+        (
+            Ok((Some(Ok(100)), Some(Ok(vec![100])), Some(Ok(true)))),
+            false,
+            Ok(expected.clone())
+        ),
+        "the checkpoint flushed the first rows, the delete made the tier durable under its own hold and so found it empty when it purged, removed the checkpoint's rows and counted them, and the later rows are served"
+    );
+    let drained = provider
+        .checkpoint_mem_tier()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(drained, Ok(50), "the later rows are still in the tier");
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "only the later rows after a reopen"
     );
 }
 

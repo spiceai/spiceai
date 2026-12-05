@@ -611,6 +611,89 @@ async fn with_the_flag_off_a_new_metadata_directory_loads_from_the_source_into_s
     assert_eq!(row_count(&table).await, 500, "it loads from its source");
 }
 
+/// What a flag-off start of `source` on `accelerator` does with a dataset only the
+/// object-native metastore holds: `starts`, `refused` as a move between
+/// metastores, or the error it fails with.
+async fn flag_off_start(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> String {
+    match accelerator.init(source).await {
+        Ok(_) => "starts".to_string(),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains(&format!(
+                "Dataset '{}' is accelerated in the object-native Cayenne metastore",
+                source.name()
+            )) {
+                "refused".to_string()
+            } else {
+                format!("fails: {message}")
+            }
+        }
+    }
+}
+
+/// With the flag disabled, an instance that opened the object-native metastore to
+/// start a dataset whose metadata directory has used it asks that metastore about
+/// every dataset it starts after. A dataset with a new metadata directory that only
+/// the object-native metastore holds is loaded into `SQLite` when the instance
+/// starts it first, and refused when the instance starts it after such a dataset.
+#[tokio::test]
+async fn with_the_flag_off_a_new_metadata_directory_is_refused_after_a_dataset_that_used_the_object_native_metastore()
+ {
+    let base = tempfile::tempdir().expect("temp dir");
+    let (used, fresh) = ("flag_off_used_directory", "flag_off_new_directory");
+    {
+        let accelerator = Arc::new(CayenneAccelerator::new());
+        for name in [used, fresh] {
+            let flag_on = dataset(base.path(), name, "enabled", Mode::File);
+            let (accelerator, table) = start_with(Arc::clone(&accelerator), &flag_on).await;
+            load(&accelerator, &flag_on, &table, 0..1_000).await;
+        }
+    }
+    let used_directory = dataset(base.path(), used, "disabled", Mode::File);
+
+    // The dataset with a new metadata directory first, then the one whose
+    // directory has used the object-native metastore.
+    let first_host = tempfile::tempdir().expect("temp dir");
+    let fresh_first = dataset_on(
+        base.path(),
+        first_host.path(),
+        fresh,
+        "disabled",
+        Mode::File,
+    );
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let fresh_started_first = flag_off_start(&accelerator, &fresh_first).await;
+    let used_started_after = flag_off_start(&accelerator, &used_directory).await;
+    drop(accelerator);
+
+    // The other order, on a new instance with another new metadata directory.
+    let second_host = tempfile::tempdir().expect("temp dir");
+    let fresh_after = dataset_on(
+        base.path(),
+        second_host.path(),
+        fresh,
+        "disabled",
+        Mode::File,
+    );
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let used_started_first = flag_off_start(&accelerator, &used_directory).await;
+    let fresh_started_after = flag_off_start(&accelerator, &fresh_after).await;
+
+    assert_eq!(
+        (
+            fresh_started_first.as_str(),
+            used_started_after.as_str(),
+            used_started_first.as_str(),
+            fresh_started_after.as_str()
+        ),
+        ("starts", "refused", "refused", "refused"),
+        "started first, the dataset with a new metadata directory starts; started after the dataset whose directory has used the object-native metastore, it is refused, as that dataset is in either order"
+    );
+}
+
 /// The other direction of the `cayenne-vnext` sequence: created in the object-native
 /// metastore with the flag on, explicitly recreated on `SQLite` with the flag off,
 /// then moved back by a `file_create` start with the flag on. A flag change alone is

@@ -4111,6 +4111,10 @@ pub struct CayenneTableProvider {
     /// pass runs is re-evaluated once it ends
     /// (see [`coalesced_task_state_after_signal`]).
     post_write_compaction_state: Arc<AtomicU8>,
+    /// Set by a protected-snapshot pass that declined because a writer held
+    /// `write_lock` (on a table whose rewrites exclude writers), so the
+    /// write-driven compaction task asks again once that writer is done.
+    compaction_declined_for_writer: Arc<AtomicBool>,
     /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
     /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
     /// sweeps, inline and mem-tier checkpoints, cold-tier promotion and GC.
@@ -5754,6 +5758,11 @@ static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// huge batch. A pass that fills the cap is repeated within the same sweep, so a
 /// backlog larger than one batch still drains without a further signal.
 const ORPHAN_DV_SWEEP_MAX_BATCH: usize = 4096;
+
+/// How many times the write-driven compaction task waits for a writer and asks
+/// again after a pass declined because that writer held `write_lock`, before it
+/// leaves the pass to the next write or the background compactor.
+const COMPACTION_RETRIES_AFTER_A_WRITER: usize = 3;
 
 /// State of a coalesced background task — the orphaned-DV sweep
 /// (`orphan_dv_sweep_state`) and the post-write compaction pass
@@ -13821,6 +13830,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
+            compaction_declined_for_writer: Arc::new(AtomicBool::new(false)),
             maintenance_closed: Arc::new(AtomicBool::new(false)),
             orphan_dv_sweep_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             file_deletion_fence: Arc::new(tokio::sync::RwLock::new(())),
@@ -16460,6 +16470,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
+            compaction_declined_for_writer: Arc::clone(&self.compaction_declined_for_writer),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
             orphan_dv_sweep_state: Arc::clone(&self.orphan_dv_sweep_state),
             file_deletion_fence: Arc::clone(&self.file_deletion_fence),
@@ -26566,8 +26577,12 @@ impl CayenneTableProvider {
 
             tokio::task::yield_now().await;
             let mut due = true;
+            let mut retries_after_a_writer = 0;
             loop {
                 if due {
+                    table
+                        .compaction_declined_for_writer
+                        .store(false, Ordering::Release);
                     match super::compaction::CompactionRunner::run_compaction_trigger(&table).await
                     {
                         Ok(true) => {
@@ -26583,6 +26598,25 @@ impl CayenneTableProvider {
                                 "Post-write compaction trigger failed: {e}"
                             );
                         }
+                    }
+                    // A pass that excludes writers declines while one holds
+                    // `write_lock`, and the request that started it is lost
+                    // unless a later write asks again: wait for that writer to
+                    // finish and ask again, a bounded number of times. A table
+                    // that writes without pause asks again with each write, and
+                    // the background compactor runs whatever is still due.
+                    if table
+                        .compaction_declined_for_writer
+                        .swap(false, Ordering::AcqRel)
+                        && retries_after_a_writer < COMPACTION_RETRIES_AFTER_A_WRITER
+                        && !table.is_maintenance_closed()
+                    {
+                        retries_after_a_writer += 1;
+                        #[cfg(test)]
+                        table.test_mem_tier_step("CompactionWaitsForWriter").await;
+                        drop(table.write_lock_arc().lock_owned().await);
+                        due = table.post_write_compaction_due();
+                        continue;
                     }
                 }
                 if episode.try_finish() {
@@ -28099,20 +28133,11 @@ impl CayenneTableProvider {
             tokio::task::yield_now().await;
             let result = async {
                 let _write_guard = table.write_lock.lock().await;
-                let flushed = table
+                table
                     .checkpoint_inlined_data_if_memtable_pressure_exceeded()
-                    .await;
-                #[cfg(test)]
-                table.test_mem_tier_step("AutoFlushRelease").await;
-                flushed
+                    .await
             }
             .await;
-            // The flush scheduled the compaction pass it made due while it held
-            // `write_lock`, and a pass that excludes writers (a table with a
-            // primary key on position deletes) declines rather than wait for it.
-            // Asked again once the lock is released, the scheduler starts a pass
-            // if one is still due.
-            table.schedule_post_write_compaction();
 
             let failed = if let Err(e) = result {
                 tracing::warn!(
@@ -33437,6 +33462,8 @@ impl CayenneTableProvider {
                         "Skipping protected-snapshot subset compaction: writer active on position-delete table",
                     );
                 }
+                self.compaction_declined_for_writer
+                    .store(true, Ordering::Release);
                 return Ok(false);
             }
         } else {
@@ -45106,6 +45133,14 @@ impl CayenneTableProvider {
     /// The caller MUST hold `write_lock` (as the delete sinks do), so no
     /// concurrent CDC apply mutates the tier between the capture and the clear,
     /// and must not hold `mem_checkpoint_lock`, which this takes after it.
+    ///
+    /// A caller that commits a durable change before it calls this must first
+    /// checkpoint the tier under the same `write_lock` hold, as
+    /// `InlineAwareDeletionSink` does through
+    /// [`Self::checkpoint_mem_tier_for_delete`]. This then finds the tier empty
+    /// and returns without waiting, so no cancellation separates the durable
+    /// change from this discard. On a memory-resident table that checkpoint
+    /// leaves the tier in place, and the tier is the table's permanent store.
     pub(crate) async fn purge_mem_tier_all(&self) -> Result<u64> {
         if self.mem_tier.is_empty() {
             return Ok(0);
@@ -46458,7 +46493,9 @@ impl CayenneTableProvider {
         };
         // A flush can make a pass due that no later write would schedule: its
         // files count toward the small-file trigger, and a keyed fold adds a
-        // protected snapshot. The scheduler starts one only when it is due.
+        // protected snapshot. The scheduler starts one only when it is due, and
+        // a pass that declines because the caller still holds `write_lock`
+        // asks again once it is released.
         self.schedule_post_write_compaction();
 
         // Persist table stats from the checkpoint write (best-effort; logs on
