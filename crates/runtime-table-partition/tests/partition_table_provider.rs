@@ -217,6 +217,14 @@ impl TestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for TestPartitionCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -1820,6 +1828,14 @@ impl DeletableTestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for DeletableTestPartitionCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -2155,6 +2171,14 @@ impl NonDeletablePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for NonDeletablePartitionCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,

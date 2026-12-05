@@ -1,0 +1,126 @@
+name: cayenne-update-partition-column
+duration: 16s
+description: >
+  Partitioned Cayenne refuses SQL UPDATEs that change partition columns, with
+  or without a primary key (the object-native metastore does not take
+  `partition_by` yet). Unpartitioned tables, on either metastore,
+  apply the updates. Every keyed variant refuses an UPDATE that gives a row a
+  key another row keeps, in another partition when partitioned. Refused
+  statements leave all rows unchanged.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  key: [primary-key, none]
+
+variants:
+  plain: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id } } } }
+  object-native-plain:
+    when: { key: primary-key }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { primary_key: id } } }
+  partitioned: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } } }
+  plain-keyless: { when: { key: none }, datasets: {} }
+  partitioned-keyless: { when: { key: none }, datasets: { ev: { acceleration: { partition_by: [region] } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-update-partition-column
+  datasets:
+    - from: postgres:public.src
+      name: ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+
+defaults:
+  expect: { oracle: src }
+  # Partitioned variants refuse the moves the plain ones apply.
+  compare-variants: false
+  single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE src (id bigint, region text NOT NULL, v bigint);
+        INSERT INTO src VALUES (1, 'us', 10), (2, 'us', 20), (3, 'eu', 30), (4, 'eu', 40), (5, 'asia', 50);
+        CREATE TABLE model AS SELECT * FROM src;
+  - start: {}
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+
+  # SQL primary keys cannot collide with a row in any other partition.
+  # The unchanged PostgreSQL model is the independent row oracle.
+  - spice-exec: "UPDATE ev SET id = 3 WHERE id = 1"
+    only: [plain, object-native-plain, partitioned]
+    expect-error: "Failed to update dataset 'ev': the new 'id' of 1 row matches a key already stored, so nothing was changed."
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+
+  # One row to a partition that exists, then rows to one that does not yet.
+  - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+    only: [plain, object-native-plain, plain-keyless]
+  - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+    except: [plain, object-native-plain, plain-keyless]
+    expect-error: "Failed to update dataset 'ev': an UPDATE cannot change partition column 'region'"
+  - source-exec: { src: "UPDATE model SET region = 'eu' WHERE id = 1" }
+    only: [plain, object-native-plain, plain-keyless]
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+  - query: SELECT id, v FROM ev WHERE region = 'us'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'us'
+  - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+    only: [plain, object-native-plain, plain-keyless]
+  - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+    except: [plain, object-native-plain, plain-keyless]
+    expect-error: "Failed to update dataset 'ev': an UPDATE cannot change partition column 'region'"
+  - source-exec: { src: "UPDATE model SET region = 'sa', v = v + 1 WHERE region = 'eu'" }
+    only: [plain, object-native-plain, plain-keyless]
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT id, v FROM ev WHERE region = 'sa'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+    only: [plain, object-native-plain, plain-keyless]
+  - query: SELECT id, v FROM ev WHERE region = 'sa'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+    except: [plain, object-native-plain, plain-keyless]
+    expect-empty: true
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    only: [plain, object-native-plain, plain-keyless]
+    expect-empty: true
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    except: [plain, object-native-plain, plain-keyless]
+  - query: SELECT region, count(*) AS n FROM ev GROUP BY region
+    oracle-sql: SELECT region, count(*) AS n FROM model GROUP BY region
+
+  # Updating an ordinary column still works on every variant.
+  - spice-exec: "UPDATE ev SET v = v + 1 WHERE id = 5"
+  - source-exec: { src: "UPDATE model SET v = v + 1 WHERE id = 5" }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+
+  # Every row takes a new key, several of them a key another row (in another
+  # partition when partitioned) gives up in the same statement.
+  - spice-exec: "UPDATE ev SET id = id + 1"
+    when: { key: primary-key }
+  - source-exec: { src: "UPDATE model SET id = id + 1" }
+    when: { key: primary-key }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+    when: { key: primary-key }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+    when: { key: primary-key }

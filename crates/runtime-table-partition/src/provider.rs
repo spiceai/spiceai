@@ -560,17 +560,30 @@ impl TableProvider for PartitionTableProvider {
             })?
             .clone();
 
-        let partitions = self.partitions.read().await;
-        let partition_list: Vec<_> = partitions.values().cloned().collect();
-        drop(partitions);
+        // Each partition rewrites its rows in place, so a row whose partition
+        // column changes would stay in the partition of its old value.
+        if let Some(column) =
+            crate::update::changed_partition_column(&self.partition_by, &assignments)
+        {
+            return Err(DataFusionError::Execution(
+                crate::update::partition_column_update_message(
+                    self.creator.dataset_name(),
+                    &column,
+                ),
+            ));
+        }
 
-        let update_sink = Arc::new(PartitionedUpdateSink::new(
-            partition_list,
+        let update_sink = Arc::new(PartitionedUpdateSink {
+            assigns_key: crate::update::assigns_key(self.creator.primary_key(), &assignments),
+            creator: Arc::clone(&self.creator),
+            schema: Arc::clone(&self.schema),
+            write_coordinator: Arc::clone(&self.write_coordinator),
+            partitions: Arc::clone(&self.partitions),
             assignments,
             filters,
-            state.task_ctx(),
+            task_ctx: state.task_ctx(),
             session_state,
-        ));
+        });
 
         Ok(Arc::new(DeletionExec::new(update_sink)))
     }
@@ -682,29 +695,23 @@ impl DeletionSink for PartitionedDeletionSink {
 
 /// An update sink that applies update operations to all partitions in a partitioned table.
 struct PartitionedUpdateSink {
-    partitions: Vec<Partition>,
+    /// Whether the statement assigns a primary-key column, so its new keys are
+    /// checked across partitions.
+    assigns_key: bool,
+    creator: Arc<dyn PartitionCreator>,
+    schema: SchemaRef,
+    /// The table's write coordinator. A statement that assigns a key holds it
+    /// from reading the partitions, through the cross-partition key check,
+    /// until every partition has written, so no other multi-partition write
+    /// (one that creates a partition among them) lands in between.
+    write_coordinator: Arc<tokio::sync::Mutex<()>>,
+    /// The table's partitions, read when the statement runs rather than when
+    /// it is planned, so a partition created in between is updated and checked.
+    partitions: Arc<RwLock<HashMap<CompositePartitionKey, Partition>>>,
     assignments: Vec<(String, Expr)>,
     filters: Vec<Expr>,
     task_ctx: Arc<TaskContext>,
     session_state: SessionState,
-}
-
-impl PartitionedUpdateSink {
-    fn new(
-        partitions: Vec<Partition>,
-        assignments: Vec<(String, Expr)>,
-        filters: Vec<Expr>,
-        task_ctx: Arc<TaskContext>,
-        session_state: SessionState,
-    ) -> Self {
-        Self {
-            partitions,
-            assignments,
-            filters,
-            task_ctx,
-            session_state,
-        }
-    }
 }
 
 #[async_trait]
@@ -713,8 +720,28 @@ impl DeletionSink for PartitionedUpdateSink {
         &self,
         _context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let mut plans = Vec::with_capacity(self.partitions.len());
-        for partition in &self.partitions {
+        let coordinator = if self.assigns_key {
+            Some(Arc::clone(&self.write_coordinator).lock_owned().await)
+        } else {
+            None
+        };
+        let partitions: Vec<Partition> = self.partitions.read().await.values().cloned().collect();
+        // One partition's own check sees every row of the table.
+        if coordinator.is_some() && partitions.len() > 1 {
+            crate::update::CrossPartitionKeyCheck {
+                dataset: self.creator.dataset_name(),
+                primary_key: self.creator.primary_key(),
+                schema: &self.schema,
+                partitions: &partitions,
+                assignments: &self.assignments,
+                filters: &self.filters,
+                state: &self.session_state,
+            }
+            .validate(Arc::clone(&self.task_ctx))
+            .await?;
+        }
+        let mut plans = Vec::with_capacity(partitions.len());
+        for partition in &partitions {
             plans.push(
                 partition
                     .table_provider
@@ -752,6 +779,8 @@ impl DeletionSink for PartitionedUpdateSink {
             }
         }
 
+        // Held until every partition has written.
+        drop(coordinator);
         Ok(total_updated)
     }
 }
@@ -1035,6 +1064,14 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MockCreator {
+        fn dataset_name(&self) -> &'static str {
+            "test"
+        }
+
+        fn primary_key(&self) -> &[String] {
+            &[]
+        }
+
         async fn create_partition(
             &self,
             _partition_values: Vec<ScalarValue>,
