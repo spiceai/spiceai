@@ -149,18 +149,9 @@ pub fn ipc_stream(payload: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
 
     let mut frames = Vec::with_capacity(frame_count);
     let mut chunks_total = 0_usize;
-    for entry in table.chunks_exact(FRAME_ENTRY_BYTES) {
-        let (frame_len, chunk_len) = entry.split_at(4);
-        let frame_len = u32::from_le_bytes(
-            frame_len
-                .try_into()
-                .map_err(|_| corrupt("its frame table is truncated"))?,
-        );
-        let chunk_len = u32::from_le_bytes(
-            chunk_len
-                .try_into()
-                .map_err(|_| corrupt("its frame table is truncated"))?,
-        );
+    for &[f0, f1, f2, f3, c0, c1, c2, c3] in table.as_chunks::<FRAME_ENTRY_BYTES>().0 {
+        let frame_len = u32::from_le_bytes([f0, f1, f2, f3]);
+        let chunk_len = u32::from_le_bytes([c0, c1, c2, c3]);
         let frame_len = usize::try_from(frame_len)
             .map_err(|_| corrupt("a frame length does not fit in memory"))?;
         let chunk_len = usize::try_from(chunk_len)
@@ -313,7 +304,7 @@ mod tests {
         let mut wrong_len = stored.clone();
         wrong_len[4..12].copy_from_slice(&1_u64.to_le_bytes());
         assert!(message(&wrong_len).contains("do not add up to its stream length"));
-        let mut garbled = stored.clone();
+        let mut garbled = stored;
         garbled[frames_start..frames_start + 8].copy_from_slice(&[0xAB; 8]);
         assert!(message(&garbled).contains("a frame does not decompress"));
         // A frame table entry recording a shorter chunk than the frame holds.
