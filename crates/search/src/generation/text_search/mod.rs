@@ -134,6 +134,14 @@ pub enum Error {
     NoPrimaryKey,
 
     #[snafu(display(
+        "Full text search removes a deleted row's document by its `row_id` column(s) {}, which the change stream's keys do not include. \
+        Set `row_id` to the dataset's primary key. \
+        See: https://spiceai.org/docs/features/search/full-text",
+        columns.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
+    ))]
+    DeleteKeyMissing { columns: Vec<String> },
+
+    #[snafu(display(
         "Primary key column '{column}' used in search index has unsupported data type: '{data_type}'",
     ))]
     PrimaryKeyInvalidType {
