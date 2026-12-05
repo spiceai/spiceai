@@ -487,7 +487,7 @@ impl CachedObjectStore {
         {
             Ok(served) => served,
             Err(ReadError::Store(e)) => return Err(e),
-            Err(ReadError::SizeChanged | ReadError::Changed) => {
+            Err(ReadError::Changed) => {
                 self.forget_object(location).await;
                 return self.pass(location, options).await;
             }
@@ -576,7 +576,7 @@ impl CachedObjectStore {
         let served = match read {
             Ok(served) => served,
             Err(ReadError::Store(e)) => return Err(e),
-            Err(ReadError::SizeChanged | ReadError::Changed) => {
+            Err(ReadError::Changed) => {
                 self.forget_object(location).await;
                 return self.pass_ranges(location, ranges).await;
             }
@@ -743,7 +743,7 @@ impl StreamedRead {
         } else {
             self.cache.read_uncached(&ctx, range).await
         };
-        if matches!(read, Err(ReadError::SizeChanged | ReadError::Changed)) {
+        if matches!(read, Err(ReadError::Changed)) {
             // The store holds another version: what the cache holds of the
             // object is evicted, as `CachedObjectStore::forget_object` does.
             let hold = self.cache.hold(&self.ns);
@@ -811,7 +811,7 @@ impl Remaining {
             .map(move |read| match read {
                 Ok(served) => Ok(served.parts),
                 Err(ReadError::Store(e)) => Err(e),
-                Err(ReadError::SizeChanged | ReadError::Changed) => Err(changed_error(&path)),
+                Err(ReadError::Changed) => Err(changed_error(&path)),
             })
             .map_ok(|parts| stream::iter(parts.into_iter().map(Ok)))
             .try_flatten()

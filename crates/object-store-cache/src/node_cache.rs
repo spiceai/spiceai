@@ -110,7 +110,7 @@ use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -522,12 +522,10 @@ pub(crate) struct Namespace {
     /// Objects admitted by fenced uploads, at most [`MAX_SIZES`], the least
     /// recently used dropped first; removed by every eviction of the path.
     uploads: Mutex<Lru<Arc<str>, Uploaded>>,
-    /// Set when an eviction could not be made durable: the namespace's reads
-    /// go to the store and nothing of it is written, until the cache is
-    /// opened again.
-    disabled: AtomicBool,
-    /// The message of the error that turned the namespace off.
-    disabled_cause: Mutex<Option<String>>,
+    /// The message of the error that turned the namespace off, set when an
+    /// eviction could not be made durable: the namespace's reads go to the
+    /// store and nothing of it is written, until the cache is opened again.
+    disabled: OnceLock<String>,
 }
 
 impl Namespace {
@@ -536,13 +534,12 @@ impl Namespace {
             name,
             sizes: Mutex::new(Sizes::default()),
             uploads: Mutex::new(Lru::new(MAX_SIZES)),
-            disabled: AtomicBool::new(false),
-            disabled_cause: Mutex::new(None),
+            disabled: OnceLock::new(),
         }
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::SeqCst)
+        self.disabled.get().is_some()
     }
 
     /// The store's answer to a HEAD of `path`, when the object was admitted
@@ -946,17 +943,16 @@ struct WriteJob {
     cause: WriteCause,
     _slot: SlotGuard,
     _pending: Pending,
-    /// An uploaded block's share of the upload permits.
-    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Where an entry write's bytes came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum WriteCause {
     /// A read's fetch from the store.
     Fetch,
-    /// An upload through the wrapper.
-    Upload,
+    /// An upload through the wrapper, with the block's share of the upload
+    /// permits.
+    Upload { _permit: OwnedSemaphorePermit },
 }
 
 /// Why a cached read did not produce bytes.
@@ -964,12 +960,10 @@ enum WriteCause {
 pub(crate) enum ReadError {
     /// The object store's own error, returned to the caller as is.
     Store(object_store::Error),
-    /// The store returned another size than the one the blocks are keyed by:
-    /// the caller reads the store directly.
-    SizeChanged,
     /// The object is no longer the version the read started on: the store
-    /// reported another e-tag or version (or refused the pinned one), or a
-    /// change of the path through the wrapper started.
+    /// reported another size than the one the blocks are keyed by, another
+    /// e-tag or version (or refused the pinned one), or a change of the path
+    /// through the wrapper started.
     Changed,
 }
 
@@ -1171,7 +1165,7 @@ async fn get_pinned(
         Err(e) => return Err(ReadError::Store(e)),
     };
     if result.meta.size != size {
-        return Err(ReadError::SizeChanged);
+        return Err(ReadError::Changed);
     }
     if !pin.admits(result.meta.e_tag.as_deref(), result.meta.version.as_deref()) {
         return Err(ReadError::Changed);
@@ -1183,7 +1177,7 @@ async fn get_pinned(
     };
     let bytes = result.bytes().await.map_err(ReadError::Store)?;
     if bytes.len() as u64 != len {
-        return Err(ReadError::SizeChanged);
+        return Err(ReadError::Changed);
     }
     Ok((bytes, meta))
 }
@@ -1416,8 +1410,8 @@ impl NodeCache {
             .lock()
             .values()
             .filter_map(|ns| {
-                let cause = ns.disabled_cause.lock().clone()?;
-                Some((ns.name.to_string(), cause))
+                let cause = ns.disabled.get()?;
+                Some((ns.name.to_string(), cause.clone()))
             })
             .collect()
     }
@@ -2083,7 +2077,6 @@ impl FillPart {
                 cause: WriteCause::Fetch,
                 _slot: slot,
                 _pending: Pending::new(&core),
-                _permit: None,
             };
             // Never waits for room: a fill that does not fit the queue is
             // dropped (counted), so a slow cache disk never slows a read.
@@ -2387,14 +2380,7 @@ impl Core {
     /// Turns the cache off for `ns` after an eviction could not be made
     /// durable: reads go to the store, fills in progress are dropped.
     fn disable(&self, ns: &Namespace, cause: &crate::Error) {
-        ns.disabled.store(true, Ordering::SeqCst);
-        let first = {
-            let mut disabled_cause = ns.disabled_cause.lock();
-            let first = disabled_cause.is_none();
-            disabled_cause.get_or_insert_with(|| cause.to_string());
-            first
-        };
-        if first {
+        if ns.disabled.set(cause.to_string()).is_ok() {
             self.turned_off.notify_one();
         }
         self.record_error(ErrorOp::Evict, format!(
@@ -2471,9 +2457,7 @@ impl Core {
             cause,
             _slot: slot,
             _pending: pending,
-            _permit: permit,
         } = job;
-        let _permit = permit;
         // Declared in this order so the claim is released before the write
         // stops counting as running: once `wait_idle` returns, no block of a
         // finished or dropped write is still offered from the in-flight map.
@@ -2496,7 +2480,7 @@ impl Core {
         match put {
             Ok(()) => {
                 add(&self.counters.fill_bytes, len);
-                if cause == WriteCause::Upload {
+                if matches!(cause, WriteCause::Upload { .. }) {
                     add(&self.counters.written_through, len);
                 }
             }
@@ -3228,10 +3212,9 @@ impl AdmitUpload {
                 bytes: block,
                 meta: Arc::clone(&meta),
                 ticket: Arc::clone(&ticket),
-                cause: WriteCause::Upload,
+                cause: WriteCause::Upload { _permit: permit },
                 _slot: slot,
                 _pending: Pending::new(&core),
-                _permit: Some(permit),
             };
             // The lane holds as many jobs as there are permits, so it is never
             // full; it fails only once the cache is dropped.
