@@ -205,16 +205,33 @@ impl Default for Sizes {
 }
 
 impl Sizes {
-    fn get(&mut self, location: &Path) -> Option<Known> {
+    /// What is known of the object, marked as used.
+    fn known(&mut self, location: &Path) -> Option<&Known> {
         match self.noted.get(location.as_ref()) {
-            Some(known) => Some(known.clone()),
-            None => self.others.get(location).cloned(),
+            Some(known) => Some(known),
+            None => self.others.get(location),
         }
     }
 
+    fn get(&mut self, location: &Path) -> Option<Known> {
+        self.known(location).cloned()
+    }
+
     /// The object's size, without its metadata.
+    #[cfg(test)]
     fn size_of(&mut self, location: &Path) -> Option<u64> {
-        self.get(location).map(|known| known.size)
+        self.known(location).map(|known| known.size)
+    }
+
+    /// The object's size, and the version its known metadata pins (none
+    /// without metadata), copying no metadata.
+    fn size_and_pin(&mut self, location: &Path) -> Option<(u64, Pin)> {
+        let known = self.known(location)?;
+        let pin = match &known.meta {
+            Some(meta) if meta.size == known.size => Pin::of(meta),
+            _ => Pin::default(),
+        };
+        Some((known.size, pin))
     }
 
     /// Records what a HEAD, listing, GET or resident blocks reported, where
@@ -325,15 +342,17 @@ impl CachedObjectStore {
 
     /// The object's size: noted, listed or from an earlier HEAD; else, for an
     /// object with resident blocks (after a restart), the size their keys
-    /// carry; else a HEAD.
-    async fn size(&self, location: &Path) -> Result<u64> {
-        if let Some(size) = self.ns.sizes.lock().size_of(location) {
-            return Ok(size);
+    /// carry; else a HEAD. With it, the version the metadata known with that
+    /// size pins: none for resident blocks, the HEAD's for a HEAD.
+    async fn size_and_pin(&self, location: &Path) -> Result<(u64, Pin)> {
+        if let Some(found) = self.ns.sizes.lock().size_and_pin(location) {
+            return Ok(found);
         }
         if let Some(info) = self.cache.resident_info(&self.ns.name, location) {
-            return Ok(info.size);
+            return Ok((info.size, Pin::default()));
         }
-        Ok(self.head(location).await?.size)
+        let meta = self.head(location).await?;
+        Ok((meta.size, Pin::of(&meta)))
     }
 
     /// The object's metadata: listed or from an earlier HEAD; else its noted
@@ -394,7 +413,12 @@ impl CachedObjectStore {
         count: bool,
     ) -> Result<GetResult> {
         let plain = is_plain(&options) && self.serves(location);
-        if plain && let Some((meta, attributes)) = self.ns.local_head(location) {
+        let (id, head) = if plain {
+            self.ns.upload_head(location)
+        } else {
+            (None, None)
+        };
+        if let Some((meta, attributes)) = head {
             return Ok(GetResult {
                 payload: GetResultPayload::Stream(stream::empty().boxed()),
                 range: 0..meta.size,
@@ -408,7 +432,6 @@ impl CachedObjectStore {
         if !plain {
             return self.inner.get_opts(location, options).await;
         }
-        let id = self.ns.upload_id(location);
         let result = self.inner.get_opts(location, options).await?;
         if let Some(id) = id {
             self.ns
@@ -531,7 +554,7 @@ impl CachedObjectStore {
             return self.pass_ranges(location, ranges).await;
         }
         let stamp = self.cache.stamp(&self.ns, location);
-        let Ok(size) = self.size(location).await else {
+        let Ok((size, pin)) = self.size_and_pin(location).await else {
             return self.pass_ranges(location, ranges).await;
         };
         // A range that ends past the object goes to the store unchanged: some
@@ -539,12 +562,6 @@ impl CachedObjectStore {
         if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
             return self.pass_ranges(location, ranges).await;
         }
-        let pin = match self.ns.sizes.lock().get(location) {
-            Some(Known {
-                meta: Some(meta), ..
-            }) if meta.size == size => Pin::of(&meta),
-            _ => Pin::default(),
-        };
         let ctx = self.ctx(location, size, &pin);
         let read: Result<Vec<Served>, ReadError> = stream::iter(ranges.iter().cloned())
             .map(|r| self.cache.read(&ctx, r, &stamp))
