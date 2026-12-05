@@ -490,6 +490,19 @@ impl ObjectNativeCatalog {
             .collect()
     }
 
+    /// Before dataset `name`'s table opens, wait for the unit this process
+    /// writes it under to open its writes (see [`super::unit::UnitLease::settle`]).
+    /// Called without the DDL lock, which the members it waits for are created
+    /// under.
+    pub(super) async fn settle_writer(&self, name: &str) {
+        let domain = self.routes.read().datasets.get(name).cloned();
+        if let Some(domain) = domain
+            && let Some(unit) = &domain.unit
+        {
+            unit.settle(&domain).await;
+        }
+    }
+
     /// A new dataset gets a log of its own; a partition's child table goes on its
     /// parent's log, so a drop takes both in one record.
     pub(super) async fn create_dataset(
@@ -519,6 +532,7 @@ impl ObjectNativeCatalog {
                 .datasets
                 .get(&name)
                 .is_some_and(|own| Arc::ptr_eq(own, &domain));
+            let mut options = options;
             if own {
                 self.serve_only_its_definition(
                     &name,
@@ -526,6 +540,9 @@ impl ObjectNativeCatalog {
                     options.vortex_config.definition.as_deref(),
                 )
                 .await?;
+                options.base_path = self
+                    .adopt_stored_folder(&name, &domain, options.base_path)
+                    .await?;
             }
             let id = domain.create_table(options).await?;
             let tables = domain.tables().await;
@@ -603,6 +620,48 @@ impl ObjectNativeCatalog {
         routes.refresh(&domain, tables);
         routes.datasets.insert(name, domain);
         Ok(id)
+    }
+
+    /// The table path dataset `name` opens at, for a create that asked for
+    /// `base_path`. A caller that found the dataset unregistered minted a folder of
+    /// its own for it ([`new_dataset_folder`]). When another instance registered the
+    /// dataset between that lookup and this create, the minted folder is a proposal
+    /// that lost: the folder is not part of the dataset's definition, so the dataset
+    /// opens in the folder its log is in, as a lookup after the other create would
+    /// have found. That is the stored table's path, or, when its table is gone (a
+    /// drop between the two), the same data path in the log's folder, so the files
+    /// and the log still share one folder. Any other path is returned as given, so
+    /// a data location the Spicepod moved is still compared as a setting.
+    async fn adopt_stored_folder(
+        &self,
+        name: &str,
+        domain: &Domain,
+        base_path: String,
+    ) -> CatalogResult<String> {
+        let Some(minted) = self.folder_named_by(name, &base_path) else {
+            return Ok(base_path);
+        };
+        if minted == domain.folder || domain.folder.is_empty() || !self.holds_data_at(&base_path) {
+            return Ok(base_path);
+        }
+        match domain.get_table(name).await {
+            Ok(stored) if self.folder_named_by(name, &stored.path).is_some() => Ok(stored.path),
+            Ok(_) => Ok(base_path),
+            Err(CatalogError::TableNotFound { .. }) => {
+                // Built from the key, as the minted path was recognized, so any
+                // spelling of the location reads the log folder's data path.
+                let key = self
+                    .datasets
+                    .clone()
+                    .join(domain.folder.as_str())
+                    .join("data");
+                Ok(url::Url::parse(&base_path)
+                    .ok()
+                    .and_then(|url| url_of_object_key(&url, &key))
+                    .map_or(base_path, |url| url.to_string()))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Serve the copy of `name` in `domain` only when it was built from `requested`.
@@ -949,10 +1008,29 @@ impl ObjectNativeCatalog {
                 Self::open_at(store, prefix, config, anchor, groups).await?,
                 "Opened",
             ),
-            Err(object_store::Error::NotFound { .. }) => (
-                Self::create_at(store, prefix, config, anchor, groups).await?,
-                "Created",
-            ),
+            Err(object_store::Error::NotFound { .. }) => {
+                match Self::create_at(
+                    Arc::clone(&store),
+                    prefix.clone(),
+                    config,
+                    anchor.clone(),
+                    groups.clone(),
+                )
+                .await
+                {
+                    Ok(created) => (created, "Created"),
+                    // Another instance created the metastore since the head
+                    // was read (or this create landed with its answer lost):
+                    // open the one that exists.
+                    Err(error) => match store.head(&prefix.clone().join("head")).await {
+                        Ok(_) => (
+                            Self::open_at(store, prefix, config, anchor, groups).await?,
+                            "Opened",
+                        ),
+                        Err(_) => return Err(error),
+                    },
+                }
+            }
             Err(error) => return Err(invalid(error)),
         };
         catalog.location = Some(Arc::from(location.trim_end_matches('/')));

@@ -338,6 +338,56 @@ async fn two_instances_starting_together_both_serve_the_dataset() {
     assert_eq!(b.count_and_sum().await, expected(1..=100));
 }
 
+/// regression test: two instances starting together on a location no instance
+/// has written both find no metastore. B creates it, but A creates it first;
+/// B's create of the registry head is refused, and B opens the metastore A
+/// created instead of failing, so B serves the dataset A created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_whose_metastore_create_loses_the_race_opens_it() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+    let b_requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    b_requests.arm(Op::Create, move |path| path == &head, Fault::Hold);
+    let b = tokio::spawn({
+        let store = Arc::clone(&b_requests) as Arc<dyn ObjectStore>;
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                store,
+                Path::from(crate::common::LOCATION_CATALOG),
+                LOCATION,
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("b"),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+            )
+            .await
+        }
+    });
+    let create = tokio::time::timeout(Duration::from_secs(30), b_requests.wait_held(None))
+        .await
+        .expect("B creates the metastore's head");
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create().await;
+    b_requests.clear_rules();
+    let refused = b_requests.deliver(create).await;
+    assert!(
+        matches!(refused, Err(object_store::Error::AlreadyExists { .. })),
+        "B's create is refused: {refused:?}"
+    );
+    b_requests.respond(create).expect("answer B's create");
+    let b = tokio::time::timeout(Duration::from_secs(30), b)
+        .await
+        .expect("B's open finishes")
+        .expect("B's task")
+        .expect("B opens the metastore A created");
+    b.get_table(TABLE)
+        .await
+        .expect("B serves the dataset A created");
+}
+
 /// The first instance writes; a second follows its commits as a replica,
 /// writes nothing to the location, the lease object included, and refuses a
 /// write.
@@ -1933,7 +1983,10 @@ async fn lease_and_head_generation(
 
 /// Two datasets that share a change source's consumer are one write unit:
 /// one instance writes both, and when it stops, another takes both over, at
-/// the generation its lease grants, never one of them alone.
+/// the generation its lease grants, never one of them alone. Loaded together,
+/// as the runtime loads a Spicepod's datasets, each opens its table as the
+/// writer: the one created first waits for the other, rather than open a
+/// table the unit's opening leaves unable to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn datasets_on_one_consumer_are_written_by_one_instance() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1942,8 +1995,7 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
             .with_consumer("postgres slot shared", &["orders", "audit"])
     };
     let a = Node::start(&objects, "a", units()).await;
-    a.load("orders").await;
-    a.load("audit").await;
+    tokio::join!(a.load("orders"), a.load("audit"));
     let b = Node::start(&objects, "b", units()).await;
     b.load("orders").await;
     b.load("audit").await;
@@ -1955,10 +2007,6 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
         !b.writes("orders") && !b.writes("audit"),
         "B writes neither"
     );
-    // `orders` opened before its unit was complete, so it reopens before
-    // writing, as the runtime reloads a dataset when writing starts.
-    a.load("orders").await;
-    a.load("audit").await;
     a.insert("orders", 1, 10).await.expect("A writes orders");
     a.insert("audit", 1, 20).await.expect("A writes audit");
 

@@ -9,6 +9,7 @@ mod commits;
 mod concurrent;
 mod core;
 mod data_files;
+mod dataset_create;
 mod dataset_lifecycle;
 mod definitions;
 mod explorer;
@@ -377,6 +378,30 @@ pub fn runs() -> Vec<Run> {
             bound: 4,
             seed: Some(20_261_024),
             failure: "",
+        },
+        Run {
+            name: "dataset-create",
+            family: "dataset-create",
+            mode: "dataset-create",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "dataset-create-folder-in-definition",
+            family: "dataset-create",
+            mode: "dataset-create-folder-in-definition",
+            bound: 0,
+            seed: None,
+            failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "dataset-create-keeps-own-folder",
+            family: "dataset-create",
+            mode: "dataset-create-keeps-own-folder",
+            bound: 0,
+            seed: None,
+            failure: "every serving instance reads the registered folder",
         },
         Run {
             name: "definitions",
@@ -3804,6 +3829,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         || run.seed.is_none()
             && match run.name {
                 "dataset-lifecycle"
+                | "dataset-create"
                 | "definitions"
                 | "schema"
                 | "source-positions"
@@ -4041,6 +4067,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         ),
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
+        "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {
             v.visit(standby::reads::Protocol::new(r.mode), r, None)
@@ -4518,7 +4545,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 31, "{:?}", render.families);
+        assert_eq!(render.families.len(), 32, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

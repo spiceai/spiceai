@@ -73,6 +73,10 @@ pub async fn initialize_partition_metadata(
             .seed_table(&table, &partitioning, df.as_ref())
             .await
         {
+            if e.is_dataset_not_loaded() {
+                tracing::debug!(table = %table, error = %e, "Partition metadata not initialized");
+                continue;
+            }
             tracing::warn!(
                 table = %table,
                 error = %e,
@@ -125,20 +129,52 @@ pub fn validate_partition_keys(app: &App) -> Result<()> {
 /// — e.g. `allocate_initial_partitions` and `PartitionAssignmentTask::
 /// run_assignment_cycle`. During the scheduler's own `load_datasets()`
 /// startup window the answer is `Some(table)`; the caller should defer.
+///
+/// A dataset that failed to load (see [`dataset_failed_to_load`]) is not
+/// waited for: it registers nothing until it loads, and waiting would keep
+/// every other dataset's partitions unassigned. Each assignment cycle
+/// discovers its partitions once it has loaded.
 pub async fn first_unready_accelerated_table(
     app: &Arc<App>,
     df: &dyn QueryEngine,
+    status: &crate::status::RuntimeStatus,
 ) -> Option<TableReference> {
     // Collect without holding any external lock — the caller is expected to
     // pass an already-snapshotted `Arc<App>` so we don't hold an async
     // RwLock guard across the get_table awaits.
     let table_refs: Vec<TableReference> = accelerated_tables(app).into_keys().collect();
     for table_ref in table_refs {
-        if df.get_table(&table_ref).await.is_none() {
+        if df.get_table(&table_ref).await.is_none()
+            && !dataset_failed_to_load(status, df, &table_ref).await
+        {
             return Some(table_ref);
         }
     }
     None
+}
+
+/// Whether `table`'s dataset failed to load: its status is `Error` and no
+/// table is registered for it, for example a configuration the accelerator
+/// refuses. Such a dataset's partitions can be neither loaded by an executor
+/// nor encoded by the scheduler: the readiness gate does not wait for it,
+/// discovery gives it no partitions, and initial allocation leaves out any it
+/// was assigned before it failed.
+///
+/// `Error` alone is not enough: a dataset that loaded can report `Error` while
+/// its table stays registered and serves queries (a failed refresh, a schema
+/// change it could not apply, a change feed it could not decode). Its
+/// partitions are assigned, discovered and allocated as usual. A dataset that
+/// has not registered yet and has not failed is still loading, which the
+/// readiness gate waits for.
+pub async fn dataset_failed_to_load(
+    status: &crate::status::RuntimeStatus,
+    df: &dyn QueryEngine,
+    table: &TableReference,
+) -> bool {
+    matches!(
+        status.get_dataset_status(table),
+        Some(crate::status::ComponentStatus::Error(_))
+    ) && df.get_table(table).await.is_none()
 }
 
 /// Helper to find all tables with acceleration partitioning configured, along with their partitioning columns.
