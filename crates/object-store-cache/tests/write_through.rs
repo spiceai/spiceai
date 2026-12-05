@@ -1260,6 +1260,41 @@ async fn multipart_upload_to_a_full_cache_is_written_through() {
     assert_eq!(gets(&store), gets_before, "no GET for the uploaded object");
 }
 
+/// A multipart upload needs about its own size in capacity: each block
+/// leaves the staging count as its entry is admitted, so an upload of most of
+/// an empty cache is written through whole. Small blocks make the upload
+/// span more blocks than are queued at once, so entries are admitted while
+/// the rest of the upload is still staged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_upload_of_most_of_the_cache_is_written_through() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 16 * MIB;
+    let block = 64 * 1024;
+    let cache = testing::open_with(
+        cache_config,
+        Tuning {
+            block_bytes: block,
+            max_get_bytes: 8 * block,
+            ..Tuning::default()
+        },
+    )
+    .await
+    .expect("cache");
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/most-of-the-cache.vortex");
+    let parts: Vec<Bytes> = (0..10).map(|i| data(90 + i, MIB)).collect();
+    let all = upload(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.written_through_bytes, 10 * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
+    assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
+    assert_eq!(gets(&store), 0, "no GET for the uploaded object");
+}
+
 /// A put never waits on the cache's disk and is admitted without staging:
 /// with every staging file operation stuck, the put returns at once, its
 /// payload is released, and its blocks are written and served.

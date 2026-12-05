@@ -1011,8 +1011,12 @@ enum WriteCause {
     /// A read's fetch from the store.
     Fetch,
     /// An upload through the wrapper, with the block's share of the upload
-    /// permits.
-    Upload { _permit: OwnedSemaphorePermit },
+    /// permits, and the staging the block was read from, whose count of the
+    /// block's bytes moves to the entry when it is admitted.
+    Upload {
+        _permit: OwnedSemaphorePermit,
+        staged: Option<Arc<Staging>>,
+    },
 }
 
 /// Why a cached read did not produce bytes.
@@ -1539,7 +1543,8 @@ impl NodeCache {
         self.core.namespace(namespace).sizes.lock().note(path, size);
     }
 
-    /// Returns once no entry write is queued or running.
+    /// Returns once no entry write is queued or running, and no dropped
+    /// upload's staging file is still being removed.
     pub async fn wait_idle(&self) {
         let core = &self.core;
         wait_until(&core.idle, || {
@@ -2550,8 +2555,22 @@ impl Core {
         // finished or dropped write is still offered from the in-flight map.
         let _pending = pending;
         let _slot = slot;
+        // Dropped before the write stops counting as running, so a staging
+        // file this write held last is being removed under its own count.
+        let cause = cause;
         let len = bytes.len() as u64;
-        let Some(admitted) = self.make_room(entry_len(len)).await else {
+        let staged = match &cause {
+            WriteCause::Upload {
+                staged: Some(staging),
+                ..
+            } => Some((staging, staging.take_reserved(len))),
+            _ => None,
+        };
+        let replaces = staged.map_or(0, |(_, bytes)| bytes);
+        let Some(admitted) = self.make_room(entry_len(len), replaces).await else {
+            if let Some((staging, bytes)) = staged {
+                staging.reserved.fetch_add(bytes, Ordering::AcqRel);
+            }
             add(&self.counters.dropped_fills, 1);
             return;
         };
@@ -2677,7 +2696,7 @@ impl Core {
     /// reclaiming entries first as an entry write would. False when they do
     /// not fit even then.
     async fn reserve_staging(self: &Arc<Self>, bytes: u64) -> bool {
-        let Some(room) = self.make_room(bytes).await else {
+        let Some(room) = self.make_room(bytes, 0).await else {
             return false;
         };
         // Counted as staged before the admission ends, so the bytes are never
@@ -2702,13 +2721,18 @@ impl Core {
 
     /// Admits an entry of `entry_bytes` if it keeps committed disk use within
     /// `limit`. The check and the admission are one step, so concurrent
-    /// writes cannot together overshoot.
-    fn admit(self: &Arc<Self>, entry_bytes: u64, limit: u64) -> Option<Admitted> {
+    /// writes cannot together overshoot. The entry takes the place of
+    /// `replaces` staged bytes, which stop counting as staged in that step,
+    /// so the bytes are counted once throughout.
+    fn admit(self: &Arc<Self>, entry_bytes: u64, limit: u64, replaces: u64) -> Option<Admitted> {
         let mut admitted = self.admitted.lock();
-        if self.committed_with(*admitted) + entry_bytes > limit {
+        if self.committed_with(*admitted) + entry_bytes > limit.saturating_add(replaces) {
             return None;
         }
         *admitted += entry_bytes;
+        if replaces > 0 {
+            self.release_staging(replaces);
+        }
         Some(Admitted {
             core: Arc::clone(self),
             bytes: entry_bytes,
@@ -2732,18 +2756,20 @@ impl Core {
     /// Admits an entry of `entry_bytes`: if it would take the cache over its
     /// high watermark, reclaims down to the low one first. `None` when it
     /// still does not fit. The admission is held until the entry's write is
-    /// done.
-    async fn make_room(self: &Arc<Self>, entry_bytes: u64) -> Option<Admitted> {
+    /// done. The entry takes the place of `replaces` staged bytes (see
+    /// [`Self::admit`]).
+    async fn make_room(self: &Arc<Self>, entry_bytes: u64, replaces: u64) -> Option<Admitted> {
         let marks = self.watermarks(false).await;
-        if let Some(room) = self.admit(entry_bytes, marks.high) {
+        if let Some(room) = self.admit(entry_bytes, marks.high, replaces) {
             return Some(room);
         }
         let _one = self.reclaim.lock().await;
-        if let Some(room) = self.admit(entry_bytes, marks.high) {
+        if let Some(room) = self.admit(entry_bytes, marks.high, replaces) {
             return Some(room);
         }
-        if self.committed_bytes() + entry_bytes > marks.high {
-            let low = marks.low.saturating_sub(entry_bytes);
+        let grows_by = entry_bytes.saturating_sub(replaces);
+        if self.committed_bytes() + grows_by > marks.high {
+            let low = marks.low.saturating_sub(grows_by);
             self.reclaim_while(|c| c.committed_bytes() > low).await;
         }
         // Reclaiming and admitting are separate steps, so the room made can be
@@ -2753,12 +2779,12 @@ impl Core {
         // admission (which checks and takes the room in one step) succeeds or
         // nothing more can be reclaimed.
         loop {
-            if let Some(room) = self.admit(entry_bytes, marks.high) {
+            if let Some(room) = self.admit(entry_bytes, marks.high, replaces) {
                 return Some(room);
             }
-            let fits = |c: &Self| c.committed_bytes() + entry_bytes <= marks.high;
+            let fits = |c: &Self| c.committed_bytes() + grows_by <= marks.high;
             if self.reclaim_while(|c| !fits(c)).await == 0 {
-                return self.admit(entry_bytes, marks.high);
+                return self.admit(entry_bytes, marks.high, replaces);
             }
         }
     }
@@ -2987,6 +3013,16 @@ impl Staging {
                 staging.written.notify_waiters();
             }
         }));
+    }
+
+    /// Takes up to `bytes` of the capacity this upload reserved, for an
+    /// entry admitted in their place; returns the bytes taken.
+    fn take_reserved(&self, bytes: u64) -> u64 {
+        self.reserved
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_sub(bytes))
+            })
+            .map_or(0, |held| held.min(bytes))
     }
 
     /// True once the upload's caching was given up.
@@ -3220,9 +3256,13 @@ impl Drop for Staging {
         // A write still running holds the file open; it lands in the
         // unlinked file. A file left by a crash is removed at the next open.
         let core = Arc::clone(&self.core);
+        // Counted as running, so `wait_idle` and `close` return only once the
+        // file is gone.
+        let pending = Pending::new(&self.core);
         drop(self.core.runtime.spawn_blocking(move || {
             let _ = std::fs::remove_file(path);
             core.release_staging(reserved);
+            drop(pending);
             drop(core);
         }));
     }
@@ -3470,7 +3510,13 @@ impl AdmitUpload {
                 bytes: block,
                 meta: Arc::clone(&meta),
                 ticket: Arc::clone(&ticket),
-                cause: WriteCause::Upload { _permit: permit },
+                cause: WriteCause::Upload {
+                    _permit: permit,
+                    staged: match &source {
+                        UploadSource::Staged(staging) => Some(Arc::clone(staging)),
+                        UploadSource::Payload(_) => None,
+                    },
+                },
                 _slot: slot,
                 _pending: Pending::new(&core),
             };
