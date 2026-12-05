@@ -183,7 +183,9 @@ def builds_for(packages: dict[str, dict]) -> list[tuple[str, str, list[str], boo
             for d in pkg.get("dependencies", [])
         ):
             continue
-        features = sorted(f for f in pkg.get("features", {}) if f != "default")
+        # `default` is a feature like any other here: it can hold a weak request that
+        # another feature's activation fires, and `--all-features` includes it.
+        features = sorted(pkg.get("features", {}))
         builds.append((name, "default features", [], True))
         builds.append((name, "no default features", [], False))
         builds.append((name, "all features", features, False))

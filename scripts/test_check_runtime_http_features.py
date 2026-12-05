@@ -102,6 +102,18 @@ check("`b` alone leaves runtime without models", "models" in r.resolve("bin", ["
 check("`a` and `b` together turn on runtime/models", "models" in r.resolve("bin", ["a", "b"], False)["runtime"], True)
 check("the guard fails the pair", "error: `bin` with only `a` and `b`" in failing_builds(ws), True)
 
+print("a weak request in `default` fires once another feature activates the dependency")
+ws = workspace(
+    {"default": ["helper?/models"], "activate": ["dep:helper"], "forward": ["runtime-http/models"]},
+    [dep("runtime"), dep("runtime-http"), dep("helper", optional=True)],
+    helper,
+)
+check(
+    "the guard fails `default` with `activate`",
+    "error: `bin` with only `activate` and `default`" in failing_builds(ws),
+    True,
+)
+
 print("an optional dependency's features apply only when it is active")
 ws = workspace(
     {"x": ["dep:helper"]},
