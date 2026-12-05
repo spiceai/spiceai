@@ -18,7 +18,7 @@ limitations under the License.
 //!
 //! Reads of paths the `cacheable` predicate accepts go through the node
 //! cache. Everything else is passed to the wrapped store unchanged: lists;
-//! HEAD requests; reads with any precondition (`If-Match`, `If-None-Match`,
+//! HEAD requests (but see write-through below); reads with any precondition (`If-Match`, `If-None-Match`,
 //! modified-since, version); reads of rejected paths; empty or invalid
 //! ranges and `get_ranges` ranges that end past the object, so the wrapped
 //! store produces its own result or error; and every read of a namespace the
@@ -34,9 +34,22 @@ limitations under the License.
 //! the namespace and the store's call still goes ahead, so the cache never
 //! blocks a delete.
 //!
+//! Write-through caching (cache on write): the store write completes first;
+//! only then are the bytes admitted. A successful put or completed multipart
+//! upload of a cacheable path records the object's size and the e-tag and
+//! version the store reported, and, for an object no larger than the scan
+//! threshold, admits the uploaded bytes as its blocks, unless another change
+//! of the path overlapped the upload. A multipart upload is admitted only when
+//! every part it started resolved successfully. A HEAD of such an object with
+//! no precondition, range or extension is answered without the store once the
+//! store's own answer to an earlier HEAD matched the upload's size, e-tag and
+//! version; nothing about it is persisted, so after a restart HEADs go to the
+//! store. A read the store answers with `NotFound` evicts the path: its size,
+//! upload and blocks are forgotten.
+//!
 //! Blocks are keyed by object size, so the wrapper needs each object's size
 //! before it can look a block up. Sizes come from [`NodeCache::note_size`],
-//! from puts, and from listings; for an object
+//! from uploads, and from listings; for an object
 //! with resident blocks, from their keys (so a restarted cache serves it
 //! without asking the store); otherwise from a HEAD on the first read of the
 //! object in this process. They are kept per namespace, shared by every
@@ -68,14 +81,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use futures::{FutureExt, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result, UploadPart,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result, UploadPart,
 };
+use parking_lot::Mutex;
 
 use crate::block_store::StoredMeta;
 use crate::lru::Lru;
@@ -274,9 +288,175 @@ impl CachedObjectStore {
 
     /// A HEAD of the object, remembered.
     async fn head(&self, location: &Path) -> Result<ObjectMeta> {
-        let meta = self.inner.head(location).await?;
+        let meta = self
+            .head_opts(location, GetOptions::new().with_head(true), None)
+            .await?
+            .meta;
         self.ns.sizes.lock().insert_meta(meta.clone());
         Ok(meta)
+    }
+
+    /// A HEAD request: answered from the upload that admitted the object
+    /// when the store already confirmed what it reported, otherwise passed
+    /// to the store, whose answer is kept for the upload when it matches.
+    /// A HEAD passed to the store is counted as `why`, if any.
+    async fn head_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        why: Option<Pass>,
+    ) -> Result<GetResult> {
+        let plain = is_plain(&options) && self.serves(location);
+        if plain && let Some((meta, attributes)) = self.ns.local_head(location) {
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(stream::empty().boxed()),
+                range: 0..meta.size,
+                meta,
+                attributes,
+            });
+        }
+        if let Some(why) = why {
+            self.count(why);
+        }
+        if !plain {
+            return self.inner.get_opts(location, options).await;
+        }
+        let id = self.ns.upload_id(location);
+        let result = self.inner.get_opts(location, options).await?;
+        if let Some(id) = id {
+            self.ns
+                .learn_head(location, id, &result.meta, &result.attributes);
+        }
+        Ok(result)
+    }
+
+    /// Forgets everything known of an object the store reported missing:
+    /// it was deleted around the wrapper.
+    async fn forget_missing(&self, location: &Path) {
+        drop(self.hold(&[location]).await);
+    }
+
+    async fn get_opts_inner(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if options.head {
+            return self.head_opts(location, options, Some(Pass::Bypass)).await;
+        }
+        if is_conditional(&options) || !self.serves(location) {
+            return self.pass(Pass::Bypass, location, options).await;
+        }
+        // An upload of the path admitted or started during the read means the
+        // bytes and the metadata may be of different versions.
+        let upload = self.ns.upload_id(location);
+        // Without the object's size no block can be found: the store serves
+        // the read, or returns its own error.
+        let Ok(known) = self.meta(location).await else {
+            return self.pass(Pass::Bypass, location, options).await;
+        };
+        let size = match &known {
+            MetaFor::Full(meta) => meta.size,
+            MetaFor::Size(size) => *size,
+        };
+        let range = match &options.range {
+            None => 0..size,
+            Some(r) => match r.as_range(size) {
+                Ok(r) => r,
+                Err(_) => return self.pass(Pass::Bypass, location, options).await,
+            },
+        };
+        if range.is_empty() {
+            return self.pass(Pass::Bypass, location, options).await;
+        }
+        if self.is_scan(range.end - range.start) {
+            return self.pass(Pass::Scan, location, options).await;
+        }
+        let Served {
+            parts,
+            fetched_meta,
+        } = match self
+            .cache
+            .read(&self.ctx(location, size), range.clone())
+            .await
+        {
+            Ok(served) => served,
+            Err(ReadError::Store(e)) => return Err(e),
+            Err(ReadError::SizeChanged) => {
+                self.forget(location);
+                return self.pass(Pass::Bypass, location, options).await;
+            }
+        };
+        let meta = match known {
+            MetaFor::Full(meta) => meta,
+            MetaFor::Size(_) => {
+                let reported = fetched_meta
+                    .and_then(|m| object_meta(location, size, &m))
+                    .or_else(|| {
+                        self.cache
+                            .resident_info(&self.ns.name, location)
+                            .filter(|info| info.size == size)
+                            .and_then(|info| object_meta(location, size, &info.meta))
+                    });
+                match reported {
+                    Some(meta) => {
+                        self.ns.sizes.lock().insert_meta(meta.clone());
+                        meta
+                    }
+                    None => self.head(location).await?,
+                }
+            }
+        };
+        if meta.size != size {
+            self.forget(location);
+            return self.pass(Pass::Bypass, location, options).await;
+        }
+        if self.ns.upload_id(location) != upload {
+            return self.pass(Pass::Bypass, location, options).await;
+        }
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(stream::iter(parts.into_iter().map(Ok)).boxed()),
+            meta,
+            range,
+            attributes: Attributes::default(),
+        })
+    }
+
+    async fn get_ranges_inner(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        // An empty list goes to the store too: whether it is an error (a
+        // missing object, an unreachable store) is the store's answer.
+        if ranges.is_empty() || !self.serves(location) {
+            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+        }
+        let Ok(size) = self.size(location).await else {
+            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+        };
+        // A range that ends past the object goes to the store unchanged: some
+        // stores return what there is, others an error.
+        if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
+            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+        }
+        let requested = ranges
+            .iter()
+            .map(|r| r.end - r.start)
+            .fold(0u64, u64::saturating_add);
+        if self.is_scan(requested) {
+            return self.pass_ranges(Pass::Scan, location, ranges).await;
+        }
+        let ctx = self.ctx(location, size);
+        let reads = ranges.iter().map(|r| {
+            let ctx = &ctx;
+            async move {
+                self.cache
+                    .read(ctx, r.clone())
+                    .await
+                    .map(|served| concat(served.parts))
+            }
+        });
+        match futures::future::try_join_all(reads).await {
+            Ok(out) => Ok(out),
+            Err(ReadError::Store(e)) => Err(e),
+            Err(ReadError::SizeChanged) => {
+                self.forget(location);
+                self.pass_ranges(Pass::Bypass, location, ranges).await
+            }
+        }
     }
 
     fn count(&self, why: Pass) {
@@ -352,6 +532,19 @@ fn remember(ns: &Namespace, cacheable: &Cacheable, meta: &ObjectMeta) {
     }
 }
 
+/// A HEAD the upload that admitted an object may answer: no precondition,
+/// no range and no extension.
+fn is_plain(options: &GetOptions) -> bool {
+    options.head
+        && !is_conditional(options)
+        && options.range.is_none()
+        && options.extensions.is_empty()
+}
+
+fn is_not_found<T>(result: &Result<T>) -> bool {
+    matches!(result, Err(object_store::Error::NotFound { .. }))
+}
+
 fn is_conditional(options: &GetOptions) -> bool {
     options.if_match.is_some()
         || options.if_none_match.is_some()
@@ -386,28 +579,121 @@ impl fmt::Debug for CachedObjectStore {
     }
 }
 
+/// The parts of a multipart upload through the wrapper, for write-through.
+#[derive(Debug, Default)]
+struct UploadParts {
+    /// The parts' payloads in upload order (refcounted, not copied); `None`
+    /// once the upload is past the scan threshold or a part failed.
+    payloads: Option<Vec<PutPayload>>,
+    /// Bytes of every part started.
+    size: u64,
+    started: usize,
+    /// Parts whose upload resolved successfully.
+    succeeded: usize,
+    /// Set when a part failed or its future was dropped before it resolved:
+    /// what the store holds is then unknown.
+    failed: bool,
+}
+
+impl UploadParts {
+    fn fail(&mut self) {
+        self.failed = true;
+        self.payloads = None;
+    }
+}
+
+/// One part's upload in progress. Dropped before it resolved, it marks the
+/// upload failed.
+struct PartGuard {
+    parts: Arc<Mutex<UploadParts>>,
+    resolved: bool,
+}
+
+impl PartGuard {
+    fn resolve(&mut self, ok: bool) {
+        self.resolved = true;
+        let mut parts = self.parts.lock();
+        if ok {
+            parts.succeeded += 1;
+        } else {
+            parts.fail();
+        }
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.parts.lock().fail();
+        }
+    }
+}
+
 /// A multipart upload through the wrapper: its path stays held until the
-/// upload completes, is aborted or is dropped.
+/// upload completes, is aborted or is dropped. A completed upload whose every
+/// part resolved successfully is admitted ([`NodeCache::admit_upload`]).
 #[derive(Debug)]
 struct HeldUpload {
     inner: Box<dyn MultipartUpload>,
+    cache: Arc<NodeCache>,
+    ns: Arc<Namespace>,
+    location: Path,
     hold: Option<Hold>,
+    parts: Arc<Mutex<UploadParts>>,
 }
 
 #[async_trait]
 impl MultipartUpload for HeldUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        self.inner.put_part(data)
+        {
+            let mut parts = self.parts.lock();
+            parts.started += 1;
+            parts.size = parts.size.saturating_add(data.content_length() as u64);
+            if parts.size > self.cache.scan_threshold() {
+                // Reads of an object this large are mostly scans, which bypass
+                // the cache.
+                parts.payloads = None;
+            }
+            if let Some(payloads) = &mut parts.payloads {
+                payloads.push(data.clone());
+            }
+        }
+        let part = self.inner.put_part(data);
+        let mut guard = PartGuard {
+            parts: Arc::clone(&self.parts),
+            resolved: false,
+        };
+        async move {
+            let done = part.await;
+            guard.resolve(done.is_ok());
+            done
+        }
+        .boxed()
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
         let done = self.inner.complete().await;
+        let parts = std::mem::take(&mut *self.parts.lock());
+        if let (Ok(put), Some(hold)) = (&done, &self.hold)
+            && !parts.failed
+            && parts.succeeded == parts.started
+        {
+            self.cache.admit_upload(
+                &self.ns,
+                hold,
+                &self.location,
+                parts.size,
+                put,
+                parts.payloads,
+            );
+        }
         self.hold = None;
         done
     }
 
     async fn abort(&mut self) -> Result<()> {
         let aborted = self.inner.abort().await;
+        self.parts.lock().fail();
         self.hold = None;
         aborted
     }
@@ -424,11 +710,19 @@ impl ObjectStore for CachedObjectStore {
         if !(self.cacheable)(location) {
             return self.inner.put_opts(location, payload, opts).await;
         }
-        let _hold = self.hold(&[location]).await;
+        let hold = self.hold(&[location]).await;
         let size = payload.content_length() as u64;
+        let kept = (size > 0 && !self.is_scan(size)).then(|| payload.clone());
         let put = self.inner.put_opts(location, payload, opts).await;
-        if put.is_ok() {
-            self.ns.sizes.lock().insert_size(location, size);
+        if let Ok(result) = &put {
+            self.cache.admit_upload(
+                &self.ns,
+                &hold,
+                location,
+                size,
+                result,
+                kept.map(|p| vec![p]),
+            );
         }
         put
     }
@@ -445,118 +739,31 @@ impl ObjectStore for CachedObjectStore {
         let inner = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(HeldUpload {
             inner,
+            cache: Arc::clone(&self.cache),
+            ns: Arc::clone(&self.ns),
+            location: location.clone(),
             hold: Some(hold),
+            parts: Arc::new(Mutex::new(UploadParts {
+                payloads: Some(Vec::new()),
+                ..UploadParts::default()
+            })),
         }))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        if options.head || is_conditional(&options) || !self.serves(location) {
-            return self.pass(Pass::Bypass, location, options).await;
+        let result = self.get_opts_inner(location, options).await;
+        if is_not_found(&result) && self.serves(location) {
+            self.forget_missing(location).await;
         }
-        // Without the object's size no block can be found: the store serves
-        // the read, or returns its own error.
-        let Ok(known) = self.meta(location).await else {
-            return self.pass(Pass::Bypass, location, options).await;
-        };
-        let size = match &known {
-            MetaFor::Full(meta) => meta.size,
-            MetaFor::Size(size) => *size,
-        };
-        let range = match &options.range {
-            None => 0..size,
-            Some(r) => match r.as_range(size) {
-                Ok(r) => r,
-                Err(_) => return self.pass(Pass::Bypass, location, options).await,
-            },
-        };
-        if range.is_empty() {
-            return self.pass(Pass::Bypass, location, options).await;
-        }
-        if self.is_scan(range.end - range.start) {
-            return self.pass(Pass::Scan, location, options).await;
-        }
-        let Served {
-            parts,
-            fetched_meta,
-        } = match self
-            .cache
-            .read(&self.ctx(location, size), range.clone())
-            .await
-        {
-            Ok(served) => served,
-            Err(ReadError::Store(e)) => return Err(e),
-            Err(ReadError::SizeChanged) => {
-                self.forget(location);
-                return self.pass(Pass::Bypass, location, options).await;
-            }
-        };
-        let meta = match known {
-            MetaFor::Full(meta) => meta,
-            MetaFor::Size(_) => {
-                let reported = fetched_meta
-                    .and_then(|m| object_meta(location, size, &m))
-                    .or_else(|| {
-                        self.cache
-                            .resident_info(&self.ns.name, location)
-                            .filter(|info| info.size == size)
-                            .and_then(|info| object_meta(location, size, &info.meta))
-                    });
-                match reported {
-                    Some(meta) => {
-                        self.ns.sizes.lock().insert_meta(meta.clone());
-                        meta
-                    }
-                    None => self.head(location).await?,
-                }
-            }
-        };
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(stream::iter(parts.into_iter().map(Ok)).boxed()),
-            meta,
-            range,
-            attributes: Attributes::default(),
-        })
+        result
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        // An empty list goes to the store too: whether it is an error (a
-        // missing object, an unreachable store) is the store's answer.
-        if ranges.is_empty() || !self.serves(location) {
-            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+        let result = self.get_ranges_inner(location, ranges).await;
+        if is_not_found(&result) && self.serves(location) {
+            self.forget_missing(location).await;
         }
-        let Ok(size) = self.size(location).await else {
-            return self.pass_ranges(Pass::Bypass, location, ranges).await;
-        };
-        // A range that ends past the object goes to the store unchanged: some
-        // stores return what there is, others an error.
-        if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
-            return self.pass_ranges(Pass::Bypass, location, ranges).await;
-        }
-        let requested = ranges
-            .iter()
-            .map(|r| r.end - r.start)
-            .fold(0u64, u64::saturating_add);
-        if self.is_scan(requested) {
-            return self.pass_ranges(Pass::Scan, location, ranges).await;
-        }
-        let ctx = self.ctx(location, size);
-        let reads = ranges.iter().map(|r| {
-            let ctx = &ctx;
-            async move {
-                self.cache
-                    .read(ctx, r.clone())
-                    .await
-                    .map(|served| concat(served.parts))
-            }
-        });
-        match futures::future::try_join_all(reads).await {
-            Ok(out) => Ok(out),
-            Err(ReadError::Store(e)) => Err(e),
-            Err(ReadError::SizeChanged) => {
-                self.forget(location);
-                self.pass_ranges(Pass::Bypass, location, ranges).await
-            }
-        }
+        result
     }
 
     fn delete_stream(
@@ -636,6 +843,7 @@ impl ObjectStore for CachedObjectStore {
 #[cfg(unix)]
 mod tests {
     use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
 
     use super::*;

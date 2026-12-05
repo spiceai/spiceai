@@ -55,6 +55,13 @@ limitations under the License.
 //!   (a scan), is passed to the wrapped store, so its bytes stream through
 //!   without being held. It writes nothing and is not counted in the
 //!   frequency sketch, so it cannot push a hot set out.
+//! - **Write-through caching (cache on write).** A successful put or
+//!   completed multipart upload through the wrapper of an object no larger
+//!   than the scan threshold is admitted as fills of its uploaded bytes, on a
+//!   lane of its own, so uploads never displace a read's fills. The upload's
+//!   hold turns into a read's ticket in one step, and only when no other
+//!   change of the path started or ended while it was held, so every later
+//!   change fences the upload's blocks as it fences fetched ones.
 //!
 //! Space and eviction:
 //!
@@ -92,16 +99,17 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::{self, BoxFuture, Either, FutureExt};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
-use object_store::{GetOptions, ObjectStore};
+use object_store::{Attributes, GetOptions, ObjectMeta, ObjectStore, PutPayload, PutResult};
 use parking_lot::Mutex;
 use snafu::{ResultExt, ensure};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -113,7 +121,8 @@ use crate::block_store::{
 };
 use crate::error::{InvalidConfigSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
-use crate::store::{Cacheable, CachedObjectStore, Sizes};
+use crate::lru::Lru;
+use crate::store::{Cacheable, CachedObjectStore, MAX_SIZES, Sizes};
 use crate::volume::{Reserve, Statvfs, VolumeSpace, Watermarks, watermarks};
 
 /// Size of the blocks objects are cached in.
@@ -222,6 +231,9 @@ pub struct NodeCacheStats {
     pub hits: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
+    /// Block bytes of uploads through the wrapper written into the cache
+    /// (write-through).
+    pub written_through_bytes: u64,
     /// Block bytes written into the cache.
     pub fill_bytes: u64,
     /// Bytes on disk freed to stay within the capacity.
@@ -243,9 +255,9 @@ pub struct NodeCacheStats {
     pub bypass_reads: u64,
     /// Reads that admitted nothing: scans, passed to the object store.
     pub admission_bypass_reads: u64,
-    /// Fetched blocks not written: the write queue was full, the budget had
-    /// no room that could be reclaimed, or the object was evicted while the
-    /// block was being fetched.
+    /// Fetched or uploaded blocks not written: the write queue was full, the
+    /// budget had no room that could be reclaimed, or the object was evicted
+    /// or changed while the block was being fetched or uploaded.
     pub dropped_fills: u64,
     /// Waits on another read's fetch that timed out and read the store.
     pub shared_wait_timeouts: u64,
@@ -271,6 +283,7 @@ struct Counters {
     accesses: AtomicU64,
     hits: AtomicU64,
     fetched_query: AtomicU64,
+    written_through: AtomicU64,
     fill_bytes: AtomicU64,
     evicted_size: AtomicU64,
     evicted_unreferenced: AtomicU64,
@@ -355,12 +368,28 @@ impl Gates {
     }
 }
 
-/// What the cache keeps per namespace: the object sizes known, and whether
-/// the cache is off for it.
+/// An object uploaded through the wrapper and admitted by a fenced upload:
+/// what the store's `PutResult` reported, and the store's own answer to a
+/// HEAD of it, once one matched.
+#[derive(Debug, Clone)]
+pub(crate) struct Uploaded {
+    /// Distinguishes this admission from any later one of the same path.
+    id: u64,
+    size: u64,
+    e_tag: Option<String>,
+    version: Option<String>,
+    head: Option<(ObjectMeta, Attributes)>,
+}
+
+/// What the cache keeps per namespace: the object sizes known, the objects
+/// admitted by uploads, and whether the cache is off for it.
 #[derive(Debug)]
 pub(crate) struct Namespace {
     pub(crate) name: Arc<str>,
     pub(crate) sizes: Mutex<Sizes>,
+    /// Objects admitted by fenced uploads, at most [`MAX_SIZES`], the least
+    /// recently used dropped first; removed by every eviction of the path.
+    uploads: Mutex<Lru<Arc<str>, Uploaded>>,
     /// Set when an eviction could not be made durable: the namespace's reads
     /// go to the store and nothing of it is written, until the cache is
     /// opened again.
@@ -372,12 +401,41 @@ impl Namespace {
         Self {
             name,
             sizes: Mutex::new(Sizes::default()),
+            uploads: Mutex::new(Lru::new(MAX_SIZES)),
             disabled: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled.load(Ordering::SeqCst)
+    }
+
+    /// The store's answer to a HEAD of `path`, when the object was admitted
+    /// by a fenced upload and a HEAD since matched what the upload reported.
+    pub(crate) fn local_head(&self, path: &Path) -> Option<(ObjectMeta, Attributes)> {
+        self.uploads.lock().get(path.as_ref())?.head.clone()
+    }
+
+    /// The admission of `path` by a fenced upload, if any.
+    pub(crate) fn upload_id(&self, path: &Path) -> Option<u64> {
+        self.uploads.lock().peek(path.as_ref()).map(|u| u.id)
+    }
+
+    /// Keeps the store's answer to a HEAD of `path`, sent while admission
+    /// `id` held, when the object is still that admission and the answer
+    /// reports the size, e-tag and version the upload did.
+    pub(crate) fn learn_head(&self, path: &Path, id: u64, meta: &ObjectMeta, attrs: &Attributes) {
+        let mut uploads = self.uploads.lock();
+        let Some(up) = uploads.peek_mut(path.as_ref()) else {
+            return;
+        };
+        let matches = up.id == id
+            && up.size == meta.size
+            && up.e_tag == meta.e_tag
+            && (up.version.is_none() || up.version == meta.version);
+        if matches {
+            up.head = Some((meta.clone(), attrs.clone()));
+        }
     }
 }
 
@@ -388,8 +446,20 @@ impl Namespace {
 pub(crate) struct Hold {
     core: Arc<Core>,
     ns: Arc<Namespace>,
-    paths: Mutex<HashMap<Arc<str>, u64>>,
+    paths: Mutex<HashMap<Arc<str>, Held>>,
 }
+
+/// One path of a [`Hold`]: how many times it holds the path, and the path's
+/// eviction generation right after this hold last evicted it (a different
+/// generation later means another change of the path started or ended).
+#[derive(Debug, Default, Clone, Copy)]
+struct Held {
+    count: u64,
+    fenced_at: u64,
+}
+
+/// A block this caller leads the fetch of: its position and its slot.
+type Lead = (usize, SlotGuard);
 
 impl Hold {
     /// Holds `paths`, waits for entry writes of them already running, then
@@ -409,7 +479,9 @@ impl Hold {
                 let gate = by_path.entry(Arc::clone(path)).or_default();
                 gate.held += 1;
                 gate.generation += 1;
-                *held.entry(Arc::clone(path)).or_default() += 1;
+                let entry = held.entry(Arc::clone(path)).or_default();
+                entry.count += 1;
+                entry.fenced_at = gate.generation;
             }
         }
         for path in &paths {
@@ -422,23 +494,79 @@ impl Hold {
     /// started while it was held stay dropped.
     pub(crate) fn release(&self, path: &str) {
         let mut held = self.paths.lock();
-        let Some(n) = held.get_mut(path) else {
+        let Some(entry) = held.get_mut(path) else {
             return;
         };
-        *n -= 1;
-        if *n == 0 {
+        entry.count -= 1;
+        if entry.count == 0 {
             held.remove(path);
         }
         drop(held);
         self.core.unhold(&self.ns.name, path, 1);
+    }
+
+    /// Releases this hold's only hold of `location`, taken for an upload
+    /// that succeeded, as a read's ticket; records the object's size and
+    /// what `put` reported; and claims `keys` for the upload's blocks: all in
+    /// one step under the gates lock, so no read or change of the path comes
+    /// between. `None`, leaving the hold to be released as usual, when
+    /// another change of the path is held, started or ended since this hold
+    /// evicted it, or the namespace is off: the store's final state is then
+    /// unknown.
+    fn convert_for_upload(
+        &self,
+        location: &Path,
+        size: u64,
+        put: &PutResult,
+        keys: &[BlockKey],
+    ) -> Option<(Arc<Ticket>, Vec<Lead>)> {
+        let mut gates = self.core.gates.lock();
+        let mut held = self.paths.lock();
+        let (path, entry) = held.get_key_value(location.as_ref())?;
+        let (path, entry) = (Arc::clone(path), *entry);
+        let gate = gates.get_mut(&self.ns.name, &path)?;
+        if entry.count != 1
+            || gate.held != 1
+            || gate.generation != entry.fenced_at
+            || self.ns.is_disabled()
+        {
+            return None;
+        }
+        held.remove(&path);
+        gate.held = 0;
+        gate.generation += 1;
+        gate.tickets += 1;
+        let generation = gate.generation;
+        self.ns.sizes.lock().insert_size(location, size);
+        let id = self.core.next_upload.fetch_add(1, Ordering::Relaxed);
+        self.ns.uploads.lock().insert(
+            Arc::clone(&path),
+            Uploaded {
+                id,
+                size,
+                e_tag: put.e_tag.clone(),
+                version: put.version.clone(),
+                head: None,
+            },
+        );
+        let ticket = Arc::new(Ticket {
+            core: Arc::clone(&self.core),
+            ns: Arc::clone(&self.ns),
+            path,
+            generation,
+        });
+        // No read holds a ticket of this generation yet, so every block is
+        // led here; a read entering now waits on these slots.
+        let (lead, _) = self.core.claim(keys, false, generation);
+        Some((ticket, lead))
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         let held = std::mem::take(&mut *self.paths.lock());
-        for (path, n) in held {
-            self.core.unhold(&self.ns.name, &path, n);
+        for (path, entry) in held {
+            self.core.unhold(&self.ns.name, &path, entry.count);
         }
     }
 }
@@ -483,6 +611,11 @@ struct Core {
     namespaces: Mutex<HashMap<Arc<str>, Arc<Namespace>>>,
     /// The message of the most recent error counted in `cache_errors`.
     last_error: Mutex<Option<String>>,
+    /// The next upload admission's id ([`Uploaded::id`]).
+    next_upload: AtomicU64,
+    /// One permit per uploaded block admitted and not yet written: bounds
+    /// the memory write-through holds, and the upload lane never overflows.
+    upload_permits: Arc<Semaphore>,
     /// Cancelled when the cache is closed or dropped: queued entry writes are
     /// skipped.
     closed: CancellationToken,
@@ -500,6 +633,8 @@ struct Core {
 pub struct NodeCache {
     core: Arc<Core>,
     writes: mpsc::Sender<WriteJob>,
+    /// The lane uploads' blocks are written from, behind `writes`.
+    uploads: mpsc::Sender<WriteJob>,
     budget_task: JoinHandle<()>,
 }
 
@@ -633,8 +768,20 @@ struct WriteJob {
     bytes: Bytes,
     meta: Arc<StoredMeta>,
     ticket: Arc<Ticket>,
+    cause: WriteCause,
     _slot: SlotGuard,
     _pending: Pending,
+    /// An uploaded block's share of the upload permits.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+/// Where an entry write's bytes came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteCause {
+    /// A read's fetch from the store.
+    Fetch,
+    /// An upload through the wrapper.
+    Upload,
 }
 
 /// Why a cached read did not produce bytes.
@@ -847,6 +994,16 @@ impl NodeCache {
     ) -> Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::try_current().context(NoRuntimeSnafu)?;
         let (writes, writes_rx) = mpsc::channel(tuning.write_queue);
+        // Room for two uploads of the largest admitted size: one upload alone
+        // never fills the lane.
+        let upload_blocks = to_usize(
+            scan_threshold(&tuning, config.budget_bytes)
+                .div_ceil(tuning.block_bytes)
+                .max(1)
+                .saturating_mul(2),
+        )
+        .min(Semaphore::MAX_PERMITS);
+        let (uploads, uploads_rx) = mpsc::channel(upload_blocks);
         let cap = config.budget_bytes;
         let low_permille = tuning.low_watermark_permille;
         let reserve = tuning.volume_reserve;
@@ -873,14 +1030,17 @@ impl NodeCache {
             gate_changed: Notify::new(),
             namespaces: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
+            next_upload: AtomicU64::new(0),
+            upload_permits: Arc::new(Semaphore::new(upload_blocks)),
             closed: CancellationToken::new(),
             _dir_lock: lock,
         });
-        runtime.spawn(run_writer(Arc::clone(&core), writes_rx));
+        runtime.spawn(run_writer(Arc::clone(&core), writes_rx, uploads_rx));
         let budget_task = runtime.spawn(run_budget(Arc::downgrade(&core)));
         Ok(Arc::new(Self {
             core,
             writes,
+            uploads,
             budget_task,
         }))
     }
@@ -923,6 +1083,7 @@ impl NodeCache {
             accesses: load(&c.accesses),
             hits: load(&c.hits),
             fetched_bytes_query: load(&c.fetched_query),
+            written_through_bytes: load(&c.written_through),
             fill_bytes: load(&c.fill_bytes),
             evicted_bytes_size: load(&c.evicted_size),
             evicted_bytes_unreferenced: load(&c.evicted_unreferenced),
@@ -1082,11 +1243,70 @@ impl NodeCache {
     /// Reads larger than this many bytes are scans: passed to the store, not
     /// admitted, never held in memory.
     pub(crate) fn scan_threshold(&self) -> u64 {
-        self.core
-            .tuning
-            .scan_bytes
-            .unwrap_or(self.core.config.budget_bytes / SCAN_SHARE)
-            .min(MAX_MATERIALIZED_BYTES)
+        scan_threshold(&self.core.tuning, self.core.config.budget_bytes)
+    }
+
+    /// The store write completes first; only then are the bytes admitted.
+    ///
+    /// Called after a successful upload of `location` (`size` bytes) under
+    /// `hold`: records the size and `put`'s e-tag and version, and queues
+    /// `payloads` (the uploaded bytes in order; `None` to admit no bytes) as
+    /// the object's blocks, through the same budget admission, fencing and
+    /// entry writes as fetched blocks. Admits nothing when another change of
+    /// the path overlapped the upload. Blocks are cut off the async executor,
+    /// and blocks with no upload permit left are dropped and counted.
+    pub(crate) fn admit_upload(
+        &self,
+        ns: &Arc<Namespace>,
+        hold: &Hold,
+        location: &Path,
+        size: u64,
+        put: &PutResult,
+        payloads: Option<Vec<PutPayload>>,
+    ) {
+        let core = &self.core;
+        let b = core.tuning.block_bytes;
+        let payloads = payloads.filter(|_| size > 0 && size <= self.scan_threshold());
+        let blocks = payloads.as_ref().map_or(0, |_| size.div_ceil(b));
+        let permits = u32::try_from(blocks).ok().and_then(|n| {
+            (n > 0)
+                .then(|| {
+                    Arc::clone(&core.upload_permits)
+                        .try_acquire_many_owned(n)
+                        .ok()
+                })
+                .flatten()
+        });
+        let (payloads, blocks) = if let (Some(p), Some(permits)) = (payloads, permits) {
+            (Some((p, permits)), blocks)
+        } else {
+            add(&core.counters.dropped_fills, blocks);
+            (None, 0)
+        };
+        let object = object_key(ns, location, size, b);
+        let keys: Vec<BlockKey> = (0..blocks).map(|i| object.block(i)).collect();
+        let Some((ticket, lead)) = hold.convert_for_upload(location, size, put, &keys) else {
+            add(&core.counters.dropped_fills, blocks);
+            return;
+        };
+        let Some((payloads, permits)) = payloads else {
+            return;
+        };
+        let task = AdmitUpload {
+            core: Arc::clone(core),
+            uploads: self.uploads.clone(),
+            keys,
+            lead,
+            ticket,
+            meta: Arc::new(StoredMeta {
+                e_tag: put.e_tag.clone(),
+                last_modified: None,
+            }),
+            payloads,
+            permits,
+            _pending: Pending::new(core),
+        };
+        drop(core.runtime.spawn(task.run()));
     }
 
     /// The size and metadata of an object with resident blocks: what lets a
@@ -1380,8 +1600,10 @@ impl FillPart {
                 bytes: block.clone(),
                 meta: Arc::clone(&meta),
                 ticket: Arc::clone(&ticket),
+                cause: WriteCause::Fetch,
                 _slot: slot,
                 _pending: Pending::new(&core),
+                _permit: None,
             };
             // Never wait for room: a fill that does not fit the queue is
             // dropped so the read is not delayed by disk writes.
@@ -1544,14 +1766,16 @@ impl Core {
     }
 
     /// Removes every resident block of `paths` of `ns`, durably, and forgets
-    /// their sizes. Returns the block bytes
+    /// their sizes and uploads. Returns the block bytes
     /// removed. A removal that is not durable turns the cache off for the
     /// namespace: its blocks could be listed again after a restart.
     async fn remove_paths(&self, ns: &Namespace, paths: &[Arc<str>]) -> Result<u64> {
         {
             let mut sizes = ns.sizes.lock();
+            let mut uploads = ns.uploads.lock();
             for path in paths {
                 sizes.remove_str(path);
+                uploads.remove(&**path);
             }
         }
         let objects: Vec<ObjectKey> = paths
@@ -1643,9 +1867,12 @@ impl Core {
             bytes,
             meta,
             ticket,
+            cause,
             _slot: slot,
             _pending: pending,
+            _permit: permit,
         } = job;
+        let _permit = permit;
         // Declared in this order so the claim is released before the write
         // stops counting as running: once `wait_idle` returns, no block of a
         // finished or dropped write is still offered from the in-flight map.
@@ -1666,7 +1893,12 @@ impl Core {
         // short a time as possible.
         drop(admitted);
         match put {
-            Ok(()) => add(&self.counters.fill_bytes, len),
+            Ok(()) => {
+                add(&self.counters.fill_bytes, len);
+                if cause == WriteCause::Upload {
+                    add(&self.counters.written_through, len);
+                }
+            }
             Err(e) => self.record_error(e.to_string()),
         }
     }
@@ -1796,15 +2028,43 @@ impl Core {
     }
 }
 
+/// The next entry write, a read's fill first, then an upload's block; `None`
+/// once both lanes are closed.
+async fn next_job(
+    writes: &mut mpsc::Receiver<WriteJob>,
+    uploads: &mut mpsc::Receiver<WriteJob>,
+) -> Option<WriteJob> {
+    future::poll_fn(|cx| {
+        let mut open = false;
+        for rx in [&mut *writes, &mut *uploads] {
+            match rx.poll_recv(cx) {
+                Poll::Ready(Some(job)) => return Poll::Ready(Some(job)),
+                Poll::Ready(None) => {}
+                Poll::Pending => open = true,
+            }
+        }
+        if open {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    })
+    .await
+}
+
 /// Runs queued entry writes, `concurrent_writes` at a time, until the cache
 /// is dropped. A write slot is taken first, then the next job.
-async fn run_writer(core: Arc<Core>, mut writes: mpsc::Receiver<WriteJob>) {
+async fn run_writer(
+    core: Arc<Core>,
+    mut writes: mpsc::Receiver<WriteJob>,
+    mut uploads: mpsc::Receiver<WriteJob>,
+) {
     let permits = Arc::new(Semaphore::new(core.tuning.concurrent_writes));
     loop {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
             break;
         };
-        let Some(job) = writes.recv().await else {
+        let Some(job) = next_job(&mut writes, &mut uploads).await else {
             break;
         };
         let core = Arc::clone(&core);
@@ -1829,6 +2089,105 @@ async fn run_budget(core: Weak<Core>) {
             return;
         };
         core.enforce_budget().await;
+    }
+}
+
+/// Reads larger than this many bytes are scans, for `tuning` and a budget
+/// of `budget_bytes`.
+fn scan_threshold(tuning: &Tuning, budget_bytes: u64) -> u64 {
+    tuning
+        .scan_bytes
+        .unwrap_or(budget_bytes / SCAN_SHARE)
+        .min(MAX_MATERIALIZED_BYTES)
+}
+
+/// `payloads`, uploaded in order, cut into blocks of `block_bytes` aligned
+/// to the object's start, as a read keys them. Copies only the blocks that
+/// span payload chunks.
+fn upload_blocks(payloads: &[PutPayload], block_bytes: u64) -> Vec<Bytes> {
+    let block = to_usize(block_bytes).max(1);
+    let mut blocks = Vec::new();
+    let mut partial = bytes::BytesMut::new();
+    for chunk in payloads.iter().flat_map(|p| p.iter()) {
+        let mut chunk = chunk.clone();
+        while !chunk.is_empty() {
+            if partial.is_empty() && chunk.len() >= block {
+                blocks.push(chunk.split_to(block));
+                continue;
+            }
+            let take = (block - partial.len()).min(chunk.len());
+            partial.extend_from_slice(&chunk.split_to(take));
+            if partial.len() == block {
+                blocks.push(partial.split().freeze());
+            }
+        }
+    }
+    if !partial.is_empty() {
+        blocks.push(partial.freeze());
+    }
+    blocks
+}
+
+/// The background half of [`NodeCache::admit_upload`]: cuts the uploaded
+/// bytes into blocks on a blocking thread, hands each to the reads waiting
+/// on its slot, and queues its entry write.
+struct AdmitUpload {
+    core: Arc<Core>,
+    uploads: mpsc::Sender<WriteJob>,
+    keys: Vec<BlockKey>,
+    lead: Vec<Lead>,
+    ticket: Arc<Ticket>,
+    meta: Arc<StoredMeta>,
+    payloads: Vec<PutPayload>,
+    permits: OwnedSemaphorePermit,
+    _pending: Pending,
+}
+
+impl AdmitUpload {
+    async fn run(self) {
+        let AdmitUpload {
+            core,
+            uploads,
+            keys,
+            lead,
+            ticket,
+            meta,
+            payloads,
+            mut permits,
+            _pending,
+        } = self;
+        let b = core.tuning.block_bytes;
+        let cut = tokio::task::spawn_blocking(move || upload_blocks(&payloads, b)).await;
+        let blocks = match cut {
+            Ok(blocks) if blocks.len() == keys.len() => blocks,
+            // Dropping the slots fails them: waiting reads go to the store.
+            _ => {
+                add(&core.counters.dropped_fills, keys.len() as u64);
+                return;
+            }
+        };
+        for (j, slot) in lead {
+            let (Some(block), Some(key)) = (blocks.get(j), keys.get(j)) else {
+                add(&core.counters.dropped_fills, 1);
+                continue;
+            };
+            slot.ready(block.clone());
+            let job = WriteJob {
+                key: key.clone(),
+                bytes: block.clone(),
+                meta: Arc::clone(&meta),
+                ticket: Arc::clone(&ticket),
+                cause: WriteCause::Upload,
+                _slot: slot,
+                _pending: Pending::new(&core),
+                _permit: permits.split(1),
+            };
+            // The lane holds as many jobs as there are permits, so it is never
+            // full; it fails only once the cache is dropped.
+            if uploads.try_send(job).is_err() {
+                add(&core.counters.dropped_fills, 1);
+            }
+        }
     }
 }
 

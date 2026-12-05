@@ -652,9 +652,15 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_disk_cache_fetched_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes the Cayenne disk cache fetched from the object store, by cause: a query's read.",
+        description: "Cumulative bytes added to the Cayenne disk cache, by cause: a query's read from the object store, or a write of the file through Spice.",
         unit: Some("By"),
-        series: &[(|stats| stats.fetched_bytes_query, Some(("cause", "query")))],
+        series: &[
+            (|stats| stats.fetched_bytes_query, Some(("cause", "query"))),
+            (
+                |stats| stats.written_through_bytes,
+                Some(("cause", "write")),
+            ),
+        ],
     },
     DiskCacheInstrument {
         name: "cayenne_disk_cache_evicted_bytes",

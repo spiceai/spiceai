@@ -106,9 +106,6 @@ Non-goals for v1:
 - **Sizing from the container's disk entitlement.** v1 sizes the cache from
   memory unless a size is set
   ([Kubernetes and sizing](#kubernetes-and-sizing)).
-- **Write-through.** The writer does not keep the files it uploads. It already
-  holds their footers and new segments in memory; through `spiced`, the
-  writer made 0.00012 data reads per query after a full refresh.
 - **Keeping a dataset fully local** ("keep-local"). This needs its own
   Enhancement.
 - **A shared cache between instances**, peer fetch, or a faster second bucket.
@@ -358,6 +355,30 @@ the wrapper's remembered size for the paths it changes.
   upload: until it completes, is aborted or is dropped). Allowlisted paths are
   never rewritten, so this is defence, not a path the engine takes.
 - **Rename** evicts the source and the target durably.
+
+### Write-through caching (cache on write)
+
+The store write completes first; only then are the bytes admitted. A put or
+multipart upload of a data file no larger than the scan threshold keeps its
+payload until the store's call returns. On success the wrapper admits it
+through the same hold that evicted the path (`Hold::convert_for_upload`),
+only if no other change of the path started or ended meanwhile and, for a
+multipart upload, every part resolved successfully. A failed put
+(`PutMode::Create`, `Update`), a failed or dropped part, an abort, or an
+overlapping delete, rename or copy admits nothing. The blocks are cut on a
+blocking thread and queued to the writer on their own lane; permits sized to
+two objects at the scan threshold bound the memory held, and blocks that do
+not fit are counted as dropped fills.
+
+The upload reports a size, an e-tag and a version, but no modification time,
+so a HEAD of an uploaded object asks the store once; when the answer matches
+what the upload reported, later plain HEADs are answered locally. A HEAD with
+a precondition, a range, a version or an extension always goes to the store,
+and nothing about uploads is persisted. A read the store answers with
+`NotFound` (a delete around the wrapper) forgets the object's metadata, size
+and blocks. A whole-object read whose metadata came from the store checks
+that it describes the bytes served; if an upload of the path landed during
+the read, the read goes to the store.
 
 The cache never deletes anything from the store. Replicas never delete data
 files at all.
@@ -736,7 +757,7 @@ and counters are published at 0 from the cache's open.
 |---|---|---|---|
 | `cayenne_disk_cache_accesses` | counter | blocks | none |
 | `cayenne_disk_cache_hits` | counter | blocks | none |
-| `cayenne_disk_cache_fetched_bytes` | counter | bytes | `cause="query"` |
+| `cayenne_disk_cache_fetched_bytes` | counter | bytes | `cause="query"\|"write"` |
 | `cayenne_disk_cache_evicted_bytes` | counter | bytes | `reason="size"\|"unreferenced"\|"corrupt"` |
 | `cayenne_disk_cache_fallbacks` | counter | none | none |
 | `cayenne_disk_cache_used_bytes` | gauge | bytes | none |
@@ -853,7 +874,7 @@ off, peak RSS, open time at the entry limit, and real S3.
 | **Foyer** as the disk engine | Silently dropped 99.8 % of a burst of puts in its default mode and kept nothing after SIGKILL; fixed capacity at build time; FIFO eviction by 16 MiB block; read P99 2.8× the slab store's under the same method; no page-cache bypass on macOS. |
 | **One file per block** | Open at 1,000,000 entries 2.7–2.8 s (a lower bound) against 0.10–0.11 s for slabs; one file per MiB. |
 | **A full mirror of the location** | No size bound; a node holds every dataset, hot or not. |
-| **Write-through first** | The writer already holds new footers and segments in memory (0.00012 data reads per query through `spiced`). The gain is on nodes that did not write. Kept as future work, into the same slabs under the same keys. |
+| **No write-through** | The writer already holds new footers and segments in memory (0.00012 data reads per query through `spiced`), but without write-through a block of a new file that the writer does read is fetched from the store although the writer just held it. Writing through costs one copy of bytes already in memory, so it is built ([Write-through caching](#write-through-caching-cache-on-write)). |
 | **A shared S3 Express tier** between nodes and S3 Standard | Adds infrastructure and a user decision; point P99 on an Express profile was 31–80 ms without a disk tier, so it does not replace one. |
 | **Hedged GETs or a first-attempt timeout** | Under a modeled heavy tail (1 % of GETs at 2–10 s), both cut P99 / P99.9 from 4,168 / 9,361 ms to 165–262 / 247–365 ms. Only modeled; no analytics engine studied hedges object-store GETs. Real S3 decides. |
 | **Compressed blocks** | Vortex files compress a further ×1.04 (lz4) to ×1.15 (zstd). |
@@ -959,7 +980,6 @@ rather than a `cayenne_` one. That scope is part of the same review.
 | Decision | What decides it |
 |---|---|
 | Surface: the parameter, the directory, metric names and log lines | Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971) PM and UX/DX sign-off |
-| Write-through on the writer, into the same slabs and keys | Fetched bytes per refresh and first-query latency on readers, measured through `spiced` |
 | Automatic sizing: the container's disk entitlement through the downward API, off below 1 GiB | Its own PM/UX review; behaviour under the kubelet's eviction thresholds |
 | Keep-local: a dataset held fully on local disk | Its own Enhancement |
 | Tail policy: a first-attempt timeout with one retry, or a hedge after the observed P95 first byte | Real S3 in-region, with at least 10,000 samples |
