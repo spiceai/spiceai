@@ -54,6 +54,7 @@ range-rescale = { path = "../range-rescale" }
 im = "15.1"
 object_store = { workspace = true }
 parking_lot = { workspace = true }
+rayon = { workspace = true }
 roaring = { workspace = true }
 runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-request-context = { path = "../runtime-request-context" }

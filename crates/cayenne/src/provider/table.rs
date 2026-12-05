@@ -31,6 +31,7 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -37119,13 +37120,10 @@ impl CayenneTableProvider {
         let deletions = self
             .load_inlined_deletion_maps_for(InlinedViewFor::Writer)
             .await?;
-        let mut view = Vec::with_capacity(entries.len());
-        for entry in entries {
-            view.push(Arc::new(
-                self.decode_and_filter_inlined_entry(entry, &deletions)?,
-            ));
-        }
-        Ok(Arc::new(view))
+        Ok(Arc::new(
+            self.decode_and_filter_inlined_entries(entries, deletions)
+                .await?,
+        ))
     }
 
     /// Write small batches directly to the metastore, optionally atomically
@@ -37656,21 +37654,17 @@ impl CayenneTableProvider {
             Vec::new()
         } else {
             let inlined_deletions = self.load_inlined_deletion_maps().await?;
-            let mut view = Vec::with_capacity(inlined.len());
-            for entry in inlined {
-                // Entries durably committed but not yet published (sequence
-                // strictly greater than the captured watermark) are skipped so an
-                // in-flight inline write's freshly committed row stays hidden
-                // until its writer publishes the paired file deletion-cache update
-                // under `scan_state_lock`.
-                if entry.sequence_number > materialized_through_sequence {
-                    continue;
-                }
-                view.push(Arc::new(
-                    self.decode_and_filter_inlined_entry(entry, &inlined_deletions)?,
-                ));
-            }
-            view
+            // Entries durably committed but not yet published (sequence strictly
+            // greater than the captured watermark) are skipped so an in-flight
+            // inline write's freshly committed row stays hidden until its writer
+            // publishes the paired file deletion-cache update under
+            // `scan_state_lock`.
+            let published: Vec<InlinedData> = inlined
+                .into_iter()
+                .filter(|entry| entry.sequence_number <= materialized_through_sequence)
+                .collect();
+            self.decode_and_filter_inlined_entries(published, inlined_deletions)
+                .await?
         };
 
         Ok(Self::assemble_inlined_cache(
@@ -37809,16 +37803,16 @@ impl CayenneTableProvider {
             // maps already include the just-published tombstones, so a new entry
             // hidden by one is dropped here too).
             let inlined_deletions = self.load_inlined_deletion_maps().await?;
-            for entry in new_entries {
-                // A row still above the (possibly just-advanced) watermark stays
-                // hidden; it is re-fetched on the next miss once published.
-                if entry.sequence_number > new_watermark {
-                    continue;
-                }
-                view.push(Arc::new(
-                    self.decode_and_filter_inlined_entry(entry, &inlined_deletions)?,
-                ));
-            }
+            // A row still above the (possibly just-advanced) watermark stays
+            // hidden; it is re-fetched on the next miss once published.
+            let published: Vec<InlinedData> = new_entries
+                .into_iter()
+                .filter(|entry| entry.sequence_number <= new_watermark)
+                .collect();
+            view.extend(
+                self.decode_and_filter_inlined_entries(published, inlined_deletions)
+                    .await?,
+            );
         }
 
         Ok(Self::assemble_inlined_cache(
@@ -37907,6 +37901,51 @@ impl CayenneTableProvider {
                 )
             })
             .collect()
+    }
+
+    /// [`Self::decode_and_filter_inlined_entry`] for each of `entries`, in parallel on
+    /// the rayon pool, returning the views in the order of `entries`.
+    ///
+    /// A rebuild of the inline view can hold dozens of multi-megabyte entries.
+    /// Decoding them one after another on the async task holds its worker thread
+    /// for the whole decode, and when the caller holds `write_lock` (an inline
+    /// flush's capture), every append waits that long. Each entry decodes on its
+    /// own, against the same deletion maps, so the views are those the sequential
+    /// decode returns. The first error is returned; a panic in a decode is an
+    /// error, not an abort of the process.
+    async fn decode_and_filter_inlined_entries(
+        &self,
+        entries: Vec<InlinedData>,
+        inlined_deletions: InlinedDeletionMaps,
+    ) -> Result<Vec<Arc<InlinedViewEntry>>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table = self.shared_handle();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                entries
+                    .into_par_iter()
+                    .map(|entry| {
+                        table
+                            .decode_and_filter_inlined_entry(entry, &inlined_deletions)
+                            .map(Arc::new)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            }));
+            // The receiver is gone only when the caller was cancelled; nothing
+            // waits for the views then.
+            let _ = tx.send(decoded);
+        });
+        let failed = || Error::Internal {
+            table: self.table_metadata.table_name.clone(),
+            message: "Failed to decode the inline rows: the decode task stopped before it finished; retry the query or write".to_string(),
+        };
+        match rx.await {
+            Ok(Ok(decoded)) => decoded,
+            Ok(Err(_panic)) | Err(_) => Err(failed()),
+        }
     }
 
     /// Decode one inline-data entry's IPC blob and apply the deletion-map filter,
@@ -87926,6 +87965,100 @@ mod tests {
         assert!(
             provider.cached_inlined_materialized_through_sequence() > 0,
             "the materialized boundary advances with the watermark on the delta path"
+        );
+    }
+
+    /// A full rebuild of the inline view decodes its entries in parallel off the
+    /// async task and returns them in sequence order, every row once: more
+    /// single-row entries than the decode spreads over, read back entry by entry
+    /// after the materialized view is dropped.
+    #[tokio::test]
+    async fn test_inline_view_rebuild_returns_every_entry_in_sequence_order() {
+        use arrow::array::Int64Array;
+        const ENTRIES: i64 = 96;
+        let ctx = SessionContext::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = temp_dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}/cayenne.db",
+                metadata_dir.to_str().expect("str path")
+            ))
+            .expect("catalog created"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .create(CreateTableOptions {
+                table_name: "parallel_rebuild".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: temp_dir
+                    .path()
+                    .join("data")
+                    .to_str()
+                    .expect("str path")
+                    .to_string(),
+                partition_column: None,
+                // Far above what the test writes, so no flush takes entries away.
+                vortex_config: VortexConfig {
+                    inline_flush_max_segments: 1_000_000,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("table created");
+        for id in 0..ENTRIES {
+            insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[id], &[id * 10])).await;
+        }
+        provider.wait_for_inline_cache_stores().await;
+
+        provider.drop_inlined_cache_for_test();
+        let refills = provider.inline_cache_refills();
+        let view = provider.cached_inlined_view().await.expect("inline view");
+        assert_eq!(
+            provider.inline_cache_refills(),
+            refills + 1,
+            "precondition: the read rebuilt the view from the metastore"
+        );
+
+        assert_eq!(
+            view.len(),
+            usize::try_from(ENTRIES).expect("entries"),
+            "one view entry per append"
+        );
+        let sequences: Vec<i64> = view.iter().map(|entry| entry.envelope.sequence_number).collect();
+        assert!(
+            sequences.windows(2).all(|pair| pair[0] < pair[1]),
+            "the entries are in sequence order: {sequences:?}"
+        );
+        let mut rows = Vec::new();
+        for entry in view.iter() {
+            for batch in &entry.batches {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64");
+                let values = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("value is Int64");
+                for row in 0..batch.num_rows() {
+                    rows.push((ids.value(row), values.value(row)));
+                }
+            }
+        }
+        assert_eq!(
+            rows,
+            (0..ENTRIES).map(|id| (id, id * 10)).collect::<Vec<_>>(),
+            "every appended row once, in the order the appends committed"
         );
     }
 
