@@ -31,7 +31,6 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -98,6 +97,7 @@ use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuil
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Fields, SchemaBuilder, SchemaRef};
 use hash_index::PrehashedBuildHasher;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use snafu::ensure;
 
 use crate::row_converter::{RowConverter, SortField};
@@ -37940,7 +37940,7 @@ impl CayenneTableProvider {
         });
         let failed = || Error::Internal {
             table: self.table_metadata.table_name.clone(),
-            message: "Failed to decode the inline rows: the decode task stopped before it finished; retry the query or write".to_string(),
+            message: INLINE_DECODE_STOPPED_MESSAGE.to_string(),
         };
         match rx.await {
             Ok(Ok(decoded)) => decoded,
@@ -50301,6 +50301,10 @@ struct InlineCacheExtensionPoint {
 /// inline cache before it captures its input (`capture_inline_flush`); far
 /// longer than one entry's decode.
 const INLINE_FLUSH_CACHE_STORE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The error a read or write of the inline rows returns when the parallel decode
+/// of their entries stopped before it finished (it panicked).
+const INLINE_DECODE_STOPPED_MESSAGE: &str = "Failed to decode the inline rows: the decode task stopped before it finished; retry the query or write";
 
 /// The appends' entries being added to the inline cache after their publish
 /// ([`CayenneTableProvider::spawn_own_append_cache_store`]): how many are in
@@ -88014,7 +88018,11 @@ mod tests {
             .await
             .expect("table created");
         for id in 0..ENTRIES {
-            insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[id], &[id * 10])).await;
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[id * 10]),
+            )
+            .await;
         }
         provider.wait_for_inline_cache_stores().await;
 
@@ -88032,7 +88040,10 @@ mod tests {
             usize::try_from(ENTRIES).expect("entries"),
             "one view entry per append"
         );
-        let sequences: Vec<i64> = view.iter().map(|entry| entry.envelope.sequence_number).collect();
+        let sequences: Vec<i64> = view
+            .iter()
+            .map(|entry| entry.envelope.sequence_number)
+            .collect();
         assert!(
             sequences.windows(2).all(|pair| pair[0] < pair[1]),
             "the entries are in sequence order: {sequences:?}"
