@@ -638,24 +638,24 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_disk_cache_accesses",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative blocks requested by reads through the Cayenne disk cache.",
-        unit: Some("{block}"),
+        description: "Cumulative byte-range lookups made by reads through the Cayenne disk cache.",
+        unit: Some("{lookup}"),
         series: &[(|stats| stats.accesses, None)],
     },
     DiskCacheInstrument {
         name: "cayenne_disk_cache_hits",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative blocks the Cayenne disk cache served without a read of the object store.",
-        unit: Some("{block}"),
+        description: "Cumulative byte-range lookups the Cayenne disk cache served without a read of the object store.",
+        unit: Some("{lookup}"),
         series: &[(|stats| stats.hits, None)],
     },
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_fetched_bytes",
+        name: "cayenne_disk_cache_inserted_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes added to the Cayenne disk cache, by cause: a query's read from the object store, or a write of the file through Spice.",
+        description: "Cumulative bytes added to the Cayenne disk cache, by cause: a read that fetched them from the object store, or a write of the file through Spice.",
         unit: Some("By"),
         series: &[
-            (|stats| stats.fetched_bytes_query, Some(("cause", "query"))),
+            (|stats| stats.fetched_bytes_query, Some(("cause", "read"))),
             (
                 |stats| stats.written_through_bytes,
                 Some(("cause", "write")),
@@ -680,11 +680,15 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         ],
     },
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_fallbacks",
+        name: "cayenne_disk_cache_errors",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative Cayenne disk cache errors reading, writing or evicting cached blocks; a read that hits one is served from the object store.",
-        unit: None,
-        series: &[(|stats| stats.fallbacks, None)],
+        description: "Cumulative Cayenne disk cache errors, by operation: reading cached byte ranges, filling the cache, or evicting from it. A read that hits one is served from the object store.",
+        unit: Some("{error}"),
+        series: &[
+            (|stats| stats.read_errors, Some(("operation", "read"))),
+            (|stats| stats.fill_errors, Some(("operation", "fill"))),
+            (|stats| stats.evict_errors, Some(("operation", "evict"))),
+        ],
     },
     DiskCacheInstrument {
         name: "cayenne_disk_cache_used_bytes",
@@ -703,8 +707,8 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_disk_cache_entries_count",
         kind: DiskCacheInstrumentKind::Gauge,
-        description: "Blocks resident in the Cayenne disk cache.",
-        unit: Some("{block}"),
+        description: "Entries resident in the Cayenne disk cache.",
+        unit: Some("{entry}"),
         series: &[(|stats| stats.entries, None)],
     },
 ];
@@ -757,6 +761,75 @@ fn register_disk_cache_instruments(
                 .build();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod disk_cache_metrics_tests {
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::Resource;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+
+    use super::register_disk_cache_instruments;
+
+    /// Each `name{label}` series a scrape reports, with its value.
+    fn scrape(stats: fn() -> Option<object_store_cache::NodeCacheStats>) -> Vec<String> {
+        let registry = prometheus::Registry::new();
+        let exporter = opentelemetry_prometheus::exporter()
+            .with_registry(registry.clone())
+            .without_scope_info()
+            .without_units()
+            .without_counter_suffixes()
+            .without_target_info()
+            .build()
+            .expect("build the Prometheus exporter");
+        let provider = SdkMeterProvider::builder()
+            .with_resource(Resource::builder_empty().build())
+            .with_reader(exporter)
+            .build();
+        register_disk_cache_instruments(&provider.meter("cayenne"), stats);
+        let mut series = Vec::new();
+        for family in registry.gather() {
+            for metric in family.get_metric() {
+                let labels: Vec<String> = metric
+                    .get_label()
+                    .iter()
+                    .map(|l| format!("{}={}", l.name(), l.value()))
+                    .collect();
+                let value = match family.get_field_type() {
+                    prometheus::proto::MetricType::COUNTER => metric.get_counter().value(),
+                    _ => metric.get_gauge().value(),
+                };
+                series.push(format!("{}{{{}}} {value}", family.name(), labels.join(",")));
+            }
+        }
+        series.sort();
+        series
+    }
+
+    /// Without an open cache a scrape reports no disk-cache series; with one,
+    /// every series and label value is reported from the start, at 0.
+    #[test]
+    fn series_are_absent_without_a_cache_and_all_published_with_one() {
+        assert_eq!(scrape(|| None), Vec::<String>::new());
+        assert_eq!(
+            scrape(|| Some(object_store_cache::NodeCacheStats::default())),
+            [
+                "cayenne_disk_cache_accesses{} 0",
+                "cayenne_disk_cache_capacity_bytes{} 0",
+                "cayenne_disk_cache_entries_count{} 0",
+                "cayenne_disk_cache_errors{operation=evict} 0",
+                "cayenne_disk_cache_errors{operation=fill} 0",
+                "cayenne_disk_cache_errors{operation=read} 0",
+                "cayenne_disk_cache_evicted_bytes{reason=corrupt} 0",
+                "cayenne_disk_cache_evicted_bytes{reason=size} 0",
+                "cayenne_disk_cache_evicted_bytes{reason=unreferenced} 0",
+                "cayenne_disk_cache_hits{} 0",
+                "cayenne_disk_cache_inserted_bytes{cause=read} 0",
+                "cayenne_disk_cache_inserted_bytes{cause=write} 0",
+                "cayenne_disk_cache_used_bytes{} 0",
+            ]
+        );
     }
 }
 

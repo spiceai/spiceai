@@ -69,7 +69,7 @@ and empty after every restart. Each Spice instance with
 `cayenne_vnext: enabled` and an `s3://` location registers a disk cache of the
 location's immutable data objects and opens it when its first object-native
 catalog is created, unless
-`runtime.params.cayenne_disk_cache_mb` is `0`. Reads fill it in 1 MiB blocks. Each table's committed
+`runtime.params.cayenne_disk_cache_mb` is `0`. Reads fill it with aligned byte ranges of each file (1 MiB entries). Each table's committed
 state decides what it keeps: files a table no longer references, or retired
 longer than the retention, are evicted.
 
@@ -163,7 +163,7 @@ flowchart TB
   Q --> S["Segment cache (memory)"]
   F -- miss --> DS
   S -- miss --> DS["DatasetScopedStore (dataset prefix)"]
-  DS --> C["Disk cache wrapper: allowlist, 1 MiB blocks"]
+  DS --> C["Disk cache wrapper: allowlist, 1 MiB entries"]
   C -- "hit" --> D[("Slabs on local disk")]
   C -- "miss: merged ranged GET" --> M["MeteredStore (cayenne_data)"]
   C -- "head, conditional, other paths, scans" --> M
@@ -181,7 +181,7 @@ through the cache.*
 |---|---|---|---|
 | Footer cache | Decoded Vortex footers | No | `cayenne_footer_cache_mb` |
 | Segment cache | Decoded column segments | No | `cayenne_segment_cache_mb` |
-| Disk cache | Raw 1 MiB blocks of data files and deletion vectors | Yes, while the volume does | `cayenne_disk_cache_mb` (for review) |
+| Disk cache | Aligned byte ranges (1 MiB entries) of data files and deletion vectors | Yes, while the volume does | `cayenne_disk_cache_mb` (for review) |
 | Object store | Every object | Yes | Unbounded |
 
 One cache serves the whole process: one directory, one budget and one
@@ -757,18 +757,23 @@ Names **for review**. The instruments are observable counters and gauges on
 the `cayenne` meter (`DISK_CACHE_INSTRUMENTS` in
 `crates/accelerators/accelerator-cayenne/src/lib.rs`), read from the cache's
 statistics at scrape time. The series are absent when no cache is installed,
-and counters are published at 0 from the cache's open.
+and counters are published at 0, with every label value, from the cache's open.
 
 | Metric | Type | Unit | Labels |
 |---|---|---|---|
-| `cayenne_disk_cache_accesses` | counter | blocks | none |
-| `cayenne_disk_cache_hits` | counter | blocks | none |
-| `cayenne_disk_cache_fetched_bytes` | counter | bytes | `cause="query"\|"write"` |
-| `cayenne_disk_cache_evicted_bytes` | counter | bytes | `reason="size"\|"unreferenced"\|"corrupt"` |
-| `cayenne_disk_cache_fallbacks` | counter | none | none |
-| `cayenne_disk_cache_used_bytes` | gauge | bytes | none |
-| `cayenne_disk_cache_capacity_bytes` | gauge | bytes | none |
-| `cayenne_disk_cache_entries_count` | gauge | blocks | none |
+| `cayenne_disk_cache_accesses` | counter | `{lookup}` | none |
+| `cayenne_disk_cache_hits` | counter | `{lookup}` | none |
+| `cayenne_disk_cache_inserted_bytes` | counter | `By` | `cause="read"\|"write"` |
+| `cayenne_disk_cache_evicted_bytes` | counter | `By` | `reason="size"\|"unreferenced"\|"corrupt"` |
+| `cayenne_disk_cache_errors` | counter | `{error}` | `operation="read"\|"fill"\|"evict"` |
+| `cayenne_disk_cache_used_bytes` | gauge | `By` | none |
+| `cayenne_disk_cache_capacity_bytes` | gauge | `By` | none |
+| `cayenne_disk_cache_entries_count` | gauge | `{entry}` | none |
+
+`operation="read"` counts failed lookups and reads of resident byte ranges,
+including entries that did not verify; `fill` a failed entry write, from a
+read or an upload; `evict` a failed reclaim or eviction. Every label value is
+published at 0 when the cache opens.
 
 Store requests stay in `state_store_request_duration_ms{feature="cayenne_data"}`,
 which with the cache on counts misses only, so it no longer tracks query
@@ -780,9 +785,10 @@ or snapshot asserts:
 
 - INFO when the first object-native catalog opens the cache: ``The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 8.0 GiB, an eighth of memory. Set `runtime.params.cayenne_disk_cache_mb` to change it. See: <docs>``. With a configured budget, the line ends ``set by `runtime.params.cayenne_disk_cache_mb`. See: <docs>`` without the instruction to change it. When the volume's reserve lowers the capacity: ``The Cayenne disk cache for data in '<location>' is on at '<dir>': 512 MiB of its 64.0 GiB budget (set by `runtime.params.cayenne_disk_cache_mb`), as the cache leaves 15.0 GiB free on its volume (15.5 GiB free now). See: <docs>``. At a capacity of 0, the line begins `The Cayenne disk cache for data in '<location>' has no room` and names the fix.
 - INFO when the first object-native catalog uses a non-`s3://` location with no configured budget: ``The Cayenne disk cache is off: it caches only `s3://` locations, so every read of Cayenne data in '<location>' goes to the object store. See: <docs>``.
-- WARN (INFO when the size is unset): `The Cayenne disk cache is off: '<dir>' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in '<location>' goes to the object store. Run Spice with its data directory on a local disk. See: <docs>`, and the same for a network or remote filesystem.
+- WARN (INFO when neither setting is given): `The Cayenne disk cache is off: '<dir>' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in '<location>' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: <docs>`, and the same for a network or remote filesystem.
 - WARN when the size is set but the cache cannot apply (no `cayenne_vnext`, a cluster role, no or a non-`s3://` location, a value that is not a number), naming the reason and the fix.
-- WARN, at most once a minute: `The Cayenne disk cache at '<dir>' had 3 error(s) in the last minute reading, writing or evicting cached blocks, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '<dir>'. Last cause: <error>. See: <docs>`
+- WARN, at most once a minute: `The Cayenne disk cache at '<dir>' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '<dir>'. Last cause: <error>. See: <docs>`
+- WARN, once, when the cache turns itself off because an eviction could not be made durable: `The Cayenne disk cache for data in '<location>' is off until restart because an eviction could not be saved, so reads of that location go to the object store. Restart Spice to turn it back on, and check the disk that holds '<dir>'. Cause: <error>. See: <docs>`
 - WARN, at most once a minute per dataset, when a reconciliation round fails, naming the dataset and what the user observes.
 - WARN when the close at shutdown fails or times out: the next start rescans the last slab; no data is lost.
 

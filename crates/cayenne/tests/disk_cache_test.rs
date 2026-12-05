@@ -768,16 +768,22 @@ async fn install_replaces_a_closed_disk_cache() {
     let second = open_cache(&second_dir, 8 << 20).await;
     assert!(cayenne::disk_cache::install(
         Arc::clone(&first),
-        first_dir.path().to_path_buf()
+        first_dir.path().to_path_buf(),
+        "s3://bucket/state/".to_string()
     ));
     assert!(!cayenne::disk_cache::install(
         Arc::clone(&second),
-        second_dir.path().to_path_buf()
+        second_dir.path().to_path_buf(),
+        "s3://bucket/state/".to_string()
     ));
     cayenne::disk_cache::close_process_disk_cache(std::time::Duration::from_secs(5)).await;
     assert!(cayenne::disk_cache::process_disk_cache().is_none());
     assert!(
-        cayenne::disk_cache::install(Arc::clone(&second), second_dir.path().to_path_buf()),
+        cayenne::disk_cache::install(
+            Arc::clone(&second),
+            second_dir.path().to_path_buf(),
+            "s3://bucket/state/".to_string()
+        ),
         "a closed cache is replaced"
     );
     let installed = cayenne::disk_cache::process_disk_cache().expect("installed");
@@ -815,7 +821,8 @@ async fn close_with_no_time_left_still_seals_the_cache() {
     assert_eq!(idx(&dir), 0, "the slab being written has no index yet");
     assert!(cayenne::disk_cache::install(
         Arc::clone(&cache),
-        dir.path().to_path_buf()
+        dir.path().to_path_buf(),
+        "s3://bucket/state/".to_string()
     ));
     cayenne::disk_cache::close_process_disk_cache(std::time::Duration::ZERO).await;
     assert_eq!(idx(&dir), 1, "the close sealed the slab");

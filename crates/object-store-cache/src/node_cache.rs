@@ -243,11 +243,16 @@ pub struct NodeCacheStats {
     pub evicted_bytes_unreferenced: u64,
     /// Block bytes dropped because their entry did not verify.
     pub evicted_bytes_corrupt: u64,
-    /// Cache errors: block-store read errors, entries that did not verify
-    /// (checksum, length, key), failed entry writes and failed evictions. A
-    /// read that hits one is served from the object store.
-    /// [`NodeCache::last_error`] holds the most recent error's message.
-    pub fallbacks: u64,
+    /// Errors reading resident byte ranges: block-store read errors and
+    /// entries that did not verify (checksum, length, key). The read is
+    /// served from the object store. [`NodeCache::last_error`] holds the most
+    /// recent error's message, for every operation.
+    pub read_errors: u64,
+    /// Errors writing an entry, from a read's fill or an upload.
+    pub fill_errors: u64,
+    /// Errors reclaiming space or evicting an object; a failed eviction turns
+    /// the cache off for its namespace ([`NodeCache::disabled`]).
+    pub evict_errors: u64,
     /// Reads passed to the object store untouched: HEAD requests, conditional
     /// reads, paths the `cacheable` predicate rejects, empty or invalid
     /// ranges, ranges past the object's end, and reads of a namespace the
@@ -278,6 +283,17 @@ pub struct NodeCacheStats {
     pub entries: u64,
 }
 
+/// What a cache error interrupted, as counted in [`NodeCacheStats`].
+#[derive(Debug, Clone, Copy)]
+enum ErrorOp {
+    /// A lookup or read of resident byte ranges.
+    Read,
+    /// An entry write, from a fill or an upload.
+    Fill,
+    /// Reclaiming space or evicting an object.
+    Evict,
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     accesses: AtomicU64,
@@ -287,7 +303,9 @@ struct Counters {
     fill_bytes: AtomicU64,
     evicted_size: AtomicU64,
     evicted_unreferenced: AtomicU64,
-    cache_errors: AtomicU64,
+    read_errors: AtomicU64,
+    fill_errors: AtomicU64,
+    evict_errors: AtomicU64,
     bypass_reads: AtomicU64,
     admission_bypass_reads: AtomicU64,
     dropped_fills: AtomicU64,
@@ -394,6 +412,8 @@ pub(crate) struct Namespace {
     /// go to the store and nothing of it is written, until the cache is
     /// opened again.
     disabled: AtomicBool,
+    /// The message of the error that turned the namespace off.
+    disabled_cause: Mutex<Option<String>>,
 }
 
 impl Namespace {
@@ -403,6 +423,7 @@ impl Namespace {
             sizes: Mutex::new(Sizes::default()),
             uploads: Mutex::new(Lru::new(MAX_SIZES)),
             disabled: AtomicBool::new(false),
+            disabled_cause: Mutex::new(None),
         }
     }
 
@@ -609,8 +630,11 @@ struct Core {
     /// Per-namespace state, created by the first call that names the
     /// namespace and kept while the cache is open.
     namespaces: Mutex<HashMap<Arc<str>, Arc<Namespace>>>,
-    /// The message of the most recent error counted in `cache_errors`.
+    /// The message of the most recent error counted by [`ErrorOp`].
     last_error: Mutex<Option<String>>,
+    /// Signalled when a namespace turns off ([`NodeCache::turned_off`]); a
+    /// signal with no waiter is kept for the next one.
+    turned_off: Notify,
     /// The next upload admission's id ([`Uploaded::id`]).
     next_upload: AtomicU64,
     /// One permit per uploaded block admitted and not yet written: bounds
@@ -1030,6 +1054,7 @@ impl NodeCache {
             gate_changed: Notify::new(),
             namespaces: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
+            turned_off: Notify::new(),
             next_upload: AtomicU64::new(0),
             upload_permits: Arc::new(Semaphore::new(upload_blocks)),
             closed: CancellationToken::new(),
@@ -1088,7 +1113,9 @@ impl NodeCache {
             evicted_bytes_size: load(&c.evicted_size),
             evicted_bytes_unreferenced: load(&c.evicted_unreferenced),
             evicted_bytes_corrupt: store_counters.corrupt_bytes,
-            fallbacks: load(&c.cache_errors) + store_counters.corrupt_reads,
+            read_errors: load(&c.read_errors) + store_counters.corrupt_reads,
+            fill_errors: load(&c.fill_errors),
+            evict_errors: load(&c.evict_errors),
             bypass_reads: load(&c.bypass_reads),
             admission_bypass_reads: load(&c.admission_bypass_reads),
             dropped_fills: load(&c.dropped_fills),
@@ -1103,11 +1130,34 @@ impl NodeCache {
     }
 
     /// The message of the most recent cache error counted in
-    /// [`NodeCacheStats::fallbacks`] (an entry that did not verify is counted
+    /// [`NodeCacheStats`]'s errors (an entry that did not verify is counted
     /// without one), or `None` when there was none.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
         self.core.last_error.lock().clone()
+    }
+
+    /// The namespaces the cache turned itself off for because an eviction
+    /// could not be made durable, each with the error's message. They stay
+    /// off until the cache is opened again.
+    #[must_use]
+    pub fn disabled(&self) -> Vec<(String, String)> {
+        self.core
+            .namespaces
+            .lock()
+            .values()
+            .filter_map(|ns| {
+                let cause = ns.disabled_cause.lock().clone()?;
+                Some((ns.name.to_string(), cause))
+            })
+            .collect()
+    }
+
+    /// Completes when a namespace has turned off since the last call
+    /// completed (or since the cache opened), so a single watcher reports
+    /// each [`NodeCache::disabled`] change promptly.
+    pub async fn turned_off(&self) {
+        self.core.turned_off.notified().await;
     }
 
     /// The size of the blocks the cache reads and stores; a read of any byte
@@ -1178,7 +1228,7 @@ impl NodeCache {
     /// running, is durable, and a fill of the object that started before it
     /// is dropped instead of written. Removed blocks' disk space is reclaimed
     /// with their slabs. An error making the removal durable turns the cache
-    /// off for the namespace and is counted in [`NodeCacheStats::fallbacks`];
+    /// off for the namespace and is counted in [`NodeCacheStats::evict_errors`];
     /// it is not returned.
     pub async fn evict_unreferenced(
         &self,
@@ -1633,15 +1683,22 @@ impl Core {
         ns
     }
 
-    /// Counts a cache error and records its message as the last one.
-    fn record_error(&self, message: String) {
-        add(&self.counters.cache_errors, 1);
+    /// Counts a cache error of `op` and records its message as the last one.
+    fn record_error(&self, op: ErrorOp, message: String) {
+        add(self.error_counter(op), 1);
         *self.last_error.lock() = Some(message);
     }
 
+    fn error_counter(&self, op: ErrorOp) -> &AtomicU64 {
+        match op {
+            ErrorOp::Read => &self.counters.read_errors,
+            ErrorOp::Fill => &self.counters.fill_errors,
+            ErrorOp::Evict => &self.counters.evict_errors,
+        }
+    }
+
     /// The requested parts of resident blocks, `None` for each part not
-    /// read. Every part a store error left unread counts as one cache
-    /// fallback.
+    /// read. Every part a store error left unread counts as one read error.
     async fn lookup_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Vec<Option<Bytes>> {
         if reads.is_empty() {
             return Vec::new();
@@ -1649,23 +1706,26 @@ impl Core {
         let parts = self.store.get_parts(reads).await;
         for failed in parts.errors {
             add(
-                &self.counters.cache_errors,
+                &self.counters.read_errors,
                 failed.parts.saturating_sub(1) as u64,
             );
-            self.record_error(failed.error.to_string());
+            self.record_error(ErrorOp::Read, failed.error.to_string());
         }
         if parts.found.len() == reads.len() {
             return parts.found;
         }
         add(
-            &self.counters.cache_errors,
+            &self.counters.read_errors,
             reads.len().saturating_sub(1) as u64,
         );
-        self.record_error(format!(
-            "A cache part read returned {} results for {} blocks",
-            parts.found.len(),
-            reads.len()
-        ));
+        self.record_error(
+            ErrorOp::Read,
+            format!(
+                "A cache part read returned {} results for {} blocks",
+                parts.found.len(),
+                reads.len()
+            ),
+        );
         vec![None; reads.len()]
     }
 
@@ -1798,7 +1858,16 @@ impl Core {
     /// durable: reads go to the store, fills in progress are dropped.
     fn disable(&self, ns: &Namespace, cause: &crate::Error) {
         ns.disabled.store(true, Ordering::SeqCst);
-        self.record_error(format!(
+        let first = {
+            let mut disabled_cause = ns.disabled_cause.lock();
+            let first = disabled_cause.is_none();
+            disabled_cause.get_or_insert_with(|| cause.to_string());
+            first
+        };
+        if first {
+            self.turned_off.notify_one();
+        }
+        self.record_error(ErrorOp::Evict, format!(
             "Failed to evict objects of namespace '{}' from the node cache, so the cache is off for that namespace until it is opened again: {cause}",
             ns.name
         ));
@@ -1899,7 +1968,7 @@ impl Core {
                     add(&self.counters.written_through, len);
                 }
             }
-            Err(e) => self.record_error(e.to_string()),
+            Err(e) => self.record_error(ErrorOp::Fill, e.to_string()),
         }
     }
 
@@ -1976,7 +2045,7 @@ impl Core {
         let reclaimed = self.store.reclaim(heat, &|| over(self)).await;
         add(&self.counters.evicted_size, reclaimed.freed);
         if let Some(e) = reclaimed.error {
-            self.record_error(e.to_string());
+            self.record_error(ErrorOp::Evict, e.to_string());
         }
         reclaimed.freed
     }

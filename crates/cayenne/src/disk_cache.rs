@@ -42,7 +42,7 @@ use crate::CAYENNE_DOCS_URL as CAYENNE_DOCS;
 use crate::dataset_storage::DataFileKind;
 
 /// How often cache errors since the last report are reported, at most once.
-const FALLBACK_REPORT_PERIOD: Duration = Duration::from_secs(60);
+const ERROR_REPORT_PERIOD: Duration = Duration::from_secs(60);
 
 /// The least time a shutdown gives the cache to close, however little of its
 /// timeout is left: closing writes one index file.
@@ -54,6 +54,8 @@ const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
 struct Installed {
     cache: Arc<NodeCache>,
     dir: PathBuf,
+    /// The `runtime.state.location` whose data files the cache holds.
+    location: String,
     /// Cancelled once, by [`close_process_disk_cache`] under the write lock of
     /// [`PROCESS_DISK_CACHE`].
     closed: CancellationToken,
@@ -170,14 +172,15 @@ pub fn register_deferred_info(message: String) -> bool {
     register_deferred(DeferredAction::Report(message))
 }
 
-/// Make `cache`, opened in `dir`, the process's disk cache, and start
-/// reporting its errors. Returns false, and changes nothing, when an open
-/// cache is installed already: a second runtime in one process keeps the
-/// first one's. A closed one is replaced.
-pub fn install(cache: Arc<NodeCache>, dir: PathBuf) -> bool {
+/// Make `cache`, opened in `dir` for the data in `location`, the process's
+/// disk cache, and start reporting its errors. Returns false, and changes
+/// nothing, when an open cache is installed already: a second runtime in one
+/// process keeps the first one's. A closed one is replaced.
+pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     let installed = Arc::new(Installed {
         cache,
         dir,
+        location,
         closed: CancellationToken::new(),
     });
     {
@@ -191,7 +194,7 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf) -> bool {
         *current = Some(Arc::clone(&installed));
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn(report_fallbacks(installed));
+        runtime.spawn(report_errors(installed));
     }
     true
 }
@@ -264,26 +267,40 @@ fn close_timeout_warning(dir: &str, waited: Duration) -> String {
     )
 }
 
-/// Every minute, one WARN when `installed` had errors since the last one,
-/// until it is closed.
-async fn report_fallbacks(installed: Arc<Installed>) {
+/// Until `installed` is closed: one WARN, once, as soon as it turns itself
+/// off, and every minute one WARN when it had errors since the last one.
+async fn report_errors(installed: Arc<Installed>) {
     let mut reported = 0_u64;
+    let mut reported_off = false;
+    let dir = installed.dir.display().to_string();
+    let mut every_period = tokio::time::interval_at(
+        tokio::time::Instant::now() + ERROR_REPORT_PERIOD,
+        ERROR_REPORT_PERIOD,
+    );
     loop {
         tokio::select! {
             () = installed.closed.cancelled() => return,
-            () = tokio::time::sleep(FALLBACK_REPORT_PERIOD) => {}
+            () = installed.cache.turned_off(), if !reported_off => {
+                if let Some((_, cause)) = installed.cache.disabled().into_iter().next() {
+                    reported_off = true;
+                    tracing::warn!("{}", turned_off_warning(&installed.location, &dir, &cause));
+                }
+                continue;
+            }
+            _ = every_period.tick() => {}
         }
-        let fallbacks = installed.cache.stats().fallbacks;
-        if fallbacks > reported {
+        let stats = installed.cache.stats();
+        let errors = stats.read_errors + stats.fill_errors + stats.evict_errors;
+        if errors > reported {
             tracing::warn!(
                 "{}",
-                fallback_warning(
-                    &installed.dir.display().to_string(),
-                    fallbacks - reported,
+                errors_warning(
+                    &dir,
+                    errors - reported,
                     installed.cache.last_error().as_deref(),
                 )
             );
-            reported = fallbacks;
+            reported = errors;
         }
     }
 }
@@ -291,10 +308,19 @@ async fn report_fallbacks(installed: Arc<Installed>) {
 /// The WARN for `count` cache errors in the last report period. An error can
 /// come from a read, a fill or an eviction; only a read that hits one goes to
 /// the object store.
-fn fallback_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
-    let cause = cause.unwrap_or("a cached block did not verify");
+fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
+    let cause = cause.unwrap_or("a cached byte range did not verify");
+    let errors = if count == 1 { "error" } else { "errors" };
     format!(
-        "The Cayenne disk cache at '{dir}' had {count} error(s) in the last minute reading, writing or evicting cached blocks, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne disk cache at '{dir}' had {count} {errors} in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
+    )
+}
+
+/// The WARN, once, for a cache that turned itself off for `location` because
+/// an eviction could not be made durable.
+fn turned_off_warning(location: &str, dir: &str, cause: &str) -> String {
+    format!(
+        "The Cayenne disk cache for data in '{location}' is off until restart because an eviction could not be saved, so reads of that location go to the object store. Restart Spice to turn it back on, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -543,11 +569,11 @@ mod tests {
         }
     }
 
-    /// The fallback reporter stops when the cache closes, not at its next
+    /// The error reporter stops when the cache closes, not at its next
     /// report.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn fallback_reporter_exits_when_the_cache_closes() {
+    async fn error_reporter_exits_when_the_cache_closes() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cache = NodeCache::open(object_store_cache::NodeCacheConfig::new(
             dir.path(),
@@ -558,9 +584,10 @@ mod tests {
         let installed = Arc::new(Installed {
             cache,
             dir: dir.path().to_path_buf(),
+            location: "s3://bucket/state/".to_string(),
             closed: CancellationToken::new(),
         });
-        let reporter = tokio::spawn(report_fallbacks(Arc::clone(&installed)));
+        let reporter = tokio::spawn(report_errors(Arc::clone(&installed)));
         tokio::task::yield_now().await;
         let closed_at = tokio::time::Instant::now();
         installed.closed.cancel();
@@ -654,14 +681,30 @@ mod tests {
     }
 
     #[test]
-    fn fallback_warning_names_the_dir_the_count_and_the_cause() {
+    fn errors_warning_names_the_dir_the_count_and_the_cause() {
         assert_eq!(
-            fallback_warning(
+            errors_warning(
                 "/data/cache/objects",
                 3,
                 Some("Failed to read cache file x")
             ),
-            "The Cayenne disk cache at '/data/cache/objects' had 3 error(s) in the last minute reading, writing or evicting cached blocks, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: Failed to read cache file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne disk cache at '/data/cache/objects' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: Failed to read cache file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            errors_warning("/data/cache/objects", 1, None),
+            "The Cayenne disk cache at '/data/cache/objects' had 1 error in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: a cached byte range did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn turned_off_warning_names_the_location_the_dir_and_the_cause() {
+        assert_eq!(
+            turned_off_warning(
+                "s3://bucket/state/",
+                "/srv/.spice/data/cache/objects",
+                "Failed to write tombstone: No space left on device (os error 28)"
+            ),
+            "The Cayenne disk cache for data in 's3://bucket/state/' is off until restart because an eviction could not be saved, so reads of that location go to the object store. Restart Spice to turn it back on, and check the disk that holds '/srv/.spice/data/cache/objects'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }

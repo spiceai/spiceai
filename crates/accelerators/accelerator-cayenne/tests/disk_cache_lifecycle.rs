@@ -99,7 +99,11 @@ fn register_test_opener(cache_dir: &std::path::Path, calls: Arc<AtomicUsize>) {
         let cache = NodeCache::open(NodeCacheConfig::new(&cache_dir, 32 << 20))
             .await
             .expect("open cache");
-        assert!(cayenne::disk_cache::install(cache, cache_dir));
+        assert!(cayenne::disk_cache::install(
+            cache,
+            cache_dir,
+            "s3://bucket/state/".to_string()
+        ));
     }));
 }
 

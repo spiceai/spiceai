@@ -459,7 +459,11 @@ async fn restart_keeps_entries() {
             "round {round}: every block read is a hit: {stats:?}"
         );
         assert_eq!(stats.fetched_bytes_query, 0, "round {round}: {stats:?}");
-        assert_eq!(stats.fallbacks, 0, "round {round}: {stats:?}");
+        assert_eq!(
+            (stats.read_errors, stats.fill_errors, stats.evict_errors),
+            (0, 0, 0),
+            "round {round}: {stats:?}"
+        );
     }
 }
 
@@ -536,7 +540,7 @@ async fn short_entry_is_refetched() {
         "only the short block is fetched: {:?}",
         cache.stats()
     );
-    assert_eq!(cache.stats().fallbacks, 1, "{:?}", cache.stats());
+    assert_eq!(cache.stats().read_errors, 1, "{:?}", cache.stats());
     cache.wait_idle().await;
     // Rewritten at full length: exactly one complete copy, read without a GET.
     find_in_slabs(tmp.path(), &block2);
@@ -569,7 +573,7 @@ async fn short_entry_is_refetched() {
     let gets = store.gets();
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     assert_eq!(store.gets() - gets, 1, "only the short block is fetched");
-    assert_eq!(cache.stats().fallbacks, 0);
+    assert_eq!(cache.stats().read_errors, 0);
     cache.wait_idle().await;
     find_in_slabs(tmp.path(), &block2);
     let gets = store.gets();
@@ -1318,7 +1322,7 @@ async fn dropped_cache_writes_do_not_reach_a_reopened_directory() {
     read_check(&cached, &c, 0..MIB, &c_bytes).await;
     let stats = second.stats();
     assert_eq!(
-        (store.gets() - gets, stats.fallbacks),
+        (store.gets() - gets, stats.read_errors),
         (0, 0),
         "c's entry was damaged by the dropped cache's write: {stats:?}"
     );

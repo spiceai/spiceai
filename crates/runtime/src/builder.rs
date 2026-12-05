@@ -1412,7 +1412,7 @@ fn disk_cache_unusable_path_message(
 /// The WARN line for a cache directory another cache holds.
 fn disk_cache_locked_message(location: &str, dir: &std::path::Path) -> String {
     format!(
-        "The Cayenne disk cache is off: another cache, in this or another process, uses '{}', so every read of Cayenne data in '{location}' goes to the object store. Give each Spice process its own data directory, or its own `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}`. See: {CAYENNE_DOCS}",
+        "The Cayenne disk cache is off: another cache, in this or another process, uses '{}', so every read of Cayenne data in '{location}' goes to the object store. Give each Spice process its own data directory, or set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}`. See: {CAYENNE_DOCS}",
         dir.display()
     )
 }
@@ -1437,14 +1437,22 @@ fn disk_cache_non_s3_message(location: &str) -> String {
     )
 }
 
-/// `bytes` for a log line: MiB below 1 GiB, GiB with one decimal above.
+/// `bytes` for a log line: whole MiB below 1 GiB, then GiB below 1 TiB and
+/// TiB above, with one decimal (truncated, so a size is never overstated).
 fn format_bytes(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+    const TIB: u64 = 1 << 40;
+    let tenths = |unit: u64| {
+        let tenths = u128::from(bytes) * 10 / u128::from(unit);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
     if bytes < GIB {
         format!("{} MiB", bytes / MIB)
+    } else if bytes < TIB {
+        format!("{} GiB", tenths(GIB))
     } else {
-        format!("{}.{} GiB", bytes / GIB, bytes % GIB * 10 / GIB)
+        format!("{} TiB", tenths(TIB))
     }
 }
 
@@ -1491,7 +1499,6 @@ fn disk_cache_opened_message(
 fn disk_cache_volume_refused_message(
     location: &str,
     dir: &std::path::Path,
-    dir_configured: bool,
     refusal: &data_accelerator_api::storage::DiskCacheVolumeRefusal,
 ) -> String {
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
@@ -1506,17 +1513,8 @@ fn disk_cache_volume_refused_message(
             "a cache there is no faster than the object store it caches",
         ),
     };
-    let fix = if dir_configured {
-        format!(
-            "Set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` to a directory on a local disk."
-        )
-    } else {
-        format!(
-            "Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` to a directory on one."
-        )
-    };
     format!(
-        "The Cayenne disk cache is off: '{dir}' is {volume}, and {why}, so every read of Cayenne data in '{location}' goes to the object store. {fix} See: {CAYENNE_DOCS}"
+        "The Cayenne disk cache is off: '{dir}' is {volume}, and {why}, so every read of Cayenne data in '{location}' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` to one. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -1590,7 +1588,7 @@ async fn open_disk_cache(
     .ok()
     .flatten();
     if let Some(refusal) = refusal {
-        let message = disk_cache_volume_refused_message(&location, &dir, dir_configured, &refusal);
+        let message = disk_cache_volume_refused_message(&location, &dir, &refusal);
         if explicit {
             tracing::warn!("{message}");
         } else {
@@ -1630,7 +1628,7 @@ async fn open_disk_cache(
         .flatten();
     let reserve = space.map(|space| cache.volume_reserve_bytes(space.total));
     let capacity = cache.stats().capacity_bytes;
-    if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone()) {
+    if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone(), location.clone()) {
         let message = disk_cache_opened_message(
             &location,
             &dir,
@@ -2409,7 +2407,7 @@ mod test {
             ClusterRole, DiskCacheBudget, DiskCacheDecision, create_disk_cache_dir,
             disk_cache_decision, disk_cache_default_budget_bytes, disk_cache_locked_message,
             disk_cache_non_s3_message, disk_cache_open_failed_message, disk_cache_opened_message,
-            disk_cache_unusable_path_message, disk_cache_volume_refused_message,
+            disk_cache_unusable_path_message, disk_cache_volume_refused_message, format_bytes,
         };
         use data_accelerator_api::storage::DiskCacheVolumeRefusal;
         use spicepod::component::runtime::RuntimeState;
@@ -2739,7 +2737,7 @@ mod test {
             );
             assert_eq!(
                 disk_cache_locked_message(location, dir),
-                "The Cayenne disk cache is off: another cache, in this or another process, uses '/mnt/nvme/spice-cache', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Give each Spice process its own data directory, or its own `runtime.params.cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne disk cache is off: another cache, in this or another process, uses '/mnt/nvme/spice-cache', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Give each Spice process its own data directory, or set `runtime.params.cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
             assert_eq!(
                 disk_cache_open_failed_message(location, dir, &cause),
@@ -2756,35 +2754,43 @@ mod test {
                 disk_cache_volume_refused_message(
                     location,
                     dir,
-                    false,
                     &DiskCacheVolumeRefusal::InMemory {
                         fstype: "tmpfs".to_string()
                     }
                 ),
-                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to a directory on one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
             assert_eq!(
                 disk_cache_volume_refused_message(
                     location,
                     dir,
-                    false,
                     &DiskCacheVolumeRefusal::Remote {
                         fstype: "fuse.s3fs".to_string()
                     }
                 ),
-                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is on a network or remote filesystem (fuse.s3fs), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to a directory on one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is on a network or remote filesystem (fuse.s3fs), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
-            assert_eq!(
-                disk_cache_volume_refused_message(
-                    location,
-                    Path::new("/mnt/share/cache"),
-                    true,
-                    &DiskCacheVolumeRefusal::Remote {
-                        fstype: "nfs4".to_string()
-                    }
-                ),
-                "The Cayenne disk cache is off: '/mnt/share/cache' is on a network or remote filesystem (nfs4), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Set `runtime.params.cayenne_disk_cache_path` to a directory on a local disk. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-            );
+        }
+
+        /// Sizes print in whole MiB below 1 GiB, then GiB and TiB with one
+        /// decimal, never rounded up.
+        #[test]
+        fn sizes_print_in_mib_gib_and_tib() {
+            const TIB: u64 = 1 << 40;
+            for (bytes, text) in [
+                (0, "0 MiB"),
+                (512 * MIB, "512 MiB"),
+                (GIB - 1, "1023 MiB"),
+                (GIB, "1.0 GiB"),
+                (GIB + GIB / 2, "1.5 GiB"),
+                (64 * GIB + GIB / 2, "64.5 GiB"),
+                (TIB - 1, "1023.9 GiB"),
+                (TIB, "1.0 TiB"),
+                (TIB * 8 / 5 + 1, "1.6 TiB"),
+                (u64::MAX, "16777215.9 TiB"),
+            ] {
+                assert_eq!(format_bytes(bytes), text, "{bytes}");
+            }
         }
 
         #[test]

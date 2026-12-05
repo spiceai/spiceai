@@ -574,7 +574,11 @@ async fn ranges_match_inner_store() {
         let stats = cache.stats();
         eprintln!("pass {pass}: {stats:?}");
         assert_eq!(stats.dropped_fills, 0, "seed {seed}: fills were dropped");
-        assert_eq!(stats.fallbacks, 0, "seed {seed}: cache errors");
+        assert_eq!(
+            (stats.read_errors, stats.fill_errors, stats.evict_errors),
+            (0, 0, 0),
+            "seed {seed}: cache errors"
+        );
         // One fetch and one write per block, also when the ranges of one
         // `get_ranges` call share blocks.
         assert_eq!(
@@ -855,7 +859,7 @@ async fn unwritable_dir_serves_from_store() {
         cache.wait_idle().await;
         let stats = cache.stats();
         // Every block's entry write failed and was counted; nothing cached.
-        assert_eq!(stats.fallbacks, 3 * round, "{stats:?}");
+        assert_eq!(stats.fill_errors, 3 * round, "{stats:?}");
         assert_eq!(stats.entries, 0, "{stats:?}");
         assert_eq!(store.gets(), round);
     }
@@ -906,7 +910,7 @@ async fn deleted_dir_serves_from_store() {
         assert_same(&got, &obj, "read with a deleted cache directory");
         cache.wait_idle().await;
         let stats = cache.stats();
-        assert_eq!(stats.fallbacks, 3 * round, "{stats:?}");
+        assert_eq!(stats.fill_errors, 3 * round, "{stats:?}");
         assert_eq!(stats.entries, 0, "{stats:?}");
         assert_eq!(store.gets(), round);
     }
@@ -940,7 +944,11 @@ async fn deleted_dir_serves_from_store() {
     warm_cache.wait_idle().await;
     let filled = warm_cache.stats();
     assert_eq!(filled.entries, 2, "{filled:?}");
-    assert_eq!(filled.fallbacks, 0, "{filled:?}");
+    assert_eq!(
+        (filled.read_errors, filled.fill_errors, filled.evict_errors),
+        (0, 0, 0),
+        "{filled:?}"
+    );
     std::fs::remove_dir_all(&dir2).expect("delete warm cache dir");
 
     for round in 1..=2u64 {
@@ -960,7 +968,7 @@ async fn deleted_dir_serves_from_store() {
         // fetched once and its write, which needs a new slab file, fails.
         assert_eq!(stats.hits - hits_before, 2, "{stats:?}");
         assert_eq!(store.gets() - gets_before, 1, "round {round}");
-        assert_eq!(stats.fallbacks, round, "{stats:?}");
+        assert_eq!(stats.fill_errors, round, "{stats:?}");
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.fill_bytes, 2 * MIB, "{stats:?}");
     }
@@ -1008,7 +1016,7 @@ async fn failing_block_store_serves_from_store() {
         .expect("bytes");
     assert_same(&got, &obj, "read with failing block-store reads");
     let stats = cache.stats();
-    assert_eq!(stats.fallbacks, 3, "{stats:?}");
+    assert_eq!(stats.read_errors, 3, "{stats:?}");
     assert_eq!(store.gets(), 2);
 }
 
@@ -1129,7 +1137,7 @@ async fn corrupt_block_same_length_is_refetched() {
         .expect("bytes");
     assert_same(&got, &obj, "read after corruption");
     let stats = cache.stats();
-    assert_eq!(stats.fallbacks, 1, "{stats:?}");
+    assert_eq!(stats.read_errors, 1, "{stats:?}");
     assert_eq!(store.gets(), 2, "the corrupt block is fetched again");
 
     // The block was rewritten: the next read is all hits.
@@ -1189,7 +1197,7 @@ async fn corrupt_requested_chunk_is_dropped_and_refetched() {
         ..usize::try_from(range.end).expect("range end");
     assert_same(&got, &obj.slice(expected), "read after chunk corruption");
     let stats = cache.stats();
-    assert_eq!(stats.fallbacks, 1, "{stats:?}");
+    assert_eq!(stats.read_errors, 1, "{stats:?}");
     assert_eq!(stats.evicted_bytes_corrupt, MIB, "{stats:?}");
     assert_eq!(store.gets(), 2, "corrupt chunk did not fall back");
 }
@@ -1300,7 +1308,7 @@ async fn seeded_subranges_match_source_across_chunk_and_block_boundaries() {
     }
     let after = cache.stats();
     assert_eq!(store.gets(), 1, "a random sub-range missed");
-    assert_eq!(after.fallbacks - before.fallbacks, 0, "{after:?}");
+    assert_eq!(after.read_errors - before.read_errors, 0, "{after:?}");
     assert_eq!(
         after.hits - before.hits,
         after.accesses - before.accesses,
@@ -1870,7 +1878,11 @@ async fn huge_object_ranges_do_not_overflow() {
         cache.wait_idle().await;
     }
     let stats = cache.stats();
-    assert_eq!(stats.fallbacks, 0, "{stats:?}");
+    assert_eq!(
+        (stats.read_errors, stats.fill_errors, stats.evict_errors),
+        (0, 0, 0),
+        "{stats:?}"
+    );
     // The last four blocks and the first one are resident.
     assert_eq!(stats.entries, 5, "{stats:?}");
 }
@@ -2315,7 +2327,11 @@ async fn stats_count_blocks_bytes_and_errors() {
     assert_eq!(s.entries, 5, "{s:?}");
     assert_eq!(s.used_bytes, 5 * (MIB + 4096), "{s:?}");
     assert_eq!(s.capacity_bytes, 1 << 30, "{s:?}");
-    assert_eq!(s.fallbacks, 0, "{s:?}");
+    assert_eq!(
+        (s.read_errors, s.fill_errors, s.evict_errors),
+        (0, 0, 0),
+        "{s:?}"
+    );
     assert_eq!(cache.last_error(), None);
 
     // Eviction by reference.
@@ -2339,7 +2355,7 @@ async fn stats_count_blocks_bytes_and_errors() {
     assert_same(&got, &block0, "a block 0 after corruption");
     let s = cache.stats();
     assert_eq!(s.evicted_bytes_corrupt, MIB, "{s:?}");
-    assert_eq!(s.fallbacks, 1, "{s:?}");
+    assert_eq!(s.read_errors, 1, "{s:?}");
 
     // A failing disk read is a fallback, and its error is reported.
     failing.fail_gets.store(true, Ordering::SeqCst);
@@ -2350,7 +2366,7 @@ async fn stats_count_blocks_bytes_and_errors() {
             .slice(usize::try_from(MIB).expect("MiB")..usize::try_from(2 * MIB).expect("2 MiB")),
         "a block 1",
     );
-    assert_eq!(cache.stats().fallbacks, 2);
+    assert_eq!(cache.stats().read_errors, 2);
     let last = cache.last_error().expect("an error");
     assert!(last.contains("injected read failure"), "{last}");
 }

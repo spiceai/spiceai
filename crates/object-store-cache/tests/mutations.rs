@@ -179,7 +179,11 @@ async fn failed_eviction_turns_the_namespace_off_and_forwards_the_delete() {
     assert_eq!(cache.stats().entries, 6);
 
     failing.fail_remove.store(true, Ordering::SeqCst);
-    let fallbacks = cache.stats().fallbacks;
+    assert_eq!(cache.disabled(), Vec::new());
+    tokio::time::timeout(Duration::from_millis(50), cache.turned_off())
+        .await
+        .expect_err("nothing has turned off yet");
+    let evict_errors = cache.stats().evict_errors;
     cached
         .delete(&a)
         .await
@@ -206,12 +210,22 @@ async fn failed_eviction_turns_the_namespace_off_and_forwards_the_delete() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.entries, 6, "nothing filled: {stats:?}");
-    assert_eq!(stats.fallbacks, fallbacks + 1, "{stats:?}");
+    assert_eq!(stats.evict_errors, evict_errors + 1, "{stats:?}");
     let last = cache.last_error().expect("the failure is reported");
     assert!(
         last.contains("injected tombstone failure") && last.contains(NS),
         "{last}"
     );
+    let disabled = cache.disabled();
+    assert_eq!(disabled.len(), 1, "{disabled:?}");
+    assert_eq!(disabled[0].0, NS, "{disabled:?}");
+    assert!(
+        disabled[0].1.contains("injected tombstone failure"),
+        "{disabled:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), cache.turned_off())
+        .await
+        .expect("turning off is signalled to the watcher");
     // Another namespace keeps its cache.
     let gets = store.gets();
     read_all(&other, &b, &b_bytes).await;
