@@ -39,6 +39,9 @@ pub use routes::get_api_doc;
 #[cfg(feature = "models")]
 mod gemini_tests;
 pub(crate) mod host_policy;
+#[cfg(test)]
+#[cfg(feature = "mcp")]
+mod mcp_session_tests;
 #[cfg(feature = "mcp")]
 mod mcp_transport;
 #[cfg(test)]

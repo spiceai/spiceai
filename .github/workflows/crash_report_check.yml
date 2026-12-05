@@ -101,7 +101,7 @@ jobs:
           AWS_SESSION_TOKEN: ${{ steps.rustfs.outputs.session-token }}
         run: |
           set -euo pipefail
-          TEST_BIN=$(cargo test -p spiced --lib --profile "$PROFILE" --no-run \
+          TEST_BIN=$(cargo test --locked -p spiced --lib --profile "$PROFILE" --no-run \
             --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact"
                        and (.target.kind | contains(["lib"]))

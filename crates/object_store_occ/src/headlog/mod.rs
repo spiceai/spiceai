@@ -260,6 +260,38 @@ impl Writer {
         &self.state
     }
 
+    /// The generation this writer took the head over at. Unlike the lease in
+    /// [`Self::state`], which records the last head read and may be a later
+    /// writer's, it never changes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Read the shared head again: `None` while it is still the head this
+    /// writer last published or read, otherwise the head there now, as after a
+    /// takeover. One conditional GET, which transfers no head while it is
+    /// unchanged on a store that reports entity tags.
+    /// # Errors
+    /// Returns an error on a transport failure or a head that does not decode.
+    pub async fn changed_head(&self) -> Result<Option<Head>> {
+        let options = object_store::GetOptions {
+            if_none_match: self.state.version.e_tag.clone(),
+            ..object_store::GetOptions::default()
+        };
+        let result = match self
+            .store
+            .get_opts(&self.prefix.clone().join("head"), options)
+            .await
+        {
+            Ok(result) => result,
+            Err(object_store::Error::NotModified { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let latest = decode_head(result).await?;
+        Ok((latest.head != self.state.head).then_some(latest.head))
+    }
+
     /// A failure of background sealing after acceptance, observed when the copy
     /// is collected. Commit still returns Accepted; a later prepare retries the
     /// immutable copy before dropping.
@@ -464,6 +496,21 @@ impl Writer {
             }
         }
         Err(Error::RetryExhausted)
+    }
+
+    /// Learn `attempt`'s outcome from the head without sending it again: `Some`
+    /// once the head settles it, `None` while the head is still at the version
+    /// the attempt replaces, so it may yet land. A caller that will not resend
+    /// it (its own caller was already told the outcome is unknown) fences it
+    /// instead by taking the log over at a new generation, which moves the head
+    /// off that version.
+    /// # Errors
+    /// An unreadable head or missing referenced object returns an error; nothing is written.
+    pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
+        self.validate_attempt(attempt)?;
+        self.pending = Some(attempt.attempt_id.clone());
+        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        self.classify(attempt, state).await
     }
 
     /// Resolve from retained history; if the base version still exists, retry
@@ -804,6 +851,20 @@ const CHECKPOINTS: &str = "checkpoints";
 const SPILLED: &str = "records";
 fn numbered(prefix: &Path, directory: &str, number: u64) -> Path {
     prefix.clone().join(directory).join(format!("{number:020}"))
+}
+/// The generation of the writer that last took the log at `prefix` over, or
+/// `None` when it has no head yet. A writer lease grants each takeover a
+/// generation above this one.
+/// # Errors
+/// Returns an error when the head cannot be read or decoded.
+pub async fn head_generation(store: &dyn ObjectStore, prefix: &Path) -> Result<Option<u64>> {
+    match read_head(store, prefix).await {
+        Ok(state) => Ok(Some(state.head.lease)),
+        Err(Error::Storage {
+            source: object_store::Error::NotFound { .. },
+        }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 async fn read_head(store: &dyn ObjectStore, prefix: &Path) -> Result<HeadState> {
     let result = store.get(&prefix.clone().join("head")).await?;

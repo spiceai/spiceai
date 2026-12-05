@@ -362,7 +362,12 @@ async fn decode_parameterized_request(
     let cached = if let Some(key) = plan_key.as_ref()
         && let Some(plans) = datafusion.plans_cache_provider()
     {
-        plans.get_raw_key(&key.as_u64()).await
+        plans
+            .get_raw_key_validated(
+                &key.as_u64(),
+                &crate::datafusion::plan_matches_scanned_tables,
+            )
+            .await
     } else {
         None
     };
