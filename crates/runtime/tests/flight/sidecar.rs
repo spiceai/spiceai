@@ -78,9 +78,9 @@ async fn sidecar_substrait_connector_roundtrip() -> anyhow::Result<()> {
     test_request_context().scope(async {
         let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str(API_KEY)]))
             as Arc<dyn FlightBasicAuth + Send + Sync>;
-        let (_channel, upstream, metrics_port) =
+        let (_channel, upstream, ports) =
             start_spice_test_app_with_metrics_port(Some(auth), None, None, None).await?;
-        let endpoint = format!("http://127.0.0.1:{}", metrics_port - 1);
+        let endpoint = format!("http://127.0.0.1:{}", ports.flight);
         let input = RecordBatch::try_from_iter(vec![
             ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as arrow::array::ArrayRef),
             ("value", Arc::new(Int64Array::from(vec![Some(11), None, Some(-7), Some(0)]))),
@@ -487,7 +487,7 @@ async fn lookup_upstream() -> anyhow::Result<(String, RecordBatch)> {
 async fn lookup_upstream_labelled(labels: [&str; 4]) -> anyhow::Result<(String, RecordBatch)> {
     let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str(API_KEY)]))
         as Arc<dyn FlightBasicAuth + Send + Sync>;
-    let (_channel, upstream, metrics_port) =
+    let (_channel, upstream, ports) =
         start_spice_test_app_with_metrics_port(Some(auth), None, None, None).await?;
     let input = RecordBatch::try_from_iter(vec![
         (
@@ -516,7 +516,7 @@ async fn lookup_upstream_labelled(labels: [&str; 4]) -> anyhow::Result<(String, 
     upstream
         .ctx
         .register_batch("remote_lookups", input.clone())?;
-    Ok((format!("http://127.0.0.1:{}", metrics_port - 1), input))
+    Ok((format!("http://127.0.0.1:{}", ports.flight), input))
 }
 
 /// A sidecar with a `spice.ai:remote_lookups` dataset per `(name, endpoint)`,
@@ -882,7 +882,7 @@ async fn concurrent_lookups_bound_to_one_template_keep_their_own_values() -> any
         .scope(async {
             let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str(API_KEY)]))
                 as Arc<dyn FlightBasicAuth + Send + Sync>;
-            let (_channel, upstream, metrics_port) =
+            let (_channel, upstream, ports) =
                 start_spice_test_app_with_metrics_port(Some(auth), None, None, None).await?;
             let ids: Vec<i64> = (1..=64).collect();
             let input = RecordBatch::try_from_iter(vec![
@@ -902,7 +902,7 @@ async fn concurrent_lookups_bound_to_one_template_keep_their_own_values() -> any
             upstream
                 .ctx
                 .register_batch("remote_lookups", input.clone())?;
-            let endpoint = format!("http://127.0.0.1:{}", metrics_port - 1);
+            let endpoint = format!("http://127.0.0.1:{}", ports.flight);
             let (sidecar, _) = lookup_sidecar(&[("lookups", &endpoint)], &input).await?;
             let stats = || sidecar.datafusion().federated_template_stats();
 

@@ -293,6 +293,11 @@ impl Spiced {
         self.extra_args = args;
     }
 
+    /// The arguments `spiced` is given on every start.
+    pub fn extra_args(&self) -> &[String] {
+        &self.extra_args
+    }
+
     /// Connects over TLS, trusting `ca`, from now on.
     pub fn set_tls(&mut self, ca: Option<PathBuf>) -> Result<()> {
         self.tls_ca = ca;
@@ -455,7 +460,7 @@ impl Spiced {
 
         // A container left behind by an interrupted run would hold the name.
         let _ = std::process::Command::new("docker")
-            .args(["rm", "-f", &run.name])
+            .args(["rm", "-f", "-v", &run.name])
             .output();
         let dir = std::path::absolute(&self.dir)?;
         let owner = std::fs::metadata(&dir)?;

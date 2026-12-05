@@ -36,7 +36,7 @@ use super::admission::{
     Admission, Budgets, Limits as JobLimits, MAX_JOB_RESULT_BYTES, Refusal, StoredEntry,
 };
 use super::error::Error;
-use super::state::{JobResult, JobState, JobStatus, now_ms_or_zero};
+use super::state::{JobResult, JobState, JobStatus, now_ms_or_zero, now_us_or_zero};
 use super::store::JobStore;
 use runtime_metrics::async_queries::{self as async_query_metrics, ActiveStatus, RejectionReason};
 
@@ -405,10 +405,10 @@ impl JobExecutor {
         // The caller's budget on this scheduler decides first, in memory, so a refused
         // submission writes nothing and an admitted one writes only its job.
         let job_id = JobStore::generate_job_id();
-        let admission = self
+        let (admission, submission_order) = self
             .runner
             .budgets
-            .admit(&owner, &job_id, now_ms_or_zero())
+            .admit_ordered(&owner, &job_id, now_us_or_zero())
             .map_err(refusal_error)?;
         if admission == Admission::Pending {
             self.runner.pending.lock().insert(
@@ -424,7 +424,13 @@ impl JobExecutor {
 
         let state = match self
             .job_store
-            .create_job_with_id(job_id.clone(), request, read_only, owner.clone())
+            .create_job_with_id(
+                job_id.clone(),
+                request,
+                read_only,
+                owner.clone(),
+                Some(submission_order),
+            )
             .await
         {
             Ok(state) => state,
@@ -513,7 +519,16 @@ impl JobExecutor {
                         })
                 })
                 .collect();
-        orphaned.sort_by_key(|job| job.created_at_ms);
+        // In the order the stopped scheduler queued them: creation times alone tie for jobs
+        // submitted within the same millisecond. The job id breaks any tie left, so the order
+        // never depends on the listing's.
+        orphaned.sort_by(|a, b| {
+            (a.takeover_order(), a.created_at_ms, &a.job_id).cmp(&(
+                b.takeover_order(),
+                b.created_at_ms,
+                &b.job_id,
+            ))
+        });
         for job in orphaned {
             let job_id = job.job_id.as_str();
             let owner = job.owner_scope().to_string();
@@ -534,14 +549,22 @@ impl JobExecutor {
                 }
                 continue;
             }
-            let Some(admission) = self.runner.budgets.take_over_pending(&owner, job_id) else {
+            let Some((admission, submission_order)) =
+                self.runner
+                    .budgets
+                    .take_over_pending(&owner, job_id, now_us_or_zero())
+            else {
                 tracing::debug!(
                     job_id,
                     "Not taking over the queued async query yet: its caller's queue here is full"
                 );
                 continue;
             };
-            match self.job_store.take_over_pending_job(job).await {
+            match self
+                .job_store
+                .take_over_pending_job(job, submission_order)
+                .await
+            {
                 Ok(Some(_)) => {
                     tracing::info!(
                         job_id,
@@ -2188,6 +2211,105 @@ mod tests {
         assert_eq!(executor.runner.budgets.counts(PUBLIC_JOB_OWNER), (0, 1));
     }
 
+    /// Queued queries a stopped scheduler admitted within the same millisecond are taken over in
+    /// the order it admitted them, whichever order the job listing returns them in.
+    #[tokio::test]
+    async fn queued_queries_submitted_in_one_millisecond_are_taken_over_in_order() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gone = limited_executor(
+            Arc::new(JobStore::new(Arc::clone(&store), "test", "node-gone")),
+            QUEUE_TWO,
+        );
+        let first = gone
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+        let second = gone
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+        assert!(
+            first.submission_order < second.submission_order,
+            "admitted in submission order: {:?} then {:?}",
+            first.submission_order,
+            second.submission_order
+        );
+        // Created within the same millisecond, and listed with the later one first, as a
+        // listing of jobs with equal creation times may return them.
+        let mut tied = second.clone();
+        tied.created_at_ms = first.created_at_ms;
+        let job_store = Arc::new(JobStore::new(Arc::clone(&store), "test", "node-1"));
+        let executor = limited_executor(Arc::clone(&job_store), QUEUE_ONLY);
+        executor
+            .recover_queued(&[tied, first.clone()], &std::collections::HashSet::new())
+            .await;
+
+        // Room for one: the one admitted first is taken over, the other waits for a later sweep.
+        assert_eq!(
+            driver_of(&job_store, &first.job_id).await.as_deref(),
+            Some("node-1"),
+            "the first admitted is taken over"
+        );
+        assert_eq!(
+            driver_of(&job_store, &second.job_id).await.as_deref(),
+            Some("node-gone"),
+            "the second admitted waits"
+        );
+    }
+
+    /// A queued query taken over waits behind the taking scheduler's own, and its record says so:
+    /// when that scheduler stops too, the next one starts them in the order it queued them, not
+    /// by when each was first submitted.
+    #[tokio::test]
+    async fn a_taken_over_query_keeps_its_place_through_a_second_takeover() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let first_gone = limited_executor(
+            Arc::new(JobStore::new(Arc::clone(&store), "test", "node-gone")),
+            QUEUE_ONLY,
+        );
+        let older = first_gone
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+
+        let second_store = Arc::new(JobStore::new(Arc::clone(&store), "test", "node-1"));
+        let second = limited_executor(Arc::clone(&second_store), QUEUE_TWO);
+        let own = second
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+        let jobs = second_store.list_jobs(None).await.expect("jobs listed");
+        second
+            .recover_queued(&jobs, &std::collections::HashSet::new())
+            .await;
+        let older = second_store.get_job(&older.job_id).await.expect("exists");
+        assert_eq!(older.scheduler_node.as_deref(), Some("node-1"));
+        assert!(
+            older.submission_order > own.submission_order,
+            "queued behind node-1's own: {:?} after {:?}",
+            older.submission_order,
+            own.submission_order
+        );
+
+        // node-1 stops; node-2, with room for one, takes over the one node-1 queued first.
+        let third_store = Arc::new(JobStore::new(Arc::clone(&store), "test", "node-2"));
+        let third = limited_executor(Arc::clone(&third_store), QUEUE_ONLY);
+        let jobs = third_store.list_jobs(None).await.expect("jobs listed");
+        third
+            .recover_queued(&jobs, &std::collections::HashSet::new())
+            .await;
+        assert_eq!(
+            driver_of(&third_store, &own.job_id).await.as_deref(),
+            Some("node-2"),
+            "node-1's own query was first in its queue"
+        );
+        assert_eq!(
+            driver_of(&third_store, &older.job_id).await.as_deref(),
+            Some("node-1"),
+            "the one node-1 took over waits"
+        );
+    }
+
     /// A queued job that names this scheduler but that it does not hold (its submission failed
     /// after the record was written) is failed once the grace period has passed, and left alone
     /// before then.
@@ -2220,6 +2342,91 @@ mod tests {
                 .expect("exists")
                 .status,
             JobStatus::Failed
+        );
+    }
+
+    /// Runs one recovery sweep over the stopped scheduler's queued public job, with `fault` (if
+    /// any) armed on the take-over write, then a later sweep once the job is past the unheld
+    /// grace period, and returns what this scheduler holds after the first sweep and the job
+    /// as stored after each sweep.
+    async fn take_over_queued_with(
+        fault: Option<object_store_sim::fault::Fault>,
+    ) -> ((usize, usize), JobState, JobState) {
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let job = job_written_by(&inner, "node-gone", PUBLIC_JOB_OWNER).await;
+        let faults = Arc::new(object_store_sim::fault::FaultStore::new(inner));
+        if let Some(fault) = fault {
+            faults.arm(object_store_sim::Op::Cas, |_| true, fault);
+        }
+        let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&faults) as _;
+        let job_store = Arc::new(JobStore::new(store, "test", "node-1"));
+        let executor = limited_executor(Arc::clone(&job_store), QUEUE_ONLY);
+        executor
+            .recover_queued(
+                std::slice::from_ref(&job),
+                &std::collections::HashSet::new(),
+            )
+            .await;
+        let held = executor.runner.budgets.counts(PUBLIC_JOB_OWNER);
+        let after_take_over = job_store.get_job(&job.job_id).await.expect("exists");
+
+        // A later sweep, by when the job is older than the grace an unheld job gets.
+        let mut listed = after_take_over.clone();
+        listed.created_at_ms = listed.created_at_ms.saturating_sub(UNHELD_GRACE_MS + 1_000);
+        executor
+            .recover_queued(&[listed], &std::collections::HashSet::new())
+            .await;
+        let after_next_sweep = job_store.get_job(&job.job_id).await.expect("exists");
+        (held, after_take_over, after_next_sweep)
+    }
+
+    /// A queued public job taken over from a stopped scheduler is held here and stays queued.
+    #[tokio::test]
+    async fn a_taken_over_queued_job_is_held_here() {
+        let (held, taken, later) = take_over_queued_with(None).await;
+        assert_eq!(
+            (taken.status, taken.scheduler_node.as_deref()),
+            (JobStatus::Pending, Some("node-1"))
+        );
+        assert_eq!(held, (0, 1), "queued here");
+        assert_eq!(later.status, JobStatus::Pending, "a held job is not failed");
+    }
+
+    /// The take-over write lands, but its answer is lost (`DropResponse`), or looks like a
+    /// conflict because the object store client retried a 5xx and the retry failed its
+    /// condition (`RetriedConflict`). This scheduler now owns the job in storage, so it must
+    /// hold it, as it does when the answer arrives.
+    #[tokio::test]
+    async fn a_taken_over_queued_job_is_held_when_the_take_over_answer_is_lost() {
+        use object_store_sim::fault::Fault;
+        for fault in [Fault::DropResponse, Fault::RetriedConflict] {
+            assert_taken_over_queued_job_is_held(fault).await;
+        }
+    }
+
+    async fn assert_taken_over_queued_job_is_held(fault: object_store_sim::fault::Fault) {
+        let (held, taken, later) = take_over_queued_with(Some(fault)).await;
+        let observed = format!(
+            "{fault:?}: after the take-over: stored {:?} on {:?}, held here {held:?}; after the next sweep: stored {:?}, error {:?}",
+            taken.status,
+            taken.scheduler_node,
+            later.status,
+            later.error.as_ref().map(|e| e.message.as_str()),
+        );
+        assert_eq!(
+            (taken.status, taken.scheduler_node.as_deref()),
+            (JobStatus::Pending, Some("node-1")),
+            "the take-over write landed; {observed}"
+        );
+        assert_eq!(
+            held,
+            (0, 1),
+            "the job this scheduler took over is queued here; {observed}"
+        );
+        assert_eq!(
+            later.status,
+            JobStatus::Pending,
+            "the job this scheduler took over is not failed as an abandoned submission; {observed}"
         );
     }
 
@@ -2273,6 +2480,13 @@ mod tests {
     /// Limits that admit one running and two queued queries per caller.
     const ONE_EACH_TWO_QUEUED: JobLimits = JobLimits {
         running: 1,
+        pending: 2,
+        stored_bytes: u64::MAX,
+    };
+
+    /// Limits under which every query waits, two per caller, so nothing starts.
+    const QUEUE_TWO: JobLimits = JobLimits {
+        running: 0,
         pending: 2,
         stored_bytes: u64::MAX,
     };

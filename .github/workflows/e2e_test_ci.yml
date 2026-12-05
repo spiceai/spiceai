@@ -203,8 +203,9 @@ jobs:
     timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
     env:
       # `http-functions` for test/spicescript/secret-redaction.yaml, which registers
-      # remote functions.
-      E2E_SPICED_FEATURES: 'tpc-extension,models,http-functions'
+      # remote functions. `snapshots` for test/spicescript/snapshots-disabled.yaml, so
+      # it covers the build that carries acceleration snapshots (the `-data` release).
+      E2E_SPICED_FEATURES: 'tpc-extension,models,http-functions,snapshots'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

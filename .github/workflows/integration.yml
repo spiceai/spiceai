@@ -301,8 +301,8 @@ jobs:
           #
           # Widening the set preserves each target's test selection because this set is a
           # superset of what that target was already built with -- not because the targets
-          # are ungated. They are gated: `integration_aws_sdk` gates on
-          # `all(databricks, delta_lake)`. Every one of those features is in this set, so
+          # are ungated. They are gated: `integration_aws_sdk` gates on `delta_lake`.
+          # Every one of those features is in this set, so
           # every gate that was satisfied before is still satisfied.
           # `postgres`/`mysql`/`delta_lake`/`adbc` is the combination
           # `make test-integration` runs; `adbc` compiles the `duckdb:` and DuckLake
@@ -328,7 +328,7 @@ jobs:
 
           archive all_targets cargo nextest archive --locked "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
-            --test integration_snapshot_refresh --test credential_provider \
+            --test credential_provider \
             --test partition_table_provider \
             --features "${FEAT}" --archive-file integration_tests.tar.zst
 
@@ -1038,31 +1038,6 @@ jobs:
             python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["value"])' \
               > "$AWS_WEB_IDENTITY_TOKEN_FILE"
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=aws-sdk-credential-bridge::credential_provider)'
-
-  test-snapshot-refresh:
-    # Assumes a CI AWS role, so it runs from integration_aws.yml; see that file.
-    needs: [build, check_changes]
-    if: needs.check_changes.outputs.relevant_changes == 'true'
-    permissions:
-      contents: read
-      id-token: write  # RustFS credentials
-    uses: ./.github/workflows/integration_aws.yml
-    with:
-      job: test-snapshot-refresh
-    # By name, exactly what the called workflow declares in on.workflow_call.secrets.
-    secrets:
-      CI_AWS_DATABRICKS_DELTA_ROLE_ARN: ${{ secrets.CI_AWS_DATABRICKS_DELTA_ROLE_ARN }}
-      CI_AWS_DYNAMODB_ROLE_ARN: ${{ secrets.CI_AWS_DYNAMODB_ROLE_ARN }}
-      CI_AWS_ICEBERG_ROLE_ARN: ${{ secrets.CI_AWS_ICEBERG_ROLE_ARN }}
-      CI_AWS_PULL_REQUEST_ROLE_ARN: ${{ secrets.CI_AWS_PULL_REQUEST_ROLE_ARN }}
-      CI_AWS_S3_VECTORS_ROLE_ARN: ${{ secrets.CI_AWS_S3_VECTORS_ROLE_ARN }}
-      CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN: ${{ secrets.CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN }}
-      ORACLE_CLOUD_CONNECTION_STRING: ${{ secrets.ORACLE_CLOUD_CONNECTION_STRING }}
-      ORACLE_CLOUD_PASSWORD: ${{ secrets.ORACLE_CLOUD_PASSWORD }}
-      ORACLE_CLOUD_USERNAME: ${{ secrets.ORACLE_CLOUD_USERNAME }}
-      ORACLE_CLOUD_WALLET_SSO_CERT: ${{ secrets.ORACLE_CLOUD_WALLET_SSO_CERT }}
-      SPICE_SECRET_SPICEAI_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_KEY }}
-      SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY }}
 
   test-data-components:
     environment: ci

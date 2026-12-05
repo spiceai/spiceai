@@ -412,7 +412,8 @@ async fn run_step(
                 "`start` with `wait: false` starts one `spiced`, and this instance also runs executors or a sidecar"
             );
             apply_patch(instance, patch.as_ref())?;
-            instance.spiced.start(&instance.spicepod_yaml)?;
+            let spicepod_yaml = instance.served_spicepod_yaml()?;
+            instance.spiced.start(&spicepod_yaml)?;
             if !*wait {
                 return Ok(format!(" ({:.1}s)", started.elapsed().as_secs_f64()));
             }
@@ -483,8 +484,9 @@ async fn run_step(
                 }
             }
             apply_patch(instance, patch.as_ref())?;
+            let spicepod_yaml = instance.served_spicepod_yaml()?;
             let starting = Instant::now();
-            instance.spiced.start(&instance.spicepod_yaml)?;
+            instance.spiced.start(&spicepod_yaml)?;
             let timeout = ready_timeout.unwrap_or(ready_default);
             // A scheduler with accelerations is ready only once an executor
             // has joined and loaded them, so the executor starts first.
@@ -625,7 +627,8 @@ async fn run_step(
         }
         Action::EditSpicepod(patch) => {
             apply_patch(instance, Some(patch))?;
-            instance.spiced.write_spicepod(&instance.spicepod_yaml)?;
+            let spicepod_yaml = instance.served_spicepod_yaml()?;
+            instance.spiced.write_spicepod(&spicepod_yaml)?;
         }
         Action::Write {
             source,

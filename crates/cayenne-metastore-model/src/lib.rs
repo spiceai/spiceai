@@ -29,6 +29,7 @@ mod source_positions;
 mod standby;
 mod state_rules;
 mod transactions;
+mod unknown_outcome;
 mod window;
 mod write_units;
 
@@ -126,7 +127,7 @@ const CURRENT_DEFECTS: [&str; 3] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 51] = [
+const REPLAYED_AGAINST_CODE: [&str; 54] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -175,6 +176,9 @@ const REPLAYED_AGAINST_CODE: [&str; 51] = [
     "transactions-txn-no-matching-0-exhaust",
     "transactions-txn-no-prepared-check-1-exhaust",
     "transactions-txn-no-reservation-0-exhaust",
+    "unknown-outcome-no-fence-2-exhaust",
+    "unknown-outcome-stale-read-2-exhaust",
+    "unknown-outcome-wait-2-exhaust",
     "window-storage-7-exhaust",
     "window-storage-gc-early-5-exhaust",
     "window-storage-no-exists-5-exhaust",
@@ -1917,6 +1921,30 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "unknown-outcome-wait-2-exhaust",
+            family: "unknown-outcome",
+            mode: "wait",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "unknown-outcome-stale-read-2-exhaust",
+            family: "unknown-outcome",
+            mode: "stale-read",
+            bound: 2,
+            seed: None,
+            failure: "logical write never applied twice",
+        },
+        Run {
+            name: "unknown-outcome-no-fence-2-exhaust",
+            family: "unknown-outcome",
+            mode: "no-fence",
+            bound: 2,
+            seed: None,
+            failure: "unknown commit never lands after the log resumes",
+        },
+        Run {
             name: "concurrent-floor-aligned-6-exhaust",
             family: "floors",
             mode: "floor-aligned",
@@ -3642,7 +3670,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         && *expectation == Expectation::Sometimes;
     let standby_required = matches!(
         run.family,
-        "standby" | "object-names" | "reads" | "data-files"
+        "standby" | "object-names" | "reads" | "data-files" | "unknown-outcome"
     ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
     let promotion_required = run.family == "cold-promotion"
@@ -4038,6 +4066,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "concurrent" => v.visit(concurrent::Protocol::new(r.mode, r.bound), r, None),
         "state-rules" => v.visit(state_rules::Protocol::new(r.mode, r.bound), r, None),
         "mem-tier" => v.visit(mem_tier::Protocol::new(r.mode, r.bound), r, None),
@@ -4135,6 +4164,14 @@ pub use schema::{
     Action as SchemaAction, Copy as SchemaCopy, INCOMPATIBLE as SCHEMA_INCOMPATIBLE,
     INSTANCES as SCHEMA_INSTANCES, Instance as SchemaInstance, Protocol as SchemaProtocol,
     State as SchemaState, Status as SchemaStatus,
+};
+
+/// The `unknown-outcome` family, for a replay of its traces through the real
+/// code (`crates/cayenne/tests/object_native_commit_fault_test.rs`,
+/// `unknown_outcome_replay`).
+pub use unknown_outcome::{
+    Action as UnknownOutcomeAction, Protocol as UnknownOutcomeProtocol,
+    State as UnknownOutcomeState,
 };
 
 pub use transactions::Step as TransactionStep;
@@ -4365,7 +4402,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 7] = [
+    const TEXT_ONLY: [&str; 8] = [
         "action-compatibility",
         "index-runs",
         "position-deletes",
@@ -4373,6 +4410,7 @@ mod explorer_tests {
         "read-delivery",
         "schema",
         "state-rules",
+        "unknown-outcome",
     ];
 
     /// Walks each run's model along seeded random paths and renders every
@@ -4471,7 +4509,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 30, "{:?}", render.families);
+        assert_eq!(render.families.len(), 31, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

@@ -72,7 +72,7 @@ Only for a reason that one process or one link cannot satisfy. Each separate `[[
 - **A custom `main`** (`harness = false`).
 - **Libraries that cannot share a process.** chDB and DuckDB cannot both be linked into one process, so `cayenne`'s chDB result-correctness lane is its own binary.
 - **macOS can't load runtime's `integration` binary in the sign-off gate.** On the macOS sign-off runner, loading it aborts with `dyld cache '(null)' not loaded: syscall to map cache into shared region failed`. Tests the gate runs therefore stay out of it (`rate_control`, `metrics`, `cayenne_runtime_tuning`).
-- **A CI step of its own**, with its own credentials, feature set or retry budget (`runtime`'s `integration_aws_sdk`, `integration_snapshot_refresh`, `integration_models`, `retention_oom`).
+- **A CI step of its own**, with its own credentials, feature set or retry budget (`runtime`'s `integration_aws_sdk`, `integration_models`, `retention_oom`).
 
 ## nextest selection and overrides
 

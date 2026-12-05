@@ -82,6 +82,9 @@ jobs:
       statuses: read
       # pulls.listCommits for pure-revert fast-track detection
       pull-requests: read
+      # actions.getWorkflowRun and listJobsForWorkflowRun for the Evidence
+      # section's run links; a private repository refuses them without it
+      actions: read
     steps:
       # An explicit sign-off verdict on the head commit answers the only question
       # this job asks, so it is settled before anything below can route around

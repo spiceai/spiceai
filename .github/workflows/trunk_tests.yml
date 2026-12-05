@@ -50,6 +50,11 @@ on:
         description: 'A versioned release branch (release/X.Y) whose head to test, with that commit''s own build (default: trunk)'
         required: false
         type: string
+      manual_live:
+        description: 'Also run the live scripts tagged `manual`, starting the Databricks Spark cluster they need'
+        required: false
+        type: boolean
+        default: false
 
 run-name: ${{ inputs.branch && format('Trunk tests on {0}', inputs.branch) || 'Trunk tests' }}
 
@@ -264,13 +269,16 @@ jobs:
       ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
       ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
       ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
+      CI_AWS_ICEBERG_ROLE_ARN: ${{ secrets.CI_AWS_ICEBERG_ROLE_ARN }}
       CI_AWS_PULL_REQUEST_ROLE_ARN: ${{ secrets.CI_AWS_PULL_REQUEST_ROLE_ARN }}
       CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN: ${{ secrets.CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN }}
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
       OPENAI_WIF_AUDIENCE: ${{ secrets.OPENAI_WIF_AUDIENCE }}
       SPICE_SECRET_HF_TOKEN: ${{ secrets.SPICE_SECRET_HF_TOKEN }}
+      SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY }}
     with:
+      manual_live: ${{ inputs.manual_live == true }}
       needs_resolve_build_run: ${{ needs.resolve.outputs.build_run }}
       needs_resolve_sha: ${{ needs.resolve.outputs.sha }}
 

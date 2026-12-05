@@ -22,6 +22,8 @@ on:
         required: true
       ANTHROPIC_WORKSPACE_ID:
         required: true
+      CI_AWS_ICEBERG_ROLE_ARN:
+        required: true
       CI_AWS_PULL_REQUEST_ROLE_ARN:
         required: true
       CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN:
@@ -34,7 +36,13 @@ on:
         required: true
       SPICE_SECRET_HF_TOKEN:
         required: true
+      SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY:
+        required: true
     inputs:
+      manual_live:
+        type: boolean
+        required: false
+        default: false
       needs_resolve_build_run:
         type: string
         required: false
@@ -98,6 +106,21 @@ jobs:
           ref: ${{ inputs.needs_resolve_sha }}
           persist-credentials: false
 
+      # The `manual` live scripts (live/databricks-spark-connect.yaml) need the Spark
+      # Connect cluster, which costs money while it runs, so only a dispatch with
+      # `manual_live` starts it. A stopped one takes about 7 minutes to start: request it
+      # now so it comes up while the job sets up.
+      - name: Start the Databricks Spark cluster
+        if: ${{ matrix.live && inputs.manual_live }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
+          DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
+          DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
+        run: bash .github/scripts/databricks_cluster.sh start
+
       - name: Download the build of E2E Test CI
         if: inputs.needs_resolve_build_run != ''
         env:
@@ -155,6 +178,21 @@ jobs:
             --log-capture "$RUNNER_TEMP/spicescript-logs" \
             ${{ matrix.args }}
 
+      # Before the tokens below are minted, which expire about 5 minutes later. A cluster
+      # that cannot start fails live/databricks-spark-connect.yaml, not this step: failing
+      # here would skip the credential steps below and fail every other live script too.
+      - name: Wait for the Databricks Spark cluster
+        if: ${{ matrix.live && inputs.manual_live }}
+        continue-on-error: true
+        timeout-minutes: 14
+        env:
+          DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
+          DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
+          DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
+          DATABRICKS_CLUSTER_WAIT_SECONDS: '720'
+        run: bash .github/scripts/databricks_cluster.sh wait
+
       # Each minted token expires about 5 minutes later, so all are minted right before the
       # one run, which runs the scripts side by side.
       - name: Mint an OpenAI access token
@@ -185,15 +223,34 @@ jobs:
           output-env-credentials: false
           output-credentials: true
 
+      # live/glue.yaml reads the `testdb` Glue database with this role.
+      - name: Assume the Iceberg role
+        id: aws-iceberg
+        if: ${{ matrix.live }}
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.ci-role.outputs.full == 'true' && secrets.CI_AWS_ICEBERG_ROLE_ARN || secrets.CI_AWS_PULL_REQUEST_ROLE_ARN }}
+          role-session-name: gha-iceberg-${{ github.run_id }}
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+
       - name: Run live scripts
         if: ${{ !cancelled() && matrix.live }}
         env:
           DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          DATABRICKS_CLUSTER_ID: ${{ inputs.manual_live && vars.CI_DATABRICKS_CLUSTER_ID || '' }}
+          MANUAL_LIVE: ${{ inputs.manual_live }}
+          DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.CI_DATABRICKS_SQL_WAREHOUSE_ID }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
           AWS_DATABRICKS_DELTA_ACCESS_KEY_ID: ${{ steps.aws-databricks-delta.outputs.aws-access-key-id }}
           AWS_DATABRICKS_DELTA_SECRET_ACCESS_KEY: ${{ steps.aws-databricks-delta.outputs.aws-secret-access-key }}
           AWS_DATABRICKS_DELTA_SESSION_TOKEN: ${{ steps.aws-databricks-delta.outputs.aws-session-token }}
+          AWS_GLUE_KEY: ${{ steps.aws-iceberg.outputs.aws-access-key-id }}
+          AWS_GLUE_SECRET: ${{ steps.aws-iceberg.outputs.aws-secret-access-key }}
+          AWS_GLUE_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
+          SPICEAI_API_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY }}
         run: |
           DATABRICKS_TOKEN="$(bash .github/scripts/databricks_oidc_token.sh)"
           export DATABRICKS_TOKEN
@@ -201,8 +258,16 @@ jobs:
           # credentials, so a script whose `requires-env` finds one unset (a
           # secret gone, a token step skipped) fails the job rather than
           # quietly testing less.
+          # `manual` scripts run only on a dispatch that asks for them (see the cluster
+          # start). The runner comes from the same commit as the scripts, so it knows the
+          # `manual` tag exactly when one of them carries it; a release branch or an older
+          # run's commit predates the tag, and its runner would refuse the flag.
+          exclude=()
+          if [[ "$MANUAL_LIVE" != true ]] && grep -qE '^tags: \[.*\bmanual\b' test/spicescript/live/*.yaml; then
+            exclude=(--exclude-tag manual)
+          fi
           "${{ steps.spicescript.outputs.path }}" ${{ steps.runner.outputs.subcommand }} --jobs 3 \
-            --require-all-env \
+            --require-all-env "${exclude[@]}" \
             --spiced "$(command -v spiced)" \
             --work-dir "$RUNNER_TEMP/spicescript" \
             --results "$RUNNER_TEMP/spicescript-results.json" \
