@@ -131,6 +131,10 @@ impl AcceleratedStore for CayenneStore {
         Ok(self.0.list_dirty_keys(limit, after).await?)
     }
 
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.0.write_back_commit_signal()
+    }
+
     fn decode_pk_keys(&self, pk_bytes: &[Vec<u8>]) -> Result<Vec<ArrayRef>, BoxError> {
         Ok(self.0.decode_pk_keys(pk_bytes)?)
     }

@@ -102,6 +102,15 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
 
+    /// Signalled each time a committed transaction leaves new undelivered
+    /// write-back markers, so the backlog gauge can be re-counted at commit time
+    /// rather than after the next delivery attempt returns.
+    ///
+    /// The signal carries no count; read it with [`Self::dirty_key_count`]. It is
+    /// signalled with `notify_one`, so a commit that lands while the watcher is
+    /// busy is never missed.
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify>;
+
     /// # Errors
     /// Returns an error if the undelivered-marker backlog cannot be read.
     async fn dirty_key_count(&self) -> Result<i64, BoxError>;
