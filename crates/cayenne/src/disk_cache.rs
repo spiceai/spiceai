@@ -61,8 +61,8 @@ struct Installed {
     closed: CancellationToken,
 }
 
-/// The process's disk cache. A cache closed by a runtime's shutdown is
-/// replaced by the next runtime that installs one.
+/// The process's disk cache. A runtime's shutdown closes it and takes it out,
+/// and the next runtime that installs one replaces it.
 static PROCESS_DISK_CACHE: RwLock<Option<Arc<Installed>>> = RwLock::new(None);
 
 type OpenFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -232,16 +232,18 @@ pub async fn close_process_disk_cache(within: Duration) {
     if let Some(deferred) = deferred {
         deferred.close().await;
     }
+    // Taken out of the process, so the directory lock goes with the last
+    // reference and a later runtime can open the same directory again.
     let installed = {
-        let current = PROCESS_DISK_CACHE.write();
-        let Some(installed) = current.as_ref() else {
+        let mut current = PROCESS_DISK_CACHE.write();
+        let Some(installed) = current.take() else {
             return;
         };
         if installed.closed.is_cancelled() {
             return;
         }
         installed.closed.cancel();
-        Arc::clone(installed)
+        installed
     };
     let within = within.max(CLOSE_FLOOR);
     let dir = installed.dir.display().to_string();

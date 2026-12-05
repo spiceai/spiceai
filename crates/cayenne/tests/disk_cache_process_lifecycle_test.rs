@@ -72,3 +72,38 @@ async fn a_closed_disk_cache_is_not_returned_to_later_catalogs() {
         later.is_some_and(|cache| Arc::ptr_eq(&cache, &opened))
     );
 }
+
+/// A later runtime in the same process opens the cache again in the same
+/// directory once the earlier runtime's shutdown closed it and the earlier
+/// runtime dropped it: the closed cache does not keep the directory locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_runtime_reopens_the_closed_cache_directory() {
+    crate::common::require_process_per_test("it registers the process disk cache opener");
+    let dir = tempfile::TempDir::new().expect("cache dir");
+    let register = |cache_dir: std::path::PathBuf| {
+        cayenne::disk_cache::register_opener(move || async move {
+            let cache = object_store_cache::NodeCache::open(
+                object_store_cache::NodeCacheConfig::new(&cache_dir, 32 << 20),
+            )
+            .await
+            .expect("open the cache in the directory");
+            assert!(cayenne::disk_cache::install(
+                cache,
+                cache_dir,
+                "s3://bucket/state/".to_string()
+            ));
+        })
+    };
+    assert!(register(dir.path().to_path_buf()));
+    let first = cayenne::disk_cache::process_disk_cache_or_open()
+        .await
+        .expect("the first runtime's cache");
+    cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
+    drop(first);
+
+    assert!(register(dir.path().to_path_buf()));
+    let second = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open())
+        .await
+        .expect("the second runtime's open does not panic");
+    assert!(second.is_some(), "the second runtime gets an open cache");
+}
