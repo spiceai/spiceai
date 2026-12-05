@@ -435,21 +435,28 @@ mod tests {
         assert!(!clock.try_admit_at(10));
     }
 
-    /// Calls that come due together admit exactly one sample between them.
+    /// Calls that come due together admit exactly one sample between them. The
+    /// threads are released together by a barrier, over many rounds, so the
+    /// due calls genuinely race.
     #[test]
     fn concurrent_due_checks_admit_one_sample() {
-        let clock = SampleClock::new();
-        let admitted = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..16 {
-                scope.spawn(|| {
-                    if clock.try_admit_at(1 + MEMORY_CHECK_INTERVAL_MS) {
-                        admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                });
-            }
-        });
-        assert_eq!(admitted.into_inner(), 1);
+        const THREADS: usize = 8;
+        for round in 0..500 {
+            let clock = SampleClock::new();
+            let barrier = std::sync::Barrier::new(THREADS);
+            let admitted = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        if clock.try_admit_at(1 + MEMORY_CHECK_INTERVAL_MS) {
+                            admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            assert_eq!(admitted.into_inner(), 1, "round {round}");
+        }
     }
 
     /// A real `/proc/self/status` excerpt, in the order and units the kernel
