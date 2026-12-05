@@ -104,6 +104,88 @@ pub enum Outcome {
     Fenced { head_lease: u64 },
 }
 
+/// What the head `state` says of `attempt`, before any fence: `Accepted` when
+/// its record is at the commit it targeted, or the checkpoint past that commit
+/// lists it; `Rejected` when another record holds that commit, or the head
+/// moved off the version the attempt replaces without it; `Unresolved` past
+/// the attempt horizon, where the head no longer holds the evidence; `None`
+/// while the head is still at that version, so the attempt may yet land.
+async fn settled_by(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    attempt: &PreparedAttempt,
+    state: &HeadState,
+) -> Result<Option<Outcome>> {
+    let head = &state.head;
+    if head.incarnation != attempt.incarnation {
+        return invalid("log incarnation changed");
+    }
+    let target = attempt.base_commit + 1;
+    Ok(if target <= head.floor {
+        let checkpoint = load_checkpoint(store, prefix, head).await?;
+        if checkpoint.attempts.contains(&attempt.attempt_id) {
+            Some(Outcome::Accepted { commit: target })
+        } else {
+            Some(Outcome::Unresolved)
+        }
+    } else if head.commit >= target {
+        let records = reader::records_since(
+            store,
+            prefix,
+            head,
+            target - 1,
+            reader::DEFAULT_READ_CONCURRENCY,
+        )
+        .await?;
+        let record = records.first().ok_or_else(|| Error::Invalid {
+            reason: "resolution record missing".into(),
+        })?;
+        Some(if record.record.attempt_id == attempt.attempt_id {
+            Outcome::Accepted { commit: target }
+        } else {
+            Outcome::Rejected
+        })
+    } else if head.commit == attempt.base_commit
+        && state.version
+            == match attempt.expected() {
+                Expected::Version(v) => v,
+                Expected::Absent => unreachable!(),
+            }
+    {
+        None
+    } else {
+        Some(Outcome::Rejected)
+    })
+}
+
+/// Whether `attempt` landed, read from the head of the log at `prefix` without
+/// writing anything or sending the attempt again, by any writer or none:
+/// `Some(true)` when its record is at the commit it targeted, or the
+/// checkpoint past that commit lists it; `Some(false)` when another record
+/// holds that commit, or the head moved off the version the attempt replaces
+/// without it, as a takeover at a later generation moves it, after which the
+/// attempt can never land; `None` while the head is still at that version, so
+/// it may yet land, and past the attempt horizon, where the head no longer
+/// holds the evidence.
+/// # Errors
+/// An attempt prepared for another log, a log of another incarnation, an
+/// unreadable head or a missing referenced object returns an error.
+pub async fn attempt_landed(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    attempt: &PreparedAttempt,
+) -> Result<Option<bool>> {
+    if attempt.prefix != prefix.as_ref() {
+        return invalid("attempt belongs to another log");
+    }
+    let state = read_head(store, prefix).await?;
+    Ok(match settled_by(store, prefix, attempt, &state).await? {
+        Some(Outcome::Accepted { .. }) => Some(true),
+        Some(Outcome::Rejected | Outcome::Fenced { .. }) => Some(false),
+        Some(Outcome::Unresolved) | None => None,
+    })
+}
+
 /// A decoded head together with the exact conditional-write version.
 #[derive(Clone, Debug)]
 pub struct HeadState {
@@ -570,45 +652,7 @@ impl Writer {
         state: HeadState,
     ) -> Result<Option<Outcome>> {
         let head = &state.head;
-        if head.incarnation != attempt.incarnation {
-            return invalid("log incarnation changed");
-        }
-        let target = attempt.base_commit + 1;
-        let outcome = if target <= head.floor {
-            let checkpoint = load_checkpoint(self.store.as_ref(), &self.prefix, head).await?;
-            if checkpoint.attempts.contains(&attempt.attempt_id) {
-                Some(Outcome::Accepted { commit: target })
-            } else {
-                Some(Outcome::Unresolved)
-            }
-        } else if head.commit >= target {
-            let records = reader::records_since(
-                self.store.as_ref(),
-                &self.prefix,
-                head,
-                target - 1,
-                reader::DEFAULT_READ_CONCURRENCY,
-            )
-            .await?;
-            let record = records.first().ok_or_else(|| Error::Invalid {
-                reason: "resolution record missing".into(),
-            })?;
-            Some(if record.record.attempt_id == attempt.attempt_id {
-                Outcome::Accepted { commit: target }
-            } else {
-                Outcome::Rejected
-            })
-        } else if head.commit == attempt.base_commit
-            && state.version
-                == match attempt.expected() {
-                    Expected::Version(v) => v,
-                    Expected::Absent => unreachable!(),
-                }
-        {
-            None
-        } else {
-            Some(Outcome::Rejected)
-        };
+        let outcome = settled_by(self.store.as_ref(), &self.prefix, attempt, &state).await?;
         let outcome = match outcome {
             Some(Outcome::Accepted { commit }) => Some(Outcome::Accepted { commit }),
             _ if head.lease > self.generation => Some(Outcome::Fenced {

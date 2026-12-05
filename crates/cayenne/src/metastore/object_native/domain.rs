@@ -21,8 +21,8 @@ use super::{
         actions,
         state_reader::{self, DatasetStateReader},
     },
-    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, Unconfirmed, ValueChange,
-    fenced_message, invalid, refused_change_message, replica_change_message,
+    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, ValueChange,
+    fenced_message, invalid, not_writer_message, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
     unit::{OpenAs, Units},
@@ -135,7 +135,7 @@ impl Domain {
         if !matches!(inner.head, Head::Writer(_)) {
             return;
         }
-        match inner.reload_committed().await {
+        match inner.reload_committed(fenced_message(&self.name)).await {
             Ok(()) => {
                 tracing::info!("{}", super::handed_over_message(&self.name, holder));
             }
@@ -164,7 +164,7 @@ impl Domain {
                 subject(&self.name)
             );
         }
-        match inner.reload_committed().await {
+        match inner.reload_committed(fenced_message(&self.name)).await {
             Ok(()) => tracing::info!("{}", super::handed_over_message(&self.name, to)),
             Err(error) => {
                 inner.stop = Some(Stop::Fenced);
@@ -1387,7 +1387,8 @@ impl Inner {
                 // The lease's takeover settles the attempt: it moves the head
                 // to a new generation, so a copy of it can no longer land.
                 self.unresolved_attempt = None;
-                self.reload_committed().await?;
+                self.reload_committed(self.stop_message(Stop::Unresolved))
+                    .await?;
                 tracing::info!(
                     "{} read its state back after an unconfirmed change, and resumes writing once its writer lease takes it over again.",
                     subject(&self.dataset)
@@ -1430,7 +1431,11 @@ impl Inner {
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
                         // The scopes that buffered them learn they were dropped.
-                        self.drop_unconfirmed();
+                        // The reopen took the log over at a new generation, so
+                        // the unknown commit can no longer land, and the head
+                        // tells whether it did.
+                        let message = self.stop_message(Stop::Unresolved);
+                        self.drop_unconfirmed(message).await;
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
                         // yet keeps the log stopped, so the next retry reopens
@@ -1456,12 +1461,12 @@ impl Inner {
                     {
                         self.stop = Some(Stop::Fenced);
                         tracing::info!("{}", fenced_message(&self.dataset));
-                        self.reload_committed().await
+                        self.reload_committed(fenced_message(&self.dataset)).await
                     }
                     Err(error) => Err(error),
                 }
             }
-            Some(Stop::Fenced) => self.reload_committed().await,
+            Some(Stop::Fenced) => self.reload_committed(fenced_message(&self.dataset)).await,
             _ => Ok(()),
         }
     }
@@ -1550,13 +1555,19 @@ impl Inner {
         Ok(())
     }
     /// Replace the state with the log's committed state, without taking the log
-    /// over: a fenced log's reads then show only what committed.
-    pub(super) async fn reload_committed(&mut self) -> CatalogResult<()> {
+    /// over: a fenced log's reads then show only what committed. A scope whose
+    /// buffered change is dropped learns it with `message`, unless the commit
+    /// that carried it tells it more.
+    pub(super) async fn reload_committed(&mut self, message: String) -> CatalogResult<()> {
         // Another instance writes the log: send no further data write, then
         // follow its commits from what is committed now.
         self.data_writes.set(false);
         self.reread_as_replica().await?;
-        self.drop_unconfirmed();
+        // Nothing took the log over here, so a commit the head does not show
+        // landed may still land. Its scopes are told it did not, which changes
+        // nothing for them: this log, now a replica, refuses their
+        // acknowledgement points either way.
+        self.drop_unconfirmed(message).await;
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
@@ -1585,24 +1596,64 @@ impl Inner {
         writer.data_writes = self.data_writes.clone();
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
-        self.drop_unconfirmed();
+        // The takeover moved the head to a new generation, so a commit whose
+        // outcome is unknown can no longer land, and the head tells whether it
+        // did.
+        self.drop_unconfirmed(not_writer_message(&self.dataset))
+            .await;
         *self = writer;
         self.resolve_decided_transactions().await
     }
 
-    /// Drop every buffered change, and the changes a commit that has not
-    /// landed carried, telling each deferred scope that buffered any of them
+    /// Drop every buffered change, and the changes a commit that did not land
+    /// carried, telling each deferred scope that buffered any of them
     /// ([`crate::catalog::ScopeChanges`]): the log goes on from what committed.
-    fn drop_unconfirmed(&mut self) {
-        let (mut scopes, message) = match self.unconfirmed.take() {
-            Some(Unconfirmed { scopes, message }) => (scopes, message),
-            None => (Vec::new(), fenced_message(&self.dataset)),
-        };
+    /// A scope learns it with the error the carrying commit's caller got, or
+    /// with `message` when no commit carried its changes.
+    ///
+    /// Whether the commit whose outcome is unknown landed is read from the
+    /// head, without writing: one that landed keeps its changes, in the state
+    /// the log goes on from, and its scopes learn nothing. Otherwise its scopes
+    /// learn their changes were dropped, as they do when the head cannot be
+    /// read or no longer holds the evidence.
+    async fn drop_unconfirmed(&mut self, message: String) {
+        let unconfirmed = self.unconfirmed.take();
+        let pending_message = unconfirmed
+            .as_ref()
+            .map_or(message, |unconfirmed| unconfirmed.message.clone());
         for buffer in std::mem::take(&mut self.pending) {
-            scopes.extend(buffer.scopes);
+            for scope in buffer.scopes {
+                scope.dropped_by(&pending_message);
+            }
         }
-        for scope in scopes {
-            scope.dropped_by(&message);
+        let Some(unconfirmed) = unconfirmed else {
+            return;
+        };
+        let landed = match &unconfirmed.attempt {
+            None => Some(false),
+            Some(attempt) => {
+                match object_store_occ::headlog::attempt_landed(
+                    self.reader.store.as_ref(),
+                    &self.reader.prefix,
+                    attempt,
+                )
+                .await
+                {
+                    Ok(landed) => landed,
+                    Err(error) => {
+                        tracing::debug!(
+                            "{} could not read whether a change whose outcome was unknown landed, so the writes that changed it are told it did not: {error}",
+                            subject(&self.dataset)
+                        );
+                        Some(false)
+                    }
+                }
+            }
+        };
+        if landed != Some(true) {
+            for scope in unconfirmed.scopes {
+                scope.dropped_by(&unconfirmed.message);
+            }
         }
     }
     /// The error a caller gets from a log stopped for `stop`.
@@ -1830,7 +1881,7 @@ impl Inner {
             return Ok(self.followed(served));
         };
         let taken_over = head.lease > writer.state().head.lease;
-        self.reload_committed().await?;
+        self.reload_committed(fenced_message(&self.dataset)).await?;
         if taken_over {
             tracing::info!("{}", super::handed_over_message(&self.dataset, None));
         }

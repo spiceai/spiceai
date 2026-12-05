@@ -21,7 +21,7 @@ use object_store::{
 };
 use object_store_occ::headlog::{
     Collected, Collector, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome, Poll,
-    PreparedAttempt, Reader, Record, Writer,
+    PreparedAttempt, Reader, Record, Writer, attempt_landed,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
 use object_store_sim::fault::FaultStore as GatedStore;
@@ -735,6 +735,108 @@ async fn headlog_resolution_rejected_and_below_floor_without_evidence_unresolved
             first.resolve(&rejected).await.expect("evidence expired"),
             Outcome::Unresolved
         );
+    }
+}
+
+/// `attempt_landed` reads an attempt's outcome from the head without writing
+/// anything: landed once its record holds the commit it targeted, and still
+/// once a checkpoint past that commit lists it; not landed once another record
+/// holds that commit or a takeover moved the head off the version it
+/// replaces; unknown while the head is still at that version, and past the
+/// attempt horizon without evidence.
+#[tokio::test]
+async fn headlog_attempt_landed_reads_the_outcome_without_writing() {
+    for backend in backends() {
+        let store = backend.store.as_ref();
+        let prefix = &backend.prefix;
+        let landed_of = |attempt: PreparedAttempt| async move {
+            attempt_landed(store, prefix, &attempt)
+                .await
+                .expect("the head is readable")
+        };
+        let mut first = writer(&backend).await;
+        let landed = append(&mut first, Bytes::from_static(b"landed")).await;
+        assert_eq!(landed_of(landed.clone()).await, Some(true));
+
+        let undecided = first
+            .prepare(Bytes::from_static(b"undecided"))
+            .await
+            .expect("prepare undecided");
+        assert_eq!(
+            landed_of(undecided.clone()).await,
+            None,
+            "the head is still at the version the attempt replaces"
+        );
+        // Reading moved nothing: the attempt still lands at its commit.
+        assert_eq!(
+            first.commit(&undecided).await.expect("commit undecided"),
+            Outcome::Accepted { commit: 2 }
+        );
+        assert_eq!(landed_of(undecided).await, Some(true));
+
+        // Two handles in one generation race the same version.
+        let loser = first
+            .prepare(Bytes::from_static(b"loser"))
+            .await
+            .expect("prepare loser");
+        let mut winner = Writer::resume(Arc::clone(&backend.store), prefix.clone(), config(), 1)
+            .await
+            .expect("same owner handle");
+        append(&mut winner, Bytes::from_static(b"winner")).await;
+        assert_eq!(
+            landed_of(loser.clone()).await,
+            Some(false),
+            "another record holds the commit the loser targeted"
+        );
+
+        let stale = winner
+            .prepare(Bytes::from_static(b"stale"))
+            .await
+            .expect("prepare stale");
+        assert_eq!(landed_of(stale.clone()).await, None);
+        let mut second = Writer::take_over(Arc::clone(&backend.store), prefix.clone(), config(), 2)
+            .await
+            .expect("new owner");
+        assert_eq!(
+            landed_of(stale.clone()).await,
+            Some(false),
+            "the takeover moved the head off the version the stale attempt replaces"
+        );
+        assert_eq!(
+            winner.commit(&stale).await.expect("send stale"),
+            Outcome::Fenced { head_lease: 2 },
+            "premise: the stale attempt can no longer land"
+        );
+        assert_eq!(landed_of(landed.clone()).await, Some(true));
+
+        for _ in 0..11 {
+            append(&mut second, Bytes::from_static(b"tail")).await;
+        }
+        let floor = second.state().head.batches[0];
+        assert!(floor >= 3, "premise: the floor passes the loser's commit");
+        second
+            .publish_checkpoint(floor, Bytes::from_static(b"snapshot"))
+            .await
+            .expect("checkpoint");
+        append(&mut second, Bytes::from_static(b"publish floor")).await;
+        assert_eq!(
+            second.state().head.floor,
+            floor,
+            "premise: the floor is published"
+        );
+        assert_eq!(
+            landed_of(landed.clone()).await,
+            Some(true),
+            "the checkpoint lists the landed attempt"
+        );
+        assert_eq!(
+            landed_of(loser).await,
+            None,
+            "below the floor, the checkpoint holds no evidence of the loser"
+        );
+        attempt_landed(store, &Path::from("elsewhere"), &landed)
+            .await
+            .expect_err("an attempt of another log");
     }
 }
 

@@ -3363,6 +3363,12 @@ pub struct CayenneTableProvider {
     /// another commit to the table in between. Consumed on first fire.
     #[cfg(test)]
     test_inline_flush_pre_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired when an inline flush of a table without a primary
+    /// key has its files' manifest rows and has not yet recorded the clear of
+    /// the inline rows they hold, so a test can make another commit to the
+    /// table there. Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_before_clear_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after an append has read the snapshot it will write
     /// into at final keys and before it begins that write, so a test can run a
     /// compaction in between. Consumed on first fire.
@@ -8309,11 +8315,21 @@ impl CayenneTableProvider {
     /// table in the object-native location then asks to be reopened, which the
     /// runtime does once the dataset's log serves reads again
     /// ([`crate::metastore::object_native::ObjectNativeCatalog::reopen_table_once_readable`]);
-    /// one elsewhere waits for a restart.
-    pub(crate) fn mark_publication_outcome_unknown(&self) {
+    /// one elsewhere waits for a restart. A caller outside this crate that
+    /// knows the table's view may differ from its catalog marks it the same way.
+    pub fn mark_publication_outcome_unknown(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen();
+    }
+
+    /// Whether this table refuses every write and query until it is reloaded
+    /// from its catalog ([`Self::mark_publication_outcome_unknown`]): nothing it
+    /// had not saved can be saved any more, and the table that replaces it
+    /// reads what its catalog committed.
+    #[must_use]
+    pub fn refuses_work_until_reload(&self) -> bool {
+        self.publication_outcome_unknown.load(Ordering::Acquire)
     }
 
     /// Ask once for this table's dataset to be reopened, for a table in the
@@ -10684,6 +10700,20 @@ impl CayenneTableProvider {
         if files.is_empty() {
             return Ok(());
         }
+        let rows = self.manifest_rows_of(snapshot_id, files).await?;
+        self.catalog
+            .upsert_snapshot_files(&rows)
+            .await
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// The manifest rows [`Self::record_files_in_manifest`] records for `files`,
+    /// for a caller that commits them with other changes in one mutation.
+    async fn manifest_rows_of(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<Vec<SnapshotFile>> {
         let table_id = self.table_metadata.table_id.clone();
         let max_sequence = self
             .catalog
@@ -10691,7 +10721,7 @@ impl CayenneTableProvider {
             .await
             .map_err(|source| Error::Catalog { source })?
             .unwrap_or(0);
-        let rows: Vec<SnapshotFile> = files
+        Ok(files
             .iter()
             .map(|(file_path, size)| {
                 let record = self.file_record_to_commit(file_path, None);
@@ -10708,11 +10738,7 @@ impl CayenneTableProvider {
                     partition_values: record.partition_values,
                 }
             })
-            .collect();
-        self.catalog
-            .upsert_snapshot_files(&rows)
-            .await
-            .map_err(|source| Error::Catalog { source })
+            .collect())
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -13566,6 +13592,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_inline_flush_pre_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_inline_flush_before_clear_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -16281,6 +16309,10 @@ impl CayenneTableProvider {
             ),
             #[cfg(test)]
             test_inline_flush_pre_commit_hook: Arc::clone(&self.test_inline_flush_pre_commit_hook),
+            #[cfg(test)]
+            test_inline_flush_before_clear_hook: Arc::clone(
+                &self.test_inline_flush_before_clear_hook,
+            ),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
@@ -37981,6 +38013,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only inline-flush before-clear hook, if one
+    /// is installed. See [`Self::test_inline_flush_before_clear_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_before_clear_hook(&self) {
+        let hook = self.test_inline_flush_before_clear_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only pre-rewrite-commit hook, if one is
     /// installed. See [`Self::test_pre_rewrite_commit_hook`].
     #[cfg(test)]
@@ -44597,6 +44639,14 @@ impl CayenneTableProvider {
         // Keep `guards` alive for the whole seal so `mem_checkpoint_lock` spans the
         // lifecycle; take only the capture-scoped `write` guard.
         let mut owned_capture_write_lock = guards.write.take();
+        // A seal shadows only the segments no earlier seal marked sealed, yet
+        // acknowledges its source through every segment in the tier. An earlier
+        // seal marks its segments before its shadow commits, so once one could
+        // not learn whether that commit landed, the shadow of those segments may
+        // be missing from the catalog, and acknowledging past them would lose
+        // them. A failed seal marks the outcome unknown before it releases
+        // `mem_checkpoint_lock`, so checking under that lock sees it.
+        self.ensure_publication_outcome_known()?;
 
         // === ALL-SHARDS-ATOMIC CAPTURE (mirrors `checkpoint_mem_tier_inner`) ===
         // At N>1 take `write_lock` so an apply's N shard appends are observed
@@ -45231,26 +45281,26 @@ impl CayenneTableProvider {
         // until it commits the table's outcome is unknown: stopped before then,
         // cancelled or failed, the table could serve changes its catalog never
         // holds, and a later checkpoint would acknowledge the source past them.
-        // That holds from here, as a position that cannot be recorded leaves
-        // the commit undone too: the catalog refuses it once it has dropped a
-        // change this checkpoint buffered.
         let outcome = CommitOutcomeGuard::arm(self);
         // A metastore that commits the source position in the same record as the
-        // data it covers stages it here; it commits just below, and only then is
-        // the source acknowledged.
-        if let Some(advancer) = &advancer
-            && self.catalog().commits_source_positions()
-            && let Err(error) =
-                crate::catalog::with_deferred_commits(advancer.record_position(durable_epoch)).await
-        {
-            tracing::error!(
-                "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
-                self.table_name()
-            );
-            // Marked unknown when the guard drops armed.
-            return;
-        }
-        if let Err(error) = self.catalog().commit_pending_for(self.table_id()).await {
+        // data it covers stages it here, and the commit below is its
+        // acknowledgement point. Both run in one deferred scope, so a commit made
+        // meanwhile outside it that carries the position and does not land
+        // refuses that commit, rather than leave it nothing to commit and the
+        // position acknowledged. The commit runs whether or not the position was
+        // staged: it holds the checkpoint's own changes.
+        let (position, committed) = crate::catalog::with_deferred_commits(async {
+            let position = match &advancer {
+                Some(advancer) if self.catalog().commits_source_positions() => {
+                    advancer.record_position(durable_epoch).await
+                }
+                _ => Ok(()),
+            };
+            let committed = self.catalog().commit_pending_for(self.table_id()).await;
+            (position, committed)
+        })
+        .await;
+        if let Err(error) = committed {
             tracing::error!(
                 "Dataset '{}' could not commit its checkpoint to the metastore, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
@@ -45258,7 +45308,16 @@ impl CayenneTableProvider {
             // Marked unknown when the guard drops armed.
             return;
         }
+        // The checkpoint's changes committed, so the table serves what its
+        // catalog holds whether or not its position was recorded.
         outcome.disarm();
+        if let Err(error) = position {
+            tracing::error!(
+                "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
+                self.table_name()
+            );
+            return;
+        }
         // Record the durable high-watermark (encoded `epoch + 1`, monotone via
         // `fetch_max`) so the `nothing_to_flush` path can RE-fire the advancer for
         // a source committer queued after this flush already drained its epoch —
@@ -46104,22 +46163,67 @@ impl CayenneTableProvider {
                 self.clear_inlined_metadata_after_checkpoint().await?;
                 None
             } else {
-                let (recorded, deletes) = crate::catalog::with_same_record_commits(async {
-                    self.record_files_in_manifest(&current_snapshot_id, &flushed_into_current)
+                let manifest_files = self
+                    .manifest_rows_of(&current_snapshot_id, &flushed_into_current)
+                    .await?;
+                // The catalog applies the change below to its state when it
+                // buffers it, while the table lists the files and clears the
+                // inline rows only once it commits: stopped in between,
+                // cancelled or failed, the table could serve inline rows its
+                // catalog no longer holds, unless the change is known not to
+                // have landed.
+                let outcome = CommitOutcomeGuard::arm(self);
+                // The files and the clear of the inline rows they hold are one
+                // mutation, so whichever commit carries them, this flush's or
+                // one made meanwhile to the same table, commits both or
+                // neither: committed apart, a reopen after the files landed
+                // without the clear serves every flushed row twice.
+                let (buffered, deletes) = crate::catalog::with_same_record_commits(async {
+                    self.catalog
+                        .commit_mem_tier_durable(MemTierDurableCommit {
+                            table_id: self.table_metadata.table_id.clone(),
+                            clear_inlined: true,
+                            manifest_files,
+                            ..MemTierDurableCommit::default()
+                        })
                         .await?;
-                    self.clear_inlined_metadata_after_checkpoint().await
+                    #[cfg(test)]
+                    self.run_test_inline_flush_before_clear_hook().await;
+                    Ok::<(), crate::catalog::CatalogError>(())
                 })
                 .await;
-                recorded?;
-                #[cfg(test)]
-                self.run_test_inline_flush_pre_commit_hook().await;
-                // The inline rows are cleared in memory and the flushed files
-                // are not listed yet, so from the commit until the listing
-                // below serves them the table serves neither.
-                let outcome = CommitOutcomeGuard::arm(self);
-                deletes
-                    .commit_pending_for(self.catalog.as_ref(), &self.table_metadata.table_id)
-                    .await?;
+                let committed = match buffered {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        self.run_test_inline_flush_pre_commit_hook().await;
+                        deletes
+                            .commit_pending_for(
+                                self.catalog.as_ref(),
+                                &self.table_metadata.table_id,
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = committed {
+                    // The change landed exactly when the manifest names every
+                    // file it records.
+                    let landed = self
+                        .manifest_names_every_file(
+                            &current_snapshot_id,
+                            flushed_into_current.iter().map(|(name, _)| name.as_str()),
+                        )
+                        .await
+                        .ok();
+                    if landed == Some(false) {
+                        outcome.disarm();
+                    } else {
+                        // Marked unknown when the guard drops armed.
+                        drop(outcome);
+                    }
+                    return Err(error.into());
+                }
+                self.clear_inlined_state_after_checkpoint();
                 deletes.run().await;
                 self.uncommitted_files.forget(&current_snapshot_id);
                 Some(outcome)

@@ -5322,7 +5322,6 @@ impl DataFusion {
                 runtime_table::accelerated::SharedAcceleration::Writer {
                     initial_load,
                     writes: role.writes.clone(),
-                    reopens: role.reopens.clone(),
                     reload: Arc::new(move || {
                         let _ = reloads.send(name.clone());
                     }),

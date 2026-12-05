@@ -654,6 +654,26 @@ pub fn extract_cayenne_write_target(
 /// only once the work it drains has ended, and a pass still running when the
 /// replacement starts is exactly the overlap this exists to prevent.
 pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>) {
+    let instances = cayenne_instances(table_provider).await;
+    futures::future::join_all(instances.iter().map(CayenneTableProvider::quiesce)).await;
+}
+
+/// Whether any Cayenne instance `table_provider` serves from refuses every
+/// write and query until it is reloaded from its catalog
+/// ([`CayenneTableProvider::refuses_work_until_reload`]): a write could not
+/// learn whether its change committed, so nothing it had not saved can be
+/// saved any more.
+pub async fn cayenne_refuses_work_until_reload(table_provider: &Arc<dyn TableProvider>) -> bool {
+    cayenne_instances(table_provider)
+        .await
+        .iter()
+        .any(CayenneTableProvider::refuses_work_until_reload)
+}
+
+/// Every Cayenne instance `table_provider` serves from: the provider itself,
+/// each partition of a partitioned table, and what a poly or upsert-dedup
+/// wrapper writes to.
+async fn cayenne_instances(table_provider: &Arc<dyn TableProvider>) -> Vec<CayenneTableProvider> {
     let mut instances = Vec::new();
     let mut pending = vec![Arc::clone(table_provider)];
     while let Some(provider) = pending.pop() {
@@ -679,7 +699,7 @@ pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>
             pending.push(Arc::clone(upsert_dedup.inner()));
         }
     }
-    futures::future::join_all(instances.iter().map(CayenneTableProvider::quiesce)).await;
+    instances
 }
 
 fn spawn_staged_append(

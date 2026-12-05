@@ -1393,11 +1393,14 @@ async fn an_append_after_a_subset_rewrite_cancelled_once_its_commit_is_accepted_
 /// The catalog's store: armed, it fails the next head write, after letting it
 /// land when `lands` (as when a commit's response is lost) or before, and
 /// fails every request after it until it is disarmed: a state location that
-/// stops answering just as it accepts, or refuses, a commit.
+/// stops answering just as it accepts, or refuses, a commit. With `hangs`, a
+/// head write that landed never answers instead, so its caller can be cancelled
+/// once its commit has landed.
 #[derive(Debug)]
 struct LostCommitResponse {
     inner: Arc<dyn ObjectStore>,
     lands: bool,
+    hangs: bool,
     armed: std::sync::atomic::AtomicBool,
     /// Whether a head write landed while armed.
     tripped: std::sync::atomic::AtomicBool,
@@ -1441,6 +1444,9 @@ impl ObjectStore for LostCommitResponse {
         let put = self.inner.put_opts(location, payload, opts).await?;
         if commits {
             self.tripped.store(true, Ordering::Release);
+            if self.hangs {
+                return std::future::pending().await;
+            }
             return Err(object_store::Error::Generic {
                 store: "LostCommitResponse",
                 source: "the response to the head write was lost".into(),
@@ -1515,6 +1521,7 @@ async fn an_append_that_cannot_read_back_whether_it_committed_refuses_queries_un
     let catalog_store = Arc::new(LostCommitResponse {
         inner: Arc::clone(&bucket),
         lands: true,
+        hangs: false,
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1912,6 +1919,7 @@ async fn assert_a_mem_tier_checkpoint_whose_response_is_lost_refuses_queries_unt
     let catalog_store = Arc::new(LostCommitResponse {
         inner: Arc::clone(&bucket),
         lands: true,
+        hangs: false,
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2058,6 +2066,7 @@ async fn a_mem_tier_checkpoint_whose_commit_does_not_land_acknowledges_no_row_it
     let catalog_store = Arc::new(LostCommitResponse {
         inner: Arc::clone(&bucket),
         lands: false,
+        hangs: false,
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2173,6 +2182,25 @@ struct PositionSavingAdvancer {
     /// `<store>/<dataset>`, as a source's position store names it.
     key: String,
     acknowledged: std::sync::Mutex<Vec<u64>>,
+    /// What happens to the next position it records.
+    fault: std::sync::Mutex<Option<PositionFault>>,
+}
+
+/// What happens to the next position a [`PositionSavingAdvancer`] records.
+enum PositionFault {
+    /// The position store refuses it.
+    Fails,
+    /// It is buffered, and then a commit to the same table made outside the
+    /// scope that recorded it carries it while the location drops head writes
+    /// ([`commit_lost_by_the_location`]); what that commit returned is kept in
+    /// `outcome`.
+    LostByAnotherCommit {
+        catalog: Arc<dyn MetadataCatalog>,
+        table_id: String,
+        name: &'static str,
+        store: Arc<LostCommitResponse>,
+        outcome: Arc<std::sync::Mutex<Option<String>>>,
+    },
 }
 
 impl PositionSavingAdvancer {
@@ -2181,7 +2209,13 @@ impl PositionSavingAdvancer {
             catalog: Arc::clone(catalog),
             key: format!("spice_sys_applied_lsn/{dataset}"),
             acknowledged: std::sync::Mutex::new(Vec::new()),
+            fault: std::sync::Mutex::new(None),
         }
+    }
+
+    fn with_fault(self, fault: PositionFault) -> Self {
+        *self.fault.lock().expect("the position fault") = Some(fault);
+        self
     }
 
     fn acknowledged(&self) -> Vec<u64> {
@@ -2218,11 +2252,95 @@ impl crate::provider::mem_tier::SlotAdvancer for PositionSavingAdvancer {
     }
 
     async fn record_position(&self, durable_epoch: u64) -> std::result::Result<(), String> {
+        let fault = self.fault.lock().expect("the position fault").take();
+        if matches!(fault, Some(PositionFault::Fails)) {
+            return Err("the position store refused the write".to_string());
+        }
         self.catalog
             .set_sidecar_value(&self.key, Some(durable_epoch.to_be_bytes().to_vec()))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(PositionFault::LostByAnotherCommit {
+            catalog,
+            table_id,
+            name,
+            store,
+            outcome,
+        }) = fault
+        {
+            let lost = tokio::spawn(commit_lost_by_the_location(catalog, table_id, name, store))
+                .await
+                .expect("the competing commit's task");
+            *outcome.lock().expect("the competing commit's result") = Some(lost);
+        }
+        Ok(())
     }
+}
+
+/// Commit to `table_id` from a task of its own, outside any write's scope,
+/// while `store` drops head writes, then wait for the catalog to read its state
+/// back: what the commit returned, and whether the read-back finished.
+async fn commit_lost_by_the_location(
+    catalog: Arc<dyn MetadataCatalog>,
+    table_id: String,
+    name: &'static str,
+    store: Arc<LostCommitResponse>,
+) -> String {
+    store.armed.store(true, Ordering::Release);
+    let committed = catalog.clear_table_statistics(&table_id).await;
+    store.armed.store(false, Ordering::Release);
+    let read_back = catalog_read_back(catalog.as_ref(), name).await;
+    format!("{committed:?}; read back: {read_back}")
+}
+
+/// Whether the catalog serves `name` again within 30 s, as it does once it
+/// has read its state back.
+async fn catalog_read_back(catalog: &dyn MetadataCatalog, name: &str) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while catalog.get_table(name).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A keyed table in the object-native location whose change-stream writes stay
+/// in its in-memory tier until a checkpoint or a seal, with its catalog's log
+/// in `catalog_store`, which reads its state back soon after it answers.
+async fn memory_cdc_table_in(
+    name: &str,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+) -> (CayenneTableProvider, Arc<ObjectNativeCatalog>) {
+    let (provider, _uploads, native) = table_and_catalog_in(
+        name,
+        vec!["id".to_string()],
+        VortexConfig {
+            deletion_mode: DeletionMode::Key,
+            cdc_durability: CdcDurability::Memory,
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        bucket,
+        catalog_store,
+        NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 1,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            retry_delay: std::time::Duration::from_millis(10),
+            ..NativeCatalogConfig::default()
+        },
+        None,
+        |_| false,
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    (provider, native)
 }
 
 /// A checkpoint of the in-memory tier buffers its record, publishes the
@@ -2241,6 +2359,7 @@ async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_not
     let catalog_store = Arc::new(LostCommitResponse {
         inner: Arc::clone(&bucket),
         lands: false,
+        hangs: false,
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2548,15 +2667,17 @@ async fn a_mem_tier_checkpoint_cancelled_before_its_commit_keeps_serving_queries
 /// publishes that record with its own change; when that publish does not land,
 /// the catalog reads its state back without it. The flush must not then go on
 /// as if it had committed, serving files its catalog does not list in place of
-/// inline rows its catalog still holds: it fails, the table refuses queries
-/// until it reloads, and reopened it serves every row once.
+/// inline rows its catalog still holds: it fails and keeps serving the inline
+/// rows, which it clears in memory only once its record commits, and reopened
+/// it serves every row once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_inline_flush_whose_record_another_commit_lost_refuses_queries_until_reload() {
+async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inline_rows() {
     const NAME: &str = "inline_flush_record_lost_by_another_commit";
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog_store = Arc::new(LostCommitResponse {
         inner: Arc::clone(&bucket),
         lands: false,
+        hangs: false,
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2635,10 +2756,481 @@ async fn an_inline_flush_whose_record_another_commit_lost_refuses_queries_until_
         flushed.is_err(),
         "the flush reports that it did not commit: {flushed:?}"
     );
-    assert_queries_are_refused_until_reload(&provider, "once the flush's record is lost").await;
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "the table keeps serving the inline rows its catalog still holds"
+    );
     assert_eq!(
         ids_after_reopen(&provider, NAME).await,
         expected,
+        "every row once after a reopen"
+    );
+}
+
+/// A commit to the same table made outside a checkpoint's scope can carry the
+/// checkpoint's buffered record and land it, and its caller can be cancelled
+/// before it learns so. The catalog reads its state back with the record in
+/// it, so the checkpoint saves its source position and acknowledges its
+/// source: refused, it would leave its source to replay rows its catalog
+/// already holds, which a table without a primary key appends twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledges_its_source() {
+    const NAME: &str = "mem_tier_record_landed_by_a_cancelled_commit";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: true,
+        hangs: true,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, native) = memory_cdc_table_in(
+        NAME,
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let epoch = write_into_the_mem_tier(&provider, 0..200).await;
+    // Once the checkpoint has published its snapshot in memory, and before it
+    // commits: another task commits to the same table, its head write lands
+    // and never answers, it is cancelled, and the catalog reads its state back.
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let store = Arc::clone(&catalog_store);
+    let other = Arc::new(std::sync::Mutex::new(None::<String>));
+    let other_result = Arc::clone(&other);
+    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+        let competing = (step == "CkPublish").then(|| {
+            let catalog = Arc::clone(&catalog);
+            let table_id = table_id.clone();
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store.armed.store(true, Ordering::Release);
+                let committing = {
+                    let catalog = Arc::clone(&catalog);
+                    tokio::spawn(async move { catalog.clear_table_statistics(&table_id).await })
+                };
+                let landed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while !store.tripped.load(Ordering::Acquire) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                committing.abort();
+                let cancelled = committing.await.is_err_and(|error| error.is_cancelled());
+                store.armed.store(false, Ordering::Release);
+                let read_back = catalog_read_back(catalog.as_ref(), NAME).await;
+                format!("landed: {landed}; cancelled: {cancelled}; read back: {read_back}")
+            })
+        });
+        let other_result = Arc::clone(&other_result);
+        Box::pin(async move {
+            if let Some(competing) = competing {
+                let outcome = competing.await.expect("the competing commit's task");
+                *other_result.lock().expect("the competing commit's result") = Some(outcome);
+            }
+        })
+    }));
+    let checkpointed = provider.checkpoint_mem_tier().await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    let other = other.lock().expect("the competing commit's result").clone();
+    assert_eq!(
+        other.as_deref(),
+        Some("landed: true; cancelled: true; read back: true"),
+        "premise: the competing commit carried the checkpoint's record and landed it, its caller was cancelled, and the catalog read its state back"
+    );
+    assert!(
+        checkpointed.is_ok(),
+        "the checkpoint commits its source position: {checkpointed:?}"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (vec![epoch], Some(epoch)),
+        "the checkpoint saves its position and acknowledges its source"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "the table keeps serving its rows"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+/// A checkpoint whose source position its position store refuses still
+/// commits its record: the table keeps serving the rows its catalog holds,
+/// and acknowledges nothing until a later checkpoint saves a position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mem_tier_checkpoint_whose_position_is_refused_keeps_serving_and_acknowledges_nothing() {
+    const NAME: &str = "mem_tier_position_refused";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer =
+        Arc::new(PositionSavingAdvancer::new(&native, NAME).with_fault(PositionFault::Fails));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    write_into_the_mem_tier(&provider, 0..200).await;
+    let first = provider.checkpoint_mem_tier().await;
+    assert!(
+        first.is_ok(),
+        "the checkpoint commits its record: {first:?}"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (Vec::new(), None),
+        "no position was written, so nothing is acknowledged"
+    );
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok((0..200).collect()),
+        "the table keeps serving the rows its catalog holds"
+    );
+    let epoch = write_into_the_mem_tier(&provider, 200..250).await;
+    let second = provider.checkpoint_mem_tier().await;
+    assert!(second.is_ok(), "the next checkpoint commits: {second:?}");
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (vec![epoch], Some(epoch)),
+        "the next checkpoint saves its position and acknowledges its source"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (0..250).collect::<Vec<i64>>(),
+        "every row once after a reopen"
+    );
+}
+
+/// A truncate or an overwrite that discards the in-memory tier releases the
+/// source commits waiting on its rows outside any checkpoint: it records the
+/// source position and then commits it. A commit to the same table made in
+/// between can carry the position and not land, and the position must not
+/// then be acknowledged, since its catalog does not hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_position_another_commit_lost_outside_a_checkpoint_is_not_acknowledged() {
+    const NAME: &str = "position_lost_outside_a_checkpoint";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: false,
+        hangs: false,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, native) = memory_cdc_table_in(
+        NAME,
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let outcome = Arc::new(std::sync::Mutex::new(None::<String>));
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME).with_fault(
+        PositionFault::LostByAnotherCommit {
+            catalog: Arc::clone(provider.catalog()),
+            table_id: provider.table_id().to_string(),
+            name: NAME,
+            store: Arc::clone(&catalog_store),
+            outcome: Arc::clone(&outcome),
+        },
+    ));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let epoch = write_into_the_mem_tier(&provider, 0..200).await;
+    // As a discard releases the source commits waiting on the rows it dropped.
+    provider.fire_slot_advancer(epoch).await;
+    let other = outcome
+        .lock()
+        .expect("the competing commit's result")
+        .clone();
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire)
+            && other.as_deref().is_some_and(
+                |other| other.starts_with("Err(") && other.ends_with("read back: true")
+            ),
+        "premise: the competing commit carried the position and did not land, and the catalog read its state back (competing commit: {other:?})"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (Vec::new(), None),
+        "a position its catalog lost is not acknowledged"
+    );
+}
+
+/// A seal of the in-memory tier buffers the shadow of the rows it captured,
+/// marks them sealed and commits the shadow with its source position. A
+/// commit to the same table made in between can carry the shadow and not land:
+/// the seal fails and the table's outcome is unknown. A later seal on the same
+/// table must not then shadow only the rows that arrived after the first
+/// seal's capture and acknowledge its source past the rows whose shadow was
+/// lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_after_one_whose_shadow_another_commit_lost_acknowledges_nothing() {
+    const NAME: &str = "seal_after_a_lost_shadow";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: false,
+        hangs: false,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, native) = memory_cdc_table_in(
+        NAME,
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    write_into_the_mem_tier(&provider, 0..200).await;
+    // After the first seal's capture, rows 200..250 arrive; once it has
+    // buffered its shadow, another commit carries the shadow and does not land.
+    let writer = provider.clone_for_write();
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let store = Arc::clone(&catalog_store);
+    let steps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let step_results = Arc::clone(&steps);
+    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+        let work = match step {
+            "SealCapture" => {
+                let writer = writer.clone_for_write();
+                Some(tokio::spawn(async move {
+                    let ctx = SessionContext::new();
+                    let written = match writer
+                        .write_cdc_append_stream(
+                            single_batch_stream(rows(200..250)),
+                            &ctx.task_ctx(),
+                        )
+                        .await
+                    {
+                        Ok(write) => {
+                            let in_memory = write.in_memory_epoch().is_some();
+                            write.finish().await.map(|_rows| in_memory)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    format!("later rows in memory: {written:?}")
+                }))
+            }
+            "SealStage" => Some(tokio::spawn(commit_lost_by_the_location(
+                Arc::clone(&catalog),
+                table_id.clone(),
+                NAME,
+                Arc::clone(&store),
+            ))),
+            _ => None,
+        };
+        let step_results = Arc::clone(&step_results);
+        Box::pin(async move {
+            if let Some(work) = work {
+                let outcome = work.await.expect("the step's task");
+                step_results.lock().expect("the steps").push(outcome);
+            }
+        })
+    }));
+    let sealed = provider.seal_mem_tier_durable().await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    let steps = steps.lock().expect("the steps").clone();
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire)
+            && steps.len() == 2
+            && steps[0] == "later rows in memory: Ok(true)"
+            && steps[1].starts_with("Err(")
+            && steps[1].ends_with("read back: true"),
+        "premise: later rows arrived after the capture, and the competing commit carried the shadow and did not land (steps: {steps:?})"
+    );
+    assert!(
+        sealed.is_err(),
+        "the seal whose shadow was lost fails: {sealed:?}"
+    );
+    let again = provider.seal_mem_tier_durable().await;
+    let reopened = ids_after_reopen(&provider, NAME).await;
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (Vec::new(), None),
+        "no seal acknowledges its source past rows whose shadow its catalog lost (the next seal: {again:?}; a reopen serves {} rows)",
+        reopened.len()
+    );
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|refusal| refusal.to_string().contains(REFUSED_UNTIL_RELOAD)),
+        "the table refuses a seal until it reloads: {again:?}"
+    );
+}
+
+/// An inline flush of a table without a primary key records its files in the
+/// current snapshot and clears the inline rows they hold, which must land
+/// together. A commit to the same table made while the flush has its files'
+/// manifest rows and has not yet recorded the clear must not land one without
+/// the other: when the flush then stops, as a process that stops does, a
+/// reopen serves every row once, not once from the files and again inline.
+/// Until then the table refuses queries: its catalog no longer holds the
+/// inline rows it would serve, and holds files it does not list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_flush_stopped_after_another_commit_serves_every_row_once_after_a_reopen() {
+    const NAME: &str = "inline_flush_split_by_another_commit";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 100_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            inline_max_buffer_bytes: 64 * 1024 * 1024,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    seed(&provider).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        200,
+        "premise: the seed rows are inline"
+    );
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let (reached, competing) = tokio::sync::oneshot::channel::<String>();
+    *provider.test_inline_flush_before_clear_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let committed =
+                tokio::spawn(async move { catalog.clear_table_statistics(&table_id).await })
+                    .await
+                    .expect("the competing commit's task");
+            let _ = reached.send(format!("{committed:?}"));
+            std::future::pending::<()>().await;
+        })
+    }));
+    let flusher = provider.clone_for_write();
+    let flush = tokio::spawn(async move { flusher.checkpoint_inlined_data().await.map(|_| ()) });
+    let competing = tokio::time::timeout(std::time::Duration::from_secs(30), competing).await;
+    flush.abort();
+    let stopped = flush.await;
+    assert!(
+        matches!(&competing, Ok(Ok(committed)) if committed == "Ok(())"),
+        "premise: another commit to the table landed while the flush was there: {competing:?}"
+    );
+    assert!(
+        stopped
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "premise: the flush stopped there: {stopped:?}"
+    );
+    assert_queries_are_refused_until_reload(
+        &provider,
+        "once the flush stops after another commit landed its change",
+    )
+    .await;
+    // Expected rows come from the generated ids, never from the table.
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (0..200).collect::<Vec<i64>>(),
+        "every row once after a reopen"
+    );
+}
+
+/// An inline flush of a table without a primary key whose own commit lands
+/// while its response is lost cannot tell from that commit whether it landed;
+/// it reads its manifest back, finds its files there, and refuses queries
+/// until the table reloads, rather than serve inline rows its catalog no
+/// longer holds. Reopened, the table serves every row once, from the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_flush_whose_commit_response_is_lost_refuses_queries_until_reload() {
+    const NAME: &str = "inline_flush_commit_response_lost";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: true,
+        hangs: false,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 100_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            inline_max_buffer_bytes: 64 * 1024 * 1024,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 1,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            // A commit whose response is lost reports its outcome unknown at
+            // once, rather than retry until the location answers.
+            publish_attempts: 0,
+            // The catalog reads its state back soon after the location answers.
+            retry_delay: std::time::Duration::from_millis(10),
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    seed(&provider).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        200,
+        "premise: the seed rows are inline"
+    );
+    // Armed just before the flush commits, so the head write that lands is
+    // the flush's. The location answers again once the catalog is reading
+    // its state back, which it starts only after the flush's commit failed.
+    let store = Arc::clone(&catalog_store);
+    let catalog = Arc::clone(provider.catalog());
+    *provider.test_inline_flush_pre_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            store.armed.store(true, Ordering::Release);
+            tokio::spawn(async move {
+                let native = catalog
+                    .as_any()
+                    .downcast_ref::<ObjectNativeCatalog>()
+                    .expect("an object-native catalog");
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while !native.is_reading_back(NAME) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                store.armed.store(false, Ordering::Release);
+            });
+        })
+    }));
+    let flushed = provider.checkpoint_inlined_data().await;
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire),
+        "premise: the flush's head write landed and its response was lost"
+    );
+    assert!(
+        flushed.is_err(),
+        "the flush reports that it could not confirm its commit: {flushed:?}"
+    );
+    assert_queries_are_refused_until_reload(
+        &provider,
+        "once the flush's commit landed unconfirmed",
+    )
+    .await;
+    // Expected rows come from the generated ids, never from the table.
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (0..200).collect::<Vec<i64>>(),
         "every row once after a reopen"
     );
 }

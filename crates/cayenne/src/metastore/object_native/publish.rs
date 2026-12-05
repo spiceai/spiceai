@@ -210,6 +210,7 @@ impl Inner {
         self.unconfirmed = Some(Unconfirmed {
             scopes,
             message: self.stop_message(Stop::Unresolved),
+            attempt: None,
         });
         let prepared = self
             .writer_mut()?
@@ -223,6 +224,12 @@ impl Inner {
                 return Err(error);
             }
         };
+        // From here the attempt may land, sent by this call or a copy of it
+        // still in flight, even once this call is cancelled: the recovery
+        // reads from the head whether it did before telling the scopes.
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.attempt = Some(attempt.clone());
+        }
         // Refuse subsequent mutations unless this exact attempt is accepted.
         let outcome = match self.publish(&attempt).await {
             Ok(outcome) => outcome,
@@ -257,7 +264,11 @@ impl Inner {
                     ),
                 };
                 self.unconfirmed_by(&error);
-                if let Err(error) = self.reload_committed().await {
+                // Known not to have landed: its scopes learn so at the reload.
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.attempt = None;
+                }
+                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
                     tracing::debug!(
                         "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
                         subject(&self.dataset)

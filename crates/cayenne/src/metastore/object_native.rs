@@ -146,6 +146,10 @@ struct UnresolvedAttempt {
 struct Unconfirmed {
     scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
     message: String,
+    /// The commit's prepared attempt, whose outcome the head tells without
+    /// sending it again; `None` before it is prepared and once it is known not
+    /// to have landed.
+    attempt: Option<object_store_occ::headlog::PreparedAttempt>,
 }
 
 struct Inner {
