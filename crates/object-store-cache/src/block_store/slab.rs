@@ -115,9 +115,9 @@ const IDX_VERSION: u16 = 4;
 /// over.
 const READ_TASKS: usize = 16;
 /// Blocking reads in flight at most, across every call. A stalled disk then
-/// holds at most this many of Tokio's blocking threads (512 by default), and
-/// a call that finds none free reads nothing and returns at once instead of
-/// queueing; four calls still read at full fan-out.
+/// holds at most this many of Tokio's blocking threads (512 by default); a
+/// call waits for a free slot, within its caller's deadline, and four calls
+/// still read at full fan-out.
 pub const READ_SLOTS: usize = 4 * READ_TASKS;
 /// Digest, offset, data length, object ordinal.
 const IDX_ENTRY: usize = 16 + 8 + 4 + 4;
@@ -1674,11 +1674,7 @@ impl SlabStore {
                 Planned::Invalid => {}
             }
         }
-        let Some(runs) = self.read_runs(coalesce(plans)).await else {
-            parts.busy = true;
-            return parts;
-        };
-        for run in runs {
+        for run in self.read_runs(coalesce(plans)).await {
             match run.read {
                 Ok(reads) => {
                     for (plan, read) in run.plans.into_iter().zip(reads) {
@@ -1722,21 +1718,25 @@ impl SlabStore {
         self.tombstone(by_slab).await
     }
 
-    /// Runs `runs` on at most [`READ_TASKS`] blocking tasks at once, as many
-    /// as there are free read slots, each task reading its share of the runs
-    /// in turn and holding its slot until its reads end, even after the call
-    /// was dropped. A run that fails, or whose task panicked, fails alone.
-    /// `None`, with nothing read, when no read slot is free.
-    async fn read_runs(&self, runs: Vec<Vec<PartPlan>>) -> Option<Vec<RunRead>> {
+    /// Runs `runs` on at most [`READ_TASKS`] blocking tasks at once: it waits
+    /// for one read slot, then takes as many more as are free, each task
+    /// reading its share of the runs in turn and holding its slot until its
+    /// reads end, even after the call was dropped. A run that fails, or whose
+    /// task panicked, fails alone. The caller bounds the wait for a slot.
+    async fn read_runs(&self, runs: Vec<Vec<PartPlan>>) -> Vec<RunRead> {
         if runs.is_empty() {
-            return Some(Vec::new());
+            return Vec::new();
         }
-        let mut slots: Vec<tokio::sync::OwnedSemaphorePermit> = (0..runs.len().min(READ_TASKS))
-            .map_while(|_| Arc::clone(&self.read_slots).try_acquire_owned().ok())
+        let Ok(first) = Arc::clone(&self.read_slots).acquire_owned().await else {
+            // The semaphore is never closed.
+            return Vec::new();
+        };
+        let mut slots: Vec<tokio::sync::OwnedSemaphorePermit> = std::iter::once(first)
+            .chain(
+                (1..runs.len().min(READ_TASKS))
+                    .map_while(|_| Arc::clone(&self.read_slots).try_acquire_owned().ok()),
+            )
             .collect();
-        if slots.is_empty() {
-            return None;
-        }
         let per_task = runs.len().div_ceil(slots.len());
         let mut tasks = Vec::with_capacity(slots.len());
         let mut runs = runs.into_iter().peekable();
@@ -1773,7 +1773,7 @@ impl SlabStore {
                 }),
             }
         }
-        Some(out)
+        out
     }
 
     async fn persist_idx(&self, ready: ReadyIdx) -> Result<()> {

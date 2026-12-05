@@ -1195,24 +1195,20 @@ async fn stalled_resident_lookup_reads_from_the_store() {
     );
 }
 
-/// A hung cache disk holds at most [`testing::READ_SLOTS`] blocking threads:
-/// once every read slot is stuck, a lookup reads nothing and its read goes
-/// to the store at once, without waiting for the lookup deadline, with the
-/// right bytes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
-    const BLOCK: u64 = 4096;
+/// A cache of `BLOCKS` resident blocks of `BLOCK` bytes in one object, with
+/// the slab store it reads from, and the object's bytes.
+async fn warm_cache_for_slot_tests(
+    tmp: &std::path::Path,
+    store: &Arc<TestStore>,
+    deadline: Duration,
+) -> (Arc<NodeCache>, Arc<SlabStore>, Arc<dyn ObjectStore>, Bytes) {
+    const BLOCK: u64 = SLOT_TEST_BLOCK;
     const BLOCKS: u64 = 128;
-    const WAVE: u64 = 100;
-    const LATER: u64 = 20;
-    let store = Arc::new(TestStore::default());
     let obj = data(17, BLOCKS * BLOCK);
-    put(&store, "d/a.vortex", &obj).await;
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let slab = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slab");
-    let deadline = Duration::from_secs(1);
+    put(store, "d/a.vortex", &obj).await;
+    let slab = SlabStore::open(tmp, 64 * MIB).await.expect("slab");
     let cache = testing::with_block_store(
-        config(tmp.path()),
+        config(tmp),
         Tuning {
             block_bytes: BLOCK,
             lookup_deadline: deadline,
@@ -1225,12 +1221,11 @@ async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
     .expect("cache");
     let cached = cache.wrap(
         "s3://bucket/",
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        Arc::clone(store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let p = Path::from("d/a.vortex");
     let whole = cached
-        .get(&p)
+        .get(&Path::from("d/a.vortex"))
         .await
         .expect("get")
         .bytes()
@@ -1239,6 +1234,57 @@ async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
     assert_same(&whole, &obj, "cold read");
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, BLOCKS);
+    (cache, slab, cached, obj)
+}
+
+const SLOT_TEST_BLOCK: u64 = 4096;
+
+/// On a healthy but slow disk, more concurrent lookups than there are read
+/// slots wait for a slot within the lookup deadline and are all served from
+/// the cache: none goes to the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reads_beyond_the_read_slots_hit_a_healthy_disk() {
+    const WAVE: u64 = 100;
+    let store = Arc::new(TestStore::default());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cache, slab, cached, obj) =
+        warm_cache_for_slot_tests(tmp.path(), &store, Duration::from_secs(5)).await;
+    slab.set_read_hook(Some(testing::ReadHook(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(20));
+    }))));
+    let before = cache.stats();
+    let gets_before = store.gets();
+    let p = Path::from("d/a.vortex");
+    let block = |i: u64| i * SLOT_TEST_BLOCK..(i + 1) * SLOT_TEST_BLOCK;
+    let wave: Vec<_> = (0..WAVE)
+        .map(|i| {
+            let cached = Arc::clone(&cached);
+            let p = p.clone();
+            tokio::spawn(async move { (i, cached.get_range(&p, block(i)).await) })
+        })
+        .collect();
+    for read in wave {
+        let (i, got) = read.await.expect("read task");
+        assert_same(&got.expect("read"), &slice(&obj, block(i)), "read");
+    }
+    let stats = cache.stats();
+    assert_eq!(store.gets() - gets_before, 0, "no read went to the store");
+    assert_eq!(stats.bypass_reads - before.bypass_reads, 0, "{stats:?}");
+    assert_eq!(stats.read_errors - before.read_errors, 0, "{stats:?}");
+}
+
+/// A hung cache disk holds at most [`testing::READ_SLOTS`] blocking threads:
+/// a lookup waits for a read slot only until the lookup deadline, then its
+/// read goes to the store, with the right bytes, and no further blocking
+/// read starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
+    const WAVE: u64 = 100;
+    const LATER: u64 = 3;
+    let store = Arc::new(TestStore::default());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let deadline = Duration::from_secs(1);
+    let (cache, slab, cached, obj) = warm_cache_for_slot_tests(tmp.path(), &store, deadline).await;
 
     let gate = ThreadGate::new();
     let _open = gate.open_on_drop();
@@ -1247,7 +1293,8 @@ async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
         move || gate.wait()
     }))));
     let before = cache.stats();
-    let block = |i: u64| i * BLOCK..(i + 1) * BLOCK;
+    let p = Path::from("d/a.vortex");
+    let block = |i: u64| i * SLOT_TEST_BLOCK..(i + 1) * SLOT_TEST_BLOCK;
     let wave: Vec<_> = (0..WAVE)
         .map(|i| {
             let cached = Arc::clone(&cached);
@@ -1270,7 +1317,7 @@ async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
         let took = t0.elapsed();
         assert_same(&got, &slice(&obj, block(i)), "read with every slot stuck");
         assert!(
-            took < deadline / 2,
+            took < 3 * deadline,
             "block {i} took {took:?}; the lookup deadline is {deadline:?}"
         );
     }
@@ -1282,13 +1329,13 @@ async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
     let stats = cache.stats();
     assert_eq!(
         stats.read_errors - before.read_errors,
-        testing::READ_SLOTS as u64,
+        WAVE + LATER,
         "lookups that timed out: {stats:?}"
     );
     assert_eq!(
         stats.bypass_reads - before.bypass_reads,
-        WAVE + LATER - testing::READ_SLOTS as u64,
-        "lookups with no read slot: {stats:?}"
+        0,
+        "no lookup gave up before its deadline: {stats:?}"
     );
 }
 
