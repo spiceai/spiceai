@@ -712,7 +712,7 @@ through the downward API) is a follow-up.
 | Lock or primitive | Guards | Rule |
 |---|---|---|
 | Slab store `index` (read-write lock) | Digest → slab, offset, length | Taken before `objects`; a reclaim takes it per slab, never across the whole walk |
-| Slab store `objects` (mutex) | Resident blocks and metadata per object | Taken after `index` |
+| Slab store `objects` (mutex) | Resident block digests (about 20–40 bytes per entry, so removing an object looks at its own entries only) and metadata per object | Taken after `index` |
 | Slab store `slabs` (mutex) | Active slab, reserved ends, pending writes, entry lists | Neither of the above held while taking it; offsets are reserved under it and written outside it |
 | Descriptor cache | Up to 512 open slab files | A reclaim unlinks the `.dat` before dropping its descriptor; a descriptor of an unlinked file is never cached |
 | In-flight map | Blocks being fetched, with their state | A block leaves it only after its entry write finishes |

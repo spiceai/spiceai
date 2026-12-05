@@ -14,22 +14,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The objects a store holds blocks of, with a count of resident blocks and
-//! the object's metadata (e-tag, modification time) per object. Built from
+//! The objects a store holds blocks of, with the digests of their resident
+//! blocks and the object's metadata (e-tag, modification time) per object. Built from
 //! the slab indexes (or entry headers) at open and kept up to date as entries
 //! come and go, so the node cache can find an object's size and metadata
-//! after a restart and list a store's objects for eviction by reference.
+//! after a restart, list a store's objects for eviction by reference, and
+//! remove one object by looking at its own entries only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use super::{ObjectInfo, ObjectKey, StoredMeta};
+use super::{Digest, ObjectInfo, ObjectKey, StoredMeta};
 
 #[derive(Debug)]
 struct Resident {
     key: Arc<ObjectKey>,
-    blocks: u64,
+    /// One per entry the index lists: about 20 to 40 bytes per entry.
+    digests: HashSet<Digest>,
     meta: StoredMeta,
 }
 
@@ -41,15 +43,16 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    /// Counts `n` more resident blocks of the object, records `meta` when it
-    /// says anything, and returns the object's shared key.
+    /// Records `digests` as resident blocks of the object (a digest already
+    /// recorded counts once), records `meta` when it says anything, and
+    /// returns the object's shared key.
     pub(crate) fn acquire(
         &mut self,
         store: &str,
         path: &str,
         object_size: u64,
         block_size: u64,
-        n: u64,
+        digests: impl IntoIterator<Item = Digest>,
         meta: &StoredMeta,
     ) -> Arc<ObjectKey> {
         let store_key = match self.stores.get_key_value(store) {
@@ -66,7 +69,7 @@ impl Objects {
             .iter_mut()
             .find(|r| r.key.object_size == object_size && r.key.block_size == block_size)
         {
-            r.blocks += n;
+            r.digests.extend(digests);
             if !meta.is_empty() && r.meta != *meta {
                 r.meta = meta.clone();
             }
@@ -80,14 +83,14 @@ impl Objects {
         });
         sizes.push(Resident {
             key: Arc::clone(&key),
-            blocks: n,
+            digests: digests.into_iter().collect(),
             meta: meta.clone(),
         });
         key
     }
 
-    /// Counts one resident block of the object less.
-    pub(crate) fn release(&mut self, key: &ObjectKey) {
+    /// Forgets the resident block `digest` of the object.
+    pub(crate) fn release(&mut self, key: &ObjectKey, digest: &Digest) {
         let Some(paths) = self.stores.get_mut(&*key.store) else {
             return;
         };
@@ -97,8 +100,8 @@ impl Objects {
         if let Some(pos) = sizes.iter().position(|r| {
             r.key.object_size == key.object_size && r.key.block_size == key.block_size
         }) {
-            sizes[pos].blocks = sizes[pos].blocks.saturating_sub(1);
-            if sizes[pos].blocks == 0 {
+            sizes[pos].digests.remove(digest);
+            if sizes[pos].digests.is_empty() {
                 sizes.swap_remove(pos);
             }
         }
@@ -108,6 +111,13 @@ impl Objects {
         if paths.is_empty() {
             self.stores.remove(&*key.store);
         }
+    }
+
+    /// The digests of the object's resident blocks.
+    pub(crate) fn digests_of(&self, key: &ObjectKey) -> Vec<Digest> {
+        self.find(key)
+            .map(|r| r.digests.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// The paths of `store` with resident blocks at `prefix` or under it on a
@@ -158,7 +168,7 @@ impl Objects {
 
     /// The object's resident blocks.
     pub(crate) fn resident_blocks(&self, key: &ObjectKey) -> u64 {
-        self.find(key).map_or(0, |r| r.blocks)
+        self.find(key).map_or(0, |r| r.digests.len() as u64)
     }
 
     pub(crate) fn info_of(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo> {

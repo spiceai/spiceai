@@ -65,10 +65,11 @@ limitations under the License.
 //!   dead slab).
 //! - **CPU work runs off the async threads.** Encoding an entry and checking
 //!   its CRC32C run in the same blocking task as the file I/O.
-//! - **Objects.** The store counts resident blocks per object (namespace,
-//!   path, size, block size), rebuilt at open from the `.idx` object tables,
-//!   so the node cache finds an object's size after a restart without asking
-//!   the object store.
+//! - **Objects.** The store keeps the digests of each object's resident
+//!   blocks (namespace, path, size, block size), rebuilt at open from the
+//!   `.idx` object tables, so the node cache finds an object's size after a
+//!   restart without asking the object store, and removing an object looks
+//!   at its own entries only.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -298,6 +299,9 @@ pub struct SlabStore {
     /// Slabs dropped at open because a file of theirs did not verify or could
     /// not be read.
     quarantined: u64,
+    /// Entries [`BlockStore::remove_objects`] looked at.
+    #[cfg(test)]
+    removal_visits: AtomicU64,
 }
 
 /// A put's reserved bytes, counted in [`SlabStore::pending_bytes`] until the
@@ -925,25 +929,33 @@ impl SlabStore {
         }
         let mut live: HashMap<u32, u64> = HashMap::new();
         let mut resident = 0u64;
-        // Entries of one object in one slab share that slab's key: count the
-        // resident blocks per such key (hashed by address, not by strings),
+        // Entries of one object in one slab share that slab's key: gather the
+        // resident blocks' digests per such key (hashed by address, not by strings),
         // then look each up once in the object table, which hands out one
         // shared key per object.
-        let mut per_key: HashMap<*const ObjectKey, (Arc<ObjectKey>, u64)> = HashMap::new();
-        for loc in index.values() {
+        let mut per_key: HashMap<*const ObjectKey, (Arc<ObjectKey>, Vec<Digest>)> = HashMap::new();
+        for (digest, loc) in &index {
             *live.entry(loc.slab).or_default() += u64::from(loc.data_len);
             resident += u64::from(loc.data_len);
             per_key
                 .entry(Arc::as_ptr(&loc.object))
-                .or_insert_with(|| (Arc::clone(&loc.object), 0))
-                .1 += 1;
+                .or_insert_with(|| (Arc::clone(&loc.object), Vec::new()))
+                .1
+                .push(*digest);
         }
         let mut objects = Objects::default();
         let shared: HashMap<*const ObjectKey, Arc<ObjectKey>> = per_key
             .into_iter()
-            .map(|(ptr, (o, n))| {
+            .map(|(ptr, (o, digests))| {
                 let meta = metas.get(&*o).unwrap_or(&StoredMeta::NONE);
-                let key = objects.acquire(&o.store, &o.path, o.object_size, o.block_size, n, meta);
+                let key = objects.acquire(
+                    &o.store,
+                    &o.path,
+                    o.object_size,
+                    o.block_size,
+                    digests,
+                    meta,
+                );
                 (ptr, key)
             })
             .collect();
@@ -986,6 +998,8 @@ impl SlabStore {
             corrupt: AtomicU64::new(0),
             corrupt_bytes: AtomicU64::new(0),
             quarantined,
+            #[cfg(test)]
+            removal_visits: AtomicU64::new(0),
         }
     }
 
@@ -1006,11 +1020,17 @@ impl SlabStore {
         ))
     }
 
-    /// Accounts for `loc` having left the index: one resident block of its
-    /// object less, and its data bytes off `resident` and, given the slab
-    /// table, off its slab's live bytes.
-    fn unlisted(&self, objects: &mut Objects, slabs: Option<&mut Slabs>, loc: &Loc) {
-        objects.release(&loc.object);
+    /// Accounts for block `digest` at `loc` having left the index: one
+    /// resident block of its object less, and its data bytes off `resident`
+    /// and, given the slab table, off its slab's live bytes.
+    fn unlisted(
+        &self,
+        objects: &mut Objects,
+        slabs: Option<&mut Slabs>,
+        digest: &Digest,
+        loc: &Loc,
+    ) {
+        objects.release(&loc.object, digest);
         self.resident
             .fetch_sub(u64::from(loc.data_len), Ordering::Relaxed);
         if let Some(s) = slabs.and_then(|slabs| slabs.map.get_mut(&loc.slab)) {
@@ -1034,7 +1054,7 @@ impl SlabStore {
                 continue;
             }
             if let Some(loc) = index.remove(d) {
-                self.unlisted(&mut objects, Some(&mut *slabs), &loc);
+                self.unlisted(&mut objects, Some(&mut *slabs), d, &loc);
                 forgotten.push(loc);
             }
         }
@@ -1150,11 +1170,11 @@ impl SlabStore {
             };
             let mut index = self.index.write();
             let mut objects = self.objects.lock();
-            index.retain(|_, loc| {
+            index.retain(|d, loc| {
                 if loc.slab != id {
                     return true;
                 }
-                self.unlisted(&mut objects, None, loc);
+                self.unlisted(&mut objects, None, d, loc);
                 false
             });
             gone
@@ -1332,7 +1352,7 @@ impl SlabStore {
                     .is_some_and(|l| l.is_copy(id, e.offset))
                     && let Some(loc) = index.remove(&e.digest)
                 {
-                    self.unlisted(&mut objects, None, &loc);
+                    self.unlisted(&mut objects, None, &e.digest, &loc);
                 }
             }
         }
@@ -1398,9 +1418,21 @@ impl SlabStore {
                 let mut index = self.index.write();
                 let mut objects = self.objects.lock();
                 let k = w.key;
-                let object =
-                    objects.acquire(&k.store, &k.path, k.object_size, k.block_size, 1, w.meta);
-                let old = index.insert(
+                // The older copy is unlisted before the new one is recorded:
+                // both carry the same digest.
+                if let Some(old) = index.remove(&w.digest) {
+                    self.unlisted(&mut objects, Some(&mut *slabs), &w.digest, &old);
+                    out.superseded = Some((old.slab, old.offset));
+                }
+                let object = objects.acquire(
+                    &k.store,
+                    &k.path,
+                    k.object_size,
+                    k.block_size,
+                    [w.digest],
+                    w.meta,
+                );
+                index.insert(
                     w.digest,
                     Loc {
                         slab: id,
@@ -1411,10 +1443,6 @@ impl SlabStore {
                 );
                 self.resident
                     .fetch_add(u64::from(w.data_len), Ordering::Relaxed);
-                if let Some(old) = old {
-                    self.unlisted(&mut objects, Some(&mut *slabs), &old);
-                    out.superseded = Some((old.slab, old.offset));
-                }
                 object
             };
             if let Some(state) = slabs.map.get_mut(&id) {
@@ -1968,28 +1996,19 @@ impl BlockStore for SlabStore {
         self.forget_durably(&[key.digest()]).await.map(|_| ())
     }
 
-    /// Finds the objects' entries from each slab's entry list (shared, so no
-    /// lock is held while walking them) rather than by enumerating block
-    /// indexes, which for a huge object would be unbounded.
+    /// Finds the objects' entries from the per-object digests, so the cost is
+    /// that of the objects' own entries, not of the whole store.
     async fn remove_objects(&self, objects: &[ObjectKey]) -> Result<u64> {
         if objects.is_empty() {
             return Ok(0);
         }
-        let wanted: HashSet<&ObjectKey> = objects.iter().collect();
-        let lists: Vec<Arc<Vec<IdxEntry>>> = self
-            .slabs
-            .lock()
-            .map
-            .values()
-            .map(|s| Arc::clone(&s.entries))
-            .collect();
-        let digests: HashSet<Digest> = lists
-            .iter()
-            .flat_map(|l| l.iter())
-            .filter(|e| wanted.contains(&*e.object))
-            .map(|e| e.digest)
-            .collect();
-        let digests: Vec<Digest> = digests.into_iter().collect();
+        let digests: Vec<Digest> = {
+            let table = self.objects.lock();
+            objects.iter().flat_map(|o| table.digests_of(o)).collect()
+        };
+        #[cfg(test)]
+        self.removal_visits
+            .fetch_add(digests.len() as u64, Ordering::Relaxed);
         self.forget_durably(&digests).await
     }
 
@@ -2390,5 +2409,83 @@ mod tests {
         let reopened = SlabStore::open(tmp.path(), 8 << 20).await.expect("reopen");
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened.counters().quarantined_slabs, 0);
+    }
+
+    /// Removing an object looks at its own entries only, however many other
+    /// objects' entries the store holds, before and after a reopen; a block
+    /// written twice is one entry. Every other entry stays listed.
+    #[tokio::test]
+    async fn removing_an_object_visits_only_its_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SlabStore::open(tmp.path(), 64 << 10).await.expect("open");
+        let block = |path: &str, index| BlockKey {
+            path: path.to_string(),
+            object_size: 64 << 10,
+            block_size: 1 << 10,
+            ..key(index)
+        };
+        let others = 2_000u64;
+        for i in 0..others {
+            store
+                .put(
+                    &block(&format!("t/o{i}.vortex"), 0),
+                    Bytes::from(vec![1u8; 64]),
+                    &StoredMeta::NONE,
+                )
+                .await
+                .expect("put other");
+        }
+        for (path, index) in [
+            ("t/a.vortex", 0),
+            ("t/a.vortex", 1),
+            ("t/a.vortex", 0),
+            ("t/a.vortex", 2),
+            ("t/b.vortex", 5),
+            ("t/b.vortex", 6),
+        ] {
+            store
+                .put(
+                    &block(path, index),
+                    Bytes::from(vec![2u8; 100]),
+                    &StoredMeta::NONE,
+                )
+                .await
+                .expect("put");
+        }
+        assert_eq!(store.len(), others + 5);
+        let object = |path: &str| {
+            let keys = store.object_keys("s3://bucket/", path);
+            assert_eq!(keys.len(), 1, "one size of {path}");
+            keys
+        };
+
+        let a = object("t/a.vortex");
+        store.removal_visits.store(0, Ordering::Relaxed);
+        let removed = store.remove_objects(&a).await.expect("remove a");
+        assert_eq!(removed, 300, "the three blocks of a");
+        assert_eq!(
+            store.removal_visits.load(Ordering::Relaxed),
+            3,
+            "entries looked at"
+        );
+        assert_eq!(store.len(), others + 2);
+        assert!(!store.contains(&block("t/a.vortex", 0)));
+        assert!(store.contains(&block("t/o0.vortex", 0)));
+
+        store.close().await.expect("close");
+        drop(store);
+        let store = SlabStore::open(tmp.path(), 64 << 10).await.expect("reopen");
+        assert_eq!(store.len(), others + 2);
+        let b = store.object_keys("s3://bucket/", "t/b.vortex");
+        store.removal_visits.store(0, Ordering::Relaxed);
+        let removed = store.remove_objects(&b).await.expect("remove b");
+        assert_eq!(removed, 200, "the two blocks of b");
+        assert_eq!(
+            store.removal_visits.load(Ordering::Relaxed),
+            2,
+            "entries looked at after a reopen"
+        );
+        assert_eq!(store.len(), others);
+        assert_eq!(store.object_keys("s3://bucket/", "t/b.vortex").len(), 0);
     }
 }
