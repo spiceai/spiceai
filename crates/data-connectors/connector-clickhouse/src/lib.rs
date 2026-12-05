@@ -480,6 +480,77 @@ mod tests {
         let result = get_database_from_url("tcp://user:pass@host:9000/db/invalid");
         assert!(result.is_none(), "Expected None for invalid path");
     }
+
+    /// The longest server name, time zone or other protocol string `clickhouse-rs` accepts.
+    const PROTOCOL_STRING_LIMIT: u64 = 1 << 20;
+
+    fn uvarint(mut value: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let low = u8::try_from(value & 0x7f).expect("seven bits fit in a byte");
+            value >>= 7;
+            if value == 0 {
+                bytes.push(low);
+                return bytes;
+            }
+            bytes.push(low | 0x80);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_name_longer_than_the_limit_fails_the_connection() {
+        use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept the client");
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set a read timeout");
+            let mut client_hello = [0_u8; 4096];
+            let read = socket
+                .read(&mut client_hello)
+                .expect("read the client hello");
+            assert!(read > 0, "the client sends its hello first");
+            // A server hello packet whose name is declared one byte over the limit.
+            let mut hello = uvarint(0);
+            hello.extend(uvarint(PROTOCOL_STRING_LIMIT + 1));
+            socket.write_all(&hello).expect("send the server hello");
+            let _ = socket.read_to_end(&mut Vec::new());
+        });
+
+        let options = Options::from_str(&format!("tcp://default@127.0.0.1:{port}/default"))
+            .expect("connection options")
+            .connection_timeout(Duration::from_secs(5));
+        let pool =
+            crate::pool::ClickhouseConnectionPool::new(options, "default".into(), String::new());
+        let Err(err) = pool.connect().await else {
+            panic!("the connection must fail");
+        };
+        let Some(crate::pool::Error::ConnectionFailed { source }) =
+            err.downcast_ref::<crate::pool::Error>()
+        else {
+            panic!("expected a connection failure, got: {err}");
+        };
+        // A protocol error found while reading a packet surfaces as an I/O error of kind `Other`;
+        // a short read would leave the client waiting until the connection timeout.
+        let clickhouse_rs::errors::Error::Io(io_error) = source else {
+            panic!("expected a protocol error, got: {source}");
+        };
+        assert_eq!(io_error.kind(), std::io::ErrorKind::Other, "{io_error}");
+        assert!(
+            io_error.to_string().contains(&format!(
+                "longer than the {PROTOCOL_STRING_LIMIT}-byte limit"
+            )),
+            "{io_error}"
+        );
+
+        drop(pool);
+        server.join().expect("the server thread finishes");
+    }
 }
 
 // Self-register into `data-connector-api`'s linkme `DATA_CONNECTOR_REGISTRATIONS` slice. Any binary/tool that
