@@ -1322,17 +1322,17 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     #[test]
     fn a_shared_catalog_slot_is_named_for_its_location() {
         // No location: the slot named for the catalog alone.
-        assert_eq!(
-            catalog_slot_name_on("pg", None),
-            catalog_slot_name("pg")
-        );
+        assert_eq!(catalog_slot_name_on("pg", None), catalog_slot_name("pg"));
         let a = catalog_slot_name_on("pg", Some("0f3c9a"));
         // Stable for a location, distinct across locations and from the
         // unshared name, and still a valid slot name.
         assert_eq!(a, catalog_slot_name_on("pg", Some("0f3c9a")));
         assert_ne!(a, catalog_slot_name_on("pg", Some("77d1e2")));
         assert_ne!(a, catalog_slot_name("pg"));
-        assert!(a.starts_with(&format!("{}_", catalog_slot_name("pg"))), "got {a}");
+        assert!(
+            a.starts_with(&format!("{}_", catalog_slot_name("pg"))),
+            "got {a}"
+        );
         validate_replication_slot_name(&a).expect("a valid slot name");
         let long = catalog_slot_name_on(&"x".repeat(200), Some("0f3c9a"));
         assert!(long.len() <= PG_IDENTIFIER_MAX_BYTES, "got {long}");
