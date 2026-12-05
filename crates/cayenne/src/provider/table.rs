@@ -3369,6 +3369,11 @@ pub struct CayenneTableProvider {
     /// table there. Consumed on first fire.
     #[cfg(test)]
     test_inline_flush_before_clear_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired when an inline flush of a table without a primary
+    /// key has written its files and has not yet committed the record that
+    /// lists them, so a test can cancel the flush there. Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_post_write_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after an append has read the snapshot it will write
     /// into at final keys and before it begins that write, so a test can run a
     /// compaction in between. Consumed on first fire.
@@ -10697,22 +10702,6 @@ impl CayenneTableProvider {
         Ok(names.all(|name| in_manifest.contains(name)))
     }
 
-    /// Stops holding `files` (`(file name, size)` in `snapshot_id`'s directory),
-    /// which no commit names and none will, and deletes them, keeping any file
-    /// the committed state names. A file whose delete fails is left to the
-    /// orphan sweep, which no longer finds it held.
-    async fn discard_unrecorded_files(&self, snapshot_id: &str, files: Vec<(String, u64)>) {
-        self.uncommitted_files
-            .drop_files(snapshot_id, files.iter().map(|(name, _)| name.as_str()));
-        if let Err(error) = self.delete_uncommitted_uploads(snapshot_id, files).await {
-            tracing::debug!(
-                table = self.table_name(),
-                snapshot_id,
-                "Left unrecorded files to the orphan sweep: {error}"
-            );
-        }
-    }
-
     /// Records `files` (`(file name, size)` in `snapshot_id`'s directory) in the
     /// snapshot's manifest in one commit. A file new to the current snapshot gets
     /// the range `[0, current sequence]`, as the listing-based rebuild gives it.
@@ -13618,6 +13607,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_inline_flush_before_clear_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_inline_flush_post_write_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -16338,6 +16329,8 @@ impl CayenneTableProvider {
             test_inline_flush_before_clear_hook: Arc::clone(
                 &self.test_inline_flush_before_clear_hook,
             ),
+            #[cfg(test)]
+            test_inline_flush_post_write_hook: Arc::clone(&self.test_inline_flush_post_write_hook),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
@@ -38049,6 +38042,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only inline-flush post-write hook, if one
+    /// is installed. See [`Self::test_inline_flush_post_write_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_post_write_hook(&self) {
+        let hook = self.test_inline_flush_post_write_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only pre-rewrite-commit hook, if one is
     /// installed. See [`Self::test_pre_rewrite_commit_hook`].
     #[cfg(test)]
@@ -43887,12 +43890,7 @@ impl CayenneTableProvider {
                 .owed_position_epoch
                 .load(std::sync::atomic::Ordering::SeqCst);
             match owed.checked_sub(1) {
-                Some(owed_epoch)
-                    if owed
-                        > self
-                            .last_fired_durable_epoch
-                            .load(std::sync::atomic::Ordering::SeqCst) =>
-                {
+                Some(owed_epoch) if self.owes_source_position() => {
                     self.fire_slot_advancer(owed_epoch).await;
                 }
                 _ => self.refire_last_durable_slot_advancer().await,
@@ -44865,9 +44863,10 @@ impl CayenneTableProvider {
         // advance the source slot to cover `seal_epoch`. A crash before this point
         // leaves the slot un-advanced, so the source re-streams the tail and the
         // PK-idempotent apply converges exactly-once.
-        self.fire_slot_advancer(seal_epoch).await;
-        // Its commit landed, or it marked the outcome unknown itself.
-        outcome.disarm();
+        // Its commit settles the seal's outcome: landed, the guard disarms
+        // before the source is told; failed, it marks the outcome unknown.
+        self.fire_slot_advancer_settling(seal_epoch, Some(outcome))
+            .await;
 
         tracing::debug!(
             table = %self.table_metadata.table_name,
@@ -45320,10 +45319,34 @@ impl CayenneTableProvider {
         Ok(matched)
     }
 
+    /// Whether a source position refused after its checkpoint committed is
+    /// still owed: past every position recorded since (both encoded
+    /// `epoch + 1`).
+    fn owes_source_position(&self) -> bool {
+        self.owed_position_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > self
+                .last_fired_durable_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Fire the installed [`SlotAdvancer`] for `durable_epoch`, if one is wired
     /// up (memory mode). A no-op in file mode / when the runtime did not install
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
+        self.fire_slot_advancer_settling(durable_epoch, None).await;
+    }
+
+    /// [`Self::fire_slot_advancer`], whose commit also settles `settling`, a
+    /// guard its caller armed over changes that commit covers: disarmed once
+    /// the commit lands, before the source is told, so a caller cancelled while
+    /// the source answers leaves the table serving; dropped armed, marking the
+    /// outcome unknown, when the commit fails.
+    async fn fire_slot_advancer_settling(
+        &self,
+        durable_epoch: u64,
+        settling: Option<CommitOutcomeGuard<'_>>,
+    ) {
         let advancer = self.slot_advancer.lock().clone();
         // The source is acknowledged below, so the metastore changes this
         // checkpoint made must be committed first. A failed commit acknowledges
@@ -45356,12 +45379,15 @@ impl CayenneTableProvider {
                 "Dataset '{}' could not commit its checkpoint to the metastore, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
-            // Marked unknown when the guard drops armed.
+            // Marked unknown when the guards drop armed.
             return;
         }
         // The checkpoint's changes committed, so the table serves what its
         // catalog holds whether or not its position was recorded.
         outcome.disarm();
+        if let Some(settling) = settling {
+            settling.disarm();
+        }
         if let Err(error) = position {
             tracing::error!(
                 "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
@@ -46172,6 +46198,29 @@ impl CayenneTableProvider {
         // both copies of the same rows.
         let stats = {
             let _fence = self.listing_fence.write().await;
+            let current_snapshot_id = self.get_current_snapshot_id();
+            // A table in the object-native location scans only its manifest, so
+            // a flush of a table without a primary key writes its files into the
+            // current snapshot and lists them in its own commit. Until then they
+            // are held as this flush's write, not as the snapshot's: no other
+            // writer that lists the snapshot's held files records them, and a
+            // flush that stops before its commit lands, by an error or a
+            // cancellation, stops holding them, so a later flush never records
+            // them beside its own. Nothing is deleted on that path: a commit
+            // that lists them may still land, and the orphan sweep reclaims
+            // those no commit lists.
+            let flush_write = (self.data_in_object_native_location()
+                && self.pk_deletion_strategy.is_position_based())
+            .then(|| {
+                let write_key = Self::new_staging_snapshot_id();
+                let write = super::uncommitted_files::FinalKeyWriteGuard::begin(
+                    Arc::clone(&self.uncommitted_files),
+                    &write_key,
+                    &current_snapshot_id,
+                    super::uncommitted_files::FinalKeyTarget::Pinned,
+                );
+                (write_key, write)
+            });
 
             let (stats, folded) = if self.pk_deletion_strategy.is_position_based() {
                 let target_size_bytes = self.context.target_file_size_bytes();
@@ -46179,12 +46228,18 @@ impl CayenneTableProvider {
                     .write_to_snapshot(
                         stream,
                         target_size_bytes,
-                        &self.get_current_snapshot_id(),
+                        flush_write
+                            .as_ref()
+                            .map_or(current_snapshot_id.as_str(), |(write_key, _)| {
+                                write_key.as_str()
+                            }),
                         ctx.state().config().target_partitions(),
                         estimated_bytes,
                         super::delta_encoding::WritePolicy::DELTA,
                     )
                     .await?;
+                #[cfg(test)]
+                self.run_test_inline_flush_post_write_hook().await;
                 (stats, None)
             } else {
                 // Lever B2: the checkpoint flush's new snapshot sequence comes
@@ -46206,12 +46261,10 @@ impl CayenneTableProvider {
             // the files the flush wrote into the current snapshot are recorded in
             // the same record that clears the inline rows they hold.
             let inline_cleared = !self.pk_deletion_strategy.is_position_based();
-            let current_snapshot_id = self.get_current_snapshot_id();
-            let flushed_into_current = if self.data_in_object_native_location() && !inline_cleared {
-                self.uncommitted_files.files(&current_snapshot_id)
-            } else {
-                Vec::new()
-            };
+            let flushed_into_current = flush_write
+                .as_ref()
+                .map(|(write_key, _)| self.uncommitted_files.files(write_key))
+                .unwrap_or_default();
             let outcome = if inline_cleared {
                 self.clear_inlined_state_after_checkpoint();
                 folded
@@ -46271,12 +46324,14 @@ impl CayenneTableProvider {
                         )
                         .await
                         .ok();
+                    // Either way the flush stops holding its files when its
+                    // write guard drops, and deletes none: a commit that lists
+                    // them may still land after this read, as one a catalog
+                    // under a writer lease reads back without taking its log
+                    // over. When the change did not land, the rows they hold
+                    // stay inline and a later flush writes them again into
+                    // files of its own.
                     if landed == Some(false) {
-                        // No commit names the flush's files, and the rows they
-                        // hold stay inline, so a later flush writes those rows
-                        // again: it must not record these files beside its own.
-                        self.discard_unrecorded_files(&current_snapshot_id, flushed_into_current)
-                            .await;
                         outcome.disarm();
                     } else {
                         // Marked unknown when the guard drops armed.
@@ -46286,7 +46341,10 @@ impl CayenneTableProvider {
                 }
                 self.clear_inlined_state_after_checkpoint();
                 deletes.run().await;
-                self.uncommitted_files.forget(&current_snapshot_id);
+                if let Some((write_key, write)) = flush_write {
+                    write.disarm();
+                    self.uncommitted_files.end_final_key_write(&write_key);
+                }
                 Some(outcome)
             };
             #[cfg(test)]
@@ -53296,11 +53354,16 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
         // below). Deadline-driven firings (age-due, critical pressure,
         // flush-every-tick, due seal) stay guaranteed so they cannot be starved.
         let mut best_effort = false;
+        // A source position refused after its checkpoint committed is owed, and
+        // an idle source sends nothing that would make a later checkpoint record
+        // it: the guaranteed checkpoint of the empty tier below records it.
+        let tier_empty = self.mem_tier.is_empty();
+        let owed_position = tier_empty && self.owes_source_position();
         {
             // Whole-tier gate (SUM/oldest across shards, never per-shard): a
             // checkpoint is always all-shards-atomic (§3.4 Fix 2), so the trigger
             // is the aggregate. At N==1 these are exactly shard 0's bytes/age.
-            if self.mem_tier.is_empty() {
+            if tier_empty && !owed_position {
                 emit_tick("skipped_empty");
                 return;
             }
@@ -53349,7 +53412,7 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
                     "Critical memory pressure: forcing a mem-tier checkpoint (bypassing the churn gate) to release resident RAM"
                 );
             }
-            if min_flush > 0 && !pressure_bypass {
+            if min_flush > 0 && !pressure_bypass && !owed_position {
                 let size_ready = resident >= min_flush;
                 let age_reached = self.mem_tier_age_cap_reached_whole_tier();
                 if !size_ready && !age_reached {

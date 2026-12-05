@@ -769,7 +769,7 @@ async fn headlog_attempt_landed_in_reads_the_outcome_from_the_history_opened() {
             .prepare(Bytes::from_static(b"undecided"))
             .await
             .expect("prepare undecided");
-        let (before, opened_before) = open().await;
+        let (mut before, opened_before) = open().await;
         assert_eq!(
             before
                 .attempt_landed_in(&opened_before, &undecided)
@@ -788,6 +788,17 @@ async fn headlog_attempt_landed_in_reads_the_outcome_from_the_history_opened() {
                 .expect("the history answers"),
             None,
             "a reader answers from the history it opened, not the store"
+        );
+        assert!(
+            matches!(before.poll().await.expect("poll"), Poll::Records(_)),
+            "premise: the poll reads the commit"
+        );
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "a reader polled past the attempt still answers from the history it opened"
         );
         assert_eq!(landed_of(undecided).await, Some(true));
 

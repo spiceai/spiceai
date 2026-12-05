@@ -26,6 +26,8 @@ pub struct RecordWithCommit {
 /// Replay starts at the root (if any), then applies these records in order.
 #[derive(Debug)]
 pub struct Opened {
+    /// The head this history was fetched from, with its version.
+    pub state: HeadState,
     pub checkpoint_root: Option<Bytes>,
     /// The attempts the checkpoint lists as accepted at or below the floor.
     pub checkpoint_attempts: Vec<Vec<u8>>,
@@ -115,12 +117,13 @@ impl Reader {
         &self.state
     }
 
-    /// Whether `attempt` landed, read from `opened`, the history this reader
-    /// fetched when it opened, without reading the store again, by the rules
+    /// Whether `attempt` landed, read from `opened`, a history this reader
+    /// fetched when it opened, and the head it was fetched from, whether or not
+    /// the reader has polled since, without reading the store again, by the rules
     /// [`super::Writer::commit`] settles an attempt by: `Some(true)` when the
     /// record at the commit the attempt targeted is its own, or the checkpoint
     /// past that commit lists it; `Some(false)` when another record holds that
-    /// commit, or the head this reader read had moved off the version the
+    /// commit, or the head it was fetched from had moved off the version the
     /// attempt replaces without it; `None` while that head was still at that
     /// version, so the attempt could yet land, and below the floor when the
     /// checkpoint does not list it (past the attempt horizon, where the log no
@@ -139,7 +142,7 @@ impl Reader {
         if attempt.prefix != self.prefix.as_ref() {
             return invalid("attempt belongs to another log");
         }
-        let head = &self.state.head;
+        let head = &opened.state.head;
         if head.incarnation != attempt.incarnation {
             return invalid("log incarnation changed");
         }
@@ -162,8 +165,8 @@ impl Reader {
                 })?;
             return Ok(Some(record.record.attempt_id == attempt.attempt_id));
         }
-        let replaced = attempt.e_tag != self.state.version.e_tag
-            || attempt.version != self.state.version.version;
+        let replaced = attempt.e_tag != opened.state.version.e_tag
+            || attempt.version != opened.state.version.version;
         Ok((replaced || head.commit != attempt.base_commit).then_some(false))
     }
 
@@ -259,6 +262,7 @@ async fn load(
             (Some(root), attempts)
         });
     Ok(Opened {
+        state: state.clone(),
         checkpoint_root,
         checkpoint_attempts,
         floor: head.floor,
