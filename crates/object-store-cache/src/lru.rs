@@ -65,14 +65,6 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.map.get(key).map(|(value, _)| value)
     }
 
-    pub(crate) fn contains<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.contains_key(key)
-    }
-
     /// Inserts or replaces the value of `key`, marked as used now, then
     /// forgets the least recently used entries past the bound.
     pub(crate) fn insert(&mut self, key: K, value: V) {
@@ -121,12 +113,12 @@ mod tests {
         assert_eq!(lru.get("a"), Some(&1));
         assert_eq!(lru.peek("b"), Some(&2));
         lru.insert("d".to_string(), 4);
-        assert!(!lru.contains("b"), "b was the least recently used");
-        assert!(lru.contains("a") && lru.contains("c") && lru.contains("d"));
+        assert!(lru.peek("b").is_none(), "b was the least recently used");
+        assert!(lru.peek("a").is_some() && lru.peek("c").is_some() && lru.peek("d").is_some());
         lru.insert("c".to_string(), 30);
         assert_eq!(lru.peek("c"), Some(&30));
         lru.insert("e".to_string(), 5);
-        assert!(!lru.contains("a"), "a was used before c was replaced");
+        assert!(lru.peek("a").is_none(), "a was used before c was replaced");
         assert_eq!(lru.remove("d"), Some(4));
         assert_eq!(lru.remove("d"), None);
         assert_eq!(lru.len(), 2);

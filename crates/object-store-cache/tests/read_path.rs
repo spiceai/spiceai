@@ -2306,14 +2306,12 @@ async fn stats_count_blocks_bytes_and_errors() {
     assert_eq!((s.accesses, s.hits), (7, 4), "{s:?}");
     assert_eq!(s.fetched_bytes_query, 3 * MIB, "{s:?}");
 
-    // Prefetch is counted apart from queries.
-    cache
-        .prefetch("s3://bucket/", &b, 2 * MIB, None)
-        .expect("prefetch");
+    // A miss on another object's two blocks.
+    read(&b, 0..2 * MIB).await;
     cache.wait_idle().await;
     let s = cache.stats();
-    assert_eq!(s.fetched_bytes_prefetch, 2 * MIB, "{s:?}");
-    assert_eq!(s.fetched_bytes_query, 3 * MIB, "{s:?}");
+    assert_eq!((s.accesses, s.hits), (9, 4), "{s:?}");
+    assert_eq!(s.fetched_bytes_query, 5 * MIB, "{s:?}");
     assert_eq!(s.entries, 5, "{s:?}");
     assert_eq!(s.used_bytes, 5 * (MIB + 4096), "{s:?}");
     assert_eq!(s.capacity_bytes, 1 << 30, "{s:?}");

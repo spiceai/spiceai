@@ -15,8 +15,8 @@ limitations under the License.
 */
 
 //! The node disk cache under tables whose data is in an object-native
-//! location: what a table's reconciliation prefetches and evicts, and what the
-//! cache serves after a restart, from a replica, and while the store is down.
+//! location: what a table's reconciliation evicts, and what the cache serves
+//! after a restart, from a replica, and while the store is down.
 //!
 //! Each node stacks its data store as the runtime does: a store that counts the
 //! data-file reads reaching the location, wrapped by the node's cache, under the
@@ -46,7 +46,6 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
-use object_store_cache::testing::Tuning;
 use object_store_cache::{NodeCache, NodeCacheConfig, Space, VolumeSpace};
 use tempfile::TempDir;
 
@@ -302,8 +301,6 @@ impl Node {
         let offline = NodeStore::new(objects);
         offline.offline.store(true, Ordering::SeqCst);
         let offline: Arc<dyn ObjectStore> = offline;
-        // The probe is wrapped first: the namespace's prefetches read the
-        // store wrapped last, which must be the data store.
         let (probe, data_store) = match &binding {
             Some(binding) => {
                 let probe = binding
@@ -468,6 +465,18 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// Reads each of `files` whole through `node`'s cache, and waits for the
+/// fills to land.
+async fn read_through(node: &Node, cache: &NodeCache, files: &[(Path, u64)]) {
+    for (path, size) in files {
+        node.data_store
+            .get_range(path, 0..*size)
+            .await
+            .expect("read through the cache");
+    }
+    cache.wait_idle().await;
+}
+
 /// Whether `path`'s bytes `range` are all resident in `node`'s cache. The
 /// probe's location is offline, so a range the cache cannot serve fails and
 /// nothing is filled.
@@ -476,8 +485,7 @@ async fn resident(node: &Node, path: &Path, range: Range<u64>) -> bool {
 }
 
 /// A writer that restarts on the same cache directory serves the files it
-/// committed before the restart from the cache: its first round prefetches the
-/// live files (none count as written by the new process), and a query then
+/// read through the cache before the restart from the cache: a query then
 /// reads no data file from the location.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_serves_from_disk_cache_on_data_store() {
@@ -494,6 +502,9 @@ async fn restart_serves_from_disk_cache_on_data_store() {
         for (first, last) in [(1, 100), (101, 200), (201, 300)] {
             write(&table, rows(first, last), InsertOp::Append).await;
         }
+        let files = node.data_files(&table, &data_url).await;
+        assert_eq!(files.len(), 3, "one data file a write: {files:?}");
+        read_through(&node, &cache, &files).await;
         cache.close().await.expect("close the cache");
     }
 
@@ -501,9 +512,6 @@ async fn restart_serves_from_disk_cache_on_data_store() {
     let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
     let table = node.open_table("orders", &data_url).await;
     table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
-    let files = node.data_files(&table, &data_url).await;
-    assert_eq!(files.len(), 3, "one data file a write: {files:?}");
     node.requests.take_data_reads();
     assert_eq!(node.sum("orders").await, expected(1, 300));
     assert_eq!(
@@ -515,116 +523,6 @@ async fn restart_serves_from_disk_cache_on_data_store() {
     assert!(
         stats.accesses > 0 && stats.hits == stats.accesses,
         "the query read through the cache and found every block: {stats:?}"
-    );
-}
-
-/// A writer never prefetches the files it uploaded: they are in its page cache
-/// and the segment cache already, and fetching them back would only cost
-/// requests.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn writer_never_prefetches_own_uploads_on_data_store() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dir = TempDir::new().expect("cache dir");
-    let cache = open_cache(&dir, 64 << 20).await;
-    let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
-    let data_url = node.data_url("orders");
-    let table = node.create("orders", &data_url).await;
-    for (first, last) in [(1, 100), (101, 200)] {
-        write(&table, rows(first, last), InsertOp::Append).await;
-    }
-    let files = node.data_files(&table, &data_url).await;
-    assert_eq!(files.len(), 2, "{files:?}");
-    for (path, _) in &files {
-        assert!(
-            cache.written_here(NAMESPACE, path),
-            "{path} was uploaded here"
-        );
-    }
-    node.requests.take_data_reads();
-    table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
-    assert_eq!(
-        cache.stats().fetched_bytes_prefetch,
-        0,
-        "{:?}",
-        cache.stats()
-    );
-    assert_eq!(node.requests.take_data_reads(), 0);
-}
-
-/// A replica prefetches the files the writer commits, at open and after each
-/// commit it follows, so its queries read no data file from the location.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replica_prefetches_writer_files() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let writer = Node::open(&objects, Access::Writer, None).await;
-    let data_url = writer.data_url("orders");
-    let written = writer.create("orders", &data_url).await;
-    write(&written, rows(1, 100), InsertOp::Append).await;
-
-    let dir = TempDir::new().expect("cache dir");
-    let cache = open_cache(&dir, 64 << 20).await;
-    let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
-    let table = replica.open_table("orders", &data_url).await;
-    table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
-    assert!(
-        cache.stats().fetched_bytes_prefetch > 0,
-        "{:?}",
-        cache.stats()
-    );
-    assert!(
-        replica.requests.take_data_reads() > 0,
-        "prefetch read the writer's file"
-    );
-    assert_eq!(replica.sum("orders").await, expected(1, 100));
-    assert_eq!(
-        replica.requests.take_data_reads(),
-        0,
-        "served from the cache"
-    );
-
-    write(&written, rows(101, 200), InsertOp::Append).await;
-    // The replica follows the commit without a query reading the new file;
-    // the round prefetches it, and the query then reads it from the cache.
-    let prefetched = cache.stats().fetched_bytes_prefetch;
-    replica
-        .catalog
-        .follow_commits(table.table_id())
-        .await
-        .expect("follow the writer");
-    table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
-    assert!(
-        cache.stats().fetched_bytes_prefetch > prefetched,
-        "the new file was prefetched: {:?}",
-        cache.stats()
-    );
-    let plan = replica
-        .ctx
-        .sql("SELECT count(*), coalesce(sum(v), 0) FROM orders")
-        .await
-        .expect("plan")
-        .create_physical_plan()
-        .await
-        .expect("physical plan");
-    replica.requests.take_data_reads();
-    let batches = datafusion::physical_plan::collect(plan, replica.ctx.task_ctx())
-        .await
-        .expect("execute");
-    let column = |i: usize| {
-        batches[0]
-            .column(i)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("Int64")
-            .value(0)
-    };
-    assert_eq!((column(0), column(1)), expected(1, 200));
-    assert_eq!(
-        replica.requests.take_data_reads(),
-        0,
-        "the file committed after the replica opened was prefetched"
     );
 }
 
@@ -645,13 +543,14 @@ async fn retired_kept_until_retention_then_evicted() {
     let cache = open_cache(&dir, 64 << 20).await;
     let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
     let table = replica.open_table("orders", &data_url).await;
-    table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
+    read_through(&replica, &cache, &old).await;
 
     write(&written, rows(1_000, 1_049), InsertOp::Overwrite).await;
     assert_eq!(replica.sum("orders").await, expected(1_000, 1_049));
+    let new = writer.data_files(&written, &data_url).await;
+    assert_eq!(new.len(), 1);
+    read_through(&replica, &cache, &new).await;
     table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
     let (old_path, old_size) = old[0].clone();
     assert_eq!(cache.stats().evicted_bytes_unreferenced, 0);
     assert!(
@@ -666,8 +565,6 @@ async fn retired_kept_until_retention_then_evicted() {
         "{:?}",
         cache.stats()
     );
-    let new = writer.data_files(&written, &data_url).await;
-    assert_eq!(new.len(), 1);
     assert!(
         resident(&replica, &new[0].0, 0..new[0].1).await,
         "the live file stays"
@@ -826,7 +723,7 @@ async fn reconcile_leaves_other_datasets_alone() {
 }
 
 /// While the location is down, a writer serves what it has cached: after a
-/// restart and its first round, every query of the working set succeeds.
+/// restart, every query of the working set it read before succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outage_serves_resident_working_set() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -840,17 +737,14 @@ async fn outage_serves_resident_working_set() {
         for (first, last) in [(1, 100), (101, 200)] {
             write(&table, rows(first, last), InsertOp::Append).await;
         }
+        let files = node.data_files(&table, &data_url).await;
+        read_through(&node, &cache, &files).await;
         cache.close().await.expect("close");
     }
     let cache = open_cache(&dir, 64 << 20).await;
     let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
     let table = node.open_table("orders", &data_url).await;
     table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
-    assert!(
-        node.requests.take_data_reads() > 0,
-        "the round prefetched the files"
-    );
 
     node.requests.offline.store(true, Ordering::SeqCst);
     for _ in 0..3 {
@@ -861,106 +755,6 @@ async fn outage_serves_resident_working_set() {
     assert!(
         stats.accesses > 0 && stats.hits == stats.accesses,
         "{stats:?}"
-    );
-}
-
-/// Prefetched tails stay within a tenth of the cache's capacity, newest file
-/// first; whole files then go into the room that is left, and an older file
-/// whose tail did not fit gets none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tail_prefetch_capped_at_tenth_of_budget() {
-    const BLOCK: u64 = 64 << 10;
-    const BUDGET: u64 = 4 << 20;
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let writer = Node::open(&objects, Access::Writer, None).await;
-    let data_url = writer.data_url("orders");
-    let written = writer.create("orders", &data_url).await;
-    // Data files of up to a few MiB, of values that do not compress.
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    for file in 0..6_i64 {
-        let first = file * 400_000;
-        let ids: Vec<i64> = (first..first + 400_000).collect();
-        let vs: Vec<i64> = ids
-            .iter()
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                i64::from_ne_bytes(state.to_ne_bytes())
-            })
-            .collect();
-        let batch = RecordBatch::try_new(
-            schema(),
-            vec![
-                Arc::new(Int64Array::from(ids)),
-                Arc::new(Int64Array::from(vs)),
-            ],
-        )
-        .expect("batch");
-        write(&written, batch, InsertOp::Append).await;
-    }
-    let files = writer.data_files(&written, &data_url).await;
-    assert!(files.len() >= 6, "{files:?}");
-    // Newest first: the tails that fit a tenth of the budget, by the blocks
-    // each spans.
-    let newest: Vec<(Path, u64)> = files.iter().rev().cloned().collect();
-    let tail_cost = |size: u64| {
-        let start = size - cayenne::disk_cache::TAIL_BYTES;
-        ((size - 1) / BLOCK * BLOCK + BLOCK).min(size) - start / BLOCK * BLOCK
-    };
-    let mut spent = 0;
-    let tails = newest
-        .iter()
-        .take_while(|(_, size)| {
-            spent += tail_cost(*size);
-            spent <= BUDGET / 10
-        })
-        .count();
-    assert!(
-        (2..newest.len() - 1).contains(&tails),
-        "some tails fit and some do not: {tails} of {newest:?}"
-    );
-    // The newest file fits the room whole; the next does not, so no older
-    // whole file is prefetched.
-    let room = BUDGET * 9 / 10;
-    assert!(newest[0].1 < room / 2 && newest[1].1 > room, "{newest:?}");
-
-    let dir = TempDir::new().expect("cache dir");
-    let cache = object_store_cache::testing::open_with(
-        NodeCacheConfig {
-            dir: dir.path().to_path_buf(),
-            budget_bytes: BUDGET,
-            volume: Arc::new(RoomyVolume),
-        },
-        Tuning {
-            block_bytes: BLOCK,
-            ..Tuning::default()
-        },
-    )
-    .await
-    .expect("open the cache");
-    let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
-    let table = replica.open_table("orders", &data_url).await;
-    table.reconcile_disk_cache_now().await;
-    cache.wait_idle().await;
-
-    let tail = |size: u64| size - cayenne::disk_cache::TAIL_BYTES..size;
-    let mut resident_tails = Vec::new();
-    for (path, size) in &newest {
-        resident_tails.push(resident(&replica, path, tail(*size)).await);
-    }
-    let mut expected_tails = vec![false; newest.len()];
-    expected_tails[..tails].fill(true);
-    assert_eq!(
-        resident_tails,
-        expected_tails,
-        "newest first: {:?}",
-        cache.stats()
-    );
-    assert!(
-        cache.stats().fetched_bytes_prefetch >= newest[0].1,
-        "the newest file was prefetched whole: {:?}",
-        cache.stats()
     );
 }
 
@@ -1027,126 +821,9 @@ async fn close_with_no_time_left_still_seals_the_cache() {
     assert_eq!(idx(&dir), 1, "the close sealed the slab");
 }
 
-/// Polls `cond` every 20 ms until it holds; fails after `secs` seconds.
-async fn poll_until(secs: u64, what: &str, mut cond: impl AsyncFnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
-    while !cond().await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{what}: not reached within {secs}s"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
-/// A new file whose prefetch the cache declined (the prefetch queue was full)
-/// is retried by the next round after a reload, without waiting for a full
-/// round.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn declined_prefetch_is_retried_by_the_next_reload_round() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let writer = Node::open(&objects, Access::Writer, None).await;
-    let data_url = writer.data_url("orders");
-    let written = writer.create("orders", &data_url).await;
-    write(&written, rows(1, 2_000), InsertOp::Append).await;
-
-    let dir = TempDir::new().expect("cache dir");
-    let cache = object_store_cache::testing::open_with(
-        NodeCacheConfig {
-            dir: dir.path().to_path_buf(),
-            budget_bytes: 64 << 20,
-            volume: Arc::new(RoomyVolume),
-        },
-        Tuning {
-            block_bytes: 4096,
-            prefetch_queue_jobs: 2,
-            ..Tuning::default()
-        },
-    )
-    .await
-    .expect("open the cache");
-    let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
-    // Fill both prefetch slots: jobs for unrelated objects, held back by a
-    // read whose response is not consumed yet.
-    let fillers = [
-        Path::from("other/filler-1.bin"),
-        Path::from("other/filler-2.bin"),
-    ];
-    let held_path = Path::from("other/held.bin");
-    for p in fillers.iter().chain([&held_path]) {
-        objects
-            .put(p, Bytes::from(vec![1_u8; 10_000]).into())
-            .await
-            .expect("put");
-    }
-    let held = replica
-        .data_store
-        .get_opts(&held_path, GetOptions::default())
-        .await
-        .expect("held read");
-    for filler in &fillers {
-        let queued = cache
-            .prefetch(NAMESPACE, filler, 10_000, None)
-            .expect("prefetch");
-        assert!(queued.queued_bytes > 0, "{queued:?}");
-    }
-
-    let table = replica.open_table("orders", &data_url).await;
-    // The reconciler's first (full) round declines the first file.
-    poll_until(10, "full round declined F1", async || {
-        cache.stats().prefetch_declined_bytes > 0
-    })
-    .await;
-    let declined_full = cache.stats().prefetch_declined_bytes;
-
-    // F2 committed; the reload wakes a round that is not full, which
-    // declines F2 too (the queue is still full).
-    write(&written, rows(2_001, 4_000), InsertOp::Append).await;
-    replica
-        .catalog
-        .follow_commits(table.table_id())
-        .await
-        .expect("follow");
-    table.refresh(&table).await.expect("reload");
-    poll_until(10, "reload round declined F2", async || {
-        cache.stats().prefetch_declined_bytes > declined_full
-    })
-    .await;
-
-    // The queue drains.
-    drop(held);
-    cache.wait_idle().await;
-    poll_until(10, "filler fetched", async || {
-        cache.stats().fetched_bytes_prefetch >= 20_000
-    })
-    .await;
-    cache.wait_idle().await;
-
-    // F3 committed; rounds after reloads, and no full round, prefetch F3 and
-    // retry F1 and F2, two jobs at a time.
-    write(&written, rows(4_001, 6_000), InsertOp::Append).await;
-    replica
-        .catalog
-        .follow_commits(table.table_id())
-        .await
-        .expect("follow");
-    let files = writer.data_files(&written, &data_url).await;
-    assert_eq!(files.len(), 3, "{files:?}");
-    poll_until(30, "reload rounds prefetched F1, F2 and F3", async || {
-        table.refresh(&table).await.expect("reload");
-        cache.wait_idle().await;
-        let mut all = true;
-        for (path, size) in &files {
-            all &= resident(&replica, path, 0..*size).await;
-        }
-        all
-    })
-    .await;
-}
-
 /// A deletion vector of an object-native table is keyed under the table's
-/// folder, a replica's round prefetches it at the object that key names, and
-/// later rounds neither evict it nor fetch it again.
+/// folder at the object that key names: once a replica reads it through the
+/// cache, its rounds neither evict it nor fetch it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deletion_vector_stays_cached_across_rounds() {
     use datafusion::datasource::TableProvider;
@@ -1185,6 +862,7 @@ async fn deletion_vector_stays_cached_across_rounds() {
     let cache = open_cache(&dir, 64 << 20).await;
     let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
     let table = replica.open_table("orders", &data_url).await;
+    read_through(&replica, &cache, &[(dv_path.clone(), dv_size)]).await;
     table.reconcile_disk_cache_now().await;
     cache.wait_idle().await;
     let first = cache.stats();
@@ -1197,5 +875,5 @@ async fn deletion_vector_stays_cached_across_rounds() {
     let resident_later = resident(&replica, &dv_path, 0..dv_size).await;
     assert!(resident_first && resident_later);
     assert_eq!(later.evicted_bytes_unreferenced, 0);
-    assert_eq!(later.fetched_bytes_prefetch, first.fetched_bytes_prefetch);
+    assert_eq!(later.fetched_bytes_query, first.fetched_bytes_query);
 }

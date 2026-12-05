@@ -32,14 +32,11 @@ limitations under the License.
 //! object is never served from blocks of what it was, before or after a
 //! restart. An eviction that cannot be made durable turns the cache off for
 //! the namespace and the store's call still goes ahead, so the cache never
-//! blocks a delete. A cacheable path uploaded through the wrapper (a
-//! successful put, a completed multipart upload) is remembered as
-//! [written here](NodeCache::written_here) until it is deleted, renamed or
-//! overwritten through it.
+//! blocks a delete.
 //!
 //! Blocks are keyed by object size, so the wrapper needs each object's size
-//! before it can look a block up. Sizes come from [`NodeCache::note_size`]
-//! and [`NodeCache::prefetch`], from puts, and from listings; for an object
+//! before it can look a block up. Sizes come from [`NodeCache::note_size`],
+//! from puts, and from listings; for an object
 //! with resident blocks, from their keys (so a restarted cache serves it
 //! without asking the store); otherwise from a HEAD on the first read of the
 //! object in this process. They are kept per namespace, shared by every
@@ -63,20 +60,16 @@ limitations under the License.
 //! A read of more than an eighth of the cache's budget, or of more than
 //! 64 MiB whatever the budget, is a scan: it is passed to the wrapped store
 //! as is, so its bytes stream from the store without being held in memory,
-//! and it admits nothing. Every read through the wrapper, whichever way it
-//! is served, holds prefetch back until it returns (a streamed response:
-//! until its stream ends, fails or is dropped).
+//! and it admits nothing.
 
 use std::fmt;
 use std::ops::Range;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use futures::{Stream, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
@@ -86,7 +79,7 @@ use object_store::{
 
 use crate::block_store::StoredMeta;
 use crate::lru::Lru;
-use crate::node_cache::{ForegroundGuard, Hold, Namespace, NodeCache, ReadCtx, ReadError, Served};
+use crate::node_cache::{Hold, Namespace, NodeCache, ReadCtx, ReadError, Served};
 
 /// Decides which paths of a wrapped store hold immutable objects the cache
 /// may keep.
@@ -231,11 +224,6 @@ impl CachedObjectStore {
         requested > self.cache.scan_threshold()
     }
 
-    /// Holds prefetch back while the read runs.
-    fn foreground(&self) -> ForegroundGuard {
-        self.cache.foreground()
-    }
-
     fn forget(&self, location: &Path) {
         self.ns.sizes.lock().remove(location);
     }
@@ -300,16 +288,9 @@ impl CachedObjectStore {
 
     /// Passes a read to the store, its bytes streamed from the store and
     /// none admitted, counted as `why`.
-    async fn pass(
-        &self,
-        why: Pass,
-        location: &Path,
-        options: GetOptions,
-        foreground: ForegroundGuard,
-    ) -> Result<GetResult> {
+    async fn pass(&self, why: Pass, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.count(why);
-        let result = self.inner.get_opts(location, options).await?;
-        Ok(held_until_read(result, foreground))
+        self.inner.get_opts(location, options).await
     }
 
     /// [`CachedObjectStore::pass`] for `get_ranges`.
@@ -365,52 +346,6 @@ impl CachedObjectStore {
     }
 }
 
-/// A response stream that holds a read's foreground guard until it ends,
-/// fails or is dropped.
-struct HeldStream {
-    inner: BoxStream<'static, Result<Bytes>>,
-    foreground: Option<ForegroundGuard>,
-}
-
-impl Stream for HeldStream {
-    type Item = Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let item = self.inner.poll_next_unpin(cx);
-        if matches!(item, Poll::Ready(None | Some(Err(_)))) {
-            self.foreground = None;
-        }
-        item
-    }
-}
-
-/// `result`, with `foreground` held until its stream is read (a file
-/// payload, already open, drops it at once).
-fn held_until_read(result: GetResult, foreground: ForegroundGuard) -> GetResult {
-    let GetResult {
-        payload,
-        meta,
-        range,
-        attributes,
-    } = result;
-    let payload = match payload {
-        GetResultPayload::Stream(inner) => GetResultPayload::Stream(
-            HeldStream {
-                inner,
-                foreground: Some(foreground),
-            }
-            .boxed(),
-        ),
-        payload @ GetResultPayload::File(..) => payload,
-    };
-    GetResult {
-        payload,
-        meta,
-        range,
-        attributes,
-    }
-}
-
 fn remember(ns: &Namespace, cacheable: &Cacheable, meta: &ObjectMeta) {
     if cacheable(&meta.location) {
         ns.sizes.lock().insert_meta(meta.clone());
@@ -452,13 +387,10 @@ impl fmt::Debug for CachedObjectStore {
 }
 
 /// A multipart upload through the wrapper: its path stays held until the
-/// upload completes, is aborted or is dropped, and a completed upload of a
-/// cacheable path is remembered as written here.
+/// upload completes, is aborted or is dropped.
 #[derive(Debug)]
 struct HeldUpload {
     inner: Box<dyn MultipartUpload>,
-    ns: Arc<Namespace>,
-    location: Path,
     hold: Option<Hold>,
 }
 
@@ -470,9 +402,6 @@ impl MultipartUpload for HeldUpload {
 
     async fn complete(&mut self) -> Result<PutResult> {
         let done = self.inner.complete().await;
-        if done.is_ok() {
-            self.ns.note_written(&self.location);
-        }
         self.hold = None;
         done
     }
@@ -499,7 +428,6 @@ impl ObjectStore for CachedObjectStore {
         let size = payload.content_length() as u64;
         let put = self.inner.put_opts(location, payload, opts).await;
         if put.is_ok() {
-            self.ns.note_written(location);
             self.ns.sizes.lock().insert_size(location, size);
         }
         put
@@ -517,21 +445,18 @@ impl ObjectStore for CachedObjectStore {
         let inner = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(HeldUpload {
             inner,
-            ns: Arc::clone(&self.ns),
-            location: location.clone(),
             hold: Some(hold),
         }))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        let foreground = self.foreground();
         if options.head || is_conditional(&options) || !self.serves(location) {
-            return self.pass(Pass::Bypass, location, options, foreground).await;
+            return self.pass(Pass::Bypass, location, options).await;
         }
         // Without the object's size no block can be found: the store serves
         // the read, or returns its own error.
         let Ok(known) = self.meta(location).await else {
-            return self.pass(Pass::Bypass, location, options, foreground).await;
+            return self.pass(Pass::Bypass, location, options).await;
         };
         let size = match &known {
             MetaFor::Full(meta) => meta.size,
@@ -541,14 +466,14 @@ impl ObjectStore for CachedObjectStore {
             None => 0..size,
             Some(r) => match r.as_range(size) {
                 Ok(r) => r,
-                Err(_) => return self.pass(Pass::Bypass, location, options, foreground).await,
+                Err(_) => return self.pass(Pass::Bypass, location, options).await,
             },
         };
         if range.is_empty() {
-            return self.pass(Pass::Bypass, location, options, foreground).await;
+            return self.pass(Pass::Bypass, location, options).await;
         }
         if self.is_scan(range.end - range.start) {
-            return self.pass(Pass::Scan, location, options, foreground).await;
+            return self.pass(Pass::Scan, location, options).await;
         }
         let Served {
             parts,
@@ -562,7 +487,7 @@ impl ObjectStore for CachedObjectStore {
             Err(ReadError::Store(e)) => return Err(e),
             Err(ReadError::SizeChanged) => {
                 self.forget(location);
-                return self.pass(Pass::Bypass, location, options, foreground).await;
+                return self.pass(Pass::Bypass, location, options).await;
             }
         };
         let meta = match known {
@@ -594,7 +519,6 @@ impl ObjectStore for CachedObjectStore {
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let _foreground = self.foreground();
         // An empty list goes to the store too: whether it is an error (a
         // missing object, an unreachable store) is the store's answer.
         if ranges.is_empty() || !self.serves(location) {

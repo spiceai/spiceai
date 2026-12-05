@@ -26,11 +26,7 @@ mod block_store;
 
 mod eviction;
 
-mod modeled;
-
 mod mutations;
-
-mod prefetch;
 
 mod read_path;
 

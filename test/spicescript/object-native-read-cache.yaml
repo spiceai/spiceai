@@ -127,15 +127,12 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  # The disk cache served lookups since the restart; what it fetched for them
-  # (blocks its prefetch had not reached yet) and for its prefetch.
+  # The disk cache served lookups since the restart, and what it fetched for
+  # the blocks it did not hold yet.
   - wait-metric: { name: cayenne_disk_cache_hits, above: 0, timeout: 5s }
     only: disk-cache
   - &disk-fetched-query
     wait-metric: { name: cayenne_disk_cache_fetched_bytes, labels: { cause: query }, above: -1, timeout: 5s }
-    only: disk-cache
-  - &disk-fetched-prefetch
-    wait-metric: { name: cayenne_disk_cache_fetched_bytes, labels: { cause: prefetch }, above: -1, timeout: 5s }
     only: disk-cache
   - &disk-used
     wait-metric: { name: cayenne_disk_cache_used_bytes, above: -1, timeout: 5s }
@@ -154,7 +151,6 @@ steps:
   - *store-reads
   - *metastore-reads
   - *disk-fetched-query
-  - *disk-fetched-prefetch
   - *disk-used
   - *files-listed
   - *files-pruned
@@ -208,19 +204,15 @@ steps:
   - *files-listed
 
   # 6. On a new disk, as when a pod moves to another node: the location
-  # alone serves the dataset, and the disk cache fills itself from it when
-  # the dataset opens, so the lookups after it read no data file from the
-  # store once the prefetch is done.
+  # alone serves the dataset, and the disk cache fills from it as lookups
+  # read the data files.
   - stop: {}
   - wipe-instance-dir: {}
   - start: {}
-  - wait-metric: { name: cayenne_disk_cache_fetched_bytes, labels: { cause: prefetch }, above: 0, timeout: 60s }
-    only: disk-cache
   - *store-reads
   - *metastore-reads
   - *lookups
   - *store-reads
   - *metastore-reads
   - *disk-fetched-query
-  - *disk-fetched-prefetch
   - *disk-used

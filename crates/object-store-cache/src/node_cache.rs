@@ -22,8 +22,8 @@ limitations under the License.
 //! block index:
 //!
 //! 1. **Every block is claimed** in the in-flight map first, under the
-//!    object's eviction generation. A block another read (or a prefetch) of
-//!    the same generation holds is awaited, for at most [`SHARED_FETCH_WAIT`];
+//!    object's eviction generation. A block another read of the same
+//!    generation holds is awaited, for at most [`SHARED_FETCH_WAIT`];
 //!    a wait that times out, or whose fetch failed, reads those blocks from
 //!    the store directly. Claiming before looking up is what makes one fetch
 //!    per block hold: a block leaves the map only after its entry is written.
@@ -55,11 +55,6 @@ limitations under the License.
 //!   (a scan), is passed to the wrapped store, so its bytes stream through
 //!   without being held. It writes nothing and is not counted in the
 //!   frequency sketch, so it cannot push a hot set out.
-//! - **Entry writes have two lanes**, demand first: a demand fill is dropped
-//!   and counted when its queue is full; a prefetch fill waits for room.
-//!
-//! Prefetch ([`NodeCache::prefetch`], in `prefetch`) runs in the background,
-//! fills only free room and yields to queries.
 //!
 //! Space and eviction:
 //!
@@ -92,16 +87,11 @@ limitations under the License.
 //!   object is held for a change, is dropped, so no fill that started before
 //!   an eviction lands after it.
 
-mod prefetch;
-
-pub use prefetch::Prefetched;
-
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -116,7 +106,6 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use self::prefetch::PrefetchJob;
 use crate::Result;
 use crate::block_store::codec::{HEADER_LEN, entry_len};
 use crate::block_store::{
@@ -124,7 +113,6 @@ use crate::block_store::{
 };
 use crate::error::{InvalidConfigSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
-use crate::lru::Lru;
 use crate::store::{Cacheable, CachedObjectStore, Sizes};
 use crate::volume::{Reserve, Statvfs, VolumeSpace, Watermarks, watermarks};
 
@@ -137,7 +125,7 @@ const SHARED_FETCH_WAIT: Duration = Duration::from_secs(1);
 const MAX_GET_BYTES: u64 = 8 << 20;
 /// Ranged GETs one read keeps in flight.
 const GETS_IN_FLIGHT: usize = 16;
-/// Entry writes queued per lane behind the read path.
+/// Entry writes queued behind the read path.
 const WRITE_QUEUE: usize = 64;
 /// Entry writes running at once.
 const CONCURRENT_WRITES: usize = 4;
@@ -153,24 +141,6 @@ const VOLUME_RESERVE_MIN_BYTES: u64 = 4 << 30;
 const VOLUME_REFILL_PERMILLE: u64 = 50;
 /// The low watermark, in thousandths of the budget.
 const LOW_WATERMARK_PERMILLE: u64 = 900;
-/// Paths per namespace remembered as written through the wrapper; the
-/// oldest is forgotten first.
-pub(crate) const MAX_WRITTEN: usize = 1 << 20;
-/// Blocks one prefetch GET covers at most.
-const PREFETCH_CHUNK_BLOCKS: u64 = 4;
-/// Prefetch GETs one prefetch job keeps in flight.
-const PREFETCH_CHUNKS_IN_FLIGHT: usize = 8;
-/// Prefetch jobs (one object each) run at once, so a job whose store stalls
-/// does not hold up the others.
-const PREFETCH_JOBS_IN_FLIGHT: usize = 4;
-/// Prefetch jobs queued or running at most; a prefetch past them is declined.
-const PREFETCH_QUEUE_JOBS: usize = 4096;
-/// How long after the last query read ends a prefetch chunk may start.
-const PREFETCH_QUIET: Duration = Duration::from_millis(20);
-/// A query's disk read slower than this makes prefetch back off.
-const PREFETCH_SLOW_READ: Duration = Duration::from_millis(20);
-/// How long prefetch backs off after a slow disk read.
-const PREFETCH_BACKOFF: Duration = Duration::from_secs(1);
 /// The most bytes one read served through the cache holds in memory; a
 /// larger read streams from the wrapped store, whatever the budget.
 pub(crate) const MAX_MATERIALIZED_BYTES: u64 = 64 << 20;
@@ -219,13 +189,6 @@ pub struct Tuning {
     /// Reads of more than this many bytes are scans; `None` for an eighth of
     /// the budget. Never more than [`MAX_MATERIALIZED_BYTES`].
     pub scan_bytes: Option<u64>,
-    pub prefetch_chunk_blocks: u64,
-    pub prefetch_chunks_in_flight: usize,
-    pub prefetch_jobs_in_flight: usize,
-    pub prefetch_queue_jobs: usize,
-    pub prefetch_quiet: Duration,
-    pub prefetch_slow_read: Duration,
-    pub prefetch_backoff: Duration,
 }
 
 impl Default for Tuning {
@@ -245,13 +208,6 @@ impl Default for Tuning {
             },
             low_watermark_permille: LOW_WATERMARK_PERMILLE,
             scan_bytes: None,
-            prefetch_chunk_blocks: PREFETCH_CHUNK_BLOCKS,
-            prefetch_chunks_in_flight: PREFETCH_CHUNKS_IN_FLIGHT,
-            prefetch_jobs_in_flight: PREFETCH_JOBS_IN_FLIGHT,
-            prefetch_queue_jobs: PREFETCH_QUEUE_JOBS,
-            prefetch_quiet: PREFETCH_QUIET,
-            prefetch_slow_read: PREFETCH_SLOW_READ,
-            prefetch_backoff: PREFETCH_BACKOFF,
         }
     }
 }
@@ -262,13 +218,10 @@ pub struct NodeCacheStats {
     /// Blocks reads served through the cache asked for.
     pub accesses: u64,
     /// Of `accesses`, blocks served without this read fetching them: from
-    /// resident blocks, or from a fetch another read or a prefetch had in
-    /// flight.
+    /// resident blocks, or from a fetch another read had in flight.
     pub hits: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
-    /// Block bytes prefetch fetched from object stores.
-    pub fetched_bytes_prefetch: u64,
     /// Block bytes written into the cache.
     pub fill_bytes: u64,
     /// Bytes on disk freed to stay within the capacity.
@@ -290,15 +243,12 @@ pub struct NodeCacheStats {
     pub bypass_reads: u64,
     /// Reads that admitted nothing: scans, passed to the object store.
     pub admission_bypass_reads: u64,
-    /// Fetched blocks not written: the demand write queue was full, the
-    /// budget had no room that could be reclaimed, or the object was evicted
-    /// while the block was being fetched.
+    /// Fetched blocks not written: the write queue was full, the budget had
+    /// no room that could be reclaimed, or the object was evicted while the
+    /// block was being fetched.
     pub dropped_fills: u64,
     /// Waits on another read's fetch that timed out and read the store.
     pub shared_wait_timeouts: u64,
-    /// Block bytes prefetch did not fetch because they did not fit the free
-    /// room below the low watermark.
-    pub prefetch_declined_bytes: u64,
     /// Slabs dropped when the cache was opened because one of their files did
     /// not verify or could not be read; their blocks are read from the store.
     pub quarantined_slabs: u64,
@@ -321,7 +271,6 @@ struct Counters {
     accesses: AtomicU64,
     hits: AtomicU64,
     fetched_query: AtomicU64,
-    fetched_prefetch: AtomicU64,
     fill_bytes: AtomicU64,
     evicted_size: AtomicU64,
     evicted_unreferenced: AtomicU64,
@@ -330,7 +279,6 @@ struct Counters {
     admission_bypass_reads: AtomicU64,
     dropped_fills: AtomicU64,
     shared_wait_timeouts: AtomicU64,
-    prefetch_declined_bytes: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, n: u64) {
@@ -407,17 +355,12 @@ impl Gates {
     }
 }
 
-/// What the cache keeps per namespace: the store last wrapped under it (for
-/// prefetch), the object sizes known, the paths uploaded through the wrapper,
-/// and whether the cache is off for it.
+/// What the cache keeps per namespace: the object sizes known, and whether
+/// the cache is off for it.
 #[derive(Debug)]
 pub(crate) struct Namespace {
     pub(crate) name: Arc<str>,
-    inner: Mutex<Option<Arc<dyn ObjectStore>>>,
     pub(crate) sizes: Mutex<Sizes>,
-    /// Paths written through the wrapper, at most [`MAX_WRITTEN`], the
-    /// least recently written forgotten first.
-    written: Mutex<Lru<Arc<str>, ()>>,
     /// Set when an eviction could not be made durable: the namespace's reads
     /// go to the store and nothing of it is written, until the cache is
     /// opened again.
@@ -428,19 +371,13 @@ impl Namespace {
     fn new(name: Arc<str>) -> Self {
         Self {
             name,
-            inner: Mutex::new(None),
             sizes: Mutex::new(Sizes::default()),
-            written: Mutex::new(Lru::new(MAX_WRITTEN)),
             disabled: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn note_written(&self, path: &Path) {
-        self.written.lock().insert(Arc::from(path.as_ref()), ());
     }
 }
 
@@ -513,14 +450,6 @@ struct Limits {
     at: Option<Instant>,
 }
 
-/// When query reads last ended, and until when a slow disk read holds
-/// prefetch back.
-#[derive(Debug, Default)]
-struct Foreground {
-    last_end: Option<Instant>,
-    slow_until: Option<Instant>,
-}
-
 /// The directory lock the cache holds; nothing on platforms without one.
 #[cfg(unix)]
 type DirLock = crate::dir_lock::DirLock;
@@ -537,7 +466,7 @@ struct Core {
     runtime: tokio::runtime::Handle,
     inflight: Mutex<InFlight>,
     counters: Counters,
-    /// Entry writes queued or running, and prefetch jobs queued or running.
+    /// Entry writes queued or running.
     pending: AtomicU64,
     idle: Notify,
     sketch: Arc<FrequencySketch>,
@@ -554,22 +483,8 @@ struct Core {
     namespaces: Mutex<HashMap<Arc<str>, Arc<Namespace>>>,
     /// The message of the most recent error counted in `cache_errors`.
     last_error: Mutex<Option<String>>,
-    /// Query reads waiting on the store or the disk.
-    fg_waiting: AtomicU64,
-    foreground: Mutex<Foreground>,
-    /// Signalled when a query read ends, and on close.
-    fg_changed: Notify,
-    /// Queued prefetch jobs, oldest first.
-    prefetch_queue: Mutex<VecDeque<PrefetchJob>>,
-    /// Entry bytes of prefetch jobs queued or running that are not yet
-    /// admitted, skipped or dropped: later prefetches count them against the
-    /// room below the low watermark.
-    prefetch_unadmitted: AtomicU64,
-    /// Prefetch jobs queued or running.
-    prefetch_jobs: AtomicU64,
-    prefetch_wake: Notify,
     /// Cancelled when the cache is closed or dropped: queued entry writes are
-    /// skipped and prefetch stops.
+    /// skipped.
     closed: CancellationToken,
     /// The directory lock; `None` for a caller-built block store. Held by
     /// the core rather than the [`NodeCache`], so it is released only once
@@ -579,28 +494,19 @@ struct Core {
     _dir_lock: Option<DirLock>,
 }
 
-/// The entry-write queues, in priority order.
-#[derive(Debug, Clone)]
-struct Lanes {
-    demand: mpsc::Sender<WriteJob>,
-    prefetch: mpsc::Sender<WriteJob>,
-}
-
 /// A process-wide disk cache of immutable object-store blocks. Built once per
 /// node and shared by every store it [wraps](NodeCache::wrap).
 #[derive(Debug)]
 pub struct NodeCache {
     core: Arc<Core>,
-    lanes: Lanes,
+    writes: mpsc::Sender<WriteJob>,
     budget_task: JoinHandle<()>,
-    prefetch_task: JoinHandle<()>,
 }
 
 impl Drop for NodeCache {
     fn drop(&mut self) {
-        self.core.close_signal();
+        self.core.closed.cancel();
         self.budget_task.abort();
-        self.prefetch_task.abort();
     }
 }
 
@@ -702,8 +608,7 @@ impl Drop for Admitted {
     }
 }
 
-/// Counts queued or running work (an entry write, a prefetch job) until it
-/// is done or dropped.
+/// Counts a queued or running entry write until it is done or dropped.
 #[derive(Debug)]
 struct Pending(Arc<Core>);
 
@@ -722,28 +627,11 @@ impl Drop for Pending {
     }
 }
 
-/// A query read in progress; prefetch does not start chunks while any is.
-#[derive(Debug)]
-pub(crate) struct ForegroundGuard(Arc<Core>);
-
-impl Drop for ForegroundGuard {
-    fn drop(&mut self) {
-        let core = &self.0;
-        core.foreground.lock().last_end = Some(Instant::now());
-        if core.fg_waiting.fetch_sub(1, Ordering::SeqCst) == 1 {
-            core.fg_changed.notify_waiters();
-        }
-    }
-}
-
 #[derive(Debug)]
 struct WriteJob {
     key: BlockKey,
     bytes: Bytes,
     meta: Arc<StoredMeta>,
-    /// Room admitted before the block was fetched; `None` to admit at write
-    /// time.
-    reserved: Option<Admitted>,
     ticket: Arc<Ticket>,
     _slot: SlotGuard,
     _pending: Pending,
@@ -802,12 +690,6 @@ fn to_usize(n: u64) -> usize {
 fn block_span(block_bytes: u64, size: u64, index: u64) -> Range<u64> {
     let start = index.saturating_mul(block_bytes);
     start..start.saturating_add(block_bytes).min(size)
-}
-
-/// Length of block `index` of an object of `size` bytes ([`block_span`]).
-fn block_len(block_bytes: u64, size: u64, index: u64) -> u64 {
-    let span = block_span(block_bytes, size, index);
-    span.end - span.start
 }
 
 /// Splits `items` into runs of at most `max_len`, each item `adjacent` to the
@@ -964,9 +846,7 @@ impl NodeCache {
         lock: Option<DirLock>,
     ) -> Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::try_current().context(NoRuntimeSnafu)?;
-        let (demand, demand_rx) = mpsc::channel(tuning.write_queue);
-        let (prefetch, prefetch_rx) = mpsc::channel(tuning.write_queue);
-        let lanes = Lanes { demand, prefetch };
+        let (writes, writes_rx) = mpsc::channel(tuning.write_queue);
         let cap = config.budget_bytes;
         let low_permille = tuning.low_watermark_permille;
         let reserve = tuning.volume_reserve;
@@ -993,24 +873,15 @@ impl NodeCache {
             gate_changed: Notify::new(),
             namespaces: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
-            fg_waiting: AtomicU64::new(0),
-            foreground: Mutex::new(Foreground::default()),
-            fg_changed: Notify::new(),
-            prefetch_queue: Mutex::new(VecDeque::new()),
-            prefetch_unadmitted: AtomicU64::new(0),
-            prefetch_jobs: AtomicU64::new(0),
-            prefetch_wake: Notify::new(),
             closed: CancellationToken::new(),
             _dir_lock: lock,
         });
-        runtime.spawn(run_writer(Arc::clone(&core), demand_rx, prefetch_rx));
+        runtime.spawn(run_writer(Arc::clone(&core), writes_rx));
         let budget_task = runtime.spawn(run_budget(Arc::downgrade(&core)));
-        let prefetch_task = runtime.spawn(prefetch::run(Arc::clone(&core), lanes.clone()));
         Ok(Arc::new(Self {
             core,
-            lanes,
+            writes,
             budget_task,
-            prefetch_task,
         }))
     }
 
@@ -1019,15 +890,11 @@ impl NodeCache {
     ///
     /// `namespace` identifies the backend `inner` reads in every block key,
     /// so two backends never share entries; it is also how
-    /// [`NodeCache::prefetch`] and [`NodeCache::evict_unreferenced`] find
-    /// `inner`'s objects. Derive it from everything that decides which bytes
+    /// [`NodeCache::evict_unreferenced`] finds `inner`'s objects. Derive it from everything that decides which bytes
     /// a path names: the scheme, the endpoint, the bucket or container, and
     /// the prefix. Two stores with the same URL on different endpoints need
     /// different namespaces. Never put credentials in it: it is written to
     /// disk in every entry.
-    ///
-    /// Wrapping a namespace again replaces the store its prefetches read
-    /// from: the last `inner` wrapped is used.
     #[must_use]
     pub fn wrap(
         self: &Arc<Self>,
@@ -1036,7 +903,6 @@ impl NodeCache {
         cacheable: Cacheable,
     ) -> Arc<dyn ObjectStore> {
         let ns = self.core.namespace(namespace);
-        *ns.inner.lock() = Some(Arc::clone(&inner));
         Arc::new(CachedObjectStore::new(
             Arc::clone(self),
             ns,
@@ -1057,7 +923,6 @@ impl NodeCache {
             accesses: load(&c.accesses),
             hits: load(&c.hits),
             fetched_bytes_query: load(&c.fetched_query),
-            fetched_bytes_prefetch: load(&c.fetched_prefetch),
             fill_bytes: load(&c.fill_bytes),
             evicted_bytes_size: load(&c.evicted_size),
             evicted_bytes_unreferenced: load(&c.evicted_unreferenced),
@@ -1067,7 +932,6 @@ impl NodeCache {
             admission_bypass_reads: load(&c.admission_bypass_reads),
             dropped_fills: load(&c.dropped_fills),
             shared_wait_timeouts: load(&c.shared_wait_timeouts),
-            prefetch_declined_bytes: load(&c.prefetch_declined_bytes),
             quarantined_slabs: store_counters.quarantined_slabs,
             used_bytes: store.disk_bytes(),
             capacity_bytes: marks.high,
@@ -1085,8 +949,8 @@ impl NodeCache {
         self.core.last_error.lock().clone()
     }
 
-    /// The size of the blocks the cache reads, stores and prefetches; a
-    /// prefetch of any byte of a block fetches the whole block.
+    /// The size of the blocks the cache reads and stores; a read of any byte
+    /// of a block fetches the whole block.
     #[must_use]
     pub fn block_bytes(&self) -> u64 {
         self.core.tuning.block_bytes
@@ -1098,18 +962,6 @@ impl NodeCache {
     #[must_use]
     pub fn volume_reserve_bytes(&self, volume_total: u64) -> u64 {
         self.core.tuning.volume_reserve.bytes(volume_total)
-    }
-
-    /// True when `path` was uploaded through a store wrapped under
-    /// `namespace` (a successful put, or a completed multipart upload) and
-    /// has not been deleted, renamed or overwritten through it since. At most
-    /// the [`MAX_WRITTEN`] most recent uploads of a namespace are
-    /// remembered; an older one reads as not written here.
-    #[must_use]
-    pub fn written_here(&self, namespace: &str, path: &Path) -> bool {
-        self.core
-            .existing_namespace(namespace)
-            .is_some_and(|ns| ns.written.lock().contains(path.as_ref()))
     }
 
     /// Records that the object `path` in `namespace` is `size` bytes, so a
@@ -1127,7 +979,7 @@ impl NodeCache {
             .insert_size(path, size);
     }
 
-    /// Returns once no entry write and no prefetch is queued or running.
+    /// Returns once no entry write is queued or running.
     pub async fn wait_idle(&self) {
         let core = &self.core;
         wait_until(&core.idle, || {
@@ -1136,9 +988,8 @@ impl NodeCache {
         .await;
     }
 
-    /// Closes the cache cleanly: stops prefetch, skips entry writes still
-    /// queued, waits for those running, then seals the slab being written
-    /// and writes its index, so the next open reads indexes only and does not
+    /// Closes the cache cleanly: skips entry writes still queued, waits for
+    /// those running, then seals the slab being written and writes its index, so the next open reads indexes only and does not
     /// rescan it. Reads keep working afterwards, without filling the cache.
     /// Dropping the cache without closing it leaves the slab being written to
     /// be rescanned at the next open.
@@ -1148,7 +999,7 @@ impl NodeCache {
     /// An I/O error writing an index; the slab is then rescanned at the next
     /// open.
     pub async fn close(&self) -> Result<()> {
-        self.core.close_signal();
+        self.core.closed.cancel();
         self.wait_idle().await;
         self.core.store.close().await
     }
@@ -1235,13 +1086,6 @@ impl NodeCache {
             .scan_bytes
             .unwrap_or(self.core.config.budget_bytes / SCAN_SHARE)
             .min(MAX_MATERIALIZED_BYTES)
-    }
-
-    /// Marks a read as waiting on the store or the disk until the guard
-    /// drops; prefetch starts no chunk meanwhile.
-    pub(crate) fn foreground(&self) -> ForegroundGuard {
-        self.core.fg_waiting.fetch_add(1, Ordering::SeqCst);
-        ForegroundGuard(Arc::clone(&self.core))
     }
 
     /// The size and metadata of an object with resident blocks: what lets a
@@ -1421,7 +1265,7 @@ impl NodeCache {
             .map(|part| {
                 let task = FillPart {
                     core: Arc::clone(&self.core),
-                    writes: self.lanes.demand.clone(),
+                    writes: self.writes.clone(),
                     inner: Arc::clone(ctx.inner),
                     path: ctx.path.clone(),
                     size: ctx.size,
@@ -1534,7 +1378,6 @@ impl FillPart {
                 key,
                 bytes: block.clone(),
                 meta: Arc::clone(&meta),
-                reserved: None,
                 ticket: Arc::clone(&ticket),
                 _slot: slot,
                 _pending: Pending::new(&core),
@@ -1551,26 +1394,8 @@ impl FillPart {
 }
 
 impl Core {
-    /// Cancels `closed`, stops prefetch and wakes everything waiting on it.
-    fn close_signal(&self) {
-        self.closed.cancel();
-        self.prefetch_queue.lock().clear();
-        self.fg_changed.notify_waiters();
-        self.prefetch_wake.notify_waiters();
-    }
-
     fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
-    }
-
-    /// Records the time a query's disk read took; a slow one holds prefetch
-    /// back for the back-off period.
-    fn note_disk_read(&self, took: Duration) {
-        if took > self.tuning.prefetch_slow_read {
-            let until = Instant::now() + self.tuning.prefetch_backoff;
-            let mut fg = self.foreground.lock();
-            fg.slow_until = Some(fg.slow_until.map_or(until, |t| t.max(until)));
-        }
     }
 
     /// The namespace's state, created if this is its first use.
@@ -1585,10 +1410,6 @@ impl Core {
         ns
     }
 
-    fn existing_namespace(&self, name: &str) -> Option<Arc<Namespace>> {
-        self.namespaces.lock().get(name).cloned()
-    }
-
     /// Counts a cache error and records its message as the last one.
     fn record_error(&self, message: String) {
         add(&self.counters.cache_errors, 1);
@@ -1597,13 +1418,12 @@ impl Core {
 
     /// The requested parts of resident blocks, `None` for each part not
     /// read. Every part a store error left unread counts as one cache
-    /// fallback, and the store's slowest disk read is noted for prefetch.
+    /// fallback.
     async fn lookup_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Vec<Option<Bytes>> {
         if reads.is_empty() {
             return Vec::new();
         }
         let parts = self.store.get_parts(reads).await;
-        self.note_disk_read(parts.slowest_read);
         for failed in parts.errors {
             add(
                 &self.counters.cache_errors,
@@ -1711,17 +1531,6 @@ impl Core {
         Some(PutGuard { ticket })
     }
 
-    /// True when the object was evicted since `ticket` was taken, or its
-    /// namespace is off.
-    fn evicted_since(&self, ticket: &Ticket) -> bool {
-        ticket.ns.is_disabled()
-            || self
-                .gates
-                .lock()
-                .get_mut(&ticket.ns.name, &ticket.path)
-                .is_none_or(|g| g.generation != ticket.generation)
-    }
-
     /// Releases `n` holds of the object, advancing its generation so fills of
     /// reads that started while it was held stay dropped.
     fn unhold(&self, store: &str, path: &str, n: u64) {
@@ -1734,16 +1543,14 @@ impl Core {
     }
 
     /// Removes every resident block of `paths` of `ns`, durably, and forgets
-    /// their sizes and that they were written here. Returns the block bytes
+    /// their sizes. Returns the block bytes
     /// removed. A removal that is not durable turns the cache off for the
     /// namespace: its blocks could be listed again after a restart.
     async fn remove_paths(&self, ns: &Namespace, paths: &[Arc<str>]) -> Result<u64> {
         {
             let mut sizes = ns.sizes.lock();
-            let mut written = ns.written.lock();
             for path in paths {
                 sizes.remove_str(path);
-                written.remove(&**path);
             }
         }
         let objects: Vec<ObjectKey> = paths
@@ -1824,9 +1631,8 @@ impl Core {
             .collect()
     }
 
-    /// Writes one entry, reclaiming space first when the budget needs it
-    /// (unless room was admitted before the fetch). A write whose object was
-    /// evicted since its read started is dropped.
+    /// Writes one entry, reclaiming space first when the budget needs it. A
+    /// write whose object was evicted since its read started is dropped.
     async fn write(self: &Arc<Self>, job: WriteJob) {
         if self.is_closed() {
             return;
@@ -1835,7 +1641,6 @@ impl Core {
             key,
             bytes,
             meta,
-            reserved,
             ticket,
             _slot: slot,
             _pending: pending,
@@ -1846,11 +1651,7 @@ impl Core {
         let _pending = pending;
         let _slot = slot;
         let len = bytes.len() as u64;
-        let room = match reserved {
-            Some(room) => Some(room),
-            None => self.make_room(entry_len(len)).await,
-        };
-        let Some(admitted) = room else {
+        let Some(admitted) = self.make_room(entry_len(len)).await else {
             add(&self.counters.dropped_fills, 1);
             return;
         };
@@ -1994,44 +1795,15 @@ impl Core {
     }
 }
 
-/// The next entry write, from the demand lane first, then the prefetch lane;
-/// `None` once both lanes are closed.
-async fn next_job(
-    demand: &mut mpsc::Receiver<WriteJob>,
-    prefetch: &mut mpsc::Receiver<WriteJob>,
-) -> Option<WriteJob> {
-    future::poll_fn(|cx| {
-        let mut open = false;
-        for rx in [&mut *demand, &mut *prefetch] {
-            match rx.poll_recv(cx) {
-                Poll::Ready(Some(job)) => return Poll::Ready(Some(job)),
-                Poll::Ready(None) => {}
-                Poll::Pending => open = true,
-            }
-        }
-        if open {
-            Poll::Pending
-        } else {
-            Poll::Ready(None)
-        }
-    })
-    .await
-}
-
 /// Runs queued entry writes, `concurrent_writes` at a time, until the cache
-/// is dropped. A write slot is taken first and then given to the most urgent
-/// lane with a job.
-async fn run_writer(
-    core: Arc<Core>,
-    mut demand: mpsc::Receiver<WriteJob>,
-    mut prefetch: mpsc::Receiver<WriteJob>,
-) {
+/// is dropped. A write slot is taken first, then the next job.
+async fn run_writer(core: Arc<Core>, mut writes: mpsc::Receiver<WriteJob>) {
     let permits = Arc::new(Semaphore::new(core.tuning.concurrent_writes));
     loop {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
             break;
         };
-        let Some(job) = next_job(&mut demand, &mut prefetch).await else {
+        let Some(job) = writes.recv().await else {
             break;
         };
         let core = Arc::clone(&core);
@@ -2086,14 +1858,9 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
         }
     );
     ensure!(
-        tuning.gets_in_flight > 0
-            && tuning.write_queue > 0
-            && tuning.concurrent_writes > 0
-            && tuning.prefetch_chunk_blocks > 0
-            && tuning.prefetch_chunks_in_flight > 0
-            && tuning.prefetch_jobs_in_flight > 0,
+        tuning.gets_in_flight > 0 && tuning.write_queue > 0 && tuning.concurrent_writes > 0,
         InvalidConfigSnafu {
-            reason: "GETs in flight, the write queue, concurrent writes, prefetch chunk blocks, prefetch chunks in flight and prefetch jobs in flight must each be at least 1"
+            reason: "GETs in flight, the write queue and concurrent writes must each be at least 1"
                 .to_string(),
         }
     );

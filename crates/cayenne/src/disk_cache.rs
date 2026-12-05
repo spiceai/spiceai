@@ -26,7 +26,6 @@ limitations under the License.
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,13 +43,6 @@ use crate::dataset_storage::DataFileKind;
 
 /// How often cache errors since the last report are reported, at most once.
 const FALLBACK_REPORT_PERIOD: Duration = Duration::from_secs(60);
-
-/// The bytes at the end of a data file the first read of a scan fetches.
-pub const TAIL_BYTES: u64 = vortex_datafusion::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES as u64;
-
-/// The share of the cache's capacity, in tenths, prefetched file tails may
-/// take before whole files are prefetched.
-const TAIL_SHARE_TENTHS: u64 = 1;
 
 /// The least time a shutdown gives the cache to close, however little of its
 /// timeout is left: closing writes one index file.
@@ -229,7 +221,7 @@ pub async fn process_disk_cache_or_open() -> Option<Arc<NodeCache>> {
 }
 
 /// Close the process's disk cache, once, giving it `within` (at least
-/// [`CLOSE_FLOOR`]): prefetch stops, running entry writes finish, and the slab
+/// [`CLOSE_FLOOR`]): running entry writes finish, and the slab
 /// being written is sealed so the next start does not rescan it. Reads keep
 /// working afterwards, without filling the cache.
 pub async fn close_process_disk_cache(within: Duration) {
@@ -379,118 +371,26 @@ impl fmt::Debug for DiskCacheBinding {
     }
 }
 
-/// A file of a table's committed state the reconciler may prefetch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrefetchCandidate {
-    pub path: Path,
-    pub size: u64,
-    /// The newest sequence the file holds; newer files are prefetched first.
-    pub seq: i64,
-    pub deletion: bool,
-}
-
-/// One prefetch of the `size`-byte file at `path`: `range` of it, or the whole
-/// file when `range` is `None`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Prefetch {
-    pub path: Path,
-    pub size: u64,
-    pub range: Option<Range<u64>>,
-}
-
-/// The last [`TAIL_BYTES`] of a file of `size` bytes.
-pub(crate) fn tail_range(size: u64) -> Range<u64> {
-    size.saturating_sub(TAIL_BYTES)..size
-}
-
-/// The bytes of the `block_bytes` blocks that hold `range` of a `size`-byte
-/// file: what a prefetch of `range` fetches.
-fn block_cost(range: &Range<u64>, size: u64, block_bytes: u64) -> u64 {
-    if range.is_empty() || block_bytes == 0 {
-        return 0;
-    }
-    let first = range.start / block_bytes * block_bytes;
-    let last_end = (range.end - 1) / block_bytes * block_bytes + block_bytes;
-    last_end.min(size) - first
-}
-
-/// The prefetches for `candidates`, in the order they run, newest first: the
-/// tail of each data file while the tails' blocks stay within a tenth of
-/// `capacity`, so a scan opens a file without a store read; then each deletion
-/// vector whole and each data file whole, into whatever room the cache has.
-pub(crate) fn plan_prefetch(
-    mut candidates: Vec<PrefetchCandidate>,
-    block_bytes: u64,
-    capacity: u64,
-) -> Vec<Prefetch> {
-    candidates.retain(|candidate| candidate.size > 0);
-    // Files of one sequence (appends to a table without a key all have one)
-    // are ordered by name, newest first: Cayenne names a file with a
-    // time-ordered id.
-    candidates.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| b.path.cmp(&a.path)));
-    let cap = capacity / 10 * TAIL_SHARE_TENTHS;
-    let mut plan = Vec::with_capacity(candidates.len() * 2);
-    let mut tail_bytes = 0_u64;
-    for candidate in candidates.iter().filter(|candidate| !candidate.deletion) {
-        let range = tail_range(candidate.size);
-        let cost = block_cost(&range, candidate.size, block_bytes);
-        if tail_bytes.saturating_add(cost) > cap {
-            break;
-        }
-        tail_bytes += cost;
-        plan.push(Prefetch {
-            path: candidate.path.clone(),
-            size: candidate.size,
-            range: Some(range),
-        });
-    }
-    let (deletions, data): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|candidate| candidate.deletion);
-    plan.extend(deletions.into_iter().chain(data).map(|candidate| Prefetch {
-        path: candidate.path,
-        size: candidate.size,
-        range: None,
-    }));
-    plan
-}
-
-/// Runs a table's reconciliation rounds: `round(full)` runs one and returns
-/// what wakes the next, or `None` to stop. The first round is full; a wake (a
-/// reload from the catalog) runs a round for the new files, and a full round
-/// runs every `period` however often wakes come; rounds start at most one a
-/// `gap`.
+/// Runs a table's reconciliation rounds: `round()` runs one and returns what
+/// wakes the next, or `None` to stop. A round runs at once, after each wake (a
+/// reload from the catalog), and `period` after the last one when no wake
+/// comes; rounds start at most one a `gap`.
 pub(crate) async fn reconcile_rounds<F, Fut>(mut round: F, period: Duration, gap: Duration)
 where
-    F: FnMut(bool) -> Fut,
+    F: FnMut() -> Fut,
     Fut: Future<Output = Option<Arc<Notify>>>,
 {
-    let mut full = true;
-    let mut next_full = tokio::time::Instant::now() + period;
     loop {
         let started = tokio::time::Instant::now();
-        if full {
-            next_full = started + period;
-        }
-        let Some(wake) = round(full).await else {
+        let Some(wake) = round().await else {
             return;
         };
         tokio::select! {
             () = wake.notified() => {}
-            () = tokio::time::sleep_until(next_full) => {}
+            () = tokio::time::sleep_until(started + period) => {}
         }
         tokio::time::sleep(gap.saturating_sub(started.elapsed())).await;
-        full = tokio::time::Instant::now() >= next_full;
     }
-}
-
-/// What a table's reconciliation round failed to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReconcileFailure {
-    /// Read the files the table's committed state names.
-    ReadFiles,
-    /// Queue a prefetch of them.
-    Prefetch,
 }
 
 /// A table's view of the node disk cache: the cache its data store reads
@@ -499,9 +399,6 @@ pub(crate) struct TableDiskCache {
     pub binding: DiskCacheBinding,
     /// Wakes the reconciler after a reload from the catalog.
     pub wake: Arc<Notify>,
-    /// The live file keys the last round saw: a round after a reload
-    /// prefetches only keys not in it.
-    pub seen: Mutex<HashSet<String>>,
     /// When a failed round was last reported at WARN.
     warned: Mutex<Option<Instant>>,
 }
@@ -511,15 +408,14 @@ impl TableDiskCache {
         Self {
             binding,
             wake: Arc::new(Notify::new()),
-            seen: Mutex::new(HashSet::new()),
             warned: Mutex::new(None),
         }
     }
 
     /// Report dataset `dataset`'s failed round: at WARN at most once a
     /// [`RECONCILE_WARN_PERIOD`], at DEBUG otherwise.
-    pub(crate) fn report_failure(&self, dataset: &str, failure: ReconcileFailure, cause: &str) {
-        let message = reconcile_warning(dataset, failure, cause);
+    pub(crate) fn report_failure(&self, dataset: &str, cause: &str) {
+        let message = reconcile_warning(dataset, cause);
         if reconcile_warning_due(&mut self.warned.lock(), Instant::now()) {
             tracing::warn!("{message}");
         } else {
@@ -546,16 +442,12 @@ fn reconcile_warning_due(last: &mut Option<Instant>, now: Instant) -> bool {
     true
 }
 
-/// The WARN for dataset `dataset`'s failed reconciliation round, for `cause`.
-fn reconcile_warning(dataset: &str, failure: ReconcileFailure, cause: &str) -> String {
-    match failure {
-        ReconcileFailure::ReadFiles => format!(
-            "The Cayenne disk cache failed to read the committed files of dataset '{dataset}', so it neither prefetches the dataset's new files nor evicts the ones it no longer uses until a later attempt succeeds; query results are unchanged. Cause: {cause}. See: {CAYENNE_DOCS}"
-        ),
-        ReconcileFailure::Prefetch => format!(
-            "The Cayenne disk cache failed to prefetch the files of dataset '{dataset}', so queries read them from the object store until a later attempt succeeds; query results are unchanged. Cause: {cause}. See: {CAYENNE_DOCS}"
-        ),
-    }
+/// The WARN for dataset `dataset`'s failed reconciliation round: it could
+/// not read the files the committed state names, for `cause`.
+fn reconcile_warning(dataset: &str, cause: &str) -> String {
+    format!(
+        "The Cayenne disk cache failed to read the committed files of dataset '{dataset}', so it does not evict the files the dataset no longer uses until a later attempt succeeds; query results are unchanged. Cause: {cause}. See: {CAYENNE_DOCS}"
+    )
 }
 
 /// The keys of a table's files the cache keeps: every live one, and every
@@ -676,61 +568,44 @@ mod tests {
         assert_eq!(closed_at.elapsed(), Duration::ZERO);
     }
 
-    /// With reloads every minute, a full round still runs every period.
+    /// A round runs at once, after each wake, and a period after the last
+    /// round when no wake comes.
     #[tokio::test(start_paused = true)]
-    async fn reconcile_rounds_run_a_full_round_every_period_despite_wakes() {
+    async fn reconcile_rounds_run_on_each_wake_and_every_period_without_one() {
         let wake = Arc::new(Notify::new());
         let start = tokio::time::Instant::now();
         let waker = {
             let wake = Arc::clone(&wake);
             tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                for at in [60_u64, 120] {
+                    tokio::time::sleep_until(start + Duration::from_millis(at * 1000 + 500)).await;
                     wake.notify_one();
                 }
             })
         };
         let rounds = Arc::new(parking_lot::Mutex::new(Vec::new()));
         reconcile_rounds(
-            |full| {
+            || {
                 let at = start.elapsed().as_secs();
-                rounds.lock().push((at, full));
+                rounds.lock().push(at);
                 let wake = Arc::clone(&wake);
-                async move { (at < 16 * 60).then_some(wake) }
+                async move { (at < 700).then_some(wake) }
             },
             Duration::from_secs(300),
             Duration::from_secs(1),
         )
         .await;
         waker.abort();
-        let rounds = rounds.lock().clone();
-        // A full round every five minutes; a reload at the same instant still
-        // gets a round of its own, one gap later.
-        let mut expected = Vec::new();
-        for minute in 0..=16_u64 {
-            let at = minute * 60;
-            let full = at % 300 == 0;
-            expected.push((at, full));
-            if full && at > 0 {
-                expected.push((at + 1, false));
-            }
-        }
-        assert_eq!(rounds, expected);
+        // Wakes at 60.5 s and 120.5 s, then none: a round at each, then one
+        // every five minutes.
+        assert_eq!(*rounds.lock(), vec![0, 60, 120, 420, 720]);
     }
 
     #[test]
     fn reconcile_warnings_name_the_dataset_and_come_once_a_minute() {
         assert_eq!(
-            reconcile_warning(
-                "orders",
-                ReconcileFailure::ReadFiles,
-                "the head is unreadable"
-            ),
-            "The Cayenne disk cache failed to read the committed files of dataset 'orders', so it neither prefetches the dataset's new files nor evicts the ones it no longer uses until a later attempt succeeds; query results are unchanged. Cause: the head is unreadable. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-        );
-        assert_eq!(
-            reconcile_warning("orders", ReconcileFailure::Prefetch, "no store"),
-            "The Cayenne disk cache failed to prefetch the files of dataset 'orders', so queries read them from the object store until a later attempt succeeds; query results are unchanged. Cause: no store. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            reconcile_warning("orders", "the head is unreadable"),
+            "The Cayenne disk cache failed to read the committed files of dataset 'orders', so it does not evict the files the dataset no longer uses until a later attempt succeeds; query results are unchanged. Cause: the head is unreadable. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         let now = Instant::now();
         let mut last = None;
@@ -776,58 +651,6 @@ mod tests {
             .collect();
         kept.sort();
         assert_eq!(kept, ["fresh.vortex", "live.vortex", "untimed.vortex"]);
-    }
-
-    #[test]
-    fn plan_prefetch_orders_newest_first_and_caps_tails_at_a_tenth() {
-        const BLOCK: u64 = 64 << 10;
-        let candidate = |p: &str, size, seq, deletion| PrefetchCandidate {
-            path: path(p),
-            size,
-            seq,
-            deletion,
-        };
-        // Each 1 MiB file's tail (64 KiB less a byte) is in its last 64 KiB
-        // block. A 1.25 MiB capacity allows 128 KiB of tails: two.
-        let plan = plan_prefetch(
-            vec![
-                candidate("old.vortex", 1 << 20, 1, false),
-                candidate("new.vortex", 1 << 20, 3, false),
-                candidate("mid.vortex", 1 << 20, 2, false),
-                candidate("empty.vortex", 0, 9, false),
-                candidate("deletions/d.arrow", 100, 2, true),
-                candidate("a.vortex", 1 << 20, 1, false),
-            ],
-            BLOCK,
-            (5 << 20) / 4,
-        );
-        assert_eq!(TAIL_BYTES, (64 << 10) - 1);
-        let tail = (1 << 20) - TAIL_BYTES..1 << 20;
-        let prefetch = |p: &str, size, range| Prefetch {
-            path: path(p),
-            size,
-            range,
-        };
-        assert_eq!(
-            plan,
-            vec![
-                prefetch("new.vortex", 1 << 20, Some(tail.clone())),
-                prefetch("mid.vortex", 1 << 20, Some(tail)),
-                prefetch("deletions/d.arrow", 100, None),
-                prefetch("new.vortex", 1 << 20, None),
-                prefetch("mid.vortex", 1 << 20, None),
-                prefetch("old.vortex", 1 << 20, None),
-                prefetch("a.vortex", 1 << 20, None),
-            ]
-        );
-        // A tail across a block boundary costs both blocks; a file smaller
-        // than its tail costs its own bytes only.
-        assert_eq!(
-            block_cost(&(BLOCK - 1..BLOCK + 1), 4 * BLOCK, BLOCK),
-            2 * BLOCK
-        );
-        assert_eq!(block_cost(&tail_range(10), 10, BLOCK), 10);
-        assert_eq!(tail_range(10), 0..10);
     }
 
     #[test]

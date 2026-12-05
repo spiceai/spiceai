@@ -57,11 +57,6 @@ pub enum Error {
     #[snafu(display("Invalid node cache configuration: {reason}"))]
     InvalidConfig { reason: String },
 
-    #[snafu(display(
-        "Failed to prefetch from store namespace '{namespace}': no store is wrapped under that namespace. Wrap the store with NodeCache::wrap first"
-    ))]
-    UnknownStore { namespace: String },
-
     #[snafu(display("The node cache must be opened inside a Tokio runtime: {source}"))]
     NoRuntime {
         source: tokio::runtime::TryCurrentError,

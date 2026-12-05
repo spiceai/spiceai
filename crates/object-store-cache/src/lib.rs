@@ -46,7 +46,7 @@ mod store;
 mod volume;
 
 pub use error::{Error, Result};
-pub use node_cache::{NodeCache, NodeCacheConfig, NodeCacheStats, Prefetched};
+pub use node_cache::{NodeCache, NodeCacheConfig, NodeCacheStats};
 pub use store::Cacheable;
 pub use volume::{Space, Statvfs, VolumeSpace};
 

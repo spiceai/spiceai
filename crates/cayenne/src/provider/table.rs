@@ -4617,7 +4617,7 @@ impl CayenneTableProviderBuilder {
     /// The node disk cache the table's object store (see
     /// [`Self::with_object_store`]) reads through. A table whose data is in the
     /// object-native location then evicts from it what its committed state no
-    /// longer names and prefetches what it does.
+    /// longer names.
     #[must_use]
     pub fn with_disk_cache(mut self, binding: crate::disk_cache::DiskCacheBinding) -> Self {
         self.disk_cache = Some(binding);
@@ -10863,13 +10863,9 @@ impl CayenneTableProvider {
     /// committed state. Evicts the cached files of the table's dataset folder
     /// that are neither live nor retired within
     /// [`crate::metastore_layout::data_file_retention`] (timed as the
-    /// retired-file sweep times it), notes the live files' sizes so a read
-    /// needs no HEAD, and prefetches the live files this node did not upload:
-    /// their tails first, newest first, within a tenth of the cache's
-    /// capacity, then whole files into the room the cache has. A round that is
-    /// not `full` (after a reload) prefetches only the files the last round did
-    /// not see. Does nothing while the committed state is not settled.
-    async fn reconcile_disk_cache(&self, full: bool) {
+    /// retired-file sweep times it), and notes the live files' sizes so a read
+    /// needs no HEAD. Does nothing while the committed state is not settled.
+    async fn reconcile_disk_cache(&self) {
         let Some(disk_cache) = self.disk_cache.as_deref() else {
             return;
         };
@@ -10888,11 +10884,7 @@ impl CayenneTableProvider {
             Ok(Some(files)) => files,
             Ok(None) => return,
             Err(error) => {
-                disk_cache.report_failure(
-                    table_name,
-                    crate::disk_cache::ReconcileFailure::ReadFiles,
-                    &error.to_string(),
-                );
+                disk_cache.report_failure(table_name, &error.to_string());
                 return;
             }
         };
@@ -10931,81 +10923,20 @@ impl CayenneTableProvider {
             .evict_unreferenced(namespace, storage.prefix(), |path| keep.contains(path))
             .await;
 
-        let previously_seen = std::mem::take(&mut *disk_cache.seen.lock());
-        let mut seen = HashSet::with_capacity(files.data.len() + files.deletions.len());
-        let mut candidates = Vec::new();
-        // New files to prefetch, by path: each leaves `seen` again unless its
-        // whole-file prefetch is queued in full, so the next round retries a
-        // file the cache declined or the round never reached.
-        let mut unsettled: HashMap<ObjectStorePath, String> = HashMap::new();
-        let tagged = files
-            .data
-            .iter()
-            .map(|file| (file, false))
-            .chain(files.deletions.iter().map(|file| (file, true)));
-        for (file, deletion) in tagged {
-            let path = location(&file.key);
-            cache.note_size(namespace, &path, file.size);
-            let new = seen.insert(file.key.clone()) && !previously_seen.contains(&file.key);
-            if (full || new) && !cache.written_here(namespace, &path) {
-                if new {
-                    unsettled.insert(path.clone(), file.key.clone());
-                }
-                candidates.push(crate::disk_cache::PrefetchCandidate {
-                    path,
-                    size: file.size,
-                    seq: file.seq,
-                    deletion,
-                });
-            }
+        for file in files.data.iter().chain(&files.deletions) {
+            cache.note_size(namespace, &location(&file.key), file.size);
         }
-        let plan = crate::disk_cache::plan_prefetch(
-            candidates,
-            cache.block_bytes(),
-            cache.stats().capacity_bytes,
-        );
-        let mut queued = 0_u64;
-        for crate::disk_cache::Prefetch { path, size, range } in plan {
-            let whole = range.is_none();
-            let prefetched =
-                match cache.prefetch(namespace, &path, size, range.map(|range| vec![range])) {
-                    Ok(prefetched) => prefetched,
-                    Err(error) => {
-                        disk_cache.report_failure(
-                            table_name,
-                            crate::disk_cache::ReconcileFailure::Prefetch,
-                            &error.to_string(),
-                        );
-                        break;
-                    }
-                };
-            queued = queued.saturating_add(prefetched.queued_bytes);
-            // A whole file the cache had no room for: neither has it for the
-            // older files after it.
-            if whole && prefetched.declined_bytes > 0 {
-                break;
-            }
-            if whole {
-                unsettled.remove(&path);
-            }
-        }
-        for key in unsettled.values() {
-            seen.remove(key);
-        }
-        *disk_cache.seen.lock() = seen;
         tracing::debug!(
             table = table_name,
             evicted_bytes = evicted,
-            queued_bytes = queued,
-            full,
             "Reconciled the disk cache with the table's committed files"
         );
     }
 
-    /// Test-only: one full [`Self::reconcile_disk_cache`] round now.
+    /// Test-only: one [`Self::reconcile_disk_cache`] round now.
     #[doc(hidden)]
     pub async fn reconcile_disk_cache_now(&self) {
-        self.reconcile_disk_cache(true).await;
+        self.reconcile_disk_cache().await;
     }
 
     /// The object a retired file's key names: a deletion vector
@@ -40625,8 +40556,8 @@ impl CayenneTableProvider {
     const WRITER_REFRESH_RECHECK: Duration = Duration::from_secs(30);
     /// The shortest period between a replica's background view refreshes.
     const REPLICA_VIEW_REFRESH_MIN_PERIOD: Duration = Duration::from_millis(100);
-    /// How often the disk-cache reconciler runs a full round without a reload
-    /// waking it.
+    /// How long after its last round the disk-cache reconciler runs one
+    /// without a reload waking it.
     const DISK_CACHE_SWEEP_PERIOD: Duration = Duration::from_mins(5);
     /// The shortest period between two disk-cache reconciliation rounds.
     const DISK_CACHE_MIN_ROUND_GAP: Duration = Duration::from_secs(1);
@@ -40755,21 +40686,21 @@ impl CayenneTableProvider {
     }
 
     /// Background reconciliation of the node disk cache with this table's
-    /// committed files ([`Self::reconcile_disk_cache`]): a full round at once,
-    /// a round for the new files after each reload from the catalog, and a full
-    /// round every [`Self::DISK_CACHE_SWEEP_PERIOD`], at most one a
-    /// [`Self::DISK_CACHE_MIN_ROUND_GAP`]. Holds only a `Weak<Self>` between
-    /// rounds and exits after the table is torn down or its maintenance closed.
+    /// committed files ([`Self::reconcile_disk_cache`]): a round at once, after
+    /// each reload from the catalog, and [`Self::DISK_CACHE_SWEEP_PERIOD`]
+    /// after the last one, at most one a [`Self::DISK_CACHE_MIN_ROUND_GAP`].
+    /// Holds only a `Weak<Self>` between rounds and exits after the table is
+    /// torn down or its maintenance closed.
     async fn run_disk_cache_reconciler(weak: std::sync::Weak<Self>) {
         crate::disk_cache::reconcile_rounds(
-            |full| {
+            || {
                 let weak = std::sync::Weak::clone(&weak);
                 async move {
                     let provider = weak.upgrade()?;
                     if provider.is_maintenance_closed() {
                         return None;
                     }
-                    provider.reconcile_disk_cache(full).await;
+                    provider.reconcile_disk_cache().await;
                     let disk_cache = provider.disk_cache.as_ref()?;
                     Some(Arc::clone(&disk_cache.wake))
                 }

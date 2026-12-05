@@ -610,7 +610,7 @@ impl CayenneAccelerator {
                     .context(AccelerationInitializationFailedSnafu)?;
                 let native = native.with_data_store(data_store);
                 // The node disk cache reads data files through the meter, so the
-                // data requests measured are the cache's misses and prefetches.
+                // data requests measured are the cache's misses.
                 let native = match cayenne::disk_cache::process_disk_cache_or_open()
                     .await
                     .zip(identity)

@@ -31,7 +31,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::testing::{
     self, BlockKey, BlockStore, SlabStore, StoredMeta, Tuning, entry_len,
 };
-use object_store_cache::{Cacheable, Error, NodeCache, Prefetched};
+use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
 
 use crate::read_path::{MIB, TestStore, assert_same, config, data, put};
@@ -203,11 +203,6 @@ async fn failed_eviction_turns_the_namespace_off_and_forwards_the_delete() {
             "round {round}: b read from the store"
         );
     }
-    assert_eq!(
-        cache.prefetch(NS, &b, 2 * MIB, None).expect("prefetch"),
-        Prefetched::default(),
-        "nothing is prefetched into a namespace that is off"
-    );
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.entries, 6, "nothing filled: {stats:?}");
@@ -312,67 +307,6 @@ async fn put_over_a_resident_object_evicts_it() {
         .expect("part");
     upload.complete().await.expect("complete");
     read_all(&cached, &b, &new_b).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn uploads_are_written_here_and_not_prefetched() {
-    let store = Arc::new(TestStore::default());
-    let a = Path::from("t/a.vortex");
-    let c = Path::from("t/c.vortex");
-    let d = Path::from("t/d.vortex");
-    let head = Path::from("t/_head.json");
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let cache = open(tmp.path()).await;
-    let cached = wrap(&cache, &store);
-
-    let a_bytes = data(13, 2 * MIB);
-    cached
-        .put(&a, PutPayload::from_bytes(a_bytes.clone()))
-        .await
-        .expect("put a");
-    assert!(cache.written_here(NS, &a));
-    assert!(!cache.written_here("s3://other/", &a), "per namespace");
-    cached
-        .put(&head, PutPayload::from_static(b"{}"))
-        .await
-        .expect("put head");
-    assert!(!cache.written_here(NS, &head), "not cacheable");
-
-    let mut upload = cached.put_multipart(&c).await.expect("multipart");
-    upload
-        .put_part(PutPayload::from_bytes(data(14, MIB)))
-        .await
-        .expect("part");
-    assert!(
-        !cache.written_here(NS, &c),
-        "not until the upload completes"
-    );
-    upload.complete().await.expect("complete");
-    assert!(cache.written_here(NS, &c));
-
-    store.fail.store(true, Ordering::SeqCst);
-    cached
-        .put(&d, PutPayload::from_static(b"x"))
-        .await
-        .expect_err("the store is down");
-    store.fail.store(false, Ordering::SeqCst);
-    assert!(!cache.written_here(NS, &d), "a failed put wrote nothing");
-
-    // A prefetch of an object written here is skipped.
-    let gets = store.gets();
-    assert_eq!(
-        cache.prefetch(NS, &a, 2 * MIB, None).expect("prefetch"),
-        Prefetched::default()
-    );
-    cache.wait_idle().await;
-    assert_eq!(store.gets() - gets, 0);
-    assert_eq!(cache.stats().entries, 0);
-
-    // Deleting or renaming it away forgets it.
-    cached.delete(&a).await.expect("delete");
-    assert!(!cache.written_here(NS, &a));
-    cached.rename(&c, &d).await.expect("rename");
-    assert!(!cache.written_here(NS, &c));
 }
 
 /// A read that leads a block's fetch hands it to later reads of the block
