@@ -1,5 +1,5 @@
 name: postgres-literals
-duration: 94s
+duration: 65s
 tags: [long]
 description: >
   Every column of a table of edge values compared with each edge value of its

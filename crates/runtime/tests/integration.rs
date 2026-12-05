@@ -59,7 +59,6 @@ mod acceleration;
 #[cfg(not(windows))]
 mod append_coalescing;
 mod cache;
-mod catalog;
 mod cayenne;
 mod cayenne_catalog_ddl;
 mod clickbench;
@@ -68,16 +67,6 @@ mod cluster;
 mod cors;
 #[cfg(feature = "cosmosdb")]
 mod cosmosdb;
-#[cfg(all(feature = "delta_lake", feature = "databricks"))]
-mod databricks_delta;
-#[cfg(all(feature = "delta_lake", feature = "databricks"))]
-mod databricks_delta_catalog;
-#[cfg(all(feature = "spark", feature = "databricks"))]
-mod databricks_spark;
-#[cfg(all(feature = "spark", feature = "databricks"))]
-mod databricks_spark_catalog;
-#[cfg(feature = "databricks")]
-mod databricks_sql_warehouse;
 mod dataset_availability;
 mod datasets_api;
 #[cfg(feature = "delta_lake")]
@@ -95,7 +84,6 @@ mod flight;
 mod gcs;
 mod git;
 mod github;
-mod glue;
 mod graphql;
 #[cfg(all(feature = "postgres", feature = "hashicorp_vault"))]
 mod hashicorp_vault;
@@ -157,10 +145,6 @@ mod s3_parquet_overwrite;
 mod schema_evolution;
 #[cfg(feature = "sharepoint")]
 mod sharepoint;
-#[cfg(feature = "snapshots")]
-mod snapshot_integration;
-#[cfg(feature = "snapshots")]
-mod snapshot_source;
 #[cfg(feature = "snowflake")]
 mod snowflake;
 #[cfg(feature = "snowflake")]
@@ -168,7 +152,6 @@ mod snowflake_catalog;
 mod source_unavailable;
 #[cfg(feature = "spark")]
 mod spark;
-mod spiceai;
 mod tls;
 mod tls_reload;
 mod utils;

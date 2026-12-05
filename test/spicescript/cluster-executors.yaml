@@ -1,5 +1,5 @@
 name: cluster-executors
-duration: 92s
+duration: 83s
 tags: [long]
 description: >
   A scheduler with two executors answers queries over PostgreSQL, federated

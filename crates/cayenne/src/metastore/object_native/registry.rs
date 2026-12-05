@@ -1168,6 +1168,56 @@ impl ObjectNativeCatalog {
         Ok(self.location_id.get_or_init(|| id).clone())
     }
 
+    /// Whether dataset `name` is reading its state back after a commit whose
+    /// outcome is unknown, or after another instance fenced it: its reads wait
+    /// until it finishes, and its changes are refused. `false` when no log
+    /// holds the dataset.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_reading_back(&self, name: &str) -> bool {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .is_some_and(|domain| domain.inner.reading_back.lock().is_some())
+    }
+
+    /// Follow requests to reopen dataset `name` from what committed while this
+    /// instance's role is unchanged: the value rises with each request
+    /// ([`Self::reopen_table_once_readable`]). `None` when no log holds the
+    /// dataset.
+    #[must_use]
+    pub fn reopen_watch(&self, name: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .map(|domain| domain.reopens.subscribe())
+    }
+
+    /// Ask for the dataset that holds table `table_id` to be reopened from what
+    /// committed ([`Self::reopen_watch`]), once its log serves reads again: a
+    /// table whose write could not learn whether it committed may hold in
+    /// memory a view its state does not have, and reopening it replaces that
+    /// view with one built from the state. Waits for the log to read its state
+    /// back first, so the reopened table sees the outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read's error while the log still cannot serve reads, and
+    /// asks for nothing.
+    pub async fn reopen_table_once_readable(
+        &self,
+        table_id: &str,
+    ) -> crate::catalog::CatalogResult<()> {
+        let domain = self.for_table(table_id);
+        domain.read().await?;
+        domain
+            .reopens
+            .send_modify(|requests| *requests = requests.wrapping_add(1));
+        Ok(())
+    }
+
     /// Follow whether this instance writes dataset `name`: `true` while it
     /// does, changing when another instance takes it over or this one does.
     /// `None` when no log holds the dataset.

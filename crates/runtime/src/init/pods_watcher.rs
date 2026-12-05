@@ -342,6 +342,7 @@ impl Runtime {
                 tracing::warn!("{warning}");
             }
             crate::log_refused_components(&new_app, Some(current_app));
+            crate::init::dataset::warn_about_snapshot_settings(&new_app);
 
             Arc::clone(&self)
                 .apply_catalog_diff(current_app, &new_app)

@@ -1663,6 +1663,7 @@ pub struct DataFusion {
     write_stats_notify: tokio::sync::Notify,
 
     pub(crate) accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    pub(crate) accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     /// Names of datasets whose writer changed (`DataAccelerator::writer_role`),
     /// for the runtime to reload; see [`Self::take_writer_role_changes`].
     writer_role_changes: tokio::sync::mpsc::UnboundedSender<TableReference>,
@@ -2515,9 +2516,9 @@ impl DataFusion {
 
     /// Returns the partition expression string for a table by querying the catalog provider.
     ///
-    /// Delegates to the catalog provider's [`PartitionAwareCatalog`] implementation,
-    /// which reads from the catalog's persistent metadata store (e.g. Cayenne's `SQLite`),
-    /// and returns a SQL partition expression as a string.
+    /// Asks the accelerator engine for the partition expression its catalog recorded
+    /// for the table in its persistent metadata store, and returns it as a SQL
+    /// partition expression string.
     ///
     /// This function does not parse or validate the returned string into a `DataFusion`
     /// [`Expr`]; callers that require a parsed expression must perform that parsing
@@ -2532,6 +2533,7 @@ impl DataFusion {
     ) -> Result<Option<String>, DataFusionError> {
         let catalog = self.resolve_catalog_provider(table_reference);
         resolve_table_partition_expr(
+            self.accelerator_engine.as_deref(),
             catalog.as_deref(),
             self.executor_registry().map(Arc::as_ref),
             table_reference,
@@ -2545,6 +2547,7 @@ impl DataFusion {
     /// This is used by `DistributedCayenneInsertExec` which is constructed from the
     /// extension planner and only has access to the session context.
     pub async fn get_table_partition_expr_from_ctx(
+        engine: Option<&dyn data_accelerator_api::DataAccelerator>,
         ctx: &datafusion::prelude::SessionContext,
         executor_registry: &ExecutorRegistry,
         table_reference: &TableReference,
@@ -2552,6 +2555,7 @@ impl DataFusion {
         let catalog_name = table_reference.catalog().unwrap_or(SPICE_DEFAULT_CATALOG);
         let catalog = ctx.catalog(catalog_name);
         let partition_expr = resolve_table_partition_expr(
+            engine,
             catalog.as_deref(),
             Some(executor_registry),
             table_reference,
@@ -2667,138 +2671,22 @@ impl DataFusion {
     /// compaction setup would silently un-cap a fleet of simultaneously-refreshing
     /// tables, and leave a `mode: memory` pod's RAM tier unbounded.
     pub fn install_cayenne_global_budgets(&self) {
-        // These process-global limits must be ready for a Cayenne table added
-        // through DDL. Only announce them at startup when the initial Spicepod
-        // actually configures a Cayenne workload.
-        let cayenne_configured = self.cayenne_workload.is_configured();
-
-        // Cap the aggregate number of concurrent Vortex encode shards across ALL
-        // Cayenne tables. Per-table `cayenne_write_concurrency` is sized in
-        // isolation — its unset default is conservative, but it can be raised per
-        // table — so without this a fleet of tables writing at once would sum their
-        // per-table shard counts and oversubscribe the machine. CPU-bound encode
-        // past the core count buys no throughput, only contention.
-        //
-        // The ceiling is the core count MINUS a query reserve (a quarter of the
-        // cores, at least 2, never reducing the budget below 1): encode shards
-        // run on the same runtime as OLAP query threads, and an HTAP burst that
-        // takes every core measurably starves concurrent scans (the validated
-        // #11170 mechanism — lowering write fan-out yielded 3-11x OLAP latency
-        // wins from CPU-contention relief alone). Compaction is unaffected: it
-        // has its own dedicated runtime and memory carve-out.
-        let encode_budget = cpu_budget::cpu_budget().cayenne_encode_permits();
-        cayenne::set_global_encode_concurrency(encode_budget);
-        if cayenne_configured {
-            tracing::info!(
-                encode_budget,
-                "Cayenne global encode-concurrency budget active (caps aggregate write-encode shards across all tables)"
-            );
-        }
-
-        // Install the process-global query-admission governor so the per-table
-        // adaptive CDC controller can SHED concurrent analytical queries when a
-        // memory-mode table is behind its freshness/lag SLO AND CPU is the
-        // contended resource — handing cores back to the CDC apply — then restore
-        // them when it catches up. Reuses the SAME count-based admission semaphore
-        // the query path acquires from (deadlock-safe: it admits whole queries, not
-        // partitions). A no-op when admission is unbounded
-        // (`runtime.query.max_concurrent_queries` unset → no semaphore).
-        if let Some(semaphore) = self.query_admission_semaphore.as_ref() {
-            // No queries run at install time, so `available_permits()` is the pool's
-            // full capacity (`max_concurrent_queries`).
-            let max = semaphore.available_permits();
-            cayenne::set_query_admission_governor(Arc::clone(semaphore), max);
-            if cayenne_configured {
-                tracing::info!(
-                    max_concurrent_queries = max,
-                    "Cayenne adaptive query-admission throttle active (controller sheds concurrent queries when CDC is behind its freshness/lag SLO under CPU contention)"
-                );
-            }
-        }
-
-        // Install the cgroup-aware memory budget the dynamic auto-tuner uses to
-        // compute memory pressure (so the control loop closes on memory, not just
-        // ingest/query behavior). Mirrors the encode budget: injected here so the
-        // cayenne crate needs no runtime-specific resource detection of its own.
-        // Read from the value captured at build time rather than re-probing:
-        // `get_total_memory` rebuilds a sysinfo System on every call.
-        let memory_budget = self.total_memory;
-        cayenne::set_global_memory_budget(memory_budget);
-        if cayenne_configured {
-            tracing::info!(
-                memory_budget,
-                "Cayenne dynamic-tuning memory budget active (cgroup-aware)"
-            );
-        }
-
         let rt = self.ctx.runtime_env();
-
-        // Install the process-global in-memory CDC tier byte budget: the hard
-        // aggregate RAM ceiling for `cdc_durability: memory` across ALL Cayenne
-        // tables. Per-table `cayenne_cdc_mem_tier_max_bytes` is sized in
-        // isolation; without this global cap a fleet of memory-mode tables would
-        // sum their per-table caps and blow the box (the no-global-cap lesson,
-        // applied to memory). An over-budget append spills to durable Vortex (and,
-        // under sustained overload, falls back to the durable path) rather than
-        // growing the tier. File-mode tables never touch this budget.
-        //
-        // CRITICAL: this budget is COORDINATED with the query + compaction memory
-        // pools (sized in `DataFusionBuilder::build`). The tier lives off-pool, so
-        // sizing it from total RAM in isolation summed with the off-pool tier and
-        // the in-pool query/compaction budgets to >100% of host — the SF1000
-        // process OOM (RSS 242 GiB on a 256 GiB box). `mem_tier_budget_bytes` is
-        // instead the host RAM left after the query pool, the compaction pool, and
-        // a headroom reserve, so the off-pool tier and the on-pool
-        // query/compaction budgets are coordinated against host RAM (see
-        // `coordinated_mem_tier_budget` for the exact bound and its precondition).
-        // The per-table caps and the spill/durable fallbacks stay the OOM
-        // backstops; the dynamic re-partition sampler below may later resize this
-        // budget within the same envelope.
-        //
-        // It belongs with the other process-global budgets rather than with the
-        // compaction runtime because the tier is independent of compaction: a
-        // `mode: memory` table holds its whole dataset in the tier and never
-        // produces a file to compact, so pairing the two would leave exactly that
-        // pod's tier uncapped — with the query pool already shrunk to make room
-        // for it. `mem_tier_budget_bytes` is `None` when no configured table can
-        // reach the tier (and for a non-Cayenne deployment): nothing to bound, so
-        // nothing is installed and no tuning warning is emitted.
-        // Aggregate ceiling on the PK keyset caches. Each table derives its own
-        // from `pk_keyset_cache_mb` — ~1/32 of memory, clamped 256 MiB–8 GiB —
-        // with no view of its siblings, so a seven-table CDC pod on a 96 GiB host
-        // grants 21 GiB in total that no single table can ever exceed. Measured
-        // at SF-1000: ~14.5 GiB resident in keysets and not one over-budget
-        // event, because every table was correctly inside its own limit.
-        //
-        // 1/16 of the coordinated total, the same order as one table's own
-        // ceiling: generous enough that a single-table pod is unaffected (it
-        // clamps to its own figure anyway) while a fleet shares one bound
-        // instead of multiplying it. Over the ceiling a table degrades to its
-        // bloom, which is the fallback an over-budget table already takes.
-        let pk_keyset_budget_bytes = self.total_memory / 16;
-        cayenne::set_global_pk_keyset_bytes(pk_keyset_budget_bytes);
-        if cayenne_configured {
-            tracing::info!(
-                pk_keyset_budget_bytes,
-                total_memory = self.total_memory,
-                "Cayenne global PK keyset byte budget active (bounds the SUM of per-table keyset caches, which are sized independently)"
-            );
-        }
-
-        if let Some(mem_tier_budget_bytes) = self.mem_tier_budget_bytes {
-            cayenne::set_global_mem_tier_bytes(mem_tier_budget_bytes);
-            // Mirror mem-tier `used` into the query MemoryPool so operators and
-            // the planner see CDC RAM as reserved (visibility). Hard bound stays
-            // the byte budget + spill path; the account is infallible resize.
-            // Install AFTER the budget so the seed reads used=0.
-            cayenne::set_global_mem_tier_pool_account(&rt.memory_pool);
-            tracing::info!(
-                mem_tier_budget_bytes,
-                query_memory_pool_bytes = self.query_memory_pool_bytes,
-                compaction_memory_bytes = self.compaction_memory_bytes.unwrap_or(0),
-                total_memory = self.total_memory,
-                "Cayenne global in-memory CDC tier byte budget active (coordinated with the query + compaction pools so their sum stays within host RAM)"
-            );
+        if let Some(engine) = &self.accelerator_engine {
+            engine.install_budgets(&data_accelerator_api::EngineBudgets {
+                encode_budget: cpu_budget::cpu_budget().cayenne_encode_permits(),
+                query_admission: self
+                    .query_admission_semaphore
+                    .as_ref()
+                    .map(|semaphore| (Arc::clone(semaphore), semaphore.available_permits())),
+                memory_budget: self.total_memory,
+                pk_keyset_budget_bytes: self.total_memory / 16,
+                mem_tier_budget_bytes: self.mem_tier_budget_bytes,
+                query_memory_pool: Arc::clone(&rt.memory_pool),
+                query_memory_pool_bytes: self.query_memory_pool_bytes,
+                compaction_memory_bytes: self.compaction_memory_bytes,
+                cayenne_configured: self.cayenne_workload.is_configured(),
+            });
         }
 
         // The memory sampler runs for EVERY deployment, not just CDC ones. It owns
@@ -2816,6 +2704,7 @@ impl DataFusion {
                 .map(|env| Arc::downgrade(&env.memory_pool)),
             self.mem_tier_budget_bytes,
             self.total_memory,
+            self.accelerator_engine.clone(),
         );
     }
 
@@ -2863,10 +2752,8 @@ impl DataFusion {
         // environment into the Cayenne accelerator crate, so background and
         // post-write compaction run isolated from queries and CDC on both CPU
         // (this runtime's threads) and memory (the carved pool).
-        cayenne::set_compaction_runtime_handle(tokio_handle);
-
-        if let Some(env) = &self.compaction_runtime_env {
-            cayenne::set_compaction_runtime_env(Arc::clone(env));
+        if let Some(engine) = &self.accelerator_engine {
+            engine.set_compaction_runtime(tokio_handle, self.compaction_runtime_env.clone());
         }
         if let Some(bytes) = self.compaction_memory_bytes {
             // The compaction metrics (incl. the pool-size gauge) are registered by
@@ -2901,6 +2788,7 @@ impl DataFusion {
         >,
         static_ceiling_bytes: Option<u64>,
         total_memory: u64,
+        accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     ) {
         // Short enough to react to a query-pool spike ahead of the slower per-table
         // controller tick, long enough that the sampling overhead is negligible.
@@ -2917,9 +2805,13 @@ impl DataFusion {
                 // itself, already sized by the coordinated host envelope. Counting
                 // it as "query usage" would double-penalize the tier on every tick.
                 let pool_reserved = u64::try_from(pool.reserved()).unwrap_or(u64::MAX);
-                let mem_tier_in_pool =
-                    u64::try_from(cayenne::global_mem_tier_pool_account_bytes().unwrap_or(0))
-                        .unwrap_or(0);
+                let mem_tier_in_pool = u64::try_from(
+                    accelerator_engine
+                        .as_ref()
+                        .and_then(|engine| engine.mem_tier_pool_account_bytes())
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0);
                 let pool_used = pool_reserved.saturating_sub(mem_tier_in_pool);
                 let compaction_used = compaction_pool
                     .as_ref()
@@ -2938,7 +2830,9 @@ impl DataFusion {
                         compaction_used,
                     )
                     .min(ceiling);
-                    cayenne::update_global_mem_tier_total(dynamic);
+                    if let Some(engine) = &accelerator_engine {
+                        engine.update_mem_tier_total(dynamic);
+                    }
                 }
                 // Publish what this loop already measures. These are the numbers
                 // that reconcile budget against fact: pool gauges describe what
@@ -7889,6 +7783,7 @@ impl DataFusion {
             .await?;
 
         let ctx = planner::PlannerContext {
+            accelerator_engine: self.accelerator_engine.clone(),
             catalog_mode: if self.has_cayenne_catalog() {
                 planner::CatalogMode::Cayenne
             } else {
@@ -8229,6 +8124,39 @@ fn strip_outer_parens(s: String) -> String {
     }
 }
 
+/// Resolves a table's partition expression for the engine's distributed DML,
+/// the same way [`DataFusion::get_table_partition_expr`] does.
+pub(crate) struct RuntimePartitionExprResolver {
+    engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+}
+
+impl std::fmt::Debug for RuntimePartitionExprResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimePartitionExprResolver")
+            .field("engine", &self.engine.as_ref().map(|engine| engine.name()))
+            .finish()
+    }
+}
+
+impl RuntimePartitionExprResolver {
+    pub(crate) fn new(engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>) -> Self {
+        Self { engine }
+    }
+}
+
+#[async_trait::async_trait]
+impl data_accelerator_api::catalog::PartitionExprResolver for RuntimePartitionExprResolver {
+    async fn resolve(
+        &self,
+        ctx: &datafusion::prelude::SessionContext,
+        registry: &ExecutorRegistry,
+        table: &TableReference,
+    ) -> Result<Option<String>, DataFusionError> {
+        DataFusion::get_table_partition_expr_from_ctx(self.engine.as_deref(), ctx, registry, table)
+            .await
+    }
+}
+
 /// Shared implementation for resolving a table's partition expression from its catalog
 /// provider and optional [`ExecutorRegistry`] metadata.
 ///
@@ -8236,6 +8164,7 @@ fn strip_outer_parens(s: String) -> String {
 /// partition expressions such as `bucket(3, c_nationkey)`), the original SQL expression
 /// string is resolved from [`TablePartitionMetadata`] stored in the partition manager.
 async fn resolve_table_partition_expr(
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
     catalog: Option<&dyn CatalogProvider>,
     executor_registry: Option<&ExecutorRegistry>,
     table_reference: &TableReference,
@@ -8243,13 +8172,12 @@ async fn resolve_table_partition_expr(
     let schema_name = table_reference.schema().unwrap_or(SPICE_DEFAULT_SCHEMA);
 
     let expr_string = if let Some(catalog) = catalog
-        && let Some(aware) = cayenne_ddl::as_partition_aware(catalog)
-    {
-        aware
-            .table_partition_expr(schema_name, table_reference.table())
+        && let Some(engine) = engine
+        && let Some(recorded) = engine
+            .table_partition_expr(catalog, schema_name, table_reference.table())
             .await
-            .boxed()
-            .map_err(DataFusionError::External)?
+    {
+        recorded.boxed().map_err(DataFusionError::External)?
     } else {
         None
     };
@@ -8589,24 +8517,43 @@ async fn shared_initial_load_record(
 const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 
 /// Ask for `dataset` to be reloaded once this instance starts or stops
-/// writing its acceleration: a takeover reopens it from the committed state
-/// and starts its refresh, a handover stops it. `built_as_writer` is the role
-/// the table was built for, so a change between reading the role and starting
-/// this watch reloads it too. The task belongs to the table: while the table
-/// still serves the wrong role, because a reload failed (its source could not
-/// be reached, say), it asks again, and a reload that replaces the table ends
-/// it.
+/// writing its acceleration, or the engine asks for it to be reopened: a
+/// takeover reopens it from the committed state and starts its refresh, a
+/// handover stops it, and a reopen replaces a table whose in-memory view may
+/// differ from what committed with one built from it. `built_as_writer` is the
+/// role the table was built for, and a reopen requested after the role was read
+/// counts, so a change between reading the role and starting this watch reloads
+/// it too. The task belongs to the table: while the table still serves the
+/// wrong role or still needs reopening, because a reload failed (its source
+/// could not be reached, say), it asks again, and a reload that replaces the
+/// table ends it.
 async fn watch_writer_role(
-    role: data_accelerator_api::WriterRole,
+    mut role: data_accelerator_api::WriterRole,
     built_as_writer: bool,
     dataset: TableReference,
     reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
 ) {
-    let mut role = role.writes;
+    // Stays set once requested: only the reload that replaces this table ends
+    // the need, and it ends this task with it.
+    let mut reopen = false;
     loop {
-        if *role.borrow_and_update() == built_as_writer {
-            if role.changed().await.is_err() {
-                return;
+        if role.reopens.has_changed().unwrap_or(false) {
+            role.reopens.mark_unchanged();
+            reopen = true;
+        }
+        if *role.writes.borrow_and_update() == built_as_writer && !reopen {
+            tokio::select! {
+                changed = role.writes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = role.reopens.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    reopen = true;
+                }
             }
             continue;
         }
@@ -8614,7 +8561,7 @@ async fn watch_writer_role(
             return;
         }
         tokio::select! {
-            changed = role.changed() => {
+            changed = role.writes.changed() => {
                 if changed.is_err() {
                     tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY).await;
                 }
@@ -8627,6 +8574,95 @@ async fn watch_writer_role(
 impl Drop for DataFusion {
     fn drop(&mut self) {
         tracing::debug!("DataFusion resources cleanup");
+    }
+}
+
+#[cfg(test)]
+mod writer_role_watch_tests {
+    use super::{TableReference, watch_writer_role};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, watch};
+
+    struct Watched {
+        writes: watch::Sender<bool>,
+        reopens: watch::Sender<u64>,
+        reloads: mpsc::UnboundedReceiver<TableReference>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A watch over a table built as the writer. `before_spawn` runs after the
+    /// role was read and before the watch starts, as a request made while the
+    /// table is being built would.
+    fn watched(before_spawn: impl FnOnce(&watch::Sender<bool>, &watch::Sender<u64>)) -> Watched {
+        let (writes, writes_rx) = watch::channel(true);
+        let (reopens, reopens_rx) = watch::channel(0_u64);
+        let role = data_accelerator_api::WriterRole {
+            writes: writes_rx,
+            writer: watch::channel(None).1,
+            reopens: reopens_rx,
+        };
+        before_spawn(&writes, &reopens);
+        let (sender, reloads) = mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_writer_role(
+            role,
+            true,
+            TableReference::bare("orders"),
+            sender,
+        ));
+        Watched {
+            writes,
+            reopens,
+            reloads,
+            task,
+        }
+    }
+
+    async fn next_reload(watched: &mut Watched) -> Option<TableReference> {
+        tokio::time::timeout(Duration::from_millis(500), watched.reloads.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_reopen_reloads_the_dataset_once() {
+        let mut watched = watched(|_, _| {});
+        assert_eq!(next_reload(&mut watched).await, None, "nothing asked yet");
+        watched.reopens.send_modify(|requests| *requests += 1);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a reopen asks for a reload"
+        );
+        assert_eq!(
+            next_reload(&mut watched).await,
+            None,
+            "one request asks once until the retry"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reopen_requested_while_the_table_was_built_reloads_it() {
+        let mut watched = watched(|_, reopens| reopens.send_modify(|requests| *requests += 1));
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a reopen requested after the role was read still reloads"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_change_of_writer_still_reloads() {
+        let mut watched = watched(|_, _| {});
+        watched.writes.send_replace(false);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a handover asks for a reload"
+        );
+        watched.task.abort();
     }
 }
 
