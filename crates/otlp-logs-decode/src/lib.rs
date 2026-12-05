@@ -34,9 +34,11 @@ use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use prost::Message;
 use rayon::prelude::*;
 
-/// Exports with fewer records decode sequentially: for a small export, the walk and the handoff to
-/// the pool cost about what decoding in parallel saves.
-pub const PARALLEL_MIN_RECORDS: usize = 512;
+/// Exports with fewer records decode sequentially. A record decoded on a rayon worker costs about
+/// twice what it costs inside prost's single pass, and a parallel decode finishes only when its
+/// slowest task does, so below a few thousand records prost's single pass finishes first at the
+/// tail.
+pub const PARALLEL_MIN_RECORDS: usize = 4_096;
 
 /// The fewest records one rayon task decodes.
 const MIN_RECORDS_PER_TASK: usize = 128;
@@ -73,7 +75,15 @@ const WIRE_FIXED32: u64 = 5;
 /// Returns prost's error for a body prost cannot decode, exactly as
 /// `ExportLogsServiceRequest::decode` returns it.
 pub fn decode_export(body: &[u8]) -> Result<ExportLogsServiceRequest, prost::DecodeError> {
-    match decode_parallel(body) {
+    decode_export_from(body, PARALLEL_MIN_RECORDS)
+}
+
+/// [`decode_export`] with the parallel path taken from `min_records` records up.
+fn decode_export_from(
+    body: &[u8],
+    min_records: usize,
+) -> Result<ExportLogsServiceRequest, prost::DecodeError> {
+    match decode_parallel_from(body, min_records) {
         Some(request) => Ok(request),
         None => ExportLogsServiceRequest::decode(body),
     }
@@ -84,6 +94,14 @@ pub fn decode_export(body: &[u8]) -> Result<ExportLogsServiceRequest, prost::Dec
 /// crate docs); [`decode_export`] then decodes it with prost.
 #[must_use]
 pub fn decode_parallel(body: &[u8]) -> Option<ExportLogsServiceRequest> {
+    decode_parallel_from(body, PARALLEL_MIN_RECORDS)
+}
+
+/// [`decode_parallel`] for exports of at least `min_records` records.
+fn decode_parallel_from(body: &[u8], min_records: usize) -> Option<ExportLogsServiceRequest> {
+    if !holds_at_least(body, min_records) {
+        return None;
+    }
     let request_fields = split_repeated(body, REQUEST_RESOURCE_LOGS)?;
     let mut request = ExportLogsServiceRequest::decode(request_fields.rest.as_slice()).ok()?;
     let mut records: Vec<&[u8]> = Vec::new();
@@ -113,7 +131,7 @@ pub fn decode_parallel(body: &[u8]) -> Option<ExportLogsServiceRequest> {
         }
         request.resource_logs.push(resource_logs);
     }
-    if records.len() < PARALLEL_MIN_RECORDS {
+    if records.len() < min_records {
         return None;
     }
     let decoded: Vec<LogRecord> = records
@@ -132,6 +150,64 @@ pub fn decode_parallel(body: &[u8]) -> Option<ExportLogsServiceRequest> {
         scope_logs.log_records = decoded.by_ref().take(count).collect();
     }
     Some(request)
+}
+
+/// Whether `body` frames at least `min_records` log records, counted from the framing alone and
+/// without allocating, so an export too small for the parallel path costs little more than prost's
+/// decode. The count stops at the first field it cannot read; the walk then decides, so a count
+/// that falls short only sends the export to prost.
+fn holds_at_least(body: &[u8], min_records: usize) -> bool {
+    let mut count = 0_usize;
+    for_each_len_field(body, REQUEST_RESOURCE_LOGS, &mut |resource| {
+        for_each_len_field(resource, RESOURCE_LOGS_SCOPE_LOGS, &mut |scope| {
+            for_each_len_field(scope, SCOPE_LOGS_LOG_RECORDS, &mut |_| {
+                count += 1;
+                count < min_records
+            })
+        })
+    });
+    count >= min_records
+}
+
+/// Calls `visit` with each length-delimited element of field `field` in `message`, in order, until
+/// it returns `false` (then returns `false`) or a field cannot be read (then returns `true`).
+fn for_each_len_field(message: &[u8], field: u32, visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let mut buf = message;
+    while !buf.is_empty() {
+        let Some(key) = read_varint(&mut buf) else {
+            return true;
+        };
+        let skip = match key & 0x7 {
+            WIRE_VARINT => {
+                if read_varint(&mut buf).is_none() {
+                    return true;
+                }
+                continue;
+            }
+            WIRE_FIXED64 => 8,
+            WIRE_FIXED32 => 4,
+            WIRE_LEN => {
+                let Some(len) = read_varint(&mut buf).and_then(|len| usize::try_from(len).ok())
+                else {
+                    return true;
+                };
+                let Some((payload, tail)) = buf.split_at_checked(len) else {
+                    return true;
+                };
+                buf = tail;
+                if key >> 3 == u64::from(field) && !visit(payload) {
+                    return false;
+                }
+                continue;
+            }
+            _ => return true,
+        };
+        let Some(tail) = buf.get(skip..) else {
+            return true;
+        };
+        buf = tail;
+    }
+    true
 }
 
 /// A message's bytes split into the elements of one repeated message field, in order, and every

@@ -19,6 +19,7 @@ rayon.workspace = true
 
 [dev-dependencies]
 criterion = "0.7"
+snmalloc-rs = "0.3.6"
 
 [[bench]]
 harness = false

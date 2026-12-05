@@ -483,9 +483,10 @@ pub fn export_to_batches(
 /// strings held beside the builders stay about the size of one batch.
 const PREPARE_WINDOW_RECORDS: usize = MAX_LOGS_BATCH_ROWS;
 
-/// A window of fewer records is prepared on the calling thread: for a small export, handing the
-/// records to the pool costs about what preparing them in parallel saves.
-const PARALLEL_PREPARE_MIN_RECORDS: usize = 512;
+/// A window of fewer records is prepared on the calling thread. Preparing records in parallel is
+/// the same trade as decoding them in parallel (per-record work on the pool, finished only when the
+/// slowest task is), so it starts where the parallel decode does.
+const PARALLEL_PREPARE_MIN_RECORDS: usize = otlp_logs_decode::PARALLEL_MIN_RECORDS;
 
 /// The fewest records one rayon task prepares.
 const MIN_RECORDS_PER_PREPARE_TASK: usize = 128;

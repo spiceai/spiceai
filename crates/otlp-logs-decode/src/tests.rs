@@ -30,6 +30,10 @@ use opentelemetry_proto::tonic::common::v1::{
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 
+/// The parallel threshold the differential cases decode at, low enough that thousands of them stay
+/// fast; `small_and_empty_exports_decode_with_prost` checks [`PARALLEL_MIN_RECORDS`] itself.
+const MIN_RECORDS: usize = 512;
+
 /// `SplitMix64`: a small seeded generator, so every failure names the seed that reproduces it.
 struct Rng(u64);
 
@@ -201,7 +205,7 @@ fn prost_answer(body: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn our_answer(body: &[u8]) -> Result<Vec<u8>, String> {
-    decode_export(body)
+    decode_export_from(body, MIN_RECORDS)
         .map(|request| request.encode_to_vec())
         .map_err(|error| error.to_string())
 }
@@ -214,7 +218,7 @@ fn assert_agrees(body: &[u8], parallel: bool, case: &str) {
         "{case}: decode_export differs from prost"
     );
     assert_eq!(
-        decode_parallel(body).is_some(),
+        decode_parallel_from(body, MIN_RECORDS).is_some(),
         parallel,
         "{case}: expected the parallel path to {}run",
         if parallel { "" } else { "not " }
@@ -266,14 +270,14 @@ fn random_exports_decode_as_prost_does() {
     for seed in 0..120_u64 {
         let mut rng = Rng(seed);
         let n = match seed % 4 {
-            0 => rng.index(PARALLEL_MIN_RECORDS),
-            _ => PARALLEL_MIN_RECORDS + rng.index(2_000),
+            0 => rng.index(MIN_RECORDS),
+            _ => MIN_RECORDS + rng.index(2_000),
         };
         let depth = 1 + rng.index(6);
         let body = rng.export(n, depth).encode_to_vec();
         assert_agrees(
             &body,
-            n >= PARALLEL_MIN_RECORDS,
+            n >= MIN_RECORDS,
             &format!("seed {seed} ({n} records, depth {depth})"),
         );
     }
@@ -457,7 +461,7 @@ fn deep_values_decode_with_prost_up_to_and_past_its_limit() {
         (70, false),
     ] {
         for place in ["body", "attribute", "resource", "scope"] {
-            let mut request = rng.export(PARALLEL_MIN_RECORDS + 10, 2);
+            let mut request = rng.export(MIN_RECORDS + 10, 2);
             let deep = nested(levels);
             let resource_logs = &mut request.resource_logs[0];
             match place {
@@ -501,7 +505,7 @@ fn deep_values_decode_with_prost_up_to_and_past_its_limit() {
         }
     }
     // Past prost's limit both reject the export with prost's message.
-    let mut request = rng.export(PARALLEL_MIN_RECORDS, 1);
+    let mut request = rng.export(MIN_RECORDS, 1);
     request.resource_logs[0].scope_logs[0]
         .log_records
         .push(LogRecord {
@@ -522,16 +526,37 @@ fn deep_values_decode_with_prost_up_to_and_past_its_limit() {
 fn small_and_empty_exports_decode_with_prost() {
     let mut rng = Rng(17);
     assert_agrees(&[], false, "empty body");
+    // The production threshold, through the public functions.
     let small = rng.export(PARALLEL_MIN_RECORDS - 1, 2).encode_to_vec();
-    assert_agrees(&small, false, "one record short of the parallel threshold");
+    assert_eq!(
+        decode_export(&small)
+            .map(|request| request.encode_to_vec())
+            .map_err(|e| e.to_string()),
+        prost_answer(&small),
+        "one record short of the parallel threshold: decode_export differs from prost"
+    );
+    assert!(
+        decode_parallel(&small).is_none(),
+        "one record short of the parallel threshold: the parallel path ran"
+    );
     let exact = rng.export(PARALLEL_MIN_RECORDS, 2).encode_to_vec();
-    assert_agrees(&exact, true, "exactly the parallel threshold");
+    assert_eq!(
+        decode_export(&exact)
+            .map(|request| request.encode_to_vec())
+            .map_err(|e| e.to_string()),
+        prost_answer(&exact),
+        "exactly the parallel threshold: decode_export differs from prost"
+    );
+    assert!(
+        decode_parallel(&exact).is_some(),
+        "exactly the parallel threshold: the parallel path did not run"
+    );
 }
 
 #[test]
 fn truncated_and_mutated_bodies_decode_as_prost_does() {
     let mut rng = Rng(19);
-    let body = rng.export(PARALLEL_MIN_RECORDS + 88, 3).encode_to_vec();
+    let body = rng.export(MIN_RECORDS + 88, 3).encode_to_vec();
     for i in 0..400 {
         let cut = rng.index(body.len());
         let truncated = &body[..cut];
@@ -560,7 +585,7 @@ fn truncated_and_mutated_bodies_decode_as_prost_does() {
             prost_answer(&mutated),
             "mutation {i} (seed 19)"
         );
-        ran_parallel += usize::from(decode_parallel(&mutated).is_some());
+        ran_parallel += usize::from(decode_parallel_from(&mutated, MIN_RECORDS).is_some());
     }
     // Most single-byte changes land inside a string or number and still decode; the parallel path
     // must have taken a share of them, or the comparison above checked only the fallback.

@@ -14755,6 +14755,7 @@ dependencies = [
  "opentelemetry-proto 0.32.0",
  "prost 0.14.3",
  "rayon",
+ "snmalloc-rs",
 ]
 
 [[package]]
