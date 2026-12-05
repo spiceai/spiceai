@@ -310,6 +310,34 @@ mod tests {
         assert_eq!(added_controller.config.max_concurrent_requests, Some(3));
     }
 
+    /// The origin keeps its settings while another dataset still uses them.
+    #[tokio::test]
+    async fn a_removed_dataset_leaves_the_settings_another_dataset_holds() {
+        let registry = Arc::new(HttpRateControlRegistry::default());
+        let url = Url::parse("https://rate-control-registry-shared.example.com/data")
+            .expect("test URL should parse");
+        let removed = named_test_dataset("removed").await;
+        let kept = named_test_dataset("kept").await;
+        let added = named_test_dataset("added").await;
+
+        load(&registry, &url, 2, &removed).await;
+        load(&registry, &url, 2, &kept).await;
+        registry.release_dataset(&removed.name).await;
+
+        let error = reserve(&registry, &url, 3, &added)
+            .await
+            .expect_err("the kept dataset still holds the origin's settings");
+        let message = conflict_message(error);
+        assert!(
+            message.contains("`max_concurrent_requests` is 3 here and 2 there."),
+            "expected conflict message, got: {message}"
+        );
+
+        registry.release_dataset(&kept.name).await;
+        let added_controller = load(&registry, &url, 3, &added).await;
+        assert_eq!(added_controller.config.max_concurrent_requests, Some(3));
+    }
+
     /// A reload builds the component again with its new settings: the
     /// registration it kept from before must not refuse them.
     #[tokio::test]
