@@ -144,8 +144,10 @@ pub(super) struct Units {
     leases: Path,
     settings: LeaseSettings,
     identity: Arc<str>,
-    /// Grows as catalogs declare the tables they find; never shrinks, since a
-    /// dataset's unit must not change while it is open.
+    /// Set by the Spicepod, and by each catalog declaring the tables it finds.
+    /// A declaration replaces the members it discovered and keeps those the
+    /// Spicepod configures; a dataset's open log keeps the unit it opened
+    /// under until it is reopened.
     groups: parking_lot::RwLock<WriteUnits>,
     /// The datasets the Spicepod groups with a consumer, which a catalog's
     /// declaration never releases.
