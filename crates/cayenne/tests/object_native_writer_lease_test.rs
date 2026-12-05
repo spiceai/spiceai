@@ -621,7 +621,8 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
 #[derive(Debug)]
 struct Feed {
     schema: datafusion::arrow::datatypes::SchemaRef,
-    batches: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<arrow::record_batch::RecordBatch>>>,
+    batches:
+        std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<arrow::record_batch::RecordBatch>>>,
 }
 
 impl datafusion::physical_plan::streaming::PartitionStream for Feed {
@@ -737,7 +738,10 @@ async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_ch
     send.send(rows(101, 110)).await.expect("send");
     let deadline = Instant::now() + Duration::from_secs(15);
     while b.count_and_sum().await != expected(1..=110) {
-        assert!(Instant::now() < deadline, "the first segment was never published");
+        assert!(
+            Instant::now() < deadline,
+            "the first segment was never published"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 

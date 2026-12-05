@@ -507,11 +507,7 @@ impl DataWriteGate {
         self.refusal_with(dataset, runtime_status::write_stopped_off_writer_message)
     }
 
-    fn refusal_with(
-        &self,
-        dataset: &str,
-        off_writer: fn(&str, Option<&str>) -> String,
-    ) -> String {
+    fn refusal_with(&self, dataset: &str, off_writer: fn(&str, Option<&str>) -> String) -> String {
         use std::sync::atomic::Ordering;
         let another_writes = !self.state.allowed.load(Ordering::Acquire)
             && !self.state.suspended.load(Ordering::Acquire);

@@ -165,7 +165,12 @@ fn pushed_cdc_dataset(
 
     let registered: Vec<(&spicepod::component::dataset::Dataset, String)> = datasets
         .iter()
-        .map(|dataset| (dataset, TableReference::parse_str(&dataset.name).to_string()))
+        .map(|dataset| {
+            (
+                dataset,
+                TableReference::parse_str(&dataset.name).to_string(),
+            )
+        })
         .collect();
     let (dataset, registered) = registered
         .iter()
@@ -175,10 +180,7 @@ fn pushed_cdc_dataset(
                 .iter()
                 .find(|(_, registered)| registered.rsplit('.').next() == Some(name))
         })?;
-    dataset
-        .from
-        .starts_with("cdc:")
-        .then(|| registered.clone())
+    dataset.from.starts_with("cdc:").then(|| registered.clone())
 }
 
 /// The refusal of a push to `name` on an instance that does not write it: the
