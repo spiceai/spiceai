@@ -360,15 +360,15 @@ async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs(
             ));
         }
     }
-    // Without a retention check no worker deletes rows: no eviction is reported, and the
-    // NULL rows stay.
+    // Without a retention check no retention worker runs: it logs no pass at all (not even
+    // one that evicted 0 rows), and the NULL rows stay.
     for case in CASES.iter().filter(|case| !case.retention_check_enabled) {
-        let deleted: u64 = retention_passes(case.name).iter().sum();
+        let passes = retention_passes(case.name);
         let (_, null_rows, _) = observe(&rt, case.name).await;
-        if deleted != 0 || null_rows != nulls {
+        if !passes.is_empty() || null_rows != nulls {
             failures.push(format!(
-                "without a retention check: {}: evicted = {deleted}, nulls = {null_rows}, \
-                 expected 0 and {nulls}",
+                "without a retention check: {}: retention passes = {passes:?}, nulls = {null_rows}, \
+                 expected no pass and {nulls}",
                 case.name
             ));
         }
