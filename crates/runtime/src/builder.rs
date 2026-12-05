@@ -1599,6 +1599,26 @@ fn disk_cache_volume_refused_message(
     )
 }
 
+/// What the volume-type probe of `dir` means for the cache: when it stays
+/// off, the line to log and whether it is a warning; `None` when it may open.
+/// A volume whose type is unknown may be tmpfs or remote, so it keeps the
+/// cache off.
+fn disk_cache_volume_verdict(
+    location: &str,
+    dir: &std::path::Path,
+    explicit: bool,
+    probe: Result<Option<data_accelerator_api::storage::DiskCacheVolumeRefusal>, String>,
+) -> Option<(bool, String)> {
+    match probe {
+        Ok(None) => None,
+        Ok(Some(refusal)) => Some((
+            explicit,
+            disk_cache_volume_refused_message(location, dir, &refusal),
+        )),
+        Err(cause) => Some((true, disk_cache_open_failed_message(location, dir, &cause))),
+    }
+}
+
 /// Register what the first object-native catalog does about the node disk
 /// cache, reporting startup refusals immediately.
 fn install_disk_cache(decision: DiskCacheDecision) {
@@ -1671,15 +1691,16 @@ async fn open_disk_cache(
         }
     }
     let probe = dir.clone();
-    let refusal = tokio::task::spawn_blocking(move || {
+    let probe = tokio::task::spawn_blocking(move || {
         data_accelerator_api::storage::disk_cache_volume_refusal(&probe)
     })
     .await
-    .ok()
-    .flatten();
-    if let Some(refusal) = refusal {
-        let message = disk_cache_volume_refused_message(&location, &dir, &refusal);
-        if explicit {
+    .map_err(|join| {
+        format!("the check of the cache volume's filesystem type did not finish: {join}")
+    })
+    .and_then(|probe| probe.map_err(|error| error.to_string()));
+    if let Some((warn, message)) = disk_cache_volume_verdict(&location, &dir, explicit, probe) {
+        if warn {
             tracing::warn!("{message}");
         } else {
             tracing::info!("{message}");
@@ -2515,7 +2536,8 @@ mod test {
             disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
             disk_cache_locked_message, disk_cache_non_s3_message, disk_cache_open_failed_message,
             disk_cache_opened_message, disk_cache_unusable_path_message,
-            disk_cache_volume_refused_message, format_bytes, in_container_from,
+            disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
+            in_container_from,
         };
         use data_accelerator_api::storage::DiskCacheVolumeRefusal;
         use spicepod::component::runtime::RuntimeState;
@@ -3036,6 +3058,42 @@ mod test {
                 ),
                 "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is on a network or remote filesystem (fuse.s3fs), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
+        }
+
+        /// A volume whose filesystem type cannot be found keeps the cache
+        /// off with the open-failure warning, whatever the settings; a
+        /// refusal follows the settings; a local disk lets it open.
+        #[test]
+        fn failed_volume_probe_leaves_the_cache_off() {
+            let dir = Path::new("/srv/.spice/data/cache/objects");
+            let location = "s3://bucket/state/";
+            let cause = "failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/cache/objects': Permission denied (os error 13)";
+            for explicit in [false, true] {
+                assert_eq!(
+                    disk_cache_volume_verdict(location, dir, explicit, Err(cause.to_string())),
+                    Some((
+                        true,
+                        "The Cayenne disk cache is off: failed to open it at '/srv/.spice/data/cache/objects', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Cause: failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/cache/objects': Permission denied (os error 13). See: https://spiceai.org/docs/components/data-accelerators/cayenne".to_string()
+                    )),
+                    "explicit: {explicit}"
+                );
+                let tmpfs = DiskCacheVolumeRefusal::InMemory {
+                    fstype: "tmpfs".to_string(),
+                };
+                assert_eq!(
+                    disk_cache_volume_verdict(location, dir, explicit, Ok(Some(tmpfs.clone()))),
+                    Some((
+                        explicit,
+                        disk_cache_volume_refused_message(location, dir, &tmpfs)
+                    )),
+                    "explicit: {explicit}"
+                );
+                assert_eq!(
+                    disk_cache_volume_verdict(location, dir, explicit, Ok(None)),
+                    None,
+                    "explicit: {explicit}"
+                );
+            }
         }
 
         /// Sizes print in whole MiB below 1 GiB, then GiB and TiB with one

@@ -17,6 +17,9 @@ limitations under the License.
 use std::{fmt::Display, path::Path};
 
 use runtime_component::dataset::acceleration::StorageProfile;
+use snafu::Snafu;
+#[cfg(target_os = "linux")]
+use snafu::{OptionExt, ResultExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedAccelerationStorage {
@@ -166,21 +169,51 @@ fn disk_cache_refusal_of_fstype(fstype: &str) -> Option<DiskCacheVolumeRefusal> 
     }
 }
 
+/// A failure to find the filesystem type of a node disk cache's volume.
+#[derive(Debug, Snafu)]
+pub enum DiskCacheVolumeError {
+    #[snafu(display(
+        "failed to read '/proc/self/mountinfo' to find the filesystem type of '{}': {source}",
+        path.display()
+    ))]
+    ReadMountinfo {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display(
+        "no mount in '/proc/self/mountinfo' contains '{}', so its filesystem type is unknown",
+        path.display()
+    ))]
+    NoMount { path: std::path::PathBuf },
+}
+
 /// Why a node disk cache must not be kept at `path`, or `None` when it may.
 /// Blocking: it reads `/proc` on Linux; on other platforms it refuses nothing.
-#[must_use]
-pub fn disk_cache_volume_refusal(path: &Path) -> Option<DiskCacheVolumeRefusal> {
+///
+/// # Errors
+///
+/// On Linux, when the volume's filesystem type cannot be found; the caller
+/// must then not keep a cache there.
+pub fn disk_cache_volume_refusal(
+    path: &Path,
+) -> Result<Option<DiskCacheVolumeRefusal>, DiskCacheVolumeError> {
     #[cfg(target_os = "linux")]
     {
         let detection_path = normalize_detection_path(path);
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-        let mount = find_longest_matching_mount(&detection_path, &mountinfo)?;
-        disk_cache_refusal_of_fstype(&mount.fstype)
+        let mountinfo =
+            std::fs::read_to_string("/proc/self/mountinfo").context(ReadMountinfoSnafu {
+                path: &detection_path,
+            })?;
+        let mount =
+            find_longest_matching_mount(&detection_path, &mountinfo).context(NoMountSnafu {
+                path: &detection_path,
+            })?;
+        Ok(disk_cache_refusal_of_fstype(&mount.fstype))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
-        None
+        Ok(None)
     }
 }
 
@@ -605,6 +638,24 @@ mod tests {
         for fstype in ["ext4", "xfs", "btrfs", "zfs", "overlay", "fuseblk", "apfs"] {
             assert_eq!(refusal(fstype), None, "{fstype}");
         }
+    }
+
+    /// A probe failure names what could not be read and the path it was for.
+    #[test]
+    fn volume_probe_errors_name_the_file_and_the_path() {
+        let path = std::path::PathBuf::from("/srv/.spice/data/cache/objects");
+        assert_eq!(
+            DiskCacheVolumeError::ReadMountinfo {
+                path: path.clone(),
+                source: std::io::Error::other("Permission denied (os error 13)"),
+            }
+            .to_string(),
+            "failed to read '/proc/self/mountinfo' to find the filesystem type of '/srv/.spice/data/cache/objects': Permission denied (os error 13)"
+        );
+        assert_eq!(
+            DiskCacheVolumeError::NoMount { path }.to_string(),
+            "no mount in '/proc/self/mountinfo' contains '/srv/.spice/data/cache/objects', so its filesystem type is unknown"
+        );
     }
 
     #[cfg(target_os = "linux")]
