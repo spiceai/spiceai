@@ -34,7 +34,7 @@ pub use runtime_cluster::{executor_selection, service, store, write_through};
 
 pub use startup::{
     accelerated_tables, executor_request_initial_partitions, first_unready_accelerated_table,
-    initialize_partition_metadata, validate_partition_keys,
+    initialize_partition_metadata, locally_accelerated_components,
 };
 
 #[derive(Debug, Snafu)]
@@ -87,14 +87,6 @@ pub enum Error {
 
     #[snafu(display("Table {table} is not an accelerated table"))]
     NotAcceleratedTable { table: String },
-
-    #[snafu(display(
-        "Accelerated {component_type} '{name}' has no partition keys configured. Add 'partition_by' to its acceleration config to participate in cluster partition assignment."
-    ))]
-    MissingPartitionKeys {
-        component_type: &'static str,
-        name: String,
-    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
