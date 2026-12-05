@@ -77,6 +77,7 @@ fundu.workspace = true
 object_store.workspace = true
 object_store_spawn = { path = "../../object_store_spawn" }
 search = { path = "../../search" }
+telemetry = { path = "../../telemetry" }
 serde_json.workspace = true
 spice-table = { path = "../../spice-table" }
 tokio-stream.workspace = true

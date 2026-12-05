@@ -1,5 +1,5 @@
 ---
-source: crates/runtime/src/builder.rs
+source: crates/accelerators/accelerator-cayenne/src/disk_cache.rs
 expression: "[refused(decide(&[(CAYENNE_DISK_CACHE_MB_PARAM, \"lots\"),\n(CAYENNE_VNEXT_PARAM, \"enabled\")], Some(&s3), None,)),\nrefused(decide(&[(CAYENNE_DISK_CACHE_MB_PARAM, \"512\")], Some(&s3), None)),\nrefused(decide(&on, Some(&s3), Some(&ClusterRole::Executor))),\nrefused(decide(&on, None, None)),\nrefused(decide(&on, Some(&state(\"file:///srv/state/\")), None)),\nrefused(decide(&on, Some(&state(\"gs://bucket/state/\")), None)),].join(\"\\n\")"
 ---
 The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_mb` is 'lots', not a number of MiB, so every read of Cayenne data goes to the object store. Set it to the most MiB the cache may use, or to 0 to turn the cache off. See: https://spiceai.org/docs/components/data-accelerators/cayenne

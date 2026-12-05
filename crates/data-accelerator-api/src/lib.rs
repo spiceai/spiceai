@@ -653,6 +653,25 @@ pub trait DataAccelerator: Send + Sync {
     /// one down earlier still maintains its tables.
     fn reset_shutdown(&self);
 
+    /// Decides on the engine's process-wide node disk cache from
+    /// `runtime.params`, `runtime.state` and the cluster role, warns about a
+    /// setting that cannot apply, and registers the cache so the first catalog
+    /// that can use it opens it. Called while the runtime is built, before a
+    /// catalog can be created; a process keeps the first runtime's decision.
+    fn install_disk_cache(
+        &self,
+        runtime_params: &HashMap<String, String>,
+        state: Option<&spicepod::component::runtime::RuntimeState>,
+        cluster_role: Option<&runtime_component::ClusterRole>,
+    );
+
+    /// Closes the process disk cache, waiting up to `timeout` (or the engine's
+    /// minimum, if longer) for its writes.
+    /// Called at shutdown after [`Self::drain`], because maintenance reads
+    /// through the cache; a read after the close still works but fills
+    /// nothing.
+    async fn close_disk_cache(&self, timeout: std::time::Duration);
+
     /// Records one completed query's latency against each engine table it
     /// read (`tables` may include tables of other engines, which are ignored).
     /// A query touching several engine tables counts once toward throughput.

@@ -21,6 +21,7 @@ pub(crate) mod autotune;
 mod catalog;
 pub mod cayenne_ddl;
 mod change_sink;
+mod disk_cache;
 mod hooks;
 mod imds;
 mod metastore;
@@ -4797,6 +4798,19 @@ impl DataAccelerator for CayenneAccelerator {
 
     fn reset_shutdown(&self) {
         cayenne::reset_compaction_shutdown();
+    }
+
+    fn install_disk_cache(
+        &self,
+        runtime_params: &HashMap<String, String>,
+        state: Option<&spicepod::component::runtime::RuntimeState>,
+        cluster_role: Option<&runtime_component::ClusterRole>,
+    ) {
+        disk_cache::install(runtime_params, state, cluster_role);
+    }
+
+    async fn close_disk_cache(&self, timeout: Duration) {
+        cayenne::disk_cache::close_process_disk_cache(timeout).await;
     }
 
     fn record_query(

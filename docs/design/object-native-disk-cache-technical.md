@@ -14,7 +14,7 @@ itself: the slab store, the read path and eviction. The wiring into
 Cayenne and the runtime installs the cache, chooses what it may hold, and
 reconciles it with each table's committed state
 (`crates/cayenne/src/disk_cache.rs`, the object-native catalog, the table
-provider, the Cayenne accelerator and `crates/runtime/src/builder.rs`). Each
+provider and the Cayenne accelerator's `disk_cache.rs`). Each
 section says which part it describes, and
 [Implementation status](#implementation-status) lists both.
 
@@ -603,8 +603,8 @@ Opening the cache rebuilds the index in memory from the slabs:
 A crash at any point therefore costs only refetches. A clean `close` skips
 queued writes, waits for running ones, seals the active slab
 and writes its index, so the next open reads indexes only. The runtime closes
-the cache at shutdown (`close_process_disk_cache`, called from
-`crates/runtime/src/lib.rs`), after compaction drains and before the
+the cache at shutdown (`close_process_disk_cache`, called through the
+accelerator's `close_disk_cache` from `crates/runtime/src/lib.rs`), after compaction drains and before the
 accelerators unregister, within what is left of the shutdown deadline and at
 least 1 s. A close that fails or does not finish in time logs a WARN; the next
 open then rescans the last slab. A kill skips the close and the next open
@@ -712,7 +712,7 @@ a Spicepod reload.
 Its budget is not read from free space: unset, it is eight times the segment
 cache's default, an eighth of the process's memory clamped to
 [2 GiB, 16 GiB], from the same memory source
-(`disk_cache_default_budget_bytes` in `crates/runtime/src/builder.rs`);
+(`disk_cache_default_budget_bytes` in the Cayenne accelerator's `disk_cache.rs`);
 `cayenne_disk_cache_mb` sets it, and `0` turns the cache off. The free-space
 reserve still applies on top, so the cache also shrinks under volume
 pressure. Refused: in-memory filesystems (tmpfs, which Kubernetes counts as
@@ -756,7 +756,7 @@ progress or finds the entry written.
 
 | Failure | What happens | Where |
 |---|---|---|
-| Cache directory unwritable at open | Open fails; the runtime logs a warning with the cause and runs without the cache. Reads go to the store. | Crate (open error); runtime (`install_disk_cache`) |
+| Cache directory unwritable at open | Open fails; the runtime logs a warning with the cause and runs without the cache. Reads go to the store. | Crate (open error); Cayenne accelerator (`install_disk_cache`) |
 | Cache directory made unwritable while running | Entry writes fail and are counted; reads are served from the store and nothing is cached. | Crate |
 | Cache directory deleted while running | Reads are served from the store; failures are counted. | Crate |
 | Volume filled by another writer | The next check (within 1 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
@@ -768,7 +768,7 @@ progress or finds the entry written.
 | Store returns another size | The read goes to the store; the remembered size is dropped. | Crate |
 | Store outage | Resident blocks are served with their size and metadata from disk, with no HEAD; misses fail with the store's error. Writer only in v1 (see [Limitations](#limitations)). | Crate; through `spiced`, step 4 of `object-native-read-cache.yaml`: every lookup served, no store read ([Results](#results)) |
 | Live file deleted from the store out of band | A resident copy is still served; reconciliation evicts it once the metastore drops the file. A node without it resident fails with the existing missing-file error. | Cayenne reconciler |
-| Second process on the same directory | Open fails with "locked"; the runtime warns that another process uses the directory and runs without the cache. | Crate; runtime (`install_disk_cache`) |
+| Second process on the same directory | Open fails with "locked"; the runtime warns that another process uses the directory and runs without the cache. | Crate; Cayenne accelerator (`install_disk_cache`) |
 | Crash mid-write | The unsealed slab is rescanned; the torn tail is dropped. Only refetches. | Crate |
 | Crash between eviction and remote delete | The object is not resident and still in the store: one refetch. | Crate (`delete_stream`) |
 | Eviction fails before a delete | The cache stops serving and filling that namespace; the delete proceeds. | Crate |
@@ -798,7 +798,7 @@ the volume, or in a container (`KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 A volume whose size cannot be read gets the eighth of memory. The runtime makes and registers
 the decision at startup; the first object-native catalog runs it
 (`disk_cache_decision` and `install_disk_cache` in
-`crates/runtime/src/builder.rs`):
+`crates/accelerators/accelerator-cayenne/src/disk_cache.rs`):
 
 1. A value that is not a number: no cache, one warning. `0`: no cache, no log
    line, unless `cayenne_disk_cache_path` is set (one warning). An empty
@@ -1060,7 +1060,7 @@ rather than a `cayenne_` one. That scope is part of the same review.
 | Backend namespace | `StoreIdentity` in `crates/runtime-state-location` |
 | Allowlist binding, process-wide handle, reconciler, fallback and reconcile warnings, close | `crates/cayenne` (`disk_cache.rs`, object-native registry, table provider) |
 | Wrapping the location's data store, metrics | `crates/accelerators/accelerator-cayenne` |
-| Install decision, default budget, tmpfs and remote refusal, startup log lines, shutdown close | `crates/runtime` (`builder.rs`, `lib.rs`), `crates/data-accelerator-api` (volume refusal) |
+| Install decision, default budget, tmpfs and remote refusal, startup log lines, shutdown close | `crates/accelerators/accelerator-cayenne` (`disk_cache.rs`), called by `crates/runtime` (`builder.rs`, `lib.rs`) through `DataAccelerator`; `crates/data-accelerator-api` (volume refusal) |
 | Tests | `crates/object-store-cache/tests/`, `crates/cayenne/tests/disk_cache_test.rs`, `test/spicescript/object-native-read-cache.yaml` |
 | Footer cached on read | Separate change below the cache |
 | Cache on against cache off through `spiced` | Measured on RustFS ([Results](#results)); TPC-H, RSS and real S3 not yet |

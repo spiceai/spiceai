@@ -1107,6 +1107,18 @@ mod tests {
             0
         }
         fn reset_shutdown(&self) {}
+        fn install_disk_cache(
+            &self,
+            runtime_params: &std::collections::HashMap<String, String>,
+            state: Option<&spicepod::component::runtime::RuntimeState>,
+            cluster_role: Option<&runtime_component::ClusterRole>,
+        ) {
+            self.inner
+                .install_disk_cache(runtime_params, state, cluster_role);
+        }
+        async fn close_disk_cache(&self, timeout: std::time::Duration) {
+            self.inner.close_disk_cache(timeout).await;
+        }
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
