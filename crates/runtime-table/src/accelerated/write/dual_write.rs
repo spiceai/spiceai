@@ -79,6 +79,19 @@ impl Clone for CayenneWriteTarget {
     }
 }
 
+impl CayenneWriteTarget {
+    /// Refuse a write the acceleration may not take now (another instance
+    /// writes it), before the source is written either.
+    fn ensure_writes_allowed(&self) -> datafusion::common::Result<()> {
+        match self {
+            Self::Staged(provider) => provider.ensure_writes_allowed(),
+            // A partitioned acceleration is not in the object-native metastore,
+            // so no other instance writes it.
+            Self::Partitioned(_) => Ok(()),
+        }
+    }
+}
+
 /// Creates a `DataSinkExec` plan for dual-write inserts.
 ///
 /// Called from `AcceleratedTable::insert_into` when the write mode is `DualWrite`.
@@ -90,6 +103,7 @@ pub(crate) fn insert_dual_write(
     refresher: &Arc<refresh::Refresher>,
     schema: SchemaRef,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     match overwrite {
         InsertOp::Append => Ok(Arc::new(DataSinkExec::new(
             input,
@@ -178,6 +192,9 @@ impl DataSink for DualWriteDataSink {
         let CayenneWriteTarget::Staged(accelerator) = &self.accelerator else {
             unreachable!("partitioned Cayenne path is handled before staged writes")
         };
+        // Checked again before the source is written: the plan may run after
+        // this instance stopped writing the acceleration.
+        accelerator.ensure_writes_allowed()?;
 
         let source_task =
             spawn_federated_insert(Arc::clone(&self.federated), Arc::clone(&schema), source_rx);
@@ -734,6 +751,7 @@ pub(crate) async fn delete_dual_write(
     cayenne_target: &CayenneWriteTarget,
     federated_provider: Arc<dyn TableProvider>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     let accelerator = cayenne_target_as_provider(cayenne_target);
     let federated_plan = federated_provider
         .delete_from(state, filters.clone())
@@ -753,6 +771,7 @@ pub(crate) async fn delete_dual_write(
             federated_plan,
             accelerator_plan,
             session_state,
+            accelerator: cayenne_target.clone(),
         },
     ))))
 }
@@ -761,6 +780,9 @@ struct DualWriteDeletionSink {
     federated_plan: Arc<dyn ExecutionPlan>,
     accelerator_plan: Arc<dyn ExecutionPlan>,
     session_state: SessionState,
+    /// Checked again before the source is changed: the plan may run after
+    /// this instance stopped writing the acceleration.
+    accelerator: CayenneWriteTarget,
 }
 
 #[async_trait]
@@ -769,6 +791,7 @@ impl DeletionSink for DualWriteDeletionSink {
         &self,
         context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.accelerator.ensure_writes_allowed()?;
         let federated_batches = datafusion::physical_plan::collect(
             Arc::clone(&self.federated_plan),
             self.session_state.task_ctx(),
@@ -797,6 +820,7 @@ pub(crate) async fn update_dual_write(
     cayenne_target: &CayenneWriteTarget,
     federated_provider: Arc<dyn TableProvider>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     let accelerator = cayenne_target_as_provider(cayenne_target);
     let federated_plan = federated_provider
         .update(state, assignments.clone(), filters.clone())
@@ -815,6 +839,7 @@ pub(crate) async fn update_dual_write(
         federated_plan,
         accelerator_plan,
         session_state,
+        accelerator: cayenne_target.clone(),
     }))))
 }
 
@@ -822,6 +847,9 @@ struct DualWriteUpdateSink {
     federated_plan: Arc<dyn ExecutionPlan>,
     accelerator_plan: Arc<dyn ExecutionPlan>,
     session_state: SessionState,
+    /// Checked again before the source is changed: the plan may run after
+    /// this instance stopped writing the acceleration.
+    accelerator: CayenneWriteTarget,
 }
 
 #[async_trait]
@@ -830,6 +858,7 @@ impl DeletionSink for DualWriteUpdateSink {
         &self,
         context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.accelerator.ensure_writes_allowed()?;
         let federated_batches = datafusion::physical_plan::collect(
             Arc::clone(&self.federated_plan),
             self.session_state.task_ctx(),
@@ -967,6 +996,15 @@ mod tests {
         }
     }
 
+    /// A target no other instance writes, so the sinks' recheck allows it.
+    fn unshared_target() -> super::CayenneWriteTarget {
+        super::CayenneWriteTarget::Partitioned(Arc::new(
+            datafusion::datasource::empty::EmptyTable::new(Arc::new(
+                arrow::datatypes::Schema::empty(),
+            )),
+        ))
+    }
+
     // ── DualWriteDeletionSink ─────────────────────────────────────────
 
     #[tokio::test]
@@ -975,6 +1013,7 @@ mod tests {
             federated_plan: count_exec(5),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let count = sink
@@ -990,6 +1029,7 @@ mod tests {
             federated_plan: ErrorExec::new_arc("federated delete failed"),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1005,6 +1045,7 @@ mod tests {
             federated_plan: count_exec(5),
             accelerator_plan: ErrorExec::new_arc("accelerator delete failed"),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1022,6 +1063,7 @@ mod tests {
             federated_plan: count_exec(3),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let count = sink
@@ -1037,6 +1079,7 @@ mod tests {
             federated_plan: ErrorExec::new_arc("federated update failed"),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1052,6 +1095,7 @@ mod tests {
             federated_plan: count_exec(3),
             accelerator_plan: ErrorExec::new_arc("accelerator update failed"),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink

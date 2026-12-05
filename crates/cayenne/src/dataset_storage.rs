@@ -600,7 +600,7 @@ struct GatedUpload {
 impl MultipartUpload for GatedUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
         if !self.writes.allows() {
-            let refused = replica_write(&self.dataset);
+            let refused = replica_write(&self.writes, &self.dataset);
             return Box::pin(async move { Err(refused) });
         }
         self.inner.put_part(data)
@@ -608,7 +608,7 @@ impl MultipartUpload for GatedUpload {
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         if !self.writes.allows() {
-            return Err(replica_write(&self.dataset));
+            return Err(replica_write(&self.writes, &self.dataset));
         }
         self.inner.complete().await
     }
@@ -619,10 +619,10 @@ impl MultipartUpload for GatedUpload {
 }
 
 /// The refusal of a data write on an instance that does not write `dataset`.
-fn replica_write(dataset: &str) -> ObjectStoreError {
+fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: crate::metastore::object_native::not_writer_message(dataset).into(),
+        source: writes.refusal(dataset).into(),
     }
 }
 
@@ -664,7 +664,7 @@ impl DatasetScopedStore {
         if self.writes.allows() {
             Ok(())
         } else {
-            Err(replica_write(&self.dataset))
+            Err(replica_write(&self.writes, &self.dataset))
         }
     }
 
@@ -876,7 +876,7 @@ impl ObjectStore for DatasetScopedStore {
                 } else if !writes.allows() {
                     let refusals: Vec<Result<Path, ObjectStoreError>> = inside
                         .iter()
-                        .map(|_| Err(replica_write(&dataset)))
+                        .map(|_| Err(replica_write(&writes, &dataset)))
                         .collect();
                     stream::iter(refusals).boxed()
                 } else {
@@ -1200,26 +1200,21 @@ mod tests {
             .await
             .expect("a part goes while this instance writes");
 
+        let (writer, follows) = tokio::sync::watch::channel(Some(Arc::<str>::from("spice-a")));
+        gate.name_writers(follows, Arc::from("spice-a"));
         gate.set(false);
+        writer.send_replace(Some(Arc::from("spice-b")));
+        let refusal = runtime_status::write_refused_off_writer_message("orders", Some("spice-b"));
         let part = upload
             .put_part(PutPayload::from_static(b"second"))
             .await
             .expect_err("no part goes once another instance writes");
-        assert!(
-            part.to_string()
-                .contains("accepts no change from this table"),
-            "{part}"
-        );
+        assert!(part.to_string().contains(&refusal), "{part}");
         let complete = upload
             .complete()
             .await
             .expect_err("the upload does not complete");
-        assert!(
-            complete
-                .to_string()
-                .contains("accepts no change from this table"),
-            "{complete}"
-        );
+        assert!(complete.to_string().contains(&refusal), "{complete}");
         assert!(
             matches!(
                 inner.head(&path).await,
@@ -1259,12 +1254,9 @@ mod tests {
             .put(&path, PutPayload::from_static(b"second"))
             .await
             .expect_err("no put goes once another instance writes");
-        assert!(
-            refused
-                .to_string()
-                .contains("accepts no change from this table"),
-            "{refused}"
-        );
+        // No lease names the writer: the refusal names none.
+        let refusal = runtime_status::write_refused_off_writer_message("orders", None);
+        assert!(refused.to_string().contains(&refusal), "{refused}");
         assert!(
             matches!(
                 inner.head(&path).await,

@@ -28,14 +28,18 @@ limitations under the License.
 //! The request blocks until the change batch is applied to the accelerator
 //! (ack), so Debezium Server / Embedded sinks can commit offsets safely.
 
+use std::sync::Arc;
+
+use app::App;
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::Path,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use tokio::sync::RwLock;
 
 #[cfg(feature = "debezium")]
 use crate::dataconnector::cdc_ingest::{self, Error as IngestError};
@@ -86,6 +90,7 @@ pub struct CdcIngestResponse {
     responses(
         (status = 200, description = "Changes applied", body = CdcIngestResponse),
         (status = 400, description = "Invalid body or format"),
+        (status = 409, description = "Another instance writes the dataset; send the push to it"),
         (status = 404, description = "Dataset not registered for CDC ingest"),
         (status = 403, description = "Write access required"),
         (status = 504, description = "Timed out waiting for capacity or apply"),
@@ -93,10 +98,15 @@ pub struct CdcIngestResponse {
         (status = 501, description = "CDC ingest requires the debezium feature in this build"),
     )
 ))]
-pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn post(
+    Extension(app): Extension<Arc<RwLock<Option<Arc<App>>>>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     #[cfg(not(feature = "debezium"))]
     {
-        let _ = (name, headers, body);
+        let _ = (app, name, headers, body);
         (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({
@@ -125,8 +135,65 @@ pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Byt
                 }),
             )
                 .into_response(),
+            Err(e @ IngestError::NotRegistered { .. }) => {
+                match refused_off_writer(&app, &name).await {
+                    Some(message) => {
+                        (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
+                    }
+                    None => ingest_error_response(&e),
+                }
+            }
             Err(e) => ingest_error_response(&e),
         }
+    }
+}
+
+/// The refusal of a push to `name` on an instance that does not write it: the
+/// change stream that applies pushes runs only on the instance that writes the
+/// dataset's shared acceleration. `None` unless `name` is a `from: cdc:…`
+/// dataset whose shared acceleration another instance, named by its lease,
+/// writes.
+#[cfg(feature = "debezium")]
+async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<String> {
+    use datafusion::common::TableReference;
+
+    // The names the ingest registry accepts: a dataset's own name and its
+    // bare table name, so the writer accepts the push the refusal points to.
+    let dataset = {
+        let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
+            .await
+            .ok()?;
+        // An exact name wins over another dataset's bare table name.
+        let datasets = &app.as_ref()?.datasets;
+        let dataset = datasets.iter().find(|d| d.name == name).or_else(|| {
+            datasets
+                .iter()
+                .find(|d| d.name.rsplit('.').next().is_some_and(|bare| bare == name))
+        })?;
+        if !dataset.from.starts_with("cdc:") {
+            return None;
+        }
+        dataset.name.clone()
+    };
+    let context = runtime_request_context::RequestContext::current(
+        runtime_request_context::AsyncMarker::new().await,
+    );
+    let df = crate::datafusion::request_context_extension::get_current_datafusion(&context);
+    match df
+        .runtime_status()
+        .dataset_writer(&TableReference::parse_str(&dataset))
+    {
+        // Only a writer the lease names: while none is known this instance may
+        // be about to take the dataset over, so the push is not refused.
+        runtime_status::WriterKnown::Shared(Some(writer))
+            if writer != util::instance_id::instance_id() =>
+        {
+            Some(runtime_status::write_refused_off_writer_message(
+                &dataset,
+                Some(&writer),
+            ))
+        }
+        _ => None,
     }
 }
 

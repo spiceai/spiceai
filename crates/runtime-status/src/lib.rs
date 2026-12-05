@@ -151,6 +151,27 @@ pub enum WriterKnown {
     Unknown,
 }
 
+/// The refusal of a write (a SQL write or a push-CDC request) sent to an
+/// instance that does not write `dataset`'s shared acceleration. `writer` is
+/// the instance ID of the one that does, `None` while it is not known. Only
+/// Cayenne shares an acceleration between instances.
+#[must_use]
+pub fn write_refused_off_writer_message(dataset: &str, writer: Option<&str>) -> String {
+    let (writes_it, send_to) = match writer {
+        Some(writer) => (
+            format!("instance '{writer}' writes it"),
+            format!("instance '{writer}'"),
+        ),
+        None => (
+            "another Spice instance writes it".to_string(),
+            "the instance that writes it".to_string(),
+        ),
+    };
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): {writes_it}, so this instance accepts no change to it and nothing was changed. Send the write to {send_to}; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 /// What [`RuntimeStatus`] records for a dataset whose acceleration is built.
 #[derive(Clone, Debug)]
 enum WriterEntry {
@@ -1156,6 +1177,18 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn write_refused_off_writer_message_names_the_writer() {
+        assert_eq!(
+            write_refused_off_writer_message("aa1", Some("spice-b")),
+            "Failed to write dataset 'aa1' (cayenne): instance 'spice-b' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance 'spice-b'; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            write_refused_off_writer_message("aa1", None),
+            "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it, so this instance accepts no change to it and nothing was changed. Send the write to the instance that writes it; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     /// How long a shutdown-aware wait gets before the test calls it hung. Only an
     /// upper bound on a wake-up that should be immediate — before the fix these
