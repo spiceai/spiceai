@@ -250,8 +250,9 @@ fn default_reserve(in_container: bool) -> Reserve {
     }
 }
 
-/// The cache's internal settings. Defaults are the crate's constants; only
-/// the crate's tests change them, through [`crate::testing`].
+/// The cache's internal settings. Production uses the defaults, the crate's
+/// constants; only the crate's tests change them, through `crate::testing`
+/// (the `test-util` feature).
 #[derive(Debug, Clone)]
 pub struct Tuning {
     pub block_bytes: u64,
@@ -1234,6 +1235,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
 /// # Errors
 ///
 /// An invalid configuration, or no Tokio runtime to run entry writes on.
+#[cfg(feature = "test-util")]
 pub fn with_block_store(
     config: NodeCacheConfig,
     tuning: Tuning,
@@ -1245,6 +1247,7 @@ pub fn with_block_store(
 
 /// Blocks claimed in the in-flight map whose fetch or upload has not
 /// produced their bytes yet: what reads arriving now would wait on.
+#[cfg(feature = "test-util")]
 #[must_use]
 pub fn pending_claims(cache: &NodeCache) -> usize {
     cache

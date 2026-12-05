@@ -14011,6 +14011,7 @@ dependencies = [
  "fs4",
  "futures",
  "libc",
+ "object-store-cache",
  "object_store 0.13.2",
  "parking_lot",
  "snafu",

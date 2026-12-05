@@ -110,6 +110,7 @@ pub struct Digest(pub [u8; 16]);
 
 impl Digest {
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn to_hex(&self) -> String {
         use std::fmt::Write as _;
         let mut s = String::with_capacity(32);
@@ -120,6 +121,7 @@ impl Digest {
     }
 
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn from_hex(s: &str) -> Option<Self> {
         if s.len() != 32 || !s.is_ascii() {
             return None;
@@ -157,6 +159,7 @@ impl ObjectKey {
 
     /// Number of blocks the object has.
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn blocks(&self) -> u64 {
         self.object_size.div_ceil(self.block_size.max(1))
     }
@@ -341,6 +344,7 @@ pub trait BlockStore: Send + Sync + Debug {
     /// The block's bytes, verified, or `None`. The entry is returned at the
     /// length it was stored with; [`BlockStore::get_parts`] also checks that
     /// length against the key.
+    #[cfg(any(test, feature = "test-util"))]
     async fn get(&self, key: &BlockKey) -> Result<Option<Bytes>>;
 
     /// For each `(key, part)`, the bytes of `part` of the block, verified
@@ -354,6 +358,7 @@ pub trait BlockStore: Send + Sync + Debug {
     fn contains(&self, key: &BlockKey) -> bool;
 
     /// Drops the entry if present. The removal survives a restart.
+    #[cfg(any(test, feature = "test-util"))]
     async fn remove(&self, key: &BlockKey) -> Result<()>;
 
     /// Drops every resident block of `objects`, as one batch, and returns
@@ -362,6 +367,7 @@ pub trait BlockStore: Send + Sync + Debug {
     async fn remove_objects(&self, objects: &[ObjectKey]) -> Result<u64>;
 
     /// Blocks of `object` the index lists. Reads nothing from disk.
+    #[cfg(any(test, feature = "test-util"))]
     fn resident_blocks(&self, object: &ObjectKey) -> u64;
 
     /// Bytes of block data the index holds (headers and padding excluded).
@@ -370,6 +376,7 @@ pub trait BlockStore: Send + Sync + Debug {
     /// Entries the index holds.
     fn len(&self) -> u64;
 
+    #[cfg(any(test, feature = "test-util"))]
     fn is_empty(&self) -> bool;
 
     /// Bytes the store occupies on disk, headers, padding and space not yet

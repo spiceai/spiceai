@@ -167,6 +167,7 @@ impl Objects {
     }
 
     /// The object's resident blocks.
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn resident_blocks(&self, key: &ObjectKey) -> u64 {
         self.find(key).map_or(0, |r| r.digests.len() as u64)
     }

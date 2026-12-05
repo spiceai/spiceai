@@ -1005,6 +1005,7 @@ impl SlabStore {
 
     /// Number of slab files.
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn slab_count(&self) -> usize {
         self.slabs.lock().map.len()
     }
@@ -1012,6 +1013,7 @@ impl SlabStore {
     /// The slab file and offset of the entry's first data byte. Exposed for
     /// corruption tests.
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn data_location(&self, key: &BlockKey) -> Option<(PathBuf, u64)> {
         let loc = self.index.read().get(&key.digest())?.clone();
         Some((
@@ -1467,6 +1469,7 @@ impl SlabStore {
     /// which must be `expected` bytes long, off the async threads. A copy
     /// whose slab is gone or cut short is forgotten, and a corrupt one is
     /// tombstoned, each only while the index still lists that copy.
+    #[cfg(any(test, feature = "test-util"))]
     async fn get_copy(
         &self,
         key: &BlockKey,
@@ -1979,6 +1982,7 @@ impl BlockStore for SlabStore {
         self.index.read().contains_key(&key.digest())
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     async fn get(&self, key: &BlockKey) -> Result<Option<Bytes>> {
         let d = key.digest();
         let Some(loc) = self.index.read().get(&d).cloned() else {
@@ -1992,6 +1996,7 @@ impl BlockStore for SlabStore {
         self.get_parts_impl(reads).await
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     async fn remove(&self, key: &BlockKey) -> Result<()> {
         self.forget_durably(&[key.digest()]).await.map(|_| ())
     }
@@ -2020,6 +2025,7 @@ impl BlockStore for SlabStore {
         self.index.read().len() as u64
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn is_empty(&self) -> bool {
         self.index.read().is_empty()
     }
@@ -2032,6 +2038,7 @@ impl BlockStore for SlabStore {
         self.pending.load(Ordering::Relaxed)
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn resident_blocks(&self, object: &ObjectKey) -> u64 {
         self.objects.lock().resident_blocks(object)
     }

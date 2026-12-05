@@ -53,7 +53,9 @@ pub use volume::{Space, Statvfs, VolumeSpace};
 
 /// Internals the crate's own integration tests reach: the block-store
 /// contract for fault injection, the slab store, the entry size, and the
-/// tuning knobs. Not part of the supported API.
+/// tuning knobs. Not part of the supported API; built only with the
+/// `test-util` feature.
+#[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub mod testing {
     pub use crate::block_store::codec::entry_len;
