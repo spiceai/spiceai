@@ -644,9 +644,17 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
 ) -> TestResult {
     let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog);
     let ctx = SessionContext::new();
+    let vortex_config = VortexConfig {
+        data_file_digests: record_digests,
+        ..parked_config()
+    };
+    // `data_file_digests` is not persisted with the table, so the context
+    // carries it, as the accelerator's does from the spicepod params.
+    let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), TABLE);
     let table = Arc::new(
         storage
             .builder(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(context)
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: schema(),
@@ -656,10 +664,7 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
                 ]))),
                 base_path: storage.base_path(),
                 partition_column: None,
-                vortex_config: VortexConfig {
-                    data_file_digests: record_digests,
-                    ..parked_config()
-                },
+                vortex_config,
             })
             .await?,
     );
