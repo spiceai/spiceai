@@ -43,21 +43,22 @@ limitations under the License.
 //!    on it.
 //! 4. **Entry writes happen after the read.** A fetched block is handed to
 //!    waiting readers and queued for writing; the read returns without waiting
-//!    for the write. A full queue drops the fill (counted); a failed write is
-//!    counted. Neither delays nor fails the read. A block stays in the in-flight
+//!    for the write. When the queue is full, the read that fetched the block
+//!    waits for room, so a large read is paced by the disk rather than left
+//!    uncached; a failed write is counted and never fails the read. A block stays in the in-flight
 //!    map, with its bytes, until its write finishes, so a read arriving in
 //!    between gets the bytes without a second fetch.
 //!
 //! Admission:
 //!
-//! - **Scans bypass admission.** A read of more than an eighth of the
-//!   budget, or of more than [`MAX_MATERIALIZED_BYTES`] whatever the budget
-//!   (a scan), is passed to the wrapped store, so its bytes stream through
-//!   without being held. It writes nothing and is not counted in the
-//!   frequency sketch, so it cannot push a hot set out.
+//! - **Reads of any size are admitted block by block.** A read streams one
+//!   bounded window of blocks at a time ([`crate::store`]), so its memory
+//!   does not grow with its size, and each block it fetches is admitted like
+//!   any other; reclaiming by slab value keeps a one-off large read from
+//!   pushing out blocks read often.
 //! - **Write-through caching (cache on write).** A successful put or
-//!   completed multipart upload through the wrapper of an object no larger
-//!   than the scan threshold is admitted as fills of its uploaded bytes, on a
+//!   completed multipart upload through the wrapper is admitted as fills of
+//!   its uploaded bytes, on a
 //!   lane of its own, so uploads never displace a read's fills. The upload's
 //!   hold turns into a read's ticket in one step, and only when no other
 //!   change of the path started or ended while it was held, so every later
@@ -157,11 +158,10 @@ const VOLUME_RESERVE_MAX_BYTES: u64 = 64 << 30;
 const VOLUME_REFILL_PERMILLE: u64 = 50;
 /// The low watermark, in thousandths of the budget.
 const LOW_WATERMARK_PERMILLE: u64 = 900;
-/// The most bytes one read served through the cache holds in memory; a
-/// larger read streams from the wrapped store, whatever the budget.
-pub(crate) const MAX_MATERIALIZED_BYTES: u64 = 64 << 20;
-/// A read of more than this fraction of the budget is a scan.
-const SCAN_SHARE: u64 = 8;
+/// Uploaded blocks admitted and not yet written: each waits for a permit,
+/// so write-through holds at most this many blocks beyond the upload's own
+/// payload, and the upload lane never overflows.
+const UPLOAD_BLOCKS_IN_FLIGHT: usize = 64;
 
 /// Where the cache lives and how much it may hold.
 #[derive(Debug, Clone)]
@@ -227,9 +227,6 @@ pub struct Tuning {
     pub budget_check_interval: Duration,
     pub volume_reserve: Reserve,
     pub low_watermark_permille: u64,
-    /// Reads of more than this many bytes are scans; `None` for an eighth of
-    /// the budget. Never more than [`MAX_MATERIALIZED_BYTES`].
-    pub scan_bytes: Option<u64>,
 }
 
 impl Default for Tuning {
@@ -244,7 +241,6 @@ impl Default for Tuning {
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: default_reserve(false),
             low_watermark_permille: LOW_WATERMARK_PERMILLE,
-            scan_bytes: None,
         }
     }
 }
@@ -286,8 +282,6 @@ pub struct NodeCacheStats {
     /// ranges, ranges past the object's end, and reads of a namespace the
     /// cache is off for.
     pub bypass_reads: u64,
-    /// Reads that admitted nothing: scans, passed to the object store.
-    pub admission_bypass_reads: u64,
     /// Fetched or uploaded blocks not written: the write queue was full, the
     /// budget had no room that could be reclaimed, or the object was evicted
     /// or changed while the block was being fetched or uploaded.
@@ -335,7 +329,6 @@ struct Counters {
     fill_errors: AtomicU64,
     evict_errors: AtomicU64,
     bypass_reads: AtomicU64,
-    admission_bypass_reads: AtomicU64,
     dropped_fills: AtomicU64,
     shared_wait_timeouts: AtomicU64,
 }
@@ -844,7 +837,45 @@ pub(crate) enum ReadError {
     /// The store returned another size than the one the blocks are keyed by:
     /// the caller reads the store directly.
     SizeChanged,
+    /// The object is no longer the version the read started on: the store
+    /// reported another e-tag or version (or refused the pinned one), or a
+    /// change of the path through the wrapper started.
+    Changed,
 }
+
+/// The version of an object a read is pinned to: every GET it sends asks
+/// for exactly this version (`If-Match`, `version`) where known, and its
+/// answer is checked against it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Pin {
+    pub e_tag: Option<String>,
+    pub version: Option<String>,
+}
+
+impl Pin {
+    pub(crate) fn of(meta: &ObjectMeta) -> Self {
+        Self {
+            e_tag: meta.e_tag.clone(),
+            version: meta.version.clone(),
+        }
+    }
+
+    /// False when `e_tag` or `version`, as a store reported them, name
+    /// another version than the pinned one.
+    pub(crate) fn admits(&self, e_tag: Option<&str>, version: Option<&str>) -> bool {
+        let same = |pinned: &Option<String>, got: Option<&str>| match (pinned, got) {
+            (Some(p), Some(g)) => p == g,
+            _ => true,
+        };
+        same(&self.e_tag, e_tag) && same(&self.version, version)
+    }
+}
+
+/// A read's hold on its object for the read's whole lifetime, across every
+/// window it streams: the ticket its fills carry. Every change of the path
+/// through the wrapper advances the path's generation, which the read checks
+/// before it hands out bytes.
+pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
 /// touched, and the object's metadata as reported by a GET the read made
@@ -866,6 +897,7 @@ pub(crate) struct ReadCtx<'a> {
     pub path: &'a Path,
     pub size: u64,
     pub inner: &'a Arc<dyn ObjectStore>,
+    pub pin: &'a Pin,
 }
 
 /// The key of object `path` of `size` bytes in `ns`, cached in blocks of
@@ -943,17 +975,25 @@ async fn fetch_blocks(
     size: u64,
     block_bytes: u64,
     blocks: Range<u64>,
+    pin: &Pin,
 ) -> Result<(Vec<Bytes>, StoredMeta), ReadError> {
     let start = blocks.start.saturating_mul(block_bytes);
     // Saturates before the cap: `blocks.end` is one past the object's last
     // block, so the product can exceed `u64::MAX` for the largest objects.
     let end = blocks.end.saturating_mul(block_bytes).min(size);
-    let result = inner
-        .get_opts(path, GetOptions::new().with_range(Some(start..end)))
-        .await
-        .map_err(ReadError::Store)?;
+    let mut options = GetOptions::new().with_range(Some(start..end));
+    options.if_match.clone_from(&pin.e_tag);
+    options.version.clone_from(&pin.version);
+    let result = match inner.get_opts(path, options).await {
+        Ok(result) => result,
+        Err(object_store::Error::Precondition { .. }) => return Err(ReadError::Changed),
+        Err(e) => return Err(ReadError::Store(e)),
+    };
     if result.meta.size != size {
         return Err(ReadError::SizeChanged);
+    }
+    if !pin.admits(result.meta.e_tag.as_deref(), result.meta.version.as_deref()) {
+        return Err(ReadError::Changed);
     }
     let meta = StoredMeta {
         e_tag: result.meta.e_tag.clone(),
@@ -1050,16 +1090,7 @@ impl NodeCache {
             tuning.volume_reserve.max_bytes = u64::MAX;
         }
         let (writes, writes_rx) = mpsc::channel(tuning.write_queue);
-        // Room for two uploads of the largest admitted size: one upload alone
-        // never fills the lane.
-        let upload_blocks = to_usize(
-            scan_threshold(&tuning, config.budget_bytes)
-                .div_ceil(tuning.block_bytes)
-                .max(1)
-                .saturating_mul(2),
-        )
-        .min(Semaphore::MAX_PERMITS);
-        let (uploads, uploads_rx) = mpsc::channel(upload_blocks);
+        let (uploads, uploads_rx) = mpsc::channel(UPLOAD_BLOCKS_IN_FLIGHT);
         let cap = config.budget_bytes;
         let low_permille = tuning.low_watermark_permille;
         let reserve = tuning.volume_reserve;
@@ -1088,7 +1119,7 @@ impl NodeCache {
             last_error: Mutex::new(None),
             turned_off: Notify::new(),
             next_upload: AtomicU64::new(0),
-            upload_permits: Arc::new(Semaphore::new(upload_blocks)),
+            upload_permits: Arc::new(Semaphore::new(UPLOAD_BLOCKS_IN_FLIGHT)),
             closed: CancellationToken::new(),
             _dir_lock: lock,
         });
@@ -1149,7 +1180,6 @@ impl NodeCache {
             fill_errors: load(&c.fill_errors),
             evict_errors: load(&c.evict_errors),
             bypass_reads: load(&c.bypass_reads),
-            admission_bypass_reads: load(&c.admission_bypass_reads),
             dropped_fills: load(&c.dropped_fills),
             shared_wait_timeouts: load(&c.shared_wait_timeouts),
             quarantined_slabs: store_counters.quarantined_slabs,
@@ -1318,16 +1348,6 @@ impl NodeCache {
         add(&self.core.counters.bypass_reads, 1);
     }
 
-    pub(crate) fn count_scan(&self) {
-        add(&self.core.counters.admission_bypass_reads, 1);
-    }
-
-    /// Reads larger than this many bytes are scans: passed to the store, not
-    /// admitted, never held in memory.
-    pub(crate) fn scan_threshold(&self) -> u64 {
-        scan_threshold(&self.core.tuning, self.core.config.budget_bytes)
-    }
-
     /// The store write completes first; only then are the bytes admitted.
     ///
     /// Called after a successful upload of `location` (`size` bytes) under
@@ -1336,7 +1356,7 @@ impl NodeCache {
     /// the object's blocks, through the same budget admission, fencing and
     /// entry writes as fetched blocks. Admits nothing when another change of
     /// the path overlapped the upload. Blocks are cut off the async executor,
-    /// and blocks with no upload permit left are dropped and counted.
+    /// and each block waits for an upload permit before it is queued.
     pub(crate) fn admit_upload(
         &self,
         ns: &Arc<Namespace>,
@@ -1348,30 +1368,15 @@ impl NodeCache {
     ) {
         let core = &self.core;
         let b = core.tuning.block_bytes;
-        let payloads = payloads.filter(|_| size > 0 && size <= self.scan_threshold());
+        let payloads = payloads.filter(|_| size > 0);
         let blocks = payloads.as_ref().map_or(0, |_| size.div_ceil(b));
-        let permits = u32::try_from(blocks).ok().and_then(|n| {
-            (n > 0)
-                .then(|| {
-                    Arc::clone(&core.upload_permits)
-                        .try_acquire_many_owned(n)
-                        .ok()
-                })
-                .flatten()
-        });
-        let (payloads, blocks) = if let (Some(p), Some(permits)) = (payloads, permits) {
-            (Some((p, permits)), blocks)
-        } else {
-            add(&core.counters.dropped_fills, blocks);
-            (None, 0)
-        };
         let object = object_key(ns, location, size, b);
         let keys: Vec<BlockKey> = (0..blocks).map(|i| object.block(i)).collect();
         let Some((ticket, lead)) = hold.convert_for_upload(location, size, put, &keys) else {
             add(&core.counters.dropped_fills, blocks);
             return;
         };
-        let Some((payloads, permits)) = payloads else {
+        let Some(payloads) = payloads else {
             return;
         };
         let task = AdmitUpload {
@@ -1385,7 +1390,7 @@ impl NodeCache {
                 last_modified: None,
             }),
             payloads,
-            permits,
+            permits: Arc::clone(&core.upload_permits),
             _pending: Pending::new(core),
         };
         drop(core.runtime.spawn(task.run()));
@@ -1413,11 +1418,47 @@ impl NodeCache {
         &'a self,
         ctx: &'a ReadCtx<'a>,
         range: Range<u64>,
+        stamp: &'a ReadStamp,
     ) -> BoxFuture<'a, Result<Served, ReadError>> {
-        self.read_blocks(ctx, range).boxed()
+        self.read_blocks(ctx, range, &stamp.0).boxed()
     }
 
-    async fn read_blocks(&self, ctx: &ReadCtx<'_>, range: Range<u64>) -> Result<Served, ReadError> {
+    /// A stamp for a read of `path` in `ns`, taken before any lookup, so a
+    /// change of the path that starts after it fences the read's writes and
+    /// fails [`NodeCache::is_current`].
+    pub(crate) fn stamp(&self, ns: &Arc<Namespace>, path: &Path) -> ReadStamp {
+        ReadStamp(self.core.enter(ns, path.as_ref()))
+    }
+
+    /// True while no change of the stamped path through the wrapper started
+    /// since the stamp was taken and the namespace is on: bytes read under
+    /// the stamp are still of the version it started on.
+    pub(crate) fn is_current(&self, stamp: &ReadStamp) -> bool {
+        let t = &stamp.0;
+        let mut gates = self.core.gates.lock();
+        gates
+            .get_mut(&t.ns.name, &t.path)
+            .is_some_and(|g| g.generation == t.generation && g.held == 0)
+            && !t.ns.is_disabled()
+    }
+
+    /// The most bytes one window of a streamed read covers: as many blocks
+    /// as its GETs in flight fetch at once, so a read's memory is bounded by
+    /// `gets_in_flight` GETs whatever its size.
+    pub(crate) fn window_bytes(&self) -> u64 {
+        let t = &self.core.tuning;
+        let blocks = (t.max_get_bytes / t.block_bytes).max(1);
+        blocks
+            .saturating_mul(t.gets_in_flight as u64)
+            .saturating_mul(t.block_bytes)
+    }
+
+    async fn read_blocks(
+        &self,
+        ctx: &ReadCtx<'_>,
+        range: Range<u64>,
+        ticket: &Arc<Ticket>,
+    ) -> Result<Served, ReadError> {
         let b = self.core.tuning.block_bytes;
         let first = range.start / b;
         let last = (range.end - 1) / b;
@@ -1426,9 +1467,6 @@ impl NodeCache {
         let span = |j: usize| block_span(b, ctx.size, first + j as u64);
         add(&self.core.counters.accesses, keys.len() as u64);
 
-        // The ticket comes before any lookup, so an eviction of the object
-        // that starts after it fences this read's writes.
-        let ticket = self.core.enter(ctx.ns, ctx.path.as_ref());
         // Claim every block before looking it up. A block leaves the in-flight
         // map only after its entry write finished, so a read that claims a
         // block either waits on the fetch in progress or finds the entry on
@@ -1461,7 +1499,7 @@ impl NodeCache {
         }
 
         let (fetched, shared) = futures::join!(
-            self.fill(ctx, &keys, to_fetch, &ticket),
+            self.fill(ctx, &keys, to_fetch, ticket),
             self.core.await_shared(waiting)
         );
         let (fetched, mut fetched_meta) = fetched?;
@@ -1575,6 +1613,7 @@ impl NodeCache {
                     part,
                     reader: reader_alive.clone(),
                     ticket: Arc::clone(ticket),
+                    pin: ctx.pin.clone(),
                 };
                 async move {
                     tokio::spawn(task.run())
@@ -1608,7 +1647,8 @@ impl NodeCache {
                 return Ok((Vec::new(), None));
             };
             let blocks = first + lo as u64..first + hi as u64 + 1;
-            let (bytes, meta) = fetch_blocks(ctx.inner, ctx.path, ctx.size, b, blocks).await?;
+            let (bytes, meta) =
+                fetch_blocks(ctx.inner, ctx.path, ctx.size, b, blocks, ctx.pin).await?;
             Ok::<_, ReadError>((run.into_iter().zip(bytes).collect(), Some(meta)))
         })
         .buffered(self.core.tuning.gets_in_flight)
@@ -1630,6 +1670,7 @@ struct FillPart {
     /// Closed when the read that started this part is dropped.
     reader: watch::Receiver<()>,
     ticket: Arc<Ticket>,
+    pin: Pin,
 }
 
 impl FillPart {
@@ -1643,12 +1684,13 @@ impl FillPart {
             part,
             mut reader,
             ticket,
+            pin,
         } = self;
         let (Some(lo), Some(hi)) = (part.first(), part.last()) else {
             return Ok((Vec::new(), Arc::new(StoredMeta::NONE)));
         };
         let blocks = lo.1.index..hi.1.index + 1;
-        let fetch = fetch_blocks(&inner, &path, size, core.tuning.block_bytes, blocks);
+        let fetch = fetch_blocks(&inner, &path, size, core.tuning.block_bytes, blocks, &pin);
         // Every read waiting on these blocks when their reader went away gives
         // up within one shared wait, so a GET that never completes holds the
         // blocks no longer than that. Dropping the guards fails the slots, and
@@ -1687,9 +1729,11 @@ impl FillPart {
                 _pending: Pending::new(&core),
                 _permit: None,
             };
-            // Never wait for room: a fill that does not fit the queue is
-            // dropped so the read is not delayed by disk writes.
-            if writes.try_send(job).is_err() {
+            // Waits for room rather than drop the fill: other readers of the
+            // block already have its bytes, and a read larger than the queue
+            // is paced by the disk writes instead of leaving blocks uncached.
+            // The send fails only once the cache is dropped.
+            if writes.send(job).await.is_err() {
                 add(&core.counters.dropped_fills, 1);
             }
             out.push((j, block));
@@ -2193,15 +2237,6 @@ async fn run_budget(core: Weak<Core>) {
     }
 }
 
-/// Reads larger than this many bytes are scans, for `tuning` and a budget
-/// of `budget_bytes`.
-fn scan_threshold(tuning: &Tuning, budget_bytes: u64) -> u64 {
-    tuning
-        .scan_bytes
-        .unwrap_or(budget_bytes / SCAN_SHARE)
-        .min(MAX_MATERIALIZED_BYTES)
-}
-
 /// `payloads`, uploaded in order, cut into blocks of `block_bytes` aligned
 /// to the object's start, as a read keys them. Copies only the blocks that
 /// span payload chunks.
@@ -2240,7 +2275,7 @@ struct AdmitUpload {
     ticket: Arc<Ticket>,
     meta: Arc<StoredMeta>,
     payloads: Vec<PutPayload>,
-    permits: OwnedSemaphorePermit,
+    permits: Arc<Semaphore>,
     _pending: Pending,
 }
 
@@ -2254,7 +2289,7 @@ impl AdmitUpload {
             ticket,
             meta,
             payloads,
-            mut permits,
+            permits,
             _pending,
         } = self;
         let b = core.tuning.block_bytes;
@@ -2273,6 +2308,12 @@ impl AdmitUpload {
                 continue;
             };
             slot.ready(block.clone());
+            // Back-pressure per block: waits for an earlier block to be
+            // written rather than drop this one.
+            let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+                add(&core.counters.dropped_fills, 1);
+                continue;
+            };
             let job = WriteJob {
                 key: key.clone(),
                 bytes: block.clone(),
@@ -2281,7 +2322,7 @@ impl AdmitUpload {
                 cause: WriteCause::Upload,
                 _slot: slot,
                 _pending: Pending::new(&core),
-                _permit: permits.split(1),
+                _permit: Some(permit),
             };
             // The lane holds as many jobs as there are permits, so it is never
             // full; it fails only once the cache is dropped.

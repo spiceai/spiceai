@@ -240,7 +240,6 @@ Never cached, passed to the store unchanged:
 | Lookup-index runs (`_lookup_index/**/*.run`) | They are written with an unconditional `put` under a name that is not derived from their bytes, so the same path can hold other bytes later. |
 | Puts, multipart uploads, lists, copies, renames, deletes | Writes go to the store. The wrapper only updates its own state (see [The write path](#the-write-path-and-deletes)). |
 | Empty ranges, invalid ranges, `get_ranges` with no ranges | The store returns its own result or error. |
-| Scans: one read of more than `min(budget / 8, 64 MiB)` | Streamed from the store, never held in memory, never admitted. |
 | Any location that is not `s3://` | No cache is opened: a local directory is already local disk. |
 
 ## The read path
@@ -311,27 +310,36 @@ exactly as without the cache.
 ### Entry writes off the query path
 
 A fetched block is handed to waiters and queued for writing; the read returns
-without waiting. Writes have one queue of 64, and four run at once. A full
-queue drops the fill and counts it. Hashing, encoding and CRC computation run on blocking
+without waiting for the write. Writes have one queue of 64, and four run at
+once. When the queue is full, the read that fetched the block waits for room
+rather than drop the fill, so a read larger than the queue is paced by the
+disk instead of being left partly uncached. Hashing, encoding and CRC computation run on blocking
 threads with the file I/O. A block stays in the in-flight map, with its bytes,
 until its write finishes, so a read in between gets the bytes from memory
 without a second fetch.
 
-### Scans and compaction reads
+### Large reads and compaction reads
 
-A read larger than `min(budget / 8, 64 MiB)` is a scan: the wrapper passes it
-to the store as is (`Pass::Scan` in `crates/object-store-cache/src/store.rs`).
-Its bytes stream through, nothing is held or admitted, and the sketch does not
-count it. On the harness, a full scan at a 512 MiB budget raised the next hot
-phase's P99 by 11.9 ms over an idle control when admitted, and by 2.75 ms when
-bypassed (noise floor 4.52 ms). The 64 MiB cap bounds a single read's memory
-for any budget.
+A read of any size is served through the cache one window at a time: the
+window is `gets_in_flight × max_get_bytes` (128 MiB by default), aligned to
+blocks. `get_opts` reads the first window before it returns and each later
+window only when the caller polls for it, so a slow caller stops the fetches
+and a dropped stream fetches nothing more. Each window is checked against the
+path's change generation and pinned to the object's e-tag or version (sent as
+`If-Match` or a version); if the object changed, the stream ends with an error
+instead of mixing bytes of two versions. `get_ranges` serves its ranges four at
+a time under the same checks. Every fetched block is admitted, whatever the
+size of the read.
+
+An earlier harness run measured what admitting a full scan costs the next hot
+phase at a 512 MiB budget: its P99 rose by 11.9 ms over an idle control when
+admitted, and by 2.75 ms when bypassed (noise floor 4.52 ms). That cost has not
+been measured again with streaming admission.
 
 The wrapper has one read class. Compaction reads data files through the same
-wrapped store as queries, so on the writer it is served the same way: a read
-over the scan threshold streams from the store and admits nothing, and a
-smaller read is served from resident blocks, fills the cache and counts in the
-sketch like a query's read.
+wrapped store as queries, so on the writer it is served the same way: from
+resident blocks, filling the cache and counting in the sketch like a query's
+read.
 
 ## The write path and deletes
 
@@ -359,16 +367,16 @@ the wrapper's remembered size for the paths it changes.
 ### Write-through caching (cache on write)
 
 The store write completes first; only then are the bytes admitted. A put or
-multipart upload of a data file no larger than the scan threshold keeps its
+multipart upload of a data file of any size keeps its
 payload until the store's call returns. On success the wrapper admits it
 through the same hold that evicted the path (`Hold::convert_for_upload`),
 only if no other change of the path started or ended meanwhile and, for a
 multipart upload, every part resolved successfully. A failed put
 (`PutMode::Create`, `Update`), a failed or dropped part, an abort, or an
 overlapping delete, rename or copy admits nothing. The blocks are cut on a
-blocking thread and queued to the writer on their own lane; permits sized to
-two objects at the scan threshold bound the memory held, and blocks that do
-not fit are counted as dropped fills.
+blocking thread and queued to the writer on their own lane; each block takes
+one of 64 permits before it is queued and waits for one rather than being
+dropped, so the queue holds at most 64 blocks.
 
 The upload reports a size, an e-tag and a version, but no modification time,
 so a HEAD of an uploaded object asks the store once; when the answer matches
@@ -961,7 +969,7 @@ rather than a `cayenne_` one. That scope is part of the same review.
   read of each block, after it starts on an empty disk or for a file it did
   not write, goes to the store.
 - **Compaction reads fill the writer's cache.** Compaction reads data files
-  through the same store as queries, so its reads below the scan threshold
+  through the same store as queries, so its reads
   are admitted and counted like a query's, and its inputs, once retired, hold
   budget until their retention passes. The trade-off keeps one data store and
   one read path per dataset.
@@ -1038,7 +1046,8 @@ Each invariant names what keeps it.
 9. **Two caches never share a directory.** An exclusive lock, held until the
     last task that can touch the files is gone.
 10. **No HEAD, conditional read, or non-allowlisted path is served from the
-    cache**, and no scan is admitted or held in memory beyond 64 MiB.
+    cache**, and no read holds more than one window in memory or hands out
+    bytes of two versions of an object.
 11. **An index or tombstone file never outlives its slab**, and slab numbers
     are never reused.
 12. **A crash at any point costs only refetches.**

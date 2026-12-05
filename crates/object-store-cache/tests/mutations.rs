@@ -39,13 +39,8 @@ use crate::support::{FaultStore, poll_until, reclaim_one};
 
 const NS: &str = "s3://bucket/";
 
-/// Whole-object reads of a few blocks would be scans under the default rule
-/// (an eighth of a 1 GiB budget is far above them, but keep it explicit).
 fn tuning() -> Tuning {
-    Tuning {
-        scan_bytes: Some(u64::MAX),
-        ..Tuning::default()
-    }
+    Tuning::default()
 }
 
 /// Opens a cache in `dir`. A cache dropped just before releases the

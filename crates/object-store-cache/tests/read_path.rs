@@ -77,6 +77,9 @@ pub(crate) struct TestStore {
     pub(crate) get_started: Notify,
     pub(crate) fail_deletes: AtomicBool,
     pub(crate) delete_hook: Mutex<Option<DeleteHook>>,
+    /// `(n, path, bytes)`: the `n`th GET (counting every GET) first replaces
+    /// `path` with `bytes` behind the wrapper's back, then is served.
+    pub(crate) swap_before_get: Mutex<Option<(u64, Path, Bytes)>>,
 }
 
 impl TestStore {
@@ -170,7 +173,20 @@ impl ObjectStore for TestStore {
                 self.stall_point(location).await?;
             }
         } else {
-            self.gets.fetch_add(1, Ordering::SeqCst);
+            let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+            let swap = {
+                let mut swap = self.swap_before_get.lock();
+                if swap.as_ref().is_some_and(|(at, _, _)| *at == n) {
+                    swap.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, path, bytes)) = swap {
+                self.inner
+                    .put(&path, PutPayload::from_bytes(bytes))
+                    .await?;
+            }
             self.stall_point(location).await?;
             let delay = *self.get_delay.lock();
             if !delay.is_zero() {
@@ -924,15 +940,7 @@ async fn deleted_dir_serves_from_store() {
         budget_bytes: 8 * MIB,
         ..config(&dir2)
     };
-    // Reads of 2 and 3 MiB are scans under an 8 MiB budget; the scan rule is
-    // off so they fill the cache (`scan_read_bypasses_admission` tests it).
-    let warm_cache = testing::open_with(
-        warm_config,
-        Tuning {
-            scan_bytes: Some(u64::MAX),
-            ..Tuning::default()
-        },
-    )
+    let warm_cache = testing::open_with(warm_config, Tuning::default())
     .await
     .expect("open");
     let warm_store = warm_cache.wrap(
@@ -1916,9 +1924,6 @@ async fn failed_reclaim_keeps_disk_within_budget() {
         Tuning {
             block_bytes: BLOCK,
             concurrent_writes: 1,
-            // Whole-object reads into a 4 MiB budget are scans; the scan rule
-            // is off so they fill the cache.
-            scan_bytes: Some(u64::MAX),
             ..Tuning::default()
         },
     )
@@ -2106,31 +2111,14 @@ impl ObjectStore for GeneratedStore {
     }
 }
 
-/// The process's peak resident set size so far, in bytes.
-fn peak_rss() -> u64 {
-    // SAFETY: `getrusage` only writes into the zeroed struct it is given.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid pointer to an `rusage`.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
-    let max = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    // Bytes on macOS, KiB on Linux.
-    if cfg!(target_os = "macos") {
-        max
-    } else {
-        max * 1024
-    }
-}
-
+/// A read of an object far larger than 64 MiB (and than an eighth of the
+/// budget) streams through the cache: when the caller holds its first chunk
+/// the store has produced at most one window, a paused caller stops further
+/// fetches, every block is admitted, and a second read is served from the
+/// cache with no store read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scan_read_streams_from_the_store() {
-    // A whole-object read that is a scan: a 256 MiB object under a 32 MiB
-    // budget (more than
-    // an eighth of the budget), and a 200 MiB object under a 2 GiB budget
-    // (less than an eighth, but over the fixed 64 MiB the cache ever holds in
-    // memory for one read). The wrapper must return the store's stream, not
-    // read the object first: when the caller holds the first chunk, the store
-    // has produced at most one chunk beyond it.
-    for (size, budget) in [(256 * MIB, 32 * MIB), (200 * MIB, 2 << 30)] {
+async fn large_read_streams_through_the_cache_and_is_admitted() {
+    for (size, budget) in [(256 * MIB, 512 * MIB), (200 * MIB, 2 << 30)] {
         let mem = InMemory::new();
         let p = Path::from("t/big.vortex");
         mem.put(&p, PutPayload::from_static(b"x"))
@@ -2155,25 +2143,24 @@ async fn scan_read_streams_from_the_store() {
             Arc::clone(&generated_store) as Arc<dyn ObjectStore>,
             all_paths(),
         );
-        let rss_before = peak_rss();
+        // One window: 16 GETs of 8 MiB.
+        let window = 128 * MIB;
         let result = cached.get(&p).await.expect("get");
-        let at_return = pulled.load(Ordering::SeqCst);
         assert_eq!(result.meta.size, size);
         assert_eq!(result.range, 0..size);
         let mut stream = result.into_stream();
         let first = stream.next().await.expect("a chunk").expect("chunk");
         let at_first = pulled.load(Ordering::SeqCst);
-        let rss_first = peak_rss();
-        eprintln!(
-            "first chunk; peak RSS {rss_before} -> {rss_first} (+{} bytes)",
-            rss_first.saturating_sub(rss_before)
-        );
         assert!(
-            at_first <= 2 * GEN_CHUNK,
-            "{size}: the store produced {at_first} bytes ({at_return} before the wrapper returned) before the caller got its first chunk of {} bytes",
-            first.len()
+            at_first <= window,
+            "{size}: the store produced {at_first} bytes before the caller got its first chunk"
         );
-        // The rest, checked chunk by chunk without holding the object.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            at_first,
+            "{size}: a paused caller fetches nothing more"
+        );
         let mut at = first.len() as u64;
         assert_same(&first, &generated(0..at), "first chunk");
         while let Some(chunk) = stream.next().await {
@@ -2183,15 +2170,25 @@ async fn scan_read_streams_from_the_store() {
             at = end;
         }
         assert_eq!(at, size, "{size}");
-        let rss_after = peak_rss();
-        eprintln!(
-            "produced {at_return} bytes before the wrapper returned, {at_first} before the first chunk; peak RSS {rss_before} -> {rss_after} (+{} bytes)",
-            rss_after.saturating_sub(rss_before)
-        );
         cache.wait_idle().await;
         let stats = cache.stats();
-        assert_eq!((stats.entries, stats.fill_bytes), (0, 0), "{stats:?}");
-        assert_eq!(stats.admission_bypass_reads, 1, "{stats:?}");
+        assert_eq!(stats.entries, size / MIB, "{size}: every block admitted: {stats:?}");
+
+        let before = pulled.load(Ordering::SeqCst);
+        let mut stream = cached.get(&p).await.expect("get again").into_stream();
+        let mut at = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.expect("chunk");
+            let end = at + chunk.len() as u64;
+            assert_same(&chunk, &generated(at..end), &format!("again {at}..{end}"));
+            at = end;
+        }
+        assert_eq!(at, size);
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            before,
+            "{size}: the second read is served from the cache"
+        );
     }
 }
 

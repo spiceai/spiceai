@@ -70,10 +70,16 @@ limitations under the License.
 //! which returns bytes only, needs only the size. A modification time is
 //! never made up.
 //!
-//! A read of more than an eighth of the cache's budget, or of more than
-//! 64 MiB whatever the budget, is a scan: it is passed to the wrapped store
-//! as is, so its bytes stream from the store without being held in memory,
-//! and it admits nothing.
+//! A `get_opts` read of any size streams: it reads one window of blocks
+//! ([`NodeCache::window_bytes`]) per poll of its payload, from disk or with
+//! ranged GETs, so its memory is bounded whatever its size and a slow
+//! consumer stops further fetches. Every read is pinned to one version of
+//! the object: its GETs ask for the e-tag and version it started on, and
+//! before each window is handed out the read checks that no change of the
+//! path through the wrapper started. A check that fails before any byte was
+//! handed out sends the read to the store; one that fails later ends the
+//! stream with an error, never with bytes of two versions. `get_ranges`
+//! reads its ranges a few at a time.
 
 use std::fmt;
 use std::ops::Range;
@@ -82,7 +88,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::stream::{self, BoxStream};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
@@ -93,7 +99,7 @@ use parking_lot::Mutex;
 
 use crate::block_store::StoredMeta;
 use crate::lru::Lru;
-use crate::node_cache::{Hold, Namespace, NodeCache, ReadCtx, ReadError, Served};
+use crate::node_cache::{Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served};
 
 /// Decides which paths of a wrapped store hold immutable objects the cache
 /// may keep.
@@ -115,6 +121,9 @@ pub(crate) const MAX_SIZES: usize = 65_536;
 
 /// Paths one delete evicts at once: one durable removal per batch.
 const DELETE_BATCH: usize = 1024;
+
+/// Ranges of one `get_ranges` call read at once.
+const RANGES_IN_FLIGHT: usize = 4;
 
 /// What is known of an object: its size, and its full metadata when a HEAD,
 /// a listing, a GET or its resident blocks reported it.
@@ -184,15 +193,6 @@ pub(crate) struct CachedObjectStore {
     cacheable: Cacheable,
 }
 
-/// Why a read is passed to the store untouched.
-#[derive(Debug, Clone, Copy)]
-enum Pass {
-    /// Not served through the cache ([`crate::NodeCacheStats::bypass_reads`]).
-    Bypass,
-    /// A scan ([`crate::NodeCacheStats::admission_bypass_reads`]).
-    Scan,
-}
-
 /// An object's metadata for a read, as far as it is known without asking
 /// the store.
 enum MetaFor {
@@ -230,12 +230,6 @@ impl CachedObjectStore {
     /// the cache is on for.
     fn serves(&self, location: &Path) -> bool {
         !self.ns.is_disabled() && (self.cacheable)(location)
-    }
-
-    /// True for a read of `requested` bytes that is passed to the store as
-    /// a scan.
-    fn is_scan(&self, requested: u64) -> bool {
-        requested > self.cache.scan_threshold()
     }
 
     fn forget(&self, location: &Path) {
@@ -289,7 +283,7 @@ impl CachedObjectStore {
     /// A HEAD of the object, remembered.
     async fn head(&self, location: &Path) -> Result<ObjectMeta> {
         let meta = self
-            .head_opts(location, GetOptions::new().with_head(true), None)
+            .head_opts(location, GetOptions::new().with_head(true), false)
             .await?
             .meta;
         self.ns.sizes.lock().insert_meta(meta.clone());
@@ -299,12 +293,12 @@ impl CachedObjectStore {
     /// A HEAD request: answered from the upload that admitted the object
     /// when the store already confirmed what it reported, otherwise passed
     /// to the store, whose answer is kept for the upload when it matches.
-    /// A HEAD passed to the store is counted as `why`, if any.
+    /// A HEAD passed to the store is counted as a bypass when `count`.
     async fn head_opts(
         &self,
         location: &Path,
         options: GetOptions,
-        why: Option<Pass>,
+        count: bool,
     ) -> Result<GetResult> {
         let plain = is_plain(&options) && self.serves(location);
         if plain && let Some((meta, attributes)) = self.ns.local_head(location) {
@@ -315,8 +309,8 @@ impl CachedObjectStore {
                 attributes,
             });
         }
-        if let Some(why) = why {
-            self.count(why);
+        if count {
+            self.cache.count_bypass();
         }
         if !plain {
             return self.inner.get_opts(location, options).await;
@@ -338,49 +332,50 @@ impl CachedObjectStore {
 
     async fn get_opts_inner(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         if options.head {
-            return self.head_opts(location, options, Some(Pass::Bypass)).await;
+            return self.head_opts(location, options, true).await;
         }
         if is_conditional(&options) || !self.serves(location) {
-            return self.pass(Pass::Bypass, location, options).await;
+            return self.pass(location, options).await;
         }
-        // An upload of the path admitted or started during the read means the
-        // bytes and the metadata may be of different versions.
+        // An upload of the path admitted during the read means the bytes and
+        // the metadata may be of different versions.
         let upload = self.ns.upload_id(location);
+        // Taken before the first lookup: a change of the path through the
+        // wrapper that starts after it fails every later check.
+        let stamp = self.cache.stamp(&self.ns, location);
         // Without the object's size no block can be found: the store serves
         // the read, or returns its own error.
         let Ok(known) = self.meta(location).await else {
-            return self.pass(Pass::Bypass, location, options).await;
+            return self.pass(location, options).await;
         };
-        let size = match &known {
-            MetaFor::Full(meta) => meta.size,
-            MetaFor::Size(size) => *size,
+        let (size, pin) = match &known {
+            MetaFor::Full(meta) => (meta.size, Pin::of(meta)),
+            MetaFor::Size(size) => (*size, Pin::default()),
         };
         let range = match &options.range {
             None => 0..size,
             Some(r) => match r.as_range(size) {
                 Ok(r) => r,
-                Err(_) => return self.pass(Pass::Bypass, location, options).await,
+                Err(_) => return self.pass(location, options).await,
             },
         };
         if range.is_empty() {
-            return self.pass(Pass::Bypass, location, options).await;
+            return self.pass(location, options).await;
         }
-        if self.is_scan(range.end - range.start) {
-            return self.pass(Pass::Scan, location, options).await;
-        }
+        let first = window_end(range.start, range.end, self.cache.window_bytes(), self.cache.block_bytes());
         let Served {
             parts,
             fetched_meta,
         } = match self
             .cache
-            .read(&self.ctx(location, size), range.clone())
+            .read(&self.ctx(location, size, &pin), range.start..first, &stamp)
             .await
         {
             Ok(served) => served,
             Err(ReadError::Store(e)) => return Err(e),
-            Err(ReadError::SizeChanged) => {
+            Err(ReadError::SizeChanged | ReadError::Changed) => {
                 self.forget(location);
-                return self.pass(Pass::Bypass, location, options).await;
+                return self.pass(location, options).await;
             }
         };
         let meta = match known {
@@ -403,15 +398,32 @@ impl CachedObjectStore {
                 }
             }
         };
+        // Nothing has been handed out yet: any sign of another version sends
+        // the whole read to the store.
         if meta.size != size {
             self.forget(location);
-            return self.pass(Pass::Bypass, location, options).await;
+            return self.pass(location, options).await;
         }
-        if self.ns.upload_id(location) != upload {
-            return self.pass(Pass::Bypass, location, options).await;
+        if self.ns.upload_id(location) != upload || !self.cache.is_current(&stamp) {
+            return self.pass(location, options).await;
         }
+        let rest = Remaining {
+            cache: Arc::clone(&self.cache),
+            ns: Arc::clone(&self.ns),
+            inner: Arc::clone(&self.inner),
+            path: location.clone(),
+            size,
+            pin: Pin::of(&meta),
+            stamp,
+            next: first,
+            end: range.end,
+        };
         Ok(GetResult {
-            payload: GetResultPayload::Stream(stream::iter(parts.into_iter().map(Ok)).boxed()),
+            payload: GetResultPayload::Stream(
+                stream::iter(parts.into_iter().map(Ok))
+                    .chain(rest.into_stream())
+                    .boxed(),
+            ),
             meta,
             range,
             attributes: Attributes::default(),
@@ -422,74 +434,66 @@ impl CachedObjectStore {
         // An empty list goes to the store too: whether it is an error (a
         // missing object, an unreachable store) is the store's answer.
         if ranges.is_empty() || !self.serves(location) {
-            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+            return self.pass_ranges(location, ranges).await;
         }
+        let stamp = self.cache.stamp(&self.ns, location);
         let Ok(size) = self.size(location).await else {
-            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+            return self.pass_ranges(location, ranges).await;
         };
         // A range that ends past the object goes to the store unchanged: some
         // stores return what there is, others an error.
         if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
-            return self.pass_ranges(Pass::Bypass, location, ranges).await;
+            return self.pass_ranges(location, ranges).await;
         }
-        let requested = ranges
-            .iter()
-            .map(|r| r.end - r.start)
-            .fold(0u64, u64::saturating_add);
-        if self.is_scan(requested) {
-            return self.pass_ranges(Pass::Scan, location, ranges).await;
-        }
-        let ctx = self.ctx(location, size);
-        let reads = ranges.iter().map(|r| {
-            let ctx = &ctx;
-            async move {
-                self.cache
-                    .read(ctx, r.clone())
-                    .await
-                    .map(|served| concat(served.parts))
+        let pin = match self.ns.sizes.lock().get(location) {
+            Some(Known {
+                meta: Some(meta), ..
+            }) if meta.size == size => Pin::of(&meta),
+            _ => Pin::default(),
+        };
+        let ctx = self.ctx(location, size, &pin);
+        let read: Result<Vec<Served>, ReadError> = stream::iter(ranges.iter().cloned())
+            .map(|r| self.cache.read(&ctx, r, &stamp))
+            .buffered(RANGES_IN_FLIGHT)
+            .try_collect()
+            .await;
+        match read {
+            // Ranges fetched by separate GETs agree on one version, and no
+            // change of the path started meanwhile.
+            Ok(served)
+                if self.cache.is_current(&stamp) && one_version(&served) =>
+            {
+                Ok(served.into_iter().map(|s| concat(s.parts)).collect())
             }
-        });
-        match futures::future::try_join_all(reads).await {
-            Ok(out) => Ok(out),
+            Ok(_) => self.pass_ranges(location, ranges).await,
             Err(ReadError::Store(e)) => Err(e),
-            Err(ReadError::SizeChanged) => {
+            Err(ReadError::SizeChanged | ReadError::Changed) => {
                 self.forget(location);
-                self.pass_ranges(Pass::Bypass, location, ranges).await
+                self.pass_ranges(location, ranges).await
             }
-        }
-    }
-
-    fn count(&self, why: Pass) {
-        match why {
-            Pass::Bypass => self.cache.count_bypass(),
-            Pass::Scan => self.cache.count_scan(),
         }
     }
 
     /// Passes a read to the store, its bytes streamed from the store and
-    /// none admitted, counted as `why`.
-    async fn pass(&self, why: Pass, location: &Path, options: GetOptions) -> Result<GetResult> {
-        self.count(why);
+    /// none admitted, counted as a bypass.
+    async fn pass(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.cache.count_bypass();
         self.inner.get_opts(location, options).await
     }
 
     /// [`CachedObjectStore::pass`] for `get_ranges`.
-    async fn pass_ranges(
-        &self,
-        why: Pass,
-        location: &Path,
-        ranges: &[Range<u64>],
-    ) -> Result<Vec<Bytes>> {
-        self.count(why);
+    async fn pass_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        self.cache.count_bypass();
         self.inner.get_ranges(location, ranges).await
     }
 
-    fn ctx<'a>(&'a self, location: &'a Path, size: u64) -> ReadCtx<'a> {
+    fn ctx<'a>(&'a self, location: &'a Path, size: u64, pin: &'a Pin) -> ReadCtx<'a> {
         ReadCtx {
             ns: &self.ns,
             path: location,
             size,
             inner: &self.inner,
+            pin,
         }
     }
 
@@ -553,6 +557,90 @@ fn is_conditional(options: &GetOptions) -> bool {
         || options.version.is_some()
 }
 
+/// The end of the window of a read at `start`: at most `window` bytes on,
+/// on a block boundary unless that is `end`, and past `start`.
+fn window_end(start: u64, end: u64, window: u64, block: u64) -> u64 {
+    let to = start.saturating_add(window);
+    let aligned = to - to % block;
+    if aligned > start { aligned.min(end) } else { to.min(end) }
+}
+
+/// True when every GET the reads made reported the same e-tag.
+fn one_version(served: &[Served]) -> bool {
+    let mut tags = served
+        .iter()
+        .filter_map(|s| s.fetched_meta.as_ref().map(|m| m.e_tag.as_deref()));
+    tags.next()
+        .is_none_or(|first| tags.all(|t| t == first))
+}
+
+/// The windows of a streamed read after its first: each is read when the
+/// payload is polled for it, under the read's stamp and pin.
+struct Remaining {
+    cache: Arc<NodeCache>,
+    ns: Arc<Namespace>,
+    inner: Arc<dyn ObjectStore>,
+    path: Path,
+    size: u64,
+    pin: Pin,
+    stamp: ReadStamp,
+    next: u64,
+    end: u64,
+}
+
+impl Remaining {
+    fn into_stream(self) -> BoxStream<'static, Result<Bytes>> {
+        stream::unfold(self, |mut st| async move {
+            if st.next >= st.end {
+                return None;
+            }
+            let to = window_end(st.next, st.end, st.cache.window_bytes(), st.cache.block_bytes());
+            let ctx = ReadCtx {
+                ns: &st.ns,
+                path: &st.path,
+                size: st.size,
+                inner: &st.inner,
+                pin: &st.pin,
+            };
+            let read = st.cache.read(&ctx, st.next..to, &st.stamp).await;
+            let read = match read {
+                Ok(_) if !st.cache.is_current(&st.stamp) => Err(ReadError::Changed),
+                other => other,
+            };
+            match read {
+                Ok(served) => {
+                    st.next = to;
+                    Some((Ok(served.parts), st))
+                }
+                Err(e) => {
+                    // Bytes were handed out already: the stream ends here.
+                    st.next = st.end;
+                    let e = match e {
+                        ReadError::Store(e) => e,
+                        ReadError::SizeChanged | ReadError::Changed => changed_error(&st.path),
+                    };
+                    Some((Err(e), st))
+                }
+            }
+        })
+        .map_ok(|parts| stream::iter(parts.into_iter().map(Ok)))
+        .try_flatten()
+        .boxed()
+    }
+}
+
+/// The error a streamed read ends with when its object changed after part
+/// of it was handed out.
+fn changed_error(path: &Path) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "NodeCache",
+        source: format!(
+            "'{path}' changed while it was read, so the read stopped rather than return bytes of two versions"
+        )
+        .into(),
+    }
+}
+
 fn concat(parts: Vec<Bytes>) -> Bytes {
     if parts.len() == 1 {
         return parts.into_iter().next().unwrap_or_default();
@@ -583,7 +671,7 @@ impl fmt::Debug for CachedObjectStore {
 #[derive(Debug, Default)]
 struct UploadParts {
     /// The parts' payloads in upload order (refcounted, not copied); `None`
-    /// once the upload is past the scan threshold or a part failed.
+    /// once a part failed.
     payloads: Option<Vec<PutPayload>>,
     /// Bytes of every part started.
     size: u64,
@@ -649,11 +737,6 @@ impl MultipartUpload for HeldUpload {
             let mut parts = self.parts.lock();
             parts.started += 1;
             parts.size = parts.size.saturating_add(data.content_length() as u64);
-            if parts.size > self.cache.scan_threshold() {
-                // Reads of an object this large are mostly scans, which bypass
-                // the cache.
-                parts.payloads = None;
-            }
             if let Some(payloads) = &mut parts.payloads {
                 payloads.push(data.clone());
             }
@@ -712,7 +795,8 @@ impl ObjectStore for CachedObjectStore {
         }
         let hold = self.hold(&[location]).await;
         let size = payload.content_length() as u64;
-        let kept = (size > 0 && !self.is_scan(size)).then(|| payload.clone());
+        // A refcounted clone of the caller's payload, not a copy.
+        let kept = (size > 0).then(|| payload.clone());
         let put = self.inner.put_opts(location, payload, opts).await;
         if let Ok(result) = &put {
             self.cache.admit_upload(

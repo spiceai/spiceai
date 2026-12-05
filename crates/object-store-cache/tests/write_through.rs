@@ -216,17 +216,10 @@ impl ObjectStore for UploadStore {
     }
 }
 
-/// A cache whose reads of more than `scan_bytes` are scans.
-async fn open(dir: &std::path::Path, scan_bytes: u64) -> Arc<NodeCache> {
-    testing::open_with(
-        config(dir),
-        Tuning {
-            scan_bytes: Some(scan_bytes),
-            ..Tuning::default()
-        },
-    )
-    .await
-    .expect("open cache")
+async fn open(dir: &std::path::Path) -> Arc<NodeCache> {
+    testing::open_with(config(dir), Tuning::default())
+        .await
+        .expect("open cache")
 }
 
 fn wrap(cache: &Arc<NodeCache>, store: &Arc<UploadStore>) -> Arc<dyn ObjectStore> {
@@ -281,7 +274,7 @@ fn is_not_found(e: &object_store::Error) -> bool {
 async fn put_is_served_without_a_get() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/put.vortex");
     let bytes = data(1, 2 * MIB + 117);
@@ -320,7 +313,7 @@ async fn put_is_served_without_a_get() {
 async fn multipart_is_served_without_a_get() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/multipart.vortex");
     let all = upload(
@@ -349,7 +342,7 @@ async fn multipart_is_served_without_a_get() {
 async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let single = Path::from("t/single.vortex");
     let multi = Path::from("t/multi.vortex");
@@ -394,7 +387,7 @@ async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
 async fn head_is_never_answered_from_unfenced_metadata() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/listed.vortex");
     let bytes = data(5, MIB + 3);
@@ -421,7 +414,7 @@ async fn head_is_never_answered_from_unfenced_metadata() {
 async fn head_with_a_precondition_or_range_asks_the_store() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/cond.vortex");
     cached
@@ -474,7 +467,7 @@ async fn failed_part_admits_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     *store.fail_part.lock() = Some(1);
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/failed-part.vortex");
     let mut up = cached.put_multipart(&p).await.expect("multipart");
@@ -517,7 +510,7 @@ async fn dropped_part_future_admits_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     *store.stall_part.lock() = Some(1);
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/dropped-part.vortex");
     let first = data(10, MIB + 5);
@@ -546,7 +539,7 @@ async fn dropped_part_future_admits_nothing() {
 async fn aborted_upload_admits_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/aborted.vortex");
     let mut up = cached.put_multipart(&p).await.expect("multipart");
@@ -575,7 +568,7 @@ async fn aborted_upload_admits_nothing() {
 async fn refused_create_and_update_admit_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/existing.vortex");
     let old = data(14, MIB + 1);
@@ -644,7 +637,7 @@ async fn refused_create_and_update_admit_nothing() {
 async fn change_after_an_upload_serves_nothing_stale() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let (a, b, c) = (
         Path::from("t/a.vortex"),
@@ -702,7 +695,7 @@ async fn change_after_an_upload_serves_nothing_stale() {
 async fn not_found_from_the_store_forgets_the_object() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
 
     // Read through: block 0 resident.
@@ -761,7 +754,7 @@ async fn not_found_from_the_store_forgets_the_object() {
 async fn change_during_an_upload_admits_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
 
     let multi = Path::from("t/raced-multi.vortex");
@@ -806,38 +799,40 @@ async fn change_during_an_upload_admits_nothing() {
     }
 }
 
-/// Objects past the scan threshold, put whole or grown past it by a
-/// multipart upload, admit no bytes.
+/// Objects far larger than 64 MiB, put whole or uploaded in parts, are
+/// admitted whole and served without a GET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn objects_past_the_scan_threshold_admit_no_bytes() {
+async fn large_puts_and_multipart_uploads_are_admitted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let single = Path::from("t/large.vortex");
     let multi = Path::from("t/large-multi.vortex");
-    let bytes = data(22, MIB + 1);
+    let bytes = data(22, 80 * MIB + 1);
     cached
         .put(&single, PutPayload::from_bytes(bytes.clone()))
         .await
         .expect("put");
-    let all = upload(&cached, &multi, &[data(23, 3 * MIB / 4), data(24, MIB / 2)]).await;
+    let parts = [data(23, 30 * MIB + 7), data(24, 30 * MIB), data(27, 30 * MIB - 3)];
+    let all = upload(&cached, &multi, &parts).await;
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(
-        (stats.written_through_bytes, stats.entries),
-        (0, 0),
+        stats.written_through_bytes,
+        (bytes.len() + all.len()) as u64,
         "{stats:?}"
     );
-
-    // Ranges within the threshold go through the cache, so each fetches.
-    let got = cached.get_range(&single, 0..97).await.expect("range");
-    assert_same(&got, &slice(&bytes, 0..97), "single");
-    assert_eq!(gets(&store), 1);
-    let r = 3 * MIB / 4 - 11..3 * MIB / 4 + 13;
+    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    // 80 MiB + 1 byte is 81 blocks; the parts, 90 MiB + 4 bytes, are 91.
+    assert_eq!(stats.entries, 81 + 91, "{stats:?}");
+    for (p, want) in [(&single, &bytes), (&multi, &all)] {
+        assert_same(&get_all(&cached, p).await, want, "whole object");
+    }
+    let r = 30 * MIB - 11..30 * MIB + 13;
     let got = cached.get_range(&multi, r.clone()).await.expect("range");
-    assert_same(&got, &slice(&all, r), "multipart");
-    assert_eq!(gets(&store), 2);
+    assert_same(&got, &slice(&all, r), "across a part boundary");
+    assert_eq!(gets(&store), 0, "served from the cache");
 }
 
 /// An overwrite with other bytes of the same size is served the new bytes.
@@ -845,7 +840,7 @@ async fn objects_past_the_scan_threshold_admit_no_bytes() {
 async fn same_size_overwrite_serves_the_new_bytes() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/overwrite.vortex");
     let (old, new) = (data(25, MIB + 23), data(26, MIB + 23));
@@ -866,14 +861,13 @@ async fn same_size_overwrite_serves_the_new_bytes() {
     assert_eq!(cache.stats().entries, 2, "only the new object's blocks");
 }
 
-/// Two uploads of the largest admitted size at once are admitted whole: the
-/// upload lane holds both. Past that, every uploaded block is either written
-/// or counted as dropped.
+/// Many uploads at once, together far more blocks than the upload lane
+/// holds, are all admitted: each block waits for room rather than drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_largest_uploads_are_admitted_or_counted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let put = |i: u64| {
         let cached = Arc::clone(&cached);
@@ -893,14 +887,26 @@ async fn concurrent_largest_uploads_are_admitted_or_counted() {
     assert_eq!(stats.written_through_bytes, 16 * MIB, "{stats:?}");
     assert_eq!(stats.dropped_fills, 0, "{stats:?}");
 
-    futures::future::join_all((2..6).map(put)).await;
+    futures::future::join_all((2..22).map(put)).await;
     cache.wait_idle().await;
     let stats = cache.stats();
-    assert_eq!(
-        stats.written_through_bytes + stats.dropped_fills * MIB,
-        48 * MIB,
-        "{stats:?}"
-    );
+    assert_eq!(stats.written_through_bytes, 22 * 8 * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+}
+
+/// Every version the concurrent test writes to path `c-{index}`, as
+/// `(seed, len)`.
+fn versions(index: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..8_u64).flat_map(move |t| {
+        (0..12_u64)
+            .filter(move |round| (t + round) % 5 == index)
+            .map(move |round| {
+                (
+                    t * 1000 + round,
+                    MIB / 2 + (t * 7919 + round * 104_729) % (3 * MIB),
+                )
+            })
+    })
 }
 
 /// Puts, reads and HEADs of the same objects from many tasks at once all
@@ -909,7 +915,7 @@ async fn concurrent_largest_uploads_are_admitted_or_counted() {
 async fn concurrent_puts_reads_and_heads_stay_correct() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path(), 8 * MIB).await;
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let tasks = (0..8_u64).map(|t| {
         let cached = Arc::clone(&cached);
@@ -928,6 +934,11 @@ async fn concurrent_puts_reads_and_heads_stay_correct() {
                 let size = got.meta.size;
                 let read = got.bytes().await.expect("bytes");
                 assert_eq!(read.len() as u64, size, "{p}");
+                assert!(
+                    versions((t + round) % 5)
+                        .any(|(seed, len)| len == size && data(seed, len) == read),
+                    "{p}: the read is not one whole version written"
+                );
                 let head = cached.head(&p).await.expect("head");
                 assert!(head.size > 0, "{p}");
                 let r = cached.get_range(&p, 0..64).await.expect("range");

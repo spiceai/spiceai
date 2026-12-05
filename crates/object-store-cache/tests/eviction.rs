@@ -88,15 +88,9 @@ impl VolumeSpace for CappedVolume {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Plenty of room on the volume. The tests here read whole objects into
-/// budgets of a few blocks, which the scan rule (tested by
-/// `read_path::scan_read_bypasses_admission`) would leave uncached, so it is
-/// off.
+/// The default settings; the volume's room comes from the config.
 fn roomy() -> Tuning {
-    Tuning {
-        scan_bytes: Some(u64::MAX),
-        ..Tuning::default()
-    }
+    Tuning::default()
 }
 
 /// One entry write at a time, so a read's blocks land in the slab in order.
