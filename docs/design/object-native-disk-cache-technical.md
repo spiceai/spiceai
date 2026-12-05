@@ -573,8 +573,9 @@ The budget is continuous (`watermarks` in
 - `high = min(budget, cache bytes on disk + volume free bytes − reserve)`
 - `low = 90 % × high`; while the volume's free space is below the reserve,
   `low` is the smaller of that and `cache bytes on disk + volume free bytes −
-  reserve − 5 % of the volume`, so a cache that other writers pushed under the
-  reserve gives back 5 % of the volume more.
+  reserve − min(5 % of the volume, 10 % of high)`, so a cache that other
+  writers pushed under the reserve gives back that much more, never most of
+  a small cache on a large volume.
 
 "Bytes on disk" counts whole slab files: headers, padding and removed entries
 not yet reclaimed. The volume is read again every second, by a background task
@@ -717,11 +718,16 @@ runtime:
     location: s3://my-bucket/spice
   params:
     cayenne_vnext: enabled
-    cayenne_disk_cache_mb: "200000"   # unset: an eighth of memory; 0: off; N: at most N MiB
+    cayenne_disk_cache_mb: "200000"   # unset: automatic (below); 0: off; N: at most N MiB
     cayenne_disk_cache_path: /mnt/nvme/spice-cache   # unset: <data dir>/cache/objects
 ```
 
-The unit follows `cayenne_segment_cache_mb`. The runtime makes and registers
+The unit follows `cayenne_segment_cache_mb`. Unset, the budget is the whole
+volume less the reserve when `cayenne_disk_cache_path` is set; otherwise half
+the volume, or in a container (`KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
+`/run/.containerenv`, or a cgroup memory limit) an eighth of memory clamped to
+2–16 GiB, because a container sees the node's disk, not its own disk limit.
+A volume whose size cannot be read gets the eighth of memory. The runtime makes and registers
 the decision at startup; the first object-native catalog runs it
 (`disk_cache_decision` and `install_disk_cache` in
 `crates/runtime/src/builder.rs`):
@@ -746,8 +752,8 @@ the decision at startup; the first object-native catalog runs it
    directory; otherwise the cause). A platform without the cache's file APIs
    logs at DEBUG when the size is unset.
 6. Otherwise the cache is installed and one info line states the location,
-   directory, capacity and the budget's basis (an eighth of memory, or set by
-   `cayenne_disk_cache_mb`), and, when the volume's reserve lowers the
+   directory, capacity and the budget's basis (half of its volume, most of
+   its volume, an eighth of memory, or set by `cayenne_disk_cache_mb`), and, when the volume's reserve lowers the
    capacity, the reserve and the free space; a capacity of 0 is reported as
    "has no room", at WARN when `cayenne_disk_cache_mb` is set.
 
@@ -787,7 +793,7 @@ shared-wait timeouts, quarantined slabs and the watermarks; these are not publis
 Log lines (**for review**), each built in a function whose text a unit test
 or snapshot asserts:
 
-- INFO when the first object-native catalog opens the cache: ``The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 8.0 GiB, an eighth of memory. Set `runtime.params.cayenne_disk_cache_mb` to change it. See: <docs>``. With a configured budget, the line ends ``set by `runtime.params.cayenne_disk_cache_mb`. See: <docs>`` without the instruction to change it. When the volume's reserve lowers the capacity: ``The Cayenne disk cache for data in '<location>' is on at '<dir>': 512 MiB of its 64.0 GiB budget (set by `runtime.params.cayenne_disk_cache_mb`), as the cache leaves 15.0 GiB free on its volume (15.5 GiB free now). See: <docs>``. At a capacity of 0, the line begins `The Cayenne disk cache for data in '<location>' has no room` and names the fix.
+- INFO when the first object-native catalog opens the cache: ``The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 1.6 TiB, half of its volume. Set `runtime.params.cayenne_disk_cache_mb` to change the size, or `cayenne_disk_cache_path` to use another disk. See: <docs>``. In a container: ``… up to 8.0 GiB, an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.cayenne_disk_cache_mb` to change it.``; with only the path set: ``… up to 170.0 GiB, most of its volume. Set `runtime.params.cayenne_disk_cache_mb` to limit it.``; with a configured budget, the line ends ``set by `runtime.params.cayenne_disk_cache_mb`. See: <docs>``. When the volume's reserve lowers the capacity: ``The Cayenne disk cache for data in '<location>' is on at '<dir>': 512 MiB of its 64.0 GiB budget (set by `runtime.params.cayenne_disk_cache_mb`), as the cache leaves 15.0 GiB free on its volume (15.5 GiB free now). See: <docs>``. At a capacity of 0, the line begins `The Cayenne disk cache for data in '<location>' has no room` and names the fix.
 - INFO when the first object-native catalog uses a non-`s3://` location with no configured budget: ``The Cayenne disk cache is off: it caches only `s3://` locations, so every read of Cayenne data in '<location>' goes to the object store. See: <docs>``.
 - WARN (INFO when neither setting is given): `The Cayenne disk cache is off: '<dir>' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in '<location>' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: <docs>`, and the same for a network or remote filesystem.
 - WARN when the size is set but the cache cannot apply (no `cayenne_vnext`, a cluster role, no or a non-`s3://` location, a value that is not a number), naming the reason and the fix.

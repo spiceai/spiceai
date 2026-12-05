@@ -81,6 +81,10 @@ impl Reserve {
     }
 }
 
+/// The most a cache pushed below the reserve gives back on top of what it is
+/// over by, in thousandths of its capacity.
+const REFILL_MAX_CAPACITY_PERMILLE: u64 = 100;
+
 fn permille_of(n: u64, permille: u64) -> u64 {
     u64::try_from(u128::from(n) * u128::from(permille) / 1000).unwrap_or(u64::MAX)
 }
@@ -92,8 +96,9 @@ fn permille_of(n: u64, permille: u64) -> u64 {
 /// volume keeps `reserve` free (its own bytes plus the volume's available
 /// bytes, less the reserve) when that is less. `low` is `low_permille` of the
 /// capacity; while the volume's free space is below the reserve (other
-/// writers took it), it is the capacity less the reserve's refill, so the
-/// cache frees the refill on top of what it is over by. Without the volume's
+/// writers took it), it is the capacity less the reserve's refill (at most a
+/// tenth of the capacity), so the cache frees the refill on top of what it is
+/// over by. Without the volume's
 /// space, the budget alone applies.
 pub(crate) fn watermarks(
     budget: u64,
@@ -112,7 +117,8 @@ pub(crate) fn watermarks(
     let room = own.saturating_add(space.available).saturating_sub(reserved);
     let high = budget.min(room);
     let low = if space.available < reserved {
-        let refill = permille_of(space.total, reserve.refill_permille);
+        let refill = permille_of(space.total, reserve.refill_permille)
+            .min(permille_of(high, REFILL_MAX_CAPACITY_PERMILLE));
         room.saturating_sub(refill)
             .min(permille_of(high, low_permille))
     } else {
@@ -129,7 +135,7 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     /// 15 % of the volume, at least 4 GiB and with no maximum, refilled by
-    /// 5 % of the volume.
+    /// 5 % of the volume (at most a tenth of the capacity).
     const RESERVE: Reserve = Reserve {
         permille: 150,
         min_bytes: 4 * GIB,
@@ -137,13 +143,34 @@ mod tests {
         refill_permille: 50,
     };
 
+    /// A small cache on a large volume that other writers pushed below the
+    /// reserve gives back at most a tenth of its capacity on top, not 5 % of
+    /// the volume, which would empty it.
+    #[test]
+    fn refill_is_at_most_a_tenth_of_the_capacity() {
+        let tib = 1024 * GIB;
+        let reserved = RESERVE.bytes(tib);
+        // An 8 GiB cache, full, with the volume 1 GiB below the reserve.
+        let w = watermarks(
+            8 * GIB,
+            900,
+            8 * GIB,
+            Some(Space {
+                total: tib,
+                available: reserved - GIB,
+            }),
+            RESERVE,
+        );
+        assert_eq!(w.high, 7 * GIB);
+        assert_eq!(w.low, 7 * GIB * 9 / 10);
+    }
+
     #[test]
     fn watermarks_keep_the_volume_reserve() {
         let space = |total, available| Some(Space { total, available });
-        // A 1 TiB volume reserves 153.6 GiB and refills 51.2 GiB.
+        // A 1 TiB volume reserves 153.6 GiB.
         let tib = 1024 * GIB;
         let reserved = tib * 15 / 100;
-        let refill = tib * 5 / 100;
         // Plenty of free space: the budget rules, low at 90 % of it.
         assert_eq!(
             watermarks(100 * GIB, 900, 10 * GIB, space(tib, 600 * GIB), RESERVE),
@@ -163,7 +190,8 @@ mod tests {
         // the refill on top.
         let w = watermarks(500 * GIB, 900, 200 * GIB, space(tib, 100 * GIB), RESERVE);
         assert_eq!(w.high, 300 * GIB - reserved);
-        assert_eq!(w.low, 300 * GIB - reserved - refill);
+        // The refill is a tenth of the capacity, not 5 % of the volume.
+        assert_eq!(w.low, w.high * 9 / 10);
         // Reclaiming frees volume space one for one: the watermarks stay put
         // while the free space is below the reserve.
         assert_eq!(
@@ -176,7 +204,7 @@ mod tests {
         assert_eq!(w.low, 5 * GIB * 9 / 10);
         let w = watermarks(8 * GIB, 900, 4 * GIB, space(10 * GIB, 2 * GIB), RESERVE);
         assert_eq!(w.high, 2 * GIB);
-        assert_eq!(w.low, 2 * GIB - 10 * GIB * 5 / 100);
+        assert_eq!(w.low, 2 * GIB * 9 / 10);
         // Free space below the reserve and an empty cache: nothing may be
         // written.
         assert_eq!(

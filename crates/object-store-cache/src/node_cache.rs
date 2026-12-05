@@ -75,7 +75,8 @@ limitations under the License.
 //!   least [`VOLUME_RESERVE_MIN_BYTES`] and, outside a container, at most
 //!   [`VOLUME_RESERVE_MAX_BYTES`]. The low watermark is
 //!   [`LOW_WATERMARK_PERMILLE`] of the budget, or the capacity less
-//!   [`VOLUME_REFILL_PERMILLE`] of the volume when that is less, so a cache
+//!   [`VOLUME_REFILL_PERMILLE`] of the volume (at most a tenth of the
+//!   capacity) when that is less, so a cache
 //!   other writers pushed below the reserve frees that much more. The volume
 //!   is read again every [`BUDGET_CHECK_INTERVAL`], by a background task and
 //!   by entry writes. A write that would cross the high watermark, or a check
