@@ -139,6 +139,33 @@ pub(crate) async fn run_holding_compaction_permit<F: Future>(pass: F) -> F::Outp
         .await
 }
 
+tokio::task_local! {
+    /// Set inside [`run_noting_declines_for_a_writer`] by a protected-snapshot
+    /// subset pass that declined because a writer held `write_lock`
+    /// ([`note_declined_for_a_writer`]). Scoped to one trigger run, so a decline
+    /// by another pass of the same table (the periodic compactor's) is not read
+    /// as this run's.
+    static DECLINED_FOR_A_WRITER: std::cell::Cell<bool>;
+}
+
+/// Run `pass`, returning its output and whether a protected-snapshot subset pass
+/// inside it declined because a writer held `write_lock`.
+pub(crate) async fn run_noting_declines_for_a_writer<F: Future>(pass: F) -> (F::Output, bool) {
+    DECLINED_FOR_A_WRITER
+        .scope(std::cell::Cell::new(false), async move {
+            let output = pass.await;
+            (output, DECLINED_FOR_A_WRITER.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// Record, for an enclosing [`run_noting_declines_for_a_writer`], that a
+/// protected-snapshot subset pass declined because a writer held `write_lock`.
+/// Outside one it records nothing.
+pub(crate) fn note_declined_for_a_writer() {
+    let _ = DECLINED_FOR_A_WRITER.try_with(|declined| declined.set(true));
+}
+
 /// Whether the running pass is a background compaction pass holding a compaction
 /// permit (see [`BACKGROUND_PASS_HOLDS_COMPACTION_PERMIT`]).
 pub(crate) fn holds_compaction_permit() -> bool {

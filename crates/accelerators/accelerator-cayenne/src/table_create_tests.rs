@@ -611,36 +611,77 @@ async fn with_the_flag_off_a_new_metadata_directory_loads_from_the_source_into_s
     assert_eq!(row_count(&table).await, 500, "it loads from its source");
 }
 
-/// What a flag-off start of `source` on `accelerator` does with a dataset only the
-/// object-native metastore holds: `starts`, `refused` as a move between
-/// metastores, or the error it fails with.
-async fn flag_off_start(
-    accelerator: &CayenneAccelerator,
+/// Whether `outcome` refuses `source` as a move between metastores: `refused`, or
+/// `starts` for a success, or the error it fails with.
+fn flag_off_outcome<T>(
     source: &TestAccelerationSource,
+    outcome: std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>,
 ) -> String {
-    match accelerator.init(source).await {
-        Ok(_) => "starts".to_string(),
-        Err(error) => {
-            let message = error.to_string();
-            if message.contains(&format!(
-                "Dataset '{}' is accelerated in the object-native Cayenne metastore",
-                source.name()
-            )) {
-                "refused".to_string()
-            } else {
-                format!("fails: {message}")
-            }
-        }
+    let Err(error) = outcome else {
+        return "starts".to_string();
+    };
+    let mut messages = vec![error.to_string()];
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        messages.push(inner.to_string());
+        cause = inner.source();
+    }
+    let refusal = format!(
+        "Dataset '{}' is accelerated in the object-native Cayenne metastore",
+        source.name()
+    );
+    if messages.iter().any(|message| message.contains(&refusal)) {
+        "refused".to_string()
+    } else {
+        format!("fails: {}", messages.join(": "))
     }
 }
 
-/// With the flag disabled, an instance that opened the object-native metastore to
-/// start a dataset whose metadata directory has used it asks that metastore about
-/// every dataset it starts after. A dataset with a new metadata directory that only
-/// the object-native metastore holds is loaded into `SQLite` when the instance
-/// starts it first, and refused when the instance starts it after such a dataset.
+/// What a flag-off `init` of `source` on `accelerator` does with a dataset only
+/// the object-native metastore holds.
+async fn flag_off_init(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> String {
+    flag_off_outcome(source, accelerator.init(source).await)
+}
+
+/// What creating the table of `source`, after its `init`, does on `accelerator`.
+async fn flag_off_create(
+    accelerator: &Arc<CayenneAccelerator>,
+    source: &TestAccelerationSource,
+) -> String {
+    let registry = Arc::new(AcceleratorEngineRegistry::new());
+    registry
+        .register_accelerator_engine(
+            Engine::Cayenne,
+            Arc::clone(accelerator) as Arc<dyn DataAccelerator>,
+        )
+        .await;
+    let acceleration = source.acceleration().expect("acceleration").clone();
+    let created = registry
+        .create_accelerator_table(
+            TableReference::bare(source.name().to_string()),
+            schema(),
+            None,
+            &acceleration,
+            source.secrets(),
+            Some(source),
+            Arc::new(SessionContext::new()),
+        )
+        .await;
+    flag_off_outcome(source, created.map_err(Into::into))
+}
+
+/// With the flag disabled, an instance asks the object-native metastore about a
+/// dataset whose metadata directory has used it, opening that metastore, and from
+/// then on about every dataset it starts or creates. The runtime initializes every
+/// dataset before it creates their tables, so a dataset with a new metadata
+/// directory that only the object-native metastore holds is refused when it
+/// creates its table, even when its `init` ran first; on an instance with no
+/// dataset whose directory has used that metastore it loads into `SQLite`.
 #[tokio::test]
-async fn with_the_flag_off_a_new_metadata_directory_is_refused_after_a_dataset_that_used_the_object_native_metastore()
+async fn with_the_flag_off_a_new_metadata_directory_is_refused_once_the_instance_has_opened_the_object_native_metastore()
  {
     let base = tempfile::tempdir().expect("temp dir");
     let (used, fresh) = ("flag_off_used_directory", "flag_off_new_directory");
@@ -653,44 +694,53 @@ async fn with_the_flag_off_a_new_metadata_directory_is_refused_after_a_dataset_t
         }
     }
     let used_directory = dataset(base.path(), used, "disabled", Mode::File);
+    let fresh_on = |host: &Path| dataset_on(base.path(), host, fresh, "disabled", Mode::File);
 
-    // The dataset with a new metadata directory first, then the one whose
-    // directory has used the object-native metastore.
+    // The runtime's order: each dataset's `init`, the new directory's first,
+    // then each table.
     let first_host = tempfile::tempdir().expect("temp dir");
-    let fresh_first = dataset_on(
-        base.path(),
-        first_host.path(),
-        fresh,
-        "disabled",
-        Mode::File,
-    );
+    let fresh_first = fresh_on(first_host.path());
     let accelerator = Arc::new(CayenneAccelerator::new());
-    let fresh_started_first = flag_off_start(&accelerator, &fresh_first).await;
-    let used_started_after = flag_off_start(&accelerator, &used_directory).await;
+    let fresh_init_first = flag_off_init(&accelerator, &fresh_first).await;
+    let used_init_after = flag_off_init(&accelerator, &used_directory).await;
+    let fresh_created_after = flag_off_create(&accelerator, &fresh_first).await;
     drop(accelerator);
 
-    // The other order, on a new instance with another new metadata directory.
+    // The dataset whose directory has used the metastore first.
     let second_host = tempfile::tempdir().expect("temp dir");
-    let fresh_after = dataset_on(
-        base.path(),
-        second_host.path(),
-        fresh,
-        "disabled",
-        Mode::File,
-    );
     let accelerator = Arc::new(CayenneAccelerator::new());
-    let used_started_first = flag_off_start(&accelerator, &used_directory).await;
-    let fresh_started_after = flag_off_start(&accelerator, &fresh_after).await;
+    let used_init_first = flag_off_init(&accelerator, &used_directory).await;
+    let fresh_init_after = flag_off_init(&accelerator, &fresh_on(second_host.path())).await;
+    drop(accelerator);
+
+    // An instance with only the dataset with a new metadata directory.
+    let third_host = tempfile::tempdir().expect("temp dir");
+    let fresh_alone = fresh_on(third_host.path());
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let fresh_init_alone = flag_off_init(&accelerator, &fresh_alone).await;
+    let fresh_created_alone = flag_off_create(&accelerator, &fresh_alone).await;
+    let on_sqlite = files_outside_the_location(third_host.path())
+        .keys()
+        .any(|path| path.ends_with("cayenne.db"));
 
     assert_eq!(
         (
-            fresh_started_first.as_str(),
-            used_started_after.as_str(),
-            used_started_first.as_str(),
-            fresh_started_after.as_str()
+            [
+                fresh_init_first.as_str(),
+                used_init_after.as_str(),
+                fresh_created_after.as_str()
+            ],
+            [used_init_first.as_str(), fresh_init_after.as_str()],
+            [fresh_init_alone.as_str(), fresh_created_alone.as_str()],
+            on_sqlite
         ),
-        ("starts", "refused", "refused", "refused"),
-        "started first, the dataset with a new metadata directory starts; started after the dataset whose directory has used the object-native metastore, it is refused, as that dataset is in either order"
+        (
+            ["starts", "refused", "refused"],
+            ["refused", "refused"],
+            ["starts", "starts"],
+            true
+        ),
+        "the new directory's dataset is refused once the instance has opened the object-native metastore, at its table when its `init` ran first, and loads into SQLite on an instance that never opens it"
     );
 }
 

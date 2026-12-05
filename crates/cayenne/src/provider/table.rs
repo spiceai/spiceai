@@ -4111,10 +4111,11 @@ pub struct CayenneTableProvider {
     /// pass runs is re-evaluated once it ends
     /// (see [`coalesced_task_state_after_signal`]).
     post_write_compaction_state: Arc<AtomicU8>,
-    /// Set by a protected-snapshot pass that declined because a writer held
-    /// `write_lock` (on a table whose rewrites exclude writers), so the
-    /// write-driven compaction task asks again once that writer is done.
-    compaction_declined_for_writer: Arc<AtomicBool>,
+    /// Set to `true` by [`Self::quiesce`] once it has closed maintenance, so a
+    /// maintenance task waiting for a lock a writer holds stops waiting
+    /// ([`Self::write_lock_unless_maintenance_closes`]). `maintenance_closed`
+    /// stays the flag every path checks; this only wakes a waiter.
+    maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
     /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
     /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
     /// sweeps, inline and mem-tier checkpoints, cold-tier promotion and GC.
@@ -5758,11 +5759,6 @@ static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// huge batch. A pass that fills the cap is repeated within the same sweep, so a
 /// backlog larger than one batch still drains without a further signal.
 const ORPHAN_DV_SWEEP_MAX_BATCH: usize = 4096;
-
-/// How many times the write-driven compaction task waits for a writer and asks
-/// again after a pass declined because that writer held `write_lock`, before it
-/// leaves the pass to the next write or the background compactor.
-const COMPACTION_RETRIES_AFTER_A_WRITER: usize = 3;
 
 /// State of a coalesced background task — the orphaned-DV sweep
 /// (`orphan_dv_sweep_state`) and the post-write compaction pass
@@ -13830,7 +13826,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
-            compaction_declined_for_writer: Arc::new(AtomicBool::new(false)),
+            maintenance_close: Arc::new(tokio::sync::watch::channel(false).0),
             maintenance_closed: Arc::new(AtomicBool::new(false)),
             orphan_dv_sweep_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             file_deletion_fence: Arc::new(tokio::sync::RwLock::new(())),
@@ -16470,7 +16466,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
-            compaction_declined_for_writer: Arc::clone(&self.compaction_declined_for_writer),
+            maintenance_close: Arc::clone(&self.maintenance_close),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
             orphan_dv_sweep_state: Arc::clone(&self.orphan_dv_sweep_state),
             file_deletion_fence: Arc::clone(&self.file_deletion_fence),
@@ -26577,14 +26573,14 @@ impl CayenneTableProvider {
 
             tokio::task::yield_now().await;
             let mut due = true;
-            let mut retries_after_a_writer = 0;
             loop {
                 if due {
-                    table
-                        .compaction_declined_for_writer
-                        .store(false, Ordering::Release);
-                    match super::compaction::CompactionRunner::run_compaction_trigger(&table).await
-                    {
+                    let (result, declined_for_a_writer) =
+                        super::compaction::run_noting_declines_for_a_writer(
+                            super::compaction::CompactionRunner::run_compaction_trigger(&table),
+                        )
+                        .await;
+                    match result {
                         Ok(true) => {
                             tracing::debug!(
                                 table = table.table_metadata.table_name.as_str(),
@@ -26599,24 +26595,35 @@ impl CayenneTableProvider {
                             );
                         }
                     }
-                    // A pass that excludes writers declines while one holds
-                    // `write_lock`, and the request that started it is lost
-                    // unless a later write asks again: wait for that writer to
-                    // finish and ask again, a bounded number of times. A table
-                    // that writes without pause asks again with each write, and
-                    // the background compactor runs whatever is still due.
-                    if table
-                        .compaction_declined_for_writer
-                        .swap(false, Ordering::AcqRel)
-                        && retries_after_a_writer < COMPACTION_RETRIES_AFTER_A_WRITER
-                        && !table.is_maintenance_closed()
-                    {
-                        retries_after_a_writer += 1;
+                    // The protected-snapshot merge of a table whose rewrites
+                    // exclude writers declines while one holds `write_lock`, and
+                    // a flush made under that lock asks for no other pass. Wait
+                    // for the lock, behind any writer queued before, and run the
+                    // merge holding the lock granted, so no writer comes between
+                    // the wait and the merge. Closing maintenance ends the wait.
+                    if declined_for_a_writer {
                         #[cfg(test)]
                         table.test_mem_tier_step("CompactionWaitsForWriter").await;
-                        drop(table.write_lock_arc().lock_owned().await);
-                        due = table.post_write_compaction_due();
-                        continue;
+                        if let Some(write) = table.write_lock_unless_maintenance_closes().await {
+                            match table
+                                .compact_protected_snapshots_holding_write_lock(write)
+                                .await
+                            {
+                                Ok(true) => {
+                                    tracing::debug!(
+                                        table = table.table_metadata.table_name.as_str(),
+                                        "Post-write protected-snapshot compaction completed after a writer"
+                                    );
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(
+                                        table = table.table_metadata.table_name.as_str(),
+                                        "Post-write compaction trigger failed: {e}"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 if episode.try_finish() {
@@ -27309,6 +27316,9 @@ impl CayenneTableProvider {
     /// `compaction_lock`.
     pub async fn quiesce(&self) {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
+        // Wakes a maintenance task waiting for `write_lock` behind a writer, so the
+        // drain below does not wait for that writer.
+        self.maintenance_close.send_replace(true);
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -33359,9 +33369,52 @@ impl CayenneTableProvider {
     /// pass count aligns with the `cayenne_compaction_merged_bytes` count.
     #[doc(hidden)]
     pub async fn compact_protected_snapshots_subset(&self, max_inputs: usize) -> Result<bool> {
+        self.compact_protected_snapshots_subset_with(None, max_inputs)
+            .await
+    }
+
+    /// The write-driven compaction task's protected-snapshot merge after a pass
+    /// declined because a writer held `write_lock`: run holding the `write_lock`
+    /// guard the task waited for, behind the same gates as the trigger.
+    async fn compact_protected_snapshots_holding_write_lock(
+        &self,
+        write: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bool> {
+        if self.is_maintenance_closed() || self.ensure_publication_outcome_known().is_err() {
+            return Ok(false);
+        }
+        let Some(_pass) = super::compaction::try_track_compaction_pass() else {
+            return Ok(false);
+        };
+        self.compact_protected_snapshots_subset_with(Some(write), usize::MAX)
+            .await
+    }
+
+    /// `write_lock`, once the writers that hold it or queued for it before have
+    /// released it, or `None` once [`Self::quiesce`] closes maintenance first.
+    async fn write_lock_unless_maintenance_closes(
+        &self,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let mut closed = self.maintenance_close.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            write = self.write_lock_arc().lock_owned() => {
+                (!self.is_maintenance_closed()).then_some(write)
+            }
+        }
+    }
+
+    /// [`Self::compact_protected_snapshots_subset`], given `write_lock` already
+    /// held when the caller passes its guard as `held_write_lock`.
+    async fn compact_protected_snapshots_subset_with(
+        &self,
+        held_write_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+        max_inputs: usize,
+    ) -> Result<bool> {
         let pass_start = std::time::Instant::now();
         let result = self
-            .compact_protected_snapshots_subset_inner(max_inputs)
+            .compact_protected_snapshots_subset_inner(held_write_lock, max_inputs)
             .await;
 
         // Count only passes that did real work (committed a merge) or attempted
@@ -33407,7 +33460,11 @@ impl CayenneTableProvider {
         result
     }
 
-    async fn compact_protected_snapshots_subset_inner(&self, max_inputs: usize) -> Result<bool> {
+    async fn compact_protected_snapshots_subset_inner(
+        &self,
+        held_write_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+        max_inputs: usize,
+    ) -> Result<bool> {
         // Committed/failed outcomes are recorded by the wrapper (which also owns
         // the duration); this body records every DECLINE, so the two together
         // account for every attempt.
@@ -33423,7 +33480,9 @@ impl CayenneTableProvider {
         // deletes carries such a key tombstone (`position_rewrites_exclude_writers`).
         let serialize_position_deletes = self.position_rewrites_exclude_writers();
         let _position_write_guard = if serialize_position_deletes {
-            if let Ok(guard) = self.write_lock_arc().try_lock_owned() {
+            if let Some(guard) =
+                held_write_lock.or_else(|| self.write_lock_arc().try_lock_owned().ok())
+            {
                 self.position_compaction_skip_streak.lock().reset();
                 Some(guard)
             } else {
@@ -33462,11 +33521,12 @@ impl CayenneTableProvider {
                         "Skipping protected-snapshot subset compaction: writer active on position-delete table",
                     );
                 }
-                self.compaction_declined_for_writer
-                    .store(true, Ordering::Release);
+                super::compaction::note_declined_for_a_writer();
                 return Ok(false);
             }
         } else {
+            // A merge that does not exclude writers releases a lock it was given.
+            drop(held_write_lock);
             None
         };
         let _position_visibility_guard = if serialize_position_deletes {
@@ -46494,8 +46554,8 @@ impl CayenneTableProvider {
         // A flush can make a pass due that no later write would schedule: its
         // files count toward the small-file trigger, and a keyed fold adds a
         // protected snapshot. The scheduler starts one only when it is due, and
-        // a pass that declines because the caller still holds `write_lock`
-        // asks again once it is released.
+        // a merge that declines because the caller still holds `write_lock`
+        // waits for it and runs holding it once the caller releases it.
         self.schedule_post_write_compaction();
 
         // Persist table stats from the checkpoint write (best-effort; logs on
