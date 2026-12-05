@@ -6302,6 +6302,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "data-connector-types",
  "data_components",
+ "datafusion-common",
  "fundu",
  "governor",
  "object_store 0.13.2",
