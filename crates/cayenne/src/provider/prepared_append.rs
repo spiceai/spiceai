@@ -328,7 +328,7 @@ fn claim_cover(batches: &[RecordBatch]) -> Vec<Arc<Slot>> {
         .enumerate()
         .map(|(position, &index)| (index, position))
         .collect();
-    removal.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    removal.sort_unstable_by_key(|&(index, _)| std::cmp::Reverse(index));
     let mut slots: Vec<Option<Arc<Slot>>> = (0..cover.len()).map(|_| None).collect();
     for (index, position) in removal {
         slots[position] = pending.remove(index).map(|entry| entry.slot);

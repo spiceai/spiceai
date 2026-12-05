@@ -394,7 +394,7 @@ mod tests {
         };
         let lead = compressible(200 + next(3_000));
         let trail = vec![0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
-        let middles = (0..1 + next(6))
+        let middles = (0..=next(6))
             .map(|i| {
                 let len = match next(4) {
                     0 => COMPRESS_MIN_BYTES + next(100),
