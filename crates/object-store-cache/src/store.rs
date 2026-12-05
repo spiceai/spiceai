@@ -418,12 +418,12 @@ impl CachedObjectStore {
         count: bool,
     ) -> Result<GetResult> {
         let plain = is_plain(&options) && self.serves(location);
-        let (id, head) = if plain {
+        let admitted = if plain {
             self.ns.upload_head(location)
         } else {
-            (None, None)
+            None
         };
-        if let Some((meta, attributes)) = head {
+        if let Some(Some((meta, attributes))) = admitted {
             return Ok(GetResult {
                 payload: GetResultPayload::Stream(stream::empty().boxed()),
                 range: 0..meta.size,
@@ -437,10 +437,15 @@ impl CachedObjectStore {
         if !plain {
             return self.inner.get_opts(location, options).await;
         }
+        // Taken before the HEAD is sent: the answer is kept for the upload
+        // only if no change of the path through the wrapper started since.
+        let stamp = admitted.map(|_| self.cache.stamp(&self.ns, location));
         let result = self.inner.get_opts(location, options).await?;
-        if let Some(id) = id {
+        if let Some(stamp) = stamp
+            && !self.cache.is_changed(&stamp)
+        {
             self.ns
-                .learn_head(location, id, &result.meta, &result.attributes);
+                .learn_head(location, &result.meta, &result.attributes);
         }
         Ok(result)
     }
@@ -459,11 +464,9 @@ impl CachedObjectStore {
         if is_conditional(&options) || !self.serves(location) {
             return self.pass(location, options).await;
         }
-        // An upload of the path admitted during the read means the bytes and
-        // the metadata may be of different versions.
-        let upload = self.ns.upload_id(location);
-        // Taken before the first lookup: a change of the path through the
-        // wrapper that starts after it fails every later check.
+        // Taken before any metadata is read: a change of the path through
+        // the wrapper (an upload's admission among them) that starts after it
+        // fails every later check.
         let stamp = self.cache.stamp(&self.ns, location);
         // Without the object's size no block can be found: the store serves
         // the read, or returns its own error.
@@ -529,7 +532,7 @@ impl CachedObjectStore {
             self.forget_object(location).await;
             return self.pass(location, options).await;
         }
-        if self.ns.upload_id(location) != upload || !self.cache.is_current(&stamp) {
+        if !self.cache.is_current(&stamp) {
             return self.pass(location, options).await;
         }
         let rest = Remaining {

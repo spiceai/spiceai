@@ -514,8 +514,6 @@ impl Gates {
 /// HEAD of it, once one matched.
 #[derive(Debug, Clone)]
 pub(crate) struct Uploaded {
-    /// Distinguishes this admission from any later one of the same path.
-    id: u64,
     size: u64,
     e_tag: Option<String>,
     version: Option<String>,
@@ -551,34 +549,22 @@ impl Namespace {
         self.disabled.get().is_some()
     }
 
-    /// The admission of `path` by a fenced upload, if any, and the store's
-    /// answer to a HEAD of it when a HEAD since matched what the upload
-    /// reported.
-    pub(crate) fn upload_head(
-        &self,
-        path: &Path,
-    ) -> (Option<u64>, Option<(ObjectMeta, Attributes)>) {
-        match self.uploads.lock().get(path.as_ref()) {
-            Some(up) => (Some(up.id), up.head.clone()),
-            None => (None, None),
-        }
+    /// `Some` when a fenced upload admitted `path`, with the store's answer
+    /// to a HEAD of it when a HEAD since matched what the upload reported.
+    pub(crate) fn upload_head(&self, path: &Path) -> Option<Option<(ObjectMeta, Attributes)>> {
+        self.uploads.lock().get(path.as_ref()).map(|up| up.head.clone())
     }
 
-    /// The admission of `path` by a fenced upload, if any.
-    pub(crate) fn upload_id(&self, path: &Path) -> Option<u64> {
-        self.uploads.lock().peek(path.as_ref()).map(|u| u.id)
-    }
-
-    /// Keeps the store's answer to a HEAD of `path`, sent while admission
-    /// `id` held, when the object is still that admission and the answer
-    /// reports the size, e-tag and version the upload did.
-    pub(crate) fn learn_head(&self, path: &Path, id: u64, meta: &ObjectMeta, attrs: &Attributes) {
+    /// Keeps the store's answer to a HEAD of `path` when an upload admitted
+    /// the path and the answer reports the size, e-tag and version the upload
+    /// did. The caller checks that no change of the path through the wrapper
+    /// started since before the HEAD was sent.
+    pub(crate) fn learn_head(&self, path: &Path, meta: &ObjectMeta, attrs: &Attributes) {
         let mut uploads = self.uploads.lock();
         let Some(up) = uploads.peek_mut(path.as_ref()) else {
             return;
         };
-        let matches = up.id == id
-            && up.size == meta.size
+        let matches = up.size == meta.size
             && up.e_tag == meta.e_tag
             && (up.version.is_none() || up.version == meta.version);
         if matches {
@@ -717,11 +703,9 @@ impl Hold {
         let generation = gate.generation;
         let changes = gate.changes;
         self.ns.sizes.lock().insert_size(location, size);
-        let id = self.core.next_upload.fetch_add(1, Ordering::Relaxed);
         self.ns.uploads.lock().insert(
             Arc::clone(&path),
             Uploaded {
-                id,
                 size,
                 e_tag: put.e_tag.clone(),
                 version: put.version.clone(),
@@ -801,8 +785,6 @@ struct Core {
     /// Signalled when a namespace turns off ([`NodeCache::turned_off`]); a
     /// signal with no waiter is kept for the next one.
     turned_off: Notify,
-    /// The next upload admission's id ([`Uploaded::id`]).
-    next_upload: AtomicU64,
     /// One permit per uploaded block admitted and not yet written: bounds
     /// the memory write-through holds, and the upload lane never overflows.
     upload_permits: Arc<Semaphore>,
@@ -1378,7 +1360,6 @@ impl NodeCache {
             namespaces: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
             turned_off: Notify::new(),
-            next_upload: AtomicU64::new(0),
             upload_permits: Arc::new(Semaphore::new(UPLOAD_BLOCKS_IN_FLIGHT)),
             stage_permits,
             stage_backlog: AtomicU64::new(0),
@@ -2454,7 +2435,8 @@ impl Core {
     }
 
     /// Turns the cache off for `ns` after an eviction could not be made
-    /// durable: reads go to the store, fills in progress are dropped.
+    /// durable: reads go to the store, fills in progress are dropped (every
+    /// check of a read or write in progress also checks the namespace).
     fn disable(&self, ns: &Namespace, cause: &crate::Error) {
         if ns.disabled.set(cause.to_string()).is_ok() {
             self.turned_off.notify_one();
@@ -2463,12 +2445,6 @@ impl Core {
             "Failed to evict objects of namespace '{}' from the node cache, so the cache is off for that namespace until it is opened again: {cause}",
             ns.name
         ));
-        let mut gates = self.gates.lock();
-        if let Some(paths) = gates.stores.get_mut(&*ns.name) {
-            for gate in paths.values_mut() {
-                gate.generation += 1;
-            }
-        }
     }
 
     /// Waits until no entry write of any of the objects at `paths` is
