@@ -490,6 +490,19 @@ impl ObjectNativeCatalog {
             .collect()
     }
 
+    /// Before dataset `name`'s table opens, wait for the unit this process
+    /// writes it under to open its writes (see [`super::unit::UnitLease::settle`]).
+    /// Called without the DDL lock, which the members it waits for are created
+    /// under.
+    pub(super) async fn settle_writer(&self, name: &str) {
+        let domain = self.routes.read().datasets.get(name).cloned();
+        if let Some(domain) = domain
+            && let Some(unit) = &domain.unit
+        {
+            unit.settle(&domain).await;
+        }
+    }
+
     /// A new dataset gets a log of its own; a partition's child table goes on its
     /// parent's log, so a drop takes both in one record.
     pub(super) async fn create_dataset(
