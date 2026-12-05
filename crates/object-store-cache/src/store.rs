@@ -49,7 +49,8 @@ limitations under the License.
 //! no precondition, range or extension is answered without the store once the
 //! store's own answer to an earlier HEAD matched the upload's size, e-tag and
 //! version; nothing about it is persisted, so after a restart HEADs go to the
-//! store. A read the store answers with `NotFound` evicts the path: its size,
+//! store. A read the store answers with `NotFound`, or with another size or
+//! version than the one the read is pinned to, evicts the path: its size,
 //! upload and blocks are forgotten.
 //!
 //! Blocks are keyed by object size, so the wrapper needs each object's size
@@ -83,14 +84,18 @@ limitations under the License.
 //! flight ahead of the caller and hands each out in order as it lands, so its
 //! memory is bounded whatever its size and a slow consumer stops further
 //! fetches. Every read is pinned to one version of
-//! the object: its GETs ask for the e-tag and version it started on, and
-//! before each chunk is handed out the read checks that no change of the
-//! path through the wrapper started. A check that fails before any byte was
+//! the object: its GETs ask for the e-tag and version it started on (from a
+//! HEAD, a listing or an earlier GET; for `get_opts` also its resident
+//! blocks), its GETs, the blocks other reads fetched for it and the object's
+//! resident blocks must all name one version, and before each chunk is
+//! handed out the read checks that no change of the path through the
+//! wrapper started. A check that fails before any byte was
 //! handed out sends the read to the store; one that fails later ends the
 //! stream with an error, never with bytes of two versions. A reconcile that
 //! evicts the path, or the cache turning off for the namespace, is not a
 //! change: the stream reads its remaining chunks from the store, pinned, and
-//! admits none of them. `get_ranges` reads its ranges a few at a time.
+//! admits none of them. `get_ranges` reads its ranges a few at a time, and
+//! sends the call to the store when they are of different versions.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -121,12 +126,13 @@ use crate::node_cache::{
 /// The contract: a path accepted here is written once and never overwritten
 /// in place, so its bytes never change while it exists. The cache relies on
 /// it and does not check cached blocks against the store again. Writes,
-/// deletes, copies and renames through the wrapper evict what they change,
-/// but a change made around the wrapper (another process, another client of
-/// the store) is not seen: blocks are keyed by object size, so a rewrite with
-/// another size is not served from old blocks, but a rewrite with the same
-/// size would be. Reject every path that can be rewritten in place (table
-/// heads, manifests, logs).
+/// deletes, copies and renames through the wrapper evict what they change.
+/// A change made around the wrapper (another process, another client of the
+/// store) is seen only when a read sends a GET: its other size or version
+/// evicts the path. A read served wholly from resident blocks asks the
+/// store nothing, so a same-size rewrite would be served from old blocks.
+/// Reject every path that can be rewritten in place (table heads, manifests,
+/// logs).
 ///
 /// The wrapper never refuses or delays a change to keep that promise: when
 /// an eviction and the discard marker both fail, the change is forwarded and
@@ -296,10 +302,6 @@ impl CachedObjectStore {
         !self.ns.is_disabled() && (self.cacheable)(location)
     }
 
-    fn forget(&self, location: &Path) {
-        self.ns.sizes.lock().remove(location);
-    }
-
     /// The object's size: noted, listed or from an earlier HEAD; else, for an
     /// object with resident blocks (after a restart), the size their keys
     /// carry; else a HEAD.
@@ -388,9 +390,10 @@ impl CachedObjectStore {
         Ok(result)
     }
 
-    /// Forgets everything known of an object the store reported missing:
-    /// it was deleted around the wrapper.
-    async fn forget_missing(&self, location: &Path) {
+    /// Forgets everything known of an object the store reported missing,
+    /// or of another size or version than the cache holds: it was deleted or
+    /// rewritten around the wrapper. Its size, upload and blocks are evicted.
+    async fn forget_object(&self, location: &Path) {
         drop(self.hold(&[location]).await);
     }
 
@@ -435,6 +438,7 @@ impl CachedObjectStore {
         let Served {
             parts,
             fetched_meta,
+            ..
         } = match self
             .cache
             .read(&self.ctx(location, size, &pin), range.start..first, &stamp)
@@ -443,7 +447,7 @@ impl CachedObjectStore {
             Ok(served) => served,
             Err(ReadError::Store(e)) => return Err(e),
             Err(ReadError::SizeChanged | ReadError::Changed) => {
-                self.forget(location);
+                self.forget_object(location).await;
                 return self.pass(location, options).await;
             }
         };
@@ -470,7 +474,7 @@ impl CachedObjectStore {
         // Nothing has been handed out yet: any sign of another version sends
         // the whole read to the store.
         if meta.size != size {
-            self.forget(location);
+            self.forget_object(location).await;
             return self.pass(location, options).await;
         }
         if self.ns.upload_id(location) != upload || !self.cache.is_current(&stamp) {
@@ -528,19 +532,33 @@ impl CachedObjectStore {
             .buffered(RANGES_IN_FLIGHT)
             .try_collect()
             .await;
-        match read {
-            // Ranges fetched by separate GETs agree on one version, and no
-            // change of the path started meanwhile.
-            Ok(served) if self.cache.is_current(&stamp) && one_version(&served) => {
-                Ok(served.into_iter().map(|s| concat(s.parts)).collect())
-            }
-            Ok(_) => self.pass_ranges(location, ranges).await,
-            Err(ReadError::Store(e)) => Err(e),
+        let served = match read {
+            Ok(served) => served,
+            Err(ReadError::Store(e)) => return Err(e),
             Err(ReadError::SizeChanged | ReadError::Changed) => {
-                self.forget(location);
-                self.pass_ranges(location, ranges).await
+                self.forget_object(location).await;
+                return self.pass_ranges(location, ranges).await;
             }
+        };
+        // Ranges fetched by separate GETs agree on one version.
+        if !one_version(&served, &pin) {
+            self.forget_object(location).await;
+            return self.pass_ranges(location, ranges).await;
         }
+        // No change of the path started meanwhile.
+        if !self.cache.is_current(&stamp) {
+            return self.pass_ranges(location, ranges).await;
+        }
+        // Later reads are pinned to the version this one fetched.
+        if pin == Pin::default()
+            && let Some(meta) = served
+                .iter()
+                .find_map(|s| s.fetched_meta.as_ref())
+                .and_then(|m| object_meta(location, size, m))
+        {
+            self.ns.sizes.lock().insert_meta(meta);
+        }
+        Ok(served.into_iter().map(|s| concat(s.parts)).collect())
     }
 
     /// Passes a read to the store, its bytes streamed from the store and
@@ -637,12 +655,11 @@ fn window_end(start: u64, end: u64, window: u64, block: u64) -> u64 {
     }
 }
 
-/// True when every GET the reads made reported the same e-tag.
-fn one_version(served: &[Served]) -> bool {
-    let mut tags = served
-        .iter()
-        .filter_map(|s| s.fetched_meta.as_ref().map(|m| m.e_tag.as_deref()));
-    tags.next().is_none_or(|first| tags.all(|t| t == first))
+/// True when the reads' blocks are all of the version (e-tag and version)
+/// `pin` names, or, unpinned, of one version.
+fn one_version(served: &[Served], pin: &Pin) -> bool {
+    let mut version = pin.clone();
+    served.iter().all(|s| version.narrow_pin(&s.version))
 }
 
 /// The chunks of a streamed read after its first. Up to `gets_in_flight`
@@ -680,11 +697,18 @@ impl StreamedRead {
             inner: &self.inner,
             pin: &self.pin,
         };
-        if self.cache.is_current(&self.stamp) {
+        let read = if self.cache.is_current(&self.stamp) {
             self.cache.read(&ctx, range, &self.stamp).await
         } else {
             self.cache.read_uncached(&ctx, range).await
+        };
+        if matches!(read, Err(ReadError::SizeChanged | ReadError::Changed)) {
+            // The store holds another version: what the cache holds of the
+            // object is evicted, as `CachedObjectStore::forget_object` does.
+            let hold = self.cache.hold(&self.ns);
+            let _evicted = hold.evict(vec![Arc::from(self.path.as_ref())]).await;
         }
+        read
     }
 }
 
@@ -958,7 +982,7 @@ impl ObjectStore for CachedObjectStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let result = self.get_opts_inner(location, options).await;
         if is_not_found(&result) && self.serves(location) {
-            self.forget_missing(location).await;
+            self.forget_object(location).await;
         }
         result
     }
@@ -966,7 +990,7 @@ impl ObjectStore for CachedObjectStore {
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let result = self.get_ranges_inner(location, ranges).await;
         if is_not_found(&result) && self.serves(location) {
-            self.forget_missing(location).await;
+            self.forget_object(location).await;
         }
         result
     }

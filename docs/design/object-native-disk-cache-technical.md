@@ -215,10 +215,16 @@ digest collision is a miss, never another block's bytes.
 
 **What the size protects, and what it does not.** A rewrite of a path at
 another size never matches old blocks. A rewrite at the same size would. The
-cache does not store or compare the e-tag as part of the key; it keeps the
-e-tag, modification time and version as metadata to answer `get_opts` after a restart
-without a HEAD. Safety therefore rests on the allowlist admitting only kinds
-written once under unique names (see below).
+e-tag is not part of the key; the cache keeps the e-tag, modification time and
+version as metadata, to answer `get_opts` after a restart without a HEAD and to
+check versions. A read's GETs are pinned to the version it knows (from a HEAD,
+a listing, an earlier GET, or for `get_opts` the resident blocks); its GETs,
+blocks another read fetched for it and the object's resident blocks must all
+name one version, and an entry of another version than the object's resident
+ones is never written. A read that sees another size or version evicts the path, so the
+old blocks are not served again. A rewrite whose reads are all served from
+resident blocks is not seen, so safety still rests on the allowlist admitting
+only kinds written once under unique names (see below).
 
 ## What is cached
 
@@ -330,11 +336,11 @@ the fetches and a dropped stream fetches nothing more. Each chunk is read by a
 task of its own, so a caller that stops polling holds no claim another read of
 those blocks would wait on. Each chunk is checked,
 when it is handed out, against the path's change count and pinned to the object's e-tag or version (sent as
-`If-Match` or a version); if the object changed through the wrapper, the stream ends with an error
+`If-Match` or a version); if the object changed, through the wrapper or around it, the stream ends with an error
 instead of mixing bytes of two versions. A reconcile that evicts the file, or
 the cache turning off for the namespace, is not a change: the stream reads its
 remaining chunks from the store, still pinned, and admits none of them. `get_ranges` serves its ranges four at
-a time under the same checks. Every fetched block is admitted, whatever the
+a time under the same checks; ranges of different versions send the call to the store. Every fetched block is admitted, whatever the
 size of the read.
 
 An earlier harness run measured what admitting a full scan costs the next hot

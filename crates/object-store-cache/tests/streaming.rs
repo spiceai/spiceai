@@ -210,6 +210,11 @@ async fn same_size_overwrite_between_two_gets_never_mixes_versions() {
             "get_opts: {} bytes, failed: {failed}: not one version",
             got.len()
         );
+        cache.wait_idle().await;
+        assert!(
+            drain(&cached, &p).await == (b.clone(), false),
+            "the next read is all version B"
+        );
     }
 }
 
@@ -433,4 +438,198 @@ async fn paused_stream_holds_no_block_claims() {
     let (rest, failed) = drain_stream(stream).await;
     got.extend_from_slice(&rest);
     assert_eq!((got.freeze(), failed), (a, false), "the stream resumes");
+}
+
+/// `get_ranges` of the one range `r`.
+async fn one_range(
+    cached: &Arc<dyn ObjectStore>,
+    p: &Path,
+    r: std::ops::Range<u64>,
+) -> object_store::Result<Vec<Bytes>> {
+    cached.get_ranges(p, std::slice::from_ref(&r)).await
+}
+
+/// Slices `[from, to)` MiB of each version, for comparing `get_ranges`
+/// results.
+fn mib(v: &Bytes, from: u64, to: u64) -> Bytes {
+    v.slice(to_usize(from * MIB)..to_usize(to * MIB))
+}
+
+/// A read that finds the object rewritten behind the wrapper's back with
+/// the same size evicts what the cache held of it: a later read of a range
+/// whose blocks were resident returns the new bytes, never the old ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detected_same_size_rewrite_evicts_resident_blocks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let (a, b) = (data(11, SIZE), data(12, SIZE));
+    put(&store, p.as_ref(), &a).await;
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    // Sized by a HEAD, so every GET is pinned to version A.
+    cached.head(&p).await.expect("head");
+    assert_eq!(
+        cached.get_range(&p, 0..MIB).await.expect("block 0"),
+        mib(&a, 0, 1)
+    );
+    cache.wait_idle().await;
+    put(&store, p.as_ref(), &b).await;
+    // Block 1 is not resident: its pinned GET finds version B.
+    assert_eq!(
+        cached.get_range(&p, MIB..2 * MIB).await.expect("block 1"),
+        mib(&b, 1, 2)
+    );
+    cache.wait_idle().await;
+    assert_eq!(
+        cached.get_range(&p, 0..MIB).await.expect("block 0 again"),
+        mib(&b, 0, 1),
+        "get_opts served block 0 from version A's resident block"
+    );
+    assert_eq!(
+        one_range(&cached, &p, 0..MIB)
+            .await
+            .expect("block 0 by get_ranges"),
+        vec![mib(&b, 0, 1)],
+        "get_ranges served block 0 from version A's resident block"
+    );
+}
+
+/// The same when the rewrite changed the object's size: blocks keyed by the
+/// old size are evicted, so the old size is not taken from them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detected_size_change_evicts_resident_blocks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let (a, b) = (data(13, SIZE), data(14, SIZE + MIB));
+    put(&store, p.as_ref(), &a).await;
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    cache.note_size("s3://bucket/", &p, SIZE);
+    assert_eq!(
+        one_range(&cached, &p, 0..MIB).await.expect("block 0"),
+        vec![mib(&a, 0, 1)]
+    );
+    cache.wait_idle().await;
+    put(&store, p.as_ref(), &b).await;
+    assert_eq!(
+        one_range(&cached, &p, MIB..2 * MIB).await.expect("block 1"),
+        vec![mib(&b, 1, 2)]
+    );
+    cache.wait_idle().await;
+    assert_eq!(
+        one_range(&cached, &p, 0..MIB).await.expect("block 0 again"),
+        vec![mib(&b, 0, 1)],
+        "block 0 served from version A's resident block"
+    );
+    assert_eq!(
+        cached.head(&p).await.expect("head").size,
+        SIZE + MIB,
+        "the new size"
+    );
+}
+
+/// An object sized by `note_size` (no HEAD, so no e-tag to pin to) read by
+/// one `get_ranges` range of several GETs, rewritten behind the wrapper's
+/// back between them: the range is one version, and nothing of version A
+/// stays resident.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noted_size_range_of_several_gets_never_mixes_versions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let (a, b) = (data(15, SIZE), data(16, SIZE));
+    put(&store, p.as_ref(), &a).await;
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    cache.note_size("s3://bucket/", &p, SIZE);
+    // One block per GET: the range takes four GETs; the second finds B.
+    *store.swap_before_get.lock() = Some((2, p.clone(), b.clone()));
+    let got = one_range(&cached, &p, 0..SIZE).await;
+    match &got {
+        Ok(got) => assert!(
+            got == &vec![a.clone()] || got == &vec![b.clone()],
+            "the range mixes versions A and B"
+        ),
+        Err(e) => eprintln!("the range failed: {e}"),
+    }
+    cache.wait_idle().await;
+    assert_eq!(
+        one_range(&cached, &p, 0..SIZE).await.expect("again"),
+        vec![b.clone()],
+        "the next read is all version B"
+    );
+}
+
+/// The same split by a resident block: the range needs two GETs either side
+/// of it, and the second finds B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noted_size_range_split_by_a_resident_block_never_mixes_versions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let (a, b) = (data(17, SIZE), data(18, SIZE));
+    put(&store, p.as_ref(), &a).await;
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    cache.note_size("s3://bucket/", &p, SIZE);
+    assert_eq!(
+        one_range(&cached, &p, MIB..2 * MIB).await.expect("block 1"),
+        vec![mib(&a, 1, 2)]
+    );
+    cache.wait_idle().await;
+    let before = store.gets();
+    *store.swap_before_get.lock() = Some((before + 2, p.clone(), b.clone()));
+    let got = one_range(&cached, &p, 0..3 * MIB).await;
+    match &got {
+        Ok(got) => assert!(
+            got == &vec![mib(&a, 0, 3)] || got == &vec![mib(&b, 0, 3)],
+            "the range mixes versions A and B"
+        ),
+        Err(e) => eprintln!("the range failed: {e}"),
+    }
+    cache.wait_idle().await;
+    assert_eq!(
+        one_range(&cached, &p, 0..SIZE).await.expect("again"),
+        vec![b.clone()],
+        "the next read is all version B"
+    );
+}
+
+/// After one read of an object sized by `note_size`, later reads are pinned
+/// to the version it fetched: a rewrite behind the wrapper's back is
+/// detected, never mixed with resident blocks of version A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noted_size_read_pins_later_reads() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let (a, b) = (data(19, SIZE), data(20, SIZE));
+    put(&store, p.as_ref(), &a).await;
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    cache.note_size("s3://bucket/", &p, SIZE);
+    assert_eq!(
+        one_range(&cached, &p, 0..MIB).await.expect("block 0"),
+        vec![mib(&a, 0, 1)]
+    );
+    cache.wait_idle().await;
+    put(&store, p.as_ref(), &b).await;
+    // Block 0 is resident (A), block 1 is fetched.
+    let got = cached
+        .get_ranges(&p, &[0..MIB, MIB..2 * MIB])
+        .await
+        .expect("both blocks");
+    assert_eq!(
+        got,
+        vec![mib(&b, 0, 1), mib(&b, 1, 2)],
+        "resident block 0 of A mixed with fetched block 1 of B"
+    );
+    cache.wait_idle().await;
+    assert_eq!(
+        one_range(&cached, &p, 0..MIB).await.expect("block 0 again"),
+        vec![mib(&b, 0, 1)],
+        "block 0 served from version A's resident block"
+    );
 }

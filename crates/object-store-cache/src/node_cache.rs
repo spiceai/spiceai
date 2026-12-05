@@ -416,7 +416,9 @@ fn add(counter: &AtomicU64, n: u64) {
 #[derive(Debug, Clone)]
 enum Slot {
     Pending,
-    Ready(Bytes),
+    /// The fetched block, with the object's metadata as its GET (or the
+    /// upload that wrote it) reported it.
+    Ready(Bytes, Arc<StoredMeta>),
     /// The leader read its requested part from a resident block. A waiter
     /// reads its own part from that block.
     Resident,
@@ -424,7 +426,7 @@ enum Slot {
 }
 
 enum Shared {
-    Bytes(Bytes),
+    Bytes(Bytes, Arc<StoredMeta>),
     Resident,
     Missing,
 }
@@ -460,6 +462,10 @@ struct Gate {
     changes: u64,
     /// Of `tickets`, those of upload admissions still writing blocks.
     admitting: u64,
+    /// The version entry writes of the object wrote at `.0`, the eviction
+    /// generation: later writes of another version are dropped, so the
+    /// object's blocks and its stored metadata stay of one version.
+    writing: Option<(u64, Pin)>,
 }
 
 /// Namespace → path → gate, for objects with reads in progress.
@@ -815,8 +821,8 @@ struct SlotGuard {
 }
 
 impl SlotGuard {
-    fn ready(&self, bytes: Bytes) {
-        self.tx.send_replace(Slot::Ready(bytes));
+    fn ready(&self, bytes: Bytes, meta: &Arc<StoredMeta>) {
+        self.tx.send_replace(Slot::Ready(bytes, Arc::clone(meta)));
     }
 
     fn resident(&self) {
@@ -989,6 +995,34 @@ impl Pin {
         };
         same(&self.e_tag, e_tag) && same(&self.version, version)
     }
+
+    /// True when `meta` names the pinned version, which then also pins what
+    /// `meta` adds (an e-tag or version the pin did not know).
+    pub(crate) fn narrow(&mut self, meta: &StoredMeta) -> bool {
+        self.narrow_to(meta.e_tag.as_deref(), meta.version.as_deref())
+    }
+
+    /// [`Pin::narrow`] to another pin's version.
+    pub(crate) fn narrow_pin(&mut self, other: &Pin) -> bool {
+        self.narrow_to(other.e_tag.as_deref(), other.version.as_deref())
+    }
+
+    fn narrow_to(&mut self, e_tag: Option<&str>, version: Option<&str>) -> bool {
+        if !self.admits(e_tag, version) {
+            return false;
+        }
+        if self.e_tag.is_none() {
+            self.e_tag = e_tag.map(str::to_string);
+        }
+        if self.version.is_none() {
+            self.version = version.map(str::to_string);
+        }
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.e_tag.is_none() && self.version.is_none()
+    }
 }
 
 /// A read's hold on its object for the read's whole lifetime, across every
@@ -999,11 +1033,13 @@ impl Pin {
 pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
-/// touched, and the object's metadata as reported by a GET the read made
-/// (`None` when every block was resident or fetched by another read).
+/// touched, the object's metadata as reported by a GET the read made
+/// (`None` when every block was resident or fetched by another read), and
+/// the version every block was checked to be of, as far as it is known.
 pub(crate) struct Served {
     pub parts: Vec<Bytes>,
     pub fetched_meta: Option<Arc<StoredMeta>>,
+    pub version: Pin,
 }
 
 /// Blocks by their position in a read.
@@ -1691,9 +1727,12 @@ impl NodeCache {
     ) -> Result<Served, ReadError> {
         self.count_bypass();
         let (bytes, meta) = get_pinned(ctx.inner, ctx.path, ctx.size, range, ctx.pin).await?;
+        let mut version = ctx.pin.clone();
+        version.narrow(&meta);
         Ok(Served {
             parts: vec![bytes],
             fetched_meta: Some(Arc::new(meta)),
+            version,
         })
     }
 
@@ -1768,13 +1807,23 @@ impl NodeCache {
             self.core.await_shared(waiting)
         );
         let (fetched, mut fetched_meta) = fetched?;
+        // Every block the read returns is of the version it is pinned to, or,
+        // unpinned, of the version its first GET reported: blocks fetched by
+        // this read or another, and (checked below) resident ones.
+        let mut version = ctx.pin.clone();
+        if fetched_meta.as_ref().is_some_and(|m| !version.narrow(m)) {
+            return Err(ReadError::Changed);
+        }
         for (j, bytes) in fetched {
             blocks[j] = Some(bytes);
         }
         let mut resident = Vec::new();
         for (j, got) in shared {
             match got {
-                Shared::Bytes(bytes) => {
+                Shared::Bytes(bytes, meta) => {
+                    if !version.narrow(&meta) {
+                        return Err(ReadError::Changed);
+                    }
                     hit += 1;
                     blocks[j] = Some(bytes);
                 }
@@ -1806,10 +1855,23 @@ impl NodeCache {
         add(&self.core.counters.hits, hit);
         if !unresolved.is_empty() {
             let (direct, meta) = self.fetch_direct(ctx, first, &unresolved).await?;
+            if meta.as_ref().is_some_and(|m| !version.narrow(m)) {
+                return Err(ReadError::Changed);
+            }
             for (j, bytes) in direct {
                 blocks[j] = Some(bytes);
             }
             fetched_meta = fetched_meta.or(meta);
+        }
+        // The object's resident blocks are all of the version their stored
+        // metadata names (entry writes of another version are dropped): one
+        // that is not this read's version means the object changed.
+        if !version.is_empty()
+            && let Some(info) = self.resident_info(&ctx.ns.name, ctx.path)
+            && info.size == ctx.size
+            && !version.narrow(&info.meta)
+        {
+            return Err(ReadError::Changed);
         }
 
         let parts = blocks
@@ -1840,6 +1902,7 @@ impl NodeCache {
         Ok(Served {
             parts,
             fetched_meta,
+            version,
         })
     }
 
@@ -1892,6 +1955,12 @@ impl NodeCache {
             .buffered(self.core.tuning.gets_in_flight)
             .try_collect()
             .await?;
+        // Each run is its own GET: runs that report different versions mean
+        // the object changed between them.
+        let mut version = Pin::default();
+        if filled.iter().any(|(_, m)| !version.narrow(m)) {
+            return Err(ReadError::Changed);
+        }
         let meta = filled.first().map(|(_, m)| Arc::clone(m));
         Ok((filled.into_iter().flat_map(|(b, _)| b).collect(), meta))
     }
@@ -1922,6 +1991,14 @@ impl NodeCache {
         .buffered(self.core.tuning.gets_in_flight)
         .try_collect()
         .await?;
+        let mut version = Pin::default();
+        if fetched
+            .iter()
+            .flat_map(|(_, m)| m)
+            .any(|m| !version.narrow(m))
+        {
+            return Err(ReadError::Changed);
+        }
         let meta = fetched.iter().find_map(|(_, m)| m.clone()).map(Arc::new);
         Ok((fetched.into_iter().flat_map(|(b, _)| b).collect(), meta))
     }
@@ -1986,7 +2063,7 @@ impl FillPart {
         let meta = Arc::new(meta);
         let mut out = Vec::with_capacity(bytes.len());
         for ((j, key, slot), block) in part.into_iter().zip(bytes) {
-            slot.ready(block.clone());
+            slot.ready(block.clone(), &meta);
             let job = WriteJob {
                 key,
                 bytes: block.clone(),
@@ -2193,12 +2270,37 @@ impl Core {
     /// Starts an entry write under `ticket`, or `None` when the object was
     /// evicted since the ticket was taken, is held for a change, or its
     /// namespace is off.
-    fn begin_put<'a>(&self, ticket: &'a Ticket) -> Option<PutGuard<'a>> {
+    ///
+    /// Also `None` for an entry of another version than the object's entries
+    /// written or being written: the first version written stays until the
+    /// object is evicted, and a read that finds the other one evicts it.
+    fn begin_put<'a>(
+        &self,
+        ticket: &'a Ticket,
+        key: &BlockKey,
+        meta: &StoredMeta,
+    ) -> Option<PutGuard<'a>> {
         let mut gates = self.gates.lock();
         let gate = gates.get_mut(&ticket.ns.name, &ticket.path)?;
         if gate.generation != ticket.generation || gate.held > 0 || ticket.ns.is_disabled() {
             return None;
         }
+        let mut version = match &gate.writing {
+            Some((generation, pin)) if *generation == gate.generation => pin.clone(),
+            _ => self
+                .store
+                .object_info(&key.store, &key.path, key.block_size)
+                .filter(|info| info.size == key.object_size)
+                .map(|info| Pin {
+                    e_tag: info.meta.e_tag,
+                    version: info.meta.version,
+                })
+                .unwrap_or_default(),
+        };
+        if !version.narrow(meta) {
+            return None;
+        }
+        gate.writing = Some((gate.generation, version));
         gate.putting += 1;
         Some(PutGuard { ticket })
     }
@@ -2321,7 +2423,9 @@ impl Core {
                 .await
             {
                 Ok(Ok(slot)) => match &*slot {
-                    Slot::Ready(bytes) => (j, Shared::Bytes(bytes.clone()), false),
+                    Slot::Ready(bytes, meta) => {
+                        (j, Shared::Bytes(bytes.clone(), Arc::clone(meta)), false)
+                    }
                     Slot::Resident => (j, Shared::Resident, false),
                     Slot::Pending | Slot::Failed => (j, Shared::Missing, false),
                 },
@@ -2369,7 +2473,7 @@ impl Core {
             add(&self.counters.dropped_fills, 1);
             return;
         };
-        let Some(_putting) = self.begin_put(&ticket) else {
+        let Some(_putting) = self.begin_put(&ticket, &key, &meta) else {
             add(&self.counters.dropped_fills, 1);
             return;
         };
@@ -3087,7 +3191,7 @@ impl AdmitUpload {
                 // Dropping the slot fails it: waiting reads go to the store.
                 match source.block(offset, len).await {
                     Some(block) => {
-                        slot.ready(block.clone());
+                        slot.ready(block.clone(), &meta);
                         ready = Some((slot, block));
                     }
                     None => add(&core.counters.dropped_fills, 1),
@@ -3181,4 +3285,78 @@ fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
     let quarter = (budget / 4).min(crate::block_store::slab::DEFAULT_SLAB_BYTES);
     let aligned = quarter - quarter % HEADER_LEN as u64;
     aligned.max(entry)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::*;
+
+    fn meta(e_tag: &str) -> StoredMeta {
+        StoredMeta {
+            e_tag: Some(e_tag.to_string()),
+            last_modified: None,
+            version: None,
+        }
+    }
+
+    /// An entry write of another version than the object's resident blocks,
+    /// or than its entries already written, is dropped: an object's blocks
+    /// and its stored metadata are always of one version.
+    #[tokio::test]
+    async fn entry_writes_of_another_version_are_dropped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig::new(tmp.path(), 1 << 30))
+            .await
+            .expect("open");
+        let core = &cache.core;
+        let ns = core.namespace("s3://bucket/");
+        let b = core.tuning.block_bytes;
+        let size = 4 * b;
+
+        // Resident blocks of version A.
+        let resident = Path::from("t/resident.vortex");
+        let object = object_key(&ns, &resident, size, b);
+        core.store
+            .put(
+                &object.block(0),
+                Bytes::from(vec![1u8; to_usize(b)]),
+                &meta("A"),
+            )
+            .await
+            .expect("put block 0");
+        let ticket = core.enter(&ns, resident.as_ref());
+        assert!(
+            core.begin_put(&ticket, &object.block(1), &meta("B"))
+                .is_none(),
+            "a write of version B beside resident blocks of A"
+        );
+        assert!(
+            core.begin_put(&ticket, &object.block(1), &meta("A"))
+                .is_some()
+        );
+        assert!(
+            core.begin_put(&ticket, &object.block(1), &StoredMeta::NONE)
+                .is_some(),
+            "a write that names no version"
+        );
+
+        // No resident blocks: the first version written wins.
+        let fresh = Path::from("t/fresh.vortex");
+        let object = object_key(&ns, &fresh, size, b);
+        let ticket = core.enter(&ns, fresh.as_ref());
+        drop(
+            core.begin_put(&ticket, &object.block(0), &meta("A"))
+                .expect("first write"),
+        );
+        assert!(
+            core.begin_put(&ticket, &object.block(1), &meta("B"))
+                .is_none(),
+            "a write of version B after a write of A"
+        );
+        assert!(
+            core.begin_put(&ticket, &object.block(1), &meta("A"))
+                .is_some()
+        );
+    }
 }
