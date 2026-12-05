@@ -1,0 +1,32 @@
+# Batch 4a, task 4: the n = 100 rerun that b4-depth-first-mem30.toml
+# prescribes. At n = 30 (RES/b4-depth-first-mem30-20261031-124557) Q6 was
+# settled by order statistics (depth 32 within the spread of the best;
+# depths 8 and 16 not within: every sample slower than every depth-32 sample
+# by more than S30), and Q1 was undecided for depths 16 and 32. So only Q1 is
+# rerun, with depth 8 (A/A, for the spread), 16 and 32 (16 competes for the
+# best Q1 P90). 20 processes per arm and repetition, 5 repetitions (n = 100),
+# new seeds 46000 + 20 * rep + i. Added after the freeze; binary 7d7d2b91.
+#
+#   cache-bench suite suites/b4-depth-first-mem100.toml
+#
+# Decision for mem: Q6 from the n = 30 order statistics above; Q1 by the
+# plan's rule on this run's P90 (S = |P90(8) - P90(8, A/A)|, within if
+# P90 <= best + S); then the point rows (b4-depth-point-mem.toml).
+
+name = "b4-depth-first-mem100"
+repetitions = 5
+first_rep = 1
+arms = ["mem:reader_depth=8", "mem:reader_depth=16", "mem:reader_depth=32"]
+aa = "mem:reader_depth=8"
+reference = "mem:reader_depth=8"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "q1"
+phases = "first"
+samples = 1
+processes = 20
+seed = 46000

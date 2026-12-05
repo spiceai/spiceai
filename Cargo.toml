@@ -149,6 +149,7 @@ members = [
     "tools/spicescript",
     "tools/testoperator",
     "tools/chbench-driver",
+    "tools/cache-bench",
     "tools/parsley",
     "tools/pdf-parse",
     "tools/pdf-split",
