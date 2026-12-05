@@ -45,8 +45,8 @@ use serde_json::json;
 use super::types::{
     AnthropicModelVariant, CacheControlEphemeral, ContentBlock, ContentParam, MessageCreateParams,
     MessageCreateResponse, MessageParam, MessageRole, MetadataParam, ResponseContentBlock,
-    ResponseTextBlock, StopReason, TextBlockParam, ToolChoiceParam, ToolResultBlockParam,
-    ToolUseBlockParam, default_max_tokens, tool_from_completion_tools,
+    ResponseTextBlock, StopReason, TextBlockParam, ThinkingBlock, ToolChoiceParam,
+    ToolResultBlockParam, ToolUseBlockParam, default_max_tokens, tool_from_completion_tools,
 };
 use super::types_stream::{StreamErrorContext, transform_stream};
 use super::{
@@ -200,8 +200,9 @@ fn create_completion_message(
     role: &MessageRole,
 ) -> Result<ChatCompletionResponseMessage, Box<dyn std::error::Error + Send + Sync>> {
     let mut content = String::new();
+    let mut reasoning = String::new();
 
-    // Convert tool calls and add message text to `content`
+    // Convert tool calls, add message text to `content` and thinking to `reasoning`
     let tool_calls: Vec<ChatCompletionMessageToolCalls> = blocks
         .iter()
         .filter_map(|b| match b {
@@ -230,10 +231,13 @@ fn create_completion_message(
                 content.push_str(text);
                 None
             }
-            ResponseContentBlock::Thinking(_) => {
-                // Internal thinking is not exposed to the user
+            // Joined without a separator, as a client joins the streamed `thinking_delta`s. The
+            // signature has no `OpenAI` counterpart and is dropped.
+            ResponseContentBlock::Thinking(ThinkingBlock { thinking, .. }) => {
+                reasoning.push_str(thinking);
                 None
             }
+            // Redacted thinking is encrypted and has no text to show.
             ResponseContentBlock::RedactedThinking(_) | ResponseContentBlock::ServerToolUse(_) => {
                 None
             }
@@ -241,7 +245,7 @@ fn create_completion_message(
         .collect::<Result<Vec<_>, Box<dyn std::error::Error + Send + Sync>>>()?;
 
     Ok(ChatCompletionResponseMessage {
-        reasoning_content: None,
+        reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
         tool_calls: Some(tool_calls),
         refusal: None,
         annotations: None,

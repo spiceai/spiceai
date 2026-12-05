@@ -23,8 +23,9 @@ use crate::bedrock::api_error;
 use crate::bedrock::chat::guardrail::GuardRail;
 use crate::bedrock::chat::reasoning::{ReasoningControl, ReasoningRequest};
 use crate::bedrock::chat::util::{
-    ResponseParts, chat_choice_stream, convert_usage, into_fallible_stream, to_api_error,
-    tool_config, try_convert_finish_reason, try_convert_role, value_to_document,
+    ResponseParts, chat_choice_stream, convert_usage, into_fallible_stream,
+    reasoning_choice_stream, to_api_error, tool_config, try_convert_finish_reason,
+    try_convert_role, value_to_document,
 };
 use crate::bedrock::model_id::ModelId;
 use crate::chat::Chat;
@@ -64,8 +65,8 @@ use aws_sdk_bedrockruntime::types::{
     ConverseStreamOutput as ConverseStreamOutputPacket, GuardrailConfiguration,
     GuardrailStreamConfiguration, InferenceConfiguration, JsonSchemaDefinition, Message,
     MessageStartEvent, MessageStopEvent, OutputConfig, OutputFormat, OutputFormatStructure,
-    OutputFormatType, SystemContentBlock, ToolResultContentBlock, ToolResultStatus,
-    ToolUseBlockDelta, ToolUseBlockStart,
+    OutputFormatType, ReasoningContentBlockDelta, SystemContentBlock, ToolResultContentBlock,
+    ToolResultStatus, ToolUseBlockDelta, ToolUseBlockStart,
 };
 use aws_smithy_types::Document;
 use futures::stream::StreamExt;
@@ -728,6 +729,8 @@ struct StreamState {
     role: Option<Role>,
     content_block_index_to_tool_details: HashMap<i32, ToolUseBlockStart>,
     content_block_index_to_delta_idx: HashMap<i32, u32>,
+    /// The content block of the last reasoning fragment streamed, if any.
+    reasoning_block_index: Option<i32>,
 }
 
 impl StreamState {
@@ -835,9 +838,30 @@ impl StreamState {
                 vec![],
                 Some(convert_usage(&usage)),
             )),
-            // An `OpenAI` stream delta has no reasoning field, so reasoning text, signatures and
-            // redacted reasoning yield no chunk. The Anthropic provider drops thinking deltas the
-            // same way.
+            ConverseStreamOutputPacket::ContentBlockDelta(ContentBlockDeltaEvent {
+                delta:
+                    Some(ContentBlockDeltaType::ReasoningContent(ReasoningContentBlockDelta::Text(
+                        text,
+                    ))),
+                content_block_index,
+                ..
+            }) if !text.is_empty() => {
+                // The non-streamed reply joins reasoning blocks with a newline. A fragment that
+                // opens a new block starts with one, so the two modes carry the same text.
+                let reasoning = match self.reasoning_block_index {
+                    Some(previous) if previous != content_block_index => format!("\n{text}"),
+                    _ => text,
+                };
+                self.reasoning_block_index = Some(content_block_index);
+                Some(create_stream_response(
+                    self.id.as_str(),
+                    &self.model,
+                    vec![reasoning_choice_stream(reasoning, self.role)],
+                    None,
+                ))
+            }
+            // Signatures and redacted (encrypted) reasoning have no text to show, and an empty
+            // fragment is no reasoning, so they yield no chunk.
             ConverseStreamOutputPacket::ContentBlockDelta(ContentBlockDeltaEvent {
                 delta: Some(ContentBlockDeltaType::ReasoningContent(_)),
                 ..
@@ -930,7 +954,7 @@ mod tests {
             .expect("converse output should build")
     }
 
-    fn reasoning_block(text: &str) -> ContentBlock {
+    pub(super) fn reasoning_block(text: &str) -> ContentBlock {
         ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(
             ReasoningTextBlock::builder()
                 .text(text)
@@ -948,7 +972,7 @@ mod tests {
         BedrockConverse::new(Arc::new(BedrockClient::from(&config)), model_id.to_string())
     }
 
-    fn converted_message(blocks: Vec<ContentBlock>) -> ChatCompletionResponseMessage {
+    pub(super) fn converted_message(blocks: Vec<ContentBlock>) -> ChatCompletionResponseMessage {
         converse("test-model")
             .convert_converse_output(converse_reply(blocks))
             .expect("converse output should convert")
@@ -1038,9 +1062,7 @@ mod tests {
 mod stream_tests {
     use super::*;
     use async_openai::types::chat::{ChatChoiceStream, FinishReason};
-    use aws_sdk_bedrockruntime::types::{
-        ContentBlockStopEvent, ReasoningContentBlockDelta, StopReason,
-    };
+    use aws_sdk_bedrockruntime::types::{ContentBlockStopEvent, StopReason};
     use aws_smithy_types::Blob;
 
     fn delta_packet(index: i32, delta: ContentBlockDeltaType) -> ConverseStreamOutputPacket {
@@ -1070,10 +1092,10 @@ mod stream_tests {
     }
 
     #[test]
-    fn reasoning_deltas_yield_no_chunk() {
+    fn signature_redacted_and_empty_reasoning_deltas_yield_no_chunk() {
         let mut state = StreamState::default();
         for delta in [
-            ReasoningContentBlockDelta::Text("The user asks for a sum.".to_string()),
+            ReasoningContentBlockDelta::Text(String::new()),
             ReasoningContentBlockDelta::Signature("c2lnbmF0dXJl".to_string()),
             ReasoningContentBlockDelta::RedactedContent(Blob::new(b"opaque".to_vec())),
         ] {
@@ -1084,9 +1106,27 @@ mod stream_tests {
         }
     }
 
+    #[test]
+    fn a_reasoning_text_delta_yields_reasoning_content_only() {
+        let mut state = StreamState::default();
+        let chunk = state
+            .convert_packet(reasoning_packet(
+                0,
+                ReasoningContentBlockDelta::Text("The user asks for a sum.".to_string()),
+            ))
+            .expect("a reasoning fragment yields a chunk")
+            .expect("the chunk converts");
+        let delta = &chunk.choices[0].delta;
+        assert_eq!(
+            delta.reasoning_content.as_deref(),
+            Some("The user asks for a sum.")
+        );
+        assert_eq!(delta.content, None);
+    }
+
     /// Regression test for #15410: a reasoning delta stopped the stream with an error.
     #[test]
-    fn reasoning_stream_yields_only_answer_text_and_finish_reason() {
+    fn reasoning_stream_yields_reasoning_then_answer_text_and_finish_reason() {
         let packets = vec![
             ConverseStreamOutputPacket::MessageStart(
                 MessageStartEvent::builder()
@@ -1124,6 +1164,11 @@ mod stream_tests {
             .filter_map(|choice| choice.delta.content.as_deref())
             .collect();
         assert_eq!(content, "4");
+        let reasoning: String = choices
+            .iter()
+            .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+            .collect();
+        assert_eq!(reasoning, "2+2 is 4.");
         assert!(
             choices
                 .iter()
@@ -1133,5 +1178,106 @@ mod stream_tests {
             choices.last().and_then(|choice| choice.finish_reason),
             Some(FinishReason::Stop)
         );
+    }
+
+    /// The streamed and non-streamed forms of one synthetic reply, with two reasoning blocks
+    /// around a redacted one, carry the same reasoning and answer.
+    #[test]
+    fn streamed_and_non_streamed_replies_carry_the_same_reasoning() {
+        let packets = vec![
+            ConverseStreamOutputPacket::MessageStart(
+                MessageStartEvent::builder()
+                    .role(ConversationRole::Assistant)
+                    .build()
+                    .expect("message start event should build"),
+            ),
+            reasoning_packet(
+                0,
+                ReasoningContentBlockDelta::Text("The user asks".to_string()),
+            ),
+            reasoning_packet(
+                0,
+                ReasoningContentBlockDelta::Text(" for 17 + 25.".to_string()),
+            ),
+            reasoning_packet(
+                0,
+                ReasoningContentBlockDelta::Signature("c2lnbmF0dXJl".to_string()),
+            ),
+            stop_block_packet(0),
+            reasoning_packet(
+                1,
+                ReasoningContentBlockDelta::RedactedContent(Blob::new(b"opaque".to_vec())),
+            ),
+            stop_block_packet(1),
+            reasoning_packet(
+                2,
+                ReasoningContentBlockDelta::Text("That is 42.".to_string()),
+            ),
+            stop_block_packet(2),
+            delta_packet(3, ContentBlockDeltaType::Text("17 + 25".to_string())),
+            delta_packet(3, ContentBlockDeltaType::Text(" = 42".to_string())),
+            stop_block_packet(3),
+            ConverseStreamOutputPacket::MessageStop(
+                MessageStopEvent::builder()
+                    .stop_reason(StopReason::EndTurn)
+                    .build()
+                    .expect("message stop event should build"),
+            ),
+        ];
+        let message = super::tests::converted_message(vec![
+            super::tests::reasoning_block("The user asks for 17 + 25."),
+            ContentBlock::ReasoningContent(
+                aws_sdk_bedrockruntime::types::ReasoningContentBlock::RedactedContent(Blob::new(
+                    b"opaque".to_vec(),
+                )),
+            ),
+            super::tests::reasoning_block("That is 42."),
+            ContentBlock::Text("17 + 25 = 42".to_string()),
+        ]);
+
+        let mut state = StreamState::default();
+        let chunks: Vec<CreateChatCompletionStreamResponse> = packets
+            .into_iter()
+            .filter_map(|packet| state.convert_packet(packet))
+            .collect::<Result<_, _>>()
+            .expect("the stream converts");
+        let deltas: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| &chunk.choices)
+            .map(|choice| &choice.delta)
+            .collect();
+
+        for delta in &deltas {
+            assert!(
+                delta.reasoning_content.is_none() || delta.content.is_none(),
+                "a chunk carries both: {delta:?}"
+            );
+        }
+        let last_reasoning = deltas
+            .iter()
+            .rposition(|d| d.reasoning_content.is_some())
+            .expect("a reasoning chunk");
+        let first_answer = deltas
+            .iter()
+            .position(|d| d.content.is_some())
+            .expect("an answer chunk");
+        assert!(
+            last_reasoning < first_answer,
+            "reasoning follows the answer"
+        );
+        let streamed_reasoning: String = deltas
+            .iter()
+            .filter_map(|d| d.reasoning_content.as_deref())
+            .collect();
+        let streamed_content: String = deltas.iter().filter_map(|d| d.content.as_deref()).collect();
+
+        let reasoning = message
+            .reasoning_content
+            .as_deref()
+            .expect("the non-streamed reply carries reasoning");
+        assert!(!reasoning.is_empty());
+        assert_eq!(reasoning, "The user asks for 17 + 25.\nThat is 42.");
+        assert_eq!(streamed_reasoning, reasoning);
+        assert_eq!(Some(streamed_content.as_str()), message.content.as_deref());
     }
 }
