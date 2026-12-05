@@ -43,6 +43,12 @@ pub const PARALLEL_MIN_RECORDS: usize = 4_096;
 /// The fewest records one rayon task decodes.
 const MIN_RECORDS_PER_TASK: usize = 128;
 
+/// The most rayon tasks one export's records are decoded by. An export decoded across every core
+/// at once holds them all from concurrent queries until its slowest task ends; at most this many
+/// tasks leave the rest of the pool to queries and to other exports, which fill it between them
+/// under load.
+pub const MAX_TASKS_PER_EXPORT: usize = 4;
+
 /// The deepest `AnyValue` nesting (in attributes, a body, or a resource's or scope's attributes)
 /// the parallel decode accepts. prost stops at 100 nested messages counted from the message it
 /// starts at, and a record decoded on its own starts three messages shallower than it sits in the
@@ -136,7 +142,7 @@ fn decode_parallel_from(body: &[u8], min_records: usize) -> Option<ExportLogsSer
     }
     let decoded: Vec<LogRecord> = records
         .par_iter()
-        .with_min_len(MIN_RECORDS_PER_TASK)
+        .with_min_len(MIN_RECORDS_PER_TASK.max(records.len().div_ceil(MAX_TASKS_PER_EXPORT)))
         .map(|bytes| LogRecord::decode(*bytes).ok().filter(record_within_depth))
         .collect::<Option<Vec<_>>>()?;
     let mut decoded = decoded.into_iter();

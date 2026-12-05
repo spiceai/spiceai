@@ -491,6 +491,10 @@ const PARALLEL_PREPARE_MIN_RECORDS: usize = otlp_logs_decode::PARALLEL_MIN_RECOR
 /// The fewest records one rayon task prepares.
 const MIN_RECORDS_PER_PREPARE_TASK: usize = 128;
 
+/// The most rayon tasks one window is prepared by, for the reason the decode caps its tasks: a
+/// window spread over every core holds them all from concurrent queries until its slowest task ends.
+const MAX_TASKS_PER_PREPARE_WINDOW: usize = otlp_logs_decode::MAX_TASKS_PER_EXPORT;
+
 /// Every record of `window`, in order, prepared for appending ([`PreparedRecord::new`]); in
 /// parallel on the rayon pool when the window holds at least `parallel_min_records`. Preparing a
 /// record reads only that record and its resource and scope, so the order the pool prepares them
@@ -509,7 +513,9 @@ fn prepare_records<'a>(
     }
     window
         .par_iter()
-        .with_min_len(MIN_RECORDS_PER_PREPARE_TASK)
+        .with_min_len(
+            MIN_RECORDS_PER_PREPARE_TASK.max(window.len().div_ceil(MAX_TASKS_PER_PREPARE_WINDOW)),
+        )
         .map(prepare)
         .collect()
 }
