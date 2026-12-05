@@ -366,17 +366,25 @@ the wrapper's remembered size for the paths it changes.
 
 ### Write-through caching (cache on write)
 
-The store write completes first; only then are the bytes admitted. A put or
-multipart upload of a data file of any size keeps its
-payload until the store's call returns. On success the wrapper admits it
-through the same hold that evicted the path (`Hold::convert_for_upload`),
-only if no other change of the path started or ended meanwhile and, for a
-multipart upload, every part resolved successfully. A failed put
-(`PutMode::Create`, `Update`), a failed or dropped part, an abort, or an
-overlapping delete, rename or copy admits nothing. The blocks are cut on a
-blocking thread and queued to the writer on their own lane; each block takes
-one of 64 permits before it is queued and waits for one rather than being
-dropped, so the queue holds at most 64 blocks.
+The store write completes first; only then are the bytes admitted. A put of
+a data file of any size keeps a refcounted clone of its payload until the
+store's call returns. A multipart upload writes each part to
+`<cache dir>/staging/<n>.part` at the part's offset while the part uploads
+(parts may finish in any order), at most 64 blocks of parts at once across
+the cache, and releases the part's payload once both finish. On success the
+wrapper admits the object through the same hold that evicted the path
+(`Hold::convert_for_upload`), only if no other change of the path started or
+ended meanwhile and, for a multipart upload, every part uploaded and was
+staged. A failed put (`PutMode::Create`, `Update`), a failed or dropped part,
+a failed `complete`, an abort, a dropped upload, or an overlapping delete,
+rename or copy admits nothing, and the staged file is removed; the cache's
+open removes files a crash left in `staging/`. Staged bytes are never read
+by queries, and they count against the volume's free-space floor, not the
+budget. A put's blocks are cut on a blocking thread and a multipart upload's
+are read back from its staged file one block at a time; each block takes one
+of 64 permits before it is queued on the upload lane and waits for one
+rather than being dropped. The writer asks the read-fill lane and the upload
+lane first in turn, so neither starves the other.
 
 The upload reports a size, an e-tag and a version, but no modification time,
 so a HEAD of an uploaded object asks the store once; when the answer matches

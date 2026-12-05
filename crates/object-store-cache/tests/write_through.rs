@@ -25,7 +25,7 @@ limitations under the License.
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,12 +39,13 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UpdateVersion, UploadPart,
 };
-use object_store_cache::testing::{self, Tuning};
+use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 use object_store_cache::{Cacheable, NodeCache};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::read_path::{MIB, TestStore, assert_same, config, data};
+use crate::read_path::{MIB, TestStore, assert_same, config, data, put};
+use crate::support::{FaultStore, poll_until};
 
 const NS: &str = "s3://bucket/";
 
@@ -53,13 +54,16 @@ type PutHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 /// [`TestStore`] with upload faults: a put runs `put_hook` before it reaches
 /// the store; a multipart upload's part `fail_part` fails without reaching
 /// the store, and part `stall_part` reaches it only once `release` is
-/// notified (so dropping its future means it never does).
+/// notified (so dropping its future means it never does); with
+/// `fail_complete` set, completing an upload fails. Parts reach the store as
+/// copies, so the store never keeps the caller's payload alive.
 #[derive(Default)]
 struct UploadStore {
     inner: Arc<TestStore>,
     put_hook: Mutex<Option<PutHook>>,
     fail_part: Mutex<Option<usize>>,
     stall_part: Mutex<Option<usize>>,
+    fail_complete: Mutex<bool>,
     release: Arc<Notify>,
 }
 
@@ -80,6 +84,7 @@ struct FaultyUpload {
     next: usize,
     fail_part: Option<usize>,
     stall_part: Option<usize>,
+    fail_complete: bool,
     release: Arc<Notify>,
 }
 
@@ -116,10 +121,20 @@ impl MultipartUpload for FaultyUpload {
             }
             .boxed();
         }
-        self.inner.put_part(data)
+        let mut copy = Vec::with_capacity(data.content_length());
+        for chunk in &data {
+            copy.extend_from_slice(chunk);
+        }
+        self.inner.put_part(PutPayload::from(copy))
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
+        if self.fail_complete {
+            return Err(object_store::Error::Generic {
+                store: "UploadStore",
+                source: "complete refused".into(),
+            });
+        }
         self.inner.complete().await
     }
 
@@ -154,6 +169,7 @@ impl ObjectStore for UploadStore {
             next: 0,
             fail_part: *self.fail_part.lock(),
             stall_part: *self.stall_part.lock(),
+            fail_complete: *self.fail_complete.lock(),
             release: Arc::clone(&self.release),
         }))
     }
@@ -968,4 +984,208 @@ async fn concurrent_puts_reads_and_heads_stay_correct() {
             store.inner.inner.head(&p).await.expect("store head")
         );
     }
+}
+
+/// The files under the cache's `staging/` directory, by name.
+fn staging_files(dir: &std::path::Path) -> Vec<String> {
+    match std::fs::read_dir(dir.join("staging")) {
+        Ok(entries) => entries
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read staging: {e}"),
+    }
+}
+
+/// Bytes whose owner records when the last reference to them is dropped.
+struct Tracked {
+    bytes: Vec<u8>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl AsRef<[u8]> for Tracked {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A part's payload is released once the part succeeded, before the upload
+/// completes, and the completed upload is still admitted whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn part_payload_is_released_once_the_part_succeeds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/released.vortex");
+    let parts = [data(40, 5 * MIB + 3), data(41, 5 * MIB), data(42, 2 * MIB + 9)];
+    let mut upload = cached.put_multipart(&p).await.expect("multipart");
+    let mut all = BytesMut::new();
+    for (i, part) in parts.iter().enumerate() {
+        all.extend_from_slice(part);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let payload = PutPayload::from_bytes(Bytes::from_owner(Tracked {
+            bytes: part.to_vec(),
+            dropped: Arc::clone(&dropped),
+        }));
+        upload.put_part(payload).await.expect("part");
+        poll_until(
+            Duration::from_secs(5),
+            &format!("part {i}'s payload released before complete()"),
+            || dropped.load(Ordering::SeqCst),
+        )
+        .await;
+    }
+    upload.complete().await.expect("complete");
+    cache.wait_idle().await;
+    let all = all.freeze();
+    assert_eq!(cache.stats().written_through_bytes, all.len() as u64);
+    assert_same(&get_all(&cached, &p).await, &all, "whole object");
+    assert_eq!(gets(&store), 0, "served from the cache");
+    poll_until(Duration::from_secs(5), "staging removed", || {
+        staging_files(tmp.path()).is_empty()
+    })
+    .await;
+}
+
+/// Parts that resolve in another order than they were started are admitted
+/// at their own offsets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_resolved_out_of_order_are_admitted_in_order() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/out-of-order.vortex");
+    let parts = [data(43, 3 * MIB + 5), data(44, 2 * MIB - 1), data(45, 4 * MIB)];
+    let mut upload = cached.put_multipart(&p).await.expect("multipart");
+    let futures: Vec<_> = parts
+        .iter()
+        .map(|part| upload.put_part(PutPayload::from_bytes(part.clone())))
+        .collect();
+    for f in futures.into_iter().rev() {
+        f.await.expect("part");
+    }
+    upload.complete().await.expect("complete");
+    cache.wait_idle().await;
+    let all: Bytes = parts.concat().into();
+    assert_eq!(cache.stats().written_through_bytes, all.len() as u64);
+    assert_same(&get_all(&cached, &p).await, &all, "whole object");
+    assert_eq!(gets(&store), 0, "served from the cache");
+}
+
+/// A failed `complete()` or a dropped upload admits nothing and leaves no
+/// staged bytes behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_complete_or_dropped_upload_admits_nothing() {
+    for drop_it in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(UploadStore::default());
+        *store.fail_complete.lock() = !drop_it;
+        let cache = open(tmp.path()).await;
+        let cached = wrap(&cache, &store);
+        let p = Path::from("t/never.vortex");
+        let mut upload = cached.put_multipart(&p).await.expect("multipart");
+        for seed in [46, 47] {
+            upload
+                .put_part(PutPayload::from_bytes(data(seed, 3 * MIB)))
+                .await
+                .expect("part");
+        }
+        if drop_it {
+            drop(upload);
+        } else {
+            upload.complete().await.expect_err("complete fails");
+        }
+        cache.wait_idle().await;
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.written_through_bytes, stats.entries),
+            (0, 0),
+            "dropped: {drop_it}: {stats:?}"
+        );
+        poll_until(
+            Duration::from_secs(5),
+            &format!("staging removed, dropped: {drop_it}"),
+            || staging_files(tmp.path()).is_empty(),
+        )
+        .await;
+    }
+}
+
+/// Staged bytes left by a crash are removed when the cache opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staging_left_by_a_crash_is_removed_at_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("staging")).expect("mkdir");
+    std::fs::write(tmp.path().join("staging").join("7.part"), b"left over").expect("write");
+    let _cache = open(tmp.path()).await;
+    assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
+}
+
+/// An upload's blocks are written while a long read keeps the fill queue
+/// full: read fills do not starve uploads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_is_written_while_a_long_read_fills_the_queue() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
+    let slow = Arc::new(FaultStore {
+        put_delay: Duration::from_millis(20),
+        ..FaultStore::new(slabs)
+    });
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            block_bytes: MIB,
+            max_get_bytes: MIB,
+            gets_in_flight: 4,
+            write_queue: 4,
+            concurrent_writes: 1,
+            ..Tuning::default()
+        },
+        Arc::clone(&slow) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let big = Path::from("t/big.vortex");
+    put(&store.inner, big.as_ref(), &data(48, 64 * MIB)).await;
+    let cached = wrap(&cache, &store);
+    let read_done = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (cached, big, read_done) = (Arc::clone(&cached), big.clone(), Arc::clone(&read_done));
+        tokio::spawn(async move {
+            let got = get_all(&cached, &big).await;
+            read_done.store(true, Ordering::SeqCst);
+            got.len()
+        })
+    };
+    poll_until(Duration::from_secs(5), "the read is filling", || {
+        cache.stats().fill_bytes >= 4 * MIB
+    })
+    .await;
+    let small = Path::from("t/small.vortex");
+    cached
+        .put(&small, PutPayload::from_bytes(data(49, MIB)))
+        .await
+        .expect("put");
+    poll_until(Duration::from_secs(10), "the upload's block written", || {
+        cache.stats().written_through_bytes == MIB
+    })
+    .await;
+    assert!(
+        !read_done.load(Ordering::SeqCst),
+        "the upload waited for the whole read: {:?}",
+        cache.stats()
+    );
+    assert_eq!(reader.await.expect("join"), to_usize(64 * MIB));
+}
+
+fn to_usize(n: u64) -> usize {
+    usize::try_from(n).expect("fits")
 }

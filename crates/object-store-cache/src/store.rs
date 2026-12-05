@@ -99,7 +99,9 @@ use parking_lot::Mutex;
 
 use crate::block_store::StoredMeta;
 use crate::lru::Lru;
-use crate::node_cache::{Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served};
+use crate::node_cache::{
+    Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Staging, UploadBytes,
+};
 
 /// Decides which paths of a wrapped store hold immutable objects the cache
 /// may keep.
@@ -670,24 +672,15 @@ impl fmt::Debug for CachedObjectStore {
 /// The parts of a multipart upload through the wrapper, for write-through.
 #[derive(Debug, Default)]
 struct UploadParts {
-    /// The parts' payloads in upload order (refcounted, not copied); `None`
-    /// once a part failed.
-    payloads: Option<Vec<PutPayload>>,
-    /// Bytes of every part started.
+    /// Bytes of every part started: the next part's offset.
     size: u64,
     started: usize,
-    /// Parts whose upload resolved successfully.
+    /// Parts whose upload resolved successfully and whose bytes are staged.
     succeeded: usize,
-    /// Set when a part failed or its future was dropped before it resolved:
-    /// what the store holds is then unknown.
+    /// Set when a part failed or its future was dropped before it resolved
+    /// (what the store holds is then unknown), or its bytes could not be
+    /// staged: the upload then admits nothing.
     failed: bool,
-}
-
-impl UploadParts {
-    fn fail(&mut self) {
-        self.failed = true;
-        self.payloads = None;
-    }
 }
 
 /// One part's upload in progress. Dropped before it resolved, it marks the
@@ -704,7 +697,7 @@ impl PartGuard {
         if ok {
             parts.succeeded += 1;
         } else {
-            parts.fail();
+            parts.failed = true;
         }
     }
 }
@@ -712,14 +705,16 @@ impl PartGuard {
 impl Drop for PartGuard {
     fn drop(&mut self) {
         if !self.resolved {
-            self.parts.lock().fail();
+            self.parts.lock().failed = true;
         }
     }
 }
 
 /// A multipart upload through the wrapper: its path stays held until the
-/// upload completes, is aborted or is dropped. A completed upload whose every
-/// part resolved successfully is admitted ([`NodeCache::admit_upload`]).
+/// upload completes, is aborted or is dropped. Each part is staged on disk
+/// as its upload runs and its payload released once both finish; a completed
+/// upload whose every part resolved successfully is admitted from the staged
+/// bytes ([`NodeCache::admit_upload`]).
 #[derive(Debug)]
 struct HeldUpload {
     inner: Box<dyn MultipartUpload>,
@@ -728,27 +723,37 @@ struct HeldUpload {
     location: Path,
     hold: Option<Hold>,
     parts: Arc<Mutex<UploadParts>>,
+    /// `None` when no staging file could be created: the upload then admits
+    /// its size and e-tag but no bytes.
+    staging: Option<Arc<Staging>>,
 }
 
 #[async_trait]
 impl MultipartUpload for HeldUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        {
+        let offset = {
             let mut parts = self.parts.lock();
             parts.started += 1;
+            let offset = parts.size;
             parts.size = parts.size.saturating_add(data.content_length() as u64);
-            if let Some(payloads) = &mut parts.payloads {
-                payloads.push(data.clone());
-            }
-        }
+            offset
+        };
+        // A refcounted clone, held only until the part is staged.
+        let stage = self.staging.clone().map(|s| (s, data.clone()));
         let part = self.inner.put_part(data);
         let mut guard = PartGuard {
             parts: Arc::clone(&self.parts),
             resolved: false,
         };
         async move {
-            let done = part.await;
-            guard.resolve(done.is_ok());
+            let staged = async move {
+                match stage {
+                    Some((staging, payload)) => staging.write(offset, payload).await,
+                    None => true,
+                }
+            };
+            let (done, staged) = futures::join!(part, staged);
+            guard.resolve(done.is_ok() && staged);
             done
         }
         .boxed()
@@ -757,6 +762,7 @@ impl MultipartUpload for HeldUpload {
     async fn complete(&mut self) -> Result<PutResult> {
         let done = self.inner.complete().await;
         let parts = std::mem::take(&mut *self.parts.lock());
+        let staging = self.staging.take();
         if let (Ok(put), Some(hold)) = (&done, &self.hold)
             && !parts.failed
             && parts.succeeded == parts.started
@@ -767,7 +773,7 @@ impl MultipartUpload for HeldUpload {
                 &self.location,
                 parts.size,
                 put,
-                parts.payloads,
+                staging.map(UploadBytes::Staged),
             );
         }
         self.hold = None;
@@ -776,7 +782,8 @@ impl MultipartUpload for HeldUpload {
 
     async fn abort(&mut self) -> Result<()> {
         let aborted = self.inner.abort().await;
-        self.parts.lock().fail();
+        self.parts.lock().failed = true;
+        self.staging = None;
         self.hold = None;
         aborted
     }
@@ -796,7 +803,7 @@ impl ObjectStore for CachedObjectStore {
         let hold = self.hold(&[location]).await;
         let size = payload.content_length() as u64;
         // A refcounted clone of the caller's payload, not a copy.
-        let kept = (size > 0).then(|| payload.clone());
+        let kept = (size > 0).then(|| UploadBytes::Payload(payload.clone()));
         let put = self.inner.put_opts(location, payload, opts).await;
         if let Ok(result) = &put {
             self.cache.admit_upload(
@@ -805,7 +812,7 @@ impl ObjectStore for CachedObjectStore {
                 location,
                 size,
                 result,
-                kept.map(|p| vec![p]),
+                kept,
             );
         }
         put
@@ -821,16 +828,15 @@ impl ObjectStore for CachedObjectStore {
         }
         let hold = self.hold(&[location]).await;
         let inner = self.inner.put_multipart_opts(location, opts).await?;
+        let staging = self.cache.begin_staging().await;
         Ok(Box::new(HeldUpload {
             inner,
             cache: Arc::clone(&self.cache),
             ns: Arc::clone(&self.ns),
             location: location.clone(),
             hold: Some(hold),
-            parts: Arc::new(Mutex::new(UploadParts {
-                payloads: Some(Vec::new()),
-                ..UploadParts::default()
-            })),
+            parts: Arc::new(Mutex::new(UploadParts::default())),
+            staging,
         }))
     }
 
