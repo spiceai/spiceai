@@ -916,6 +916,7 @@ impl Runtime {
         Arc::clone(&self.tools)
     }
 
+    #[cfg(feature = "mcp")]
     #[must_use]
     pub fn mcp_schemas(&self) -> Arc<runtime_tools::mcp::server::McpSchemaSnapshot> {
         Arc::clone(&self.mcp_schemas)

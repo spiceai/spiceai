@@ -42,9 +42,7 @@ const REFRESH_SQL: &str = "SELECT id FROM depth_events WHERE id > 1";
 async fn routes(rt: &Arc<Runtime>) -> Router {
     let search = Arc::new(SearchEngine::new(
         rt.datafusion() as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
-        parse_explicit_primary_keys(rt.app())
-            .await
-            .into(),
+        parse_explicit_primary_keys(rt.app()).await.into(),
         runtime::search::util::RuntimeTableProviderExplorer,
     ));
     super::routes::routes(

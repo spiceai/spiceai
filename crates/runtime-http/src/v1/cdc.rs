@@ -180,12 +180,7 @@ mod tests {
         );
 
         // A one-byte body: `after` is the null branch and the datum ends there.
-        let response = post(
-            Path(dataset.to_string()),
-            headers,
-            Bytes::from_static(&[0]),
-        )
-        .await;
+        let response = post(Path(dataset.to_string()), headers, Bytes::from_static(&[0])).await;
         drop(registration);
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

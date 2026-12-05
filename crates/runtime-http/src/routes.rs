@@ -713,7 +713,8 @@ pub(crate) fn routes(
 
     // The executor registry only exists when the runtime is in scheduler role; it is `None`
     // otherwise. `/v1/ready`'s executor gating reads it through this layer.
-    let executor_registry: Option<Arc<ExecutorRegistry>> = rt.datafusion().executor_registry().cloned();
+    let executor_registry: Option<Arc<ExecutorRegistry>> =
+        rt.datafusion().executor_registry().cloned();
 
     let unauthenticated_router = Router::new()
         .route("/health", get(|| async { "ok\n" }))

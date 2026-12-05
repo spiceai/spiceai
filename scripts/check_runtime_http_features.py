@@ -11,15 +11,20 @@ on `runtime/models` without `runtime-http/models` compiles cleanly and ships a
 is not enough: this resolves each build's features through every workspace crate.
 
 For every workspace package with a normal dependency on `runtime-http`, it checks
-the default build, the build with no default features, and each of the package's
-features on its own. Resolved features are a union over the requested ones, so a
-combination can only fail if one of its members fails alone.
+the default build, the build with no default features, the build with all of the
+package's features, and each of its features alone and in every pair. Without weak
+dependency features (`dep?/feature`), resolution is a union over the requested
+features, so the single-feature builds cover every combination. A weak request
+fires only once another feature activates its dependency, which the pairs and the
+all-features build cover for one such hop. A skew that needs three or more
+features to appear (two weak hops) is beyond this guard.
 
 Resolution is computed here from `cargo metadata --no-deps` (one call, about a
 second) rather than by asking `cargo tree` per build, which takes most of a minute
-because cargo serializes those calls on its own lock. Only workspace crates can
-turn on `runtime` features, so following path dependencies is enough. Run with
-`--cargo-tree` to check this resolver against `cargo tree` for every build.
+for the single-feature builds alone because cargo serializes those calls on its own
+lock. Only workspace crates can turn on `runtime` features, so following path
+dependencies is enough. Run with `--cargo-tree` to check this resolver against
+`cargo tree` for every build except the pairs.
 
 Deliberately not a compile-time assertion: cargo unifies features across every
 package one invocation selects, so an assertion inside `runtime-http` fails any
@@ -50,6 +55,7 @@ class Resolver:
 
     def __init__(self, packages: dict[str, dict]):
         self.packages = packages
+        self._deps: dict[str, dict[str, dict]] = {}
 
     def resolve(self, root: str, features: list[str], default: bool) -> dict[str, set[str]]:
         self.enabled: dict[str, set[str]] = {}
@@ -67,10 +73,13 @@ class Resolver:
 
     def deps(self, pkg: str) -> dict[str, dict]:
         """`pkg`'s normal dependencies on workspace crates, by the name its features use."""
+        if pkg in self._deps:
+            return self._deps[pkg]
         out = {}
         for d in self.packages[pkg].get("dependencies", []):
             if d.get("kind") is None and d.get("name") in self.packages and d.get("path"):
                 out[d.get("rename") or d["name"]] = d
+        self._deps[pkg] = out
         return out
 
     def visit(self, pkg: str) -> None:
@@ -165,6 +174,52 @@ def cargo_tree(package: str, args: list[str]) -> tuple[set[str], set[str]] | Non
     return mirrored(found)
 
 
+def builds_for(packages: dict[str, dict]) -> list[tuple[str, str, list[str], bool]]:
+    """The builds to check: (package, label, requested features, default features on)."""
+    builds: list[tuple[str, str, list[str], bool]] = []
+    for name, pkg in sorted(packages.items()):
+        if not any(
+            d.get("name") == "runtime-http" and d.get("kind") is None
+            for d in pkg.get("dependencies", [])
+        ):
+            continue
+        features = sorted(f for f in pkg.get("features", {}) if f != "default")
+        builds.append((name, "default features", [], True))
+        builds.append((name, "no default features", [], False))
+        builds.append((name, "all features", features, False))
+        for i, f in enumerate(features):
+            builds.append((name, f"only `{f}`", [f], False))
+            for g in features[i + 1 :]:
+                builds.append((name, f"only `{f}` and `{g}`", [f, g], False))
+    return builds
+
+
+def mismatches(packages: dict[str, dict], builds) -> list[str] | None:
+    """One message per build whose `runtime` has a mirrored feature `runtime-http` lacks.
+
+    `None` when a build never reaches `runtime-http`, which the caller reports as a
+    tooling error rather than a clean result.
+    """
+    resolver = Resolver(packages)
+    out = []
+    for package, label, feats, default in builds:
+        got = mirrored(resolver.resolve(package, feats, default))
+        if got is None:
+            print(f"error: resolving `{package}` did not reach `runtime-http`.", file=sys.stderr)
+            return None
+        rt, http = got
+        missing = sorted(rt - http)
+        if missing:
+            forwards = ", ".join(f"`runtime-http/{f}`" for f in missing)
+            out.append(
+                f"error: `{package}` with {label} turns on `runtime` feature(s) "
+                f"{', '.join(f'`{f}`' for f in missing)} but not {forwards}, so it would build "
+                f"without the HTTP routes they gate. Add {forwards} to the feature that turns "
+                f"them on in `{package}`'s Cargo.toml."
+            )
+    return out
+
+
 def main() -> int:
     verify = "--cargo-tree" in sys.argv[1:]
     meta = cargo_metadata()
@@ -173,30 +228,16 @@ def main() -> int:
     if "runtime" not in packages or "runtime-http" not in packages:
         print("error: the workspace has no `runtime` or `runtime-http` package.", file=sys.stderr)
         return 2
-
-    builds: list[tuple[str, str, list[str], bool]] = []
-    for name, pkg in sorted(packages.items()):
-        if not any(
-            d.get("name") == "runtime-http" and d.get("kind") is None
-            for d in pkg.get("dependencies", [])
-        ):
-            continue
-        builds.append((name, "default features", [], True))
-        builds.append((name, "no default features", [], False))
-        for feature in sorted(pkg.get("features", {})):
-            if feature != "default":
-                builds.append((name, f"only `{feature}`", [feature], False))
-
-    resolver = Resolver(packages)
-    results = []
-    for name, _, feats, default in builds:
-        got = mirrored(resolver.resolve(name, feats, default))
-        if got is None:
-            print(f"error: resolving `{name}` did not reach `runtime-http`.", file=sys.stderr)
-            return 2
-        results.append(got)
+    builds = builds_for(packages)
+    if not builds:
+        print("error: no workspace package depends on `runtime-http`.", file=sys.stderr)
+        return 2
 
     if verify:
+        checked = [b for b in builds if " and " not in b[1]]
+        resolver = Resolver(packages)
+        ours = [mirrored(resolver.resolve(n, f, d)) for n, _, f, d in checked]
+
         def tree(build):
             name, _, feats, default = build
             args = ([] if default else ["--no-default-features"]) + (
@@ -205,29 +246,20 @@ def main() -> int:
             return cargo_tree(name, args)
 
         with ThreadPoolExecutor(max_workers=8) as pool:
-            oracle = list(pool.map(tree, builds))
-        disagreements = [
-            (b, r, o) for b, r, o in zip(builds, results, oracle) if r != o
-        ]
+            oracle = list(pool.map(tree, checked))
+        disagreements = [(b, r, o) for b, r, o in zip(checked, ours, oracle) if r != o]
         for (name, label, _, _), r, o in disagreements:
             print(f"error: resolver disagrees with `cargo tree` for `{name}` with {label}: {r} vs {o}")
         if disagreements:
             return 2
-        print(f"resolver agrees with `cargo tree` on all {len(builds)} builds.")
+        print(f"resolver agrees with `cargo tree` on all {len(checked)} non-pair builds.")
 
-    mismatches = 0
-    for (package, label, _, _), (rt, http) in zip(builds, results):
-        missing = sorted(rt - http)
-        if missing:
-            mismatches += 1
-            forwards = ", ".join(f"`runtime-http/{f}`" for f in missing)
-            print(
-                f"error: `{package}` with {label} turns on `runtime` feature(s) "
-                f"{', '.join(f'`{f}`' for f in missing)} but not {forwards}, so it would build "
-                f"without the HTTP routes they gate. Add {forwards} to the feature that turns "
-                f"them on in `{package}`'s Cargo.toml."
-            )
-    if mismatches:
+    found = mismatches(packages, builds)
+    if found is None:
+        return 2
+    for message in found:
+        print(message)
+    if found:
         return 1
     print(f"runtime-http features match runtime's in all {len(builds)} builds checked.")
     return 0

@@ -102,8 +102,8 @@ use futures::{Stream, StreamExt};
 
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
-use runtime_datafusion::error::is_partitions_unavailable;
 use runtime::datafusion::request_context_extension::DataFusionContextExtension;
+use runtime_datafusion::error::is_partitions_unavailable;
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
