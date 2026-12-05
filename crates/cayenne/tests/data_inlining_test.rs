@@ -50,6 +50,7 @@ test_with_backends!(test_inline_scan_batches_scale_with_writes_not_rows);
 test_with_backends!(test_wide_rows_still_reach_the_coalesce);
 test_with_backends!(test_roundtrip_mixed_inline_and_vortex);
 test_with_backends!(test_roundtrip_across_reopen);
+test_with_backends!(test_large_inline_entry_is_stored_compressed);
 test_with_backends!(test_roundtrip_exceeds_byte_threshold);
 test_with_backends!(test_pk_upsert_inline_mutation);
 test_with_backends!(test_pk_delete_inline_mutation);
@@ -718,12 +719,15 @@ async fn test_inline_writer_fallback_preserves_buffered_and_remaining_batches(
 }
 
 /// Collect all rows from `SELECT * FROM t ORDER BY <key>` into a single batch.
-/// Batches an inline entry actually holds, decoded from its stored IPC blob.
+/// Batches an inline entry actually holds, decoded from its stored payload.
 ///
 /// `deserialize_ipc_to_batch` is module-private to the crate, so an integration
-/// test cannot call it; this is the same `StreamReader` round-trip.
+/// test cannot call it; this is the same `StreamReader` round-trip, over the IPC
+/// stream the crate's own decoder takes out of the payload.
 fn inline_entry_batches(entry: &cayenne::metadata::InlinedData) -> Vec<RecordBatch> {
-    arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(entry.data_ipc.as_slice()), None)
+    let stream = cayenne::inline_payload::ipc_stream(&entry.data_ipc)
+        .expect("inline entry payload is not readable");
+    arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(stream.as_ref()), None)
         .expect("inline entry is not a readable IPC stream")
         .collect::<Result<_, _>>()
         .expect("inline entry batches")
@@ -1144,6 +1148,113 @@ async fn test_roundtrip_across_reopen(
     // Inlined count should still be 3 after reopen (blob lives in metastore).
     assert_eq!(fixture.catalog.get_inlined_data_count(&table_id).await?, 3);
 
+    Ok(())
+}
+
+/// An inline entry whose IPC stream reaches the compression floor is stored
+/// compressed, and its rows read back exactly: from the stored payload, and
+/// from a reopened table that must decode it from the metastore.
+async fn test_large_inline_entry_is_stored_compressed(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const ROWS: i64 = 1_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let (table, _ctx) = create_table(&fixture, "rt_compressed", Arc::clone(&schema)).await?;
+    let table_id = fixture.catalog.get_table("rt_compressed").await?.table_id;
+
+    let ids: Vec<i64> = (0..ROWS).collect();
+    let bodies: Vec<Option<String>> = ids
+        .iter()
+        .map(|i| {
+            (i % 97 != 0).then(|| {
+                format!(
+                    "2026-12-05T04:10:{:02}Z INFO checkout-service pod=checkout-{} request {i} completed status=200 path=/api/cart",
+                    i % 60,
+                    i % 7
+                )
+            })
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(bodies.clone())),
+        ],
+    )?;
+    let mut raw_stream = Vec::new();
+    {
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut raw_stream, &schema)?;
+        writer.write(&batch)?;
+        writer.finish()?;
+    }
+    assert!(
+        raw_stream.len() >= cayenne::inline_payload::COMPRESS_MIN_BYTES,
+        "the test batch must reach the compression floor: {} bytes",
+        raw_stream.len()
+    );
+    common::insert_batch(&table, batch.clone()).await?;
+
+    let entries = fixture.catalog.get_inlined_data(&table_id).await?;
+    assert_eq!(
+        entries.len(),
+        1,
+        "one write should produce one inline entry"
+    );
+    let stored = &entries[0].data_ipc;
+    assert!(
+        stored.starts_with(&cayenne::inline_payload::MAGIC),
+        "a {}-byte stream must be stored compressed",
+        raw_stream.len()
+    );
+    assert!(
+        stored.len() * 4 < raw_stream.len(),
+        "{} raw bytes stored as {}",
+        raw_stream.len(),
+        stored.len()
+    );
+    let decoded = inline_entry_batches(&entries[0]);
+    assert_eq!(decoded.len(), 1);
+    assert!(
+        decoded[0].columns() == batch.columns(),
+        "the stored payload must decode to the written rows"
+    );
+
+    drop(table);
+    let ctx2 = SessionContext::new();
+    let reopened = cayenne::CayenneTableProviderBuilder::new(
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        ctx2.runtime_env(),
+    )
+    .open("rt_compressed")
+    .await?;
+    ctx2.register_table("rt_compressed", Arc::new(reopened))?;
+    let got = collect_sorted(&ctx2, "SELECT id, body FROM rt_compressed ORDER BY id").await?;
+    let got_ids = got
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("id");
+    let got_bodies = got
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("body");
+    assert_eq!(got_ids.values(), ids.as_slice());
+    let got_bodies: Vec<Option<String>> =
+        got_bodies.iter().map(|v| v.map(str::to_string)).collect();
+    assert_eq!(
+        got_bodies, bodies,
+        "a reopened table must read the compressed entry's rows"
+    );
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        ROWS,
+        "the rows are still inline after the reopen"
+    );
     Ok(())
 }
 

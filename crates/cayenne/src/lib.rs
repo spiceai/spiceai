@@ -62,6 +62,10 @@ pub mod cayenne_catalog;
 #[cfg(feature = "partition-table-provider")]
 pub mod ddl;
 pub mod hll;
+/// The stored form of an inline entry's rows. Public for the crate's integration
+/// tests, which read stored entries back; not a stable API.
+#[doc(hidden)]
+pub mod inline_payload;
 pub mod json_shred;
 #[cfg(feature = "partition-table-provider")]
 pub use ddl::CayenneDdlHandler;

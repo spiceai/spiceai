@@ -1438,6 +1438,14 @@ fn deserialize_ipc_to_batch(
     })
 }
 
+/// Decode an inline entry's stored payload ([`crate::inline_payload`]) to its
+/// batches: a raw IPC stream, or a compressed one.
+fn deserialize_inlined_entry(
+    payload: &[u8],
+) -> std::result::Result<Vec<RecordBatch>, arrow::error::ArrowError> {
+    deserialize_ipc_to_batch(&crate::inline_payload::ipc_stream(payload)?)
+}
+
 /// Tombstone payload format discriminator (cycle-5 TASK 2a).
 ///
 /// The byte is a PREFIX on the `delete_ipc` blob. It can never collide with a
@@ -37168,6 +37176,12 @@ impl CayenneTableProvider {
 
         // --- Past this point, inlining WILL proceed (all size checks passed). ---
 
+        // The admission cap above judges the raw stream; the metastore stores it
+        // compressed from a size floor up (`inline_payload`), since the durable
+        // commit below runs inside the table's serialized write and its time
+        // grows with the entry's size.
+        let ipc_bytes = self.compress_inline_payload(ipc_bytes).await?;
+
         // The rewrite below reads the inline view readers see, so an inline
         // write whose publish still waits for its commit must publish first.
         self.wait_for_held_publishes().await?;
@@ -37297,6 +37311,29 @@ impl CayenneTableProvider {
             append_slot: Some(append_slot),
             own_append,
         }))
+    }
+
+    /// The payload to store for an inline entry's IPC stream
+    /// ([`crate::inline_payload::compress`]), compressed on rayon rather than on
+    /// the async task when the stream is long enough to be compressed.
+    async fn compress_inline_payload(&self, ipc_bytes: Vec<u8>) -> Result<Vec<u8>> {
+        if !crate::inline_payload::worth_compressing(ipc_bytes.len()) {
+            return Ok(ipc_bytes);
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::inline_payload::compress(ipc_bytes)
+            }));
+            let _ = tx.send(stored);
+        });
+        match rx.await {
+            Ok(Ok(stored)) => Ok(stored),
+            Ok(Err(_)) | Err(_) => Err(Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: INLINE_COMPRESS_STOPPED_MESSAGE.to_string(),
+            }),
+        }
     }
 
     /// How many times the inline cache has been refilled from the metastore —
@@ -37956,7 +37993,7 @@ impl CayenneTableProvider {
         entry: InlinedData,
         inlined_deletions: &InlinedDeletionMaps,
     ) -> Result<InlinedViewEntry> {
-        let entry_batches = deserialize_ipc_to_batch(&entry.data_ipc)
+        let entry_batches = deserialize_inlined_entry(&entry.data_ipc)
             .map_err(|e| super::Error::Arrow { source: e })?;
         let entry_batches = self.adapt_inlined_batches_to_live_schema(entry_batches)?;
         // Pre-filter stats are a conservative superset: tombstone removal can only
@@ -44722,7 +44759,7 @@ impl CayenneTableProvider {
         let mut matched_deleted_rows = 0_usize;
 
         for entry in inlined_data {
-            let batches = deserialize_ipc_to_batch(&entry.data_ipc)?;
+            let batches = deserialize_inlined_entry(&entry.data_ipc)?;
             // Same widening-evolution adaptation the cached read path applies: a
             // DELETE predicate naming an added column must resolve against rows
             // written before it existed.
@@ -50305,6 +50342,10 @@ const INLINE_FLUSH_CACHE_STORE_WAIT: std::time::Duration = std::time::Duration::
 /// The error a read or write of the inline rows returns when the parallel decode
 /// of their entries stopped before it finished (it panicked).
 const INLINE_DECODE_STOPPED_MESSAGE: &str = "Failed to decode the inline rows: the decode task stopped before it finished; retry the query or write";
+
+/// The error an inline write returns when the compression of its entry stopped
+/// before it finished (it panicked).
+const INLINE_COMPRESS_STOPPED_MESSAGE: &str = "Failed to compress the inline rows: the compression task stopped before it finished; retry the write";
 
 /// The appends' entries being added to the inline cache after their publish
 /// ([`CayenneTableProvider::spawn_own_append_cache_store`]): how many are in
