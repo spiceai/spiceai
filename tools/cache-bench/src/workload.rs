@@ -22,7 +22,8 @@ use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
 use crate::disk_cache::fnv;
 
-pub const WORKLOADS: &str = "point-uniform | point-hot | partkey | q6 | q1 | scan-all | maint-read | idle";
+pub const WORKLOADS: &str =
+    "point-uniform | point-hot | partkey | q6 | q1 | scan-all | maint-read | idle";
 
 /// A modeled maintenance read: one GET of the table's largest file, through
 /// the arm's store, not a query.

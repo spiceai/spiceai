@@ -26,18 +26,22 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Args;
-use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
+use datafusion::datasource::listing::{
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+};
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
-use object_store::{ObjectStore, ObjectStoreExt as _};
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use serde_json::json;
 use url::Url;
 use vortex::VortexSessionDefault;
 use vortex::session::VortexSession;
-use vortex_datafusion::{ScanConcurrency, VortexFormat, VortexTableOptions, install_process_segment_cache};
+use vortex_datafusion::{
+    ScanConcurrency, VortexFormat, VortexTableOptions, install_process_segment_cache,
+};
 
 use crate::arms::{self, ArmContext, CacheCounters};
 use crate::column_map::ColumnMap;
@@ -112,7 +116,12 @@ struct QueryEnv {
 }
 
 /// Runs one query of `workload`: latency in ms, rows, digest.
-async fn one_query(ctx: &SessionContext, workload: &str, rng: &mut Rng, env: &QueryEnv) -> Result<(f64, usize, u64)> {
+async fn one_query(
+    ctx: &SessionContext,
+    workload: &str,
+    rng: &mut Rng,
+    env: &QueryEnv,
+) -> Result<(f64, usize, u64)> {
     let sql = workload::query(workload, rng)?;
     if workload == workload::IDLE {
         let t = Instant::now();
@@ -130,18 +139,33 @@ async fn one_query(ctx: &SessionContext, workload: &str, rng: &mut Rng, env: &Qu
     let t = Instant::now();
     let batches = ctx.sql(&sql).await?.collect().await?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
-    let rows = batches.iter().map(datafusion::arrow::array::RecordBatch::num_rows).sum::<usize>();
+    let rows = batches
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum::<usize>();
     Ok((ms, rows, digest(&batches)?))
 }
 
-async fn warm(ctx: &SessionContext, workload: &str, rng: &mut Rng, n: usize, env: &QueryEnv) -> Result<()> {
+async fn warm(
+    ctx: &SessionContext,
+    workload: &str,
+    rng: &mut Rng,
+    n: usize,
+    env: &QueryEnv,
+) -> Result<()> {
     for _ in 0..n {
         one_query(ctx, workload, rng, env).await?;
     }
     Ok(())
 }
 
-async fn measure(ctx: &SessionContext, workload: &str, rng: &mut Rng, n: usize, env: &QueryEnv) -> Result<ClientResult> {
+async fn measure(
+    ctx: &SessionContext,
+    workload: &str,
+    rng: &mut Rng,
+    n: usize,
+    env: &QueryEnv,
+) -> Result<ClientResult> {
     let mut lat = Vec::with_capacity(n);
     let mut rows = 0usize;
     let mut phase_digest = 0u64;
@@ -175,7 +199,13 @@ fn phase_specs(phases: &str, default_workload: &str) -> Result<Vec<PhaseSpec>> {
         .map(|p| {
             let (name, rest) = p.split_once('=').unwrap_or((p, default_workload));
             let (wl, samples) = match rest.split_once(':') {
-                Some((w, n)) => (w, Some(n.parse::<usize>().with_context(|| format!("phase '{p}': bad sample count"))?)),
+                Some((w, n)) => (
+                    w,
+                    Some(
+                        n.parse::<usize>()
+                            .with_context(|| format!("phase '{p}': bad sample count"))?,
+                    ),
+                ),
                 None => (rest, None),
             };
             workload::validate(wl)?;
@@ -190,7 +220,11 @@ fn phase_specs(phases: &str, default_workload: &str) -> Result<Vec<PhaseSpec>> {
 
 /// Runs `f` once per client: inline for one client, as concurrent tasks for
 /// more. Returns the clients' streams and results in client order.
-async fn per_client<T, F, Fut>(ctx: &SessionContext, rngs: Vec<Rng>, f: F) -> Result<(Vec<Rng>, Vec<T>)>
+async fn per_client<T, F, Fut>(
+    ctx: &SessionContext,
+    rngs: Vec<Rng>,
+    f: F,
+) -> Result<(Vec<Rng>, Vec<T>)>
 where
     T: Send + 'static,
     F: Fn(SessionContext, Rng) -> Fut,
@@ -205,7 +239,10 @@ where
             results.push(r);
         }
     } else {
-        let handles: Vec<_> = rngs.into_iter().map(|rng| tokio::spawn(f(ctx.clone(), rng))).collect();
+        let handles: Vec<_> = rngs
+            .into_iter()
+            .map(|rng| tokio::spawn(f(ctx.clone(), rng)))
+            .collect();
         for h in handles {
             let (rng, r) = h.await??;
             out_rngs.push(rng);
@@ -230,7 +267,8 @@ fn listing_options(reader_depth: Option<usize>) -> ListingOptions {
 /// the unmodeled store, for the per-region GET counters. Files whose footer
 /// cannot be read have no regions (their GETs count as data).
 async fn regions(setup: &Arc<dyn ObjectStore>, table: &str) -> Result<HashMap<Path, Regions>> {
-    let metas: Vec<object_store::ObjectMeta> = setup.list(Some(&Path::from(table))).try_collect().await?;
+    let metas: Vec<object_store::ObjectMeta> =
+        setup.list(Some(&Path::from(table))).try_collect().await?;
     let mut out = HashMap::new();
     for m in metas {
         if let Ok(map) = ColumnMap::read(setup, &m.location, m.size).await {
@@ -251,7 +289,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let arm = arms::parse(&args.arm)?;
     workload::validate(&args.workload)?;
     let specs = phase_specs(&args.phases, &args.workload)?;
-    let profile_name = args.profile.clone().unwrap_or_else(|| args.store.default_profile().to_string());
+    let profile_name = args
+        .profile
+        .clone()
+        .unwrap_or_else(|| args.store.default_profile().to_string());
     let profile = Profile::by_name(&profile_name)
         .with_context(|| format!("unknown profile '{profile_name}'; expected {PROFILES}"))?;
     anyhow::ensure!(args.concurrency > 0, "--concurrency must be at least 1");
@@ -266,7 +307,11 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let label = format!("{}@{}", args.label, sources::label_suffix());
 
     let raw = args.store.raw()?;
-    let remote = Arc::new(ModeledStore::new(Arc::clone(&raw), profile.clone(), args.seed));
+    let remote = Arc::new(ModeledStore::new(
+        Arc::clone(&raw),
+        profile.clone(),
+        args.seed,
+    ));
     let ctx_arm = ArmContext {
         remote: Arc::clone(&remote),
         raw_remote: Arc::clone(&raw),
@@ -281,13 +326,17 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let schema = {
         let ctx = SessionContext::new();
         ctx.register_object_store(&store_url, Arc::clone(&built.setup_store));
-        listing_options(None).infer_schema(&ctx.state(), &table_url).await?
+        listing_options(None)
+            .infer_schema(&ctx.state(), &table_url)
+            .await?
     };
 
     // Memory caches as Cayenne has them: the process-wide segment cache and
     // the footer cache.
     let cache_cfg = CacheManagerConfig::default().with_metadata_cache_limit(64 << 20);
-    let rt = RuntimeEnvBuilder::new().with_cache_manager(cache_cfg).build_arc()?;
+    let rt = RuntimeEnvBuilder::new()
+        .with_cache_manager(cache_cfg)
+        .build_arc()?;
     rt.register_object_store(&store_url, Arc::clone(&store));
     let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), rt);
     install_process_segment_cache(args.mem_mb * 1024 * 1024);
@@ -310,17 +359,37 @@ pub async fn run(args: RunArgs) -> Result<()> {
         let cfg = ListingTableConfig::new(table_url)
             .with_listing_options(listing_options(None))
             .with_schema(Arc::clone(&schema));
-        setup.register_table("t", Arc::new(ListingTable::try_new(cfg)?.with_cache(Some(Arc::clone(&stats_cache)))))?;
-        setup.sql("SELECT * FROM t WHERE l_orderkey = 0").await?.create_physical_plan().await?;
+        setup.register_table(
+            "t",
+            Arc::new(ListingTable::try_new(cfg)?.with_cache(Some(Arc::clone(&stats_cache)))),
+        )?;
+        setup
+            .sql("SELECT * FROM t WHERE l_orderkey = 0")
+            .await?
+            .create_physical_plan()
+            .await?;
     }
-    ctx.register_table("t", Arc::new(ListingTable::try_new(cfg)?.with_cache(Some(stats_cache))))?;
+    ctx.register_table(
+        "t",
+        Arc::new(ListingTable::try_new(cfg)?.with_cache(Some(stats_cache))),
+    )?;
 
     // The file a `maint-read` phase reads: the table's largest (ties by path).
     let maint = if specs.iter().any(|s| s.workload == workload::MAINT_READ) {
-        let mut metas: Vec<object_store::ObjectMeta> =
-            built.setup_store.list(Some(&Path::from(args.table.as_str()))).try_collect().await?;
-        metas.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.location.cmp(&b.location)));
-        let m = metas.into_iter().next().context("maint-read: the table has no files")?;
+        let mut metas: Vec<object_store::ObjectMeta> = built
+            .setup_store
+            .list(Some(&Path::from(args.table.as_str())))
+            .try_collect()
+            .await?;
+        metas.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| a.location.cmp(&b.location))
+        });
+        let m = metas
+            .into_iter()
+            .next()
+            .context("maint-read: the table has no files")?;
         Some((Arc::clone(&store), m.location))
     } else {
         None
@@ -330,8 +399,13 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let params = arm.params();
     let block_kb = params.get("block_kb").and_then(|v| v.parse::<u64>().ok());
     let n_clients = u64::try_from(args.concurrency)?;
-    let mut rngs: Vec<Rng> = (0..n_clients).map(|c| Rng::for_client(args.seed, c)).collect();
-    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&args.out)?;
+    let mut rngs: Vec<Rng> = (0..n_clients)
+        .map(|c| Rng::for_client(args.seed, c))
+        .collect();
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&args.out)?;
     for spec in &specs {
         let (phase, phase_workload) = (spec.name.as_str(), &spec.workload);
         if phase == "warm" {
@@ -353,7 +427,11 @@ pub async fn run(args: RunArgs) -> Result<()> {
         let started_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let (samples, workload, env) = (spec.samples.unwrap_or(args.samples), phase_workload.clone(), env.clone());
+        let (samples, workload, env) = (
+            spec.samples.unwrap_or(args.samples),
+            phase_workload.clone(),
+            env.clone(),
+        );
         let (r, clients) = per_client(&ctx, rngs, move |c, mut rng| {
             let (workload, env) = (workload.clone(), env.clone());
             async move {
@@ -366,7 +444,11 @@ pub async fn run(args: RunArgs) -> Result<()> {
         let wall = started.elapsed().as_secs_f64();
         let after = remote.stats.snapshot();
         let regions_after = remote.stats.regions_snapshot();
-        let rd: Vec<u64> = regions_after.iter().zip(regions_before.iter()).map(|(a, b)| a - b).collect();
+        let rd: Vec<u64> = regions_after
+            .iter()
+            .zip(regions_before.iter())
+            .map(|(a, b)| a - b)
+            .collect();
         let disk_after = built.stats.counters();
         let dd = diff(disk_after, disk_before);
         let residency = built.stats.residency().await;
@@ -418,7 +500,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
         if clients.len() > 1
             && let Some(obj) = line.as_object_mut()
         {
-            obj.insert("clients".to_string(), serde_json::Value::Array(per_client_json));
+            obj.insert(
+                "clients".to_string(),
+                serde_json::Value::Array(per_client_json),
+            );
         }
         println!("{line}");
 

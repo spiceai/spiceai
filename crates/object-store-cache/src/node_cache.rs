@@ -1515,7 +1515,9 @@ impl NodeCache {
     /// GET. A read keeps at most `gets_in_flight` chunks ahead of its caller.
     pub(crate) fn chunk_bytes(&self) -> u64 {
         let t = &self.core.tuning;
-        (t.max_get_bytes / t.block_bytes).max(1).saturating_mul(t.block_bytes)
+        (t.max_get_bytes / t.block_bytes)
+            .max(1)
+            .saturating_mul(t.block_bytes)
     }
 
     /// Chunks a streamed read keeps in flight ahead of its caller.
@@ -2406,7 +2408,9 @@ pub(crate) struct Staging {
 
 impl fmt::Debug for Staging {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Staging").field("path", &self.path).finish_non_exhaustive()
+        f.debug_struct("Staging")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
     }
 }
 
@@ -2422,12 +2426,12 @@ impl Staging {
         }
         let len = payload.content_length() as u64;
         let limit = self.core.tuning.stage_backlog_bytes;
-        let reserved = self
-            .core
-            .stage_backlog
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_add(len).filter(|total| *total <= limit)
-            });
+        let reserved =
+            self.core
+                .stage_backlog
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                    held.checked_add(len).filter(|total| *total <= limit)
+                });
         if reserved.is_err() {
             self.abandoned.store(true, Ordering::Release);
             return;
@@ -2545,7 +2549,9 @@ struct Backlog {
 
 impl Drop for Backlog {
     fn drop(&mut self) {
-        self.core.stage_backlog.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.core
+            .stage_backlog
+            .fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -2611,13 +2617,19 @@ fn create_staging(dir: &std::path::Path, path: &std::path::Path) -> std::io::Res
     use crate::block_store::slab::{owner_dir, owner_open};
     owner_dir(dir)?;
     owner_open(
-        std::fs::OpenOptions::new().create_new(true).read(true).write(true),
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true),
         path,
     )
 }
 
 #[cfg(not(unix))]
-fn create_staging(_dir: &std::path::Path, _path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn create_staging(
+    _dir: &std::path::Path,
+    _path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

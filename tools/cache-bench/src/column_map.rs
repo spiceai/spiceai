@@ -90,7 +90,8 @@ fn walk(
             }
             _ => col,
         };
-        let z = zones || matches!(layout.slot_type(slot), Some(LayoutChildType::Auxiliary(n)) if &*n == "zones");
+        let z = zones
+            || matches!(layout.slot_type(slot), Some(LayoutChildType::Auxiliary(n)) if &*n == "zones");
         walk(&child, c, z, names, out)?;
     }
     Ok(())
@@ -129,7 +130,12 @@ impl ColumnMap {
             }
         }
         // Segments the layout tree does not reference (none expected) count as other.
-        let referenced: BTreeSet<u64> = per.iter().flatten().chain(other.iter()).map(|r| r.start).collect();
+        let referenced: BTreeSet<u64> = per
+            .iter()
+            .flatten()
+            .chain(other.iter())
+            .map(|r| r.start)
+            .collect();
         for s in segs.iter() {
             let r = s.byte_range();
             last_end = last_end.max(r.end);
@@ -149,7 +155,12 @@ impl ColumnMap {
 
     /// The ranges of `cols`, the file-level metadata and the footer, merged.
     pub fn plan(&self, cols: &BTreeSet<usize>) -> Vec<Range<u64>> {
-        let mut v: Vec<Range<u64>> = cols.iter().filter_map(|c| self.ranges.get(*c)).flatten().cloned().collect();
+        let mut v: Vec<Range<u64>> = cols
+            .iter()
+            .filter_map(|c| self.ranges.get(*c))
+            .flatten()
+            .cloned()
+            .collect();
         v.extend(self.other.iter().cloned());
         if !self.tail.is_empty() {
             v.push(self.tail.clone());
@@ -164,7 +175,10 @@ pub fn block_bytes(ranges: &[Range<u64>], block: u64, size: u64) -> u64 {
     for r in ranges.iter().filter(|r| !r.is_empty()) {
         blocks.extend((r.start / block)..=((r.end - 1) / block));
     }
-    blocks.iter().map(|b| ((b + 1) * block).min(size) - b * block).sum()
+    blocks
+        .iter()
+        .map(|b| ((b + 1) * block).min(size) - b * block)
+        .sum()
 }
 
 /// `cache-bench columns`: per-column bytes of a table, and the bytes a set of
@@ -175,12 +189,18 @@ pub async fn report(data_dir: PathBuf, table: &str, cols: &[String], block_kb: u
     let mut files: Vec<(String, u64)> = std::fs::read_dir(&dir)?
         .filter_map(std::result::Result::ok)
         .filter(|e| e.path().extension().is_some_and(|x| x == "vortex"))
-        .map(|e| Ok((e.file_name().to_string_lossy().to_string(), e.metadata()?.len())))
+        .map(|e| {
+            Ok((
+                e.file_name().to_string_lossy().to_string(),
+                e.metadata()?.len(),
+            ))
+        })
         .collect::<Result<_>>()?;
     files.sort();
     let block = block_kb * 1024;
     let mut totals: Vec<(String, u64)> = Vec::new();
-    let (mut size_all, mut other_all, mut tail_all, mut plan_raw, mut plan_blocks) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut size_all, mut other_all, mut tail_all, mut plan_raw, mut plan_blocks) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut stats_all, mut stats_ranges, mut stats_blocks) = (0u64, 0usize, 0u64);
     for (name, size) in &files {
         let map = ColumnMap::read(&store, &Path::from(format!("{table}/{name}")), *size).await?;
@@ -199,19 +219,28 @@ pub async fn report(data_dir: PathBuf, table: &str, cols: &[String], block_kb: u
                 None => totals.push((n.clone(), b)),
             }
         }
-        let set: BTreeSet<usize> =
-            cols.iter().filter_map(|c| map.names.iter().position(|n| n == c)).collect();
+        let set: BTreeSet<usize> = cols
+            .iter()
+            .filter_map(|c| map.names.iter().position(|n| n == c))
+            .collect();
         let plan = map.plan(&set);
         plan_raw += plan.iter().map(|r| r.end - r.start).sum::<u64>();
         plan_blocks += block_bytes(&plan, block, *size);
         let runs: usize = set.iter().map(|c| map.ranges[*c].len()).sum();
-        println!("file {name} size {size} columns {} ranges-of-selected {runs}", map.names.len());
+        println!(
+            "file {name} size {size} columns {} ranges-of-selected {runs}",
+            map.names.len()
+        );
     }
     #[expect(clippy::cast_precision_loss, reason = "display")]
     let mib = |v: u64| v as f64 / 1_048_576.0;
     #[expect(clippy::cast_precision_loss, reason = "display")]
     let share = |v: u64| 100.0 * v as f64 / size_all as f64;
-    println!("table {table}: {} files, {:.1} MiB", files.len(), mib(size_all));
+    println!(
+        "table {table}: {} files, {:.1} MiB",
+        files.len(),
+        mib(size_all)
+    );
     for (n, b) in &totals {
         println!("  column {n}: {:.1} MiB ({:.1} %)", mib(*b), share(*b));
     }

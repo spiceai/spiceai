@@ -50,8 +50,9 @@ use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, Result,
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -187,7 +188,9 @@ pub fn fnv(s: &str) -> u64 {
 /// Objects whose name is reused for different bytes. The metastore head is
 /// replaced by conditional write and must always be read from the store.
 pub fn is_mutable(location: &Path) -> bool {
-    location.filename().is_some_and(|f| f == "head" || f.starts_with("head."))
+    location
+        .filename()
+        .is_some_and(|f| f == "head" || f.starts_with("head."))
 }
 
 fn to_usize(v: u64) -> usize {
@@ -221,20 +224,35 @@ impl DiskCache {
         opts: &DiskCacheOptions,
     ) -> std::io::Result<Arc<Self>> {
         if opts.block == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "block size must be positive"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "block size must be positive",
+            ));
         }
         if !opts.reuse && dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
         std::fs::create_dir_all(&dir)?;
         let with_probation = opts.admission != Admission::All;
-        let probation_budget = if with_probation { opts.budget_bytes / 8 } else { 0 };
-        let index = new_index(dir.clone(), (opts.budget_bytes - probation_budget) / 1024, false);
-        let probation = with_probation.then(|| new_index(dir.clone(), probation_budget / 1024, true));
+        let probation_budget = if with_probation {
+            opts.budget_bytes / 8
+        } else {
+            0
+        };
+        let index = new_index(
+            dir.clone(),
+            (opts.budget_bytes - probation_budget) / 1024,
+            false,
+        );
+        let probation =
+            with_probation.then(|| new_index(dir.clone(), probation_budget / 1024, true));
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("tmp")) {
+            if std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+            {
                 std::fs::remove_file(entry.path())?;
                 continue;
             }
@@ -271,7 +289,12 @@ impl DiskCache {
             refetch_log: match std::env::var_os("CACHE_BENCH_REFETCH_LOG") {
                 Some(p) => Some(RefetchLog {
                     seen: Mutex::new(HashMap::new()),
-                    out: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p)?),
+                    out: Mutex::new(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(p)?,
+                    ),
                 }),
                 None => None,
             },
@@ -444,9 +467,11 @@ impl DiskCache {
                 waits.push(fut);
             }
         }
-        let runs = futures::future::try_join_all(waits).await.map_err(|e| object_store::Error::Generic {
-            store: "DiskCache",
-            source: e.to_string().into(),
+        let runs = futures::future::try_join_all(waits).await.map_err(|e| {
+            object_store::Error::Generic {
+                store: "DiskCache",
+                source: e.to_string().into(),
+            }
         })?;
         Ok((resident, runs))
     }
@@ -454,7 +479,15 @@ impl DiskCache {
     /// Diagnostic: one JSON line per block of `missing` that this process
     /// fetched before (file, block, size, the earlier and the current request
     /// range, bytes fetched in between, reader).
-    fn log_refetches(&self, log: &RefetchLog, location: &Path, size: u64, r: &Range<u64>, missing: &[u64], reader: Reader) {
+    fn log_refetches(
+        &self,
+        log: &RefetchLog,
+        location: &Path,
+        size: u64,
+        r: &Range<u64>,
+        missing: &[u64],
+        reader: Reader,
+    ) {
         use std::io::Write as _;
         let now = self.stats.fetched_bytes.load(Ordering::Relaxed);
         let mut seen = log.seen.lock();
@@ -481,7 +514,10 @@ impl DiskCache {
     /// Moves a probation entry into the main index.
     async fn promote(&self, probation: &Index, k: &str, kib: u32) {
         let pk = probation_key(k);
-        if tokio::fs::rename(self.dir.join(&pk), self.dir.join(k)).await.is_ok() {
+        if tokio::fs::rename(self.dir.join(&pk), self.dir.join(k))
+            .await
+            .is_ok()
+        {
             self.index.insert(k.to_string(), kib).await;
             probation.invalidate(&pk).await;
             self.stats.promotions.fetch_add(1, Ordering::Relaxed);
@@ -489,21 +525,32 @@ impl DiskCache {
     }
 
     /// Downloads the bytes of a run of blocks.
-    async fn download(&self, location: &Path, size: u64, blocks: &Range<u64>) -> Result<(Range<u64>, Bytes)> {
-        let bytes_range = self.block_range(blocks.start, size).start..self.block_range(blocks.end - 1, size).end;
+    async fn download(
+        &self,
+        location: &Path,
+        size: u64,
+        blocks: &Range<u64>,
+    ) -> Result<(Range<u64>, Bytes)> {
+        let bytes_range =
+            self.block_range(blocks.start, size).start..self.block_range(blocks.end - 1, size).end;
         self.download_range(location, bytes_range).await
     }
 
     /// Downloads a byte range in parts of at most 8 MiB, 16 at a time.
-    async fn download_range(&self, location: &Path, bytes_range: Range<u64>) -> Result<(Range<u64>, Bytes)> {
+    async fn download_range(
+        &self,
+        location: &Path,
+        bytes_range: Range<u64>,
+    ) -> Result<(Range<u64>, Bytes)> {
         let parts: Vec<Range<u64>> = (bytes_range.start..bytes_range.end)
             .step_by(to_usize(self.part))
             .map(|s| s..(s + self.part).min(bytes_range.end))
             .collect();
-        let chunks: Vec<Bytes> = stream::iter(parts.into_iter().map(|p| self.inner.get_range(location, p)))
-            .buffered(16)
-            .try_collect()
-            .await?;
+        let chunks: Vec<Bytes> =
+            stream::iter(parts.into_iter().map(|p| self.inner.get_range(location, p)))
+                .buffered(16)
+                .try_collect()
+                .await?;
         let data = if chunks.len() == 1 {
             chunks.into_iter().next().unwrap_or_default()
         } else {
@@ -513,7 +560,9 @@ impl DiskCache {
             }
             buf.freeze()
         };
-        self.stats.fetched_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.stats
+            .fetched_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok((bytes_range, data))
     }
 
@@ -523,14 +572,26 @@ impl DiskCache {
         self.probation.is_some() && reader == Reader::LargeQuery
     }
 
-    async fn fetch(&self, location: &Path, size: u64, blocks: Range<u64>, reader: Reader) -> Result<(Range<u64>, Bytes)> {
+    async fn fetch(
+        &self,
+        location: &Path,
+        size: u64,
+        blocks: Range<u64>,
+        reader: Reader,
+    ) -> Result<(Range<u64>, Bytes)> {
         let (bytes_range, data) = self.download(location, size, &blocks).await?;
         for b in blocks {
             let br = self.block_range(b, size);
-            let slice = data.slice(to_usize(br.start - bytes_range.start)..to_usize(br.end - bytes_range.start));
+            let slice = data.slice(
+                to_usize(br.start - bytes_range.start)..to_usize(br.end - bytes_range.start),
+            );
             let main_key = self.key(location, size, b);
             let probation = self.to_probation(reader);
-            let k = if probation { probation_key(&main_key) } else { main_key };
+            let k = if probation {
+                probation_key(&main_key)
+            } else {
+                main_key
+            };
             let path = self.dir.join(&k);
             let tmp = self.dir.join(format!("{k}.tmp"));
             let kib = u32::try_from((slice.len() as u64).div_ceil(1024)).unwrap_or(u32::MAX);
@@ -556,11 +617,15 @@ impl DiskCache {
             let us = u64::try_from(written.elapsed().as_micros()).unwrap_or(u64::MAX);
             self.stats.fill_writes.fetch_add(1, Ordering::Relaxed);
             self.stats.fill_write_us.fetch_add(us, Ordering::Relaxed);
-            self.stats.fill_write_max_us.fetch_max(us, Ordering::Relaxed);
+            self.stats
+                .fill_write_max_us
+                .fetch_max(us, Ordering::Relaxed);
             match &self.probation {
                 Some(p) if probation => {
                     p.insert(k, kib).await;
-                    self.stats.probation_fill_bytes.fetch_add(len, Ordering::Relaxed);
+                    self.stats
+                        .probation_fill_bytes
+                        .fetch_add(len, Ordering::Relaxed);
                 }
                 _ => self.index.insert(k, kib).await,
             }
@@ -577,7 +642,12 @@ impl DiskCache {
         self.dir.join(probation_key(k))
     }
 
-    async fn read_local(&self, location: &Path, size: u64, r: &Range<u64>) -> std::io::Result<Bytes> {
+    async fn read_local(
+        &self,
+        location: &Path,
+        size: u64,
+        r: &Range<u64>,
+    ) -> std::io::Result<Bytes> {
         let mut out = BytesMut::with_capacity(to_usize(r.end - r.start));
         for b in self.blocks_for(r) {
             let br = self.block_range(b, size);
@@ -586,9 +656,11 @@ impl DiskCache {
             let entry = self.entry_path(&self.key(location, size, b)).await;
             if self.no_page_cache {
                 let within = (start - br.start)..(end - br.start);
-                let d = tokio::task::spawn_blocking(move || crate::page_cache::read_range(&entry, within))
-                    .await
-                    .map_err(std::io::Error::other)??;
+                let d = tokio::task::spawn_blocking(move || {
+                    crate::page_cache::read_range(&entry, within)
+                })
+                .await
+                .map_err(std::io::Error::other)??;
                 out.extend_from_slice(&d);
                 continue;
             }
@@ -623,7 +695,8 @@ impl DiskCache {
             }
         }
         let fetched = futures::future::try_join_all(runs.iter().map(|run| {
-            let br = self.block_range(run.start, size).start..self.block_range(run.end - 1, size).end;
+            let br =
+                self.block_range(run.start, size).start..self.block_range(run.end - 1, size).end;
             self.download_range(location, r.start.max(br.start)..r.end.min(br.end))
         }))
         .await?;
@@ -633,20 +706,30 @@ impl DiskCache {
             let br = self.block_range(*b, size);
             let piece = r.start.max(br.start)..r.end.min(br.end);
             if *hit {
-                let d = self.read_local(location, size, &piece).await.map_err(io_err)?;
+                let d = self
+                    .read_local(location, size, &piece)
+                    .await
+                    .map_err(io_err)?;
                 hit_bytes += d.len() as u64;
                 out.extend_from_slice(&d);
             } else {
-                let Some((range, data)) =
-                    fetched.iter().find(|(range, _)| range.start <= piece.start && piece.end <= range.end)
+                let Some((range, data)) = fetched
+                    .iter()
+                    .find(|(range, _)| range.start <= piece.start && piece.end <= range.end)
                 else {
-                    return Err(io_err(std::io::Error::other("downloaded runs do not cover the read")));
+                    return Err(io_err(std::io::Error::other(
+                        "downloaded runs do not cover the read",
+                    )));
                 };
-                out.extend_from_slice(&data[to_usize(piece.start - range.start)..to_usize(piece.end - range.start)]);
+                out.extend_from_slice(
+                    &data[to_usize(piece.start - range.start)..to_usize(piece.end - range.start)],
+                );
             }
         }
         let downloaded: u64 = fetched.iter().map(|(_, d)| d.len() as u64).sum();
-        self.stats.transient_bytes.fetch_add(downloaded, Ordering::Relaxed);
+        self.stats
+            .transient_bytes
+            .fetch_add(downloaded, Ordering::Relaxed);
         self.stats.hit_bytes.fetch_add(hit_bytes, Ordering::Relaxed);
         Ok(out.freeze())
     }
@@ -654,7 +737,12 @@ impl DiskCache {
     /// A query read: resident blocks, else a fill (or, for a large read with
     /// [`Admission::Bypass`], a read that admits nothing). `None` when the
     /// cache cannot serve it, so the caller reads the store.
-    async fn serve_query(self: &Arc<Self>, location: &Path, size: u64, r: &Range<u64>) -> Option<Bytes> {
+    async fn serve_query(
+        self: &Arc<Self>,
+        location: &Path,
+        size: u64,
+        r: &Range<u64>,
+    ) -> Option<Bytes> {
         let reader = self.classify(r.end - r.start);
         if reader == Reader::LargeQuery && self.admission == Admission::Bypass {
             return self.read_transient(location, size, r).await.ok();
@@ -662,8 +750,12 @@ impl DiskCache {
         // A failed fill (for example a full disk) is a miss, never a failed read.
         let (_, runs) = self.ensure(location, size, r.clone(), reader).await.ok()?;
         let (d, from) = self.assemble(location, size, r, &runs).await.ok()?;
-        self.stats.hit_bytes.fetch_add(from.local, Ordering::Relaxed);
-        self.stats.fill_served_bytes.fetch_add(from.runs, Ordering::Relaxed);
+        self.stats
+            .hit_bytes
+            .fetch_add(from.local, Ordering::Relaxed);
+        self.stats
+            .fill_served_bytes
+            .fetch_add(from.runs, Ordering::Relaxed);
         if from.store > 0 {
             self.stats.fallback_reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -675,11 +767,21 @@ impl DiskCache {
     /// (evicted or damaged since `ensure` saw it) is dropped from the index so
     /// the next request refills it, and that block's bytes are read from the
     /// store; intact entries of the range stay.
-    async fn assemble(&self, location: &Path, size: u64, r: &Range<u64>, runs: &[Run]) -> Result<(Bytes, Sources)> {
+    async fn assemble(
+        &self,
+        location: &Path,
+        size: u64,
+        r: &Range<u64>,
+        runs: &[Run],
+    ) -> Result<(Bytes, Sources)> {
         let covering = |piece: &Range<u64>| {
             runs.iter()
                 .find(|run| run.0.start <= piece.start && piece.end <= run.0.end)
-                .map(|run| run.1.slice(to_usize(piece.start - run.0.start)..to_usize(piece.end - run.0.start)))
+                .map(|run| {
+                    run.1.slice(
+                        to_usize(piece.start - run.0.start)..to_usize(piece.end - run.0.start),
+                    )
+                })
         };
         let mut from = Sources::default();
         if let Some(d) = covering(r) {
@@ -712,7 +814,11 @@ impl DiskCache {
         Ok((out.freeze(), from))
     }
 
-    async fn get_cached(self: &Arc<Self>, location: &Path, range: Option<GetRange>) -> Result<GetResult> {
+    async fn get_cached(
+        self: &Arc<Self>,
+        location: &Path,
+        range: Option<GetRange>,
+    ) -> Result<GetResult> {
         let meta = self.meta(location).await?;
         let size = meta.size;
         let r = match range {
@@ -770,11 +876,20 @@ impl fmt::Debug for CachedStore {
 
 #[async_trait]
 impl ObjectStore for CachedStore {
-    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
         self.0.inner.put_opts(location, payload, opts).await
     }
 
-    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
         self.0.inner.put_multipart_opts(location, opts).await
     }
 
@@ -790,10 +905,14 @@ impl ObjectStore for CachedStore {
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        futures::future::try_join_all(ranges.iter().map(|r| self.get_range(location, r.clone()))).await
+        futures::future::try_join_all(ranges.iter().map(|r| self.get_range(location, r.clone())))
+            .await
     }
 
-    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
         self.0.inner.delete_stream(locations)
     }
 

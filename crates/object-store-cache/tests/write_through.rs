@@ -835,7 +835,11 @@ async fn large_puts_and_multipart_uploads_are_admitted() {
         .put(&single, PutPayload::from_bytes(bytes.clone()))
         .await
         .expect("put");
-    let parts = [data(23, 30 * MIB + 7), data(24, 30 * MIB), data(27, 30 * MIB - 3)];
+    let parts = [
+        data(23, 30 * MIB + 7),
+        data(24, 30 * MIB),
+        data(27, 30 * MIB - 3),
+    ];
     let all = upload(&cached, &multi, &parts).await;
     cache.wait_idle().await;
     let stats = cache.stats();
@@ -1029,7 +1033,11 @@ async fn part_payload_is_released_once_the_part_succeeds() {
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/released.vortex");
-    let parts = [data(40, 5 * MIB + 3), data(41, 5 * MIB), data(42, 2 * MIB + 9)];
+    let parts = [
+        data(40, 5 * MIB + 3),
+        data(41, 5 * MIB),
+        data(42, 2 * MIB + 9),
+    ];
     let mut upload = cached.put_multipart(&p).await.expect("multipart");
     let mut all = BytesMut::new();
     for (i, part) in parts.iter().enumerate() {
@@ -1100,7 +1108,10 @@ async fn multipart_upload_does_not_wait_for_staging() {
     assert_same(&got, &all, "whole object, from the store");
     let stats = cache.stats();
     assert_eq!(stats.shared_wait_timeouts, 0, "{stats:?}");
-    assert!(took < Duration::from_millis(500), "the read waited {took:?}");
+    assert!(
+        took < Duration::from_millis(500),
+        "the read waited {took:?}"
+    );
     assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
     assert!(gets(&store) > 0, "served by the store");
     cache.wait_idle().await;
@@ -1122,9 +1133,20 @@ async fn concurrent_large_uploads_are_both_cached() {
     let store = Arc::new(UploadStore::default());
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
-    let (a, b) = (Path::from("t/concurrent-a.vortex"), Path::from("t/concurrent-b.vortex"));
-    let a_parts = [data(70, 30 * MIB + 7), data(71, 30 * MIB), data(72, 30 * MIB - 3)];
-    let b_parts = [data(73, 30 * MIB - 5), data(74, 30 * MIB), data(75, 30 * MIB + 9)];
+    let (a, b) = (
+        Path::from("t/concurrent-a.vortex"),
+        Path::from("t/concurrent-b.vortex"),
+    );
+    let a_parts = [
+        data(70, 30 * MIB + 7),
+        data(71, 30 * MIB),
+        data(72, 30 * MIB - 3),
+    ];
+    let b_parts = [
+        data(73, 30 * MIB - 5),
+        data(74, 30 * MIB),
+        data(75, 30 * MIB + 9),
+    ];
     // Every part of both uploads is started before any is awaited, so the
     // second upload's staging starts while the first's still holds permits.
     let mut a_upload = cached.put_multipart(&a).await.expect("multipart a");
@@ -1195,10 +1217,20 @@ async fn put_payload_is_released_before_its_blocks_are_written() {
         || dropped.load(Ordering::SeqCst),
     )
     .await;
-    assert_eq!(cache.stats().written_through_bytes, 0, "{:?}", cache.stats());
+    assert_eq!(
+        cache.stats().written_through_bytes,
+        0,
+        "{:?}",
+        cache.stats()
+    );
     gated.open_gate();
     cache.wait_idle().await;
-    assert_eq!(cache.stats().written_through_bytes, bytes.len() as u64, "{:?}", cache.stats());
+    assert_eq!(
+        cache.stats().written_through_bytes,
+        bytes.len() as u64,
+        "{:?}",
+        cache.stats()
+    );
     assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
     assert_eq!(gets(&store), 0, "served from the cache");
 }
@@ -1212,7 +1244,11 @@ async fn parts_resolved_out_of_order_are_admitted_in_order() {
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/out-of-order.vortex");
-    let parts = [data(43, 3 * MIB + 5), data(44, 2 * MIB - 1), data(45, 4 * MIB)];
+    let parts = [
+        data(43, 3 * MIB + 5),
+        data(44, 2 * MIB - 1),
+        data(45, 4 * MIB),
+    ];
     let mut upload = cached.put_multipart(&p).await.expect("multipart");
     let futures: Vec<_> = parts
         .iter()
@@ -1309,16 +1345,23 @@ async fn upload_is_written_while_a_long_read_fills_the_queue() {
     // With entry writes stuck, the read leaves one fill writing and the
     // queue's four waiting; the rest are dropped.
     assert_eq!(get_all(&cached, &big).await.len(), to_usize(64 * MIB));
-    assert_eq!(gated.puts_started.load(Ordering::SeqCst), 1, "{:?}", cache.stats());
+    assert_eq!(
+        gated.puts_started.load(Ordering::SeqCst),
+        1,
+        "{:?}",
+        cache.stats()
+    );
     let small = Path::from("t/small.vortex");
     cached
         .put(&small, PutPayload::from_bytes(data(49, MIB)))
         .await
         .expect("put");
     gated.open_gate();
-    poll_until(Duration::from_secs(10), "the upload's block written", || {
-        cache.stats().written_through_bytes == MIB
-    })
+    poll_until(
+        Duration::from_secs(10),
+        "the upload's block written",
+        || cache.stats().written_through_bytes == MIB,
+    )
     .await;
     // The stuck fill, at most one queued fill, the upload's block, and the
     // write that starts while this polls.

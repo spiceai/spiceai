@@ -61,14 +61,20 @@ impl Arm for Local {
     }
 
     async fn build(&self, ctx: &ArmContext) -> Result<BuiltArm> {
-        let fs = LocalFileSystem::new_with_prefix(&ctx.data_dir)
-            .with_context(|| format!("the local arm reads the data directory {}", ctx.data_dir.display()))?;
+        let fs = LocalFileSystem::new_with_prefix(&ctx.data_dir).with_context(|| {
+            format!(
+                "the local arm reads the data directory {}",
+                ctx.data_dir.display()
+            )
+        })?;
         let store: Arc<dyn ObjectStore> = if self.page_cache == "off" {
             page_cache::ensure_supported()?;
             let dir = ctx.data_dir.clone();
             tokio::task::spawn_blocking(move || page_cache::evict_tree(&dir))
                 .await?
-                .with_context(|| format!("evicting {} from the page cache", ctx.data_dir.display()))?;
+                .with_context(|| {
+                    format!("evicting {} from the page cache", ctx.data_dir.display())
+                })?;
             Arc::new(NoPageCacheLocal(fs))
         } else {
             Arc::new(fs)

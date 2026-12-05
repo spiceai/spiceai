@@ -43,7 +43,18 @@ fn main() -> BuildResult<()> {
     println!("cargo:rerun-if-changed={}", root.display());
 
     let head = git(&workspace, &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
-    let diff = git(&workspace, &["diff", "HEAD", "--", "crates/vortex", "Cargo.toml", "Cargo.lock"]).unwrap_or_default();
+    let diff = git(
+        &workspace,
+        &[
+            "diff",
+            "HEAD",
+            "--",
+            "crates/vortex",
+            "Cargo.toml",
+            "Cargo.lock",
+        ],
+    )
+    .unwrap_or_default();
     let build = out.join("BUILD");
     fs::write(&build, format!("git_head={}\n", head.trim()))?;
     let engine = out.join("engine.diff");
@@ -56,12 +67,18 @@ fn main() -> BuildResult<()> {
         println!("cargo:rerun-if-changed={}", workspace.join(dep).display());
     }
     if let Some(head_path) = git(&workspace, &["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={}", workspace.join(head_path.trim()).display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            workspace.join(head_path.trim()).display()
+        );
     }
     if let Some(reference) = git(&workspace, &["symbolic-ref", "-q", "HEAD"])
         && let Some(ref_path) = git(&workspace, &["rev-parse", "--git-path", reference.trim()])
     {
-        println!("cargo:rerun-if-changed={}", workspace.join(ref_path.trim()).display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            workspace.join(ref_path.trim()).display()
+        );
     }
 
     let mut hasher = Sha256::new();
@@ -71,17 +88,25 @@ fn main() -> BuildResult<()> {
         hasher.update(fs::read(abs)?);
         hasher.update([0u8]);
     }
-    let hash: String = hasher.finalize().iter().take(4).fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    });
+    let hash: String = hasher
+        .finalize()
+        .iter()
+        .take(4)
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
 
     let mut code = String::new();
     writeln!(code, "pub const SRC_HASH: &str = {hash:?};")?;
     writeln!(code, "pub const GIT_HEAD: &str = {:?};", head.trim())?;
     writeln!(code, "pub static FILES: &[(&str, &[u8])] = &[")?;
     for (rel, abs) in &files {
-        writeln!(code, "    ({rel:?}, include_bytes!({:?})),", abs.display().to_string())?;
+        writeln!(
+            code,
+            "    ({rel:?}, include_bytes!({:?})),",
+            abs.display().to_string()
+        )?;
     }
     writeln!(code, "];")?;
     fs::write(out.join("sources.rs"), code)?;
@@ -96,14 +121,19 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> BuildRes
         if name.starts_with('.')
             || name == "target"
             || name == "__pycache__"
-            || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pyc"))
+            || path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pyc"))
         {
             continue;
         }
         if entry.file_type()?.is_dir() {
             walk(root, &path, files)?;
         } else {
-            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
             files.push((rel, path));
         }
     }
@@ -111,6 +141,13 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> BuildRes
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }

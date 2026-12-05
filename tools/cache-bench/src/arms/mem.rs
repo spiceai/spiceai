@@ -61,7 +61,9 @@ impl Arm for Mem {
             store: Arc::clone(&ctx.remote) as Arc<dyn ObjectStore>,
             setup_store: Arc::clone(&ctx.raw_remote),
             stats: Arc::new(NoCache),
-            reader_depth: (self.reader_depth > 0).then(|| usize::try_from(self.reader_depth)).transpose()?,
+            reader_depth: (self.reader_depth > 0)
+                .then(|| usize::try_from(self.reader_depth))
+                .transpose()?,
         })
     }
 }

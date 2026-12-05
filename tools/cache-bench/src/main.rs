@@ -48,7 +48,10 @@ use clap::{Parser, Subcommand};
 use crate::store::StoreArgs;
 
 #[derive(Parser)]
-#[command(version, about = "Benchmark harness for node-local caches in front of object storage")]
+#[command(
+    version,
+    about = "Benchmark harness for node-local caches in front of object storage"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -76,7 +79,12 @@ enum Cmd {
     Load {
         #[arg(long)]
         parquet: PathBuf,
-        #[arg(long, alias = "remote-dir", env = "CACHE_BENCH_DATA_DIR", default_value = "cache-bench-data")]
+        #[arg(
+            long,
+            alias = "remote-dir",
+            env = "CACHE_BENCH_DATA_DIR",
+            default_value = "cache-bench-data"
+        )]
         data_dir: PathBuf,
         #[arg(long, default_value = "lineitem")]
         table: String,
@@ -153,7 +161,16 @@ async fn main() -> Result<()> {
             table,
             target_file_mb,
             pad_column_bytes,
-        } => data::load(&parquet, &data_dir, &table, target_file_mb, pad_column_bytes).await,
+        } => {
+            data::load(
+                &parquet,
+                &data_dir,
+                &table,
+                target_file_mb,
+                pad_column_bytes,
+            )
+            .await
+        }
         Cmd::Upload { store, table } => store::upload(&store, &table).await,
         Cmd::Selftest { dir } => selftest::selftest(dir).await,
         Cmd::Columns {
@@ -162,7 +179,11 @@ async fn main() -> Result<()> {
             cols,
             block_kb,
         } => {
-            let cols: Vec<String> = cols.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect();
+            let cols: Vec<String> = cols
+                .split(',')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect();
             column_map::report(data_dir, &table, &cols, block_kb).await
         }
         Cmd::Arms => {

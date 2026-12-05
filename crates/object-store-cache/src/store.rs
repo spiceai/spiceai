@@ -195,12 +195,9 @@ impl Sizes {
             size,
             meta: meta.filter(|m| m.size == size).cloned(),
         };
-        match self.noted.get_mut(location) {
-            Some(noted) => *noted = known(noted.meta.as_ref()),
-            None => {
-                let next = known(self.others.peek(location).and_then(|k| k.meta.as_ref()));
-                self.others.insert(location.clone(), next);
-            }
+        if let Some(noted) = self.noted.get_mut(location) { *noted = known(noted.meta.as_ref()) } else {
+            let next = known(self.others.peek(location).and_then(|k| k.meta.as_ref()));
+            self.others.insert(location.clone(), next);
         }
     }
 
@@ -411,7 +408,12 @@ impl CachedObjectStore {
         if range.is_empty() {
             return self.pass(location, options).await;
         }
-        let first = window_end(range.start, range.end, self.cache.chunk_bytes(), self.cache.block_bytes());
+        let first = window_end(
+            range.start,
+            range.end,
+            self.cache.chunk_bytes(),
+            self.cache.block_bytes(),
+        );
         let Served {
             parts,
             fetched_meta,
@@ -511,9 +513,7 @@ impl CachedObjectStore {
         match read {
             // Ranges fetched by separate GETs agree on one version, and no
             // change of the path started meanwhile.
-            Ok(served)
-                if self.cache.is_current(&stamp) && one_version(&served) =>
-            {
+            Ok(served) if self.cache.is_current(&stamp) && one_version(&served) => {
                 Ok(served.into_iter().map(|s| concat(s.parts)).collect())
             }
             Ok(_) => self.pass_ranges(location, ranges).await,
@@ -630,7 +630,11 @@ fn is_conditional(options: &GetOptions) -> bool {
 fn window_end(start: u64, end: u64, window: u64, block: u64) -> u64 {
     let to = start.saturating_add(window);
     let aligned = to - to % block;
-    if aligned > start { aligned.min(end) } else { to.min(end) }
+    if aligned > start {
+        aligned.min(end)
+    } else {
+        to.min(end)
+    }
 }
 
 /// True when every GET the reads made reported the same e-tag.
@@ -638,8 +642,7 @@ fn one_version(served: &[Served]) -> bool {
     let mut tags = served
         .iter()
         .filter_map(|s| s.fetched_meta.as_ref().map(|m| m.e_tag.as_deref()));
-    tags.next()
-        .is_none_or(|first| tags.all(|t| t == first))
+    tags.next().is_none_or(|first| tags.all(|t| t == first))
 }
 
 /// The chunks of a streamed read after its first. Up to `gets_in_flight`
@@ -890,14 +893,8 @@ impl ObjectStore for CachedObjectStore {
         let kept = (size > 0).then(|| UploadBytes::Payload(payload.clone()));
         let put = self.inner.put_opts(location, payload, opts).await;
         if let Ok(result) = &put {
-            self.cache.admit_upload(
-                &self.ns,
-                &hold,
-                location,
-                size,
-                result,
-                kept,
-            );
+            self.cache
+                .admit_upload(&self.ns, &hold, location, size, result, kept);
         }
         put
     }

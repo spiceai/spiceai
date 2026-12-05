@@ -114,12 +114,23 @@ type Constructor = fn(&mut Params) -> Result<Box<dyn Arm>>;
 
 /// The registry: name, one-line description, constructor.
 const ARMS: &[(&str, &str, Constructor)] = &[
-    ("mem", "memory caches only (segment cache, footer cache): Cayenne today", mem::Mem::from_params),
-    ("local", "data on local disk, memory caches only: the reference", local::Local::from_params),
+    (
+        "mem",
+        "memory caches only (segment cache, footer cache): Cayenne today",
+        mem::Mem::from_params,
+    ),
+    (
+        "local",
+        "data on local disk, memory caches only: the reference",
+        local::Local::from_params,
+    ),
 ];
 
 pub fn describe() -> String {
-    ARMS.iter().map(|(n, d, _)| format!("{n}: {d}")).collect::<Vec<_>>().join("; ")
+    ARMS.iter()
+        .map(|(n, d, _)| format!("{n}: {d}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Parses `name[:key=value,...]` into an arm.
@@ -129,7 +140,10 @@ pub fn parse(spec: &str) -> Result<Box<dyn Arm>> {
     let Some((_, _, ctor)) = ARMS.iter().find(|(n, _, _)| *n == name) else {
         bail!(
             "unknown arm '{name}'; expected one of {}",
-            ARMS.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", ")
+            ARMS.iter()
+                .map(|(n, _, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     };
     let arm = ctor(&mut params)?;
@@ -150,7 +164,10 @@ impl Params {
             let Some((k, v)) = kv.split_once('=') else {
                 bail!("arm '{arm}': parameter '{kv}' is not key=value");
             };
-            if values.insert(k.trim().to_string(), v.trim().to_string()).is_some() {
+            if values
+                .insert(k.trim().to_string(), v.trim().to_string())
+                .is_some()
+            {
                 bail!("arm '{arm}': parameter '{k}' given twice");
             }
         }
@@ -163,9 +180,12 @@ impl Params {
     pub fn u64(&mut self, key: &str, default: u64) -> Result<u64> {
         match self.values.remove(key) {
             None => Ok(default),
-            Some(v) => v
-                .parse()
-                .map_err(|_| anyhow::anyhow!("arm '{}': {key}={v} is not a non-negative integer", self.arm)),
+            Some(v) => v.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "arm '{}': {key}={v} is not a non-negative integer",
+                    self.arm
+                )
+            }),
         }
     }
 
@@ -174,7 +194,11 @@ impl Params {
         match self.values.remove(key) {
             None => Ok(choices[0].to_string()),
             Some(v) if choices.contains(&v.as_str()) => Ok(v),
-            Some(v) => bail!("arm '{}': {key}={v}; expected one of {}", self.arm, choices.join(", ")),
+            Some(v) => bail!(
+                "arm '{}': {key}={v}; expected one of {}",
+                self.arm,
+                choices.join(", ")
+            ),
         }
     }
 
@@ -194,9 +218,15 @@ mod tests {
     fn names_carry_only_non_default_parameters() {
         assert_eq!(parse("mem").expect("arm").name(), "mem");
         assert_eq!(parse("mem:reader_depth=0").expect("arm").name(), "mem");
-        assert_eq!(parse("mem:reader_depth=32").expect("arm").name(), "mem:reader_depth=32");
+        assert_eq!(
+            parse("mem:reader_depth=32").expect("arm").name(),
+            "mem:reader_depth=32"
+        );
         assert_eq!(parse("local:page_cache=on").expect("arm").name(), "local");
-        assert_eq!(parse("local:page_cache=off").expect("arm").name(), "local:page_cache=off");
+        assert_eq!(
+            parse("local:page_cache=off").expect("arm").name(),
+            "local:page_cache=off"
+        );
     }
 
     #[test]

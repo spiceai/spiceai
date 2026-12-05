@@ -1714,11 +1714,7 @@ fn coalesce(plans: Vec<PartPlan>) -> Vec<Vec<PartPlan>> {
     runs
 }
 
-fn read_one_run(
-    fds: &Mutex<HashMap<u32, Arc<File>>>,
-    root: &Path,
-    run: Vec<PartPlan>,
-) -> RunRead {
+fn read_one_run(fds: &Mutex<HashMap<u32, Arc<File>>>, root: &Path, run: Vec<PartPlan>) -> RunRead {
     let started = Instant::now();
     let Some(slab) = run.first().map(|plan| plan.loc.slab) else {
         return RunRead {
@@ -2306,14 +2302,21 @@ mod tests {
             .put(&key, bytes.clone(), &StoredMeta::NONE)
             .await
             .expect("put");
-        let mut got = store.get_parts(&[(key.clone(), 70_000..71_024)]).await.found;
+        let mut got = store
+            .get_parts(&[(key.clone(), 70_000..71_024)])
+            .await
+            .found;
         let got = got.pop().flatten().expect("resident part");
         assert_eq!(got, bytes.slice(70_000..71_024));
         let held = got
             .try_into_mut()
             .expect("the part owns its buffer outright");
         // At most two 64 KiB chunks cover a 1 KiB part.
-        assert!(held.capacity() <= 128 << 10, "a 1 KiB hit holds {} bytes", held.capacity());
+        assert!(
+            held.capacity() <= 128 << 10,
+            "a 1 KiB hit holds {} bytes",
+            held.capacity()
+        );
     }
 
     /// A read that looked a block up, then found that copy's slab gone or the

@@ -1195,7 +1195,7 @@ fn disk_cache_default_budget_bytes(total_memory: u64) -> u64 {
 fn in_container() -> bool {
     in_container_from(
         std::env::var_os("KUBERNETES_SERVICE_HOST").is_some(),
-        |path| path.exists(),
+        std::path::Path::exists,
         telemetry::hardware::cgroup_memory_limit().is_some(),
     )
 }
@@ -1257,7 +1257,9 @@ impl DiskCacheBasis {
         let mb = CAYENNE_DISK_CACHE_MB_PARAM;
         match self {
             Self::Configured => format!("set by `runtime.params.{mb}`."),
-            Self::MostOfVolume => format!("most of its volume. Set `runtime.params.{mb}` to limit it."),
+            Self::MostOfVolume => {
+                format!("most of its volume. Set `runtime.params.{mb}` to limit it.")
+            }
             Self::HalfOfVolume => format!(
                 "half of its volume. Set `runtime.params.{mb}` to change the size, or `{CAYENNE_DISK_CACHE_PATH_PARAM}` to use another disk."
             ),
@@ -2511,9 +2513,9 @@ mod test {
             CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
             ClusterRole, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, create_disk_cache_dir,
             disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
-            disk_cache_locked_message, in_container_from,
-            disk_cache_non_s3_message, disk_cache_open_failed_message, disk_cache_opened_message,
-            disk_cache_unusable_path_message, disk_cache_volume_refused_message, format_bytes,
+            disk_cache_locked_message, disk_cache_non_s3_message, disk_cache_open_failed_message,
+            disk_cache_opened_message, disk_cache_unusable_path_message,
+            disk_cache_volume_refused_message, format_bytes, in_container_from,
         };
         use data_accelerator_api::storage::DiskCacheVolumeRefusal;
         use spicepod::component::runtime::RuntimeState;
@@ -2660,7 +2662,11 @@ mod test {
             let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/mnt/nvme/spice-cache");
             let mb = (CAYENNE_DISK_CACHE_MB_PARAM, "512");
             for (entries, container, expected) in [
-                (&[vnext][..], false, open("/d/cache/objects", false, DiskCacheBudget::HalfOfVolume)),
+                (
+                    &[vnext][..],
+                    false,
+                    open("/d/cache/objects", false, DiskCacheBudget::HalfOfVolume),
+                ),
                 (
                     &[vnext][..],
                     true,
@@ -2671,11 +2677,20 @@ mod test {
                         true,
                     ),
                 ),
-                (&[vnext, path][..], false, open("/mnt/nvme/spice-cache", true, DiskCacheBudget::MostOfVolume)),
+                (
+                    &[vnext, path][..],
+                    false,
+                    open("/mnt/nvme/spice-cache", true, DiskCacheBudget::MostOfVolume),
+                ),
                 (
                     &[vnext, path][..],
                     true,
-                    open_in("/mnt/nvme/spice-cache", true, DiskCacheBudget::MostOfVolume, true),
+                    open_in(
+                        "/mnt/nvme/spice-cache",
+                        true,
+                        DiskCacheBudget::MostOfVolume,
+                        true,
+                    ),
                 ),
                 (
                     &[vnext, mb, path][..],
@@ -2690,7 +2705,11 @@ mod test {
                 (
                     &[vnext, mb][..],
                     false,
-                    open("/d/cache/objects", false, DiskCacheBudget::Configured(512 * MIB)),
+                    open(
+                        "/d/cache/objects",
+                        false,
+                        DiskCacheBudget::Configured(512 * MIB),
+                    ),
                 ),
             ] {
                 assert_eq!(
@@ -2722,7 +2741,12 @@ mod test {
             // A volume smaller than its 4 GiB floor: the least budget, which
             // opens a cache that reports no room.
             assert_eq!(
-                disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(3 * GIB), false, MEMORY),
+                disk_cache_budget_bytes(
+                    DiskCacheBudget::MostOfVolume,
+                    Some(3 * GIB),
+                    false,
+                    MEMORY
+                ),
                 (MIB, DiskCacheBasis::MostOfVolume)
             );
             for budget in [DiskCacheBudget::HalfOfVolume, DiskCacheBudget::MostOfVolume] {
@@ -2733,11 +2757,21 @@ mod test {
                 );
             }
             assert_eq!(
-                disk_cache_budget_bytes(DiskCacheBudget::Configured(2 * GIB), Some(TIB), false, MEMORY),
+                disk_cache_budget_bytes(
+                    DiskCacheBudget::Configured(2 * GIB),
+                    Some(TIB),
+                    false,
+                    MEMORY
+                ),
                 (2 * GIB, DiskCacheBasis::Configured)
             );
             assert_eq!(
-                disk_cache_budget_bytes(DiskCacheBudget::EighthOfMemory(8 * GIB), None, true, MEMORY),
+                disk_cache_budget_bytes(
+                    DiskCacheBudget::EighthOfMemory(8 * GIB),
+                    None,
+                    true,
+                    MEMORY
+                ),
                 (8 * GIB, DiskCacheBasis::EighthOfMemory)
             );
         }
@@ -2755,7 +2789,11 @@ mod test {
                     "{file}"
                 );
             }
-            assert!(!in_container_from(false, |p: &Path| p == Path::new("/etc/hosts"), false));
+            assert!(!in_container_from(
+                false,
+                |p: &Path| p == Path::new("/etc/hosts"),
+                false
+            ));
         }
 
         /// `0` turns the cache off, and with the param unset the cache is off
@@ -3035,31 +3073,87 @@ mod test {
             let roomy = space(4 * TIB, 3 * TIB);
             let cases = [
                 (
-                    disk_cache_opened_message(location, dir, tib_1_6, DiskCacheBasis::HalfOfVolume, tib_1_6, roomy, Some(64 * GIB)),
+                    disk_cache_opened_message(
+                        location,
+                        dir,
+                        tib_1_6,
+                        DiskCacheBasis::HalfOfVolume,
+                        tib_1_6,
+                        roomy,
+                        Some(64 * GIB),
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 1.6 TiB, half of its volume. Set `runtime.params.cayenne_disk_cache_mb` to change the size, or `cayenne_disk_cache_path` to use another disk.",
                 ),
                 (
-                    disk_cache_opened_message(location, dir, 8 * GIB, DiskCacheBasis::EighthOfMemory, 8 * GIB, roomy, Some(64 * GIB)),
+                    disk_cache_opened_message(
+                        location,
+                        dir,
+                        8 * GIB,
+                        DiskCacheBasis::EighthOfMemory,
+                        8 * GIB,
+                        roomy,
+                        Some(64 * GIB),
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 8.0 GiB, an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.cayenne_disk_cache_mb` to change it.",
                 ),
                 (
-                    disk_cache_opened_message(location, Path::new("/mnt/nvme/spice-cache"), 170 * GIB, DiskCacheBasis::MostOfVolume, 170 * GIB, space(200 * GIB, 199 * GIB), Some(30 * GIB)),
+                    disk_cache_opened_message(
+                        location,
+                        Path::new("/mnt/nvme/spice-cache"),
+                        170 * GIB,
+                        DiskCacheBasis::MostOfVolume,
+                        170 * GIB,
+                        space(200 * GIB, 199 * GIB),
+                        Some(30 * GIB),
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/mnt/nvme/spice-cache': up to 170.0 GiB, most of its volume. Set `runtime.params.cayenne_disk_cache_mb` to limit it.",
                 ),
                 (
-                    disk_cache_opened_message(location, dir, 2 * GIB, DiskCacheBasis::Configured, 2 * GIB, None, None),
+                    disk_cache_opened_message(
+                        location,
+                        dir,
+                        2 * GIB,
+                        DiskCacheBasis::Configured,
+                        2 * GIB,
+                        None,
+                        None,
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 2.0 GiB, set by `runtime.params.cayenne_disk_cache_mb`.",
                 ),
                 (
-                    disk_cache_opened_message(location, dir, tib_1_6, DiskCacheBasis::HalfOfVolume, 512 * MIB, space(4 * TIB, 64 * GIB + GIB / 2), Some(64 * GIB)),
+                    disk_cache_opened_message(
+                        location,
+                        dir,
+                        tib_1_6,
+                        DiskCacheBasis::HalfOfVolume,
+                        512 * MIB,
+                        space(4 * TIB, 64 * GIB + GIB / 2),
+                        Some(64 * GIB),
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': 512 MiB of its 1.6 TiB budget (half of its volume), as the cache leaves 64.0 GiB free on its volume (64.5 GiB free now).",
                 ),
                 (
-                    disk_cache_opened_message(location, dir, tib_1_6, DiskCacheBasis::HalfOfVolume, 0, space(4 * TIB, 36 * GIB), Some(64 * GIB)),
+                    disk_cache_opened_message(
+                        location,
+                        dir,
+                        tib_1_6,
+                        DiskCacheBasis::HalfOfVolume,
+                        0,
+                        space(4 * TIB, 36 * GIB),
+                        Some(64 * GIB),
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' has no room: '/srv/.spice/data/cache/objects' has 36.0 GiB free, below the 64.0 GiB the cache leaves free on its volume, so every read of Cayenne data goes to the object store until space frees up. Free space on that volume, point `runtime.params.cayenne_disk_cache_path` at a disk with room, or set `runtime.params.cayenne_disk_cache_mb` to 0 to turn the cache off.",
                 ),
                 (
-                    disk_cache_opened_message(location, dir, 8 * GIB, DiskCacheBasis::EighthOfMemoryVolumeUnknown, 8 * GIB, None, None),
+                    disk_cache_opened_message(
+                        location,
+                        dir,
+                        8 * GIB,
+                        DiskCacheBasis::EighthOfMemoryVolumeUnknown,
+                        8 * GIB,
+                        None,
+                        None,
+                    ),
                     "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 8.0 GiB, an eighth of memory, because the size of its volume could not be read. Set `runtime.params.cayenne_disk_cache_mb` to change it.",
                 ),
             ];

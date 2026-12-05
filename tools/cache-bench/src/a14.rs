@@ -130,10 +130,18 @@ struct Footers {
 #[derive(Clone, Debug)]
 enum Pattern {
     /// head; root ∥ batches; pages; deletion vectors (each phase 16 in flight).
-    Open { phases: Vec<Vec<Group>>, dvs: Option<Group> },
+    Open {
+        phases: Vec<Vec<Group>>,
+        dvs: Option<Group>,
+    },
     /// Zipf (s = 1) page lookups, `lookups` per open, 16 in flight, under a
     /// disk budget of `budget` bytes.
-    Paged { pages: Group, lookups: u64, warmup: u64, budget: u64 },
+    Paged {
+        pages: Group,
+        lookups: u64,
+        warmup: u64,
+        budget: u64,
+    },
     /// Per file: 2 dependent footer reads (a third for every third file),
     /// then 3 zone-map reads in parallel (a fourth for every third file):
     /// 2.33 + 3.33 GETs per file, as measured on the engine layout [F-A20].
@@ -153,14 +161,38 @@ fn open_phases(files: u64) -> Vec<Vec<Group>> {
     let pages = (files * 2 * KIB).div_ceil(2 * MIB).max(1);
     vec![
         vec![
-            Group { prefix: "root", count: 1, size: 1_153_434 },
-            Group { prefix: "batch", count: 100, size: 64 * KIB },
+            Group {
+                prefix: "root",
+                count: 1,
+                size: 1_153_434,
+            },
+            Group {
+                prefix: "batch",
+                count: 100,
+                size: 64 * KIB,
+            },
         ],
         vec![
-            Group { prefix: "page", count: pages, size: 2 * MIB },
-            Group { prefix: "dvpage", count: 1, size: 150 * KIB },
-            Group { prefix: "stats", count: 1, size: 64 * KIB },
-            Group { prefix: "manifest", count: 1, size: MIB },
+            Group {
+                prefix: "page",
+                count: pages,
+                size: 2 * MIB,
+            },
+            Group {
+                prefix: "dvpage",
+                count: 1,
+                size: 150 * KIB,
+            },
+            Group {
+                prefix: "stats",
+                count: 1,
+                size: 64 * KIB,
+            },
+            Group {
+                prefix: "manifest",
+                count: 1,
+                size: MIB,
+            },
         ],
     ]
 }
@@ -175,14 +207,21 @@ fn cells() -> Vec<Cell> {
         Cell {
             name: "control-10tb",
             note: "append-only cold open, 10 TB at 170 MB files (58,824 live files, 58 pages); the control",
-            pattern: Pattern::Open { phases: open_phases(FILES_10TB), dvs: None },
+            pattern: Pattern::Open {
+                phases: open_phases(FILES_10TB),
+                dvs: None,
+            },
         },
         Cell {
             name: "dv-1tb-1pct",
             note: "cold open at 1 TB plus 1,000 deletion vectors of 1.2 MiB (1 % deleted, 4 B per row: assumed workload)",
             pattern: Pattern::Open {
                 phases: open_phases(FILES_1TB),
-                dvs: Some(Group { prefix: "dv", count: 1000, size: 1_258_291 }),
+                dvs: Some(Group {
+                    prefix: "dv",
+                    count: 1000,
+                    size: 1_258_291,
+                }),
             },
         },
         Cell {
@@ -190,7 +229,11 @@ fn cells() -> Vec<Cell> {
             note: "cold open at 1 TB plus 1,000 deletion vectors of 120 KiB (0.1 %: assumed workload)",
             pattern: Pattern::Open {
                 phases: open_phases(FILES_1TB),
-                dvs: Some(Group { prefix: "dv", count: 1000, size: 120 * KIB }),
+                dvs: Some(Group {
+                    prefix: "dv",
+                    count: 1000,
+                    size: 120 * KIB,
+                }),
             },
         },
         Cell {
@@ -198,7 +241,11 @@ fn cells() -> Vec<Cell> {
             note: "cold open at 10 TB plus 1,000 deletion vectors of 12 MiB (1 %: assumed workload)",
             pattern: Pattern::Open {
                 phases: open_phases(FILES_10TB),
-                dvs: Some(Group { prefix: "dv", count: 1000, size: 12 * MIB }),
+                dvs: Some(Group {
+                    prefix: "dv",
+                    count: 1000,
+                    size: 12 * MIB,
+                }),
             },
         },
         Cell {
@@ -207,7 +254,11 @@ fn cells() -> Vec<Cell> {
             pattern: Pattern::Open {
                 phases: {
                     let mut p = open_phases(FILES_10GB);
-                    p.push(vec![Group { prefix: "pk", count: 1280, size: 4 * MIB }]);
+                    p.push(vec![Group {
+                        prefix: "pk",
+                        count: 1280,
+                        size: 4 * MIB,
+                    }]);
                     p
                 },
                 dvs: None,
@@ -217,7 +268,11 @@ fn cells() -> Vec<Cell> {
             name: "pk-paged-1tb",
             note: "PK pages by key range on a 1 TB writer, scaled to a tenth: 12,800 pages of 4 MiB (50 GiB) under a 16 GiB disk budget, 2,000 Zipf (s = 1) lookups per open after 20,000 to warm",
             pattern: Pattern::Paged {
-                pages: Group { prefix: "pkp", count: 12_800, size: 4 * MIB },
+                pages: Group {
+                    prefix: "pkp",
+                    count: 12_800,
+                    size: 4 * MIB,
+                },
                 lookups: 2000,
                 warmup: 20_000,
                 budget: 16 * 1024 * MIB,
@@ -226,12 +281,22 @@ fn cells() -> Vec<Cell> {
         Cell {
             name: "footers-1tb-170",
             note: "first queries after a restart opening every file of 1 TB at 170 MB files: 5,883 files, footer 36 KiB, zone maps 45 KiB",
-            pattern: Pattern::Footers(Footers { count: FILES_1TB, size: 170_000_000, footer: 36 * KIB, zones: 45 * KIB }),
+            pattern: Pattern::Footers(Footers {
+                count: FILES_1TB,
+                size: 170_000_000,
+                footer: 36 * KIB,
+                zones: 45 * KIB,
+            }),
         },
         Cell {
             name: "footers-1tb-512",
             note: "the same at the 512 MB datalake default: 1,954 files, footer 108 KiB, zone maps 135 KiB",
-            pattern: Pattern::Footers(Footers { count: 1954, size: 512_000_000, footer: 108 * KIB, zones: 135 * KIB }),
+            pattern: Pattern::Footers(Footers {
+                count: 1954,
+                size: 512_000_000,
+                footer: 108 * KIB,
+                zones: 135 * KIB,
+            }),
         },
     ]
 }
@@ -288,7 +353,9 @@ fn write_sparse(path: &std::path::Path, name: &str, size: u64, tail: u64) -> Res
     f.write_all(&header)?;
     if tail > 0 {
         f.seek(SeekFrom::Start(size - tail))?;
-        let pattern: Vec<u8> = (0..tail).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect();
+        let pattern: Vec<u8> = (0..tail)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
         f.write_all(&pattern)?;
     }
     Ok(())
@@ -387,7 +454,11 @@ struct Outcome {
     bytes: u64,
 }
 
-async fn read_all(store: &Arc<dyn ObjectStore>, objs: Vec<(Path, u64)>, out: &mut Outcome) -> Result<()> {
+async fn read_all(
+    store: &Arc<dyn ObjectStore>,
+    objs: Vec<(Path, u64)>,
+    out: &mut Outcome,
+) -> Result<()> {
     let results: Vec<(Bytes, f64)> = futures::stream::iter(objs.into_iter().map(|(p, _)| {
         let store = Arc::clone(store);
         async move {
@@ -408,11 +479,19 @@ async fn read_all(store: &Arc<dyn ObjectStore>, objs: Vec<(Path, u64)>, out: &mu
 }
 
 fn group_objects(cell: &str, groups: &[Group]) -> Vec<(Path, u64)> {
-    groups.iter().flat_map(|g| (0..g.count).map(move |i| (obj(cell, g.prefix, i), g.size))).collect()
+    groups
+        .iter()
+        .flat_map(|g| (0..g.count).map(move |i| (obj(cell, g.prefix, i), g.size)))
+        .collect()
 }
 
 /// One cold open: head, then each phase; deletion vectors last.
-async fn open_once(c: &Cell, store: &Arc<dyn ObjectStore>, phases: &[Vec<Group>], dvs: Option<&Group>) -> Result<Outcome> {
+async fn open_once(
+    c: &Cell,
+    store: &Arc<dyn ObjectStore>,
+    phases: &[Vec<Group>],
+    dvs: Option<&Group>,
+) -> Result<Outcome> {
     let mut out = Outcome::default();
     let t = Instant::now();
     let h = store.get(&head(c.name)).await?.bytes().await?;
@@ -423,17 +502,30 @@ async fn open_once(c: &Cell, store: &Arc<dyn ObjectStore>, phases: &[Vec<Group>]
     }
     out.ready_ms = t.elapsed().as_secs_f64() * 1000.0;
     if let Some(g) = dvs {
-        read_all(store, group_objects(c.name, std::slice::from_ref(g)), &mut out).await?;
+        read_all(
+            store,
+            group_objects(c.name, std::slice::from_ref(g)),
+            &mut out,
+        )
+        .await?;
     }
     out.total_ms = t.elapsed().as_secs_f64() * 1000.0;
     Ok(out)
 }
 
 /// Zipf page lookups, 16 in flight.
-async fn paged_once(c: &Cell, store: &Arc<dyn ObjectStore>, pages: &Group, lookups: u64, seed: u64) -> Result<Outcome> {
+async fn paged_once(
+    c: &Cell,
+    store: &Arc<dyn ObjectStore>,
+    pages: &Group,
+    lookups: u64,
+    seed: u64,
+) -> Result<Outcome> {
     let zipf = Zipf::new(pages.count);
     let mut d = Draws(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5DEE_CE66);
-    let objs: Vec<(Path, u64)> = (0..lookups).map(|_| (obj(c.name, pages.prefix, zipf.draw(&mut d)), pages.size)).collect();
+    let objs: Vec<(Path, u64)> = (0..lookups)
+        .map(|_| (obj(c.name, pages.prefix, zipf.draw(&mut d)), pages.size))
+        .collect();
     let mut out = Outcome::default();
     let t = Instant::now();
     read_all(store, objs, &mut out).await?;
@@ -468,7 +560,11 @@ async fn footers_once(cell: &Cell, fo: &Footers, store: &Arc<dyn ObjectStore>) -
             }
             let z0 = f.size - f.footer - f.zones;
             let third = f.zones / 3;
-            let mut zr = vec![z0..z0 + third, z0 + third..z0 + 2 * third, z0 + 2 * third..f.size - f.footer];
+            let mut zr = vec![
+                z0..z0 + third,
+                z0 + third..z0 + 2 * third,
+                z0 + 2 * third..f.size - f.footer,
+            ];
             if i % 3 == 0 {
                 zr.push(z0..z0 + third);
             }
@@ -505,7 +601,9 @@ async fn footers_once(cell: &Cell, fo: &Footers, store: &Arc<dyn ObjectStore>) -
 }
 
 fn bucket_store(dir: &std::path::Path) -> Result<Arc<dyn ObjectStore>> {
-    Ok(Arc::new(LocalFileSystem::new_with_prefix(dir.join("bucket"))?))
+    Ok(Arc::new(LocalFileSystem::new_with_prefix(
+        dir.join("bucket"),
+    )?))
 }
 
 /// Object metadata a reader knows from the references (no HEAD request).
@@ -523,7 +621,13 @@ fn remember_sizes(disk: &DiskCache, objs: &[(Path, u64)]) {
 
 async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) -> Result<()> {
     let raw = bucket_store(dir)?;
-    let disk = DiskCache::open(Arc::clone(&raw), STORE_ID, cache_dir, &disk_opts(budget_of(c), false, PageCache::Use)).await?;
+    let disk = DiskCache::open(
+        Arc::clone(&raw),
+        STORE_ID,
+        cache_dir,
+        &disk_opts(budget_of(c), false, PageCache::Use),
+    )
+    .await?;
     let objs = objects(c);
     remember_sizes(&disk, &objs);
     let store: Arc<dyn ObjectStore> = Arc::new(CachedStore(Arc::clone(&disk)));
@@ -553,43 +657,88 @@ async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) ->
         t.elapsed().as_secs_f64(),
         disk.resident_bytes().await,
         disk.entries().await,
-        disk.stats.fetched_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        disk.stats
+            .fetched_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
     );
-    println!("filled {}: {} B read, digest {:016x}", c.name, out.bytes, out.digest);
+    println!(
+        "filled {}: {} B read, digest {:016x}",
+        c.name, out.bytes, out.digest
+    );
     Ok(())
 }
 
 #[expect(clippy::too_many_arguments, reason = "the command's arguments")]
-async fn run(dir: &std::path::Path, c: &Cell, arm: &str, cache_dir: Option<PathBuf>, opens: u64, seed: u64, out_path: &std::path::Path, label: &str, tag: &str) -> Result<()> {
+async fn run(
+    dir: &std::path::Path,
+    c: &Cell,
+    arm: &str,
+    cache_dir: Option<PathBuf>,
+    opens: u64,
+    seed: u64,
+    out_path: &std::path::Path,
+    label: &str,
+    tag: &str,
+) -> Result<()> {
     let raw = bucket_store(dir)?;
     let profile = Profile::by_name("s3").context("profile s3")?;
     let objs = objects(c);
-    let mut out_file = std::fs::OpenOptions::new().create(true).append(true).open(out_path)?;
+    let mut out_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_path)?;
     for i in 0..opens {
         let open_seed = seed * 1000 + i;
-        let remote = Arc::new(ModeledStore::new(Arc::clone(&raw), profile.clone(), open_seed));
+        let remote = Arc::new(ModeledStore::new(
+            Arc::clone(&raw),
+            profile.clone(),
+            open_seed,
+        ));
         let modeled: Arc<dyn ObjectStore> = Arc::clone(&remote) as Arc<dyn ObjectStore>;
-        let (store, open_secs, disk): (Arc<dyn ObjectStore>, Option<f64>, Option<Arc<DiskCache>>) = match arm {
-            "modeled" => (Arc::clone(&modeled), None, None),
-            "disk" | "disk-nopc" => {
-                let dirc = cache_dir.clone().context("--cache-dir is needed for a cache arm")?;
-                let pc = if arm == "disk-nopc" { PageCache::Bypass } else { PageCache::Use };
-                if pc == PageCache::Bypass {
-                    crate::page_cache::ensure_supported()?;
+        let (store, open_secs, disk): (Arc<dyn ObjectStore>, Option<f64>, Option<Arc<DiskCache>>) =
+            match arm {
+                "modeled" => (Arc::clone(&modeled), None, None),
+                "disk" | "disk-nopc" => {
+                    let dirc = cache_dir
+                        .clone()
+                        .context("--cache-dir is needed for a cache arm")?;
+                    let pc = if arm == "disk-nopc" {
+                        PageCache::Bypass
+                    } else {
+                        PageCache::Use
+                    };
+                    if pc == PageCache::Bypass {
+                        crate::page_cache::ensure_supported()?;
+                    }
+                    let t = Instant::now();
+                    let disk = DiskCache::open(
+                        Arc::clone(&modeled),
+                        STORE_ID,
+                        dirc,
+                        &disk_opts(budget_of(c), true, pc),
+                    )
+                    .await?;
+                    let secs = t.elapsed().as_secs_f64();
+                    remember_sizes(&disk, &objs);
+                    (
+                        Arc::new(CachedStore(Arc::clone(&disk))) as Arc<dyn ObjectStore>,
+                        Some(secs),
+                        Some(disk),
+                    )
                 }
-                let t = Instant::now();
-                let disk = DiskCache::open(Arc::clone(&modeled), STORE_ID, dirc, &disk_opts(budget_of(c), true, pc)).await?;
-                let secs = t.elapsed().as_secs_f64();
-                remember_sizes(&disk, &objs);
-                (Arc::new(CachedStore(Arc::clone(&disk))) as Arc<dyn ObjectStore>, Some(secs), Some(disk))
-            }
-            other => bail!("unknown arm '{other}'; expected modeled, disk, disk-nopc"),
-        };
+                other => bail!("unknown arm '{other}'; expected modeled, disk, disk-nopc"),
+            };
         let before = remote.stats.snapshot();
-        let fetched_before = disk.as_ref().map_or(0, |d| d.stats.fetched_bytes.load(std::sync::atomic::Ordering::Relaxed));
+        let fetched_before = disk.as_ref().map_or(0, |d| {
+            d.stats
+                .fetched_bytes
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
         let o = match &c.pattern {
             Pattern::Open { phases, dvs } => open_once(c, &store, phases, dvs.as_ref()).await?,
-            Pattern::Paged { pages, lookups, .. } => paged_once(c, &store, pages, *lookups, open_seed).await?,
+            Pattern::Paged { pages, lookups, .. } => {
+                paged_once(c, &store, pages, *lookups, open_seed).await?
+            }
             Pattern::Footers(f) => footers_once(c, f, &store).await?,
         };
         let after = remote.stats.snapshot();
@@ -597,7 +746,10 @@ async fn run(dir: &std::path::Path, c: &Cell, arm: &str, cache_dir: Option<PathB
             Some(d) => (
                 Some(d.resident_bytes().await),
                 Some(d.entries().await),
-                d.stats.fetched_bytes.load(std::sync::atomic::Ordering::Relaxed) - fetched_before,
+                d.stats
+                    .fetched_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    - fetched_before,
             ),
             None => (None, None, 0),
         };
@@ -621,19 +773,51 @@ async fn run(dir: &std::path::Path, c: &Cell, arm: &str, cache_dir: Option<PathB
 pub async fn main(args: A14Args) -> Result<()> {
     match args.cmd {
         A14Cmd::Gen { dir, cell } => generate(&dir, cell.as_deref()),
-        A14Cmd::Fill { dir, cell: name, cache_dir, seed } => fill(&dir, &cell(&name)?, cache_dir, seed).await,
-        A14Cmd::Run { dir, cell: name, arm, cache_dir, opens, seed, out, label, tag } => {
+        A14Cmd::Fill {
+            dir,
+            cell: name,
+            cache_dir,
+            seed,
+        } => fill(&dir, &cell(&name)?, cache_dir, seed).await,
+        A14Cmd::Run {
+            dir,
+            cell: name,
+            arm,
+            cache_dir,
+            opens,
+            seed,
+            out,
+            label,
+            tag,
+        } => {
             if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
                 crate::sources::write_snapshot(parent)?;
             }
-            run(&dir, &cell(&name)?, &arm, cache_dir, opens, seed, &out, &label, &tag).await
+            run(
+                &dir,
+                &cell(&name)?,
+                &arm,
+                cache_dir,
+                opens,
+                seed,
+                &out,
+                &label,
+                &tag,
+            )
+            .await
         }
         A14Cmd::Cells => {
             for c in cells() {
                 let objs = objects(&c);
                 let bytes: u64 = objs.iter().map(|(_, s)| s).sum();
-                println!("{}: {} objects, {} B logical; {}", c.name, objs.len(), bytes, c.note);
+                println!(
+                    "{}: {} objects, {} B logical; {}",
+                    c.name,
+                    objs.len(),
+                    bytes,
+                    c.note
+                );
             }
             Ok(())
         }

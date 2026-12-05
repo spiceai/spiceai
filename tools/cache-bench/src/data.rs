@@ -31,7 +31,13 @@ use vortex_datafusion::{VortexFormatFactory, VortexTableOptions};
 
 /// Writes a Parquet file as Vortex files under `<data_dir>/<table>/`, with an
 /// optional padding column of `pad` hex characters per row.
-pub async fn load(parquet: &Path, data_dir: &Path, table: &str, target_file_mb: usize, pad: usize) -> Result<()> {
+pub async fn load(
+    parquet: &Path,
+    data_dir: &Path,
+    table: &str,
+    target_file_mb: usize,
+    pad: usize,
+) -> Result<()> {
     let opts = VortexTableOptions {
         target_file_size_mb: target_file_mb,
         ..Default::default()
@@ -41,13 +47,20 @@ pub async fn load(parquet: &Path, data_dir: &Path, table: &str, target_file_mb: 
     let mut builder = SessionStateBuilder::new()
         .with_config(SessionConfig::new().with_target_partitions(1))
         .with_default_features()
-        .with_table_factory(factory.get_ext().to_uppercase(), Arc::new(DefaultTableFactory::new()));
+        .with_table_factory(
+            factory.get_ext().to_uppercase(),
+            Arc::new(DefaultTableFactory::new()),
+        );
     if let Some(formats) = builder.file_formats() {
         formats.push(factory as _);
     }
     let ctx = SessionContext::new_with_state(builder.build());
-    ctx.register_parquet("src", parquet.to_string_lossy().as_ref(), ParquetReadOptions::default())
-        .await?;
+    ctx.register_parquet(
+        "src",
+        parquet.to_string_lossy().as_ref(),
+        ParquetReadOptions::default(),
+    )
+    .await?;
     let dest = data_dir.join(table);
     std::fs::create_dir_all(&dest)?;
     let started = Instant::now();
@@ -57,12 +70,18 @@ pub async fn load(parquet: &Path, data_dir: &Path, table: &str, target_file_mb: 
         let parts: Vec<String> = (0..pad.div_ceil(32))
             .map(|i| format!("md5(concat(CAST(l_orderkey AS VARCHAR), '-', CAST(l_linenumber AS VARCHAR), '-{i}'))"))
             .collect();
-        format!("SELECT *, left(concat({}), {pad}) AS l_pad FROM src", parts.join(", "))
+        format!(
+            "SELECT *, left(concat({}), {pad}) AS l_pad FROM src",
+            parts.join(", ")
+        )
     };
-    ctx.sql(&format!("COPY ({select}) TO '{}/' STORED AS VORTEX", dest.display()))
-        .await?
-        .collect()
-        .await?;
+    ctx.sql(&format!(
+        "COPY ({select}) TO '{}/' STORED AS VORTEX",
+        dest.display()
+    ))
+    .await?
+    .collect()
+    .await?;
     let mut files = 0;
     let mut bytes = 0;
     for e in std::fs::read_dir(&dest)? {
@@ -79,7 +98,13 @@ pub async fn load(parquet: &Path, data_dir: &Path, table: &str, target_file_mb: 
 
 /// Generates TPC-H `lineitem` at scale factor `sf` with the `DuckDB` CLI, sorted
 /// by `l_orderkey`, and loads it as `<data_dir>/<table>/`.
-pub async fn generate(duckdb: &str, sf: u32, data_dir: &Path, table: &str, target_file_mb: usize) -> Result<()> {
+pub async fn generate(
+    duckdb: &str,
+    sf: u32,
+    data_dir: &Path,
+    table: &str,
+    target_file_mb: usize,
+) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let parquet: PathBuf = data_dir.join(format!("lineitem_sf{sf}.parquet"));
     if parquet.exists() {
@@ -96,7 +121,9 @@ pub async fn generate(duckdb: &str, sf: u32, data_dir: &Path, table: &str, targe
             .arg(&sql)
             .status()
             .await
-            .with_context(|| format!("running `{duckdb}`; install the DuckDB CLI or pass --duckdb <path>"))?;
+            .with_context(|| {
+                format!("running `{duckdb}`; install the DuckDB CLI or pass --duckdb <path>")
+            })?;
         ensure!(status.success(), "`{duckdb} -c {sql:?}` failed: {status}");
     }
     let dest = data_dir.join(table);

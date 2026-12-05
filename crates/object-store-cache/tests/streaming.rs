@@ -94,7 +94,11 @@ async fn dropped_stream_stops_fetching() {
     drop(stream);
     tokio::time::sleep(Duration::from_millis(100)).await;
     cache.wait_idle().await;
-    assert_eq!(store.gets(), 1, "nothing fetched after the stream was dropped");
+    assert_eq!(
+        store.gets(),
+        1,
+        "nothing fetched after the stream was dropped"
+    );
     // The path is free: an overwrite through the wrapper completes and is
     // served.
     let b = data(2, SIZE);

@@ -488,7 +488,11 @@ fn volume_floor_is_15_percent_within_4_and_64_gib() {
         (u64::MAX, 64 * GIB, share(u64::MAX)),
     ] {
         assert_eq!(volume_floor_bytes(total, false), host, "host, {total}");
-        assert_eq!(volume_floor_bytes(total, true), container, "container, {total}");
+        assert_eq!(
+            volume_floor_bytes(total, true),
+            container,
+            "container, {total}"
+        );
     }
     assert!(share(lower - 1000) < 4 * GIB && share(lower + 1000) > 4 * GIB);
     assert!(share(upper - 1000) < 64 * GIB && share(upper + 1000) > 64 * GIB);

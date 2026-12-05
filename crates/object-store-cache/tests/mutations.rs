@@ -620,7 +620,11 @@ async fn failed_eviction_is_not_forgotten_by_a_restart() {
             .await
             .expect("the overwrite is forwarded although the eviction failed");
         cache.wait_idle().await;
-        assert_eq!(cache.stats().entries, 2, "the old entries are still on disk");
+        assert_eq!(
+            cache.stats().entries,
+            2,
+            "the old entries are still on disk"
+        );
         drop(cached);
         drop(cache);
         slabs.close().await.expect("close");
@@ -662,6 +666,13 @@ async fn change_is_refused_when_a_failed_eviction_cannot_be_recorded() {
         "the error says the change was refused: {err}"
     );
     delete.expect_err("the delete is refused");
-    let in_store = store.inner.get(&a).await.expect("get").bytes().await.expect("bytes");
+    let in_store = store
+        .inner
+        .get(&a)
+        .await
+        .expect("get")
+        .bytes()
+        .await
+        .expect("bytes");
     assert_same(&in_store, &old, "the store still holds the old bytes");
 }

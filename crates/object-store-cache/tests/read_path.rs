@@ -187,9 +187,7 @@ impl ObjectStore for TestStore {
                 }
             };
             if let Some((_, path, bytes)) = swap {
-                self.inner
-                    .put(&path, PutPayload::from_bytes(bytes))
-                    .await?;
+                self.inner.put(&path, PutPayload::from_bytes(bytes)).await?;
             }
             self.stall_point(location).await?;
             let delay = *self.get_delay.lock();
@@ -959,8 +957,8 @@ async fn deleted_dir_serves_from_store() {
         ..config(&dir2)
     };
     let warm_cache = testing::open_with(warm_config, Tuning::default())
-    .await
-    .expect("open");
+        .await
+        .expect("open");
     let warm_store = warm_cache.wrap(
         "s3://bucket/",
         Arc::clone(&store) as Arc<dyn ObjectStore>,
@@ -2085,10 +2083,14 @@ impl ObjectStore for GeneratedStore {
         if let Some((from, gate)) = &self.gate
             && range.start >= *from
         {
-            drop(gate.acquire().await.map_err(|e| object_store::Error::Generic {
-                store: "GeneratedStore",
-                source: e.into(),
-            })?);
+            drop(
+                gate.acquire()
+                    .await
+                    .map_err(|e| object_store::Error::Generic {
+                        store: "GeneratedStore",
+                        source: e.into(),
+                    })?,
+            );
         }
         let pulled = Arc::clone(&self.pulled);
         let end = range.end;
@@ -2281,15 +2283,22 @@ async fn slow_caller_pins_at_most_the_read_ahead() {
     let mut pauses = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.expect("chunk");
-        assert_same(&chunk, &generated(handed..handed + chunk.len() as u64), "chunk");
+        assert_same(
+            &chunk,
+            &generated(handed..handed + chunk.len() as u64),
+            "chunk",
+        );
         handed += chunk.len() as u64;
         // Pause every 16 MiB, long enough for every GET in flight to land.
-        if handed % (16 * MIB) == 0 {
+        if handed.is_multiple_of(16 * MIB) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             pauses += 1;
             let held = pulled.load(Ordering::SeqCst) - handed;
             most = most.max(held);
-            assert!(held <= bound, "{held} bytes fetched ahead of the caller at {handed}");
+            assert!(
+                held <= bound,
+                "{held} bytes fetched ahead of the caller at {handed}"
+            );
         }
     }
     assert_eq!(handed, size);
@@ -2369,7 +2378,11 @@ async fn every_noted_size_is_kept_until_reconciled_away() {
     let files = 70_000;
     for i in 0..files {
         let size = if i == 0 { MIB + 5 } else { 1 };
-        cache.note_size("s3://bucket/", &Path::from(format!("d/f-{i:06}.vortex")), size);
+        cache.note_size(
+            "s3://bucket/",
+            &Path::from(format!("d/f-{i:06}.vortex")),
+            size,
+        );
     }
     let heads = || store.heads.load(Ordering::SeqCst);
     let got = cached.get_range(&first, 0..MIB + 5).await.expect("read");
@@ -2380,9 +2393,16 @@ async fn every_noted_size_is_kept_until_reconciled_away() {
         .evict_unreferenced("s3://bucket/", &Path::from("d"), |p| *p != first)
         .await;
     cache.wait_idle().await;
-    let got = cached.get_range(&first, 0..MIB + 5).await.expect("read again");
+    let got = cached
+        .get_range(&first, 0..MIB + 5)
+        .await
+        .expect("read again");
     assert_same(&got, &bytes, "after the reconcile dropped it");
-    assert_eq!(heads(), 1, "a file the reconcile dropped is sized by the store again");
+    assert_eq!(
+        heads(),
+        1,
+        "a file the reconcile dropped is sized by the store again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2621,7 +2641,11 @@ async fn version_survives_a_restart() {
     assert!(want.is_some(), "the store reports a version");
     {
         let cache = NodeCache::open(config(tmp.path())).await.expect("open");
-        let cached = cache.wrap("s3://bucket/", Arc::clone(&store) as Arc<dyn ObjectStore>, all_paths());
+        let cached = cache.wrap(
+            "s3://bucket/",
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            all_paths(),
+        );
         let result = cached.get(&p).await.expect("get");
         assert_eq!(result.meta.version, want, "first read");
         assert_same(&result.bytes().await.expect("bytes"), &bytes, "first read");
@@ -2636,11 +2660,19 @@ async fn version_survives_a_restart() {
             Err(e) => panic!("reopen: {e}"),
         }
     };
-    let cached = cache.wrap("s3://bucket/", Arc::clone(&store) as Arc<dyn ObjectStore>, all_paths());
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
     let gets = store.gets();
     let result = cached.get(&p).await.expect("get after a restart");
     assert_eq!(result.meta.version, want, "after a restart");
-    assert_same(&result.bytes().await.expect("bytes"), &bytes, "after a restart");
+    assert_same(
+        &result.bytes().await.expect("bytes"),
+        &bytes,
+        "after a restart",
+    );
     assert_eq!(store.gets(), gets, "served from the cache");
 }
 
@@ -2666,14 +2698,27 @@ async fn read_miss_does_not_wait_for_the_write_queue() {
     let p = Path::from("t/big.vortex");
     let bytes = data(52, 128 * MIB);
     put(&store, p.as_ref(), &bytes).await;
-    let cached = cache.wrap("s3://bucket/", Arc::clone(&store) as Arc<dyn ObjectStore>, all_paths());
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
     let got = tokio::time::timeout(Duration::from_secs(10), async {
-        cached.get(&p).await.expect("get").bytes().await.expect("bytes")
+        cached
+            .get(&p)
+            .await
+            .expect("get")
+            .bytes()
+            .await
+            .expect("bytes")
     })
     .await
     .expect("the read finishes while every entry write is stuck");
     assert_same(&got, &bytes, "whole object");
     let stats = cache.stats();
-    assert!(stats.dropped_fills > 0, "fills that did not fit are counted: {stats:?}");
+    assert!(
+        stats.dropped_fills > 0,
+        "fills that did not fit are counted: {stats:?}"
+    );
     stuck.open_gate();
 }

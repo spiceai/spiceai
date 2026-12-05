@@ -40,7 +40,12 @@ fn opts(reuse: bool) -> DiskCacheOptions {
     }
 }
 
-async fn open(raw: &Arc<dyn ObjectStore>, id: &str, dir: &FsPath, reuse: bool) -> Result<Arc<DiskCache>> {
+async fn open(
+    raw: &Arc<dyn ObjectStore>,
+    id: &str,
+    dir: &FsPath,
+    reuse: bool,
+) -> Result<Arc<DiskCache>> {
     Ok(DiskCache::open(Arc::clone(raw), id, dir.to_path_buf(), &opts(reuse)).await?)
 }
 
@@ -67,13 +72,19 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     let a = store.get_range(&head, 0..4096).await?;
     raw.put(&head, PutPayload::from(blob(2, 4096))).await?;
     let b = store.get_range(&head, 0..4096).await?;
-    all &= check("head is read from the store after a same-size overwrite", a[0] == 1 && b[0] == 2);
+    all &= check(
+        "head is read from the store after a same-size overwrite",
+        a[0] == 1 && b[0] == 2,
+    );
 
     // 2. A data file is served from the cache with the stored bytes, across block
     //    boundaries, and a second read makes no fetch.
     let file = Path::from("ds/data/0001.vortex");
-    let content: Vec<u8> = (0..10_000u32).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect();
-    raw.put(&file, PutPayload::from(bytes::Bytes::from(content.clone()))).await?;
+    let content: Vec<u8> = (0..10_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    raw.put(&file, PutPayload::from(bytes::Bytes::from(content.clone())))
+        .await?;
     let r1 = store.get_range(&file, 1000..9000).await?;
     let fetched = d.stats.fetched_bytes.load(Ordering::Relaxed);
     let r2 = store.get_range(&file, 1500..8500).await?;
@@ -93,9 +104,13 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     let refetched = d.stats.fetched_bytes.load(Ordering::Relaxed);
     all &= check(
         "a restarted cache serves resident bytes",
-        r3.as_ref().is_ok_and(|r| r[1024..8192] == content[1024..8192]),
+        r3.as_ref()
+            .is_ok_and(|r| r[1024..8192] == content[1024..8192]),
     );
-    all &= check("after a restart only non-resident blocks are fetched", refetched <= 2 * 1024 + 10_000 - 9216);
+    all &= check(
+        "after a restart only non-resident blocks are fetched",
+        refetched <= 2 * 1024 + 10_000 - 9216,
+    );
 
     // 4. A damaged entry is a miss, not wrong bytes.
     for e in std::fs::read_dir(&cache)? {
@@ -103,7 +118,10 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
         std::fs::write(&p, b"x")?;
     }
     let r4 = store.get_range(&file, 2000..3000).await?;
-    all &= check("a truncated entry falls back to the store", r4[..] == content[2000..3000]);
+    all &= check(
+        "a truncated entry falls back to the store",
+        r4[..] == content[2000..3000],
+    );
 
     // 5. A failed fill (cache directory not writable) is a miss, never a failed read.
     drop(store);
@@ -116,12 +134,16 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     std::fs::set_permissions(&ro, perm.clone())?;
     let store = CachedStore(Arc::clone(&d));
     let r5 = store.get_range(&file, 0..5000).await;
-    #[expect(clippy::permissions_set_readonly_false, reason = "restores the scratch directory the check made read-only")]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "restores the scratch directory the check made read-only"
+    )]
     perm.set_readonly(false);
     std::fs::set_permissions(&ro, perm)?;
     all &= check(
         "a read succeeds when the cache cannot be written",
-        r5.as_ref().is_ok_and(|r| r[..] == content[0..5000]) && d.stats.fallback_reads.load(Ordering::Relaxed) >= 1,
+        r5.as_ref().is_ok_and(|r| r[..] == content[0..5000])
+            && d.stats.fallback_reads.load(Ordering::Relaxed) >= 1,
     );
 
     // 6. Two stores with the same path never share entries.
@@ -134,7 +156,10 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     let _ = CachedStore(d1).get_range(&file, 0..4096).await?;
     let d2 = open(&other, "s3://other", &shared, true).await?;
     let r6 = CachedStore(d2).get_range(&file, 0..4096).await?;
-    all &= check("same path in another store is a different entry", r6.iter().all(|b| *b == 7));
+    all &= check(
+        "same path in another store is a different entry",
+        r6.iter().all(|b| *b == 7),
+    );
 
     // 7. Page-cache bypass (`page_cache=off`): the same bytes, across block
     //    boundaries and after a restart.
@@ -147,10 +172,14 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
         let d = DiskCache::open(Arc::clone(&raw), "s3://t", nc.clone(), &o(false)).await?;
         let a = CachedStore(d).get_range(&file, 700..9300).await?;
         let d = DiskCache::open(Arc::clone(&raw), "s3://t", nc, &o(true)).await?;
-        let b = CachedStore(Arc::clone(&d)).get_range(&file, 0..10_000).await?;
+        let b = CachedStore(Arc::clone(&d))
+            .get_range(&file, 0..10_000)
+            .await?;
         all &= check(
             "with the page-cache bypass, bytes equal the stored bytes, also after a restart",
-            a[..] == content[700..9300] && b[..] == content[..] && d.stats.hit_bytes.load(Ordering::Relaxed) > 0,
+            a[..] == content[700..9300]
+                && b[..] == content[..]
+                && d.stats.hit_bytes.load(Ordering::Relaxed) > 0,
         );
     }
 
@@ -158,14 +187,26 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     //    stored bytes, across block boundaries, and admits nothing; a small
     //    read is admitted as usual.
     let big = Path::from("ds/data/0002.vortex");
-    let big_content: Vec<u8> = (0..100_000u32).map(|i| u8::try_from(i % 241).unwrap_or(0)).collect();
-    raw.put(&big, PutPayload::from(bytes::Bytes::from(big_content.clone()))).await?;
+    let big_content: Vec<u8> = (0..100_000u32)
+        .map(|i| u8::try_from(i % 241).unwrap_or(0))
+        .collect();
+    raw.put(
+        &big,
+        PutPayload::from(bytes::Bytes::from(big_content.clone())),
+    )
+    .await?;
     let adm = |admission, reuse| DiskCacheOptions {
         budget_bytes: 64 * 1024,
         admission,
         ..opts(reuse)
     };
-    let d = DiskCache::open(Arc::clone(&raw), "s3://t", dir.join("bypass-cache"), &adm(Admission::Bypass, false)).await?;
+    let d = DiskCache::open(
+        Arc::clone(&raw),
+        "s3://t",
+        dir.join("bypass-cache"),
+        &adm(Admission::Bypass, false),
+    )
+    .await?;
     let st = CachedStore(Arc::clone(&d));
     d.begin_query();
     let small = st.get_range(&big, 100..2000).await?;
@@ -186,7 +227,13 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     //    query read of a probation block promotes it and still serves the
     //    stored bytes, also after a restart.
     let pdir = dir.join("probation-cache");
-    let d = DiskCache::open(Arc::clone(&raw), "s3://t", pdir.clone(), &adm(Admission::Probation, false)).await?;
+    let d = DiskCache::open(
+        Arc::clone(&raw),
+        "s3://t",
+        pdir.clone(),
+        &adm(Admission::Probation, false),
+    )
+    .await?;
     let st = CachedStore(Arc::clone(&d));
     d.begin_query();
     let first = st.get_range(&big, 0..6000).await?;
@@ -197,10 +244,18 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     let promoted = d.stats.promotions.load(Ordering::Relaxed);
     drop(st);
     drop(d);
-    let d = DiskCache::open(Arc::clone(&raw), "s3://t", pdir, &adm(Admission::Probation, true)).await?;
+    let d = DiskCache::open(
+        Arc::clone(&raw),
+        "s3://t",
+        pdir,
+        &adm(Admission::Probation, true),
+    )
+    .await?;
     let fetched_before = d.stats.fetched_bytes.load(Ordering::Relaxed);
     d.begin_query();
-    let c = CachedStore(Arc::clone(&d)).get_range(&big, 10_000..14_000).await?;
+    let c = CachedStore(Arc::clone(&d))
+        .get_range(&big, 10_000..14_000)
+        .await?;
     all &= check(
         "with admission=probation, large reads go to probation, a query hit promotes, bytes stay equal",
         first[..] == big_content[0..6000]
@@ -257,7 +312,10 @@ pub async fn selftest(dir: PathBuf) -> Result<()> {
     //     by region.
     match std::env::var_os("CACHE_BENCH_DATA_DIR").map(PathBuf::from) {
         Some(data) if data.join("lineitem_engine").is_dir() => {
-            all &= check("GETs on a Vortex file counted by region", vortex_checks(&data).await?);
+            all &= check(
+                "GETs on a Vortex file counted by region",
+                vortex_checks(&data).await?,
+            );
         }
         _ => println!("SKIP region counters (no CACHE_BENCH_DATA_DIR/lineitem_engine)"),
     }
@@ -278,14 +336,22 @@ async fn vortex_checks(data: &FsPath) -> Result<bool> {
         .collect();
     files.sort();
     let file = files.first().context("no Vortex file in lineitem_engine")?;
-    let name = file.file_name().context("file name")?.to_string_lossy().to_string();
+    let name = file
+        .file_name()
+        .context("file name")?
+        .to_string_lossy()
+        .to_string();
     let loc = Path::from(format!("lineitem_engine/{name}"));
     let size = std::fs::metadata(file)?.len();
     let map = ColumnMap::read(&raw, &loc, size).await?;
 
     // Region counters: one GET each of the footer, a zone-map range and a
     // data range that overlaps neither.
-    let counted = Arc::new(ModeledStore::new(Arc::clone(&raw), Profile::by_name("none").context("profile none")?, 0));
+    let counted = Arc::new(ModeledStore::new(
+        Arc::clone(&raw),
+        Profile::by_name("none").context("profile none")?,
+        0,
+    ));
     counted.set_regions(std::collections::HashMap::from([(
         loc.clone(),
         Regions {
@@ -294,9 +360,14 @@ async fn vortex_checks(data: &FsPath) -> Result<bool> {
         },
     )]));
     let overlaps = |r: &std::ops::Range<u64>| {
-        map.stats.iter().any(|s| s.start < r.end && r.start < s.end) || (map.tail.start < r.end && r.start < map.tail.end)
+        map.stats.iter().any(|s| s.start < r.end && r.start < s.end)
+            || (map.tail.start < r.end && r.start < map.tail.end)
     };
-    let stats_range = map.stats.first().cloned().context("no zone maps in the file")?;
+    let stats_range = map
+        .stats
+        .first()
+        .cloned()
+        .context("no zone maps in the file")?;
     let data_range = map
         .ranges
         .iter()
@@ -309,7 +380,10 @@ async fn vortex_checks(data: &FsPath) -> Result<bool> {
     counted.get_range(&loc, data_range).await?;
     let reg = counted.stats.regions_snapshot();
     let regions_ok = reg[0] == 1 && reg[1] == 1 && reg[2] == 1;
-    println!("  (check 14: GETs by region [footer, zone maps, data] {:?})", &reg[..3]);
+    println!(
+        "  (check 14: GETs by region [footer, zone maps, data] {:?})",
+        &reg[..3]
+    );
     Ok(regions_ok)
 }
 
@@ -355,12 +429,20 @@ async fn tail_check(raw: &Arc<dyn ObjectStore>, big: &Path, content: &[u8]) -> R
             let at = usize::try_from(idx * 100).unwrap_or(0);
             got[..] == content[at..at + 500]
         });
-        slow.push(results.iter().filter(|(elapsed, _, _)| elapsed.as_millis() >= 250).count());
+        slow.push(
+            results
+                .iter()
+                .filter(|(elapsed, _, _)| elapsed.as_millis() >= 250)
+                .count(),
+        );
         counters.push(store.stats.regions_snapshot());
     }
     println!(
         "  (check 13: slow requests none/retry/hedge {slow:?}; [slow draws, extra attempts, second wins] {:?})",
-        counters.iter().map(|c| [c[5], c[6], c[7]]).collect::<Vec<_>>()
+        counters
+            .iter()
+            .map(|c| [c[5], c[6], c[7]])
+            .collect::<Vec<_>>()
     );
     Ok(equal
         && counters[0][5] > 0

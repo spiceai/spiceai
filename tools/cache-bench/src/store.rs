@@ -57,7 +57,12 @@ pub struct StoreArgs {
     /// Directory holding `<table>/*.vortex` (written by `load`/`generate`): the
     /// bucket for `--store dir`, the local copy the `local` arm reads, and the
     /// source of `upload`.
-    #[arg(long, alias = "remote-dir", env = "CACHE_BENCH_DATA_DIR", default_value = "cache-bench-data")]
+    #[arg(
+        long,
+        alias = "remote-dir",
+        env = "CACHE_BENCH_DATA_DIR",
+        default_value = "cache-bench-data"
+    )]
     pub data_dir: PathBuf,
     /// Backend of the remote store.
     #[arg(long, value_enum, env = "CACHE_BENCH_STORE", default_value = "dir")]
@@ -119,7 +124,9 @@ impl StoreArgs {
             bail!("--store s3 needs --bucket (or CACHE_BENCH_S3_BUCKET)");
         };
         let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
-        if std::env::var_os("AWS_REGION").is_none() && std::env::var_os("AWS_DEFAULT_REGION").is_none() {
+        if std::env::var_os("AWS_REGION").is_none()
+            && std::env::var_os("AWS_DEFAULT_REGION").is_none()
+        {
             b = b.with_region("us-east-1");
         }
         if let Some(e) = &self.endpoint {
@@ -177,8 +184,13 @@ pub async fn upload(args: &StoreArgs, table: &str) -> Result<()> {
         }
         let mut writer = BufWriter::new(Arc::clone(&store), key.clone());
         let mut src = tokio::fs::File::open(&file).await?;
-        tokio::io::copy(&mut src, &mut writer).await.with_context(|| format!("uploading {key}"))?;
-        writer.shutdown().await.with_context(|| format!("completing upload of {key}"))?;
+        tokio::io::copy(&mut src, &mut writer)
+            .await
+            .with_context(|| format!("uploading {key}"))?;
+        writer
+            .shutdown()
+            .await
+            .with_context(|| format!("completing upload of {key}"))?;
         uploaded += 1;
         bytes += size;
     }

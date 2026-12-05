@@ -56,8 +56,8 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use parking_lot::Mutex;
 
@@ -202,7 +202,10 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    #[expect(clippy::cast_precision_loss, reason = "53-bit values convert to f64 exactly")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "53-bit values convert to f64 exactly"
+    )]
     fn unit(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
@@ -332,7 +335,11 @@ impl ModeledStore {
         let overlap = |a: &Range<u64>| r.end.min(a.end).saturating_sub(r.start.max(a.start));
         let footer = overlap(&reg.footer);
         let i = reg.stats.partition_point(|s| s.end <= r.start);
-        let stats: u64 = reg.stats[i..].iter().take_while(|s| s.start < r.end).map(overlap).sum();
+        let stats: u64 = reg.stats[i..]
+            .iter()
+            .take_while(|s| s.start < r.end)
+            .map(overlap)
+            .sum();
         if footer > 0 {
             self.stats.gets_footer.fetch_add(1, Ordering::Relaxed);
             self.stats.bytes_footer.fetch_add(footer, Ordering::Relaxed);
@@ -352,13 +359,21 @@ impl ModeledStore {
     /// [`ModeledStore::first_byte`] draws.
     fn draw(&self, second: bool) -> (Duration, bool) {
         let sigma = (self.profile.p99_ms / self.profile.median_ms).ln() / 2.326;
-        let mut rng = if second { self.rng2.lock() } else { self.rng.lock() };
+        let mut rng = if second {
+            self.rng2.lock()
+        } else {
+            self.rng.lock()
+        };
         if self.profile.tail_prob > 0.0 && rng.unit() < self.profile.tail_prob {
-            let ms = self.profile.tail_min_ms + rng.unit() * (self.profile.tail_max_ms - self.profile.tail_min_ms);
+            let ms = self.profile.tail_min_ms
+                + rng.unit() * (self.profile.tail_max_ms - self.profile.tail_min_ms);
             return (Duration::from_secs_f64(ms / 1000.0), true);
         }
         let z = rng.normal();
-        (Duration::from_secs_f64(self.profile.median_ms * (sigma * z).exp() / 1000.0), false)
+        (
+            Duration::from_secs_f64(self.profile.median_ms * (sigma * z).exp() / 1000.0),
+            false,
+        )
     }
 
     /// When the payload of a request whose first byte arrives now finishes:
@@ -418,7 +433,9 @@ impl ModeledStore {
                 } else {
                     fb
                 };
-                self.quantile.lock().observe(first.as_secs_f64() * 1000.0, quantile);
+                self.quantile
+                    .lock()
+                    .observe(first.as_secs_f64() * 1000.0, quantile);
                 first
             }
         };
@@ -503,11 +520,20 @@ impl fmt::Debug for ModeledStore {
 
 #[async_trait]
 impl ObjectStore for ModeledStore {
-    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
 
-    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -525,7 +551,9 @@ impl ObjectStore for ModeledStore {
         let attributes = result.attributes.clone();
         let data = result.bytes().await?;
         self.stats.gets.fetch_add(1, Ordering::Relaxed);
-        self.stats.get_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.stats
+            .get_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         self.count_regions(location, &range);
         self.wait_get(data.len() as u64).await;
         Ok(GetResult {
@@ -536,13 +564,21 @@ impl ObjectStore for ModeledStore {
         })
     }
 
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<bytes::Bytes>> {
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
         // Ranges of one call are fetched concurrently, one request each, for
         // every backend, so the request pattern does not depend on the store.
-        futures::future::try_join_all(ranges.iter().map(|r| self.get_range(location, r.clone()))).await
+        futures::future::try_join_all(ranges.iter().map(|r| self.get_range(location, r.clone())))
+            .await
     }
 
-    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
         self.inner.delete_stream(locations)
     }
 

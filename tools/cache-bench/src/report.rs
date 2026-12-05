@@ -29,7 +29,17 @@ use serde_json::Value;
 
 use crate::sources;
 
-const PHASE_ORDER: &[&str] = &["first", "cold", "warm", "scan", "hot2", "maint", "hot3", "restart", "restart-fresh"];
+const PHASE_ORDER: &[&str] = &[
+    "first",
+    "cold",
+    "warm",
+    "scan",
+    "hot2",
+    "maint",
+    "hot3",
+    "restart",
+    "restart-fresh",
+];
 
 /// Workload, table, phase, seed, clients: runs with the same key must return
 /// the same rows.
@@ -64,16 +74,29 @@ impl Row {
     fn src(&self) -> String {
         match self.v.get("src").and_then(Value::as_str) {
             Some(s) => s.to_string(),
-            None => self.s("label").rsplit("+src").next().unwrap_or("").to_string(),
+            None => self
+                .s("label")
+                .rsplit("+src")
+                .next()
+                .unwrap_or("")
+                .to_string(),
         }
     }
     fn table(&self) -> String {
         let t = self.s("table");
-        if t.is_empty() { "lineitem".to_string() } else { t.to_string() }
+        if t.is_empty() {
+            "lineitem".to_string()
+        } else {
+            t.to_string()
+        }
     }
     fn store(&self) -> String {
         let t = self.s("store");
-        if t.is_empty() { "dir".to_string() } else { t.to_string() }
+        if t.is_empty() {
+            "dir".to_string()
+        } else {
+            t.to_string()
+        }
     }
     fn concurrency(&self) -> u64 {
         self.u("concurrency").max(1)
@@ -143,7 +166,10 @@ fn mib(v: u64) -> f64 {
 }
 
 fn phase_rank(p: &str) -> usize {
-    PHASE_ORDER.iter().position(|x| *x == p).unwrap_or(PHASE_ORDER.len())
+    PHASE_ORDER
+        .iter()
+        .position(|x| *x == p)
+        .unwrap_or(PHASE_ORDER.len())
 }
 
 fn load_rows(paths: &[PathBuf]) -> Result<(Vec<Row>, Vec<PathBuf>)> {
@@ -167,9 +193,15 @@ fn load_rows(paths: &[PathBuf]) -> Result<(Vec<Row>, Vec<PathBuf>)> {
     }
     let mut rows = Vec::new();
     for f in &files {
-        let text = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
-        for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            let v: Value = serde_json::from_str(line).with_context(|| format!("{}:{}", f.display(), i + 1))?;
+        let text =
+            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        for (i, line) in text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
+            let v: Value =
+                serde_json::from_str(line).with_context(|| format!("{}:{}", f.display(), i + 1))?;
             rows.push(Row { v });
         }
     }
@@ -199,16 +231,30 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
         o,
         "{} result lines from {}.\n",
         rows.len(),
-        paths.iter().map(|p| format!("`{}`", p.display())).collect::<Vec<_>>().join(", ")
+        paths
+            .iter()
+            .map(|p| format!("`{}`", p.display()))
+            .collect::<Vec<_>>()
+            .join(", ")
     )?;
 
     // Sources: every hash in the results has a snapshot whose files hash to it.
-    let hashes: BTreeSet<String> = rows.iter().map(Row::src).filter(|h| !h.is_empty()).collect();
+    let hashes: BTreeSet<String> = rows
+        .iter()
+        .map(Row::src)
+        .filter(|h| !h.is_empty())
+        .collect();
     writeln!(o, "## Sources\n")?;
-    writeln!(o, "| source hash in results | snapshot | recomputed hash | check |")?;
+    writeln!(
+        o,
+        "| source hash in results | snapshot | recomputed hash | check |"
+    )?;
     writeln!(o, "|---|---|---|---|")?;
     for h in &hashes {
-        let found = dirs.iter().map(|d| d.join(format!("src-{h}"))).find(|d| d.is_dir());
+        let found = dirs
+            .iter()
+            .map(|d| d.join(format!("src-{h}")))
+            .find(|d| d.is_dir());
         match found {
             Some(d) => {
                 let got = sources::hash_dir(&d)?;
@@ -223,13 +269,22 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
     // Digests: every run of the same seeded phase must return the same rows.
     let mut by_q: BTreeMap<SeededPhase, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     for r in &rows {
-        by_q.entry((r.s("workload").to_string(), r.table(), r.s("phase").to_string(), r.u("seed"), r.concurrency()))
-            .or_default()
-            .entry(r.arm())
-            .or_default()
-            .insert(r.s("digest").to_string());
+        by_q.entry((
+            r.s("workload").to_string(),
+            r.table(),
+            r.s("phase").to_string(),
+            r.u("seed"),
+            r.concurrency(),
+        ))
+        .or_default()
+        .entry(r.arm())
+        .or_default()
+        .insert(r.s("digest").to_string());
     }
-    let compared = by_q.values().filter(|v| v.len() > 1 || v.values().any(|d| d.len() > 1)).count();
+    let compared = by_q
+        .values()
+        .filter(|v| v.len() > 1 || v.values().any(|d| d.len() > 1))
+        .count();
     let differ: Vec<_> = by_q
         .iter()
         .filter(|(_, v)| v.values().flatten().collect::<BTreeSet<_>>().len() > 1)
@@ -241,7 +296,10 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
         differ.len()
     )?;
     for ((wl, table, phase, seed, conc), v) in &differ {
-        writeln!(o, "- DIFFER {wl} {table} {phase} seed {seed} clients {conc}: {v:?}")?;
+        writeln!(
+            o,
+            "- DIFFER {wl} {table} {phase} seed {seed} clients {conc}: {v:?}"
+        )?;
     }
     if !differ.is_empty() {
         writeln!(o)?;
@@ -273,7 +331,12 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
          \">20 ms\": queries slower than 20 ms per repetition.\n"
     )?;
     for (g, rs) in &groups {
-        let reps: Vec<String> = rs.iter().map(|r| r.rep()).collect::<BTreeSet<_>>().into_iter().collect();
+        let reps: Vec<String> = rs
+            .iter()
+            .map(|r| r.rep())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         writeln!(o, "### {}\n", g.title())?;
         let mut head = "| arm | phase | n/rep |".to_string();
         for x in &reps {
@@ -287,10 +350,14 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
         writeln!(o, "|{}", "---|".repeat(head.matches('|').count() - 1))?;
         let mut cells: BTreeMap<(usize, String, String), Vec<&Row>> = BTreeMap::new();
         for r in rs {
-            cells.entry((phase_rank(r.s("phase")), r.s("phase").to_string(), r.arm())).or_default().push(r);
+            cells
+                .entry((phase_rank(r.s("phase")), r.s("phase").to_string(), r.arm()))
+                .or_default()
+                .push(r);
         }
         // Per phase: arm -> per-rep P99, for the noise floor and comparisons.
-        let mut p99s: BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<f64>>>> = BTreeMap::new();
+        let mut p99s: BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<f64>>>> =
+            BTreeMap::new();
         for ((_, phase, arm), c) in &cells {
             let by_rep: BTreeMap<String, &Row> = c.iter().map(|r| (r.rep(), *r)).collect();
             let n = c[0].n();
@@ -301,26 +368,43 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
             if p99.iter().all(|v| v == "–") {
                 p99 = reps
                     .iter()
-                    .map(|x| by_rep.get(x).map_or("–".to_string(), |r| format!("{} (P90)", ms(r.f("p90_ms")))))
+                    .map(|x| {
+                        by_rep.get(x).map_or("–".to_string(), |r| {
+                            format!("{} (P90)", ms(r.f("p90_ms")))
+                        })
+                    })
                     .collect();
             }
             let tail999: Vec<String> = reps
                 .iter()
-                .map(|x| by_rep.get(x).map_or("–".to_string(), |r| ms(r.f("p999_ms"))))
+                .map(|x| {
+                    by_rep
+                        .get(x)
+                        .map_or("–".to_string(), |r| ms(r.f("p999_ms")))
+                })
                 .collect();
             let tot_n: u64 = c.iter().map(|r| r.n()).sum::<u64>().max(1);
             let gets = c.iter().map(|r| r.u("remote_gets")).sum::<u64>() as f64 / tot_n as f64;
             let gmib = mib(c.iter().map(|r| r.u("remote_get_bytes")).sum::<u64>()) / tot_n as f64;
             let hit = mib(c.iter().map(|r| r.u("disk_hit_bytes")).sum::<u64>()) / tot_n as f64;
-            let mx = c.iter().filter_map(|r| r.f("max_ms")).fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
-            let ents = c.iter().filter_map(|r| r.v.get("disk_entries").and_then(Value::as_u64)).max();
-            let resident = c.iter().filter_map(|r| r.v.get("disk_resident_bytes").and_then(Value::as_u64)).max();
+            let mx = c
+                .iter()
+                .filter_map(|r| r.f("max_ms"))
+                .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
+            let ents = c
+                .iter()
+                .filter_map(|r| r.v.get("disk_entries").and_then(Value::as_u64))
+                .max();
+            let resident = c
+                .iter()
+                .filter_map(|r| r.v.get("disk_resident_bytes").and_then(Value::as_u64))
+                .max();
             let slow: Vec<String> = reps
                 .iter()
                 .map(|x| {
-                    by_rep
-                        .get(x)
-                        .map_or("–".to_string(), |r| r.lat().iter().filter(|v| **v > 20.0).count().to_string())
+                    by_rep.get(x).map_or("–".to_string(), |r| {
+                        r.lat().iter().filter(|v| **v > 20.0).count().to_string()
+                    })
                 })
                 .collect();
             writeln!(
@@ -330,17 +414,34 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
                 tail999.join(" | "),
                 ms(mx),
                 slow.join("/"),
-                if gmib >= 1.0 { format!("{gmib:.0}") } else { format!("{gmib:.2}") },
+                if gmib >= 1.0 {
+                    format!("{gmib:.0}")
+                } else {
+                    format!("{gmib:.2}")
+                },
                 ents.map_or("–".to_string(), |e| e.to_string()),
                 resident.map_or("–".to_string(), |b| format!("{:.0}", mib(b))),
             )?;
-            let entry = p99s.entry(phase.clone()).or_default().entry(arm.clone()).or_default();
+            let entry = p99s
+                .entry(phase.clone())
+                .or_default()
+                .entry(arm.clone())
+                .or_default();
             for (rep, r) in &by_rep {
                 entry.insert(rep.clone(), r.f("p99_ms"));
                 if let Some(clients) = r.v.get("clients").and_then(Value::as_array) {
-                    let cp: Vec<f64> = clients.iter().filter_map(|c| c.get("p99_ms").and_then(Value::as_f64)).collect();
-                    let lo = cp.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))));
-                    let hi = cp.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
+                    let cp: Vec<f64> = clients
+                        .iter()
+                        .filter_map(|c| c.get("p99_ms").and_then(Value::as_f64))
+                        .collect();
+                    let lo = cp
+                        .iter()
+                        .copied()
+                        .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))));
+                    let hi = cp
+                        .iter()
+                        .copied()
+                        .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
                     let _ = writeln!(
                         client_rows,
                         "| {} | {phase} | {arm} | {rep} | {} | {} | {} | {} |",
@@ -374,7 +475,10 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
                         pairs.push(format!("{rep}: {} / {}", ms(Some(*v1)), ms(Some(*v2))));
                     }
                 }
-                let f = diffs.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
+                let f = diffs
+                    .iter()
+                    .copied()
+                    .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
                 if let Some(f) = f {
                     floor = Some(floor.map_or(f, |m| m.max(f)));
                 }
@@ -382,7 +486,11 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
                     noise_rows,
                     "| {} | {phase} | {base} | {} | {} |",
                     g.title(),
-                    if pairs.is_empty() { "insufficient samples for P99".to_string() } else { pairs.join("; ") },
+                    if pairs.is_empty() {
+                        "insufficient samples for P99".to_string()
+                    } else {
+                        pairs.join("; ")
+                    },
                     ms(f)
                 );
             }
@@ -429,8 +537,14 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
     if noise_rows.is_empty() {
         writeln!(o, "No A/A pair in these results.\n")?;
     } else {
-        writeln!(o, "Largest P99 difference between an arm and its second run in the same repetition.\n")?;
-        writeln!(o, "| group | phase | arm | P99 ms, A / A' per repetition | noise floor ms |")?;
+        writeln!(
+            o,
+            "Largest P99 difference between an arm and its second run in the same repetition.\n"
+        )?;
+        writeln!(
+            o,
+            "| group | phase | arm | P99 ms, A / A' per repetition | noise floor ms |"
+        )?;
         writeln!(o, "|---|---|---|---|---|")?;
         writeln!(o, "{noise_rows}")?;
     }
@@ -442,13 +556,19 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
             o,
             "Median over repetitions of each repetition's P99; \"no change\" when the difference is inside the cell's A/A noise floor.\n"
         )?;
-        writeln!(o, "| group | phase | comparison | P99 ms | reference P99 ms | verdict |")?;
+        writeln!(
+            o,
+            "| group | phase | comparison | P99 ms | reference P99 ms | verdict |"
+        )?;
         writeln!(o, "|---|---|---|---|---|---|")?;
         writeln!(o, "{compare_rows}")?;
     }
     if !client_rows.is_empty() {
         writeln!(o, "## Per-client P99\n")?;
-        writeln!(o, "| group | phase | arm | rep | clients | overall P99 ms | lowest client P99 ms | highest client P99 ms |")?;
+        writeln!(
+            o,
+            "| group | phase | arm | rep | clients | overall P99 ms | lowest client P99 ms | highest client P99 ms |"
+        )?;
         writeln!(o, "|---|---|---|---|---|---|---|---|")?;
         writeln!(o, "{client_rows}")?;
     }
@@ -456,11 +576,20 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
     // First query from empty caches: one fresh process per sample.
     let mut first: BTreeMap<(String, String), Vec<&Row>> = BTreeMap::new();
     for r in rows.iter().filter(|r| r.s("phase") == "first") {
-        first.entry((r.s("workload").to_string(), r.arm())).or_default().push(r);
+        first
+            .entry((r.s("workload").to_string(), r.arm()))
+            .or_default()
+            .push(r);
     }
     if !first.is_empty() {
-        writeln!(o, "## First query from empty caches (one fresh process per sample)\n")?;
-        writeln!(o, "| workload | arm | n | min ms | max ms | GETs/query | GET MiB/query |")?;
+        writeln!(
+            o,
+            "## First query from empty caches (one fresh process per sample)\n"
+        )?;
+        writeln!(
+            o,
+            "| workload | arm | n | min ms | max ms | GETs/query | GET MiB/query |"
+        )?;
         writeln!(o, "|---|---|---|---|---|---|---|")?;
         for ((wl, arm), c) in &first {
             let mut lat: Vec<f64> = c.iter().filter_map(|r| r.f("first_ms")).collect();

@@ -189,9 +189,11 @@ impl StoredMeta {
     /// reads back as unknown, never as an object without one.
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
         fn sized(s: Option<&str>) -> Result<Option<(u16, &str)>, std::num::TryFromIntError> {
-            s.map(|t| u16::try_from(t.len()).map(|len| (len, t))).transpose()
+            s.map(|t| u16::try_from(t.len()).map(|len| (len, t)))
+                .transpose()
         }
-        let (Ok(e_tag), Ok(version)) = (sized(self.e_tag.as_deref()), sized(self.version.as_deref()))
+        let (Ok(e_tag), Ok(version)) =
+            (sized(self.e_tag.as_deref()), sized(self.version.as_deref()))
         else {
             out.push(0);
             return;

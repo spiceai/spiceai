@@ -46,10 +46,14 @@ pub fn hash_files(files: &mut [(String, Vec<u8>)]) -> String {
         hasher.update(contents);
         hasher.update([0u8]);
     }
-    hasher.finalize().iter().take(4).fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    hasher
+        .finalize()
+        .iter()
+        .take(4)
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// Writes the embedded sources to `<dir>/src-<hash>/` unless that directory
@@ -99,7 +103,10 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Resul
         if entry.file_type()?.is_dir() {
             collect(root, &path, files)?;
         } else {
-            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
             files.push((rel, std::fs::read(&path)?));
         }
     }

@@ -138,24 +138,49 @@ fn one_usize() -> usize {
 
 impl Suite {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let suite: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let suite: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         ensure!(!suite.arms.is_empty(), "suite '{}' has no arms", suite.name);
-        ensure!(!suite.steps.is_empty(), "suite '{}' has no [[step]]", suite.name);
-        ensure!(suite.repetitions > 0, "suite '{}': repetitions must be at least 1", suite.name);
+        ensure!(
+            !suite.steps.is_empty(),
+            "suite '{}' has no [[step]]",
+            suite.name
+        );
+        ensure!(
+            suite.repetitions > 0,
+            "suite '{}': repetitions must be at least 1",
+            suite.name
+        );
         for a in suite.arms.iter().chain(suite.aa.iter()) {
             arms::parse(a)?;
         }
         if let Some(aa) = &suite.aa {
-            ensure!(suite.arms.contains(aa), "suite '{}': aa arm '{aa}' is not in arms", suite.name);
+            ensure!(
+                suite.arms.contains(aa),
+                "suite '{}': aa arm '{aa}' is not in arms",
+                suite.name
+            );
         }
         if let Some(r) = &suite.reference {
-            ensure!(suite.arms.contains(r), "suite '{}': reference arm '{r}' is not in arms", suite.name);
+            ensure!(
+                suite.arms.contains(r),
+                "suite '{}': reference arm '{r}' is not in arms",
+                suite.name
+            );
         }
         for s in &suite.steps {
             workload::validate(&s.workload)?;
-            let phases = s.then.iter().map(|t| t.phases.as_str()).chain(std::iter::once(s.phases.as_str()));
-            for wl in phases.flat_map(|p| p.split(',')).filter_map(|p| p.split_once('=').map(|(_, w)| w)) {
+            let phases = s
+                .then
+                .iter()
+                .map(|t| t.phases.as_str())
+                .chain(std::iter::once(s.phases.as_str()));
+            for wl in phases
+                .flat_map(|p| p.split(','))
+                .filter_map(|p| p.split_once('=').map(|(_, w)| w))
+            {
                 workload::validate(wl.split_once(':').map_or(wl, |(w, _)| w))?;
             }
             for p in s.profile.iter().chain(suite.profile.iter()) {
@@ -186,14 +211,16 @@ fn plan(suite: &Suite, args: &SuiteArgs, results: &Path) -> Vec<Planned> {
     // `--profile` overrides; `--store s3` defaults to `none`; with `--store
     // dir`, the step's profile, else the suite's, else `s3`.
     let step_profile = |step: &Step| -> String {
-        args.profile.clone().unwrap_or_else(|| match args.store.store {
-            StoreKind::S3 => "none".to_string(),
-            StoreKind::Dir => step
-                .profile
-                .clone()
-                .or_else(|| suite.profile.clone())
-                .unwrap_or_else(|| "s3".to_string()),
-        })
+        args.profile
+            .clone()
+            .unwrap_or_else(|| match args.store.store {
+                StoreKind::S3 => "none".to_string(),
+                StoreKind::Dir => step
+                    .profile
+                    .clone()
+                    .or_else(|| suite.profile.clone())
+                    .unwrap_or_else(|| "s3".to_string()),
+            })
     };
     let mut slots: Vec<(String, &str)> = suite.arms.iter().map(|a| (a.clone(), "")).collect();
     if let Some(aa) = &suite.aa {
@@ -217,17 +244,26 @@ fn plan(suite: &Suite, args: &SuiteArgs, results: &Path) -> Vec<Planned> {
                         a.extend(args.store.to_args());
                         a.extend(
                             [
-                                ("--table", step.table.clone().unwrap_or_else(|| suite.table.clone())),
+                                (
+                                    "--table",
+                                    step.table.clone().unwrap_or_else(|| suite.table.clone()),
+                                ),
                                 ("--arm", arm.clone()),
                                 ("--profile", step_profile(step)),
                                 ("--mem-mb", suite.mem_mb.to_string()),
-                                ("--disk-mb", step.disk_mb.unwrap_or(suite.disk_mb).to_string()),
+                                (
+                                    "--disk-mb",
+                                    step.disk_mb.unwrap_or(suite.disk_mb).to_string(),
+                                ),
                                 ("--workload", step.workload.clone()),
                                 ("--phases", phases.to_string()),
                                 ("--samples", samples.to_string()),
                                 ("--warmup", warmup.to_string()),
                                 ("--seed", seed.to_string()),
-                                ("--concurrency", step.concurrency.unwrap_or(suite.concurrency).to_string()),
+                                (
+                                    "--concurrency",
+                                    step.concurrency.unwrap_or(suite.concurrency).to_string(),
+                                ),
                                 ("--out", results.join("results.jsonl").display().to_string()),
                                 ("--label", format!("rep{rep}")),
                             ]
@@ -257,7 +293,9 @@ fn plan(suite: &Suite, args: &SuiteArgs, results: &Path) -> Vec<Planned> {
 }
 
 fn quote(a: &str) -> String {
-    if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=,+@".contains(c)) {
+    if a.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:=,+@".contains(c))
+    {
         a.to_string()
     } else {
         format!("'{}'", a.replace('\'', "'\\''"))
@@ -273,7 +311,15 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
     let exe = std::env::current_exe()?;
     if args.dry_run {
         for r in &runs {
-            println!("{} {}", exe.display(), r.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+            println!(
+                "{} {}",
+                exe.display(),
+                r.args
+                    .iter()
+                    .map(|a| quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         }
         println!("# {} runs into {}", runs.len(), results.display());
         return Ok(());
@@ -294,10 +340,21 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
     let mut commands = String::new();
     let log_path = results.join("runs.log");
     for (i, r) in runs.iter().enumerate() {
-        let line = format!("{} {}\n", exe.display(), r.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+        let line = format!(
+            "{} {}\n",
+            exe.display(),
+            r.args
+                .iter()
+                .map(|a| quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         commands.push_str(&line);
         std::fs::write(results.join("commands.txt"), &commands)?;
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
         let status = tokio::process::Command::new(&exe)
             .args(&r.args)
             .stdout(Stdio::from(log.try_clone()?))
@@ -305,13 +362,21 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
             .status()
             .await?;
         if !status.success() {
-            bail!("run {} of {} failed ({status}); see {}: {line}", i + 1, runs.len(), log_path.display());
+            bail!(
+                "run {} of {} failed ({status}); see {}: {line}",
+                i + 1,
+                runs.len(),
+                log_path.display()
+            );
         }
         if (i + 1) % 10 == 0 || i + 1 == runs.len() {
             eprintln!("  {}/{} runs done", i + 1, runs.len());
         }
     }
-    let md = report::render(std::slice::from_ref(&results), Some(&suite.reference_arm()?))?;
+    let md = report::render(
+        std::slice::from_ref(&results),
+        Some(&suite.reference_arm()?),
+    )?;
     std::fs::write(results.join("report.md"), &md)?;
     println!("{}", results.display());
     Ok(())

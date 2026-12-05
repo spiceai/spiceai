@@ -46,8 +46,8 @@ use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 
 /// Whether a cache's entries go through the OS page cache.
@@ -63,7 +63,10 @@ pub fn ensure_supported() -> io::Result<()> {
     if cfg!(target_os = "macos") {
         Ok(())
     } else {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "page_cache=off is implemented for macOS only"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "page_cache=off is implemented for macOS only",
+        ))
     }
 }
 
@@ -72,12 +75,19 @@ pub fn ensure_supported() -> io::Result<()> {
 pub fn bypass_fd(fd: RawFd) -> io::Result<()> {
     // SAFETY: fcntl on a descriptor the caller holds open; F_NOCACHE takes an int.
     let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
-    if rc == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn bypass_fd(_fd: RawFd) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "page_cache=off is implemented for macOS only"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "page_cache=off is implemented for macOS only",
+    ))
 }
 
 /// Bypassed reads never cross a multiple of this file offset.
@@ -143,7 +153,14 @@ pub fn evict(path: &FsPath) -> io::Result<()> {
     // SAFETY: a read-only shared mapping of a file we hold open, unmapped
     // before returning; MS_INVALIDATE only drops clean cached pages.
     unsafe {
-        let m = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        );
         if m == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -202,11 +219,20 @@ impl fmt::Debug for NoPageCacheLocal {
 
 #[async_trait]
 impl ObjectStore for NoPageCacheLocal {
-    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
         self.0.put_opts(location, payload, opts).await
     }
 
-    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
         self.0.put_multipart_opts(location, opts).await
     }
 
@@ -227,7 +253,9 @@ impl ObjectStore for NoPageCacheLocal {
         .map_err(|e| generic(io::Error::other(e)))?
         .map_err(generic)?;
         Ok(GetResult {
-            payload: GetResultPayload::Stream(futures::stream::once(async move { Ok(data) }).boxed()),
+            payload: GetResultPayload::Stream(
+                futures::stream::once(async move { Ok(data) }).boxed(),
+            ),
             meta: r.meta,
             range: r.range,
             attributes: r.attributes,
@@ -247,7 +275,10 @@ impl ObjectStore for NoPageCacheLocal {
         .map_err(generic)
     }
 
-    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
         self.0.delete_stream(locations)
     }
 
