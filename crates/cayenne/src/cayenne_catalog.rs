@@ -1647,6 +1647,7 @@ impl CayenneCatalog {
             table,
             options.vortex_config.memory_mode,
             options.vortex_config.settings_change,
+            options.vortex_config.verifies_data_file_digests(),
         )
         .await
     }
@@ -1656,11 +1657,13 @@ impl CayenneCatalog {
         table: &TableMetadata,
         memory_mode: bool,
         settings_change: SettingsChangeAction,
+        verify_digests: bool,
     ) -> CatalogResult<()> {
         verify_stored_data_files_in(
             table,
             memory_mode,
             settings_change,
+            verify_digests,
             self.get_all_snapshot_sequences(&table.table_id),
             |snapshot_id| async move {
                 self.get_snapshot_files(&table.table_id, &snapshot_id).await
@@ -4816,14 +4819,56 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         let table = self.get_table(table_name).await?;
         self.verify_stored_data_files_with(
             &table,
             table.vortex_config.memory_mode,
             SettingsChangeAction::KeepStored,
+            verify_digests,
         )
         .await
+    }
+
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        let table = self.get_table(table_name).await?;
+        if table.path.starts_with("s3://")
+            || table.vortex_config.memory_mode
+            || crate::metastore_layout::is_object_native_data_path(&table.path)
+        {
+            return Ok(());
+        }
+        let Some((damage, leaves_rows_unreadable)) = find_stored_data_file_damage(
+            &table,
+            verify_digests,
+            self.get_all_snapshot_sequences(&table.table_id),
+            |snapshot_id| {
+                let table_id = table.table_id.clone();
+                async move { self.get_snapshot_files(&table_id, &snapshot_id).await }
+            },
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if leaves_rows_unreadable {
+            return Err(CatalogError::CatalogTableDataFilesDamaged {
+                table_name: table_name.to_string(),
+                damage,
+            });
+        }
+        tracing::warn!(
+            "Cayenne catalog table '{table_name}': its data files do not match its Cayenne metastore ({damage}), so queries do not return the rows those files held. Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
+        );
+        Ok(())
     }
 
     async fn remove_snapshot_files(
@@ -6647,13 +6692,16 @@ struct StoredFileDamage {
     /// Recorded files on disk with a size other than the recorded one:
     /// `(file name, size on disk, recorded size)`.
     resized: Vec<(String, u64, u64)>,
+    /// Recorded files on disk with the recorded size whose bytes no longer
+    /// match the content digest recorded when they were written.
+    corrupted: Vec<String>,
 }
 
 impl StoredFileDamage {
     /// Whether the stored rows cannot be read at all, as opposed to some files
     /// being absent from the listing a scan reads.
     fn leaves_rows_unreadable(&self) -> bool {
-        self.snapshot_dir_missing || !self.resized.is_empty()
+        self.snapshot_dir_missing || !self.resized.is_empty() || !self.corrupted.is_empty()
     }
 }
 
@@ -6715,6 +6763,18 @@ impl std::fmt::Display for StoredFileDamage {
                 write!(f, "{name} ({actual} bytes, recorded {recorded})")
             })?;
         }
+        if !self.corrupted.is_empty() {
+            if !self.missing.is_empty() || !self.resized.is_empty() {
+                f.write_str("; ")?;
+            }
+            write!(
+                f,
+                "{} of the {} data files the metastore records in '{dir}' do not match the content digest recorded when they were written, so their bytes are damaged: ",
+                self.corrupted.len(),
+                self.recorded_files
+            )?;
+            list(f, &self.corrupted, |f, name| f.write_str(name))?;
+        }
         Ok(())
     }
 }
@@ -6739,6 +6799,7 @@ pub(crate) async fn verify_stored_data_files_in<F, Fut>(
     table: &TableMetadata,
     memory_mode: bool,
     settings_change: SettingsChangeAction,
+    verify_digests: bool,
     snapshot_sequences: impl std::future::Future<Output = CatalogResult<HashMap<String, i64>>> + Send,
     snapshot_files: F,
 ) -> CatalogResult<()>
@@ -6758,28 +6819,12 @@ where
     // by CDC upserts and checkpoints live in their own snapshots), so every
     // live snapshot is checked before deciding: a tolerated mismatch in one
     // must not hide unreadable rows in another.
-    let mut protected: Vec<String> = snapshot_sequences
-        .await?
-        .into_keys()
-        .filter(|snapshot_id| *snapshot_id != table.current_snapshot_id)
-        .collect();
-    protected.sort();
-    let mut damages = Vec::new();
-    for snapshot_id in std::iter::once(table.current_snapshot_id.clone()).chain(protected) {
-        let manifest = snapshot_files(snapshot_id.clone()).await?;
-        if let Some(damage) = inspect_stored_data_files(table, &snapshot_id, manifest).await? {
-            damages.push(damage);
-        }
-    }
-    if damages.is_empty() {
+    let Some((damage, leaves_rows_unreadable)) =
+        find_stored_data_file_damage(table, verify_digests, snapshot_sequences, snapshot_files)
+            .await?
+    else {
         return Ok(());
-    }
-    let leaves_rows_unreadable = damages.iter().any(StoredFileDamage::leaves_rows_unreadable);
-    let damage = damages
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
+    };
     let table_name = table.table_name.as_str();
     match settings_change {
         SettingsChangeAction::Rebuild => {
@@ -6815,10 +6860,51 @@ where
     }
 }
 
+/// The damage found in the data files of `table`'s live snapshots, described,
+/// and whether it leaves rows unreadable; `None` when every file matches its
+/// record. The caller has excluded tables without a folder per snapshot.
+async fn find_stored_data_file_damage<F, Fut>(
+    table: &TableMetadata,
+    verify_digests: bool,
+    snapshot_sequences: impl std::future::Future<Output = CatalogResult<HashMap<String, i64>>> + Send,
+    snapshot_files: F,
+) -> CatalogResult<Option<(String, bool)>>
+where
+    F: Fn(String) -> Fut + Send,
+    Fut: std::future::Future<Output = CatalogResult<Vec<SnapshotFile>>> + Send,
+{
+    let mut protected: Vec<String> = snapshot_sequences
+        .await?
+        .into_keys()
+        .filter(|snapshot_id| *snapshot_id != table.current_snapshot_id)
+        .collect();
+    protected.sort();
+    let mut damages = Vec::new();
+    for snapshot_id in std::iter::once(table.current_snapshot_id.clone()).chain(protected) {
+        let manifest = snapshot_files(snapshot_id.clone()).await?;
+        if let Some(damage) =
+            inspect_stored_data_files(table, &snapshot_id, manifest, verify_digests).await?
+        {
+            damages.push(damage);
+        }
+    }
+    if damages.is_empty() {
+        return Ok(None);
+    }
+    let leaves_rows_unreadable = damages.iter().any(StoredFileDamage::leaves_rows_unreadable);
+    let damage = damages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some((damage, leaves_rows_unreadable)))
+}
+
 async fn inspect_stored_data_files(
     table: &TableMetadata,
     snapshot_id: &str,
     manifest: Vec<SnapshotFile>,
+    verify_digests: bool,
 ) -> CatalogResult<Option<StoredFileDamage>> {
     if manifest.is_empty() {
         return Ok(None);
@@ -6850,6 +6936,32 @@ async fn inspect_stored_data_files(
                         damage
                             .resized
                             .push((file.file_path, metadata.len(), recorded));
+                    } else if verify_digests && let Some(stored) = file.digest.as_deref() {
+                        // Same size, so only the bytes can tell: a file whose
+                        // contents no longer hash to the digest recorded when it
+                        // was written decodes into wrong rows, not an error.
+                        let path = snapshot_dir.join(&file.file_path);
+                        match crate::provider::file_digest::check_file(stored, || {
+                            std::fs::File::open(&path)
+                        }) {
+                            Ok(crate::provider::file_digest::DigestCheck::Mismatch) => {
+                                damage.corrupted.push(file.file_path);
+                            }
+                            Ok(_) => {}
+                            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                                damage.missing.push(file.file_path);
+                            }
+                            Err(source) => {
+                                return Err(CatalogError::InvalidOperation {
+                                    message: format!(
+                                        "Could not read data file '{}' to check it against its recorded content digest. \
+                                         Check the file's permissions and the health of its storage",
+                                        path.display()
+                                    ),
+                                    source: Box::new(source),
+                                });
+                            }
+                        }
                     }
                 }
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -6858,11 +6970,12 @@ async fn inspect_stored_data_files(
                 Err(source) => return Err(CatalogError::Io { source }),
             }
         }
-        if damage.missing.is_empty() && damage.resized.is_empty() {
+        if damage.missing.is_empty() && damage.resized.is_empty() && damage.corrupted.is_empty() {
             return Ok(None);
         }
         damage.missing.sort();
         damage.resized.sort();
+        damage.corrupted.sort();
         damage.snapshot_dir = snapshot_dir;
         Ok(Some(damage))
     })
@@ -13948,6 +14061,96 @@ mod tests {
         }
     }
 
+    /// Regression test: a data file whose bytes changed but whose size did not
+    /// (bit rot, a partial overwrite, a bad restore) used to open as healthy and
+    /// serve silently wrong aggregates, because only the size was compared.
+    #[tokio::test]
+    async fn reopening_a_table_with_a_same_size_damaged_data_file_does_not_serve_it() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("same_size").await;
+        let table = catalog.get_table("same_size").await.expect("get table");
+        let mut manifest = catalog
+            .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+            .await
+            .expect("read the manifest");
+        for file in &mut manifest {
+            let bytes =
+                std::fs::read(snapshot_dir.join(&file.file_path)).expect("read a data file");
+            file.digest = Some(crate::provider::file_digest::compute(&bytes));
+        }
+        catalog
+            .replace_snapshot_files(&table.table_id, &table.current_snapshot_id, &manifest)
+            .await
+            .expect("record the digests");
+
+        // Recorded digests that match open the table as it was.
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options("same_size", &base_path, settings_change))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("a healthy reopen with {settings_change:?} failed: {error}")
+                });
+        }
+
+        // Flip bytes in the middle of b.vortex, keeping its size.
+        let path = snapshot_dir.join("b.vortex");
+        let mut bytes = std::fs::read(&path).expect("read b.vortex");
+        let size = bytes.len();
+        for byte in &mut bytes[size / 3..size / 3 + 4] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&path, &bytes).expect("damage b.vortex");
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat b.vortex").len(),
+            u64::try_from(size).expect("small size")
+        );
+
+        let error = catalog
+            .create_table(reopen_options(
+                "same_size",
+                &base_path,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a table with a damaged data file is rebuilt");
+        let CatalogError::StoredDataFilesRequireRebuild { table_name, damage } = &error else {
+            panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+        };
+        assert_eq!(table_name, "same_size");
+        assert!(
+            damage.starts_with("1 of the 2 data files the metastore records in '")
+                && damage.ends_with(
+                    "' do not match the content digest recorded when they were written, so their bytes are damaged: b.vortex"
+                ),
+            "{damage}"
+        );
+
+        // Unlike a missing file, damaged bytes leave rows unreadable, so a table
+        // that cannot be rebuilt is not served either.
+        for settings_change in [
+            SettingsChangeAction::HoldUntilSourceReadable,
+            SettingsChangeAction::KeepStored,
+        ] {
+            let error = catalog
+                .create_table(reopen_options("same_size", &base_path, settings_change))
+                .await
+                .expect_err("a table with a damaged data file is not served");
+            assert!(
+                matches!(error, CatalogError::StoredDataFilesDamaged { .. }),
+                "{settings_change:?}: {error:?}"
+            );
+        }
+
+        // `cayenne_integrity_checksums: false` opts out of the content check.
+        let mut options = reopen_options("same_size", &base_path, SettingsChangeAction::Rebuild);
+        options.vortex_config.data_file_digests = false;
+        catalog
+            .create_table(options)
+            .await
+            .expect("with digests off, only the size is compared");
+    }
+
     /// Regression test: a truncated data file used to open, and fail only the
     /// queries that read it.
     #[tokio::test]
@@ -14085,19 +14288,19 @@ mod tests {
         let (catalog, _base_path, snapshot_dir, _db, _root) =
             table_with_stored_files("child").await;
         catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect("a table whose files are in place passes");
 
         std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a data file");
         catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect("a table only missing files is kept, with a WARN");
 
         std::fs::write(snapshot_dir.join("a.vortex"), vec![0_u8; 3]).expect("truncate a file");
         let error = catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect_err("a table with a truncated file is refused");
         assert!(
@@ -14148,6 +14351,7 @@ mod tests {
             snapshot_dir_missing: false,
             missing: (0..7).map(|i| format!("{i}.vortex")).collect(),
             resized: vec![],
+            corrupted: vec![],
         };
         assert_eq!(
             damage.to_string(),
