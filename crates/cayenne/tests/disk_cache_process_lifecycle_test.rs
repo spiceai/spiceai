@@ -107,3 +107,45 @@ async fn a_later_runtime_reopens_the_closed_cache_directory() {
         .expect("the second runtime's open does not panic");
     assert!(second.is_some(), "the second runtime gets an open cache");
 }
+
+/// The first catalog's creation can be cancelled while the cache opens; the
+/// open still finishes, and the next catalog gets the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
+    crate::common::require_process_per_test("it registers the process disk cache opener");
+    let dir = tempfile::TempDir::new().expect("cache dir");
+    let cache_dir = dir.path().to_path_buf();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    assert!(cayenne::disk_cache::register_opener({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move || async move {
+            started.notify_one();
+            release.notified().await;
+            let cache = object_store_cache::NodeCache::open(
+                object_store_cache::NodeCacheConfig::new(&cache_dir, 32 << 20),
+            )
+            .await
+            .expect("open cache");
+            assert!(cayenne::disk_cache::install(
+                cache,
+                cache_dir,
+                "s3://bucket/state/".to_string()
+            ));
+        }
+    }));
+    let first = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
+    started.notified().await;
+    first.abort();
+    assert!(first.await.expect_err("cancelled").is_cancelled());
+    release.notify_one();
+
+    let later = tokio::time::timeout(
+        Duration::from_secs(10),
+        cayenne::disk_cache::process_disk_cache_or_open(),
+    )
+    .await
+    .expect("the next catalog's wait for the cache ends");
+    assert!(later.is_some(), "the next catalog gets the cache");
+}

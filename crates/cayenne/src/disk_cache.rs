@@ -31,6 +31,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use object_store_cache::{Cacheable, NodeCache};
@@ -75,6 +77,9 @@ enum DeferredAction {
 
 struct DeferredState {
     action: Option<DeferredAction>,
+    /// The open, once started: a task of its own, so a caller that stops
+    /// waiting cannot cancel it, and every caller waits for that one.
+    opening: Option<Shared<BoxFuture<'static, ()>>>,
     closed: bool,
 }
 
@@ -91,6 +96,7 @@ impl Deferred {
             initialized: OnceCell::new(),
             state: Mutex::new(DeferredState {
                 action: Some(action),
+                opening: None,
                 closed: false,
             }),
         }
@@ -103,32 +109,53 @@ impl Deferred {
     async fn initialize(&self) -> Option<Arc<NodeCache>> {
         self.initialized
             .get_or_init(|| async {
-                let action = {
+                let (report, opening) = {
                     let mut state = self.state.lock();
-                    if state.closed {
+                    let action = if state.closed {
                         None
                     } else {
                         state.action.take()
-                    }
+                    };
+                    let report = match action {
+                        Some(DeferredAction::Open(opener)) => {
+                            let task = tokio::spawn(opener());
+                            state.opening = Some(
+                                async move {
+                                    // A failed open leaves the cache off, as
+                                    // `process_disk_cache` then reports.
+                                    let _ = task.await;
+                                }
+                                .boxed()
+                                .shared(),
+                            );
+                            None
+                        }
+                        Some(DeferredAction::Report(message)) => Some(message),
+                        None => None,
+                    };
+                    (report, state.opening.clone())
                 };
-                match action {
-                    Some(DeferredAction::Open(opener)) => opener().await,
-                    Some(DeferredAction::Report(message)) => tracing::info!("{message}"),
-                    None => {}
+                if let Some(message) = report {
+                    tracing::info!("{message}");
+                }
+                if let Some(opening) = opening {
+                    opening.await;
                 }
             })
             .await;
         process_disk_cache()
     }
 
+    /// Stops an open that has not started, or waits for the one running.
     async fn close(&self) {
-        let wait_for_initialization = {
+        let opening = {
             let mut state = self.state.lock();
             state.closed = true;
-            state.action.take().is_none() && self.initialized.get().is_none()
+            state.action = None;
+            state.opening.clone()
         };
-        if wait_for_initialization {
-            self.initialized.get_or_init(|| async {}).await;
+        if let Some(opening) = opening {
+            opening.await;
         }
     }
 }
