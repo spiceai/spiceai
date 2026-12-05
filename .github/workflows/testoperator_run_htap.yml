@@ -88,6 +88,11 @@ on:
         required: false
         default: ''
         type: string
+      dial9_analyze_run:
+        description: 'Analyze only: the `<run id>-<attempt>` of an earlier run whose dial9 traces to analyze; skips the benchmark. Pass scale_factor 1 so it does not queue behind SF100/SF1000 runs.'
+        required: false
+        default: ''
+        type: string
 
 # Serialize ALL SF100 + SF1000 CH-benCHmark runs across every variant (cdc-tuned,
 # adaptive, duckdb): they share ONE concurrency group keyed only by scale factor, so
@@ -113,6 +118,7 @@ jobs:
   run-htap:
     environment: ci
     name: Run CH-BenCHmark
+    if: github.event.inputs.dial9_analyze_run == ''
     runs-on: ${{ github.event.inputs.runner_type }}
     permissions:
       contents: read
@@ -638,3 +644,83 @@ jobs:
             echo "Cleaning ${target} — ${summary:-empty (no promotion ran)}"
             mc rm --recursive --force "${target}" >/dev/null 2>&1 || true
           done
+
+  dial9-analyze:
+    environment: ci
+    name: Analyze dial9 traces
+    if: github.event.inputs.dial9_analyze_run != ''
+    runs-on: spiceai-dev-xlarge-runners
+    permissions:
+      contents: read
+      id-token: write  # RustFS credentials
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Get RustFS credentials
+        id: rustfs
+        uses: $/.github/actions/rustfs-credentials
+
+      - name: Install MinIO
+        uses: $/.github/actions/setup-minio
+        with:
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Fetch traces and the dial9 analysis toolkit
+        env:
+          RUN: ${{ github.event.inputs.dial9_analyze_run }}
+        run: |
+          [[ "$RUN" =~ ^[0-9]+-[0-9]+$ ]] || { echo "::error::dial9_analyze_run must be <run id>-<attempt>"; exit 1; }
+          mkdir -p traces toolkit
+          mc cp --recursive "spice-minio/benchmarks/dial9-traces/${RUN}/" traces/
+          du -sh traces
+          # The toolkit ships inside the dial9 crate; verify it against Cargo.lock's checksum.
+          curl -fsSL -o dial9.crate https://static.crates.io/crates/dial9/dial9-0.5.9.crate
+          echo "5b5d5ed2b0785a3788afc7565be038e53089c955f0f012e5e1e63f8d80f8a7ff  dial9.crate" | sha256sum -c -
+          tar xzf dial9.crate
+          cp dial9-0.5.9/skills/dial9-toolkit/scripts/*.js toolkit/
+          cp dial9-0.5.9/skills/dial9-red-flags/scripts/red_flag_scan.js toolkit/
+          cp tools/dial9/rt_breakdown.js toolkit/
+          # The recorder writes one namespace directory per process.
+          dir=$(dirname "$(find traces -name 'trace.*.bin' | head -1)")
+          echo "TRACE_DIR=${GITHUB_WORKSPACE}/${dir}" >> "$GITHUB_ENV"
+          ls "$dir" | wc -l
+
+      - name: Per-runtime breakdown
+        run: |
+          mkdir -p report
+          cd toolkit
+          node --max-old-space-size=200000 rt_breakdown.js "$TRACE_DIR" --top 15 --every 3 --long '*' --long-ms 250 > ../report/rt_breakdown.txt 2>&1 || true
+          head -c 200000 ../report/rt_breakdown.txt
+
+      - name: dial9 report
+        run: |
+          cd toolkit
+          node --max-old-space-size=200000 analyze.js "$TRACE_DIR" --sample 40 > ../report/analyze.txt 2> ../report/analyze.err || true
+          head -c 300000 ../report/analyze.txt
+          tail -20 ../report/analyze.err
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## dial9 per-runtime breakdown"
+            echo '```'
+            sed -n '1,/== Task lifetime/p' report/rt_breakdown.txt 2>/dev/null | head -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dial9-report-${{ github.event.inputs.dial9_analyze_run }}
+          path: report/
+          retention-days: 30
