@@ -220,8 +220,8 @@ version as metadata, to answer `get_opts` after a restart without a HEAD and to
 check versions. A read's GETs are pinned to the version it knows (from a HEAD,
 a listing, an earlier GET, or for `get_opts` the resident blocks); its GETs,
 blocks another read fetched for it and the object's resident blocks must all
-name one version, and an entry of another version than the object's resident
-ones is never written. A read that sees another size or version evicts the path, so the
+name one version, and the block store refuses an entry of another version
+than the object's resident ones. A read that sees another size or version evicts the path, so the
 old blocks are not served again. A rewrite whose reads are all served from
 resident blocks is not seen, so safety still rests on the allowlist admitting
 only kinds written once under unique names (see below).

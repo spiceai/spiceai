@@ -43,6 +43,11 @@ pub enum Error {
     BlockTooLarge { len: usize, max: usize },
 
     #[snafu(display(
+        "The block of '{path}' was not cached: the cache holds blocks of another version of the object"
+    ))]
+    OtherVersion { path: String },
+
+    #[snafu(display(
         "Failed to create a slab file in cache directory {}: every slab number is used. Remove the directory's slab files to reset the cache",
         path.display()
     ))]

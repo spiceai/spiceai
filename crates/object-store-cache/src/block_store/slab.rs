@@ -91,7 +91,7 @@ use super::{
     StoreCounters, StoredMeta,
 };
 use crate::Result;
-use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu};
+use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu, OtherVersionSnafu};
 use crate::lru::Lru;
 use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
@@ -265,8 +265,12 @@ struct Written<'a> {
 /// What listing a finished write leaves to do.
 #[derive(Debug, Default)]
 struct Completed {
-    /// The entry was listed; false when its slab was discarded meanwhile.
+    /// The entry was listed; false when its slab was discarded meanwhile or
+    /// it was refused.
     listed: bool,
+    /// The entry names another version than the object's blocks listed
+    /// meanwhile: it was not listed, and is tombstoned.
+    refused: bool,
     /// The older copy of the block the entry superseded (slab, offset), to
     /// tombstone.
     superseded: Option<(u32, u64)>,
@@ -1420,10 +1424,14 @@ impl SlabStore {
         let mut slabs = self.slabs.lock();
         let discarded = slabs.map.get(&id).is_none_or(|s| s.discarded);
         if let Some(w) = written.filter(|_| !discarded) {
-            let object = {
+            let object = 'listed: {
                 let mut index = self.index.write();
                 let mut objects = self.objects.lock();
                 let k = w.key.object();
+                if !objects.admits(k, w.meta) {
+                    out.refused = true;
+                    break 'listed None;
+                }
                 // The older copy is unlisted before the new one is recorded:
                 // both carry the same digest.
                 if let Some(old) = index.remove(&w.digest) {
@@ -1449,18 +1457,20 @@ impl SlabStore {
                 );
                 self.resident
                     .fetch_add(u64::from(w.data_len), Ordering::Relaxed);
-                object
+                Some(object)
             };
-            if let Some(state) = slabs.map.get_mut(&id) {
-                state.live_bytes += u64::from(w.data_len);
-                Arc::make_mut(&mut state.entries).push(IdxEntry {
-                    digest: w.digest,
-                    offset: w.offset,
-                    data_len: w.data_len,
-                    object,
-                });
+            if let Some(object) = object {
+                if let Some(state) = slabs.map.get_mut(&id) {
+                    state.live_bytes += u64::from(w.data_len);
+                    Arc::make_mut(&mut state.entries).push(IdxEntry {
+                        digest: w.digest,
+                        offset: w.offset,
+                        data_len: w.data_len,
+                        object,
+                    });
+                }
+                out.listed = true;
             }
-            out.listed = true;
         }
         if let Some(gone) = slabs.end_write(id) {
             self.disk.fetch_sub(gone.reserved_end, Ordering::Relaxed);
@@ -1839,6 +1849,14 @@ impl BlockStore for SlabStore {
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
+        // Checked again when the entry is listed: a put of another version
+        // may be listed while this one is written.
+        ensure!(
+            self.objects.lock().admits(key.object(), meta),
+            OtherVersionSnafu {
+                path: &*key.object().path,
+            }
+        );
         let data_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let meta_enc = meta.encode();
         // No await between reserving and handing the reservation to the
@@ -1901,8 +1919,9 @@ impl BlockStore for SlabStore {
             data_len,
         });
         let completed = reservation.map(|r| self.complete(r, entry));
+        let refused = completed.as_ref().is_some_and(|c| c.refused);
         let written = match &completed {
-            Some(c) if written.is_ok() && !c.listed => {
+            Some(c) if written.is_ok() && !c.listed && !refused => {
                 Err(discarded_error(dat_path(&self.root, id)))
             }
             _ => written,
@@ -1911,15 +1930,29 @@ impl BlockStore for SlabStore {
         let ready_idx = self.persist_idx(ready).await;
         let sealed_idx = self.persist_idx(sealed).await;
         // The older copy is tombstoned, so it cannot come back after a restart
-        // once this copy is removed.
-        let tombstoned = match superseded {
-            Some((slab, offset)) => self.tombstone(BTreeMap::from([(slab, vec![offset])])).await,
-            None => Ok(()),
+        // once this copy is removed; a refused entry too, so a rescan of its
+        // slab does not list it.
+        let mut dead = BTreeMap::<u32, Vec<u64>>::new();
+        for (slab, offset) in superseded.into_iter().chain(refused.then_some((id, offset))) {
+            dead.entry(slab).or_default().push(offset);
+        }
+        let tombstoned = self.tombstone(dead).await;
+        let listed = if refused {
+            OtherVersionSnafu {
+                path: &*key.object().path,
+            }
+            .fail()
+        } else {
+            Ok(())
         };
         // The first error: the entry's own write, then the index writes, then
-        // the older copy's tombstone. An index that failed is rebuilt by
+        // the tombstone, then the refusal. An index that failed is rebuilt by
         // scanning the slab at the next open.
-        written.and(ready_idx).and(sealed_idx).and(tombstoned)
+        written
+            .and(ready_idx)
+            .and(sealed_idx)
+            .and(tombstoned)
+            .and(listed)
     }
 
     fn contains(&self, key: &BlockKey) -> bool {

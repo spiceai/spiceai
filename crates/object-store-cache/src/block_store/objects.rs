@@ -115,6 +115,12 @@ impl Objects {
         }
     }
 
+    /// False when `meta` names another version than the metadata recorded
+    /// for the object's resident blocks.
+    pub(crate) fn admits(&self, key: &ObjectKey, meta: &StoredMeta) -> bool {
+        self.find(key).is_none_or(|r| r.meta.same_version(meta))
+    }
+
     /// The digests of the object's resident blocks.
     pub(crate) fn digests_of(&self, key: &ObjectKey) -> Vec<Digest> {
         self.find(key)

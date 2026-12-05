@@ -1410,3 +1410,113 @@ async fn failed_superseded_copy_tombstone_never_brings_the_copy_back() {
         "the older copy's slab was dropped, so the put is durable: {superseded:?}"
     );
 }
+
+fn e_tag(e_tag: &str) -> StoredMeta {
+    StoredMeta {
+        e_tag: Some(e_tag.to_string()),
+        last_modified: None,
+        version: None,
+    }
+}
+
+/// An object's resident blocks are of one version: a put whose e-tag or
+/// version differs from theirs is refused and not listed, before and after a
+/// reopen, until the object's blocks are removed.
+#[tokio::test]
+async fn put_of_another_version_is_refused() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    store
+        .put(&key(0), block(0, 1000), &e_tag("A"))
+        .await
+        .expect("put of A");
+    let refused = store.put(&key(1), block(1, 1000), &e_tag("B")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "a put of B beside blocks of A: {refused:?}"
+    );
+    assert!(!store.contains(&key(1)), "the refused block is not listed");
+    let versioned = |version: &str| StoredMeta {
+        version: Some(version.to_string()),
+        ..e_tag("A")
+    };
+    store
+        .put(&key(1), block(1, 1000), &versioned("1"))
+        .await
+        .expect("a put of A that adds a version");
+    store
+        .put(&key(2), block(2, 1000), &StoredMeta::NONE)
+        .await
+        .expect("a put that names no version");
+    let refused = store.put(&key(3), block(3, 1000), &versioned("2")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "a put of another version id: {refused:?}"
+    );
+    // Another object (key 16 is block 0 of the next file) has its own version.
+    store
+        .put(&key(16), block(16, 1000), &e_tag("B"))
+        .await
+        .expect("another object");
+    drop(store);
+
+    let store = open(tmp.path()).await;
+    let refused = store.put(&key(3), block(3, 1000), &e_tag("B")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "after a reopen: {refused:?}"
+    );
+    store
+        .remove_objects(&[key(0).object().clone()])
+        .await
+        .expect("remove the object");
+    store
+        .put(&key(3), block(3, 1000), &e_tag("B"))
+        .await
+        .expect("once removed, another version may be written");
+    assert_eq!(store.len(), 2, "block 3 of B and the other object");
+}
+
+/// Puts of two versions of one object racing each other: the blocks listed
+/// are all of one version, and the same blocks are listed after a reopen
+/// that rescans the unsealed slab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_puts_of_two_versions_list_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let puts = (0..16u64).map(|i| {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let meta = e_tag(if i % 2 == 0 { "A" } else { "B" });
+            store.put(&key(i), block(i, 100_000), &meta).await
+        })
+    });
+    let results = futures::future::join_all(puts).await;
+    let mut listed = Vec::new();
+    for (i, joined) in results.into_iter().enumerate() {
+        match joined.expect("put task") {
+            Ok(()) => listed.push(i as u64),
+            Err(object_store_cache::Error::OtherVersion { .. }) => {}
+            Err(e) => panic!("put {i}: {e}"),
+        }
+    }
+    let parity = listed.first().expect("one version is listed") % 2;
+    assert_eq!(
+        listed,
+        (0..16).filter(|i| i % 2 == parity).collect::<Vec<_>>(),
+        "every put of the first version listed, none of the other"
+    );
+    let resident = |store: &Arc<dyn BlockStore>| -> Vec<u64> {
+        (0..16).filter(|i| store.contains(&key(*i))).collect()
+    };
+    assert_eq!(resident(&store), listed);
+    drop(store);
+    let store = open(tmp.path()).await;
+    assert_eq!(resident(&store), listed, "after a reopen");
+    for i in &listed {
+        assert!(same(
+            store.get(&key(*i)).await.expect("get").as_ref(),
+            &block(*i, 100_000)
+        ));
+    }
+}

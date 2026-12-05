@@ -283,6 +283,17 @@ impl StoredMeta {
         }
     }
 
+    /// False when `other` reports an e-tag or a version that differs from
+    /// one this metadata reports: the two name different versions.
+    #[must_use]
+    pub fn same_version(&self, other: &StoredMeta) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        same(&self.e_tag, &other.e_tag) && same(&self.version, &other.version)
+    }
+
     /// The encoding alone.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -395,7 +406,10 @@ pub struct StoreCounters {
 #[async_trait]
 pub trait BlockStore: Send + Sync + Debug {
     /// Stores `bytes` under `key`, with the metadata of the object the block
-    /// belongs to. Returns once the entry is written.
+    /// belongs to. Returns once the entry is written. An object's resident
+    /// blocks are of one version: an entry whose `meta` names another version
+    /// than theirs ([`StoredMeta::same_version`]) is refused with
+    /// [`Error::OtherVersion`](crate::Error::OtherVersion) and never listed.
     async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()>;
 
     /// The block's bytes, verified, or `None`. The entry is returned at the

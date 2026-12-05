@@ -475,10 +475,6 @@ struct Gate {
     changes: u64,
     /// Of `tickets`, those of upload admissions still writing blocks.
     admitting: u64,
-    /// The version entry writes of the object wrote at `.0`, the eviction
-    /// generation: later writes of another version are dropped, so the
-    /// object's blocks and its stored metadata stay of one version.
-    writing: Option<(u64, Pin)>,
 }
 
 /// Namespace → path → gate, for objects with reads in progress.
@@ -2333,40 +2329,36 @@ impl Core {
     /// Starts an entry write under `ticket`, or `None` when the object was
     /// evicted since the ticket was taken, is held for a change, or its
     /// namespace is off.
-    ///
-    /// Also `None` for an entry of another version than the object's entries
-    /// written or being written: the first version written stays until the
-    /// object is evicted, and a read that finds the other one evicts it.
-    fn begin_put<'a>(
-        &self,
-        ticket: &'a Ticket,
-        key: &BlockKey,
-        meta: &StoredMeta,
-    ) -> Option<PutGuard<'a>> {
+    fn begin_put<'a>(&self, ticket: &'a Ticket) -> Option<PutGuard<'a>> {
         let mut gates = self.gates.lock();
         let gate = gates.get_mut(&ticket.ns.name, &ticket.path)?;
         if gate.generation != ticket.generation || gate.held > 0 || ticket.ns.is_disabled() {
             return None;
         }
-        let object = key.object();
-        let mut version = match &gate.writing {
-            Some((generation, pin)) if *generation == gate.generation => pin.clone(),
-            _ => self
-                .store
-                .object_info(&object.store, &object.path, object.block_size)
-                .filter(|info| info.size == object.object_size)
-                .map(|info| Pin {
-                    e_tag: info.meta.e_tag.clone(),
-                    version: info.meta.version.clone(),
-                })
-                .unwrap_or_default(),
-        };
-        if !version.narrow(meta) {
-            return None;
-        }
-        gate.writing = Some((gate.generation, version));
         gate.putting += 1;
         Some(PutGuard { ticket })
+    }
+
+    /// Writes one entry under `ticket`. `false` when it was dropped: the
+    /// object was evicted since the ticket was taken, is held for a change or
+    /// its namespace is off, or the block store holds another version of it
+    /// (the first version written stays until the object is evicted, and a
+    /// read that finds the other one evicts it).
+    async fn put_entry(
+        &self,
+        ticket: &Ticket,
+        key: &BlockKey,
+        bytes: Bytes,
+        meta: &StoredMeta,
+    ) -> Result<bool> {
+        let Some(_putting) = self.begin_put(ticket) else {
+            return Ok(false);
+        };
+        match self.store.put(key, bytes, meta).await {
+            Ok(()) => Ok(true),
+            Err(crate::Error::OtherVersion { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Releases `n` holds of `kind` of the object, advancing its generation
@@ -2522,22 +2514,19 @@ impl Core {
             add(&self.counters.dropped_fills, 1);
             return;
         };
-        let Some(_putting) = self.begin_put(&ticket, &key, &meta) else {
-            add(&self.counters.dropped_fills, 1);
-            return;
-        };
-        let put = self.store.put(&key, bytes, &meta).await;
+        let put = self.put_entry(&ticket, &key, bytes, &meta).await;
         // The store counts the entry as settled from the moment `put` returns;
         // the admission ends here too, so the entry is counted twice for as
         // short a time as possible.
         drop(admitted);
         match put {
-            Ok(()) => {
+            Ok(true) => {
                 add(&self.counters.fill_bytes, len);
                 if matches!(cause, WriteCause::Upload { .. }) {
                     add(&self.counters.written_through, len);
                 }
             }
+            Ok(false) => add(&self.counters.dropped_fills, 1),
             Err(e) => self.record_error(ErrorOp::Fill, e.to_string()),
         }
     }
@@ -3457,18 +3446,18 @@ mod tests {
             .await
             .expect("put block 0");
         let ticket = core.enter(&ns, resident.as_ref());
+        let put = |ticket: Arc<Ticket>, key: BlockKey, meta: StoredMeta| async move {
+            core.put_entry(&ticket, &key, Bytes::from(vec![2u8; to_usize(b)]), &meta)
+                .await
+                .expect("entry write")
+        };
         assert!(
-            core.begin_put(&ticket, &object.block(1), &meta("B"))
-                .is_none(),
+            !put(Arc::clone(&ticket), object.block(1), meta("B")).await,
             "a write of version B beside resident blocks of A"
         );
+        assert!(put(Arc::clone(&ticket), object.block(1), meta("A")).await);
         assert!(
-            core.begin_put(&ticket, &object.block(1), &meta("A"))
-                .is_some()
-        );
-        assert!(
-            core.begin_put(&ticket, &object.block(1), &StoredMeta::NONE)
-                .is_some(),
+            put(Arc::clone(&ticket), object.block(1), StoredMeta::NONE).await,
             "a write that names no version"
         );
 
@@ -3476,18 +3465,14 @@ mod tests {
         let fresh = Path::from("t/fresh.vortex");
         let object = object_key(&ns, &fresh, size, b);
         let ticket = core.enter(&ns, fresh.as_ref());
-        drop(
-            core.begin_put(&ticket, &object.block(0), &meta("A"))
-                .expect("first write"),
+        assert!(
+            put(Arc::clone(&ticket), object.block(0), meta("A")).await,
+            "first write"
         );
         assert!(
-            core.begin_put(&ticket, &object.block(1), &meta("B"))
-                .is_none(),
+            !put(Arc::clone(&ticket), object.block(1), meta("B")).await,
             "a write of version B after a write of A"
         );
-        assert!(
-            core.begin_put(&ticket, &object.block(1), &meta("A"))
-                .is_some()
-        );
+        assert!(put(Arc::clone(&ticket), object.block(1), meta("A")).await);
     }
 }
