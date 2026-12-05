@@ -338,6 +338,56 @@ async fn two_instances_starting_together_both_serve_the_dataset() {
     assert_eq!(b.count_and_sum().await, expected(1..=100));
 }
 
+/// regression test: two instances starting together on a location no instance
+/// has written both find no metastore. B creates it, but A creates it first;
+/// B's create of the registry head is refused, and B opens the metastore A
+/// created instead of failing, so B serves the dataset A created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_whose_metastore_create_loses_the_race_opens_it() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+    let b_requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    b_requests.arm(Op::Create, move |path| path == &head, Fault::Hold);
+    let b = tokio::spawn({
+        let store = Arc::clone(&b_requests) as Arc<dyn ObjectStore>;
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                store,
+                Path::from(crate::common::LOCATION_CATALOG),
+                LOCATION,
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("b"),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+            )
+            .await
+        }
+    });
+    let create = tokio::time::timeout(Duration::from_secs(30), b_requests.wait_held(None))
+        .await
+        .expect("B creates the metastore's head");
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create().await;
+    b_requests.clear_rules();
+    let refused = b_requests.deliver(create).await;
+    assert!(
+        matches!(refused, Err(object_store::Error::AlreadyExists { .. })),
+        "B's create is refused: {refused:?}"
+    );
+    b_requests.respond(create).expect("answer B's create");
+    let b = tokio::time::timeout(Duration::from_secs(30), b)
+        .await
+        .expect("B's open finishes")
+        .expect("B's task")
+        .expect("B opens the metastore A created");
+    b.get_table(TABLE)
+        .await
+        .expect("B serves the dataset A created");
+}
+
 /// The first instance writes; a second follows its commits as a replica,
 /// writes nothing to the location, the lease object included, and refuses a
 /// write.

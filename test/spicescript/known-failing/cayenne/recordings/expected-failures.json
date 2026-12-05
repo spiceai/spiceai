@@ -951,6 +951,26 @@
       "may-pass": true
     }
   ],
+  "object-native-dataset-create-race": [
+    {
+      "run": "object-native-dataset-create-race",
+      "who": "a",
+      "key": "assert-log: {\"lacks\":\"Failed to (setup|load)\"}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-dataset-create-race",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":\"Failed to (setup|load)\"}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "may-pass": true
+    }
+  ],
   "postgres-cdc-kill-during-compaction": [
     {
       "run": "postgres-cdc-kill-during-compaction[run=1]",

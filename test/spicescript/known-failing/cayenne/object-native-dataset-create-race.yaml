@@ -1,0 +1,54 @@
+# Known failing on the object-native metastore: two instances that start
+# together and both find a dataset not created yet each choose a new folder for
+# its data files. The one whose create is second finds the dataset the other
+# registered, with a data location that is not its own, and refuses it as a
+# settings change it cannot adopt ("This instance does not load the dataset"),
+# then loads it on a later attempt. Which instance loses varies, so each
+# instance's entry may pass.
+name: object-native-dataset-create-race
+duration: 20s
+description: >
+  Two instances started together on a new state location both load a dataset
+  no instance has created yet. Neither reports that it failed to load the
+  dataset, and both answer from it.
+
+sources:
+  src: { kind: postgres, shared: true }
+  # One directory both instances share, independent of their working directories.
+  state: { kind: files, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-dataset-create-race
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 100) AS i;
+    only: a
+  # Neither waits for the other: both look for the dataset at once.
+  - start: { wait: false }
+  - wait-ready: { timeout: 120s }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - assert-log: { lacks: 'Failed to (setup|load)' }
