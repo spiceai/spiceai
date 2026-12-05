@@ -146,6 +146,7 @@ impl BlockStore for FaultStore {
                     parts: reads.len(),
                     error: injected("read", "slabs/slab-00000000.dat", "read"),
                 }],
+                busy: false,
             };
         }
         self.inner.get_parts(reads).await

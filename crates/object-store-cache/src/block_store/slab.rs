@@ -110,6 +110,11 @@ const IDX_VERSION: u16 = 4;
 /// Most blocking tasks one `get_parts` call spreads its independent reads
 /// over.
 const READ_TASKS: usize = 16;
+/// Blocking reads in flight at most, across every call. A stalled disk then
+/// holds at most this many of Tokio's blocking threads (512 by default), and
+/// a call that finds none free reads nothing and returns at once instead of
+/// queueing; four calls still read at full fan-out.
+pub const READ_SLOTS: usize = 4 * READ_TASKS;
 /// Digest, offset, data length, object ordinal.
 const IDX_ENTRY: usize = 16 + 8 + 4 + 4;
 /// Offset and its CRC32C.
@@ -372,8 +377,25 @@ pub struct SlabStore {
     /// Entries [`BlockStore::remove_objects`] looked at.
     #[cfg(test)]
     removal_visits: AtomicU64,
+    /// One permit per blocking read in flight ([`READ_SLOTS`]).
+    read_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "test-util")]
     put_hook: Mutex<SlabPutHook>,
+    #[cfg(feature = "test-util")]
+    read_hook: Mutex<Option<ReadHook>>,
+}
+
+/// Runs on the blocking thread before each blocking read of a `get_parts`
+/// call: integration tests stall the disk with it.
+#[cfg(feature = "test-util")]
+#[derive(Clone)]
+pub struct ReadHook(pub Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(feature = "test-util")]
+impl std::fmt::Debug for ReadHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadHook")
+    }
 }
 
 /// A put's reserved bytes, counted in [`SlabStore::pending_bytes`] until the
@@ -1074,7 +1096,11 @@ impl SlabStore {
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
             #[cfg(feature = "test-util")]
+            read_slots: Arc::new(tokio::sync::Semaphore::new(READ_SLOTS)),
+            #[cfg(feature = "test-util")]
             put_hook: Mutex::new(SlabPutHook::default()),
+            #[cfg(feature = "test-util")]
+            read_hook: Mutex::new(None),
         }
     }
 
@@ -1082,6 +1108,12 @@ impl SlabStore {
     #[cfg(feature = "test-util")]
     pub fn set_put_hook(&self, hook: SlabPutHook) {
         *self.put_hook.lock() = hook;
+    }
+
+    /// Installs a hook run before each blocking read.
+    #[cfg(feature = "test-util")]
+    pub fn set_read_hook(&self, hook: Option<ReadHook>) {
+        *self.read_hook.lock() = hook;
     }
 
     /// Number of slab files.
@@ -1622,7 +1654,11 @@ impl SlabStore {
                 Planned::Invalid => {}
             }
         }
-        for run in self.read_runs(coalesce(plans)).await {
+        let Some(runs) = self.read_runs(coalesce(plans)).await else {
+            parts.busy = true;
+            return parts;
+        };
+        for run in runs {
             match run.read {
                 Ok(reads) => {
                     for (plan, read) in run.plans.into_iter().zip(reads) {
@@ -1666,22 +1702,38 @@ impl SlabStore {
         self.tombstone(by_slab).await
     }
 
-    /// Runs `runs` on at most [`READ_TASKS`] blocking tasks at once, each
-    /// task reading its share of the runs in turn. A run that fails, or whose
-    /// task panicked, fails alone.
-    async fn read_runs(&self, runs: Vec<Vec<PartPlan>>) -> Vec<RunRead> {
+    /// Runs `runs` on at most [`READ_TASKS`] blocking tasks at once, as many
+    /// as there are free read slots, each task reading its share of the runs
+    /// in turn and holding its slot until its reads end, even after the call
+    /// was dropped. A run that fails, or whose task panicked, fails alone.
+    /// `None`, with nothing read, when no read slot is free.
+    async fn read_runs(&self, runs: Vec<Vec<PartPlan>>) -> Option<Vec<RunRead>> {
         if runs.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
-        let per_task = runs.len().div_ceil(READ_TASKS);
-        let mut tasks = Vec::with_capacity(runs.len().div_ceil(per_task));
+        let mut slots: Vec<tokio::sync::OwnedSemaphorePermit> = (0..runs.len().min(READ_TASKS))
+            .map_while(|_| Arc::clone(&self.read_slots).try_acquire_owned().ok())
+            .collect();
+        if slots.is_empty() {
+            return None;
+        }
+        let per_task = runs.len().div_ceil(slots.len());
+        let mut tasks = Vec::with_capacity(slots.len());
         let mut runs = runs.into_iter().peekable();
         while runs.peek().is_some() {
             let share: Vec<Vec<PartPlan>> = runs.by_ref().take(per_task).collect();
             let fds = Arc::clone(&self.fds);
             let root = self.root.clone();
             let parts: usize = share.iter().map(Vec::len).sum();
+            let slot = slots.pop();
+            #[cfg(feature = "test-util")]
+            let hook = self.read_hook.lock().clone();
             let task = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                #[cfg(feature = "test-util")]
+                if let Some(hook) = hook {
+                    (hook.0)();
+                }
                 share
                     .into_iter()
                     .map(|run| read_one_run(&fds, &root, run))
@@ -1689,6 +1741,7 @@ impl SlabStore {
             });
             tasks.push(async move { (parts, task.await) });
         }
+        drop(slots);
         let mut out = Vec::new();
         for (parts, joined) in futures::future::join_all(tasks).await {
             match joined {
@@ -1700,7 +1753,7 @@ impl SlabStore {
                 }),
             }
         }
-        out
+        Some(out)
     }
 
     async fn persist_idx(&self, ready: ReadyIdx) -> Result<()> {

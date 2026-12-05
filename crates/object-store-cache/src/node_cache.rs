@@ -366,8 +366,9 @@ pub struct NodeCacheStats {
     pub evict_errors: u64,
     /// Reads passed to the object store untouched: HEAD requests, conditional
     /// reads, paths the `cacheable` predicate rejects, empty or invalid
-    /// ranges, ranges past the object's end, and reads of a namespace the
-    /// cache is off for.
+    /// ranges, ranges past the object's end, reads of a namespace the
+    /// cache is off for, and lookups the cache's disk had no free read slot
+    /// for (it is behind, so the blocks are read from the store).
     pub bypass_reads: u64,
     /// Fetched or uploaded blocks not written: the write queue was full, the
     /// budget had no room that could be reclaimed, the write-through backlog
@@ -2210,8 +2211,9 @@ impl Core {
     /// The requested parts of resident blocks, `None` for each part not
     /// read. Every part a store error left unread counts as one read error.
     /// `None` when the block store did not answer within the lookup deadline
-    /// (a stalled disk), each part counted as a read error: the read goes to
-    /// the object store instead of waiting on the disk.
+    /// (a stalled disk), each part counted as a read error, or had no free
+    /// read slot, counted as a bypass: the read goes to the object store
+    /// instead of waiting on the disk.
     async fn lookup_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Option<Vec<Option<Bytes>>> {
         if reads.is_empty() {
             return Some(Vec::new());
@@ -2228,6 +2230,10 @@ impl Core {
             );
             return None;
         };
+        if parts.busy {
+            add(&self.counters.bypass_reads, 1);
+            return None;
+        }
         for failed in parts.errors {
             self.record_errors(ErrorOp::Read, failed.parts, failed.error.to_string());
         }

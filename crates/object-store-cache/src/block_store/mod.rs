@@ -373,6 +373,10 @@ pub struct Parts {
     /// parts it left `None`, and removals of corrupt entries that could not
     /// be made durable (zero parts).
     pub errors: Vec<PartsError>,
+    /// The store had no free read slot (its disk is behind): nothing was
+    /// read, and a `None` part says nothing about whether the block is
+    /// resident.
+    pub busy: bool,
 }
 
 /// One error of a [`BlockStore::get_parts`] call.
