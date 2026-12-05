@@ -491,6 +491,7 @@ pub fn get_logical_plan_input_tables(plan: &LogicalPlan) -> HashSet<TableReferen
 /// dependency lets a refresh of it evict the entry as it evicts the search cache's
 /// results. Subqueries are walked as [`get_logical_plan_input_tables`] walks them.
 #[must_use]
+#[expect(clippy::implicit_hasher)]
 pub fn with_search_function_dependencies(
     plan: &LogicalPlan,
     input_tables: &Arc<HashSet<TableReference>>,
@@ -535,6 +536,7 @@ fn collect_searched_tables(
 /// `tables` without the [`crate::search_function_dependency`] references, which
 /// name no table: the datasets a query reports.
 #[must_use]
+#[expect(clippy::implicit_hasher)]
 pub fn without_search_function_dependencies(
     tables: Arc<HashSet<TableReference>>,
 ) -> Arc<HashSet<TableReference>> {

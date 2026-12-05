@@ -1203,11 +1203,6 @@ impl QueryResultsCacheProvider {
         self.cache.invalidate_all().await;
     }
 
-    /// Stamps the table-change clock and evicts every result that read the table.
-    /// Entries whose read began at or before the stamp are never served.
-    ///
-    /// # Errors
-    /// Returns an error if cache invalidation fails.
     /// Evicts the results read through a search table function over `table`, the
     /// ones that record its [`search_function_dependency`], as a refresh of
     /// `table` evicts its search results.
@@ -1252,6 +1247,11 @@ impl QueryResultsCacheProvider {
         }
     }
 
+    /// Stamps the table-change clock and evicts every result that read the table.
+    /// Entries whose read began at or before the stamp are never served.
+    ///
+    /// # Errors
+    /// Returns an error if cache invalidation fails.
     pub async fn invalidate_for_table(&self, table_name: TableReference) -> Result<()> {
         // Stamp before evicting: a writer whose read began before this point must
         // be rejected even if it publishes after the eviction has finished.
