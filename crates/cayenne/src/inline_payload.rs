@@ -73,41 +73,146 @@ pub fn compress(ipc: Vec<u8>) -> Vec<u8> {
     if !worth_compressing(ipc.len()) {
         return ipc;
     }
-    let Ok(frames) = ipc
-        .par_chunks(CHUNK_BYTES)
+    let Some(frames) = compress_frames(&ipc) else {
+        return ipc;
+    };
+    let frames = borrowed(&frames);
+    if payload_len(&frames) >= ipc.len() {
+        return ipc;
+    }
+    assemble(&frames).unwrap_or(ipc)
+}
+
+/// A compressed payload of a stream in three parts, a leading part, a middle
+/// and a trailing part, none of whose frames crosses a part boundary, so that
+/// [`splice`] can join payloads with equal leading and trailing parts around
+/// all of their middles without compressing anything again. For an Arrow IPC
+/// stream the parts are its schema message, its record batches and its
+/// end-of-stream marker.
+pub struct PartedPayload {
+    payload: Vec<u8>,
+    /// How many of the payload's frames hold the leading part, and how many the
+    /// trailing part; the middle's frames lie between them.
+    lead_frames: usize,
+    trail_frames: usize,
+}
+
+impl PartedPayload {
+    /// The stored form: what [`compress`] would store for the same stream but
+    /// for where its frames are cut, which [`ipc_stream`] does not see.
+    #[must_use]
+    pub fn into_payload(self) -> Vec<u8> {
+        self.payload
+    }
+}
+
+/// `lead ++ middle ++ trail` compressed with no frame crossing a part boundary,
+/// or `None` where [`compress`] would store the stream raw: shorter than
+/// [`COMPRESS_MIN_BYTES`], not shrinking, or failing to compress.
+///
+/// CPU-bound: call it off the async runtime. The middle's frames compress in
+/// parallel on rayon's pool.
+#[must_use]
+pub fn compress_parts(lead: &[u8], middle: &[u8], trail: &[u8]) -> Option<PartedPayload> {
+    let stream_len = lead.len() + middle.len() + trail.len();
+    if !worth_compressing(stream_len) {
+        return None;
+    }
+    let lead_frames = compress_frames(lead)?;
+    let middle_frames = compress_frames(middle)?;
+    let trail_frames = compress_frames(trail)?;
+    let frames: Vec<(&[u8], usize)> = lead_frames
+        .iter()
+        .chain(&middle_frames)
+        .chain(&trail_frames)
+        .map(|(frame, chunk_len)| (frame.as_slice(), *chunk_len))
+        .collect();
+    if payload_len(&frames) >= stream_len {
+        return None;
+    }
+    Some(PartedPayload {
+        payload: assemble(&frames)?,
+        lead_frames: lead_frames.len(),
+        trail_frames: trail_frames.len(),
+    })
+}
+
+/// The payload of the stream `lead ++ middle_1 ++ … ++ middle_n ++ trail`, from
+/// `parts` in that order, each holding `lead ++ middle_i ++ trail`: every part's
+/// middle frames, in order, between the first part's leading frames and the last
+/// part's trailing frames, compressing nothing again. `None` when `parts` is
+/// empty or their leading or trailing frames differ: equal frames decompress to
+/// equal bytes, and unequal ones are refused rather than decompressed to compare.
+/// Returned with the length of the stream it holds.
+#[must_use]
+pub fn splice(parts: &[&PartedPayload]) -> Option<(Vec<u8>, usize)> {
+    let tables = parts
+        .iter()
+        .map(|part| {
+            let (_, table) = frame_table(&part.payload).ok()??;
+            let middle_end = table.len().checked_sub(part.trail_frames)?;
+            (part.lead_frames <= middle_end).then_some((table, part.lead_frames, middle_end))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (first, first_lead_frames, _) = tables.first()?;
+    let (last, _, last_middle_end) = tables.last()?;
+    let lead = &first[..*first_lead_frames];
+    let trail = &last[*last_middle_end..];
+    let mut frames = lead.to_vec();
+    for (table, lead_frames, middle_end) in &tables {
+        if table[..*lead_frames] != *lead || table[*middle_end..] != *trail {
+            return None;
+        }
+        frames.extend_from_slice(&table[*lead_frames..*middle_end]);
+    }
+    frames.extend_from_slice(trail);
+    let stream_len = frames.iter().map(|(_, chunk_len)| chunk_len).sum();
+    Some((assemble(&frames)?, stream_len))
+}
+
+/// `part` cut into chunks of at most [`CHUNK_BYTES`], each compressed into a
+/// frame of its own, in parallel on rayon's pool: every frame with the length
+/// of the chunk it decompresses to. `None` when a chunk fails to compress.
+fn compress_frames(part: &[u8]) -> Option<Vec<(Vec<u8>, usize)>> {
+    part.par_chunks(CHUNK_BYTES)
         .map(|chunk| zstd::bulk::compress(chunk, ZSTD_LEVEL).map(|frame| (frame, chunk.len())))
         .collect::<std::io::Result<Vec<_>>>()
-    else {
-        return ipc;
-    };
-    let frame_bytes: usize = frames.iter().map(|(frame, _)| frame.len()).sum();
-    let total = HEADER_BYTES + frames.len() * FRAME_ENTRY_BYTES + frame_bytes;
-    if total >= ipc.len() {
-        return ipc;
-    }
-    let (Ok(stream_len), Ok(frame_count)) = (u64::try_from(ipc.len()), u32::try_from(frames.len()))
-    else {
-        return ipc;
-    };
-    let mut table = Vec::with_capacity(frames.len() * FRAME_ENTRY_BYTES);
-    for (frame, chunk_len) in &frames {
-        let (Ok(frame_len), Ok(chunk_len)) =
-            (u32::try_from(frame.len()), u32::try_from(*chunk_len))
-        else {
-            return ipc;
-        };
-        table.extend_from_slice(&frame_len.to_le_bytes());
-        table.extend_from_slice(&chunk_len.to_le_bytes());
-    }
-    let mut out = Vec::with_capacity(total);
+        .ok()
+}
+
+fn borrowed(frames: &[(Vec<u8>, usize)]) -> Vec<(&[u8], usize)> {
+    frames
+        .iter()
+        .map(|(frame, chunk_len)| (frame.as_slice(), *chunk_len))
+        .collect()
+}
+
+/// The length of the payload [`assemble`] lays out from `frames`.
+fn payload_len(frames: &[(&[u8], usize)]) -> usize {
+    HEADER_BYTES
+        + frames.len() * FRAME_ENTRY_BYTES
+        + frames.iter().map(|(frame, _)| frame.len()).sum::<usize>()
+}
+
+/// The payload laid out from `frames`, each with the length of the chunk it
+/// decompresses to, in order: the stream is their chunks concatenated. `None`
+/// when a length does not fit its field.
+fn assemble(frames: &[(&[u8], usize)]) -> Option<Vec<u8>> {
+    let stream_len =
+        u64::try_from(frames.iter().map(|(_, chunk_len)| chunk_len).sum::<usize>()).ok()?;
+    let frame_count = u32::try_from(frames.len()).ok()?;
+    let mut out = Vec::with_capacity(payload_len(frames));
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&stream_len.to_le_bytes());
     out.extend_from_slice(&frame_count.to_le_bytes());
-    out.extend_from_slice(&table);
-    for (frame, _) in &frames {
+    for (frame, chunk_len) in frames {
+        out.extend_from_slice(&u32::try_from(frame.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(*chunk_len).ok()?.to_le_bytes());
+    }
+    for (frame, _) in frames {
         out.extend_from_slice(frame);
     }
-    out
+    Some(out)
 }
 
 /// The IPC stream a stored payload holds: `payload` itself when it is a raw
@@ -121,13 +226,38 @@ pub fn compress(ipc: Vec<u8>) -> Vec<u8> {
 /// Returns an error when a compressed payload is truncated or inconsistent, or
 /// a frame does not decompress to the length its table records.
 pub fn ipc_stream(payload: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
-    let Some(rest) = payload.strip_prefix(&MAGIC) else {
+    let Some((stream_len, frames)) = frame_table(payload)? else {
         return Ok(Cow::Borrowed(payload));
     };
-    let corrupt = |what: &str| {
-        ArrowError::IpcError(format!(
-            "The inline entry's stored rows are corrupt: {what}. Reload the dataset from its source to rewrite them"
-        ))
+    let mut stream = vec![0_u8; stream_len];
+    let mut targets = Vec::with_capacity(frames.len());
+    let mut remaining = stream.as_mut_slice();
+    for (frame, chunk_len) in frames {
+        let (target, after) = remaining.split_at_mut(chunk_len);
+        remaining = after;
+        targets.push((frame, target));
+    }
+    targets.into_par_iter().try_for_each(|(frame, target)| {
+        let expected = target.len();
+        match zstd::bulk::decompress_to_buffer(frame, target) {
+            Ok(written) if written == expected => Ok(()),
+            Ok(_) => Err(corrupt(
+                "a frame decompresses to a different length than its table records",
+            )),
+            Err(error) => Err(corrupt(&format!("a frame does not decompress ({error})"))),
+        }
+    })?;
+    Ok(Cow::Owned(stream))
+}
+
+/// A compressed payload's frames, each with the length of the chunk it
+/// decompresses to.
+type FrameTable<'a> = Vec<(&'a [u8], usize)>;
+
+/// A compressed payload's stream length and frames, or `None` for a raw stream.
+fn frame_table(payload: &[u8]) -> Result<Option<(usize, FrameTable<'_>)>, ArrowError> {
+    let Some(rest) = payload.strip_prefix(&MAGIC) else {
+        return Ok(None);
     };
     let (stream_len, rest) = rest
         .split_first_chunk::<8>()
@@ -174,26 +304,13 @@ pub fn ipc_stream(payload: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
             "its chunk lengths do not add up to its stream length",
         ));
     }
+    Ok(Some((stream_len, frames)))
+}
 
-    let mut stream = vec![0_u8; stream_len];
-    let mut targets = Vec::with_capacity(frames.len());
-    let mut remaining = stream.as_mut_slice();
-    for (frame, chunk_len) in frames {
-        let (target, after) = remaining.split_at_mut(chunk_len);
-        remaining = after;
-        targets.push((frame, target));
-    }
-    targets.into_par_iter().try_for_each(|(frame, target)| {
-        let expected = target.len();
-        match zstd::bulk::decompress_to_buffer(frame, target) {
-            Ok(written) if written == expected => Ok(()),
-            Ok(_) => Err(corrupt(
-                "a frame decompresses to a different length than its table records",
-            )),
-            Err(error) => Err(corrupt(&format!("a frame does not decompress ({error})"))),
-        }
-    })?;
-    Ok(Cow::Owned(stream))
+fn corrupt(what: &str) -> ArrowError {
+    ArrowError::IpcError(format!(
+        "The inline entry's stored rows are corrupt: {what}. Reload the dataset from its source to rewrite them"
+    ))
 }
 
 #[cfg(test)]
@@ -262,6 +379,95 @@ mod tests {
                 "{len}-byte stream round trip"
             );
         }
+    }
+
+    /// A schema-message-like lead and an end-marker-like trail around middles
+    /// of seeded lengths, from a few bytes past the compression floor to several
+    /// chunks, so a middle's frames end on and off chunk boundaries.
+    fn parts(seed: u64) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(n).expect("n")).expect("fits")
+        };
+        let lead = compressible(200 + next(3_000));
+        let trail = vec![0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+        let middles = (0..1 + next(6))
+            .map(|i| {
+                let len = match next(4) {
+                    0 => COMPRESS_MIN_BYTES + next(100),
+                    1 => CHUNK_BYTES,
+                    2 => 2 * CHUNK_BYTES + 1 + next(1_000),
+                    _ => 4 * CHUNK_BYTES + next(CHUNK_BYTES),
+                };
+                let mut middle = compressible(len);
+                // Unlike the other middles, so a dropped or reordered middle shows.
+                middle[..8].copy_from_slice(&u64::try_from(i).expect("i").to_le_bytes());
+                middle
+            })
+            .collect();
+        (lead, middles, trail)
+    }
+
+    #[test]
+    fn a_parted_payload_reads_back_as_its_stream() {
+        let (lead, middles, trail) = parts(7);
+        let middle = &middles[0];
+        let parted = compress_parts(&lead, middle, &trail).expect("compressible parts");
+        let joined = [lead.as_slice(), middle, &trail].concat();
+        let payload = parted.into_payload();
+        assert!(payload.starts_with(&MAGIC));
+        assert_eq!(ipc_stream(&payload).expect("decompress").as_ref(), joined);
+    }
+
+    #[test]
+    fn spliced_payloads_read_back_as_the_lead_every_middle_in_order_and_the_trail() {
+        for seed in 0..64 {
+            let (lead, middles, trail) = parts(seed);
+            let parted: Vec<PartedPayload> = middles
+                .iter()
+                .map(|middle| compress_parts(&lead, middle, &trail).expect("compressible parts"))
+                .collect();
+            let (payload, stream_len) =
+                splice(&parted.iter().collect::<Vec<_>>()).expect("equal leads and trails");
+            let mut expected = lead.clone();
+            for middle in &middles {
+                expected.extend_from_slice(middle);
+            }
+            expected.extend_from_slice(&trail);
+            assert_eq!(stream_len, expected.len(), "seed {seed}: stream length");
+            assert_eq!(
+                ipc_stream(&payload).expect("decompress").as_ref(),
+                expected,
+                "seed {seed}: {} middles",
+                middles.len()
+            );
+        }
+    }
+
+    #[test]
+    fn splice_refuses_parts_whose_leads_or_trails_differ() {
+        let (lead, middles, trail) = parts(3);
+        let middle = &middles[0];
+        let base = compress_parts(&lead, middle, &trail).expect("compressible parts");
+        let mut other_lead = lead.clone();
+        other_lead[0] ^= 1;
+        let lead_differs = compress_parts(&other_lead, middle, &trail).expect("compressible parts");
+        let trail_differs = compress_parts(&lead, middle, &[0xFF, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0])
+            .expect("compressible parts");
+        assert!(splice(&[&base, &lead_differs]).is_none());
+        assert!(splice(&[&base, &trail_differs]).is_none());
+        assert!(splice(&[]).is_none());
+        assert!(splice(&[&base, &base]).is_some());
+    }
+
+    #[test]
+    fn parts_compress_would_store_raw_are_not_parted() {
+        let short = compressible(COMPRESS_MIN_BYTES - 9);
+        assert!(compress_parts(&[], &short, &[0; 8]).is_none());
+        assert!(compress_parts(&[], &incompressible(2 * CHUNK_BYTES), &[0; 8]).is_none());
     }
 
     #[test]

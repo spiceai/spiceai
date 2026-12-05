@@ -29,6 +29,16 @@ limitations under the License.
 //! the write as before. A payload made from the same buffers under the same
 //! schema is the payload the write would make.
 //!
+//! A write handed several appends' batches in a row (the runtime coalesces
+//! appends queued behind one write) takes their payloads too, when every one of
+//! them has finished: each payload's frames are cut at its stream's schema
+//! message and end-of-stream marker, so the write joins the appends' record
+//! batches between one schema message and one marker
+//! ([`super::super::inline_payload::splice`]) without compressing anything
+//! again. That entry holds one record batch per append, where a write that
+//! encodes its batches itself concatenates them into one: the same rows in the
+//! same order.
+//!
 //! The write never waits for a job that has not started: it claims the work and
 //! does it itself, as it would without a job, and the job then does nothing. It
 //! waits only for a job already running, which is doing the write's own work.
@@ -38,25 +48,57 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::DataType;
+use arrow::error::ArrowError;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+
+use crate::inline_payload::{self, PartedPayload};
 
 /// The most registered appends kept waiting for their write. One not taken by
 /// then (its write took another path, or rebuilt its batches) is dropped,
 /// oldest first, so a path that never takes them holds at most this many.
 const MAX_PENDING: usize = 32;
 
-/// One append's prepared payload.
+/// The payload a write takes.
 pub(crate) struct PreparedAppend {
-    /// The one batch the inputs were concatenated into, when there were several,
-    /// as the write concatenates them.
-    pub(crate) coalesced: Option<RecordBatch>,
+    /// What the stored entry decodes to, which the write gives the inline cache:
+    /// each append's batches concatenated into one when there were several, as
+    /// the write concatenates them.
+    pub(crate) batches: Vec<RecordBatch>,
     /// The length of the uncompressed IPC stream, which the write's size cap
     /// judges.
     pub(crate) ipc_len: usize,
-    /// What the write stores: [`super::super::inline_payload::compress`] of the
-    /// stream.
+    /// What the write stores.
     pub(crate) payload: Vec<u8>,
+}
+
+/// One append's finished work.
+struct Prepared {
+    batches: Vec<RecordBatch>,
+    ipc_len: usize,
+    payload: Payload,
+}
+
+enum Payload {
+    /// Compressed with its frames cut at the stream's schema message and
+    /// end-of-stream marker, so a write of several appends can join it with
+    /// theirs.
+    Parted(PartedPayload),
+    /// What [`inline_payload::compress`] stores: for a schema with a dictionary
+    /// column, whose record batches refer to the dictionaries written before
+    /// them and so cannot be moved into another append's stream, or a stream
+    /// that does not shrink.
+    Whole(Vec<u8>),
+}
+
+impl Payload {
+    fn into_payload(self) -> Vec<u8> {
+        match self {
+            Payload::Parted(parted) => parted.into_payload(),
+            Payload::Whole(payload) => payload,
+        }
+    }
 }
 
 enum SlotState {
@@ -66,7 +108,7 @@ enum SlotState {
     Running,
     /// The job finished: the payload, or `None` when the batches are too small
     /// to compress or failed to encode, which the write then handles itself.
-    Done(Option<PreparedAppend>),
+    Done(Option<Prepared>),
     /// The write claimed the work before the job started it, or took the result.
     Claimed,
 }
@@ -87,6 +129,7 @@ struct Registered {
 static PENDING: LazyLock<Mutex<VecDeque<Registered>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_PENDING)));
 static TAKEN: AtomicU64 = AtomicU64::new(0);
+static JOINED: AtomicU64 = AtomicU64::new(0);
 static CLAIMED: AtomicU64 = AtomicU64::new(0);
 static MISSED: AtomicU64 = AtomicU64::new(0);
 
@@ -157,66 +200,183 @@ impl Drop for PrepareJob {
 /// What the write would store for `batches`: `None` for batches too small to be
 /// compressed, whose encoding inside the write is cheap, or that fail to encode,
 /// which the write then reports.
-fn prepare(batches: &[RecordBatch]) -> Option<PreparedAppend> {
+fn prepare(batches: &[RecordBatch]) -> Option<Prepared> {
     let first = batches.first()?;
-    let coalesced = if batches.len() > 1 {
-        Some(arrow::compute::concat_batches(first.schema_ref(), batches).ok()?)
+    let stored = if batches.len() > 1 {
+        vec![arrow::compute::concat_batches(first.schema_ref(), batches).ok()?]
     } else {
-        None
+        batches.to_vec()
     };
-    let ipc = match &coalesced {
-        Some(coalesced) => super::table::serialize_batches_to_ipc(std::slice::from_ref(coalesced)),
-        None => super::table::serialize_batches_to_ipc(batches),
-    }
-    .ok()?;
-    if !crate::inline_payload::worth_compressing(ipc.len()) {
+    let (ipc, lead_end, middle_end) = encode(&stored).ok()?;
+    if !inline_payload::worth_compressing(ipc.len()) {
         return None;
     }
     let ipc_len = ipc.len();
-    Some(PreparedAppend {
-        coalesced,
+    let joinable = !first
+        .schema_ref()
+        .flattened_fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Dictionary(..)));
+    let parted = joinable
+        .then(|| {
+            inline_payload::compress_parts(
+                &ipc[..lead_end],
+                &ipc[lead_end..middle_end],
+                &ipc[middle_end..],
+            )
+        })
+        .flatten();
+    let payload = match parted {
+        Some(parted) => Payload::Parted(parted),
+        None => Payload::Whole(inline_payload::compress(ipc)),
+    };
+    Some(Prepared {
+        batches: stored,
         ipc_len,
-        payload: crate::inline_payload::compress(ipc),
+        payload,
     })
 }
 
-/// The payload prepared for exactly `batches`, when [`begin`] registered them:
-/// taken when its job has finished, awaited when the job is running, and `None`
-/// when the job has not started (the write then does the work itself, and the
-/// job skips it) or nothing was registered.
-pub(crate) async fn take(batches: &[RecordBatch]) -> Option<PreparedAppend> {
-    let slot = {
-        let mut pending = PENDING.lock();
-        pending
-            .iter()
-            .position(|entry| same_batches(&entry.inputs, batches))
-            .and_then(|index| pending.remove(index))
-            .map(|entry| entry.slot)
+/// `batches` as the IPC stream the write stores (`serialize_batches_to_ipc`),
+/// with where its schema message ends and where its end-of-stream marker
+/// starts.
+fn encode(batches: &[RecordBatch]) -> Result<(Vec<u8>, usize, usize), ArrowError> {
+    let mut ipc = Vec::new();
+    let Some(first) = batches.first() else {
+        return Ok((ipc, 0, 0));
     };
-    match slot {
-        None => {
-            count(&MISSED);
-            None
+    let (lead_end, middle_end) = {
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut ipc, first.schema_ref())?;
+        let lead_end = writer.get_ref().len();
+        for batch in batches {
+            writer.write(batch)?;
         }
-        Some(slot) => loop {
-            let notified = slot.done.notified();
-            {
-                let mut state = slot.state.lock();
-                match std::mem::replace(&mut *state, SlotState::Claimed) {
-                    SlotState::Pending | SlotState::Claimed => {
-                        count(&CLAIMED);
-                        break None;
-                    }
-                    SlotState::Done(prepared) => {
-                        count(if prepared.is_some() { &TAKEN } else { &CLAIMED });
-                        break prepared;
-                    }
-                    SlotState::Running => *state = SlotState::Running,
+        let middle_end = writer.get_ref().len();
+        writer.finish()?;
+        (lead_end, middle_end)
+    };
+    Ok((ipc, lead_end, middle_end))
+}
+
+/// The payload prepared for exactly `batches`: one registered append's, or
+/// several registered appends' joined when `batches` are theirs in a row. Taken
+/// when every job has finished and awaited while one is running; `None` when a
+/// job has not started (the write then does the work itself, and the job skips
+/// it), a job made nothing, the appends' payloads cannot be joined, or nothing
+/// covers `batches`.
+pub(crate) async fn take(batches: &[RecordBatch]) -> Option<PreparedAppend> {
+    let slots = claim_cover(batches);
+    if slots.is_empty() {
+        count(&MISSED);
+        return None;
+    }
+    let mut finished = Vec::with_capacity(slots.len());
+    for (index, slot) in slots.iter().enumerate() {
+        if let Some(prepared) = finish(slot).await {
+            finished.push(prepared);
+        } else {
+            // The write does the work itself; the jobs not yet started skip it.
+            for rest in &slots[index + 1..] {
+                let mut state = rest.state.lock();
+                if matches!(*state, SlotState::Pending) {
+                    *state = SlotState::Claimed;
                 }
             }
-            notified.await;
-        },
+            count(&CLAIMED);
+            return None;
+        }
     }
+    if finished.len() == 1 {
+        let prepared = finished.pop()?;
+        count(&TAKEN);
+        return Some(PreparedAppend {
+            batches: prepared.batches,
+            ipc_len: prepared.ipc_len,
+            payload: prepared.payload.into_payload(),
+        });
+    }
+    let joined = join(finished);
+    count(if joined.is_some() { &JOINED } else { &CLAIMED });
+    joined
+}
+
+/// The slots of registered appends whose batches, in order, are `batches`,
+/// removed from the registry in that order; none (and nothing removed) when
+/// they do not cover `batches` from end to end.
+fn claim_cover(batches: &[RecordBatch]) -> Vec<Arc<Slot>> {
+    let mut pending = PENDING.lock();
+    let mut cover: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while at < batches.len() {
+        let rest = &batches[at..];
+        let Some(index) = (0..pending.len()).find(|&index| {
+            let inputs = &pending[index].inputs;
+            !inputs.is_empty()
+                && inputs.len() <= rest.len()
+                && !cover.contains(&index)
+                && same_batches(inputs, &rest[..inputs.len()])
+        }) else {
+            return Vec::new();
+        };
+        at += pending[index].inputs.len();
+        cover.push(index);
+    }
+    // Remove from the highest index down, so the lower ones stay where they
+    // are, and hand the slots back in the write's order.
+    let mut removal: Vec<(usize, usize)> = cover
+        .iter()
+        .enumerate()
+        .map(|(position, &index)| (index, position))
+        .collect();
+    removal.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut slots: Vec<Option<Arc<Slot>>> = (0..cover.len()).map(|_| None).collect();
+    for (index, position) in removal {
+        slots[position] = pending.remove(index).map(|entry| entry.slot);
+    }
+    slots
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// The job's result: taken when it has finished, awaited while it runs, and
+/// `None` (the work claimed for the write) when it has not started.
+async fn finish(slot: &Slot) -> Option<Prepared> {
+    loop {
+        let notified = slot.done.notified();
+        {
+            let mut state = slot.state.lock();
+            match std::mem::replace(&mut *state, SlotState::Claimed) {
+                SlotState::Pending | SlotState::Claimed => return None,
+                SlotState::Done(prepared) => return prepared,
+                SlotState::Running => *state = SlotState::Running,
+            }
+        }
+        notified.await;
+    }
+}
+
+/// Several appends' payloads joined, in order, into the payload of one stream
+/// holding all of their record batches; `None` when one of them cannot be
+/// joined.
+fn join(appends: Vec<Prepared>) -> Option<PreparedAppend> {
+    let parts = appends
+        .iter()
+        .map(|append| match &append.payload {
+            Payload::Parted(parted) => Some(parted),
+            Payload::Whole(_) => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (payload, ipc_len) = inline_payload::splice(&parts)?;
+    let batches = appends
+        .into_iter()
+        .flat_map(|append| append.batches)
+        .collect();
+    Some(PreparedAppend {
+        batches,
+        ipc_len,
+        payload,
+    })
 }
 
 fn count(counter: &AtomicU64) {
@@ -225,9 +385,10 @@ fn count(counter: &AtomicU64) {
         tracing::debug!(
             target: "cayenne::prepared_append",
             taken = TAKEN.load(Ordering::Relaxed),
+            joined = JOINED.load(Ordering::Relaxed),
             claimed = CLAIMED.load(Ordering::Relaxed),
             missed = MISSED.load(Ordering::Relaxed),
-            "prepared inline appends taken, claimed by the write, and missed"
+            "prepared inline appends taken, joined from several appends, claimed by the write, and missed"
         );
     }
 }
@@ -248,57 +409,4 @@ fn same_batches(a: &[RecordBatch], b: &[RecordBatch]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow::array::{Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-
-    /// A batch large enough to be compressed, over buffers of its own.
-    fn batch(rows: i64, seed: i64) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Utf8, false),
-        ]));
-        let keys = Int64Array::from_iter_values((0..rows).map(|i| i + seed));
-        let values = StringArray::from_iter_values(
-            (0..rows).map(|i| format!("record {i} of seed {seed}, with text to compress")),
-        );
-        RecordBatch::try_new(schema, vec![Arc::new(keys), Arc::new(values)])
-            .expect("the test batch matches its schema")
-    }
-
-    #[tokio::test]
-    async fn a_finished_job_hands_the_write_the_payload_the_write_would_make() {
-        let batches = vec![batch(20_000, 1), batch(5_000, 2)];
-        begin(&batches).run();
-        let prepared = take(&batches)
-            .await
-            .expect("a finished job's payload is taken");
-        let coalesced = arrow::compute::concat_batches(batches[0].schema_ref(), &batches)
-            .expect("the test batches concatenate");
-        let ipc = super::super::table::serialize_batches_to_ipc(std::slice::from_ref(&coalesced))
-            .expect("the test batch encodes");
-        assert!(crate::inline_payload::worth_compressing(ipc.len()));
-        assert_eq!(prepared.ipc_len, ipc.len());
-        assert_eq!(prepared.coalesced.as_ref(), Some(&coalesced));
-        assert_eq!(prepared.payload, crate::inline_payload::compress(ipc));
-    }
-
-    #[tokio::test]
-    async fn the_write_claims_a_job_that_has_not_started_and_the_job_then_does_nothing() {
-        let batches = vec![batch(20_000, 3)];
-        let job = begin(&batches);
-        let slot = Arc::clone(&job.slot);
-        assert!(take(&batches).await.is_none());
-        job.run();
-        assert!(matches!(*slot.state.lock(), SlotState::Claimed));
-    }
-
-    #[tokio::test]
-    async fn equal_batches_over_other_buffers_find_nothing() {
-        let batches = vec![batch(20_000, 4)];
-        begin(&batches).run();
-        assert!(take(&[batch(20_000, 4)]).await.is_none());
-        assert!(take(&batches).await.is_some());
-    }
-}
+mod tests;

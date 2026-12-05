@@ -37143,12 +37143,13 @@ impl CayenneTableProvider {
         // once per ROW instead of once per write. The coalesced copy outlives the
         // awaits below only when the cache may take it.
         // An append prepared while it queued for this serialized write
-        // (`prepared_append`) brings its concatenation, stream length and
-        // payload, made from exactly these batches.
+        // (`prepared_append`), or several appends this write joins, bring the
+        // batches the entry decodes to, its stream length and its payload, made
+        // from exactly these batches.
         let prepared = super::prepared_append::take(batches).await;
-        let (coalesced, ipc_len, ipc_bytes) = if let Some(prepared) = prepared {
+        let (stored, ipc_len, ipc_bytes) = if let Some(prepared) = prepared {
             (
-                prepared.coalesced,
+                prepared.batches,
                 prepared.ipc_len,
                 PayloadState::Ready(prepared.payload),
             )
@@ -37166,15 +37167,16 @@ impl CayenneTableProvider {
                 None => serialize_batches_to_ipc(batches),
             }
             .map_err(|e| Error::Arrow { source: e })?;
-            (coalesced, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
+            let stored = match coalesced {
+                Some(coalesced) => vec![coalesced],
+                None => batches.to_vec(),
+            };
+            (stored, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
         };
         if ipc_len > inline_max_bytes {
             return Ok(None);
         }
-        let stored_batches = may_extend_cache.then(|| match coalesced {
-            Some(coalesced) => vec![coalesced],
-            None => batches.to_vec(),
-        });
+        let stored_batches = may_extend_cache.then_some(stored);
 
         // --- Past this point, inlining WILL proceed (all size checks passed). ---
 
