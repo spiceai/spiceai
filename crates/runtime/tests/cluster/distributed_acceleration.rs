@@ -455,6 +455,106 @@ async fn query_fails_when_a_partition_has_no_ready_executor() -> Result<(), anyh
         .await
 }
 
+/// An acceleration without `partition_by` gets no partition acks: each executor loads all
+/// of it, and a query reads it from one executor. The scheduler must still report it ready,
+/// or `/v1/ready` never answers ready on a cluster with such a dataset.
+#[tokio::test(flavor = "multi_thread")]
+async fn unpartitioned_acceleration_reaches_ready_on_the_scheduler() -> Result<(), anyhow::Error> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("runtime=info,warn"))
+        .with_ansi(true)
+        .try_init();
+
+    let csv_tempdir = tempfile::tempdir().expect("csv tempdir");
+    let csv_path = csv_tempdir.path().join("test_data.csv");
+    tokio::fs::write(&csv_path, TEST_DATA_CSV)
+        .await
+        .expect("write test data");
+    let state_tempdir = tempfile::tempdir().expect("state tempdir");
+
+    test_request_context()
+        .scope(async {
+            configure_test_datafusion();
+
+            let mut dataset = Dataset::new(format!("file://{}", csv_path.display()), "test_data");
+            dataset.acceleration = Some(Acceleration {
+                enabled: true,
+                ..Acceleration::default()
+            });
+            let app = AppBuilder::new("unpartitioned_ready")
+                .with_dataset(dataset)
+                .with_runtime(SpicepodRuntime {
+                    scheduler: Some(SchedulerConfig {
+                        state_location: Some(format!(
+                            "file://{}",
+                            state_tempdir.path().display()
+                        )),
+                        params: None,
+                        partition_assignment_interval: "1s".to_string(),
+                        max_partition_assignments_per_interval:
+                            spicepod::component::runtime::default_max_partition_assignments_per_interval(),
+                        max_partitions_per_executor: 10,
+                        partition_discovery_timeout:
+                            spicepod::component::runtime::default_partition_discovery_timeout(),
+                    }),
+                    ..SpicepodRuntime::default()
+                })
+                .build();
+
+            let harness = ClusterHarness::builder()
+                .scheduler(app)
+                .executors(1)
+                .start()
+                .await?;
+            harness.wait_for_executors(Duration::from_secs(15)).await?;
+
+            let status = harness.scheduler.status();
+            let start = std::time::Instant::now();
+            while !status.is_ready() {
+                if start.elapsed() > Duration::from_mins(1) {
+                    let statuses = status.get_dataset_statuses();
+                    harness.shutdown().await;
+                    anyhow::bail!(
+                        "the scheduler never became ready with an unpartitioned acceleration; dataset statuses: {statuses:?}"
+                    );
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+
+            // Ready on the scheduler means the executors serve the table: poll until
+            // the executor has loaded it, then expect every row.
+            let start = std::time::Instant::now();
+            let row_count = loop {
+                let result = harness
+                    .query("SELECT COUNT(*) AS cnt FROM test_data")
+                    .await
+                    .and_then(|batches| {
+                        let column = batches
+                            .first()
+                            .ok_or_else(|| anyhow::anyhow!("no batches"))?
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int64Array>()
+                            .ok_or_else(|| anyhow::anyhow!("count is not Int64"))?
+                            .value(0);
+                        Ok(column)
+                    });
+                match result {
+                    Ok(10) => break 10,
+                    other if start.elapsed() > Duration::from_mins(1) => {
+                        harness.shutdown().await;
+                        anyhow::bail!("expected 10 rows from the executor, got {other:?}");
+                    }
+                    _ => sleep(Duration::from_millis(200)).await,
+                }
+            };
+            harness.shutdown().await;
+            assert_eq!(row_count, 10);
+            Ok(())
+        })
+        .await
+}
+
 /// Test that user predicates are pushed down into the `FlightSqlExec` queries sent to
 /// executors, rather than being applied as a post-fetch filter on the scheduler.
 ///

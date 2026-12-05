@@ -87,12 +87,13 @@ pub async fn initialize_partition_metadata(
 /// Names of enabled accelerated datasets and views that have no `partition_by` keys.
 ///
 /// Only accelerations with `partition_by` are partition-sharded across executors
-/// (see [`accelerated_tables`]). An enabled acceleration without it is local to the
-/// scheduler: it is served over `/v1/sql` and Flight SQL and is rejected by the
-/// async queries API. A disabled acceleration is not an acceleration at all.
-/// Neither is an error, so scheduler startup does not gate on them.
+/// (see [`accelerated_tables`]). Each executor loads an enabled acceleration
+/// without it whole, and the scheduler, which loads none of it, reads it from one
+/// executor for each query over `/v1/sql` and Flight SQL; the async queries API
+/// rejects it. A disabled acceleration is not an acceleration at all. Neither is
+/// an error, so scheduler startup does not gate on them.
 #[must_use]
-pub fn locally_accelerated_components(app: &App) -> Vec<String> {
+pub fn unpartitioned_accelerated_components(app: &App) -> Vec<String> {
     let datasets = app
         .datasets
         .iter()
@@ -246,7 +247,7 @@ mod tests {
             .with_dataset(dataset("orders", Some(unpartitioned(true))))
             .with_dataset(dataset("orders_fed", None))
             .build();
-        assert_eq!(locally_accelerated_components(&app), vec!["orders"]);
+        assert_eq!(unpartitioned_accelerated_components(&app), vec!["orders"]);
         assert!(accelerated_tables(&Arc::new(app)).is_empty());
     }
 
@@ -255,7 +256,7 @@ mod tests {
         let app = AppBuilder::new("t")
             .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(true)))
             .build();
-        assert_eq!(locally_accelerated_components(&app), vec!["v"]);
+        assert_eq!(unpartitioned_accelerated_components(&app), vec!["v"]);
     }
 
     #[test]
@@ -264,7 +265,10 @@ mod tests {
             .with_dataset(dataset("orders", Some(unpartitioned(false))))
             .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(false)))
             .build();
-        assert_eq!(locally_accelerated_components(&app), Vec::<&str>::new());
+        assert_eq!(
+            unpartitioned_accelerated_components(&app),
+            Vec::<&str>::new()
+        );
         assert!(accelerated_tables(&Arc::new(app)).is_empty());
     }
 
@@ -282,7 +286,7 @@ mod tests {
                 )
                 .build(),
         );
-        let mut local = locally_accelerated_components(&app);
+        let mut local = unpartitioned_accelerated_components(&app);
         local.sort();
         assert_eq!(local, vec!["local", "local_view"]);
         let mut names: Vec<String> = accelerated_tables(&app)

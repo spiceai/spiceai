@@ -1547,11 +1547,13 @@ impl Builder {
             // Accelerated tables aren't loaded locally on the scheduler —
             // executors do. Don't start a refresh task, and leave the
             // dataset status as `Refreshing` (set by the caller before
-            // this point). The scheduler flips the dataset to `Ready`
-            // only after executors confirm via `PartitionsLoaded` acks
-            // that every assigned partition is loaded; see
-            // `runtime_cluster::PartitionLoadTracker` and the
-            // `PartitionsLoaded` handler in `cluster::service`.
+            // this point). For a partitioned acceleration the scheduler
+            // flips the dataset to `Ready` only after executors confirm via
+            // `PartitionsLoaded` acks that every assigned partition is
+            // loaded; see `runtime_cluster::PartitionLoadTracker` and the
+            // `PartitionsLoaded` handler in `cluster::service`. An
+            // unpartitioned acceleration gets no acks: each executor loads
+            // all of it, and the scheduler marks it `Ready` on registration.
             // Previously this branch flipped the dataset to `Ready`
             // immediately, which made `/v1/ready` claim the cluster was
             // queryable before any data had been loaded on executors.
