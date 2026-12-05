@@ -228,10 +228,26 @@ exit 0
 STUB
 chmod +x "$W/bin/amber-cli" "$W/bin/gh"
 # What the runner would provision, stubbed, so no runner touches the network.
-printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\nexit 0\n' >"$W/bin/cargo"
+# `cargo metadata` goes to the real cargo, when there is one: the runner's
+# target/ upkeep resolves the stub workspace's features with it.
+printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && [ -n "%s" ] && exec "%s" "$@"\nexit 0\n' \
+  "$(command -v cargo || true)" "$(command -v cargo || true)" >"$W/bin/cargo"
 printf '#!/bin/sh\necho "\tlibodbc.so (libc6,x86-64) => /usr/lib/libodbc.so"\n' >"$W/bin/ldconfig"
 printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
-chmod +x "$W/bin/cargo" "$W/bin/ldconfig" "$W/bin/getent"
+# The box's disk: 256 GiB, STUB_FREE_GIB (default 200) of it free, so the
+# runner's free-space floor sees a known disk rather than this machine's.
+cat >"$W/bin/df" <<'STUB'
+#!/bin/sh
+f=${STUB_FREE_GIB:-200}
+case "$*" in
+  *-h*) printf 'Filesystem Size Used Avail Use%% Mounted on\nstub 256G %sG %sG 1%% /\n' "$((256 - f))" "$f" ;;
+  *) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nstub 268435456 %s %s 1%% /\n' "$(((256 - f) * 1048576))" "$((f * 1048576))" ;;
+esac
+STUB
+chmod +x "$W/bin/cargo" "$W/bin/ldconfig" "$W/bin/getent" "$W/bin/df"
+# rustup's proxies find their toolchains through HOME, which the suite replaces.
+[ -n "${RUSTUP_HOME:-}" ] || [ ! -d "$HOME/.rustup" ] || export RUSTUP_HOME="$HOME/.rustup"
+[ -n "${CARGO_HOME:-}" ] || [ ! -d "$HOME/.cargo" ] || export CARGO_HOME="$HOME/.cargo"
 : >"$W/key"
 
 export STUB_W="$W" PATH="$W/bin:$PATH" HOME="$W/home"
@@ -253,6 +269,12 @@ git clone -q "$url" "$W/repo" 2>/dev/null
 mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest"
 cp "$subject" "$signoff" "$W/repo/scripts/"
 echo 'curl -LsSf https://get.nexte.st/0.9.89/linux | tar zxf -' >"$W/repo/.github/actions/setup-nextest/action.yml"
+# A one-crate workspace, so the runner's target/ upkeep reads real cargo
+# profiles, a lockfile and resolved features, as in the repository.
+mkdir -p "$W/repo/src"; : >"$W/repo/src/lib.rs"
+printf '[package]\nname = "stub"\nversion = "0.1.0"\nedition = "2021"\n\n[profile.lint]\ninherits = "dev"\n' >"$W/repo/Cargo.toml"
+printf 'version = 4\n\n[[package]]\nname = "stub"\nversion = "0.1.0"\n' >"$W/repo/Cargo.lock"
+printf 'print-rust-gate-features:\n\t@echo\n' >"$W/repo/Makefile"
 (cd "$W/repo" && git checkout -q -b trunk && git add -A && git commit -q -m base \
   && git push -q origin trunk && git checkout -q -b feature && git push -q origin feature)
 sha=$(git -C "$W/repo" rev-parse HEAD)
@@ -450,6 +472,14 @@ else
     "rc=$rc; $(tail -1 "$W/box/.spiceai-signoff/runs/R8/log" 2>&1)"
   check "…saying what it needs" "$(holds grep -q "a full sign-off needs 999999 GiB" "$W/box/.spiceai-signoff/runs/R8/log")" \
     "$(cat "$W/box/.spiceai-signoff/runs/R8/log" 2>&1)"
+
+  # The free-space floor: with no target/ to clear, a cold build needs 85 GiB.
+  rm -rf "$W/box/spiceai-signoff/target"
+  STUB_FREE_GIB=40 runner R11 "$s"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R11/verdict" ] \
+    && grep -q "only 40 GiB free on the box with target/ cleared, and a cold sign-off needs 85 GiB" "$W/box/.spiceai-signoff/runs/R11/log"; then ok=0; else ok=1; fi
+  check "a disk without room for a cold build is refused before the checks, with no verdict" "$ok" \
+    "rc=$rc; $(tail -2 "$W/box/.spiceai-signoff/runs/R11/log" 2>&1)"
 
   mkdir -p "$W/box/.spiceai-signoff/runs/R5"; runner R5 "$s"; rc=$?
   check "an existing run directory is refused" "$(( rc == 0 ))" "rc=$rc"
@@ -683,11 +713,18 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
     printf '#!/bin/sh\n[ "$1" = -un ] && { echo %s; exit 0; }\nexec /usr/bin/id "$@"\n' "$u" >"$W/$u/id"; chmod +x "$W/$u/id"
   done
   pool_setup box_a; hold box_a
-  got1=$(PATH="$W/alice:$PATH" SIGNOFF_AMBER_BOXES=2 launch m1)
+  # Alice's run is slow to start, so her reservation is still up when Bob comes.
+  got1=$(PATH="$W/alice:$PATH" SIGNOFF_AMBER_BOXES=2 STUB_DETACH_DELAY=4 launch m1)
+  by1=$(cat "$W/boxes/$got1/.spiceai-signoff/reserved/by" 2>/dev/null)
   sed -i "/^$got1\$/d" "$W/boxes.list"   # bob listed the pool before alice's box appeared
   got2=$(PATH="$W/bob:$PATH" SIGNOFF_AMBER_BOXES=2 launch m2)
+  by2=$(cat "$W/boxes/$got1/.spiceai-signoff/reserved/by" 2>/dev/null)
   check "two machines adding the same box to the pool get one box" \
     "$(holds [ -n "$got1" -a "$got2" = "$got1" ])" "alice $got1, bob $got2; keys: $(tr '\n' ' ' <"$W/keys")"
+  check "…and the second leaves the first's reservation in place" \
+    "$(holds [ -n "$by1" -a "$by2" = "$by1" ])" "after alice: '$by1', after bob: '$by2'"
+  check "…and says it is queueing on the box" "$(holds grep -q "box $got1 is already reserved.*queueing on it" "$W/launch.out")" "$(cat "$W/launch.out")"
+  sleep 5
   release
 
   # SIGNOFF_AMBER_BOXES=1 with three boxes: runs use the oldest box only.

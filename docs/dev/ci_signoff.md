@@ -539,8 +539,9 @@ make signoff-amber                      # the pushed HEAD; follows the run, then
 scripts/signoff-amber --detach          # start it and return
 scripts/signoff-amber --targeted        # also run the targeted pre-lint and unit tests
 scripts/signoff-amber attach [ID]       # follow this worktree's last run (or ID), then attest
-scripts/signoff-amber status            # the boxes, who holds each lease, the last run
+scripts/signoff-amber status            # the boxes, their free disk, who holds each lease, the last run
 scripts/signoff-amber stop [ID]         # stop this worktree's last run (or ID); posts nothing
+scripts/signoff-amber clear BOX         # delete an idle box's target/ (its next run builds from cold)
 ```
 
 It needs `gh` (logged in), `jq`, and `amber-cli` with your Amber key
@@ -558,10 +559,16 @@ How it works:
    (`SIGNOFF_AMBER_TEMPLATE` overrides). The folder-level `amber` command makes a
    box per directory and copies the folder up, so the script never uses it.
    Every worktree, and every machine on the same Amber account, shares the pool.
-   - **Which box a branch uses.** Each branch ranks the pool's boxes by a hash of
-     the branch and the box (rendezvous hashing). It runs in the first box whose
-     lease is free, so a branch keeps going back to the same box, where its
-     build is warm, and different branches spread over the boxes.
+   - **Which box a run uses.** The warmest free box for the commit: each box
+     records the commit its `target/` was last built for (or is being built
+     for, while a run holds its lease), and the launcher counts the workspace
+     packages a build of the new commit would rebuild there: those whose files
+     changed, those whose dependencies moved in `Cargo.lock`, and every
+     workspace package depending on one (all of them when the root manifest,
+     toolchain or cargo config changed). Fewest wins. What a box last built
+     decides it, not which branch ran there, since a workspace package rebuilds
+     in place. Boxes with no record, and ties, go in an order hashed from the
+     branch and the box (rendezvous hashing).
    - **When every box is busy,** the pool adds a box if it may grow, or the run
      waits for the branch's first box. The new box is a fork of the pool's
      oldest box: Amber copies its disk in seconds, so the new box starts with a
@@ -588,11 +595,31 @@ How it works:
    in the changed crates sooner. They cost a second build of those crates under
    their own feature set, which in a shared box also costs disk. `--targeted`
    turns them back on.
-3. **One warm checkout per box.** Every run checks out the pushed SHA in
-   `~/spiceai-signoff` in its box and keeps `target/` between runs. Switching
-   between branches adds no disk, since rebuilt crates replace their old
-   outputs. It does cost rebuild time when the branches differ in a large crate
-   such as `runtime`.
+3. **One warm checkout per box, kept within its disk.** Every run checks out
+   the pushed SHA in `~/spiceai-signoff` in its box and keeps `target/` between
+   runs. A workspace crate rebuilds in place, but a change to `Cargo.lock` or
+   to the resolved features gives the affected crates new build outputs beside
+   the old ones (a DataFusion fork-pin move re-keys about 58 GiB), so without
+   upkeep one gate's 72 GiB `target/` fills the disk within a few runs. The
+   run keeps it bounded:
+   - **Before the build,** it deletes the build outputs this build cannot
+     reuse: those of packages whose `Cargo.lock` entry or features changed since
+     the last build, and everything built on them, found by walking cargo's
+     own fingerprint graph (so build scripts and dev-dependencies are followed
+     exactly).
+   - **A free-space floor.** If the disk still lacks the room the build needs
+     (20 GiB plus what eviction freed, or 85 GiB from cold), it clears
+     `target/`; if even that is not enough, it refuses with no verdict. A
+     change to the toolchain or the build profile clears `target/` too.
+   - **After a passing run,** it deletes the build outputs that run never read
+     (it resets their access times before the build), as long as at least half
+     of them were read, which rules out a build that skipped most of the work.
+   - **A disk that filled mid-run** (under 2 GiB free at a sample taken every
+     2 s, or under 5 GiB when `verify` blamed the disk) gives no verdict, so
+     nothing is posted: it is the box's failure, not the branch's.
+
+   `status` shows each box's free disk, and `clear BOX` deletes an idle box's
+   `target/` by hand.
 4. **A lease per box.** A run takes an exclusive `flock` in its box before it touches the
    checkout. The checks hold it too, so it stays held for as long as anything
    that can touch the checkout is alive, even if the run's own shell dies. A run

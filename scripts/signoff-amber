@@ -416,20 +416,28 @@ create_pool_box() {
     info "Adding sign-off box ${name}, a copy of ${source} (its build stays warm)…"
     answer=$(amber_json box fork "$source" --name "$name" --label "$BOX_LABEL" --idempotency-key "${key}-fork") || true
     if id=$(new_box_id "$name" "$listing" "$answer"); then
-      # In the copy: drop the source's reservation, if it had one (it would
-      # keep the new box looking busy until it lapsed). And when the source's
-      # run did not mark its build (a runner from before building-since), mark
-      # it from the lease holder's start, so the copy's first run still drops
-      # what that build left; a holder from an earlier, finished run only makes
-      # it rebuild more. Best effort: a run in a copy that missed this is no
-      # worse off than one killed mid-build.
-      amber_json box exec "$id" --timeout 120 -- bash -c '
+      # In the copy, once per box (a launch racing this one gets the same
+      # box back from the idempotency key, and must not drop the reservation
+      # the first launch has taken since): drop the source's reservation, if
+      # it had one (it would keep the new box looking busy until it lapsed).
+      # And when the source's run did not mark its build (a runner from
+      # before building-since), mark it from the lease holder's start, so the
+      # copy's first run still drops what that build left; a holder from an
+      # earlier, finished run only makes it rebuild more. The marker names
+      # the box, so a copy of this box is prepared in turn.
+      answer=$(amber_json box exec "$id" --timeout 120 -- bash -c '
         s="$HOME/.spiceai-signoff"
+        mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
+        [ ! -e "$s/prepared-$1" ] || exit 0
         rm -rf "$s/reserved"
         if [ ! -e "$s/building-since" ] && [ -f "$s/lease.holder" ]; then
           since=$(sed -n "s/.* since \([0-9TZ:-]*\)$/\1/p" "$s/lease.holder")
           [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since"
-        fi' >/dev/null 2>&1 || true
+        fi
+        touch "$s/prepared-$1"' _ "$id" 2>&1) || true
+      if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" || "$(jq -r '.data.exit_code' <<<"$answer" 2>/dev/null)" != "0" ]]; then
+        info "warning: could not prepare sign-off box ${id} after copying it ($(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null || echo "$answer")), so it may look busy for up to 2 minutes, and a build its source left unfinished under an old runner may be reused as is"
+      fi
       echo "$id"
       return 0
     fi
@@ -469,6 +477,19 @@ new_box_id() {
   echo "$id"
 }
 
+# Reserve the box create_pool_box just returned for launch ID, and print it.
+# A launch racing this one may have been handed the same box (Amber's
+# idempotency key) and reserved it first; then this launch queues on it, as it
+# would on any busy box, and says so.
+claim_new_box() {
+  case "$(box_lease "$1" "$2")" in
+    free) ;;
+    busy) info "Sign-off box ${1} is already reserved (by a launch that added it a moment ago, or by the box it was copied from); queueing on it." ;;
+    *) info "Queueing on new sign-off box ${1}, which did not answer just now." ;;
+  esac
+  echo "$1"
+}
+
 # The box to run launch ID of this branch's commit SHA in. SIGNOFF_AMBER_BOX
 # pins one. Otherwise, the free box warmest for SHA (order_boxes); if every box
 # answers busy, a new box while the pool may grow; else queue on the busy box
@@ -493,8 +514,7 @@ choose_box() {
   if (( ${#pool[@]} == 0 )); then
     rc=0; box=$(create_pool_box "$listing") || rc=$?
     (( rc == 0 )) || fail "could not create the sign-off box — reuse one you have with SIGNOFF_AMBER_BOX=<id> (list them with: ${AMBER_CLI} box ls)"
-    box_lease "$box" "$id" >/dev/null
-    echo "$box"
+    claim_new_box "$box" "$id"
     return
   fi
   ordered=$(order_boxes "$branch" "$sha" "${pool[@]}")
@@ -519,8 +539,7 @@ choose_box() {
     rc=0; box=$(create_pool_box "$listing") || rc=$?
     (( rc != 2 )) || exit 1
     if (( rc == 0 )); then
-      box_lease "$box" "$id" >/dev/null
-      echo "$box"
+      claim_new_box "$box" "$id"
       return
     fi
     # create_pool_box said why (the account's limit, or no room on the server).
