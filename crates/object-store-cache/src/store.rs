@@ -97,9 +97,10 @@ limitations under the License.
 //! admits none of them. `get_ranges` reads its ranges a few at a time, and
 //! sends the call to the store when they are of different versions.
 
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -168,14 +169,26 @@ pub(crate) struct Known {
 /// for at most [`MAX_SIZES`] objects, least recently used dropped first.
 #[derive(Debug)]
 pub(crate) struct Sizes {
-    noted: HashMap<Path, Known>,
+    /// In path order, so a reconcile of one prefix visits only its paths.
+    noted: BTreeMap<NotedPath, Known>,
     others: Lru<Path, Known>,
+}
+
+/// A noted path, looked up by its string: [`Path`] orders by its string, so
+/// borrowing it as `str` keeps the map's order and allows string ranges.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NotedPath(Path);
+
+impl Borrow<str> for NotedPath {
+    fn borrow(&self) -> &str {
+        self.0.as_ref()
+    }
 }
 
 impl Default for Sizes {
     fn default() -> Self {
         Self {
-            noted: HashMap::new(),
+            noted: BTreeMap::new(),
             others: Lru::new(MAX_SIZES),
         }
     }
@@ -183,7 +196,7 @@ impl Default for Sizes {
 
 impl Sizes {
     fn get(&mut self, location: &Path) -> Option<Known> {
-        match self.noted.get(location) {
+        match self.noted.get(location.as_ref()) {
             Some(known) => Some(known.clone()),
             None => self.others.get(location).cloned(),
         }
@@ -205,7 +218,7 @@ impl Sizes {
         let Some(location) = location else {
             return;
         };
-        match self.noted.get_mut(&location) {
+        match self.noted.get_mut(location.as_ref()) {
             Some(noted) => *noted = known,
             None => self.others.insert(location, known),
         }
@@ -217,7 +230,7 @@ impl Sizes {
             size,
             meta: meta.filter(|m| m.size == size).cloned(),
         };
-        if let Some(noted) = self.noted.get_mut(location) {
+        if let Some(noted) = self.noted.get_mut(location.as_ref()) {
             *noted = known(noted.meta.as_ref());
         } else {
             let next = known(self.others.peek(location).and_then(|k| k.meta.as_ref()));
@@ -230,21 +243,49 @@ impl Sizes {
     pub(crate) fn note(&mut self, location: &Path, size: u64) {
         let meta = self
             .noted
-            .get(location)
+            .get(location.as_ref())
             .or_else(|| self.others.peek(location))
             .and_then(|k| k.meta.clone().filter(|m| m.size == size));
         self.others.remove(location);
-        self.noted.insert(location.clone(), Known { size, meta });
+        self.noted
+            .insert(NotedPath(location.clone()), Known { size, meta });
     }
 
     /// Drops noted sizes under `prefix` for which `keep` returns false.
-    pub(crate) fn retain_noted(&mut self, prefix: &Path, keep: impl Fn(&Path) -> bool) {
-        self.noted
-            .retain(|path, _| !path.prefix_matches(prefix) || keep(path));
+    /// Visits only the entries under `prefix`, and returns how many.
+    pub(crate) fn retain_noted(&mut self, prefix: &Path, keep: impl Fn(&Path) -> bool) -> usize {
+        let mut visited = 0;
+        let mut gone = Vec::new();
+        let mut visit = |key: &NotedPath| {
+            visited += 1;
+            if !keep(&key.0) {
+                gone.push(key.clone());
+            }
+        };
+        if prefix.is_root() {
+            self.noted.keys().for_each(&mut visit);
+        } else {
+            // Paths under `prefix` sort as `prefix` itself, then `prefix/...`,
+            // which ends before `prefix0` ('0' follows '/').
+            let p = prefix.as_ref();
+            let (lower, upper) = (format!("{p}/"), format!("{p}0"));
+            self.noted
+                .get_key_value(p)
+                .into_iter()
+                .chain(self.noted.range::<str, _>((
+                    Bound::Included(lower.as_str()),
+                    Bound::Excluded(upper.as_str()),
+                )))
+                .for_each(|(key, _)| visit(key));
+        }
+        for key in gone {
+            self.noted.remove(key.0.as_ref());
+        }
+        visited
     }
 
     fn remove(&mut self, location: &Path) {
-        self.noted.remove(location);
+        self.noted.remove(location.as_ref());
         self.others.remove(location);
     }
 
@@ -1077,6 +1118,37 @@ mod tests {
 
     use super::*;
     use crate::NodeCacheConfig;
+
+    #[test]
+    fn reconciling_one_table_visits_only_its_noted_sizes() {
+        // Table names that share a string prefix ("t1", "t10") must not be
+        // visited for each other.
+        let (tables, files) = (40, 25);
+        let path = |t: usize, f: usize| Path::from(format!("tables/t{t}/f-{f}.vortex"));
+        let mut sizes = Sizes::default();
+        for t in 0..tables {
+            for f in 0..files {
+                sizes.note(&path(t, f), 100);
+            }
+        }
+        let visited = sizes.retain_noted(&Path::from("tables/t1"), |p| p == &path(1, 0));
+        assert_eq!(visited, files, "entries visited");
+        assert_eq!(sizes.size_of(&path(1, 0)), Some(100));
+        for f in 1..files {
+            assert_eq!(sizes.size_of(&path(1, f)), None, "t1 f-{f} kept");
+        }
+        for t in (0..tables).filter(|t| *t != 1) {
+            for f in 0..files {
+                assert_eq!(sizes.size_of(&path(t, f)), Some(100), "t{t} f-{f} dropped");
+            }
+        }
+        // The empty prefix reconciles the whole namespace.
+        let visited = sizes.retain_noted(&Path::from(""), |p| p.as_ref().starts_with("tables/t2/"));
+        assert_eq!(visited, (tables - 1) * files + 1, "entries visited");
+        assert_eq!(sizes.noted.len(), files);
+        assert_eq!(sizes.size_of(&path(2, 3)), Some(100));
+        assert_eq!(sizes.size_of(&path(3, 3)), None);
+    }
 
     #[tokio::test]
     async fn remembered_sizes_are_bounded() {

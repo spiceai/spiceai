@@ -479,8 +479,8 @@ retired file is kept for the full retention from then. Everything else in the
 cache under the table's dataset prefix is evicted durably; objects of other
 datasets are left alone. The crate's `evict_unreferenced` takes the
 namespace, the dataset prefix and that keep predicate, walks only the objects
-under the prefix (resident ones and those with reads in progress), and evicts
-at once whatever the predicate rejects. The cache keeps no retention clock of
+and noted sizes under the prefix (resident objects and those with reads in
+progress), and evicts at once whatever the predicate rejects. The cache keeps no retention clock of
 its own, so it never disagrees with the table's.
 
 Retirement timers are in memory. After a restart they restart from the
