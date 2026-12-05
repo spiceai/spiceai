@@ -570,7 +570,7 @@ How it works:
      in place. Boxes with no record, and ties, go in an order hashed from the
      branch and the box (rendezvous hashing).
    - **When every box is busy,** the pool adds a box if it may grow, or the run
-     waits for the branch's first box. The new box is a fork of the pool's
+     waits for the busy box warmest for the commit. The new box is a fork of the pool's
      oldest box: Amber copies its disk in seconds, so the new box starts with a
      warm build instead of building from cold (about 1¾ hours on 4 vCPU,
      against about 15 minutes warm). The source is usually mid-build, so the

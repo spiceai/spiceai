@@ -349,8 +349,11 @@ box_lease() {
     s="$HOME/.spiceai-signoff"
     mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
     if [ -e "$s/lease" ] && ! flock -n "$s/lease" true; then echo busy; exit 0; fi
-    if [ -d "$s/reserved" ] && [ -n "$(find "$s/reserved" -maxdepth 0 -mmin +2)" ]; then rm -rf "$s/reserved"; fi
-    if mkdir "$s/reserved" 2>/dev/null; then printf %s "$1" >"$s/reserved/by"; echo free; else echo busy; fi' _ "$2") || true
+    # Lapsed (its launch died before its run started), or copied from the box
+    # this one was forked from (it names that box).
+    if [ -d "$s/reserved" ] && { [ -n "$(find "$s/reserved" -maxdepth 0 -mmin +2)" ] \
+        || { [ -s "$s/reserved/box" ] && [ "$(cat "$s/reserved/box")" != "$2" ]; }; }; then rm -rf "$s/reserved"; fi
+    if mkdir "$s/reserved" 2>/dev/null; then printf %s "$1" >"$s/reserved/by"; printf %s "$2" >"$s/reserved/box"; echo free; else echo busy; fi' _ "$2" "$1") || true
   if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" == "true" && "$(jq -r '.data.exit_code' <<<"$answer")" == "0" ]]; then
     jq -r '.data.stdout' <<<"$answer"
   else
@@ -416,27 +419,20 @@ create_pool_box() {
     info "Adding sign-off box ${name}, a copy of ${source} (its build stays warm)…"
     answer=$(amber_json box fork "$source" --name "$name" --label "$BOX_LABEL" --idempotency-key "${key}-fork") || true
     if id=$(new_box_id "$name" "$listing" "$answer"); then
-      # In the copy, once per box (a launch racing this one gets the same
-      # box back from the idempotency key, and must not drop the reservation
-      # the first launch has taken since): drop the source's reservation, if
-      # it had one (it would keep the new box looking busy until it lapsed).
-      # And when the source's run did not mark its build (a runner from
-      # before building-since), mark it from the lease holder's start, so the
-      # copy's first run still drops what that build left; a holder from an
-      # earlier, finished run only makes it rebuild more. The marker names
-      # the box, so a copy of this box is prepared in turn.
+      # In the copy: when the source's run did not mark its build (a runner
+      # from before building-since), mark it from the lease holder's start, so
+      # the copy's first run still drops what that build left; a holder from
+      # an earlier, finished run only makes it rebuild more, so a launch that
+      # races this one and repeats it does no harm. A reservation copied from
+      # the source names the source, and box_lease drops it.
       answer=$(amber_json box exec "$id" --timeout 120 -- bash -c '
         s="$HOME/.spiceai-signoff"
-        mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
-        [ ! -e "$s/prepared-$1" ] || exit 0
-        rm -rf "$s/reserved"
         if [ ! -e "$s/building-since" ] && [ -f "$s/lease.holder" ]; then
           since=$(sed -n "s/.* since \([0-9TZ:-]*\)$/\1/p" "$s/lease.holder")
           [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since"
-        fi
-        touch "$s/prepared-$1"' _ "$id" 2>&1) || true
+        fi' 2>/dev/null) || true
       if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" || "$(jq -r '.data.exit_code' <<<"$answer" 2>/dev/null)" != "0" ]]; then
-        info "warning: could not prepare sign-off box ${id} after copying it ($(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null || echo "$answer")), so it may look busy for up to 2 minutes, and a build its source left unfinished under an old runner may be reused as is"
+        info "warning: could not prepare sign-off box ${id} after copying it ($(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null || echo "$answer")), so if the box it was copied from was building under an old runner, the copy's first run reuses that unfinished build as is"
       fi
       echo "$id"
       return 0
@@ -484,7 +480,7 @@ new_box_id() {
 claim_new_box() {
   case "$(box_lease "$1" "$2")" in
     free) ;;
-    busy) info "Sign-off box ${1} is already reserved (by a launch that added it a moment ago, or by the box it was copied from); queueing on it." ;;
+    busy) info "Sign-off box ${1} is already reserved by a launch that added it a moment ago; queueing on it." ;;
     *) info "Queueing on new sign-off box ${1}, which did not answer just now." ;;
   esac
   echo "$1"
@@ -908,7 +904,7 @@ keep_target_within_disk() {
   # report itself.
   local gate_features
   gate_features=$(make -s print-rust-gate-features 2>/dev/null) || gate_features=""
-  if ! cargo metadata -q --format-version 1 ${gate_features:+--features "$gate_features"} 2>"$state/features.err" \
+  if ! cargo metadata -q --locked --format-version 1 ${gate_features:+--features "$gate_features"} 2>"$state/features.err" \
       | python3 "$upkeep" resolved-features >"$state/features.now" 2>>"$state/features.err"; then
     echo "Could not resolve the workspace's features ($(tail -n 1 "$state/features.err")); evicting by Cargo.lock alone"
     : >"$state/features.now"
