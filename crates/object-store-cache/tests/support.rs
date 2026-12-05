@@ -22,7 +22,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -124,9 +124,7 @@ impl BlockStore for FaultStore {
         self.inner.get(key).await
     }
     async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts {
-        let started = Instant::now();
-        let slow = self.slow_gets.load(Ordering::SeqCst);
-        if slow {
+        if self.slow_gets.load(Ordering::SeqCst) {
             tokio::time::sleep(self.get_delay).await;
         }
         if self.fail_gets.load(Ordering::SeqCst) {
@@ -136,14 +134,9 @@ impl BlockStore for FaultStore {
                     parts: reads.len(),
                     error: injected("read", "slabs/slab-00000000.dat", "read"),
                 }],
-                slowest_read: started.elapsed(),
             };
         }
-        let mut parts = self.inner.get_parts(reads).await;
-        if slow {
-            parts.slowest_read = parts.slowest_read.max(started.elapsed());
-        }
-        parts
+        self.inner.get_parts(reads).await
     }
     fn contains(&self, key: &BlockKey) -> bool {
         self.inner.contains(key)

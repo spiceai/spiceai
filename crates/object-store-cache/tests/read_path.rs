@@ -1409,6 +1409,7 @@ async fn stalled_resident_lookup_reads_from_the_store() {
         config(tmp.path()),
         Tuning {
             shared_fetch_wait: wait,
+            lookup_deadline: wait,
             ..Tuning::default()
         },
         Arc::clone(&stalling) as Arc<dyn BlockStore>,

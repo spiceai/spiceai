@@ -29,7 +29,6 @@ pub(crate) mod slab;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -301,10 +300,6 @@ pub struct Parts {
     /// parts it left `None`, and removals of corrupt entries that could not
     /// be made durable (zero parts).
     pub errors: Vec<PartsError>,
-    /// The longest any one disk read of the call took. A call coalesces
-    /// adjacent blocks into one read and runs independent reads at once, so
-    /// this, not the call's duration, is what a slow disk shows in.
-    pub slowest_read: Duration,
 }
 
 /// One error of a [`BlockStore::get_parts`] call.

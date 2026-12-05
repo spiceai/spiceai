@@ -34,7 +34,7 @@ limitations under the License.
 //!    entry's key, length and CRC32C. An entry that does not verify, and any
 //!    block-store error, is counted and treated as a miss. A hit is handed to
 //!    reads waiting on the block. A lookup the block store does not answer
-//!    within [`SHARED_FETCH_WAIT`] is counted as a read error, and its
+//!    within [`LOOKUP_DEADLINE`] is counted as a read error, and its
 //!    blocks are read from the store and not written again.
 //! 3. **Claimed blocks that missed are fetched**: consecutive ones go out as
 //!    one ranged GET, split into parts of at most [`MAX_GET_BYTES`], with
@@ -142,6 +142,9 @@ const BLOCK_BYTES: u64 = 1 << 20;
 /// How long a read waits on another read's fetch of the same block before
 /// reading the store itself.
 const SHARED_FETCH_WAIT: Duration = Duration::from_secs(1);
+/// How long a read waits for the block store to look up resident blocks
+/// before reading them from the store instead (a stalled disk).
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(1);
 /// Largest ranged GET a run of missing blocks is split into.
 const MAX_GET_BYTES: u64 = 8 << 20;
 /// Ranged GETs one read keeps in flight. One S3 GET streams at about 100 MB/s,
@@ -185,6 +188,8 @@ const STAGE_BLOCKS_IN_FLIGHT: u32 = 64;
 /// Blocks one staging write covers: small enough that concurrent uploads
 /// share the write permits, large enough for sequential disk writes.
 const STAGE_CHUNK_BLOCKS: u32 = 4;
+// A chunk takes at most this many permits, so it never waits on more than exist.
+const _: () = assert!(STAGE_CHUNK_BLOCKS <= STAGE_BLOCKS_IN_FLIGHT);
 /// Uploaded bytes held for write-through and not yet staged (a multipart
 /// upload's parts) or copied into blocks (a put's payload), across the
 /// cache. While parts upload, their bytes are held by the upload anyway;
@@ -257,15 +262,14 @@ fn default_reserve(in_container: bool) -> Reserve {
 pub struct Tuning {
     pub block_bytes: u64,
     pub shared_fetch_wait: Duration,
+    pub lookup_deadline: Duration,
     pub max_get_bytes: u64,
     pub gets_in_flight: usize,
     pub write_queue: usize,
     pub concurrent_writes: usize,
-    pub stage_blocks_in_flight: u32,
     pub stage_backlog_bytes: u64,
     pub budget_check_interval: Duration,
     pub volume_reserve: Reserve,
-    pub low_watermark_permille: u64,
     pub staging_hook: StagingHook,
 }
 
@@ -305,15 +309,14 @@ impl Default for Tuning {
         Self {
             block_bytes: BLOCK_BYTES,
             shared_fetch_wait: SHARED_FETCH_WAIT,
+            lookup_deadline: LOOKUP_DEADLINE,
             max_get_bytes: MAX_GET_BYTES,
             gets_in_flight: GETS_IN_FLIGHT,
             write_queue: WRITE_QUEUE,
             concurrent_writes: CONCURRENT_WRITES,
-            stage_blocks_in_flight: STAGE_BLOCKS_IN_FLIGHT,
             stage_backlog_bytes: STAGE_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: default_reserve(false),
-            low_watermark_permille: LOW_WATERMARK_PERMILLE,
             staging_hook: StagingHook::default(),
         }
     }
@@ -1291,12 +1294,11 @@ impl NodeCache {
         let (writes, writes_rx) = mpsc::channel(tuning.write_queue);
         let (uploads, uploads_rx) = mpsc::channel(UPLOAD_BLOCKS_IN_FLIGHT);
         let cap = config.budget_bytes;
-        let low_permille = tuning.low_watermark_permille;
         let reserve = tuning.volume_reserve;
         let sketch = Arc::new(FrequencySketch::new(
             config.budget_bytes / tuning.block_bytes,
         ));
-        let stage_permits = Arc::new(Semaphore::new(tuning.stage_blocks_in_flight as usize));
+        let stage_permits = Arc::new(Semaphore::new(STAGE_BLOCKS_IN_FLIGHT as usize));
         let core = Arc::new(Core {
             config,
             tuning,
@@ -1308,7 +1310,7 @@ impl NodeCache {
             idle: Notify::new(),
             sketch,
             limits: Mutex::new(Limits {
-                marks: watermarks(cap, low_permille, 0, None, reserve),
+                marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
                 at: None,
                 measured: false,
             }),
@@ -2127,14 +2129,14 @@ impl Core {
 
     /// The requested parts of resident blocks, `None` for each part not
     /// read. Every part a store error left unread counts as one read error.
-    /// `None` when the block store did not answer within the shared-fetch
-    /// wait (a stalled disk), each part counted as a read error: the read
-    /// goes to the object store instead of waiting on the disk.
+    /// `None` when the block store did not answer within the lookup deadline
+    /// (a stalled disk), each part counted as a read error: the read goes to
+    /// the object store instead of waiting on the disk.
     async fn lookup_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Option<Vec<Option<Bytes>>> {
         if reads.is_empty() {
             return Some(Vec::new());
         }
-        let wait = self.tuning.shared_fetch_wait;
+        let wait = self.tuning.lookup_deadline;
         let Ok(parts) = tokio::time::timeout(wait, self.store.get_parts(reads)).await else {
             add(
                 &self.counters.read_errors,
@@ -2548,7 +2550,7 @@ impl Core {
         };
         let marks = watermarks(
             self.config.budget_bytes,
-            self.tuning.low_watermark_permille,
+            LOW_WATERMARK_PERMILLE,
             own,
             Some(space),
             self.tuning.volume_reserve,
@@ -2908,8 +2910,7 @@ impl Staging {
             return false;
         };
         let b = self.core.tuning.block_bytes;
-        let pool = self.core.tuning.stage_blocks_in_flight.max(1);
-        let chunk_blocks = STAGE_CHUNK_BLOCKS.min(pool);
+        let chunk_blocks = STAGE_CHUNK_BLOCKS;
         let chunk_len = to_usize(u64::from(chunk_blocks).saturating_mul(b)).max(1);
         let mut at = offset;
         for chunk in staging_chunks(&payload, chunk_len) {
@@ -3277,10 +3278,9 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     ensure!(
         !tuning.budget_check_interval.is_zero()
             && tuning.volume_reserve.permille <= 1000
-            && tuning.volume_reserve.refill_permille <= 1000
-            && (1..=1000).contains(&tuning.low_watermark_permille),
+            && tuning.volume_reserve.refill_permille <= 1000,
         InvalidConfigSnafu {
-            reason: "the budget check interval must be above zero, the volume reserve and refill at most 1000 thousandths, and the low watermark between 1 and 1000 thousandths".to_string(),
+            reason: "the budget check interval must be above zero, and the volume reserve and refill at most 1000 thousandths".to_string(),
         }
     );
     Ok(())

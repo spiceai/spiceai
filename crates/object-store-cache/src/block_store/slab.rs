@@ -78,7 +78,6 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, Per
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1533,7 +1532,6 @@ impl SlabStore {
             }
         }
         for run in self.read_runs(coalesce(plans)).await {
-            parts.slowest_read = parts.slowest_read.max(run.took);
             match run.read {
                 Ok(reads) => {
                     for (plan, read) in run.plans.into_iter().zip(reads) {
@@ -1608,7 +1606,6 @@ impl SlabStore {
                     plans: Vec::new(),
                     parts,
                     read: Err(crate::Error::Join { source }),
-                    took: Duration::ZERO,
                 }),
             }
         }
@@ -1716,14 +1713,13 @@ enum PartRead {
     Verified(Bytes),
 }
 
-/// What one run's read found, one result per plan, and how long it took.
+/// What one run's read found, one result per plan.
 struct RunRead {
     plans: Vec<PartPlan>,
     /// The parts the run covers. A task that panicked reports its runs as
     /// one, with their plans lost.
     parts: usize,
     read: Result<Vec<PartRead>>,
-    took: Duration,
 }
 
 /// Groups plans, in order, into runs of adjacent entries of one slab, each
@@ -1746,13 +1742,11 @@ fn coalesce(plans: Vec<PartPlan>) -> Vec<Vec<PartPlan>> {
 }
 
 fn read_one_run(fds: &Mutex<HashMap<u32, Arc<File>>>, root: &Path, run: Vec<PartPlan>) -> RunRead {
-    let started = Instant::now();
     let Some(slab) = run.first().map(|plan| plan.loc.slab) else {
         return RunRead {
             plans: run,
             parts: 0,
             read: Ok(Vec::new()),
-            took: Duration::ZERO,
         };
     };
     let read = match open_slab(fds, root, slab, false) {
@@ -1769,7 +1763,6 @@ fn read_one_run(fds: &Mutex<HashMap<u32, Arc<File>>>, root: &Path, run: Vec<Part
             path: dat_path(root, slab),
         }),
         plans: run,
-        took: started.elapsed(),
     }
 }
 
