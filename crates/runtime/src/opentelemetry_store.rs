@@ -161,14 +161,15 @@ fn write_any_value_json(f: &mut fmt::Formatter<'_>, value: Option<&AnyValue>) ->
         any_value::Value::IntValue(i) => write!(f, "{i}"),
         // NaN and infinities have no JSON number form; tag them so they stay distinct from
         // strings such as "NaN". A finite double is written as serde_json writes it.
-        any_value::Value::DoubleValue(d) => match serde_json::Number::from_f64(*d) {
-            Some(number) => write!(f, "{number}"),
-            None => {
+        any_value::Value::DoubleValue(d) => {
+            if let Some(number) = serde_json::Number::from_f64(*d) {
+                write!(f, "{number}")
+            } else {
                 f.write_str("{\"double\":")?;
                 write_json_string(f, &d.to_string())?;
                 f.write_char('}')
             }
-        },
+        }
         // Standard base64 has no character JSON escapes.
         any_value::Value::BytesValue(b) => {
             f.write_str("{\"bytes\":\"")?;
@@ -193,7 +194,7 @@ fn write_any_value_json(f: &mut fmt::Formatter<'_>, value: Option<&AnyValue>) ->
     }
 }
 
-/// `s` as a JSON string, escaped as serde_json escapes it: `"` and `\`, the control
+/// `s` as a JSON string, escaped as `serde_json` escapes it: `"` and `\`, the control
 /// characters with a short escape (`\b`, `\t`, `\n`, `\f`, `\r`) by it, every other control
 /// character as `\u00XX` in lowercase hex, and everything else as is.
 fn write_json_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
