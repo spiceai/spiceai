@@ -3119,7 +3119,11 @@ async fn test_bucket_partition_expr_filter_plan_snapshot() -> Result<(), Box<dyn
     )
     .await?;
 
-    let ctx = SessionContext::new();
+    // The plans' `RoundRobinBatch` count is `target_partitions`, which defaults
+    // to the host's cores; pin it so the snapshots hold on any host.
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(32),
+    );
     ctx.register_udf(bucket::Bucket::new().into());
     ctx.register_table("test_table", Arc::new(table_provider))?;
 

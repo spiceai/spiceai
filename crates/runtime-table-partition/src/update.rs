@@ -65,10 +65,12 @@ pub(crate) fn changed_partition_column(
         .map(|(name, _)| name.clone())
 }
 
-/// The refusal of an `UPDATE` of `dataset` that changes partition column `column`.
+/// The refusal of an `UPDATE` of `dataset` that changes partition column
+/// `column`, as Enhancement #16979 specifies it. Cayenne is the only engine
+/// that partitions an acceleration, so the message names it.
 pub(crate) fn partition_column_update_message(dataset: &str, column: &str) -> String {
     format!(
-        "Failed to update dataset '{dataset}': an UPDATE cannot change partition column '{column}', since a row cannot move to another partition, so nothing was changed. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+        "Dataset '{dataset}' (cayenne) cannot run an UPDATE that changes '{column}', because its rows would move to another partition. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
     )
 }
 
@@ -273,7 +275,7 @@ mod tests {
     fn the_message_names_the_dataset_the_column_and_the_fix() {
         assert_eq!(
             partition_column_update_message("ev", "region"),
-            "Failed to update dataset 'ev': an UPDATE cannot change partition column 'region', since a row cannot move to another partition, so nothing was changed. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            "Dataset 'ev' (cayenne) cannot run an UPDATE that changes 'region', because its rows would move to another partition. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
         );
     }
 }
