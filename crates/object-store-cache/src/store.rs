@@ -823,8 +823,8 @@ impl MultipartUpload for HeldUpload {
             parts.size = parts.size.saturating_add(data.content_length() as u64);
             offset
         };
-        // A refcounted clone, held only until it is staged. The part never
-        // waits for it: staging that cannot keep up abandons caching instead.
+        // A refcounted clone, held until it is staged. The part never waits
+        // for it; the staging backlog bounds what is held after the part.
         if let Some(staging) = &self.staging {
             staging.start_write(offset, data.clone());
         }
@@ -849,14 +849,16 @@ impl MultipartUpload for HeldUpload {
             && !parts.failed
             && parts.succeeded == parts.started
         {
-            self.cache.admit_upload(
-                &self.ns,
-                hold,
-                &self.location,
-                parts.size,
-                put,
-                staging.map(UploadBytes::Staged),
-            );
+            // Caching already given up claims no blocks, so no read waits on it.
+            let bytes = match staging {
+                Some(staging) if staging.is_abandoned() => {
+                    self.cache.count_dropped_upload(parts.size);
+                    None
+                }
+                staging => staging.map(UploadBytes::Staged),
+            };
+            self.cache
+                .admit_upload(&self.ns, hold, &self.location, parts.size, put, bytes);
         }
         self.hold = None;
         done

@@ -165,9 +165,16 @@ const LOW_WATERMARK_PERMILLE: u64 = 900;
 /// payload, and the upload lane never overflows.
 const UPLOAD_BLOCKS_IN_FLIGHT: usize = 64;
 /// Blocks of uploaded bytes being written to the staging directory at once,
-/// across the cache: bounds the payloads a slow disk holds. A write that finds
-/// no permit free is not started, and its upload caches nothing.
+/// across the cache. A chunk waits for its permits when the disk is busy.
 const STAGE_BLOCKS_IN_FLIGHT: u32 = 64;
+/// Blocks one staging write covers: small enough that concurrent uploads
+/// share the write permits, large enough for sequential disk writes.
+const STAGE_CHUNK_BLOCKS: u32 = 4;
+/// Uploaded bytes accepted for staging and not yet written, across the
+/// cache. While parts upload, their bytes are held by the upload anyway;
+/// past this the cache's disk is behind the store, and an upload that would
+/// exceed it is not cached rather than hold more memory.
+const STAGE_BACKLOG_BYTES: u64 = 256 << 20;
 /// Where uploaded bytes are staged until they are admitted;
 /// cleared when the cache opens.
 const STAGING_DIR: &str = "staging";
@@ -238,6 +245,7 @@ pub struct Tuning {
     pub write_queue: usize,
     pub concurrent_writes: usize,
     pub stage_blocks_in_flight: u32,
+    pub stage_backlog_bytes: u64,
     pub budget_check_interval: Duration,
     pub volume_reserve: Reserve,
     pub low_watermark_permille: u64,
@@ -253,6 +261,7 @@ impl Default for Tuning {
             write_queue: WRITE_QUEUE,
             concurrent_writes: CONCURRENT_WRITES,
             stage_blocks_in_flight: STAGE_BLOCKS_IN_FLIGHT,
+            stage_backlog_bytes: STAGE_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: default_reserve(false),
             low_watermark_permille: LOW_WATERMARK_PERMILLE,
@@ -682,6 +691,8 @@ struct Core {
     upload_permits: Arc<Semaphore>,
     /// One permit per block of a part being staged ([`Staging::write`]).
     stage_permits: Arc<Semaphore>,
+    /// Bytes accepted for staging and not yet written.
+    stage_backlog: AtomicU64,
     /// The next staged upload's file name.
     next_stage: AtomicU64,
     /// Set once the discard marker is durable.
@@ -1159,6 +1170,7 @@ impl NodeCache {
             next_upload: AtomicU64::new(0),
             upload_permits: Arc::new(Semaphore::new(UPLOAD_BLOCKS_IN_FLIGHT)),
             stage_permits,
+            stage_backlog: AtomicU64::new(0),
             next_stage: AtomicU64::new(0),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
@@ -1385,6 +1397,14 @@ impl NodeCache {
 
     pub(crate) fn count_bypass(&self) {
         add(&self.core.counters.bypass_reads, 1);
+    }
+
+    /// Counts the blocks of a `size`-byte upload as dropped fills.
+    pub(crate) fn count_dropped_upload(&self, size: u64) {
+        add(
+            &self.core.counters.dropped_fills,
+            size.div_ceil(self.core.tuning.block_bytes),
+        );
     }
 
     /// The store write completes first; only then are the bytes admitted.
@@ -2391,44 +2411,86 @@ impl fmt::Debug for Staging {
 }
 
 impl Staging {
-    /// Starts writing `payload` at `offset` in the background and never
-    /// waits: when staging permits are short (the disk is behind), the write
-    /// is not started, `payload` is released, and the upload admits no bytes.
-    /// A failed write (counted as a fill error) abandons the upload the same way.
+    /// Starts writing `payload` at `offset` in the background; the caller
+    /// never waits. The bytes are written in chunks of a few blocks, each
+    /// waiting for staging permits while the disk is busy. When the staging
+    /// backlog has no room for `payload` (the disk is behind the store), or a
+    /// write fails (counted as a fill error), the upload admits no bytes.
     pub(crate) fn start_write(self: &Arc<Self>, offset: u64, payload: PutPayload) {
-        if self.abandoned.load(Ordering::Acquire) {
+        if self.is_abandoned() {
             return;
         }
-        let limit = self.core.tuning.stage_blocks_in_flight.max(1);
-        let blocks = (payload.content_length() as u64)
-            .div_ceil(self.core.tuning.block_bytes)
-            .clamp(1, u64::from(limit));
-        let Ok(permit) = Arc::clone(&self.core.stage_permits)
-            .try_acquire_many_owned(u32::try_from(blocks).unwrap_or(limit))
-        else {
+        let len = payload.content_length() as u64;
+        let limit = self.core.tuning.stage_backlog_bytes;
+        let reserved = self
+            .core
+            .stage_backlog
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(len).filter(|total| *total <= limit)
+            });
+        if reserved.is_err() {
             self.abandoned.store(true, Ordering::Release);
             return;
+        }
+        let backlog = Backlog {
+            core: Arc::clone(&self.core),
+            bytes: len,
         };
         self.writing.fetch_add(1, Ordering::AcqRel);
         let staging = Arc::clone(self);
         drop(self.core.runtime.spawn(async move {
-            let file = Arc::clone(&staging.file);
-            let written =
-                tokio::task::spawn_blocking(move || write_staged(&file, offset, &payload)).await;
-            drop(permit);
-            let failed = match written {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(staging_error("write", &staging.path, &e)),
-                Err(e) => Some(staging_error("write", &staging.path, &e)),
-            };
-            if let Some(failed) = failed {
-                staging.core.record_error(ErrorOp::Fill, failed);
+            let written = staging.write_chunks(offset, payload).await;
+            drop(backlog);
+            if !written {
                 staging.abandoned.store(true, Ordering::Release);
             }
             if staging.writing.fetch_sub(1, Ordering::AcqRel) == 1 {
                 staging.written.notify_waiters();
             }
         }));
+    }
+
+    /// True once the upload's caching was given up.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+
+    /// Writes `payload` at `offset` chunk by chunk; false when a write failed
+    /// or the upload was abandoned meanwhile.
+    async fn write_chunks(&self, offset: u64, payload: PutPayload) -> bool {
+        let b = self.core.tuning.block_bytes;
+        let pool = self.core.tuning.stage_blocks_in_flight.max(1);
+        let chunk_blocks = STAGE_CHUNK_BLOCKS.min(pool);
+        let chunk_len = to_usize(u64::from(chunk_blocks).saturating_mul(b)).max(1);
+        let mut at = offset;
+        for chunk in staging_chunks(&payload, chunk_len) {
+            if self.is_abandoned() {
+                return false;
+            }
+            let len = chunk.iter().map(Bytes::len).sum::<usize>() as u64;
+            let blocks = u32::try_from(len.div_ceil(b).max(1)).unwrap_or(chunk_blocks);
+            let Ok(permit) = Arc::clone(&self.core.stage_permits)
+                .acquire_many_owned(blocks.min(chunk_blocks))
+                .await
+            else {
+                return false;
+            };
+            let file = Arc::clone(&self.file);
+            let written =
+                tokio::task::spawn_blocking(move || write_staged(&file, at, &chunk)).await;
+            drop(permit);
+            let failed = match written {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(staging_error("write", &self.path, &e)),
+                Err(e) => Some(staging_error("write", &self.path, &e)),
+            };
+            if let Some(failed) = failed {
+                self.core.record_error(ErrorOp::Fill, failed);
+                return false;
+            }
+            at += len;
+        }
+        true
     }
 
     /// Waits for every write started; true when each one landed and none was
@@ -2463,12 +2525,52 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         let path = std::mem::take(&mut self.path);
+        // Holds the cache (and its directory lock) until the file is gone, so
+        // a cache reopened on the directory never has its new file removed.
         // A write still running holds the file open; it lands in the
         // unlinked file. A file left by a crash is removed at the next open.
+        let core = Arc::clone(&self.core);
         drop(self.core.runtime.spawn_blocking(move || {
             let _ = std::fs::remove_file(path);
+            drop(core);
         }));
     }
+}
+
+/// Bytes of the staging backlog one write holds, released when dropped.
+struct Backlog {
+    core: Arc<Core>,
+    bytes: u64,
+}
+
+impl Drop for Backlog {
+    fn drop(&mut self) {
+        self.core.stage_backlog.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// `payload` cut into runs of at most `chunk_len` bytes, as slices of its
+/// own buffers.
+fn staging_chunks(payload: &PutPayload, chunk_len: usize) -> Vec<Vec<Bytes>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut filled = 0;
+    for piece in payload {
+        let mut piece = piece.clone();
+        while !piece.is_empty() {
+            let take = (chunk_len - filled).min(piece.len());
+            current.push(piece.split_to(take));
+            filled += take;
+            if filled == chunk_len {
+                chunks.push(std::mem::take(&mut current));
+                filled = 0;
+            }
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 /// A file to stage an upload's bytes in; `None` (counted as a fill error)
@@ -2520,10 +2622,10 @@ fn create_staging(_dir: &std::path::Path, _path: &std::path::Path) -> std::io::R
 }
 
 #[cfg(unix)]
-fn write_staged(file: &std::fs::File, offset: u64, payload: &PutPayload) -> std::io::Result<()> {
+fn write_staged(file: &std::fs::File, offset: u64, chunks: &[Bytes]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt as _;
     let mut at = offset;
-    for chunk in payload {
+    for chunk in chunks {
         file.write_all_at(chunk, at)?;
         at += chunk.len() as u64;
     }
@@ -2531,7 +2633,7 @@ fn write_staged(file: &std::fs::File, offset: u64, payload: &PutPayload) -> std:
 }
 
 #[cfg(not(unix))]
-fn write_staged(_file: &std::fs::File, _offset: u64, _payload: &PutPayload) -> std::io::Result<()> {
+fn write_staged(_file: &std::fs::File, _offset: u64, _chunks: &[Bytes]) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

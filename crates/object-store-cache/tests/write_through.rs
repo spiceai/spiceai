@@ -821,23 +821,12 @@ async fn change_during_an_upload_admits_nothing() {
 }
 
 /// Objects far larger than 64 MiB, put whole or uploaded in parts, are
-/// admitted whole and served without a GET. The in-memory store finishes
-/// parts faster than any disk stages them, so staging is given room for
-/// every block in flight (`multipart_upload_does_not_wait_for_staging` covers
-/// staging that cannot keep up).
+/// admitted whole and served without a GET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_puts_and_multipart_uploads_are_admitted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
-    let cache = testing::open_with(
-        config(tmp.path()),
-        Tuning {
-            stage_blocks_in_flight: 256,
-            ..Tuning::default()
-        },
-    )
-    .await
-    .expect("cache");
+    let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let single = Path::from("t/large.vortex");
     let multi = Path::from("t/large-multi.vortex");
@@ -1070,8 +1059,10 @@ async fn part_payload_is_released_once_the_part_succeeds() {
     .await;
 }
 
-/// A part never waits for its staging write: when staging cannot keep up,
-/// the upload proceeds, caches nothing, and its blocks are counted.
+/// A part never waits for its staging write. When the cache's disk is stuck
+/// and the staging backlog fills, the upload proceeds and caches nothing,
+/// its blocks are counted, and a read right after it goes to the store at
+/// once rather than wait on blocks that will never be written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multipart_upload_does_not_wait_for_staging() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1079,7 +1070,9 @@ async fn multipart_upload_does_not_wait_for_staging() {
     let cache = testing::open_with(
         config(tmp.path()),
         Tuning {
+            // No staging write can start, and the backlog holds the first part only.
             stage_blocks_in_flight: 0,
+            stage_backlog_bytes: 6 * MIB,
             ..Tuning::default()
         },
     )
@@ -1100,17 +1093,69 @@ async fn multipart_upload_does_not_wait_for_staging() {
         upload.complete().await.expect("complete");
     })
     .await
-    .expect("the upload finishes although no part can be staged");
+    .expect("the upload finishes although its parts cannot be staged");
+    let started = std::time::Instant::now();
+    let got = get_all(&cached, &p).await;
+    let took = started.elapsed();
+    assert_same(&got, &all, "whole object, from the store");
+    let stats = cache.stats();
+    assert_eq!(stats.shared_wait_timeouts, 0, "{stats:?}");
+    assert!(took < Duration::from_millis(500), "the read waited {took:?}");
+    assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
+    assert!(gets(&store) > 0, "served by the store");
     cache.wait_idle().await;
     let stats = cache.stats();
+    // The read's own fills are admitted; the upload's blocks are all counted.
     assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
-    assert_eq!(stats.entries, 0, "{stats:?}");
     assert_eq!(
         stats.dropped_fills,
         (all.len() as u64).div_ceil(MIB),
         "every block of the upload is counted: {stats:?}"
     );
-    assert_same(&get_all(&cached, &p).await, &all, "whole object, from the store");
+}
+
+/// Two uploads of 90 MiB at once are both cached whole: one upload's staging
+/// waits for the other's write permits instead of giving up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_large_uploads_are_both_cached() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let (a, b) = (Path::from("t/concurrent-a.vortex"), Path::from("t/concurrent-b.vortex"));
+    let a_parts = [data(70, 30 * MIB + 7), data(71, 30 * MIB), data(72, 30 * MIB - 3)];
+    let b_parts = [data(73, 30 * MIB - 5), data(74, 30 * MIB), data(75, 30 * MIB + 9)];
+    // Every part of both uploads is started before any is awaited, so the
+    // second upload's staging starts while the first's still holds permits.
+    let mut a_upload = cached.put_multipart(&a).await.expect("multipart a");
+    let mut b_upload = cached.put_multipart(&b).await.expect("multipart b");
+    let mut parts = Vec::new();
+    for (pa, pb) in a_parts.iter().zip(&b_parts) {
+        parts.push(a_upload.put_part(PutPayload::from_bytes(pa.clone())));
+        parts.push(b_upload.put_part(PutPayload::from_bytes(pb.clone())));
+    }
+    for part in futures::future::join_all(parts).await {
+        part.expect("part");
+    }
+    let (done_a, done_b) = futures::join!(a_upload.complete(), b_upload.complete());
+    done_a.expect("complete a");
+    done_b.expect("complete b");
+    let a_all: Bytes = a_parts.concat().into();
+    let b_all: Bytes = b_parts.concat().into();
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(
+        stats.written_through_bytes,
+        (a_all.len() + b_all.len()) as u64,
+        "{stats:?}"
+    );
+    // 90 MiB + 4 bytes and 90 MiB + 4 bytes: 91 blocks each.
+    assert_eq!(stats.entries, 91 + 91, "{stats:?}");
+    for (p, want) in [(&a, &a_all), (&b, &b_all)] {
+        assert_same(&get_all(&cached, p).await, want, "whole object");
+    }
+    assert_eq!(gets(&store), 0, "served from the cache");
 }
 
 /// A put's payload is released once its bytes are staged, while its blocks

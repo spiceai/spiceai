@@ -376,11 +376,15 @@ The store write completes first; only then are the bytes admitted. Every
 upload's bytes go through `<cache dir>/staging/<n>.part`: a multipart upload
 writes each part there at its offset while the part uploads (parts may finish
 in any order), and a put's payload is written there once the store's call
-returned. Staging writes run in the background and never delay the upload: a
-write takes its blocks' share of 64 staging permits across the cache without
-waiting, and when they are not free (the disk is behind the uploads) or the
-write fails, that upload's caching is abandoned and its blocks are counted as
-dropped fills. A payload is released as soon as it is staged. On success the
+returned. Staging writes run in the background and never delay the upload.
+Bytes accepted for staging and not yet written count against a 256 MiB
+backlog across the cache, and are written in chunks of 4 blocks, each waiting
+for its share of 64 write permits while the disk is busy, so concurrent
+uploads take turns rather than give up. Only when the backlog has no room
+(the disk is behind the store) or a write fails is that upload's caching
+abandoned and its blocks counted as dropped fills; an upload abandoned
+before it completes claims no blocks, so no read waits on it. A payload is
+released as soon as it is staged. On success the
 wrapper admits the object through the same hold that evicted the path
 (`Hold::convert_for_upload`), only if no other change of the path started or
 ended meanwhile and, for a multipart upload, every part uploaded. A failed put
