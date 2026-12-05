@@ -662,6 +662,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                 .search(args.query)?
             };
             return Ok(Arc::new(TopKByScoreProvider {
+                searched_table: args.tbl.clone(),
                 candidates: alias_value_to_match(table)?,
                 base_columns: table_provider
                     .schema()
@@ -1029,6 +1030,20 @@ fn alias_value_to_match(
     Ok(Arc::new(ViewTable::new(bldr.project(cols)?.build()?, None)))
 }
 
+/// The table a provider built by [`VectorSearchTableFunc`] searches, or `None` for any
+/// other provider. The index-backed providers are [`search::provider::SearchQueryProvider`]s,
+/// which carry the table in their `udtf_source`.
+pub(crate) fn searched_table(
+    provider: &dyn TableProvider,
+) -> Option<datafusion::common::TableReference> {
+    if let Some(provider) = provider.downcast_ref::<VectorSearchUDTFProvider>() {
+        return Some(provider.args.tbl.clone());
+    }
+    provider
+        .downcast_ref::<TopKByScoreProvider>()
+        .map(|provider| provider.searched_table.clone())
+}
+
 /// A [`TableProvider`] that returns a candidate table's best `limit` rows by `_score`.
 ///
 /// The chunked and multi-vector `vector_search` paths take their candidates from
@@ -1040,6 +1055,8 @@ fn alias_value_to_match(
 /// (`_score`, `_match`, `_value`, ...) is left above the limit.
 #[derive(Debug)]
 struct TopKByScoreProvider {
+    /// The table `vector_search` was called on.
+    searched_table: datafusion::common::TableReference,
     candidates: Arc<dyn TableProvider>,
     base_columns: HashSet<String>,
     limit: Option<usize>,

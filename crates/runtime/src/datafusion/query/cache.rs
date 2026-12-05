@@ -1248,8 +1248,12 @@ impl Query {
         // The tracker is not attached here: the caller wraps cancellation
         // first so a cancel is an error the tracker can finish on.
         let tracker = tracker.map(|t| {
-            t.datasets(cached_result.input_tables.arc())
-                .results_cache_hit(true)
+            t.datasets(
+                super::search_dependencies::without_search_function_dependencies(
+                    cached_result.input_tables.arc(),
+                ),
+            )
+            .results_cache_hit(true)
         });
 
         Served::Hit {
@@ -1334,7 +1338,10 @@ impl Query {
     ) -> (Query, Arc<HashSet<TableReference>>) {
         if let Some(logical_plan) = plan {
             tracing::debug!("Background revalidation: re-executing query with existing plan");
-            let input_tables = Arc::new(cache::get_logical_plan_input_tables(&logical_plan));
+            let input_tables = super::search_dependencies::with_searched_tables(
+                &logical_plan,
+                &Arc::new(cache::get_logical_plan_input_tables(&logical_plan)),
+            );
             (
                 super::Query::from_logical_plan(df, logical_plan),
                 input_tables,
