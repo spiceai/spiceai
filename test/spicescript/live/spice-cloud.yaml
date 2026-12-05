@@ -1,5 +1,5 @@
 name: spice-cloud
-duration: 20s
+duration: 1s
 requires-env:
   - SPICEAI_API_KEY
 description: >
