@@ -29,6 +29,7 @@ pub mod chat;
 pub mod decisions;
 pub mod embed;
 pub mod list_models;
+mod reasoning;
 pub mod responses;
 mod responses_adapter;
 
