@@ -680,7 +680,10 @@ mod tests {
                 "the body was:\n[\n  {\n    \"name\": \"aa1\",\n    \"writer\": \"b\"\n  },\n  {\n    \"name\": \"zz\",\n    \"writer\": \"a\"\n  }\n]".to_string(),
             ]
         );
-        assert!(check_all(&[assertion("{ pointer: /0/writer, equals: b }")], body).is_empty());
+        assert_eq!(
+            check_all(&[assertion("{ pointer: /0/writer, equals: b }")], body),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
