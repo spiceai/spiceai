@@ -358,7 +358,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | Patch/Feature                  | Test Location                       | What It Verifies                   |
 | ------------------------------ | ----------------------------------- | ---------------------------------- |
 | Iceberg-DataFusion integration | `crates/runtime/tests/iceberg/`     | Iceberg table scans via DataFusion |
-| Glue catalog support           | `crates/runtime/tests/glue/`        | AWS Glue Iceberg catalog           |
+| Glue catalog support           | `test/spicescript/live/glue.yaml`   | AWS Glue Iceberg catalog           |
 | REST catalog support           | `crates/runtime/tests/iceberg_api/` | Iceberg REST catalog               |
 
 ### Arrow-RS (`spiceai/arrow-rs`)
@@ -374,7 +374,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | Patch/Feature    | Test Location                             | What It Verifies               |
 | ---------------- | ----------------------------------------- | ------------------------------ |
 | Delta Lake reads | `crates/runtime/tests/delta_lake/`        | Reading Delta tables           |
-| Databricks Delta | `crates/runtime/tests/databricks_delta*/` | Databricks-hosted Delta tables |
+| Databricks Delta | `test/spicescript/live/databricks-{delta-lake,catalog}.yaml` | Databricks-hosted Delta tables |
 
 ### Snowflake-RS (`spiceai/snowflake-rs`)
 
@@ -387,7 +387,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | Patch/Feature    | Test Location                             | What It Verifies                       |
 | ---------------- | ----------------------------------------- | -------------------------------------- |
 | Spark connector  | `crates/runtime/tests/spark/`             | Spark table provider via Spark Connect |
-| Databricks Spark | `crates/runtime/tests/databricks_spark*/` | Databricks-hosted Spark                |
+| Databricks Spark | `test/spicescript/live/databricks-spark-connect.yaml` | Databricks-hosted Spark |
 
 ### Rusqlite (`spiceai/rusqlite`)
 
