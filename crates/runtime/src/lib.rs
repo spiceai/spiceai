@@ -351,6 +351,18 @@ pub enum Error {
     ))]
     ViewVectorEngineRemoved { view_name: String },
 
+    /// A dataset reads only acceleration snapshots (`refresh_mode: snapshot` or
+    /// `file_format: snapshot`), which are disabled. Only that dataset fails to load.
+    #[snafu(display(
+        "Failed to load dataset '{}': {}",
+        dataset.escape_debug(),
+        runtime_acceleration::snapshot::disabled::snapshot_only_dataset_message(setting)
+    ))]
+    DatasetReadsOnlySnapshots {
+        dataset: String,
+        setting: &'static str,
+    },
+
     /// A dataset's acceleration sets an engine removed in v2.5. Only that dataset fails to
     /// load: Spice never switches it to Cayenne on its own.
     #[snafu(display(
@@ -1650,6 +1662,20 @@ impl Runtime {
                     None
                 }
             }
+            None | Some(DistributedNode::Executor { .. }) => None,
+        }
+    }
+
+    /// The shared slot [`Self::set_job_executor`] fills, for servers that start before the
+    /// scheduler installs its executor and so must resolve it per request.
+    ///
+    /// `None` when this runtime is not a cluster scheduler.
+    #[must_use]
+    pub(crate) fn job_executor_handle(
+        &self,
+    ) -> Option<Arc<tokio::sync::RwLock<Option<Arc<jobs::JobExecutor>>>>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler { job_executor, .. }) => Some(Arc::clone(job_executor)),
             None | Some(DistributedNode::Executor { .. }) => None,
         }
     }

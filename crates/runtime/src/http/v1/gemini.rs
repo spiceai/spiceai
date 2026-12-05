@@ -430,10 +430,10 @@ pub(crate) async fn post(
         "ai_chat",
         input = %String::from_utf8_lossy(&body)
     );
+    crate::task_history::correlation::record_task_history_trace_id(&span, &context);
     span.in_scope(
         || tracing::info!(target: "task_history", model = %model, api = "gemini", "labels"),
     );
-    crate::task_history::correlation::record_task_history_trace_id(&span, &context);
 
     let span_clone = span.clone();
     let sse = query.get("alt").is_some_and(|alt| alt == "sse");
