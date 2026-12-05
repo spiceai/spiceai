@@ -551,8 +551,8 @@ impl AcceleratorEngineRegistry {
     }
 }
 
-/// Which instance writes an acceleration shared with other instances; see
-/// [`DataAccelerator::writer_role`].
+/// Which instance writes an acceleration shared with other instances, and
+/// when it must be reopened; see [`DataAccelerator::writer_role`].
 #[derive(Clone, Debug)]
 pub struct WriterRole {
     /// `true` while this instance writes the acceleration.
@@ -560,6 +560,11 @@ pub struct WriterRole {
     /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
     /// this instance's own while it writes. `None` while it is not known.
     pub writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
+    /// Rises each time the acceleration must be reopened from what its
+    /// location committed while the role stays the same: a write whose outcome
+    /// could not be learned may have left the open table's in-memory view
+    /// different from the committed state.
+    pub reopens: tokio::sync::watch::Receiver<u64>,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
@@ -905,7 +910,9 @@ pub trait DataAccelerator: Send + Sync {
     /// whose accelerations several instances share through one location:
     /// `true` while it does, changing when another instance takes it over or
     /// this one does. An instance that does not write an acceleration serves
-    /// its queries but runs no refresh and consumes no change stream.
+    /// its queries but runs no refresh and consumes no change stream. The
+    /// dataset is reloaded when the role changes, and when the engine asks for
+    /// the acceleration to be reopened ([`WriterRole::reopens`]).
     ///
     /// `None` when this instance always writes the acceleration (it is the
     /// only one that can). No default, so every engine states which it is.
