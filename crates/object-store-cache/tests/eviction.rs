@@ -521,7 +521,7 @@ async fn opened_cache_keeps_the_floor_free() {
         .await
         .expect("open");
         let stats = cache.stats();
-        assert_eq!(cache.volume_reserve_bytes(TIB), floor, "{in_container}");
+        assert_eq!(volume_floor_bytes(TIB, in_container), floor, "{in_container}");
         assert_eq!(
             stats.capacity_bytes,
             200 * GIB - floor,
@@ -835,12 +835,12 @@ async fn foreign_files_fill_volume() {
     let reserve = 4 * MIB;
     let options = Tuning {
         budget_check_interval: Duration::from_millis(50),
-        volume_reserve: Reserve {
+        volume_reserve: Some(Reserve {
             permille: 0,
             min_bytes: reserve,
             max_bytes: u64::MAX,
             refill_permille: 50,
-        },
+        }),
         ..roomy()
     };
     let store = Arc::new(TestStore::default());

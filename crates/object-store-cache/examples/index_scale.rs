@@ -174,12 +174,12 @@ async fn open_cache(dir: &Path, entries: u64) -> Result<(Arc<NodeCache>, Duratio
         .saturating_mul(entry_len(DATA_BYTES))
         .saturating_mul(4);
     let tuning = Tuning {
-        volume_reserve: Reserve {
+        volume_reserve: Some(Reserve {
             permille: 0,
             min_bytes: 0,
             max_bytes: u64::MAX,
             refill_permille: 50,
-        },
+        }),
         ..Tuning::default()
     };
     for _ in 0..100 {

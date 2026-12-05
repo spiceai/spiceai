@@ -136,7 +136,7 @@ use crate::frequency::FrequencySketch;
 use crate::lru::Lru;
 use crate::store::{Cacheable, CachedObjectStore, MAX_SIZES, Sizes};
 use crate::util::{not_found_ok, sync_dir, to_usize};
-use crate::volume::{Reserve, Statvfs, VolumeSpace, Watermarks, watermarks};
+use crate::volume::{Reserve, Space, Statvfs, VolumeSpace, Watermarks, watermarks};
 
 /// Size of the blocks objects are cached in.
 const BLOCK_BYTES: u64 = 1 << 20;
@@ -274,7 +274,8 @@ pub struct Tuning {
     pub concurrent_writes: usize,
     pub stage_backlog_bytes: u64,
     pub budget_check_interval: Duration,
-    pub volume_reserve: Reserve,
+    /// `None`: the free space [`volume_floor_bytes`] names for the config.
+    pub volume_reserve: Option<Reserve>,
     pub staging_hook: StagingHook,
 }
 
@@ -321,7 +322,7 @@ impl Default for Tuning {
             concurrent_writes: CONCURRENT_WRITES,
             stage_backlog_bytes: STAGE_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
-            volume_reserve: default_reserve(false),
+            volume_reserve: None,
             staging_hook: StagingHook::default(),
         }
     }
@@ -754,9 +755,9 @@ impl Drop for Hold {
 struct Limits {
     marks: Watermarks,
     at: Option<Instant>,
-    /// Set once the volume's space has been read: until then a failed read
-    /// lets the cache neither grow nor shrink.
-    measured: bool,
+    /// The volume's space as last read; until it has been read once, a
+    /// failed read lets the cache neither grow nor shrink.
+    space: Option<Space>,
 }
 
 /// The directory lock the cache holds; nothing on platforms without one.
@@ -769,6 +770,8 @@ type DirLock = std::convert::Infallible;
 struct Core {
     config: NodeCacheConfig,
     tuning: Tuning,
+    /// The free space the cache leaves on its volume.
+    reserve: Reserve,
     store: Arc<dyn BlockStore>,
     /// The runtime the cache was opened on: background work (entry writes,
     /// the sketch's halving) is spawned on it.
@@ -1339,14 +1342,12 @@ impl NodeCache {
         lock: Option<DirLock>,
     ) -> Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::try_current().context(NoRuntimeSnafu)?;
-        let mut tuning = tuning;
-        if config.in_container {
-            tuning.volume_reserve.max_bytes = u64::MAX;
-        }
+        let reserve = tuning
+            .volume_reserve
+            .unwrap_or_else(|| default_reserve(config.in_container));
         let (writes, writes_rx) = mpsc::channel(tuning.write_queue);
         let (uploads, uploads_rx) = mpsc::channel(UPLOAD_BLOCKS_IN_FLIGHT);
         let cap = config.budget_bytes;
-        let reserve = tuning.volume_reserve;
         let sketch = Arc::new(FrequencySketch::new(
             config.budget_bytes / tuning.block_bytes,
         ));
@@ -1364,8 +1365,9 @@ impl NodeCache {
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
                 at: None,
-                measured: false,
+                space: None,
             }),
+            reserve,
             admitted: Mutex::new(0),
             reclaim: tokio::sync::Mutex::new(()),
             gates: Mutex::new(Gates::default()),
@@ -1488,12 +1490,11 @@ impl NodeCache {
         self.core.tuning.block_bytes
     }
 
-    /// The free space the cache leaves to other writers on a volume of
-    /// `volume_total` bytes: its capacity is 0 while the volume has no more
-    /// than this free beside the cache's own files.
+    /// The space of the cache's volume as the cache last read it, which its
+    /// current capacity was computed from; `None` until a read succeeded.
     #[must_use]
-    pub fn volume_reserve_bytes(&self, volume_total: u64) -> u64 {
-        self.core.tuning.volume_reserve.bytes(volume_total)
+    pub fn volume_space(&self) -> Option<Space> {
+        self.core.limits.lock().space
     }
 
     /// Records that the object `path` in `namespace` is `size` bytes, so a
@@ -2596,7 +2597,7 @@ impl Core {
                     ),
                 );
                 let mut limits = self.limits.lock();
-                if !limits.measured {
+                if limits.space.is_none() {
                     limits.marks = Watermarks {
                         high: own,
                         low: own,
@@ -2611,12 +2612,12 @@ impl Core {
             LOW_WATERMARK_PERMILLE,
             own,
             Some(space),
-            self.tuning.volume_reserve,
+            self.reserve,
         );
         *self.limits.lock() = Limits {
             marks,
             at: Some(Instant::now()),
-            measured: true,
+            space: Some(space),
         };
         marks
     }
@@ -3320,8 +3321,9 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     );
     ensure!(
         !tuning.budget_check_interval.is_zero()
-            && tuning.volume_reserve.permille <= 1000
-            && tuning.volume_reserve.refill_permille <= 1000,
+            && tuning
+                .volume_reserve
+                .is_none_or(|r| r.permille <= 1000 && r.refill_permille <= 1000),
         InvalidConfigSnafu {
             reason: "the budget check interval must be above zero, and the volume reserve and refill at most 1000 thousandths".to_string(),
         }

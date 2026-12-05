@@ -1467,6 +1467,44 @@ fn create_disk_cache_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// What the checks of the cache directory found before the cache opens.
+enum DiskCacheVolumeProbe {
+    /// The configured directory could not be created.
+    Unusable(std::io::Error),
+    /// The filesystem-type check's verdict, and the volume's total size
+    /// when the check passed and the size could be read.
+    Checked {
+        refusal: Result<Option<data_accelerator_api::storage::DiskCacheVolumeRefusal>, String>,
+        total: Option<u64>,
+    },
+}
+
+/// Creates `dir` when `create` (the configured directory, created here so a
+/// failure names the setting), checks the filesystem type of its volume and,
+/// when the cache may live there, reads the volume's total size from `dir`
+/// or its nearest existing ancestor (the default directory may not exist
+/// yet). Blocking: one call does all three.
+fn probe_disk_cache_volume(
+    dir: &std::path::Path,
+    create: bool,
+    volume: &dyn object_store_cache::VolumeSpace,
+) -> DiskCacheVolumeProbe {
+    if create && let Err(error) = create_disk_cache_dir(dir) {
+        return DiskCacheVolumeProbe::Unusable(error);
+    }
+    let refusal = data_accelerator_api::storage::disk_cache_volume_refusal(dir)
+        .map_err(|error| error.to_string());
+    let total = if matches!(refusal, Ok(None)) {
+        dir.ancestors()
+            .find(|p| p.exists())
+            .and_then(|p| volume.space(p).ok())
+            .map(|space| space.total)
+    } else {
+        None
+    };
+    DiskCacheVolumeProbe::Checked { refusal, total }
+}
+
 /// The WARN line for an empty `runtime.params.cayenne_disk_cache_path`.
 fn disk_cache_empty_path_message() -> String {
     format!(
@@ -1676,30 +1714,30 @@ async fn open_disk_cache(
     }
     // A setting the user gave that leaves the cache off is a problem to fix.
     let explicit = dir_configured || matches!(budget, DiskCacheBudget::Configured(_));
-    if dir_configured {
-        // Created here, not by the cache, so the line names the setting.
-        let create = dir.clone();
-        let created = tokio::task::spawn_blocking(move || create_disk_cache_dir(&create))
-            .await
-            .unwrap_or_else(|join| Err(std::io::Error::other(join)));
-        if let Err(error) = created {
+    let volume: Arc<dyn object_store_cache::VolumeSpace> = Arc::new(object_store_cache::Statvfs);
+    let probe_dir = dir.clone();
+    let probe_volume = Arc::clone(&volume);
+    let probe = tokio::task::spawn_blocking(move || {
+        probe_disk_cache_volume(&probe_dir, dir_configured, probe_volume.as_ref())
+    })
+    .await;
+    let (refusal, volume_total) = match probe {
+        Ok(DiskCacheVolumeProbe::Unusable(error)) => {
             tracing::warn!(
                 "{}",
                 disk_cache_unusable_path_message(&location, &dir, &error)
             );
             return;
         }
-    }
-    let probe = dir.clone();
-    let probe = tokio::task::spawn_blocking(move || {
-        data_accelerator_api::storage::disk_cache_volume_refusal(&probe)
-    })
-    .await
-    .map_err(|join| {
-        format!("the check of the cache volume's filesystem type did not finish: {join}")
-    })
-    .and_then(|probe| probe.map_err(|error| error.to_string()));
-    if let Some((warn, message)) = disk_cache_volume_verdict(&location, &dir, explicit, probe) {
+        Ok(DiskCacheVolumeProbe::Checked { refusal, total }) => (refusal, total),
+        Err(join) => (
+            Err(format!(
+                "the check of the cache volume's filesystem type did not finish: {join}"
+            )),
+            None,
+        ),
+    };
+    if let Some((warn, message)) = disk_cache_volume_verdict(&location, &dir, explicit, refusal) {
         if warn {
             tracing::warn!("{message}");
         } else {
@@ -1707,27 +1745,12 @@ async fn open_disk_cache(
         }
         return;
     }
-    let volume: Arc<dyn object_store_cache::VolumeSpace> = Arc::new(object_store_cache::Statvfs);
-    // The default directory may not exist yet: its volume is its nearest
-    // existing ancestor's.
-    let probe = dir.clone();
-    let probe_volume = Arc::clone(&volume);
-    let volume_total = tokio::task::spawn_blocking(move || {
-        probe
-            .ancestors()
-            .find(|p| p.exists())
-            .and_then(|p| probe_volume.space(p).ok())
-            .map(|space| space.total)
-    })
-    .await
-    .ok()
-    .flatten();
     let (budget_bytes, basis) =
         disk_cache_budget_bytes(budget, volume_total, in_container, total_memory);
     let cache = match object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
         dir: dir.clone(),
         budget_bytes,
-        volume: Arc::clone(&volume),
+        volume,
         in_container,
     })
     .await
@@ -1749,12 +1772,11 @@ async fn open_disk_cache(
             return;
         }
     };
-    let probe = dir.clone();
-    let space = tokio::task::spawn_blocking(move || volume.space(&probe).ok())
-        .await
-        .ok()
-        .flatten();
-    let reserve = space.map(|space| cache.volume_reserve_bytes(space.total));
+    // The space the cache measured when it set its capacity, so the line's
+    // figures agree.
+    let space = cache.volume_space();
+    let reserve =
+        space.map(|space| object_store_cache::volume_floor_bytes(space.total, in_container));
     let capacity = cache.stats().capacity_bytes;
     if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone(), location.clone()) {
         let message = disk_cache_opened_message(
