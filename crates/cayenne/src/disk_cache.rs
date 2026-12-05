@@ -200,9 +200,11 @@ pub fn register_deferred_info(message: String) -> bool {
 }
 
 /// Make `cache`, opened in `dir` for the data in `location`, the process's
-/// disk cache, and start reporting its errors. Returns false, and changes
-/// nothing, when an open cache is installed already: a second runtime in one
-/// process keeps the first one's. A closed one is replaced.
+/// disk cache, and start reporting its errors. Returns false, and closes
+/// `cache` instead, when an open cache is installed already (a second runtime
+/// in one process keeps the first one's) or the runtime that registered the
+/// open has shut down (an open that outlived the shutdown's wait). A closed
+/// cache is replaced.
 pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     let installed = Arc::new(Installed {
         cache,
@@ -212,10 +214,20 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     });
     {
         let mut current = PROCESS_DISK_CACHE.write();
-        if current
+        // Read under the write lock: a shutdown marks the registration closed
+        // before it takes the installed cache out, so a cache installed here
+        // is either refused now or closed by that shutdown.
+        let shut_down = DEFERRED_PROCESS_DISK_CACHE
+            .read()
             .as_ref()
-            .is_some_and(|open| !open.closed.is_cancelled())
+            .is_some_and(|deferred| deferred.is_closed());
+        if shut_down
+            || current
+                .as_ref()
+                .is_some_and(|open| !open.closed.is_cancelled())
         {
+            drop(current);
+            close_refused(Arc::clone(&installed.cache));
             return false;
         }
         *current = Some(Arc::clone(&installed));
@@ -224,6 +236,16 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
         runtime.spawn(report_errors(installed));
     }
     true
+}
+
+/// Closes a cache `install` refused, in the background, so the slab it was
+/// writing is sealed and the directory lock goes with its last reference.
+fn close_refused(cache: Arc<NodeCache>) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            let _ = cache.close().await;
+        });
+    }
 }
 
 /// The process's disk cache, when an open one is installed.

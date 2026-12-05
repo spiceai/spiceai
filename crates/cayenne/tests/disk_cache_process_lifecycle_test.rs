@@ -150,19 +150,54 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
     assert!(later.is_some(), "the next catalog gets the cache");
 }
 
+/// The cache in `dir` can be opened: no other cache holds its lock. Polled,
+/// since a refused cache is closed in the background.
+async fn reopens_within(dir: &std::path::Path, within: Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let opened = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
+            dir,
+            32 << 20,
+        ))
+        .await;
+        if opened.is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A shutdown during an open that never finishes waits no longer than the
-/// time it gives the cache to close, then goes on.
+/// time it gives the cache to close, then goes on. When the open ends after
+/// the shutdown, its cache is not installed but closed, so it does not keep
+/// the directory locked or refuse a later runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_during_a_stuck_open_returns_within_its_time() {
     crate::common::require_process_per_test("it registers the process disk cache opener");
+    let dir = tempfile::TempDir::new().expect("cache dir");
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let installed = Arc::new(std::sync::atomic::AtomicBool::new(true));
     assert!(cayenne::disk_cache::register_opener({
         let started = Arc::clone(&started);
         let release = Arc::clone(&release);
+        let installed = Arc::clone(&installed);
+        let cache_dir = dir.path().to_path_buf();
         move || async move {
             started.notify_one();
             release.notified().await;
+            let cache = object_store_cache::NodeCache::open(
+                object_store_cache::NodeCacheConfig::new(&cache_dir, 32 << 20),
+            )
+            .await
+            .expect("open cache");
+            installed.store(
+                cayenne::disk_cache::install(cache, cache_dir, "s3://bucket/state/".to_string()),
+                Ordering::SeqCst,
+            );
         }
     }));
     let opening = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
@@ -183,4 +218,70 @@ async fn close_during_a_stuck_open_returns_within_its_time() {
     assert!(cayenne::disk_cache::process_disk_cache().is_none());
     release.notify_one();
     assert!(opening.await.expect("the open ends").is_none());
+    assert!(
+        !installed.load(Ordering::SeqCst),
+        "an open that ended after the shutdown was installed"
+    );
+    assert!(cayenne::disk_cache::process_disk_cache().is_none());
+    assert!(
+        reopens_within(dir.path(), Duration::from_secs(5)).await,
+        "the late cache still holds the directory"
+    );
+    assert!(
+        cayenne::disk_cache::register_opener(|| async {}),
+        "a later runtime registers its opener"
+    );
+}
+
+/// A cache `install` refuses, because the process has an open one, is
+/// closed, not dropped: the slab it was writing is sealed with its index, so
+/// the next open of its directory does not rescan it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_cache_is_closed() {
+    use object_store::{ObjectStore, ObjectStoreExt};
+    crate::common::require_process_per_test("it installs the process disk cache");
+    let first_dir = tempfile::TempDir::new().expect("first dir");
+    let second_dir = tempfile::TempDir::new().expect("second dir");
+    let open = |dir: &std::path::Path| {
+        object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(dir, 32 << 20))
+    };
+    let first = open(first_dir.path()).await.expect("open the first cache");
+    assert!(cayenne::disk_cache::install(
+        first,
+        first_dir.path().to_path_buf(),
+        "s3://bucket/state/".to_string()
+    ));
+
+    let second = open(second_dir.path()).await.expect("open the second cache");
+    let store = second.wrap(
+        "s3://bucket/",
+        Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>,
+        Arc::new(|_: &object_store::path::Path| true),
+    );
+    store
+        .put(
+            &object_store::path::Path::from("t/a.vortex"),
+            object_store::PutPayload::from(vec![7u8; 1 << 20]),
+        )
+        .await
+        .expect("put through the second cache");
+    second.wait_idle().await;
+    assert_eq!(second.stats().entries, 1, "the put was written through");
+    drop(store);
+    let idx = second_dir.path().join("slabs").join("slab-00000000.idx");
+    assert!(!idx.exists(), "the slab being written has no index yet");
+    assert!(!cayenne::disk_cache::install(
+        second,
+        second_dir.path().to_path_buf(),
+        "s3://bucket/state/".to_string()
+    ));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !idx.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refused cache was not closed: no index for its slab"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
