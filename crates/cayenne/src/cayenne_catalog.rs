@@ -28,7 +28,7 @@ use super::metadata::{
 use super::metastore::sqlite::{SqliteMetastore, is_memory_db_path};
 use super::metastore::{
     ExecuteParams, MetastoreBackend, MetastoreGetValue, MetastoreRow, MetastoreTransaction,
-    MetastoreValue, QueryParams, QueryRowParams,
+    MetastoreValue, QueryParams, QueryRowParams, TransactionStepError,
 };
 use arrow_tools::map_entries::conforming_schema;
 use async_trait::async_trait;
@@ -184,6 +184,15 @@ impl MetastoreImpl {
     pub(crate) async fn execute_transaction_batch_helper(&self, sql: &str) -> CatalogResult<()> {
         self.note_query();
         self.backend.execute_transaction_batch(sql).await
+    }
+
+    /// Helper to run statements as one transaction in one trip to the writer
+    pub(crate) async fn execute_in_transaction_helper(
+        &self,
+        statements: Arc<[ExecuteParams<'static>]>,
+    ) -> Result<(), TransactionStepError> {
+        self.note_query();
+        self.backend.execute_in_transaction(statements).await
     }
 
     /// Helper to query multiple rows from metastore
@@ -816,11 +825,7 @@ impl CayenneCatalog {
     ) -> CatalogResult<()> {
         for updated in updated_data {
             txn.execute(ExecuteParams {
-                sql: r"
-                UPDATE cayenne_inlined_data
-                SET data_ipc = ?1, record_count = ?2
-                WHERE table_id = ?3 AND inlined_id = ?4
-                ",
+                sql: UPDATE_INLINED_DATA_SQL,
                 params: vec![
                     MetastoreValue::Blob(updated.data_ipc.clone()),
                     MetastoreValue::Integer(updated.record_count),
@@ -862,6 +867,41 @@ impl CayenneCatalog {
                 })?;
         }
         Ok(())
+    }
+
+    /// [`Self::apply_inlined_mutation_in_txn`]'s statements, in its order, for
+    /// [`MetastoreBackend::execute_in_transaction`]: built once, taking the
+    /// payloads by value, so every attempt binds the same rows against the
+    /// unchanged pre-state without copying them.
+    fn inlined_mutation_statements(
+        table_id: &str,
+        updated_data: Vec<InlinedData>,
+        deleted_inlined_ids: Vec<String>,
+        data: Vec<InlinedData>,
+        assigned_sequence: i64,
+    ) -> Arc<[ExecuteParams<'static>]> {
+        let updates = updated_data.into_iter().map(|updated| ExecuteParams {
+            sql: UPDATE_INLINED_DATA_SQL,
+            params: vec![
+                MetastoreValue::Blob(updated.data_ipc),
+                MetastoreValue::Integer(updated.record_count),
+                MetastoreValue::Text(table_id.to_string()),
+                MetastoreValue::Text(updated.inlined_id),
+            ],
+        });
+        let deletes = deleted_inlined_ids
+            .into_iter()
+            .map(|inlined_id| ExecuteParams {
+                sql: DELETE_INLINED_DATA_BY_ID_SQL,
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(inlined_id),
+                ],
+            });
+        let inserts = data
+            .into_iter()
+            .map(|data_entry| inlined_data_insert(data_entry, table_id, assigned_sequence).1);
+        updates.chain(deletes).chain(inserts).collect()
     }
 
     /// Apply a compaction commit's catalog mutations inside the caller's
@@ -5631,51 +5671,47 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
 
+        // Lever B2: NO counter mutation here. Allocation moved to the in-memory
+        // `SeqAllocator` on the provider; the DB high-water is kept at-or-ahead
+        // by the allocator's reserve-ahead refill, so the appended row is
+        // stamped directly from `assigned_sequence` (a bound parameter) instead
+        // of bumping + reading back the counter.
+        //
+        // The statements run as one transaction in one trip to the writer, and
+        // a retry sends the same shared statements again. A transaction that
+        // never began is not retried: its turn on the writer already waited the
+        // busy timeout.
+        let statements = Self::inlined_mutation_statements(
+            table_id,
+            updated_data,
+            deleted_inlined_ids,
+            data,
+            assigned_sequence,
+        );
         for attempt in 1..=max_attempts {
-            let tx = self.metastore.begin_transaction().await.map_err(|e| {
-                CatalogError::InvalidOperation {
-                    message: "Failed to begin inline mutation transaction".to_string(),
-                    source: Box::new(e),
-                }
-            })?;
-
-            // Lever B2: NO counter mutation here. Allocation moved to the
-            // in-memory `SeqAllocator` on the provider; the DB high-water is kept
-            // at-or-ahead by the allocator's reserve-ahead refill, so the
-            // appended row is stamped directly from `assigned_sequence`
-            // (a bound parameter) instead of bumping + reading back the counter.
-            let applied = Self::apply_inlined_mutation_in_txn(
-                &*tx,
-                table_id,
-                &updated_data,
-                &deleted_inlined_ids,
-                &data,
-                assigned_sequence,
-            )
-            .await;
-            if let Err(e) = applied {
-                if is_retryable_write_conflict(&e)
-                    && end_conflicted_attempt(tx, attempt, max_attempts, "commit inline mutation")
-                        .await
-                {
-                    continue;
-                }
-                return Err(e);
-            }
-
-            match tx.commit().await {
+            match self
+                .metastore
+                .execute_in_transaction_helper(Arc::clone(&statements))
+                .await
+            {
                 Ok(()) => return Ok(appended_sequence),
-                Err(e) if attempt < max_attempts && is_retryable_write_conflict(&e) => {
-                    let delay = retry_backoff_delay(attempt);
-                    tracing::debug!(
+                Err(TransactionStepError::Begin(e)) => {
+                    return Err(CatalogError::InvalidOperation {
+                        message: "Failed to begin inline mutation transaction".to_string(),
+                        source: Box::new(e),
+                    });
+                }
+                Err(TransactionStepError::Apply(e))
+                    if attempt < max_attempts && is_retryable_write_conflict(&e) =>
+                {
+                    sleep_before_metastore_write_retry(
                         attempt,
                         max_attempts,
-                        ?delay,
-                        "Retrying inline mutation transaction after commit conflict"
-                    );
-                    tokio::time::sleep(delay).await;
+                        "commit inline mutation",
+                    )
+                    .await;
                 }
-                Err(e) => {
+                Err(TransactionStepError::Apply(e)) => {
                     return Err(CatalogError::InvalidOperation {
                         message: "Failed to commit inline mutation transaction".to_string(),
                         source: Box::new(e),
@@ -6451,6 +6487,11 @@ fn insert_record_table_id_blob_literal(table_id: &str) -> String {
     hex.push('\'');
     hex
 }
+
+/// Rewrites one inline entry of a table: `?1` its payload, `?2` its row count,
+/// `?3` the table id, `?4` its id.
+const UPDATE_INLINED_DATA_SQL: &str = "UPDATE cayenne_inlined_data SET data_ipc = ?1, record_count = ?2 \
+     WHERE table_id = ?3 AND inlined_id = ?4";
 
 /// The one statement that inserts a `cayenne_snapshot_file` manifest row, bound by
 /// [`snapshot_file_params`]. Every manifest write path shares it so the column list

@@ -869,6 +869,18 @@ pub trait MetastoreTransaction: Send + Sync {
     async fn rollback(self: Box<Self>) -> CatalogResult<()>;
 }
 
+/// Where a [`MetastoreBackend::execute_in_transaction`] failed, so a caller can
+/// keep a different policy for a transaction that never began than for one that
+/// was rolled back.
+#[derive(Debug)]
+pub enum TransactionStepError {
+    /// The transaction did not begin: its turn on the writer did not come in
+    /// time, or `BEGIN` failed. None of its statements ran.
+    Begin(CatalogError),
+    /// A statement or the commit failed, and the transaction was rolled back.
+    Apply(CatalogError),
+}
+
 /// Trait for metastore backend implementations.
 ///
 /// This trait abstracts the database layer for the Cayenne catalog, so the catalog
@@ -908,6 +920,31 @@ pub trait MetastoreBackend: Send + Sync {
     /// batch fails, or the transaction cannot commit. Backends should make a
     /// best-effort rollback before returning an error.
     async fn execute_transaction_batch(&self, sql: &str) -> CatalogResult<()>;
+
+    /// Run `statements`, in order, as one backend transaction in a single trip
+    /// to the backend's writer: begin, every statement, then commit, rolling
+    /// back when any of them fails.
+    ///
+    /// A caller that would otherwise drive a [`MetastoreTransaction`] one
+    /// statement at a time waits for the writer once instead of once per
+    /// statement, and the writer is held only while the statements run. The
+    /// statements are shared rather than consumed, so a caller retrying an
+    /// attempt that hit a write conflict sends the same parameters again
+    /// without copying them.
+    ///
+    /// The commit runs only while its caller still waits for it: a caller that
+    /// goes away before then leaves the transaction rolled back, as a dropped
+    /// [`MetastoreTransaction`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionStepError::Begin`] if the transaction did not begin, so
+    /// nothing ran; [`TransactionStepError::Apply`] if a statement or the commit
+    /// failed, after the transaction was rolled back.
+    async fn execute_in_transaction(
+        &self,
+        statements: std::sync::Arc<[ExecuteParams<'static>]>,
+    ) -> Result<(), TransactionStepError>;
 
     /// Query a single row from the database.
     ///
