@@ -526,6 +526,102 @@ async fn opened_cache_keeps_the_floor_free() {
     }
 }
 
+/// Restarts never grow the cache past its budget: a reopened cache counts the
+/// entries already on disk, so new fills reclaim to the budget, and a reopen
+/// with a smaller budget reclaims down to it while keeping entries it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_keeps_the_cache_within_its_budget() {
+    const OBJECTS: u64 = 12;
+    let budget = 8 * entry_len(MIB);
+    let store = Arc::new(TestStore::default());
+    let objects = |generation: u64| {
+        (0..OBJECTS)
+            .map(|i| {
+                (
+                    Path::from(format!("t/{generation}-{i}.vortex")),
+                    data(generation * 100 + i, MIB),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (objects(1), objects(2));
+    for (p, bytes) in first.iter().chain(&second) {
+        put(&store, p.as_ref(), bytes).await;
+    }
+    let fill = |cache: Arc<NodeCache>, objects: Vec<(Path, Bytes)>| {
+        let store = Arc::clone(&store);
+        async move {
+            let cached = wrap(&cache, "s3://bucket/", &store);
+            for (p, bytes) in &objects {
+                read_check(&cached, p, 0..MIB, bytes).await;
+            }
+            cache.wait_idle().await;
+        }
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let filled = {
+        let cache = open(tmp.path(), budget, MIB, roomy()).await;
+        fill(Arc::clone(&cache), first.clone()).await;
+        let stats = cache.stats();
+        assert!(stats.used_bytes <= budget, "first fill: {stats:?}");
+        assert!(
+            stats.used_bytes > budget / 2,
+            "the first fill nearly fills the budget: {stats:?}"
+        );
+        stats.used_bytes
+    };
+
+    let cache = open(tmp.path(), budget, MIB, roomy()).await;
+    let stats = cache.stats();
+    assert_eq!(
+        stats.used_bytes, filled,
+        "the reopened cache counts its entries: {stats:?}"
+    );
+    fill(Arc::clone(&cache), second.clone()).await;
+    let stats = cache.stats();
+    assert!(
+        stats.used_bytes <= budget,
+        "after a restart and new fills: {stats:?}"
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+    drop(cache);
+
+    let half = budget / 2;
+    let cache = open(tmp.path(), half, MIB, roomy()).await;
+    cache.wait_idle().await;
+    // A reclaim runs down to the low watermark; counting entries before it
+    // ends would count ones it is about to evict.
+    poll_until(
+        Duration::from_secs(10),
+        "reclaim to the smaller budget's low watermark",
+        || {
+            let stats = cache.stats();
+            stats.used_bytes <= stats.low_watermark_bytes
+        },
+    )
+    .await;
+    let stats = cache.stats();
+    assert!(stats.used_bytes <= half, "{stats:?}");
+    assert!(stats.entries > 0, "entries kept: {stats:?}");
+    // With the store unreachable only resident entries can be read, and a
+    // read fills nothing that could evict them.
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    store.fail.store(true, Ordering::SeqCst);
+    let mut served = 0;
+    for (p, bytes) in first.iter().chain(&second) {
+        if let Ok(got) = cached.get_range(p, 0..MIB).await {
+            assert_same(&got, bytes, &format!("{p} after the reclaim"));
+            served += 1;
+        }
+    }
+    store.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        served, stats.entries,
+        "every kept entry is served: {stats:?}"
+    );
+}
+
 #[tokio::test]
 async fn tmp_files_removed_on_open() {
     let store = Arc::new(TestStore::default());
