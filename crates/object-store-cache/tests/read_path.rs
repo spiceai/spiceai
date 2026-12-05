@@ -2565,6 +2565,41 @@ async fn version_survives_a_restart() {
     assert_eq!(store.gets(), gets, "served from the cache");
 }
 
+/// On a versioned bucket, reads through the cache work with permission to
+/// read only an object's current version: once a fetch reported the version,
+/// later fills pin it by e-tag, never by version id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fills_need_no_permission_to_read_object_versions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    store.versioned.store(true, Ordering::SeqCst);
+    store.deny_version_gets.store(true, Ordering::SeqCst);
+    let p = Path::from("t/versioned.vortex");
+    let bytes = data(51, 3 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    for i in 0..3 {
+        let r = i * MIB..(i + 1) * MIB;
+        let got = cached
+            .get_range(&p, r.clone())
+            .await
+            .unwrap_or_else(|e| panic!("read of block {i}: {e}"));
+        assert_same(&got, &slice(&bytes, r), "block read");
+    }
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 3, "{:?}", cache.stats());
+    assert_eq!(
+        store.version_gets.load(Ordering::SeqCst),
+        0,
+        "GETs naming a version"
+    );
+}
+
 /// A read miss never waits for the cache's disk: with every entry write
 /// stuck, a read of far more blocks than the write queue holds still
 /// returns all its bytes, and the fills that did not fit are dropped and

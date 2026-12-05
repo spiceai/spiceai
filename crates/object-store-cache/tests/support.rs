@@ -356,6 +356,11 @@ pub(crate) struct TestStore {
     /// versioned bucket does, and serves a GET pinned to another version as
     /// a precondition failure.
     pub(crate) versioned: AtomicBool,
+    /// Refuses a GET that names a version, as S3 does for a role without
+    /// `s3:GetObjectVersion`.
+    pub(crate) deny_version_gets: AtomicBool,
+    /// GETs that named a version.
+    pub(crate) version_gets: AtomicU64,
 }
 
 impl TestStore {
@@ -449,6 +454,15 @@ impl ObjectStore for TestStore {
                 self.stall_point(location).await?;
             }
         } else {
+            if options.version.is_some() {
+                self.version_gets.fetch_add(1, Ordering::SeqCst);
+                if self.deny_version_gets.load(Ordering::SeqCst) {
+                    return Err(object_store::Error::PermissionDenied {
+                        path: location.to_string(),
+                        source: "AccessDenied: s3:GetObjectVersion".into(),
+                    });
+                }
+            }
             let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
             let swap = {
                 let mut swap = self.swap_before_get.lock();

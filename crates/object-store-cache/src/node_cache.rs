@@ -1238,8 +1238,14 @@ async fn get_pinned(
 ) -> Result<(Bytes, StoredMeta), ReadError> {
     let len = range.end - range.start;
     let mut options = GetOptions::new().with_range(Some(range));
+    // If-Match pins the version with permission to read the current object
+    // only; a version id needs `s3:GetObjectVersion` on a versioned bucket,
+    // and still answers once the object changed. So it is sent only when no
+    // e-tag is known. The reported version is checked either way.
     options.if_match.clone_from(&pin.e_tag);
-    options.version.clone_from(&pin.version);
+    if pin.e_tag.is_none() {
+        options.version.clone_from(&pin.version);
+    }
     let result = match inner.get_opts(path, options).await {
         Ok(result) => result,
         Err(object_store::Error::Precondition { .. }) => return Err(ReadError::Changed),
