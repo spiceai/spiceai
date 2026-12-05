@@ -148,39 +148,44 @@ pub(crate) async fn post(
     }
 }
 
-/// The `cdc:` dataset a push to `/v1/datasets/{name}/cdc` is for, under the
-/// name the ingest registry keys it by; `None` when no `cdc:` dataset has that
-/// name.
+/// The `cdc:` dataset a push to `/v1/datasets/{name}/cdc` is for, as its
+/// parsed name, which the runtime status keys its writer by; `None` when no
+/// `cdc:` dataset has that name.
 ///
-/// The registry keys a dataset by its parsed name (`'"events"'` in a Spicepod
-/// is `events`) and by that name's bare table name, so the writer accepts the
-/// push a refusal points to. An exact name wins over another dataset's bare
-/// table name.
+/// A push finds a dataset by the names the ingest registry keys it by: its
+/// parsed name, unquoted (`'"events"'` in a Spicepod is `events`), and that
+/// name's bare table name, so the writer accepts the push a refusal points
+/// to. An exact name wins over another dataset's bare table name. The parsed
+/// name is returned as it is, never parsed again from its unquoted text,
+/// which would fold a quoted mixed-case name (`'"Events"'`) to lowercase.
 #[cfg(feature = "debezium")]
 fn pushed_cdc_dataset(
     datasets: &[spicepod::component::dataset::Dataset],
     name: &str,
-) -> Option<String> {
+) -> Option<datafusion::common::TableReference> {
     use datafusion::common::TableReference;
 
-    let registered: Vec<(&spicepod::component::dataset::Dataset, String)> = datasets
+    let registered: Vec<(
+        &spicepod::component::dataset::Dataset,
+        TableReference,
+        String,
+    )> = datasets
         .iter()
         .map(|dataset| {
-            (
-                dataset,
-                TableReference::parse_str(&dataset.name).to_string(),
-            )
+            let parsed = TableReference::parse_str(&dataset.name);
+            let key = parsed.to_string();
+            (dataset, parsed, key)
         })
         .collect();
-    let (dataset, registered) = registered
+    let (dataset, parsed, _) = registered
         .iter()
-        .find(|(_, registered)| registered == name)
+        .find(|(_, _, key)| key == name)
         .or_else(|| {
             registered
                 .iter()
-                .find(|(_, registered)| registered.rsplit('.').next() == Some(name))
+                .find(|(_, _, key)| key.rsplit('.').next() == Some(name))
         })?;
-    dataset.from.starts_with("cdc:").then(|| registered.clone())
+    dataset.from.starts_with("cdc:").then(|| parsed.clone())
 }
 
 /// The refusal of a push to `name` on an instance that does not write it: the
@@ -190,8 +195,6 @@ fn pushed_cdc_dataset(
 /// writes.
 #[cfg(feature = "debezium")]
 async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<String> {
-    use datafusion::common::TableReference;
-
     let dataset = {
         let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
             .await
@@ -202,17 +205,14 @@ async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Optio
         runtime_request_context::AsyncMarker::new().await,
     );
     let df = crate::datafusion::request_context_extension::get_current_datafusion(&context);
-    match df
-        .runtime_status()
-        .dataset_writer(&TableReference::parse_str(&dataset))
-    {
+    match df.runtime_status().dataset_writer(&dataset) {
         // Only a writer the lease names: while none is known this instance may
         // be about to take the dataset over, so the push is not refused.
         runtime_status::WriterKnown::Shared(Some(writer))
             if writer != util::instance_id::instance_id() =>
         {
             Some(runtime_status::write_refused_off_writer_message(
-                &dataset,
+                &dataset.to_string(),
                 Some(&writer),
             ))
         }
@@ -239,37 +239,44 @@ mod tests {
     #[test]
     fn a_push_finds_its_cdc_dataset_by_the_name_the_registry_keys() {
         use super::pushed_cdc_dataset;
+        use datafusion::common::TableReference;
         use spicepod::component::dataset::Dataset;
 
         let datasets = [
             Dataset::new("cdc:events", r#""events""#),
+            Dataset::new("cdc:Mixed", r#""Mixed""#),
             Dataset::new("cdc:orders", "shop.orders"),
             Dataset::new("cdc:lines", "shop.lines"),
             Dataset::new("cdc:lines", "lines"),
             Dataset::new("postgres:public.items", "items"),
         ];
-        // A quoted name is registered as parsed.
+        // A quoted name is found by its unquoted text, and keeps its case.
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "events").as_deref(),
-            Some("events")
+            pushed_cdc_dataset(&datasets, "events"),
+            Some(TableReference::bare("events"))
+        );
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "Mixed"),
+            Some(TableReference::bare("Mixed"))
         );
         // A qualified name, and its bare table name.
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "shop.orders").as_deref(),
-            Some("shop.orders")
+            pushed_cdc_dataset(&datasets, "shop.orders"),
+            Some(TableReference::partial("shop", "orders"))
         );
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "orders").as_deref(),
-            Some("shop.orders")
+            pushed_cdc_dataset(&datasets, "orders"),
+            Some(TableReference::partial("shop", "orders"))
         );
         // An exact name wins over another dataset's bare table name.
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "lines").as_deref(),
-            Some("lines")
+            pushed_cdc_dataset(&datasets, "lines"),
+            Some(TableReference::bare("lines"))
         );
         // Only a `cdc:` dataset takes pushes, and only a dataset's names find it.
         assert_eq!(pushed_cdc_dataset(&datasets, "items"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, "missing"), None);
+        assert_eq!(pushed_cdc_dataset(&datasets, "mixed"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, r#""events""#), None);
     }
 }
