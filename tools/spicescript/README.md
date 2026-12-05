@@ -1033,6 +1033,20 @@ handle failures that depend on timing:
   details vary too much to list around a stable core (which reader saw a
   torn read, which operator ran out of memory).
 
+A fourth ties a failure to the one that causes it, which a signature alone
+cannot do:
+
+- `with: { key, capture, cause-capture }`: the failure is expected only when
+  the check named by `key` (same run and instance) failed too, `capture`'s
+  first group finds at least one value in this failure's message, and every
+  value it finds is among those `cause-capture` finds in the other's. A
+  rebuild that also reloads a dataset is one example: a reload is expected
+  only for a dataset the rebuild names. A failed `assert-log` lists the whole
+  lines each `lacks` or `count` matched (up to 20) under its problem for this;
+  a failure that matched more than it lists is never explained by `with`. A
+  failure that matches the signature but not `with` is reported as changed,
+  with the reason; recording keeps `with`.
+
 A generated query is labeled with the known defect shapes it uses (`not`,
 `decimal-int`, …): the names `avoid:` takes. Passing scripts avoid them, the
 same generators without `avoid:` in `known-failing/` record which queries
