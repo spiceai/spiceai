@@ -3014,8 +3014,10 @@ impl Staging {
                     if let Some(file) = file {
                         let _ = file.set_len(0);
                     }
-                    let _ = std::fs::remove_file(path);
+                    // Released before the removal, so a removed staging file
+                    // always means its capacity is back.
                     core.release_staging(reserved);
+                    let _ = std::fs::remove_file(path);
                 })
                 .await,
             );
