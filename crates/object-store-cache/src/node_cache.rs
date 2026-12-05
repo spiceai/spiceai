@@ -890,10 +890,10 @@ impl NodeCache {
     ///
     /// `namespace` identifies the backend `inner` reads in every block key,
     /// so two backends never share entries; it is also how
-    /// [`NodeCache::evict_unreferenced`] finds `inner`'s objects. Derive it from everything that decides which bytes
-    /// a path names: the scheme, the endpoint, the bucket or container, and
-    /// the prefix. Two stores with the same URL on different endpoints need
-    /// different namespaces. Never put credentials in it: it is written to
+    /// [`NodeCache::evict_unreferenced`] finds `inner`'s objects. Derive it
+    /// from everything that decides which bytes a path names: the scheme, the
+    /// endpoint, the bucket or container, and the prefix. Two stores with the
+    /// same URL on different endpoints need different namespaces. Never put credentials in it: it is written to
     /// disk in every entry.
     #[must_use]
     pub fn wrap(
@@ -989,10 +989,11 @@ impl NodeCache {
     }
 
     /// Closes the cache cleanly: skips entry writes still queued, waits for
-    /// those running, then seals the slab being written and writes its index, so the next open reads indexes only and does not
-    /// rescan it. Reads keep working afterwards, without filling the cache.
-    /// Dropping the cache without closing it leaves the slab being written to
-    /// be rescanned at the next open.
+    /// those running, then seals the slab being written and writes its index,
+    /// so the next open reads indexes only and does not rescan it. Reads keep
+    /// working afterwards, without filling the cache. Dropping the cache
+    /// without closing it leaves the slab being written to be rescanned at the
+    /// next open.
     ///
     /// # Errors
     ///
