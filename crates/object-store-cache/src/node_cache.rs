@@ -633,12 +633,18 @@ impl Hold {
         if paths.is_empty() {
             return Ok(0);
         }
+        // Held paths take no new entry writes, so only those with writes
+        // running now are waited for.
+        let mut writing = Vec::new();
         {
             let mut gates = self.core.gates.lock();
             let mut held = self.paths.lock();
             let by_path = gates.stores.entry(Arc::clone(&self.ns.name)).or_default();
             for path in &paths {
                 let gate = by_path.entry(Arc::clone(path)).or_default();
+                if gate.putting > 0 {
+                    writing.push(Arc::clone(path));
+                }
                 gate.held += 1;
                 gate.generation += 1;
                 if self.kind == HoldKind::Change {
@@ -650,9 +656,7 @@ impl Hold {
                 entry.fenced_at = gate.generation;
             }
         }
-        for path in &paths {
-            self.core.until_no_puts(&self.ns.name, path).await;
-        }
+        self.core.until_no_puts(&self.ns.name, writing).await;
         self.core.remove_paths(&self.ns, &paths).await
     }
 
@@ -2409,10 +2413,7 @@ impl Core {
                 uploads.remove(&**path);
             }
         }
-        let objects: Vec<ObjectKey> = paths
-            .iter()
-            .flat_map(|path| self.store.object_keys(&ns.name, path))
-            .collect();
+        let objects = self.store.object_keys(&ns.name, paths);
         match self.store.remove_objects(&objects).await {
             Ok(bytes) => {
                 add(&self.counters.evicted_unreferenced, bytes);
@@ -2466,14 +2467,16 @@ impl Core {
         }
     }
 
-    /// Waits until no entry write of the object is running.
-    async fn until_no_puts(&self, store: &str, path: &str) {
+    /// Waits until no entry write of any of the objects at `paths` is
+    /// running.
+    async fn until_no_puts(&self, store: &str, mut paths: Vec<Arc<str>>) {
+        if paths.is_empty() {
+            return;
+        }
         wait_until(&self.gate_changed, || {
-            self.gates
-                .lock()
-                .get_mut(store, path)
-                .is_none_or(|g| g.putting == 0)
-                .then_some(())
+            let mut gates = self.gates.lock();
+            paths.retain(|path| gates.get_mut(store, path).is_some_and(|g| g.putting > 0));
+            paths.is_empty().then_some(())
         })
         .await;
     }

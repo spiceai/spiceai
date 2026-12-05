@@ -456,9 +456,9 @@ pub trait BlockStore: Send + Sync + Debug {
     /// boundary (every path for an empty prefix), the store holds at least one
     /// block of.
     fn paths_under(&self, store: &str, prefix: &str) -> Vec<Arc<str>>;
-    /// The objects at `path` of namespace `store` the store holds at least one
-    /// block of: one per object size held (normally one).
-    fn object_keys(&self, store: &str, path: &str) -> Vec<ObjectKey>;
+    /// The objects at `paths` of namespace `store` the store holds at least
+    /// one block of: one per object size held at a path (normally one).
+    fn object_keys(&self, store: &str, paths: &[Arc<str>]) -> Vec<ObjectKey>;
 
     /// The size and metadata of object `path` of namespace `store` whose
     /// blocks of `block_size` bytes the store holds, when it holds blocks of

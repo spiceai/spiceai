@@ -174,8 +174,8 @@ impl BlockStore for FaultStore {
     fn paths_under(&self, store: &str, prefix: &str) -> Vec<Arc<str>> {
         self.inner.paths_under(store, prefix)
     }
-    fn object_keys(&self, store: &str, path: &str) -> Vec<ObjectKey> {
-        self.inner.object_keys(store, path)
+    fn object_keys(&self, store: &str, paths: &[Arc<str>]) -> Vec<ObjectKey> {
+        self.inner.object_keys(store, paths)
     }
     fn object_info(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo> {
         self.inner.object_info(store, path, block_size)

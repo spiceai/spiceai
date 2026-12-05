@@ -180,18 +180,25 @@ impl Known {
 #[derive(Debug)]
 pub(crate) struct Sizes {
     /// In path order, so a reconcile of one prefix visits only its paths.
-    noted: BTreeMap<NotedPath, Known>,
-    others: Lru<Path, Known>,
+    noted: BTreeMap<PathKey, Known>,
+    others: Lru<PathKey, Known>,
 }
 
-/// A noted path, looked up by its string: [`Path`] orders by its string, so
-/// borrowing it as `str` keeps the map's order and allows string ranges.
+/// A path, looked up by its string: [`Path`] compares and orders by its
+/// string, and is hashed here as that string, so borrowing it as `str` keeps
+/// the maps' order and lookups, allows string ranges, and needs no parse.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct NotedPath(Path);
+struct PathKey(Path);
 
-impl Borrow<str> for NotedPath {
+impl Borrow<str> for PathKey {
     fn borrow(&self) -> &str {
         self.0.as_ref()
+    }
+}
+
+impl std::hash::Hash for PathKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        <str as std::hash::Hash>::hash(self.0.as_ref(), state);
     }
 }
 
@@ -209,7 +216,7 @@ impl Sizes {
     fn known(&mut self, location: &Path) -> Option<&Known> {
         match self.noted.get(location.as_ref()) {
             Some(known) => Some(known),
-            None => self.others.get(location),
+            None => self.others.get(location.as_ref()),
         }
     }
 
@@ -241,7 +248,7 @@ impl Sizes {
         let known = Known::full(meta);
         match self.noted.get_mut(location.as_ref()) {
             Some(noted) => *noted = known,
-            None => self.others.insert(location, known),
+            None => self.others.insert(PathKey(location), known),
         }
     }
 
@@ -254,8 +261,12 @@ impl Sizes {
         if let Some(noted) = self.noted.get_mut(location.as_ref()) {
             *noted = known(noted.meta.as_ref());
         } else {
-            let next = known(self.others.peek(location).and_then(|k| k.meta.as_ref()));
-            self.others.insert(location.clone(), next);
+            let next = known(
+                self.others
+                    .peek(location.as_ref())
+                    .and_then(|k| k.meta.as_ref()),
+            );
+            self.others.insert(PathKey(location.clone()), next);
         }
     }
 
@@ -265,11 +276,11 @@ impl Sizes {
         let meta = self
             .noted
             .get(location.as_ref())
-            .or_else(|| self.others.peek(location))
+            .or_else(|| self.others.peek(location.as_ref()))
             .and_then(|k| k.meta.clone().filter(|m| m.size == size));
-        self.others.remove(location);
+        self.others.remove(location.as_ref());
         self.noted
-            .insert(NotedPath(location.clone()), Known { size, meta });
+            .insert(PathKey(location.clone()), Known { size, meta });
     }
 
     /// Drops noted sizes under `prefix` for which `keep` returns false.
@@ -289,15 +300,9 @@ impl Sizes {
         visited
     }
 
-    fn remove(&mut self, location: &Path) {
-        self.noted.remove(location.as_ref());
-        self.others.remove(location);
-    }
-
     pub(crate) fn remove_str(&mut self, location: &str) {
-        if let Ok(p) = Path::parse(location) {
-            self.remove(&p);
-        }
+        self.noted.remove(location);
+        self.others.remove(location);
     }
 }
 

@@ -2024,8 +2024,12 @@ impl BlockStore for SlabStore {
         self.objects.lock().paths_under(store, prefix)
     }
 
-    fn object_keys(&self, store: &str, path: &str) -> Vec<ObjectKey> {
-        self.objects.lock().of_path(store, path)
+    fn object_keys(&self, store: &str, paths: &[Arc<str>]) -> Vec<ObjectKey> {
+        let objects = self.objects.lock();
+        paths
+            .iter()
+            .flat_map(|path| objects.of_path(store, path))
+            .collect()
     }
 
     fn object_info(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo> {
@@ -2382,7 +2386,7 @@ mod tests {
         }
         assert_eq!(store.len(), others + 5);
         let object = |path: &str| {
-            let keys = store.object_keys("s3://bucket/", path);
+            let keys = store.object_keys("s3://bucket/", &[path.into()]);
             assert_eq!(keys.len(), 1, "one size of {path}");
             keys
         };
@@ -2404,7 +2408,7 @@ mod tests {
         drop(store);
         let store = SlabStore::open(tmp.path(), 64 << 10).await.expect("reopen");
         assert_eq!(store.len(), others + 2);
-        let b = store.object_keys("s3://bucket/", "t/b.vortex");
+        let b = store.object_keys("s3://bucket/", &["t/b.vortex".into()]);
         store.removal_visits.store(0, Ordering::Relaxed);
         let removed = store.remove_objects(&b).await.expect("remove b");
         assert_eq!(removed, 200, "the two blocks of b");
@@ -2414,6 +2418,11 @@ mod tests {
             "entries looked at after a reopen"
         );
         assert_eq!(store.len(), others);
-        assert_eq!(store.object_keys("s3://bucket/", "t/b.vortex").len(), 0);
+        assert_eq!(
+            store
+                .object_keys("s3://bucket/", &["t/b.vortex".into()])
+                .len(),
+            0
+        );
     }
 }
