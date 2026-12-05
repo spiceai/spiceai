@@ -1171,10 +1171,14 @@ run() {
   rc=$?
   kill "$sampler" 2>/dev/null
   wait "$sampler" 2>/dev/null
+  # Unknown stays unknown: a sample after verify cannot vouch for the samples
+  # that were not kept.
   local min_free last_free
   min_free=$(cat "$min_free_file" 2>/dev/null)
   last_free=$(free_gib)
-  [[ ! "$last_free" =~ ^[0-9]+$ ]] || { [[ "$min_free" =~ ^[0-9]+$ ]] && (( min_free <= last_free )); } || min_free=$last_free
+  if [[ "$min_free" =~ ^[0-9]+$ && "$last_free" =~ ^[0-9]+$ ]] && (( last_free < min_free )); then
+    min_free=$last_free
+  fi
   # verify returned, so its build finished, passing or failing; cargo's own
   # fingerprints describe it.
   mv -f "$state/lock.building" "$state/lock.built"
@@ -1216,14 +1220,16 @@ run() {
   # sample (taken every 2 s, and once more after verify; the linker deletes
   # its partial output, so free space may be back by then). Or verify put the
   # failure down to the disk (it greps the build's output for ENOSPC, which a
-  # test could also print) and the disk did run low: under 10 GiB at a sample,
-  # or the samples could not be kept.
+  # test could also print) and the disk did run low: under 5 GiB at a sample
+  # (a fill undone between samples gives back at most the partial output of
+  # one link, 1.6 GiB for the largest test binary measured), or the samples
+  # could not be kept.
   local disk_said=0
   rm -f "/dev/shm/signoff-min-free-${id}"
   grep -q '^description=.*Runner out of disk' "$run_dir/verdict" 2>/dev/null && disk_said=1
   echo "Lowest free disk during the checks: ${min_free:-unknown} GiB"
   if (( rc != 0 )) && { { [[ "$min_free" =~ ^[0-9]+$ ]] && (( min_free < 2 )); } \
-      || { (( disk_said )) && { [[ ! "$min_free" =~ ^[0-9]+$ ]] || (( min_free < 10 )); }; }; }; then
+      || { (( disk_said )) && { [[ ! "$min_free" =~ ^[0-9]+$ ]] || (( min_free < 5 )); }; }; }; then
     echo "✗ the box's disk filled during the run, so the checks reached no verdict and nothing will be posted. The next run clears space before it builds"
     printf 'sha=%s\nverdict=incomplete\nelapsed=%s\ndescription=\nmessage=%s\n' \
       "$sha" "$(( SECONDS - start ))" "the sign-off box's disk filled during the run — sign off again" >"$run_dir/verdict"
