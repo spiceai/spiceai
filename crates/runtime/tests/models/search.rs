@@ -517,7 +517,7 @@ fn normalize_search_response_json(
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF)
         // or near truncation boundaries (model2vec scores vary ±0.01 across CI runners),
-        // we round scores before comparing and also order based on primary key.
+        // we round scores before comparing, then order ties by primary key.
         matches.sort_by(|a, b| {
             let Some(Value::Number(num_a)) = a.get("_score") else {
                 return Ordering::Greater;
@@ -553,28 +553,27 @@ fn normalize_search_response_json(
                 return Ordering::Greater;
             }
 
-            if sort_ties_by_matches {
-                let matches_a = a
-                    .get("matches")
-                    .map(|value| serde_json::to_string(value).unwrap_or_default())
-                    .unwrap_or_default();
-                let matches_b = b
-                    .get("matches")
-                    .map(|value| serde_json::to_string(value).unwrap_or_default())
-                    .unwrap_or_default();
-                let matches_cmp = matches_a.cmp(&matches_b);
-                if matches_cmp != Ordering::Equal {
-                    return matches_cmp;
+            // The server builds `primary_key` from a hash map, so sort its columns to
+            // compare composite keys the same way in every run.
+            let pk_cmp = match (a.get("primary_key"), b.get("primary_key")) {
+                (Some(Value::Object(a_pks)), Some(Value::Object(b_pks))) => {
+                    sorted_primary_key(b_pks).cmp(&sorted_primary_key(a_pks))
                 }
+                _ => Ordering::Equal,
+            };
+            if pk_cmp != Ordering::Equal || !sort_ties_by_matches {
+                return pk_cmp;
             }
 
-            let Some(Value::Object(a_pks)) = a.get("primary_key") else {
-                return Ordering::Equal;
-            };
-            let Some(Value::Object(b_pks)) = b.get("primary_key") else {
-                return Ordering::Equal;
-            };
-            format!("{b_pks:?}").cmp(&format!("{a_pks:?}"))
+            let matches_a = a
+                .get("matches")
+                .map(|value| serde_json::to_string(value).unwrap_or_default())
+                .unwrap_or_default();
+            let matches_b = b
+                .get("matches")
+                .map(|value| serde_json::to_string(value).unwrap_or_default())
+                .unwrap_or_default();
+            matches_a.cmp(&matches_b)
         });
 
         for m in matches {
@@ -602,6 +601,15 @@ fn normalize_search_response_json(
     sort_json_keys(&mut json);
 
     json
+}
+
+fn sorted_primary_key(pks: &serde_json::Map<String, Value>) -> Vec<(&str, String)> {
+    let mut columns: Vec<_> = pks
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.to_string()))
+        .collect();
+    columns.sort();
+    columns
 }
 
 fn normalize_search_response(json: Value, round_scores: bool) -> String {
@@ -1970,7 +1978,6 @@ async fn test_text_search_metadata() -> Result<(), anyhow::Error> {
 
 #[cfg(feature = "flightsql")]
 #[tokio::test]
-#[ignore = "Failing. https://github.com/spiceai/spiceai/issues/10634"]
 async fn test_multi_column_w_existing_embedding() -> Result<(), anyhow::Error> {
     use spicepod::{acceleration::Acceleration, param::Params};
 
