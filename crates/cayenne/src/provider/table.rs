@@ -28099,11 +28099,20 @@ impl CayenneTableProvider {
             tokio::task::yield_now().await;
             let result = async {
                 let _write_guard = table.write_lock.lock().await;
-                table
+                let flushed = table
                     .checkpoint_inlined_data_if_memtable_pressure_exceeded()
-                    .await
+                    .await;
+                #[cfg(test)]
+                table.test_mem_tier_step("AutoFlushRelease").await;
+                flushed
             }
             .await;
+            // The flush scheduled the compaction pass it made due while it held
+            // `write_lock`, and a pass that excludes writers (a table with a
+            // primary key on position deletes) declines rather than wait for it.
+            // Asked again once the lock is released, the scheduler starts a pass
+            // if one is still due.
+            table.schedule_post_write_compaction();
 
             let failed = if let Err(e) = result {
                 tracing::warn!(
@@ -45096,12 +45105,24 @@ impl CayenneTableProvider {
     /// dropped so the caller can fold it into the delete's reported row count.
     /// The caller MUST hold `write_lock` (as the delete sinks do), so no
     /// concurrent CDC apply mutates the tier between the capture and the clear,
-    /// and must not hold `mem_checkpoint_lock`, which this takes after it on a
-    /// catalog that records source positions.
+    /// and must not hold `mem_checkpoint_lock`, which this takes after it.
     pub(crate) async fn purge_mem_tier_all(&self) -> Result<u64> {
         if self.mem_tier.is_empty() {
             return Ok(0);
         }
+        #[cfg(test)]
+        self.test_mem_tier_step("PurgeWait").await;
+        // The tier is discarded only under `mem_checkpoint_lock`, as an overwrite
+        // discards it, so no checkpoint or seal is in flight with a prefix it
+        // captured. A checkpoint clears its prefix from the tier by segment count
+        // once its snapshot is published: after a discard it would clear rows
+        // written since, and publish rows this delete counted as removed. Every
+        // source position is recorded under the same lock, in epoch order, so a
+        // checkpoint in flight never records its earlier position after this
+        // delete's. Taken before anything is counted or discarded, in the
+        // `write -> mem` order a spill takes, so a caller cancelled while it waits
+        // has changed nothing in the tier.
+        let _checkpoint = self.mem_checkpoint_lock_for_writer().lock_owned().await;
         // Count the visible rows removed BEFORE the clear empties the segments
         // (write_lock held by the caller, so no append lands in between).
         let mut removed_rows: u64 = 0;
@@ -45114,22 +45135,6 @@ impl CayenneTableProvider {
             }
         }
         if let Some(source_epoch) = self.discard_mem_tier().await? {
-            #[cfg(test)]
-            self.test_mem_tier_step("PurgeTell").await;
-            // A catalog that records source positions records each under
-            // `mem_checkpoint_lock`, in epoch order: a checkpoint or seal in
-            // flight holds it until it has told its source its earlier
-            // position, which recorded after the discard's would replace it.
-            // Taken once the rows are discarded, in the `write -> mem` order a
-            // spill takes, so a caller cancelled while it waits has applied the
-            // whole delete, and its source replays from the position it last
-            // acknowledged. On any other catalog the order of the source's
-            // acknowledgements does not matter, so the discard waits for nothing.
-            let _checkpoint = if self.catalog().commits_source_positions() {
-                Some(self.mem_checkpoint_lock_for_writer().lock_owned().await)
-            } else {
-                None
-            };
             self.fire_slot_advancer(source_epoch).await;
         }
         Ok(removed_rows)
@@ -46757,13 +46762,9 @@ impl CayenneTableProvider {
     /// scans its `ListingTable`s directly rather than under `listing_fence`, so it
     /// carries no barrier of its own against a checkpoint still in flight.
     ///
-    /// There is deliberately no empty-tier fast path. An empty tier does not imply
-    /// nothing is in flight: [`Self::purge_mem_tier_all`] clears a captured but
-    /// not-yet-published prefix while holding only `write_lock`, so a checkpoint
-    /// that captured those rows and is still encoding off-lock leaves the tier
-    /// reading empty with its snapshot unpublished. Awaiting `mem_checkpoint_lock`
-    /// unconditionally is what makes that checkpoint's snapshot visible before the
-    /// caller captures its scan sources.
+    /// There is deliberately no empty-tier fast path: awaiting `mem_checkpoint_lock`
+    /// whatever the tier holds makes the snapshot of any checkpoint or seal in
+    /// flight visible before the caller captures its scan sources.
     ///
     /// The caller holds `write_lock`; the checkpoint takes `mem_checkpoint_lock`
     /// itself — the `write -> mem` order every other holder settles on, and the one

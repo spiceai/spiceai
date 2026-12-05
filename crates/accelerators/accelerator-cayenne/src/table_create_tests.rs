@@ -54,6 +54,18 @@ fn schema() -> SchemaRef {
 /// `name` under `runtime.params.cayenne_vnext: {flag}`, in `mode`, with its data and
 /// metastore under `base`.
 fn dataset(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerationSource {
+    dataset_on(base, base, name, flag, mode)
+}
+
+/// [`dataset`] on an instance whose metastore and local data are under `host`, with
+/// the state location under `base`.
+fn dataset_on(
+    base: &Path,
+    host: &Path,
+    name: &str,
+    flag: &str,
+    mode: Mode,
+) -> TestAccelerationSource {
     let mut app = AppBuilder::new("metastore-move")
         .with_runtime_params(
             [(CAYENNE_VNEXT_PARAM.to_string(), flag.to_string())]
@@ -74,12 +86,12 @@ fn dataset(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerationS
     });
     let mut params = vec![(
         "cayenne_metadata_dir".to_string(),
-        base.join("metadata").to_string_lossy().into_owned(),
+        host.join("metadata").to_string_lossy().into_owned(),
     )];
     if flag != "enabled" {
         params.push((
             "cayenne_file_path".to_string(),
-            base.join("data").to_string_lossy().into_owned(),
+            host.join("data").to_string_lossy().into_owned(),
         ));
     }
     TestAccelerationSource::new(name)
@@ -562,6 +574,41 @@ async fn a_placed_dataset_dropped_for_file_create_says_so_at_the_default_level()
         1,
         "the drop is reported once, under the operator-facing target"
     );
+}
+
+/// With the flag disabled, only an instance whose metadata directory has used the
+/// object-native metastore reads the state location for a dataset. An instance with
+/// a new metadata directory does not, so a dataset only the object-native metastore
+/// holds loads there from its source into `SQLite`, as a new dataset does, rather
+/// than being refused; an instance that has used that metastore refuses it.
+#[tokio::test]
+async fn with_the_flag_off_a_new_metadata_directory_loads_from_the_source_into_sqlite() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "flag_off_new_host";
+
+    let flag_on = dataset(base.path(), name, "enabled", Mode::File);
+    let (accelerator, table) = start(&flag_on).await;
+    load(&accelerator, &flag_on, &table, 0..1_000).await;
+    drop((accelerator, table));
+    assert_native_move_refused(&dataset(base.path(), name, "disabled", Mode::File)).await;
+
+    let host = tempfile::tempdir().expect("temp dir");
+    let new_host = dataset_on(base.path(), host.path(), name, "disabled", Mode::File);
+    let (accelerator, table) = start(&new_host).await;
+    let on_sqlite = files_outside_the_location(host.path())
+        .keys()
+        .any(|path| path.ends_with("cayenne.db"));
+    assert_eq!(
+        (
+            row_count(&table).await,
+            marked_loaded(&accelerator, &new_host).await,
+            on_sqlite
+        ),
+        (0, false, true),
+        "the new instance creates the dataset on SQLite, empty and not loaded"
+    );
+    load(&accelerator, &new_host, &table, 0..500).await;
+    assert_eq!(row_count(&table).await, 500, "it loads from its source");
 }
 
 /// The other direction of the `cayenne-vnext` sequence: created in the object-native
