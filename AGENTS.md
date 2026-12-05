@@ -193,10 +193,16 @@ Details: `docs/dev/metrics.md` (*Choosing an instrument*).
 
 A new defaulted trait method silently no-ops in wrapper impls: it compiles, then regresses at runtime. In #10460, `DataConnector::register_object_stores` was never forwarded by `EmbeddingConnector`, `FullTextConnector`, or `DeferredConnector`, and cluster executors hit `BareRedirect` S3 errors. When adding or changing a trait method:
 
-1. Find every impl: `rg -n "impl\s+(\w+\s+for\s+)?<TraitName>\b" crates/`. Known wrappers: `DataConnector` (`EmbeddingConnector`, `FullTextConnector`, `DeferredConnector`); `TableProvider` (`AcceleratedTable`, `FederatedTable`, view, sink, and partition providers, including `statistics()`). The same applies to `Read`, `ReadWrite`, `Catalog`, `SecretStore`, `Chat`, `Embed`, and `Nql`.
-2. Forward the method explicitly in each wrapper. Inheriting even a no-op default is almost always a bug.
-3. Prefer no default impl on wrapped traits, so the compiler finds the wrappers. If back-compat forces a default, document the forwarding requirement on the method.
-4. Add an integration test on the wrapped path.
+1. Find every wrapper impl: `rg -n "impl\s+(\w+\s+for\s+)?<TraitName>\b" crates/`. Known wrapped traits:
+   - `DataConnector`: `EmbeddingConnector`, `FullTextConnector`, `ElasticsearchFullTextConnector`, `DeferredConnector`.
+   - `TableProvider`: `SpiceTable` (`crates/spice-table/src/layer.rs`) is the only `TableProvider` Spice puts around a connector's provider, and it implements every method once. A capability on top of it (`AcceleratedTable`, `PolyTableProvider`, `MetadataEnrichedTableProvider`, `EmbeddingTable`, `VectorScanTableProvider`, and others) implements `TableLayer`, whose methods all default to the layer beneath. So forward a new `TableProvider` method in `SpiceTable`, not in each layer. Direct `TableProvider` impls that wrap another provider still forward by hand, **including `statistics()`**: `SwappableTableProvider`, `PartitionTableProvider`, `IndexedMemTable`, `EnsureSchema`, `UpsertDedupTableProvider`. `FederatedTable` implements `FederatedTableProvider`.
+   - `Index` (`crates/spice-table`): `CompoundSearchIndex`, `CompoundVectorIndex`, `ChunkedSearchIndex`, `ChunkedVectorIndex`. Several of its methods carry an explicit "Wrapper implementations MUST forward this" note.
+   - `Chat`: `ChatWrapper`, `ToolUsingChat`, `RouterModel`. `Embed`: `TaskEmbed`.
+   - `Read`, `ReadWrite`, `CatalogConnector`, `SecretStore`.
+2. Forward the method explicitly in each wrapper. Inheriting even a no-op default is almost always a bug, because the inner type may have meaningful behavior.
+3. Put `#[deny(clippy::missing_trait_methods)]` on every wrapper impl (for example `SwappableTableProvider`, `UpsertDedupTableProvider`, `EmbeddingConnector`). It turns "forgot to forward" into a compile error, the only check that catches this class mechanically. A `TableLayer` impl does not need it: its defaults forward by design.
+4. Prefer no default impl on wrapped traits, so the compiler finds the wrappers. If back-compat forces a default, document the forwarding requirement on the method.
+5. Add an integration test on the wrapped path. Unit tests do not catch defaulted no-ops.
 
 ## Testing
 
