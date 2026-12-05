@@ -2185,14 +2185,31 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
             at_first <= window,
             "{size}: the store produced {at_first} bytes before the caller got its first chunk"
         );
+        let mut at = first.len() as u64;
+        assert_same(&first, &generated(0..at), "first chunk");
+        // Past the first chunk, so the later chunks are read ahead.
+        while at <= window {
+            let chunk = stream.next().await.expect("a chunk").expect("chunk");
+            let end = at + chunk.len() as u64;
+            assert_same(&chunk, &generated(at..end), &format!("{at}..{end}"));
+            at = end;
+        }
+        // Once the GETs in flight landed, a paused caller fetches nothing more,
+        // and holds at most the read-ahead: 16 GETs of 8 MiB.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let landed = pulled.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             pulled.load(Ordering::SeqCst),
-            at_first,
+            landed,
             "{size}: a paused caller fetches nothing more"
         );
-        let mut at = first.len() as u64;
-        assert_same(&first, &generated(0..at), "first chunk");
+        assert!(
+            landed - at <= 16 * 8 * MIB,
+            "{size}: {} bytes fetched ahead of the caller",
+            landed - at
+        );
+        assert!(landed > at, "{size}: the read fetched ahead");
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.expect("chunk");
             let end = at + chunk.len() as u64;
@@ -2227,8 +2244,61 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
     }
 }
 
-/// A streamed read hands out its first GET's bytes while its later GETs are
-/// still in flight, rather than after a whole window landed.
+/// A caller that stops pulling pins at most the read-ahead (16 GETs of
+/// 8 MiB) fetched ahead of what it was handed, at every point of a long read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_caller_pins_at_most_the_read_ahead() {
+    let size = 256 * MIB;
+    let bound = 16 * 8 * MIB;
+    let mem = InMemory::new();
+    let p = Path::from("t/big.vortex");
+    mem.put(&p, PutPayload::from_static(b"x"))
+        .await
+        .expect("put");
+    let mut meta = mem.head(&p).await.expect("head");
+    meta.size = size;
+    let pulled = Arc::new(AtomicU64::new(0));
+    let generated_store = Arc::new(GeneratedStore {
+        meta,
+        pulled: Arc::clone(&pulled),
+        gate: None,
+    });
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(NodeCacheConfig {
+        budget_bytes: 2 << 30,
+        ..config(tmp.path())
+    })
+    .await
+    .expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&generated_store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let mut stream = cached.get(&p).await.expect("get").into_stream();
+    let mut handed = 0u64;
+    let mut most = 0u64;
+    let mut pauses = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.expect("chunk");
+        assert_same(&chunk, &generated(handed..handed + chunk.len() as u64), "chunk");
+        handed += chunk.len() as u64;
+        // Pause every 16 MiB, long enough for every GET in flight to land.
+        if handed % (16 * MIB) == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pauses += 1;
+            let held = pulled.load(Ordering::SeqCst) - handed;
+            most = most.max(held);
+            assert!(held <= bound, "{held} bytes fetched ahead of the caller at {handed}");
+        }
+    }
+    assert_eq!(handed, size);
+    assert_eq!(pauses, 16);
+    assert!(most > 0, "the read fetched ahead at least once");
+}
+
+/// A streamed read hands out each GET's bytes as it lands: the first chunk,
+/// and the second, while every later GET is still held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_bytes_are_handed_out_before_later_gets_finish() {
     let size = 64 * MIB;
@@ -2243,7 +2313,7 @@ async fn first_bytes_are_handed_out_before_later_gets_finish() {
     let generated_store = Arc::new(GeneratedStore {
         meta,
         pulled: Arc::new(AtomicU64::new(0)),
-        gate: Some((8 * MIB, Arc::clone(&gate))),
+        gate: Some((16 * MIB, Arc::clone(&gate))),
     });
     let tmp = tempfile::tempdir().expect("tempdir");
     let cache = NodeCache::open(config(tmp.path())).await.expect("open");
@@ -2256,16 +2326,21 @@ async fn first_bytes_are_handed_out_before_later_gets_finish() {
         cached.get(&p).await.expect("get").into_stream()
     })
     .await
-    .expect("the read starts while every GET past the first is held");
-    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
-        .await
-        .expect("the first bytes arrive while every GET past the first is held")
-        .expect("a chunk")
-        .expect("chunk");
-    assert!(!first.is_empty() && first.len() as u64 <= 8 * MIB, "{}", first.len());
-    assert_same(&first, &generated(0..first.len() as u64), "first chunk");
+    .expect("the read starts while every GET past the second is held");
+    // The first two chunks (16 MiB) arrive while every later GET is held.
+    let mut at = 0u64;
+    while at < 16 * MIB {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the first two chunks arrive while every later GET is held")
+            .expect("a chunk")
+            .expect("chunk");
+        let end = at + chunk.len() as u64;
+        assert_same(&chunk, &generated(at..end), &format!("{at}..{end}"));
+        at = end;
+    }
+    assert_eq!(at, 16 * MIB);
     gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS >> 1);
-    let mut at = first.len() as u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.expect("chunk");
         let end = at + chunk.len() as u64;
