@@ -30,7 +30,7 @@ use futures::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::testing::{
-    self, BlockKey, BlockStore, SlabStore, StoredMeta, Tuning, entry_len,
+    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning, entry_len,
 };
 use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
@@ -523,12 +523,16 @@ fn dat_files(dir: &std::path::Path) -> Vec<(String, u64)> {
 async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
-    let key = |path: &str, size: u64| BlockKey {
-        store: NS.into(),
-        path: path.into(),
-        object_size: size,
-        block_size: size,
-        index: 0,
+    let key = |path: &str, size: u64| {
+        BlockKey::new(
+            ObjectKey {
+                store: NS.into(),
+                path: path.into(),
+                object_size: size,
+                block_size: size,
+            },
+            0,
+        )
     };
     let small = key("t/small.vortex", 4096);
     slabs

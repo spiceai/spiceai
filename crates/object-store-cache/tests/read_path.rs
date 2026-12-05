@@ -42,7 +42,7 @@ use object_store::{
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions,
 };
-use object_store_cache::testing::{self, BlockKey, BlockStore, SlabStore, StoredMeta, Tuning};
+use object_store_cache::testing::{self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning};
 use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -1233,13 +1233,15 @@ async fn old_format_directory_is_quarantined_and_refilled() {
     let obj = data(0x0D1D_F04D, MIB);
     put(&store, "d/old.vortex", &obj).await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let key = BlockKey {
-        store: "s3://bucket/".into(),
-        path: "d/old.vortex".into(),
-        object_size: MIB,
-        block_size: MIB,
-        index: 0,
-    };
+    let key = BlockKey::new(
+        ObjectKey {
+            store: "s3://bucket/".into(),
+            path: "d/old.vortex".into(),
+            object_size: MIB,
+            block_size: MIB,
+        },
+        0,
+    );
     let slabs = SlabStore::open(tmp.path(), 8 * MIB)
         .await
         .expect("open slabs");

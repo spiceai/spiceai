@@ -33,7 +33,7 @@ use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use object_store_cache::testing::{
-    self, BlockKey, BlockStore, Reserve, SlabStore, StoredMeta, Tuning, entry_len,
+    self, BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Tuning, entry_len,
 };
 use object_store_cache::{
     Error, NodeCache, NodeCacheConfig, NodeCacheStats, Space, Statvfs, VolumeSpace,
@@ -1506,13 +1506,15 @@ async fn entry_embedded_in_a_payload_is_never_served() {
         let slabs = SlabStore::open(scratch.path(), 8 * MIB)
             .await
             .expect("scratch");
-        let k = BlockKey {
-            store: "s3://bucket/".into(),
-            path: b.as_ref().into(),
-            object_size: b_len,
-            block_size: MIB,
-            index: 0,
-        };
+        let k = BlockKey::new(
+            ObjectKey {
+                store: "s3://bucket/".into(),
+                path: b.as_ref().into(),
+                object_size: b_len,
+                block_size: MIB,
+            },
+            0,
+        );
         slabs
             .put(&k, fake.clone(), &StoredMeta::NONE)
             .await

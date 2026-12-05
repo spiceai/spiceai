@@ -648,12 +648,7 @@ fn scan_slab(path: &Path) -> std::io::Result<(Listed, u64)> {
             break;
         }
         let entry_len = entry_len(h.data_len as u64);
-        let object = ObjectKey {
-            store: Arc::clone(&key.store),
-            path: Arc::clone(&key.path),
-            object_size: key.object_size,
-            block_size: key.block_size,
-        };
+        let object = key.object().clone();
         let meta = StoredMeta::decode(codec::header_meta(&page, &h))
             .map(|(m, _)| m)
             .unwrap_or_default();
@@ -1428,7 +1423,7 @@ impl SlabStore {
             let object = {
                 let mut index = self.index.write();
                 let mut objects = self.objects.lock();
-                let k = w.key;
+                let k = w.key.object();
                 // The older copy is unlisted before the new one is recorded:
                 // both carry the same digest.
                 if let Some(old) = index.remove(&w.digest) {
@@ -1649,7 +1644,7 @@ fn plan(
     };
     Planned::Read(PartPlan {
         pos,
-        enc: key.encode(),
+        enc: Arc::clone(key.encoded()),
         digest,
         loc,
         part,
@@ -1661,7 +1656,7 @@ fn plan(
 /// is the block's, and `covering` is its chunk-aligned range.
 struct PartPlan {
     pos: usize,
-    enc: Vec<u8>,
+    enc: Arc<[u8]>,
     digest: Digest,
     loc: Loc,
     part: Range<usize>,
@@ -1834,7 +1829,7 @@ fn read_separately(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRea
 #[async_trait]
 impl BlockStore for SlabStore {
     async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()> {
-        let enc = key.encode();
+        let enc = Arc::clone(key.encoded());
         let entry_len = entry_len(bytes.len() as u64);
         ensure!(
             entry_len <= self.slab_bytes,
@@ -2070,14 +2065,17 @@ mod tests {
         found.iter().map(|b| b.as_ref().map(Bytes::len)).collect()
     }
 
-    fn key(i: u64) -> BlockKey {
-        BlockKey {
+    fn object(path: &str, object_size: u64, block_size: u64) -> ObjectKey {
+        ObjectKey {
             store: "s3://bucket/".into(),
-            path: "t/a.vortex".into(),
-            object_size: 1 << 30,
-            block_size: 1 << 20,
-            index: i,
+            path: path.into(),
+            object_size,
+            block_size,
         }
+    }
+
+    fn key(i: u64) -> BlockKey {
+        object("t/a.vortex", 1 << 30, 1 << 20).block(i)
     }
 
     /// Block 0 of a 2 MiB object stored at 512 KiB instead of 1 MiB, then a
@@ -2087,10 +2085,7 @@ mod tests {
     async fn wrong_length_entry_does_not_poison_an_adjacent_entry() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SlabStore::open(tmp.path(), 8 << 20).await.expect("open");
-        let block = |index| BlockKey {
-            object_size: 2 << 20,
-            ..key(index)
-        };
+        let block = |index| object("t/a.vortex", 2 << 20, 1 << 20).block(index);
         let (first, second) = (block(0), block(1));
         let valid = Bytes::from(
             (0..1 << 20)
@@ -2356,12 +2351,7 @@ mod tests {
     async fn removing_an_object_visits_only_its_entries() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SlabStore::open(tmp.path(), 64 << 10).await.expect("open");
-        let block = |path: &str, index| BlockKey {
-            path: path.into(),
-            object_size: 64 << 10,
-            block_size: 1 << 10,
-            ..key(index)
-        };
+        let block = |path: &str, index| object(path, 64 << 10, 1 << 10).block(index);
         let others = 2_000u64;
         for i in 0..others {
             store

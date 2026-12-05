@@ -678,7 +678,7 @@ impl Hold {
         size: u64,
         put: &PutResult,
         keys: &[BlockKey],
-    ) -> Option<(Arc<Ticket>, Vec<SlotGuard>)> {
+    ) -> Option<(Arc<Ticket>, Vec<(usize, SlotGuard)>)> {
         let mut gates = self.core.gates.lock();
         let mut held = self.paths.lock();
         let (path, entry) = held.get_key_value(location.as_ref())?;
@@ -724,7 +724,7 @@ impl Hold {
         // No read holds a ticket of this generation yet, so every block is
         // led here; a read entering now waits on these slots.
         let (lead, _) = self.core.claim(keys, false, generation);
-        Some((ticket, lead.into_iter().map(|(_, slot)| slot).collect()))
+        Some((ticket, lead))
     }
 }
 
@@ -1618,7 +1618,7 @@ impl NodeCache {
             0
         };
         let keys: Vec<BlockKey> = (0..ahead).map(|i| object.block(i)).collect();
-        let Some((ticket, window)) = hold.convert_for_upload(location, size, put, &keys) else {
+        let Some((ticket, lead)) = hold.convert_for_upload(location, size, put, &keys) else {
             if source.is_some() {
                 core.count_dropped_upload(size);
             }
@@ -1627,11 +1627,17 @@ impl NodeCache {
         let Some(source) = source else {
             return;
         };
+        let mut lead = lead.into_iter().peekable();
+        let window = keys
+            .into_iter()
+            .enumerate()
+            .map(|(j, key)| (key, lead.next_if(|(at, _)| *at == j).map(|(_, slot)| slot)))
+            .collect();
         let task = AdmitUpload {
             core: Arc::clone(core),
             uploads: self.uploads.clone(),
             object,
-            window: window.into_iter().map(Some).collect(),
+            window,
             ticket,
             meta: Arc::new(StoredMeta {
                 e_tag: put.e_tag.clone(),
@@ -2040,7 +2046,7 @@ impl FillPart {
         let (Some(lo), Some(hi)) = (part.first(), part.last()) else {
             return Ok((Vec::new(), Arc::new(StoredMeta::NONE)));
         };
-        let blocks = lo.1.index..hi.1.index + 1;
+        let blocks = lo.1.index()..hi.1.index() + 1;
         let fetch = fetch_blocks(&inner, &path, size, core.tuning.block_bytes, blocks, &pin);
         // Every read waiting on these blocks when their reader went away gives
         // up within one shared wait, so a GET that never completes holds the
@@ -2294,12 +2300,13 @@ impl Core {
         if gate.generation != ticket.generation || gate.held > 0 || ticket.ns.is_disabled() {
             return None;
         }
+        let object = key.object();
         let mut version = match &gate.writing {
             Some((generation, pin)) if *generation == gate.generation => pin.clone(),
             _ => self
                 .store
-                .object_info(&key.store, &key.path, key.block_size)
-                .filter(|info| info.size == key.object_size)
+                .object_info(&object.store, &object.path, object.block_size)
+                .filter(|info| info.size == object.object_size)
                 .map(|info| Pin {
                     e_tag: info.meta.e_tag,
                     version: info.meta.version,
@@ -2728,9 +2735,9 @@ struct AdmitUpload {
     core: Arc<Core>,
     uploads: mpsc::Sender<WriteJob>,
     object: ObjectKey,
-    /// The claims of the next blocks, in order; `None` for a block a read
-    /// fetches or already wrote.
-    window: VecDeque<Option<SlotGuard>>,
+    /// The keys and claims of the next blocks, in order; no claim for a
+    /// block a read fetches or already wrote.
+    window: VecDeque<(BlockKey, Option<SlotGuard>)>,
     ticket: Arc<Ticket>,
     meta: Arc<StoredMeta>,
     source: UploadSource,
@@ -3165,7 +3172,11 @@ impl AdmitUpload {
         }
         for index in 0..blocks {
             let mut ready = None;
-            if let Some(slot) = window.pop_front().flatten() {
+            // The window holds every block from `index` to the last claimed.
+            let Some((key, slot)) = window.pop_front() else {
+                break;
+            };
+            if let Some(slot) = slot {
                 let offset = index.saturating_mul(b);
                 let len = to_usize(b.min(size.saturating_sub(offset)));
                 // Dropping the slot fails it: waiting reads go to the store.
@@ -3181,7 +3192,9 @@ impl AdmitUpload {
             // pending at any time.
             let next = index + UPLOAD_CLAIM_AHEAD;
             if next < blocks {
-                window.push_back(core.claim_upload(&object.block(next), ticket.generation));
+                let key = object.block(next);
+                let slot = core.claim_upload(&key, ticket.generation);
+                window.push_back((key, slot));
             }
             let Some((slot, block)) = ready else {
                 continue;
@@ -3192,7 +3205,6 @@ impl AdmitUpload {
                 add(&core.counters.dropped_fills, 1);
                 continue;
             };
-            let key = object.block(index);
             let job = WriteJob {
                 key,
                 bytes: block,

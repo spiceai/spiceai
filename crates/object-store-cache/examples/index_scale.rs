@@ -38,7 +38,7 @@ use bytes::Bytes;
 use chrono::DateTime;
 use futures::StreamExt;
 use object_store_cache::testing::{
-    BlockKey, BlockStore, Reserve, SlabStore, StoredMeta, Tuning, entry_len, open_with,
+    BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Tuning, entry_len, open_with,
 };
 use object_store_cache::{Error as CacheError, NodeCache, NodeCacheConfig};
 
@@ -105,17 +105,19 @@ fn disk_bytes(dir: &Path) -> Result<(u64, u64), Error> {
 
 fn block_key(n: u64) -> (BlockKey, StoredMeta) {
     let object = n / BLOCKS_PER_OBJECT;
-    let key = BlockKey {
-        store: NAMESPACE.into(),
-        path: format!(
-            "tables/t{:03}/data/part-{object:08}-0f3c9a52-7b1e-4d6a-9c80-5e2a1b7d4f66.vortex",
-            object % 500
-        )
-        .into(),
-        object_size: BLOCKS_PER_OBJECT * DATA_BYTES,
-        block_size: DATA_BYTES,
-        index: n % BLOCKS_PER_OBJECT,
-    };
+    let key = BlockKey::new(
+        ObjectKey {
+            store: NAMESPACE.into(),
+            path: format!(
+                "tables/t{:03}/data/part-{object:08}-0f3c9a52-7b1e-4d6a-9c80-5e2a1b7d4f66.vortex",
+                object % 500
+            )
+            .into(),
+            object_size: BLOCKS_PER_OBJECT * DATA_BYTES,
+            block_size: DATA_BYTES,
+        },
+        n % BLOCKS_PER_OBJECT,
+    );
     let meta = StoredMeta {
         e_tag: Some(format!("\"{object:016x}\"")),
         last_modified: DateTime::from_timestamp(

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use object_store_cache::testing::{BlockKey, BlockStore, SlabStore, StoredMeta, entry_len};
+use object_store_cache::testing::{BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, entry_len};
 
 use crate::support::reclaim_one;
 
@@ -42,13 +42,15 @@ fn same(got: Option<&Bytes>, want: &Bytes) -> bool {
 }
 
 fn key(i: u64) -> BlockKey {
-    BlockKey {
-        store: "s3://bucket".into(),
-        path: format!("data/file-{}.vortex", i / 16).into(),
-        object_size: 16 * MIB as u64,
-        block_size: MIB as u64,
-        index: i % 16,
-    }
+    BlockKey::new(
+        ObjectKey {
+            store: "s3://bucket".into(),
+            path: format!("data/file-{}.vortex", i / 16).into(),
+            object_size: 16 * MIB as u64,
+            block_size: MIB as u64,
+        },
+        i % 16,
+    )
 }
 
 /// Deterministic bytes for block `seed` (splitmix64).
@@ -712,13 +714,15 @@ async fn torn_tombstone_tail_does_not_hide_later_removals() {
 }
 
 fn object_block(path: &str, index: u64) -> BlockKey {
-    BlockKey {
-        store: "s3://bucket".into(),
-        path: path.into(),
-        object_size: 16 * MIB as u64,
-        block_size: MIB as u64,
+    BlockKey::new(
+        ObjectKey {
+            store: "s3://bucket".into(),
+            path: path.into(),
+            object_size: 16 * MIB as u64,
+            block_size: MIB as u64,
+        },
         index,
-    }
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

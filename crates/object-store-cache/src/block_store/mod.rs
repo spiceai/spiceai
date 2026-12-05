@@ -36,33 +36,65 @@ use chrono::{DateTime, Utc};
 
 use crate::Result;
 
-/// The identity of one cached block: the object it belongs to, that object's
-/// size (a rewritten object of another size never matches), the block size and
-/// the block's index within the object. The store and path are shared with
-/// the [`ObjectKey`] the key came from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The identity of one cached block: the object it belongs to (whose size
+/// keeps a rewritten object of another size from matching) and the block's
+/// index within it. Its encoding and digest are computed once, when the key
+/// is built, and shared by every clone.
+#[derive(Clone)]
 pub struct BlockKey {
-    pub store: Arc<str>,
-    pub path: Arc<str>,
-    pub object_size: u64,
-    pub block_size: u64,
-    pub index: u64,
+    object: ObjectKey,
+    index: u64,
+    enc: Arc<[u8]>,
+    digest: Digest,
 }
 
 impl BlockKey {
-    /// Canonical byte encoding, stored in each entry and compared on read so a
-    /// digest collision is a miss rather than another block's bytes.
+    /// The key of block `index` of `object`.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.store.len() + self.path.len() + 40);
-        for s in [&*self.store, &*self.path] {
-            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
+    pub fn new(object: ObjectKey, index: u64) -> Self {
+        let mut enc = Vec::with_capacity(object.store.len() + object.path.len() + 40);
+        for s in [&*object.store, &*object.path] {
+            enc.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            enc.extend_from_slice(s.as_bytes());
         }
-        out.extend_from_slice(&self.object_size.to_le_bytes());
-        out.extend_from_slice(&self.block_size.to_le_bytes());
-        out.extend_from_slice(&self.index.to_le_bytes());
-        out
+        enc.extend_from_slice(&object.object_size.to_le_bytes());
+        enc.extend_from_slice(&object.block_size.to_le_bytes());
+        enc.extend_from_slice(&index.to_le_bytes());
+        let hash = blake3::hash(&enc);
+        let mut d = [0u8; 16];
+        d.copy_from_slice(&hash.as_bytes()[..16]);
+        Self {
+            object,
+            index,
+            enc: Arc::from(enc),
+            digest: Digest(d),
+        }
+    }
+
+    /// The object the block belongs to.
+    #[must_use]
+    pub fn object(&self) -> &ObjectKey {
+        &self.object
+    }
+
+    /// The block's index within its object.
+    #[must_use]
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    /// Canonical byte encoding, stored in each entry and compared on read so a
+    /// digest collision is a miss rather than another block's bytes: the
+    /// store and path each as a u64 length and their bytes, then the object
+    /// size, block size and index, all little-endian.
+    #[must_use]
+    pub fn encode(&self) -> &[u8] {
+        &self.enc
+    }
+
+    /// [`BlockKey::encode`], shared rather than copied.
+    pub(crate) fn encoded(&self) -> &Arc<[u8]> {
+        &self.enc
     }
 
     /// Parses [`BlockKey::encode`]'s output; `None` for anything else.
@@ -84,31 +116,57 @@ impl BlockKey {
             return None;
         }
         let u = |i: usize| u64::from_le_bytes(rest[i..i + 8].try_into().unwrap_or_default());
-        Some(Self {
+        let object = ObjectKey {
             store,
             path,
             object_size: u(0),
             block_size: u(8),
-            index: u(16),
-        })
+        };
+        Some(Self::new(object, u(16)))
     }
 
     /// The block's length in bytes: the block size, less for the object's
     /// last block.
     #[must_use]
     pub fn block_len(&self) -> u64 {
-        let start = self.index.saturating_mul(self.block_size);
-        start.saturating_add(self.block_size).min(self.object_size) - start.min(self.object_size)
+        let (size, block) = (self.object.object_size, self.object.block_size);
+        let start = self.index.saturating_mul(block);
+        start.saturating_add(block).min(size) - start.min(size)
     }
 
     /// 128-bit digest of [`BlockKey::encode`], used as the file name and the
     /// in-memory index key.
     #[must_use]
     pub fn digest(&self) -> Digest {
-        let hash = blake3::hash(&self.encode());
-        let mut d = [0u8; 16];
-        d.copy_from_slice(&hash.as_bytes()[..16]);
-        Digest(d)
+        self.digest
+    }
+}
+
+// The encoding is a function of the key's parts and parses back to them, so
+// two keys are equal exactly when their encodings are.
+impl PartialEq for BlockKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.enc == other.enc
+    }
+}
+
+impl Eq for BlockKey {}
+
+impl std::hash::Hash for BlockKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
+impl Debug for BlockKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockKey")
+            .field("store", &self.object.store)
+            .field("path", &self.object.path)
+            .field("object_size", &self.object.object_size)
+            .field("block_size", &self.object.block_size)
+            .field("index", &self.index)
+            .finish()
     }
 }
 
@@ -156,13 +214,7 @@ impl ObjectKey {
     /// The key of block `index` of this object.
     #[must_use]
     pub fn block(&self, index: u64) -> BlockKey {
-        BlockKey {
-            store: Arc::clone(&self.store),
-            path: Arc::clone(&self.path),
-            object_size: self.object_size,
-            block_size: self.block_size,
-            index,
-        }
+        BlockKey::new(self.clone(), index)
     }
 
     /// Number of blocks the object has.
