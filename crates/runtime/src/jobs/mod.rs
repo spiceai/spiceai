@@ -54,7 +54,7 @@ pub async fn current_job_owner() -> String {
 
 /// Milliseconds since the Unix epoch now.
 #[must_use]
-pub(crate) fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     state::now_ms_or_zero()
 }
 

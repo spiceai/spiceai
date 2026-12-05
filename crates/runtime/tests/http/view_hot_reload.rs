@@ -213,6 +213,7 @@ async fn run_view_hot_reload_test(engine: &str) -> Result<(), String> {
     configure_test_datafusion();
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_app(app)
             .with_pods_watcher(pods_watcher)
             .build()

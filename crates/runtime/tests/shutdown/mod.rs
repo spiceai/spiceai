@@ -79,7 +79,7 @@ async fn runtime_shutdown_timeout_force() -> Result<(), anyhow::Error> {
                 .build();
 
             configure_test_datafusion();
-            let rt =  Arc::new(Runtime::builder()
+            let rt =  Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                 .with_app(app)
                 .build()
                 .await);
@@ -168,7 +168,7 @@ async fn runtime_shutdown_timeout_grace() -> Result<(), anyhow::Error> {
                 .build();
 
             configure_test_datafusion();
-            let rt =  Arc::new(Runtime::builder()
+            let rt =  Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                 .with_app(app)
                 .build()
                 .await);

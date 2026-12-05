@@ -73,7 +73,13 @@ fn swr_app(name: &str, cache_key_type: spicepod::component::caching::CacheKeyTyp
 /// Starts the runtime and its HTTP server, returning the base URL.
 async fn start_runtime(app: App) -> (Arc<Runtime>, String) {
     configure_test_datafusion();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
 
     let load_rt = Arc::clone(&rt);
     load_rt.load_components().await;

@@ -173,6 +173,7 @@ async fn start_runtime_with_mtls(
 
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
             .with_app(app)
             .build()

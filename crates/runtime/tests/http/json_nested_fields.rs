@@ -265,7 +265,7 @@ async fn http_json_nested_fields_cayenne_hot_reload() -> Result<(), String> {
 
             configure_test_datafusion();
             let rt = Arc::new(
-                Runtime::builder()
+                Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_app(app)
                     .with_pods_watcher(pods_watcher)
                     .build()

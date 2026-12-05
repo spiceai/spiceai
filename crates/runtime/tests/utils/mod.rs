@@ -1032,7 +1032,7 @@ impl Default for ModelVerificationBuilder {
 /// #[tokio::test]
 /// async fn test_duckdb_connector() {
 ///     register_test_connectors().await;
-///     let rt = Runtime::builder().build().await;
+///     let rt = Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).build().await;
 ///     // Now duckdb connector is available
 /// }
 /// ```

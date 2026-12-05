@@ -85,7 +85,7 @@ async fn podswatcher_integration_test() -> Result<(), anyhow::Error> {
             let pods_watcher = PodsWatcher::new(spicepod_dir.clone());
 
             let rt = Arc::new(
-                Runtime::builder()
+                Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_app(app)
                     .with_pods_watcher(pods_watcher)
                     .build()
@@ -190,7 +190,7 @@ async fn test_runtime_without_spicepod_in_pods_watcher_mode() -> Result<(), anyh
             // Build runtime with None app and pods watcher enabled (simulating --pods-watcher-enabled mode)
             let pods_watcher = PodsWatcher::new(temp_dir.clone());
             let rt = Arc::new(
-                Runtime::builder()
+                Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_app_opt(None)
                     .with_pods_watcher(pods_watcher)
                     .build()

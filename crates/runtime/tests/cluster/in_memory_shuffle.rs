@@ -252,6 +252,7 @@ async fn test_in_memory_shuffle_multiple_executors() -> Result<(), anyhow::Error
             // Start scheduler
             let scheduler_rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_runtime_config(scheduler_config.clone())
                     .with_resolved_cluster_config(
                         ResolvedClusterConfig::try_new(scheduler_config.cluster.clone())
@@ -303,6 +304,7 @@ async fn test_in_memory_shuffle_multiple_executors() -> Result<(), anyhow::Error
 
             let executor1_rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_runtime_config(executor1_config.clone())
                     .with_resolved_cluster_config(
                         ResolvedClusterConfig::try_new(executor1_config.cluster.clone())
@@ -355,6 +357,7 @@ async fn test_in_memory_shuffle_multiple_executors() -> Result<(), anyhow::Error
 
             let executor2_rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_runtime_config(executor2_config.clone())
                     .with_resolved_cluster_config(
                         ResolvedClusterConfig::try_new(executor2_config.cluster.clone())

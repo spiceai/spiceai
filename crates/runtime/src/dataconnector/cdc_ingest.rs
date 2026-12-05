@@ -744,14 +744,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recursive_avro_schema_header_returns_bad_request() {
-        use axum::{
-            body::Bytes,
-            extract::Path,
-            http::{HeaderMap, HeaderValue, StatusCode, header},
-        };
-        use http_body_util::BodyExt;
-
+    async fn recursive_avro_schema_header_is_a_decode_error() {
         let dataset = "test_recursive_avro_schema";
         let (tx, _rx) = mpsc::channel::<IngestWork>(1);
         register_handle(
@@ -773,35 +766,15 @@ mod tests {
             {"name": "op", "type": "string"}
         ]}"#
         .replace('\n', " ");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/avro"),
-        );
-        headers.insert(
-            "x-avro-schema",
-            HeaderValue::from_str(&schema).expect("header value"),
-        );
 
         // A one-byte body: `after` is the null branch and the datum ends there.
-        let response = crate::http::v1::cdc::post(
-            Path(dataset.to_string()),
-            headers,
-            Bytes::from_static(&[0]),
-        )
-        .await;
+        let result = ingest_http_body(dataset, Some("application/avro"), &[0], Some(schema)).await;
         unregister_handle(dataset);
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("response body")
-            .to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        let err = result.expect_err("a recursive Avro schema is refused");
+        assert!(matches!(err, Error::Decode { .. }), "{err:?}");
         assert_eq!(
-            body["message"],
+            err.to_string(),
             "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
         );
     }

@@ -273,7 +273,7 @@ async fn test_tls_hot_reload_all_endpoints() -> Result<(), anyhow::Error> {
             let registry = prometheus::Registry::new();
             let app = app::AppBuilder::new("test_app").build();
             let rt = Arc::new(
-                Runtime::builder()
+                Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
                     .with_app(app)
                     .build()
@@ -427,6 +427,7 @@ async fn test_tls_hot_reload_rejects_malformed_pem() -> Result<(), anyhow::Error
             let app = app::AppBuilder::new("test_app").build();
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
                     .with_app(app)
                     .build()
@@ -520,6 +521,7 @@ async fn test_tls_hot_reload_rejects_cert_that_does_not_match_key() -> Result<()
             let app = app::AppBuilder::new("test_app").build();
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
                     .with_app(app)
                     .build()

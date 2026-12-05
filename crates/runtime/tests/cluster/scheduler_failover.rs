@@ -57,7 +57,7 @@ use ballista_scheduler::state::executor_manager::ExecutorManager;
 use runtime::auth::EndpointAuth;
 use runtime::cluster::ResolvedClusterConfig;
 use runtime::config::{ClusterConfig, Config, Role};
-use runtime::http_types::SubmitQueryRequest;
+use runtime::jobs::SubmitQueryRequest;
 use runtime::jobs::{JobExecutor, JobState, JobStatus};
 use runtime::{Result as RuntimeResult, Runtime};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -153,6 +153,7 @@ async fn build_scheduler(
 
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_runtime_config(config.clone())
             .with_resolved_cluster_config(
                 ResolvedClusterConfig::try_new(config.cluster.clone())
@@ -231,6 +232,7 @@ async fn build_executor(
 
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_runtime_config(config.clone())
             .with_resolved_cluster_config(
                 ResolvedClusterConfig::try_new(config.cluster.clone())

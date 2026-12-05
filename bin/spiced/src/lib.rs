@@ -548,7 +548,7 @@ pub async fn run(
         .with_runtime_config(args.runtime.clone())
         .with_rate_limits(rate_limits)
         .with_io_runtime(Handle::current())
-        .with_http_api(Arc::new(runtime::SpiceHttpApi));
+        .with_http_api(Arc::new(runtime_http::SpiceHttpApi));
 
     // Create MetricsReader for cluster mode to enable on-demand OTLP metrics collection
     let metrics_reader = if is_cluster_mode {
@@ -1056,7 +1056,9 @@ pub async fn run(
     {
         tracing::info!(
             "{}",
-            runtime::http_no_authentication_message(&args.runtime.http_bind_address.to_string())
+            runtime_http::host_policy::no_authentication_message(
+                &args.runtime.http_bind_address.to_string()
+            )
         );
     }
 

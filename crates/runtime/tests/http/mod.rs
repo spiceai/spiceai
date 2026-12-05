@@ -332,7 +332,11 @@ async fn start_http_server() -> Result<
 
 async fn load_runtime(app: App) -> Result<Runtime, String> {
     configure_test_datafusion();
-    let rt = Runtime::builder().with_app(app).build().await;
+    let rt = Runtime::builder()
+        .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+        .with_app(app)
+        .build()
+        .await;
     let cloned_rt = Arc::new(rt.clone());
 
     tokio::select! {
@@ -1195,7 +1199,13 @@ async fn run_test_http_dynamic_request_headers_accelerated_view() -> Result<(), 
                 .build();
 
             configure_test_datafusion();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let cloned_rt = Arc::clone(&rt);
             tokio::select! {
@@ -1828,7 +1838,11 @@ async fn test_http_oauth2_rejects_partial_configuration() -> Result<(), String> 
                 .build();
 
             configure_test_datafusion();
-            let rt = Runtime::builder().with_app(app).build().await;
+            let rt = Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                .with_app(app)
+                .build()
+                .await;
             let cloned_rt = Arc::new(rt.clone());
 
             // The dataset should fail to load because http_auth_refresh_token

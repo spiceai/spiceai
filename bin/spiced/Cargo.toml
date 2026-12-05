@@ -75,6 +75,7 @@ prometheus.workspace = true
 reqwest.workspace = true
 redact = { path = "../../crates/redact" }
 runtime = { path = "../../crates/runtime" }
+runtime-http = { path = "../../crates/runtime-http" }
 runtime-auth = { path = "../../crates/runtime-auth" }
 runtime-async = { path = "../../crates/runtime-async" }
 runtime-cloud-connect = { workspace = true }
@@ -160,7 +161,7 @@ cuda = ["runtime/cuda", "llms-llamacpp?/cuda"]
 # Serves single-node GGUF models with llama.cpp; ring models and safetensors stay on mistral.rs.
 llamacpp = ["dep:llms-llamacpp"]
 databricks = ["connector-databricks", "runtime/databricks"]
-debezium = ["runtime/debezium"]
+debezium = ["runtime/debezium", "runtime-http/debezium"]
 default = [
     "adbc",
     "postgres",
@@ -194,7 +195,7 @@ default = [
     "keyring-secret-store",
 ]
 delta_lake = ["connector-delta-lake", "runtime/delta_lake"]
-dev = ["runtime/dev"]
+dev = ["runtime/dev", "runtime-http/dev"]
 dremio = ["connector-dremio", "runtime/dremio"]
 elasticsearch = ["connector-elasticsearch", "runtime/elasticsearch"]
 dynamodb = ["connector-dynamodb"]
@@ -207,10 +208,10 @@ iceberg-write = ["runtime/iceberg-write"]
 imap = ["connector-imap", "runtime/imap"]
 kafka = ["dep:connector-kafka", "runtime/kafka"]
 keyring-secret-store = ["runtime/keyring-secret-store"]
-mcp = ["runtime/mcp"]
+mcp = ["runtime/mcp", "runtime-http/mcp"]
 metal = ["runtime/metal", "llms-llamacpp?/metal"]
 distributed = ["runtime/distributed"]
-models = ["runtime/models", "llamacpp"]
+models = ["runtime/models", "runtime-http/models", "llamacpp"]
 mongodb = ["connector-mongodb", "runtime/mongodb"]
 mssql = ["connector-mssql", "runtime/mssql"]
 # Opt-in Kerberos integrated auth (GSSAPI) for MSSQL on Unix; not in `default`.
@@ -229,7 +230,7 @@ scylladb = ["connector-scylladb", "runtime/scylladb"]
 sftp = ["connector-sftp", "runtime/sftp"]
 sharepoint = ["connector-sharepoint", "runtime/sharepoint"]
 smb = ["connector-smb", "runtime/smb"]
-snapshots = ["runtime/snapshots"]
+snapshots = ["runtime/snapshots", "runtime-http/snapshots"]
 client_tls = ["runtime/client_tls"]
 snowflake = ["connector-snowflake", "runtime/snowflake"]
 spark = ["connector-spark", "runtime/spark", "connector-databricks/spark"]

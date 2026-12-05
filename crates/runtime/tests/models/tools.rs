@@ -1067,7 +1067,13 @@ params:
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
 
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(
+            Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                .with_app(app)
+                .build()
+                .await,
+        );
         let _tracing = init_tracing_with_task_history(Some("integration=debug,info"), &rt);
 
         let app_arc = rt
@@ -1360,7 +1366,13 @@ params:
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
 
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(
+            Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                .with_app(app)
+                .build()
+                .await,
+        );
 
         let _tracing = init_tracing_with_task_history(Some("integration=debug,info"), &rt);
 

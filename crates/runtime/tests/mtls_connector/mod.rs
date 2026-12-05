@@ -168,6 +168,7 @@ async fn start_upstream(pki: &ConnectorTestPki, csv_path: &std::path::Path) -> u
 
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
             .with_app(app)
             .build()
@@ -264,7 +265,11 @@ async fn start_downstream(
     let app = app::AppBuilder::new("downstream")
         .with_dataset(dataset)
         .build();
-    let rt = Runtime::builder().with_app(app).build().await;
+    let rt = Runtime::builder()
+        .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+        .with_app(app)
+        .build()
+        .await;
     Ok(rt)
 }
 
@@ -377,7 +382,7 @@ async fn test_flightsql_connector_mtls_half_configured_rejected() -> Result<(), 
             let app = app::AppBuilder::new("downstream-halfcfg")
                 .with_dataset(dataset)
                 .build();
-            let rt = Runtime::builder().with_app(app).build().await;
+            let rt = Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await;
 
             // load_components surfaces a status::Error per dataset
             // rather than panicking; check the runtime status reflects

@@ -116,8 +116,9 @@ async fn start_spice_test_app_with_metrics_port(
     let registry = prometheus::Registry::new();
 
     configure_test_datafusion();
-    let mut rt_builder =
-        Runtime::builder().with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry);
+    let mut rt_builder = Runtime::builder()
+        .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+        .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry);
 
     if let Some(rate_limits) = rate_limits {
         rt_builder = rt_builder.with_rate_limits(rate_limits);

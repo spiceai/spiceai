@@ -147,7 +147,13 @@ async fn start(models: Vec<Model>) -> Result<(Arc<Runtime>, String), anyhow::Err
         .build();
     let api_config = create_api_bindings_config();
     let http_base_url = format!("http://{}", api_config.http_bind_address);
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
 
     let serving = Arc::clone(&rt);
     tokio::spawn(async move {

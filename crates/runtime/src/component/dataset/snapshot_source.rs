@@ -47,10 +47,10 @@ use url::Url;
 use super::{InvalidConfigurationSnafu, Result};
 
 /// The `file_format` that makes an `s3` dataset read acceleration snapshots.
-pub(crate) const SNAPSHOT_FILE_FORMAT: &str = "snapshot";
+pub const SNAPSHOT_FILE_FORMAT: &str = "snapshot";
 
 /// Where reading snapshots from a dataset's `from` location is documented.
-pub(crate) const SNAPSHOT_SOURCE_DOCS: &str =
+pub const SNAPSHOT_SOURCE_DOCS: &str =
     "https://spiceai.org/docs/features/data-acceleration/snapshots";
 
 /// Where the S3 params a snapshot dataset reads through are documented.
@@ -71,7 +71,7 @@ const SUPPORTED_PARAMS: &[&str] = &[
 ];
 
 /// Whether `params` select `file_format: snapshot`.
-pub(crate) fn is_snapshot_format(params: &HashMap<String, String>) -> bool {
+pub fn is_snapshot_format<S: std::hash::BuildHasher>(params: &HashMap<String, String, S>) -> bool {
     params
         .get("file_format")
         .is_some_and(|format| format.trim().eq_ignore_ascii_case(SNAPSHOT_FILE_FORMAT))
@@ -79,7 +79,7 @@ pub(crate) fn is_snapshot_format(params: &HashMap<String, String>) -> bool {
 
 /// A dataset that reads acceleration snapshots, as its Spicepod declares it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SnapshotSource {
+pub struct SnapshotSource {
     /// The `from` location: the prefix that holds the snapshots' `metadata.json`.
     location: String,
     /// The dataset's `acceleration` block as written, completed by [`Self::acceleration`]
@@ -97,7 +97,7 @@ impl SnapshotSource {
     /// but an S3 location, or configures something a read-only snapshot dataset cannot
     /// honor: a param the snapshot store does not read, write access, or embeddings and
     /// search, which are computed from a source this dataset does not have.
-    pub(crate) fn from_spicepod(dataset: &SpicepodDataset) -> Result<Option<Self>> {
+    pub fn from_spicepod(dataset: &SpicepodDataset) -> Result<Option<Self>> {
         let params = dataset
             .params
             .as_ref()
@@ -208,13 +208,15 @@ impl SnapshotSource {
     }
 
     /// The `from` location the snapshots are read from.
-    pub(crate) fn location(&self) -> &str {
+    #[must_use]
+    pub fn location(&self) -> &str {
         &self.location
     }
 
     /// How often the dataset checks for a newer snapshot, when its `acceleration` block
     /// says: waiting for the first snapshot uses the same cadence.
-    pub(crate) fn refresh_check_interval(&self) -> Option<Duration> {
+    #[must_use]
+    pub fn refresh_check_interval(&self) -> Option<Duration> {
         self.acceleration
             .as_ref()?
             .refresh_check_interval
@@ -225,7 +227,8 @@ impl SnapshotSource {
     /// The snapshot configuration the dataset reads through: its `from` location with its
     /// S3 params, in place of the Spicepod's top-level `snapshots` section, which
     /// configures where snapshotting datasets publish.
-    pub(crate) fn snapshots(&self, dataset_params: &HashMap<String, String>) -> Snapshots {
+    #[must_use]
+    pub fn snapshots(&self, dataset_params: &HashMap<String, String>) -> Snapshots {
         let s3_params: HashMap<String, String> = dataset_params
             .iter()
             .filter(|(key, _)| key.as_str() != "file_format")
@@ -246,7 +249,7 @@ impl SnapshotSource {
     ///
     /// Returns an error when the block contradicts reading the snapshots — see
     /// [`Self::validate`] — or names an engine other than `engine`.
-    pub(crate) fn acceleration(
+    pub fn acceleration(
         &self,
         dataset: &TableReference,
         engine: Engine,
@@ -388,14 +391,14 @@ const LOCAL_COPY_PARAMS: &[&str] = &[
 /// once its snapshots have been described. Cayenne is the only engine, so a recorded
 /// source is a Cayenne one.
 #[derive(Debug, Default)]
-pub(crate) struct SnapshotSourceRegistry {
+pub struct SnapshotSourceRegistry {
     engines: RwLock<HashSet<(TableReference, String)>>,
     resolutions: Mutex<HashMap<TableReference, u64>>,
 }
 
 impl SnapshotSourceRegistry {
     /// The engine `dataset`'s snapshots at `location` were created with, once known.
-    pub(crate) fn engine(&self, dataset: &TableReference, location: &str) -> Option<Engine> {
+    pub fn engine(&self, dataset: &TableReference, location: &str) -> Option<Engine> {
         self.engines
             .read()
             .contains(&(dataset.clone(), registry_location(location)))
@@ -403,7 +406,7 @@ impl SnapshotSourceRegistry {
     }
 
     /// Records that `dataset`'s snapshots at `location` were created with `engine`.
-    pub(crate) fn record(&self, dataset: &TableReference, location: &str, engine: Engine) {
+    pub fn record(&self, dataset: &TableReference, location: &str, engine: Engine) {
         match engine {
             Engine::Cayenne => {}
         }
@@ -415,7 +418,7 @@ impl SnapshotSourceRegistry {
     /// Forgets `dataset`: the engines recorded for it, and any resolution in flight, which
     /// stops before it restores or loads anything. For a dataset that is removed, so one
     /// added again later reads its snapshots' metadata afresh.
-    pub(crate) fn forget(&self, dataset: &TableReference) {
+    pub fn forget(&self, dataset: &TableReference) {
         self.engines
             .write()
             .retain(|(recorded, _)| recorded != dataset);
@@ -426,7 +429,7 @@ impl SnapshotSourceRegistry {
 
     /// Starts resolving `dataset`, superseding any resolution already running for it: a
     /// reconfigured dataset starts a new load, and the old one must not also load it.
-    pub(crate) fn begin_resolution(self: &Arc<Self>, dataset: &TableReference) -> Resolution {
+    pub fn begin_resolution(self: &Arc<Self>, dataset: &TableReference) -> Resolution {
         let mut resolutions = self.resolutions.lock();
         let generation = resolutions.entry(dataset.clone()).or_default();
         *generation += 1;
@@ -439,7 +442,7 @@ impl SnapshotSourceRegistry {
 }
 
 /// One attempt to resolve a snapshot source, from [`SnapshotSourceRegistry::begin_resolution`].
-pub(crate) struct Resolution {
+pub struct Resolution {
     registry: Arc<SnapshotSourceRegistry>,
     dataset: TableReference,
     generation: u64,
@@ -447,7 +450,8 @@ pub(crate) struct Resolution {
 
 impl Resolution {
     /// Whether a later resolution of the same dataset has superseded this one.
-    pub(crate) fn is_superseded(&self) -> bool {
+    #[must_use]
+    pub fn is_superseded(&self) -> bool {
         self.registry.resolutions.lock().get(&self.dataset) != Some(&self.generation)
     }
 }
@@ -494,7 +498,8 @@ fn snapshot_behavior_name(behavior: SnapshotBehavior) -> &'static str {
 
 /// The configuration error for an `acceleration.engine` that differs from the engine
 /// that created the snapshots.
-pub(crate) fn engine_mismatch_message(
+#[must_use]
+pub fn engine_mismatch_message(
     dataset: &str,
     location: &str,
     snapshot_engine: Engine,
@@ -507,7 +512,8 @@ pub(crate) fn engine_mismatch_message(
 
 /// The warning for a snapshot dataset that cannot load yet and is retried: no snapshot
 /// has been published for it, or its metadata could not be read.
-pub(crate) fn waiting_for_snapshot_message(
+#[must_use]
+pub fn waiting_for_snapshot_message(
     dataset: &TableReference,
     error: &CurrentSnapshotError,
 ) -> String {
@@ -527,7 +533,8 @@ pub(crate) fn waiting_for_snapshot_message(
 }
 
 /// The error for a snapshot dataset that no retry can load.
-pub(crate) fn cannot_load_snapshot_message(dataset: &TableReference, cause: &str) -> String {
+#[must_use]
+pub fn cannot_load_snapshot_message(dataset: &TableReference, cause: &str) -> String {
     format!(
         "Failed to load dataset '{dataset}' from its snapshots, so it cannot be queried: {cause}. See: {SNAPSHOT_SOURCE_DOCS}"
     )
@@ -535,7 +542,8 @@ pub(crate) fn cannot_load_snapshot_message(dataset: &TableReference, cause: &str
 
 /// The cause, for [`cannot_load_snapshot_message`], when the snapshots were created with
 /// an engine this build cannot load them into.
-pub(crate) fn unavailable_engine_cause(location: &str, engine: &str) -> String {
+#[must_use]
+pub fn unavailable_engine_cause(location: &str, engine: &str) -> String {
     format!(
         "the snapshots at '{location}' were created with the '{engine}' engine, which this build of Spice does not include. Run a build that includes '{engine}'"
     )
@@ -543,7 +551,8 @@ pub(crate) fn unavailable_engine_cause(location: &str, engine: &str) -> String {
 
 /// The error for a snapshot dataset whose snapshots were created with `engine`, an
 /// acceleration engine removed in v2.5: no build of Spice can load them.
-pub(crate) fn removed_engine_snapshot_message(
+#[must_use]
+pub fn removed_engine_snapshot_message(
     dataset: &TableReference,
     location: &str,
     engine: &str,
@@ -555,7 +564,8 @@ pub(crate) fn removed_engine_snapshot_message(
 }
 
 /// The line reporting which engine a snapshot dataset loads its snapshots into.
-pub(crate) fn resolved_message(dataset: &TableReference, location: &str, engine: Engine) -> String {
+#[must_use]
+pub fn resolved_message(dataset: &TableReference, location: &str, engine: Engine) -> String {
     format!(
         "Dataset '{dataset}' loads the {engine} snapshots published at '{location}'; it is read-only and checks for newer snapshots on its refresh interval"
     )

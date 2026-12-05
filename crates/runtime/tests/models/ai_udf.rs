@@ -66,7 +66,13 @@ async fn test_ai_udf_basic() -> Result<(), anyhow::Error> {
                 .build();
 
             let api_config = create_api_bindings_config();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {
@@ -186,7 +192,7 @@ async fn test_ai_udf_with_dataset() -> Result<(), anyhow::Error> {
                 .build();
 
             let api_config = create_api_bindings_config();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {
@@ -262,7 +268,7 @@ async fn test_ai_udf_left_truncate() -> Result<(), anyhow::Error> {
                 .build();
 
             let api_config = create_api_bindings_config();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {
@@ -321,7 +327,13 @@ async fn test_ai_udf_with_local_model() -> Result<(), anyhow::Error> {
                 .build();
 
             let api_config = create_api_bindings_config();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {

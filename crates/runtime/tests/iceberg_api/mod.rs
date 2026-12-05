@@ -85,7 +85,7 @@ async fn test_iceberg_api_refuses_a_table_that_is_not_iceberg() -> Result<(), an
                 .with_dataset(get_s3_dictionary_dataset("dictionary_example"))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
             let cloned_rt = Arc::clone(&rt);
 
             // Start the servers
@@ -189,7 +189,13 @@ async fn test_iceberg_api_serves_a_federated_iceberg_table_as_itself() -> Result
                 ))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
             let cloned_rt = Arc::clone(&rt);
             tokio::spawn(async move {
                 Box::pin(cloned_rt.start_servers(api_config, None, EndpointAuth::no_auth())).await

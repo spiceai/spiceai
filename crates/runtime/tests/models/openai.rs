@@ -106,7 +106,7 @@ mod nsql {
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
             let (_tracing, trace_provider) = init_tracing_with_task_history(DEFAULT_TRACING_MODELS, &rt);
 
@@ -470,7 +470,7 @@ async fn openai_test_chat_completion() -> Result<(), anyhow::Error> {
 
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
         let rt_ref_copy = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -526,7 +526,7 @@ async fn openai_test_chat_completion_gpt5_mini() -> Result<(), anyhow::Error> {
 
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
         let rt_ref_copy = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -585,7 +585,7 @@ async fn openai_test_chat_completion_gpt5_mini_with_endpoint() -> Result<(), any
 
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
         let rt_ref_copy = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -659,7 +659,13 @@ async fn openai_test_chat_messages() -> Result<(), anyhow::Error> {
                 ))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let (_tracing, trace_provider) = init_tracing_with_task_history_captured_context(
                 DEFAULT_TRACING_MODELS,
@@ -717,7 +723,13 @@ async fn openai_test_responses_api_non_streaming() -> Result<(), anyhow::Error> 
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {
@@ -767,7 +779,13 @@ async fn openai_test_responses_api_streaming() -> Result<(), anyhow::Error> {
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {
@@ -980,7 +998,13 @@ async fn openai_test_responses_api_with_tools_streaming() -> Result<(), anyhow::
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let (_tracing, trace_provider) =
                 init_tracing_with_task_history(DEFAULT_TRACING_MODELS, &rt);
@@ -1085,7 +1109,13 @@ async fn openai_test_responses_api_with_tools_non_streaming() -> Result<(), anyh
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let (_tracing, trace_provider) =
                 init_tracing_with_task_history(DEFAULT_TRACING_MODELS, &rt);
@@ -1319,7 +1349,13 @@ async fn openai_test_responses_api_tool_history_replay() -> Result<(), anyhow::E
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             // The turn-2 request Spice sends to OpenAI is the input of a `responses` task.
             let (_tracing, trace_provider) = init_tracing_with_task_history_captured_context(
@@ -1536,7 +1572,13 @@ async fn openai_test_responses_api_tools() -> Result<(), anyhow::Error> {
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {

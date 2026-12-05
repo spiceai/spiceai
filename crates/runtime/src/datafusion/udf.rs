@@ -447,7 +447,8 @@ async fn resolve_function_params(
     resolved
 }
 
-pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static str {
+#[must_use]
+pub fn effective_user_function_volatility(decl: &Function) -> &'static str {
     match decl.volatility {
         Volatility::Immutable if function_executes_code(decl) => "stable",
         Volatility::Immutable => "immutable",
@@ -467,7 +468,8 @@ pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static st
 /// [`redact_source_credentials`](redact::redact_source_credentials): the
 /// userinfo removed and secret query values replaced, everything else as written. The
 /// request still goes to the URL as written.
-pub(crate) fn user_function_display_from(decl: &Function) -> String {
+#[must_use]
+pub fn user_function_display_from(decl: &Function) -> String {
     redact::redact_source_credentials(&decl.from)
 }
 

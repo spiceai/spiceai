@@ -76,9 +76,6 @@ use futures::{
     future::{join_all, try_join_all},
 };
 use governor::RateLimiter;
-pub use http::SpiceHttpApi;
-#[cfg(feature = "openapi")]
-pub use http::get_api_doc;
 use llms::rerank::RerankerModelStore;
 use model::{EmbeddingModelStore, LLMChatCompletionsModelStore};
 
@@ -111,21 +108,14 @@ pub mod datafusion;
 pub mod datasets_health_monitor;
 pub(crate) mod drasi;
 pub use runtime_acceleration::dataupdate;
-pub(crate) mod egress;
+pub mod egress;
 pub mod embeddings;
 pub mod executor_table;
 pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
-mod http;
 pub mod http_server;
 pub mod otlp_receiver;
-pub use http::host_policy::no_authentication_message as http_no_authentication_message;
-pub use http::v1::datasets::dataset_infos_with_status;
-
-pub mod http_types {
-    pub use crate::jobs::SubmitQueryRequest;
-}
 
 mod init;
 #[doc(hidden)]
@@ -163,7 +153,7 @@ pub(crate) mod secrets {
     pub use runtime_secrets::*;
 }
 pub mod cluster;
-mod server_timing;
+pub mod server_timing;
 pub mod spice_metrics;
 // The status tracker lives in `runtime-status`. Aliased so `runtime::status::…`
 // (used by tests, `spiced` and grouped `crate::{status, …}` imports) still resolves.
@@ -173,9 +163,9 @@ pub mod task_history;
 pub mod token_providers;
 pub mod tools;
 mod tracing_util;
-mod udtfs;
+pub mod udtfs;
 mod view;
-mod worker;
+pub mod worker;
 
 pub type PartitionAssignments =
     HashMap<ResolvedTableReference, Vec<::datafusion::logical_expr::Expr>>;
@@ -744,7 +734,7 @@ impl Default for InitialLoad {
 #[derive(Clone)]
 #[expect(clippy::struct_field_names)]
 pub struct Runtime {
-    app: Arc<RwLock<Option<Arc<App>>>>,
+    pub app: Arc<RwLock<Option<Arc<App>>>>,
     /// Serializes [`Runtime::apply_app`] so that concurrent callers cannot
     /// interleave their diff-and-swap. `apply_app` computes diffs under a read
     /// lock and only takes the app write lock for the final swap; that is sound
@@ -761,26 +751,26 @@ pub struct Runtime {
     /// [`Runtime::initial_load_in_flight`]. Shared, not copied, so every clone of
     /// the runtime reports the same load.
     initial_load: Arc<InitialLoad>,
-    df: Arc<DataFusion>,
+    pub df: Arc<DataFusion>,
     llm_runtime_stores: Arc<model::LlmRuntimeStores>,
     http_rate_control_registry: Arc<dataconnector::http_rate_control::HttpRateControlRegistry>,
-    embeds: Arc<RwLock<EmbeddingModelStore>>,
+    pub embeds: Arc<RwLock<EmbeddingModelStore>>,
     /// Registered reranker models (native cross-encoders, reranker-API
     /// providers). Consumed by the `rerank()` UDTF; may be empty when only
     /// LLM-as-reranker usage is needed — chat models are resolved from
     /// `completion_llms`, then evaluation models from `evaluate_models`, as fallbacks.
     rerankers: Arc<RwLock<RerankerModelStore>>,
-    workers: WorkerRegistry,
-    tools: Arc<RwLock<HashMap<String, Tooling>>>,
+    pub workers: WorkerRegistry,
+    pub tools: Arc<RwLock<HashMap<String, Tooling>>>,
     /// Sync MCP schemas + epoch. Streamable HTTP rebuilds when this bumps
     /// so rmcp cannot keep a cached `get_tool == None` after a tool appears.
     #[cfg(feature = "mcp")]
-    mcp_schemas: Arc<runtime_tools::mcp::server::McpSchemaSnapshot>,
+    pub mcp_schemas: Arc<runtime_tools::mcp::server::McpSchemaSnapshot>,
     tool_factories: Arc<Mutex<HashMap<String, ToolFactory>>>,
     pods_watcher: Arc<RwLock<Option<podswatcher::PodsWatcher>>>,
     secrets: Arc<RwLock<secrets::Secrets>>,
     datasets_health_monitor: Option<Arc<DatasetsHealthMonitor>>,
-    metrics_endpoint: Option<SocketAddr>,
+    pub metrics_endpoint: Option<SocketAddr>,
     prometheus_registry: Option<prometheus::Registry>,
     /// On-demand metrics reader for cluster observability.
     /// Used by `GetMetrics` RPC and executor control stream to collect local OTLP metrics.
@@ -792,7 +782,7 @@ pub struct Runtime {
     extensions: Arc<RwLock<HashMap<String, Arc<dyn Extension>>>>,
     spaced_tracer: Arc<util::tracers::SpacedTracer>,
 
-    status: Arc<status::RuntimeStatus>,
+    pub status: Arc<status::RuntimeStatus>,
     tasks: Arc<RwLock<HashMap<String, CancellableTaskHandle>>>,
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
     token_provider_registry: Arc<TokenProviderRegistry>,
@@ -831,7 +821,7 @@ pub struct Runtime {
     /// Names of the SQL functions registered for `as_sql` tools.
     tool_udfs: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// The installed app's `row_id` keys, read by `/v1/search` and `vector_search`.
-    search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys,
+    pub search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys,
     /// Startup view registrations still waiting, cancelled when a Spicepod change replaces or removes the view.
     view_loads: Arc<init::view_loads::ViewLoads>,
 
@@ -2634,7 +2624,7 @@ impl Runtime {
     /// Tools from default catalogs are also loaded individually, so the default catalogs must be ignored.
     ///
     /// For tools from catalog, the name is prefixed with the catalog name. e.g. `catalog_name/tool_name`.
-    fn list_all_tools(self: &Arc<Self>) -> impl Stream<Item = Arc<dyn SpiceModelTool>> {
+    pub fn list_all_tools(self: &Arc<Self>) -> impl Stream<Item = Arc<dyn SpiceModelTool>> {
         let default_catalogs = default_available_catalogs(self);
         let stream_self = Arc::clone(self);
         stream! {

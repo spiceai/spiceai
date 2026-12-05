@@ -492,6 +492,7 @@ impl ClusterHarnessBuilder {
 
         let scheduler_rt = Arc::new(
             Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                 .with_runtime_config(scheduler_config.clone())
                 .with_resolved_cluster_config(
                     ResolvedClusterConfig::try_new(scheduler_config.cluster.clone())
@@ -659,6 +660,7 @@ async fn start_executor(
 
     let executor_rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_runtime_config(executor_config.clone())
             .with_resolved_cluster_config(
                 ResolvedClusterConfig::try_new(executor_config.cluster.clone())

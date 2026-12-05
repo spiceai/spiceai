@@ -119,7 +119,13 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage) {
     let app = app::AppBuilder::build_from_path(dir.path().to_path_buf())
         .await
         .expect("the spicepod must load");
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     tokio::time::timeout(Duration::from_mins(2), Arc::clone(&rt).load_components())
         .await
         .expect("components must load");

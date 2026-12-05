@@ -105,7 +105,7 @@ fn with_redirect_cause(name: &str, source: Option<&ModelSource>, err: Error) -> 
 }
 
 impl Runtime {
-    pub(crate) async fn load_models(self: Arc<Self>) {
+    pub async fn load_models(self: Arc<Self>) {
         let app_lock = self.app.read().await;
 
         // Load tools before loading models.

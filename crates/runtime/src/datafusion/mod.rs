@@ -163,7 +163,7 @@ pub use runtime_datafusion::composed_catalog;
 // aliases, but they belong to `runtime-datafusion`. Crate-visible so a crate outside
 // the runtime has to depend on `runtime-datafusion` directly rather than route
 // through here.
-pub(crate) use runtime_datafusion::error;
+pub use runtime_datafusion::error;
 pub use runtime_table::filter_converter;
 pub mod flight_session_extension;
 pub mod iceberg_ddl;
