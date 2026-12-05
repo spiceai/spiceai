@@ -545,10 +545,13 @@ impl Namespace {
         self.disabled.get().is_some()
     }
 
-    /// `Some` when a fenced upload admitted `path`, with the store's answer
-    /// to a HEAD of it when a HEAD since matched what the upload reported.
-    pub(crate) fn upload_head(&self, path: &Path) -> Option<Option<(ObjectMeta, Attributes)>> {
-        self.uploads.lock().get(path.as_ref()).map(|up| up.head.clone())
+    /// Whether a fenced upload admitted `path`, and the store's answer to a
+    /// HEAD of it when a HEAD since matched what the upload reported.
+    pub(crate) fn upload_head(&self, path: &Path) -> (bool, Option<(ObjectMeta, Attributes)>) {
+        match self.uploads.lock().get(path.as_ref()) {
+            Some(up) => (true, up.head.clone()),
+            None => (false, None),
+        }
     }
 
     /// Keeps the store's answer to a HEAD of `path` when an upload admitted

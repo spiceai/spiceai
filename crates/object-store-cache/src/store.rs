@@ -418,12 +418,12 @@ impl CachedObjectStore {
         count: bool,
     ) -> Result<GetResult> {
         let plain = is_plain(&options) && self.serves(location);
-        let admitted = if plain {
+        let (admitted, head) = if plain {
             self.ns.upload_head(location)
         } else {
-            None
+            (false, None)
         };
-        if let Some(Some((meta, attributes))) = admitted {
+        if let Some((meta, attributes)) = head {
             return Ok(GetResult {
                 payload: GetResultPayload::Stream(stream::empty().boxed()),
                 range: 0..meta.size,
@@ -439,7 +439,7 @@ impl CachedObjectStore {
         }
         // Taken before the HEAD is sent: the answer is kept for the upload
         // only if no change of the path through the wrapper started since.
-        let stamp = admitted.map(|_| self.cache.stamp(&self.ns, location));
+        let stamp = admitted.then(|| self.cache.stamp(&self.ns, location));
         let result = self.inner.get_opts(location, options).await?;
         if let Some(stamp) = stamp
             && !self.cache.is_changed(&stamp)

@@ -1933,7 +1933,10 @@ impl BlockStore for SlabStore {
         // once this copy is removed; a refused entry too, so a rescan of its
         // slab does not list it.
         let mut dead = BTreeMap::<u32, Vec<u64>>::new();
-        for (slab, offset) in superseded.into_iter().chain(refused.then_some((id, offset))) {
+        for (slab, offset) in superseded
+            .into_iter()
+            .chain(refused.then_some((id, offset)))
+        {
             dead.entry(slab).or_default().push(offset);
         }
         let tombstoned = self.tombstone(dead).await;
