@@ -394,6 +394,13 @@ impl PreparedTxnCommit {
     /// Returns an error only if swapping the in-memory deletion caches fails.
     pub fn finish(self) -> Result<u64> {
         let sequence = self.publish.snapshot_sequence;
+        // The shared transaction has committed, so this commit's write-back
+        // markers (if any) are durable. Tell the backlog gauge now: it is the
+        // only signal an operator has that writes are still undelivered, and it
+        // must not wait for a delivery attempt that can block for a pool timeout.
+        if self.table.is_durable_write_back() && !self.validated_keys.is_empty() {
+            self.table.write_back_commit_signal().notify_one();
+        }
         // Taken before the publish below, which makes this transaction's staged
         // rows visible while the `num_rows` delta describing them only reaches
         // the maintenance queue afterwards.
