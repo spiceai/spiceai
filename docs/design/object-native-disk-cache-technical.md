@@ -704,7 +704,7 @@ progress or finds the entry written.
 
 ## Configuration
 
-Exactly one parameter in v1 (**for review**, awaiting sign-off in
+Two optional parameters in v1 (**for review**, awaiting sign-off in
 [#15971](https://github.com/spiceai/spiceai/issues/15971)):
 
 ```yaml
@@ -714,6 +714,7 @@ runtime:
   params:
     cayenne_vnext: enabled
     cayenne_disk_cache_mb: "200000"   # unset: an eighth of memory; 0: off; N: at most N MiB
+    cayenne_disk_cache_path: /mnt/nvme/spice-cache   # unset: <data dir>/cache/objects
 ```
 
 The unit follows `cayenne_segment_cache_mb`. The runtime makes and registers
@@ -722,16 +723,21 @@ the decision at startup; the first object-native catalog runs it
 `crates/runtime/src/builder.rs`):
 
 1. A value that is not a number: no cache, one warning. `0`: no cache, no log
-   line.
+   line, unless `cayenne_disk_cache_path` is set (one warning). An empty
+   `cayenne_disk_cache_path`: no cache, one warning.
 2. `cayenne_vnext` not enabled, a cluster role, or no
-   `runtime.state.location`: no cache; one warning when
-   `cayenne_disk_cache_mb` is set, no log line when it is unset. A location
+   `runtime.state.location`: no cache; one warning naming the setting when
+   `cayenne_disk_cache_mb` or `cayenne_disk_cache_path` is set, no log line
+   when neither is. A location
    that is not `s3://` behaves the same when the budget is set; when it is
    unset, the first object-native catalog logs one info line.
 3. An open cache or active opener already installed in this process (a second runtime): it is
    kept.
-4. The cache directory on an in-memory or a network or remote filesystem: no
-   cache; one warning when the size is set, one info line when it is unset.
+4. `cayenne_disk_cache_path` that cannot be created or is not a directory: no
+   cache, one warning. The cache directory on an in-memory or a network or
+   remote filesystem: no cache; one warning when either setting is given, one
+   info line otherwise. A relative path is against the working directory; the
+   reserve and budget are measured on the chosen directory's volume.
 5. Open fails: no cache, one warning (locked: another process uses the
    directory; otherwise the cause). A platform without the cache's file APIs
    logs at DEBUG when the size is unset.

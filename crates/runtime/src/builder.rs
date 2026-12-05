@@ -64,6 +64,9 @@ const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
 /// The node disk cache's budget in MiB for Cayenne data in an `s3://`
 /// `runtime.state.location`; unset sizes it from memory, `0` turns it off.
 const CAYENNE_DISK_CACHE_MB_PARAM: &str = "cayenne_disk_cache_mb";
+/// The directory the node disk cache keeps its files in; unset, it is
+/// `<data dir>/cache/objects`. A relative path is against the working directory.
+const CAYENNE_DISK_CACHE_PATH_PARAM: &str = "cayenne_disk_cache_path";
 const CAYENNE_SORT_MERGE_MIN_ROWS_PARAM: &str = "cayenne_sort_merge_min_rows";
 const CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM: &str =
     "cayenne_sort_merge_memory_pool_fraction";
@@ -106,6 +109,7 @@ const KNOWN_CAYENNE_RUNTIME_PARAMS: &[&str] = &[
     CAYENNE_VNEXT_PARAM,
     CAYENNE_SEGMENT_CACHE_MB_PARAM,
     CAYENNE_DISK_CACHE_MB_PARAM,
+    CAYENNE_DISK_CACHE_PATH_PARAM,
     CAYENNE_SORT_MERGE_MIN_ROWS_PARAM,
     CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM,
     CAYENNE_FILTER_PROPAGATION_PARAM,
@@ -454,6 +458,7 @@ impl RuntimeBuilder {
             spicepod_rt.state.as_ref(),
             role.cluster_role().as_ref(),
             std::path::Path::new(&crate::spice_data_base_path()),
+            &std::env::current_dir().unwrap_or_default(),
             crate::resource_monitor::get_total_memory(),
         ));
         let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
@@ -1214,13 +1219,56 @@ enum DiskCacheDecision {
     /// is created.
     DeferredInfo(String),
     /// Open a cache of `budget_bytes` in `dir` for the Cayenne data in
-    /// `location`.
+    /// `location`; `dir` is `runtime.params.cayenne_disk_cache_path` when
+    /// `dir_configured`.
     Open {
         location: String,
         dir: std::path::PathBuf,
+        dir_configured: bool,
         budget_bytes: u64,
         budget: DiskCacheBudget,
     },
+}
+
+impl DiskCacheDecision {
+    fn open(
+        location: String,
+        dir: std::path::PathBuf,
+        dir_configured: bool,
+        budget_bytes: u64,
+        budget: DiskCacheBudget,
+    ) -> Self {
+        Self::Open {
+            location,
+            dir,
+            dir_configured,
+            budget_bytes,
+            budget,
+        }
+    }
+}
+
+/// The disk cache settings the user gave, as the subject of a refusal ("... is
+/// set") and as what to remove.
+fn disk_cache_settings_given(mb: bool, path: bool) -> Option<(String, String)> {
+    let (subject, remove) = match (mb, path) {
+        (false, false) => return None,
+        (true, false) => (
+            format!("`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is set"),
+            format!("`{CAYENNE_DISK_CACHE_MB_PARAM}`"),
+        ),
+        (false, true) => (
+            format!("`runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` is set"),
+            format!("`{CAYENNE_DISK_CACHE_PATH_PARAM}`"),
+        ),
+        (true, true) => (
+            format!(
+                "`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` and `{CAYENNE_DISK_CACHE_PATH_PARAM}` are set"
+            ),
+            format!("`{CAYENNE_DISK_CACHE_MB_PARAM}` and `{CAYENNE_DISK_CACHE_PATH_PARAM}`"),
+        ),
+    };
+    Some((subject, remove))
 }
 
 /// The node disk cache holds Cayenne data files read from an `s3://`
@@ -1229,18 +1277,30 @@ enum DiskCacheDecision {
 /// gives it something to serve, with [`disk_cache_default_budget_bytes`] of
 /// `total_memory` unless
 /// `runtime.params.cayenne_disk_cache_mb` sets the budget (`0` turns it off);
-/// `dir` is under `data_dir`, the Spice data directory.
+/// `dir` is `runtime.params.cayenne_disk_cache_path` (relative to
+/// `working_dir`), else under `data_dir`, the Spice data directory.
 fn disk_cache_decision(
     params: &HashMap<String, String>,
     state: Option<&spicepod::component::runtime::RuntimeState>,
     cluster_role: Option<&ClusterRole>,
     data_dir: &std::path::Path,
+    working_dir: &std::path::Path,
     total_memory: u64,
 ) -> DiskCacheDecision {
     const MIB: u64 = 1 << 20;
+    let configured_dir = match params.get(CAYENNE_DISK_CACHE_PATH_PARAM) {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => {
+            return DiskCacheDecision::Refused(disk_cache_empty_path_message());
+        }
+        Some(raw) => Some(working_dir.join(raw)),
+    };
     let configured_mb = match params.get(CAYENNE_DISK_CACHE_MB_PARAM) {
         None => None,
         Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) if configured_dir.is_some() => {
+                return DiskCacheDecision::Refused(disk_cache_path_with_zero_message());
+            }
             Ok(0) => return DiskCacheDecision::Off,
             Ok(mb) => Some(mb),
             Err(_) => {
@@ -1250,41 +1310,48 @@ fn disk_cache_decision(
             }
         },
     };
-    // Unset, the cache is simply not used where it has nothing to serve; a set
-    // budget that cannot apply is reported.
-    let off = |message: String| {
-        if configured_mb.is_some() {
-            DiskCacheDecision::Refused(format!(
-                "The Cayenne disk cache is off: {message} See: {CAYENNE_DOCS}"
-            ))
-        } else {
-            DiskCacheDecision::Off
-        }
+    // Unset, the cache is simply not used where it has nothing to serve; a
+    // setting that cannot apply is reported.
+    let given = disk_cache_settings_given(configured_mb.is_some(), configured_dir.is_some());
+    let off = |message: &dyn Fn(&str, &str) -> String| match &given {
+        Some((subject, remove)) => DiskCacheDecision::Refused(format!(
+            "The Cayenne disk cache is off: {} See: {CAYENNE_DOCS}",
+            message(subject, remove)
+        )),
+        None => DiskCacheDecision::Off,
     };
     // An invalid value is reported by the accelerator, which refuses it.
     if !matches!(cayenne::vnext_enabled(params), Ok(true)) {
-        return off(format!(
-            "`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is set, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled`, so every read of Cayenne data goes to its local files. Enable `{CAYENNE_VNEXT_PARAM}`, or remove `{CAYENNE_DISK_CACHE_MB_PARAM}`."
-        ));
+        return off(&|subject, remove| {
+            format!(
+                "{subject}, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled`, so every read of Cayenne data goes to its local files. Enable `{CAYENNE_VNEXT_PARAM}`, or remove {remove}."
+            )
+        });
     }
     if cluster_role.is_some() {
-        return off(format!(
-            "`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is set, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the cache to serve. Remove `{CAYENNE_DISK_CACHE_MB_PARAM}`."
-        ));
+        return off(&|subject, remove| {
+            format!(
+                "{subject}, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the cache to serve. Remove {remove}."
+            )
+        });
     }
     let Some(location) = state.map(|state| state.location.clone()) else {
-        return off(format!(
-            "`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is set, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the cache to serve. Set `runtime.state.location` to an `s3://` location, or remove `{CAYENNE_DISK_CACHE_MB_PARAM}`."
-        ));
+        return off(&|subject, remove| {
+            format!(
+                "{subject}, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the cache to serve. Set `runtime.state.location` to an `s3://` location, or remove {remove}."
+            )
+        });
     };
     let scheme = url::Url::parse(&location)
         .map(|url| url.scheme().to_string())
         .unwrap_or_default();
     if scheme != "s3" {
-        return if configured_mb.is_some() {
-            off(format!(
-                "`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is set, but `runtime.state.location` '{location}' is not an `s3://` location, and the cache serves only data in S3. Move `runtime.state.location` to S3, or remove `{CAYENNE_DISK_CACHE_MB_PARAM}`."
-            ))
+        return if given.is_some() {
+            off(&|subject, remove| {
+                format!(
+                    "{subject}, but `runtime.state.location` '{location}' is not an `s3://` location, and the cache serves only data in S3. Move `runtime.state.location` to S3, or remove {remove}."
+                )
+            })
         } else if scheme == "file" {
             // Data in a local location is read from local disk already.
             DiskCacheDecision::Off
@@ -1299,12 +1366,67 @@ fn disk_cache_decision(
             DiskCacheBudget::SizedFromMemory,
         ),
     };
-    DiskCacheDecision::Open {
-        location,
-        dir: data_dir.join("cache").join("objects"),
-        budget_bytes,
-        budget,
+    let dir_configured = configured_dir.is_some();
+    let dir = configured_dir.unwrap_or_else(|| data_dir.join("cache").join("objects"));
+    DiskCacheDecision::open(location, dir, dir_configured, budget_bytes, budget)
+}
+
+/// Creates the configured cache directory and its parents if missing.
+fn create_disk_cache_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    if std::fs::metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("not a directory"))
     }
+}
+
+/// The WARN line for an empty `runtime.params.cayenne_disk_cache_path`.
+fn disk_cache_empty_path_message() -> String {
+    format!(
+        "The Cayenne disk cache is off: `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` is empty, so every read of Cayenne data goes to the object store. Set it to a directory on a local disk, or remove it to use the data directory. See: {CAYENNE_DOCS}"
+    )
+}
+
+/// The WARN line for `runtime.params.cayenne_disk_cache_path` set while
+/// `runtime.params.cayenne_disk_cache_mb` is `0`.
+fn disk_cache_path_with_zero_message() -> String {
+    format!(
+        "The Cayenne disk cache is off: `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` is set, but `runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is 0, which turns the cache off, so every read of Cayenne data goes to the object store. Set `{CAYENNE_DISK_CACHE_MB_PARAM}` above 0 to use the cache, or remove `{CAYENNE_DISK_CACHE_PATH_PARAM}`. See: {CAYENNE_DOCS}"
+    )
+}
+
+/// The WARN line for a `runtime.params.cayenne_disk_cache_path` that could not
+/// be created or is not a directory.
+fn disk_cache_unusable_path_message(
+    location: &str,
+    dir: &std::path::Path,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "The Cayenne disk cache is off: `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` '{}' could not be created or is not a directory, so every read of Cayenne data in '{location}' goes to the object store. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: {cause}. See: {CAYENNE_DOCS}",
+        dir.display()
+    )
+}
+
+/// The WARN line for a cache directory another cache holds.
+fn disk_cache_locked_message(location: &str, dir: &std::path::Path) -> String {
+    format!(
+        "The Cayenne disk cache is off: another cache, in this or another process, uses '{}', so every read of Cayenne data in '{location}' goes to the object store. Give each Spice process its own data directory, or its own `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}`. See: {CAYENNE_DOCS}",
+        dir.display()
+    )
+}
+
+/// The WARN line for a cache that failed to open.
+fn disk_cache_open_failed_message(
+    location: &str,
+    dir: &std::path::Path,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "The Cayenne disk cache is off: failed to open it at '{}', so every read of Cayenne data in '{location}' goes to the object store. Cause: {cause}. See: {CAYENNE_DOCS}",
+        dir.display()
+    )
 }
 
 /// The INFO line reported when the first object-native catalog uses a state
@@ -1341,7 +1463,7 @@ fn disk_cache_opened_message(
     let basis = budget.describe();
     match (space, reserve) {
         (Some(space), Some(reserve)) if capacity == 0 => format!(
-            "The Cayenne disk cache for data in '{location}' has no room: '{dir}' has {} free, below the {} the cache leaves free on its volume, so every read of Cayenne data goes to the object store until space frees up. Free space on that volume, or set `runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` to 0 to turn the cache off. See: {CAYENNE_DOCS}",
+            "The Cayenne disk cache for data in '{location}' has no room: '{dir}' has {} free, below the {} the cache leaves free on its volume, so every read of Cayenne data goes to the object store until space frees up. Free space on that volume, point `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` at a disk with room, or set `runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` to 0 to turn the cache off. See: {CAYENNE_DOCS}",
             format_bytes(space.available),
             format_bytes(reserve),
         ),
@@ -1369,6 +1491,7 @@ fn disk_cache_opened_message(
 fn disk_cache_volume_refused_message(
     location: &str,
     dir: &std::path::Path,
+    dir_configured: bool,
     refusal: &data_accelerator_api::storage::DiskCacheVolumeRefusal,
 ) -> String {
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
@@ -1383,8 +1506,17 @@ fn disk_cache_volume_refused_message(
             "a cache there is no faster than the object store it caches",
         ),
     };
+    let fix = if dir_configured {
+        format!(
+            "Set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` to a directory on a local disk."
+        )
+    } else {
+        format!(
+            "Run Spice with its data directory on a local disk, or set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` to a directory on one."
+        )
+    };
     format!(
-        "The Cayenne disk cache is off: '{dir}' is {volume}, and {why}, so every read of Cayenne data in '{location}' goes to the object store. Run Spice with its data directory on a local disk. See: {CAYENNE_DOCS}"
+        "The Cayenne disk cache is off: '{dir}' is {volume}, and {why}, so every read of Cayenne data in '{location}' goes to the object store. {fix} See: {CAYENNE_DOCS}"
     )
 }
 
@@ -1404,11 +1536,12 @@ fn install_disk_cache(decision: DiskCacheDecision) {
         DiskCacheDecision::Open {
             location,
             dir,
+            dir_configured,
             budget_bytes,
             budget,
         } => {
             if !cayenne::disk_cache::register_opener(move || {
-                open_disk_cache(location, dir, budget_bytes, budget)
+                open_disk_cache(location, dir, dir_configured, budget_bytes, budget)
             }) {
                 tracing::debug!(
                     "The Cayenne disk cache already has a process-wide decision; keeping it"
@@ -1424,6 +1557,7 @@ fn install_disk_cache(decision: DiskCacheDecision) {
 async fn open_disk_cache(
     location: String,
     dir: std::path::PathBuf,
+    dir_configured: bool,
     budget_bytes: u64,
     budget: DiskCacheBudget,
 ) {
@@ -1431,6 +1565,22 @@ async fn open_disk_cache(
         // A second runtime in one process keeps the first one's open cache.
         tracing::debug!("The Cayenne disk cache is already installed; keeping it");
         return;
+    }
+    // A setting the user gave that leaves the cache off is a problem to fix.
+    let explicit = dir_configured || budget == DiskCacheBudget::Configured;
+    if dir_configured {
+        // Created here, not by the cache, so the line names the setting.
+        let create = dir.clone();
+        let created = tokio::task::spawn_blocking(move || create_disk_cache_dir(&create))
+            .await
+            .unwrap_or_else(|join| Err(std::io::Error::other(join)));
+        if let Err(error) = created {
+            tracing::warn!(
+                "{}",
+                disk_cache_unusable_path_message(&location, &dir, &error)
+            );
+            return;
+        }
     }
     let probe = dir.clone();
     let refusal = tokio::task::spawn_blocking(move || {
@@ -1440,10 +1590,11 @@ async fn open_disk_cache(
     .ok()
     .flatten();
     if let Some(refusal) = refusal {
-        let message = disk_cache_volume_refused_message(&location, &dir, &refusal);
-        match budget {
-            DiskCacheBudget::Configured => tracing::warn!("{message}"),
-            DiskCacheBudget::SizedFromMemory => tracing::info!("{message}"),
+        let message = disk_cache_volume_refused_message(&location, &dir, dir_configured, &refusal);
+        if explicit {
+            tracing::warn!("{message}");
+        } else {
+            tracing::info!("{message}");
         }
         return;
     }
@@ -1457,22 +1608,17 @@ async fn open_disk_cache(
     {
         Ok(cache) => cache,
         Err(object_store_cache::Error::Locked { .. }) => {
-            tracing::warn!(
-                "The Cayenne disk cache is off: another cache, in this or another process, uses '{}', so every read of Cayenne data in '{location}' goes to the object store. Give each Spice process its own data directory. See: {CAYENNE_DOCS}",
-                dir.display()
-            );
+            tracing::warn!("{}", disk_cache_locked_message(&location, &dir));
             return;
         }
-        Err(object_store_cache::Error::UnsupportedPlatform)
-            if budget == DiskCacheBudget::SizedFromMemory =>
-        {
+        Err(object_store_cache::Error::UnsupportedPlatform) if !explicit => {
             tracing::debug!("The Cayenne disk cache is not supported on this platform");
             return;
         }
         Err(error) => {
             tracing::warn!(
-                "The Cayenne disk cache is off: failed to open it at '{}', so every read of Cayenne data in '{location}' goes to the object store. Cause: {error}. See: {CAYENNE_DOCS}",
-                dir.display()
+                "{}",
+                disk_cache_open_failed_message(&location, &dir, &error)
             );
             return;
         }
@@ -1494,9 +1640,9 @@ async fn open_disk_cache(
             space,
             reserve,
         );
-        // A budget the user set that leaves no room is a problem to fix; a
-        // budget sized from memory with no room is reported for information.
-        if capacity == 0 && budget == DiskCacheBudget::Configured {
+        // A setting the user gave that leaves no room is a problem to fix;
+        // the default with no room is reported for information.
+        if capacity == 0 && explicit {
             tracing::warn!("{message}");
         } else {
             tracing::info!("{message}");
@@ -2259,10 +2405,11 @@ mod test {
 
     mod disk_cache {
         use super::super::{
-            CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_VNEXT_PARAM, ClusterRole, DiskCacheBudget,
-            DiskCacheDecision, disk_cache_decision, disk_cache_default_budget_bytes,
-            disk_cache_non_s3_message, disk_cache_opened_message,
-            disk_cache_volume_refused_message,
+            CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
+            ClusterRole, DiskCacheBudget, DiskCacheDecision, create_disk_cache_dir,
+            disk_cache_decision, disk_cache_default_budget_bytes, disk_cache_locked_message,
+            disk_cache_non_s3_message, disk_cache_open_failed_message, disk_cache_opened_message,
+            disk_cache_unusable_path_message, disk_cache_volume_refused_message,
         };
         use data_accelerator_api::storage::DiskCacheVolumeRefusal;
         use spicepod::component::runtime::RuntimeState;
@@ -2294,7 +2441,14 @@ mod test {
             state: Option<&RuntimeState>,
             role: Option<&ClusterRole>,
         ) -> DiskCacheDecision {
-            disk_cache_decision(&params(entries), state, role, Path::new("/d"), MEMORY)
+            disk_cache_decision(
+                &params(entries),
+                state,
+                role,
+                Path::new("/d"),
+                Path::new("/work"),
+                MEMORY,
+            )
         }
 
         fn refused(decision: DiskCacheDecision) -> String {
@@ -2338,11 +2492,13 @@ mod test {
                     Some(&s3),
                     None,
                     Path::new("/srv/.spice/data"),
+                    Path::new("/work"),
                     MEMORY,
                 ),
                 DiskCacheDecision::Open {
                     location: "s3://bucket/state/".to_string(),
                     dir: PathBuf::from("/srv/.spice/data/cache/objects"),
+                    dir_configured: false,
                     budget_bytes: 8 * GIB,
                     budget: DiskCacheBudget::SizedFromMemory,
                 }
@@ -2356,6 +2512,7 @@ mod test {
                 DiskCacheDecision::Open {
                     location: "s3://bucket/state/".to_string(),
                     dir: PathBuf::from("/d/cache/objects"),
+                    dir_configured: false,
                     budget_bytes: 2 * GIB,
                     budget: DiskCacheBudget::Configured,
                 }
@@ -2401,10 +2558,11 @@ mod test {
                 ),
             ] {
                 assert_eq!(
-                    disk_cache_decision(&params(entries), Some(&s3), None, Path::new("/d"), MEMORY),
+                    decide(entries, Some(&s3), None),
                     DiskCacheDecision::Open {
                         location: "s3://bucket/state/".to_string(),
                         dir: PathBuf::from("/d/cache/objects"),
+                        dir_configured: false,
                         budget_bytes,
                         budget,
                     },
@@ -2465,6 +2623,130 @@ mod test {
             );
         }
 
+        /// A refusal names the settings the user gave: the path alone, or both.
+        #[test]
+        fn refusal_names_the_path_setting_when_given() {
+            let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/mnt/nvme/spice-cache");
+            let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+            let s3 = state("s3://bucket/state/");
+            assert_eq!(
+                refused(decide(&[path], Some(&s3), None)),
+                "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_path` is set, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files. Enable `cayenne_vnext`, or remove `cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                refused(decide(
+                    &[path, vnext],
+                    Some(&s3),
+                    Some(&ClusterRole::Executor)
+                )),
+                "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_path` is set, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the cache to serve. Remove `cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                refused(decide(&[path, vnext], None, None)),
+                "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_path` is set, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the cache to serve. Set `runtime.state.location` to an `s3://` location, or remove `cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                refused(decide(
+                    &[path, vnext, (CAYENNE_DISK_CACHE_MB_PARAM, "512")],
+                    Some(&state("gs://bucket/state/")),
+                    None
+                )),
+                "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_mb` and `cayenne_disk_cache_path` are set, but `runtime.state.location` 'gs://bucket/state/' is not an `s3://` location, and the cache serves only data in S3. Move `runtime.state.location` to S3, or remove `cayenne_disk_cache_mb` and `cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                refused(decide(
+                    &[path, vnext, (CAYENNE_DISK_CACHE_MB_PARAM, "0")],
+                    Some(&s3),
+                    None
+                )),
+                "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_path` is set, but `runtime.params.cayenne_disk_cache_mb` is 0, which turns the cache off, so every read of Cayenne data goes to the object store. Set `cayenne_disk_cache_mb` above 0 to use the cache, or remove `cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            for empty in ["", "  "] {
+                assert_eq!(
+                    refused(decide(
+                        &[(CAYENNE_DISK_CACHE_PATH_PARAM, empty), vnext],
+                        Some(&s3),
+                        None
+                    )),
+                    "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_path` is empty, so every read of Cayenne data goes to the object store. Set it to a directory on a local disk, or remove it to use the data directory. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    "{empty:?}"
+                );
+            }
+        }
+
+        /// The path setting replaces the data directory's cache directory; a
+        /// relative path is against the working directory.
+        #[test]
+        fn path_setting_chooses_the_directory() {
+            let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+            let s3 = state("s3://bucket/state/");
+            for (path, dir) in [
+                ("/mnt/nvme/spice-cache", "/mnt/nvme/spice-cache"),
+                ("cache-here", "/work/cache-here"),
+                ("../up/cache", "/work/../up/cache"),
+            ] {
+                assert_eq!(
+                    decide(
+                        &[vnext, (CAYENNE_DISK_CACHE_PATH_PARAM, path)],
+                        Some(&s3),
+                        None
+                    ),
+                    DiskCacheDecision::Open {
+                        location: "s3://bucket/state/".to_string(),
+                        dir: PathBuf::from(dir),
+                        dir_configured: true,
+                        budget_bytes: 8 * GIB,
+                        budget: DiskCacheBudget::SizedFromMemory,
+                    },
+                    "{path}"
+                );
+            }
+        }
+
+        /// The configured directory is created with its parents; a file there
+        /// is refused; and the cache opens in the directory created.
+        #[tokio::test]
+        async fn configured_directory_is_created_and_the_cache_opens_there() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("a").join("b").join("cache");
+            create_disk_cache_dir(&dir).expect("create the configured directory");
+            assert!(dir.is_dir());
+            create_disk_cache_dir(&dir).expect("an existing directory is fine");
+            let file = tmp.path().join("file");
+            std::fs::write(&file, b"x").expect("write file");
+            create_disk_cache_dir(&file).expect_err("a file is not a directory");
+
+            let cache = object_store_cache::NodeCache::open(
+                object_store_cache::NodeCacheConfig::new(&dir, 64 << 20),
+            )
+            .await
+            .expect("open the cache in the configured directory");
+            cache.close().await.expect("close");
+            assert!(
+                std::fs::read_dir(&dir).expect("list").next().is_some(),
+                "the cache keeps its files in the configured directory"
+            );
+        }
+
+        #[test]
+        fn open_failure_lines_name_the_directory_and_the_fix() {
+            let dir = Path::new("/mnt/nvme/spice-cache");
+            let location = "s3://bucket/state/";
+            let cause = std::io::Error::other("Permission denied (os error 13)");
+            assert_eq!(
+                disk_cache_unusable_path_message(location, dir, &cause),
+                "The Cayenne disk cache is off: `runtime.params.cayenne_disk_cache_path` '/mnt/nvme/spice-cache' could not be created or is not a directory, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Set it to a directory on a local disk Spice can write, or remove it to use the data directory. Cause: Permission denied (os error 13). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                disk_cache_locked_message(location, dir),
+                "The Cayenne disk cache is off: another cache, in this or another process, uses '/mnt/nvme/spice-cache', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Give each Spice process its own data directory, or its own `runtime.params.cayenne_disk_cache_path`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                disk_cache_open_failed_message(location, dir, &cause),
+                "The Cayenne disk cache is off: failed to open it at '/mnt/nvme/spice-cache', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Cause: Permission denied (os error 13). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+        }
+
         /// A volume refusal gives the one reason that applies to the volume.
         #[test]
         fn volume_refusal_gives_the_reason_that_applies() {
@@ -2474,21 +2756,34 @@ mod test {
                 disk_cache_volume_refused_message(
                     location,
                     dir,
+                    false,
                     &DiskCacheVolumeRefusal::InMemory {
                         fstype: "tmpfs".to_string()
                     }
                 ),
-                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to a directory on one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
             assert_eq!(
                 disk_cache_volume_refused_message(
                     location,
                     dir,
+                    false,
                     &DiskCacheVolumeRefusal::Remote {
                         fstype: "fuse.s3fs".to_string()
                     }
                 ),
-                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is on a network or remote filesystem (fuse.s3fs), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne disk cache is off: '/srv/.spice/data/cache/objects' is on a network or remote filesystem (fuse.s3fs), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to a directory on one. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                disk_cache_volume_refused_message(
+                    location,
+                    Path::new("/mnt/share/cache"),
+                    true,
+                    &DiskCacheVolumeRefusal::Remote {
+                        fstype: "nfs4".to_string()
+                    }
+                ),
+                "The Cayenne disk cache is off: '/mnt/share/cache' is on a network or remote filesystem (nfs4), and a cache there is no faster than the object store it caches, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Set `runtime.params.cayenne_disk_cache_path` to a directory on a local disk. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
         }
 
