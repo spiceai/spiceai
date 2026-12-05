@@ -1601,6 +1601,7 @@ async fn open_disk_cache(
         dir: dir.clone(),
         budget_bytes,
         volume: Arc::clone(&volume),
+        in_container: false,
     })
     .await
     {

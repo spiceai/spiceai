@@ -568,7 +568,8 @@ a miss each time.
 The budget is continuous (`watermarks` in
 `crates/object-store-cache/src/volume.rs`):
 
-- `reserve = max(15 % of the volume, 4 GiB)`
+- `reserve = max(4 GiB, min(15 % of the volume, 64 GiB))`; in a container,
+  `max(4 GiB, 15 % of the volume)`
 - `high = min(budget, cache bytes on disk + volume free bytes − reserve)`
 - `low = 90 % × high`; while the volume's free space is below the reserve,
   `low` is the smaller of that and `cache bytes on disk + volume free bytes −
@@ -585,8 +586,11 @@ budget alone.
 
 The reserve exists because the cache shares its volume: Cayenne's
 acceleration files, logs and temporary spill files use it too, and the cache
-must not take the space they need. The 4 GiB floor keeps that room on a small
-volume, where 15 % would be too little. On a nearly full volume the capacity
+must not take the space they need. The 4 GiB minimum keeps that room on a
+small volume, where 15 % would be too little, and the 64 GiB maximum keeps a
+large dedicated disk mostly for the cache. In a container the volume is often
+a node disk shared with other pods, which Kubernetes evicts under disk
+pressure, so there the share has no maximum. On a nearly full volume the capacity
 can be zero; the startup log says so.
 
 ### Reclaiming by slab
@@ -976,7 +980,7 @@ rather than a `cayenne_` one. That scope is part of the same review.
 |---|---|
 | Slab store, entry codec, index, tombstones, recovery, quarantine, permissions, directory lock | `crates/object-store-cache` |
 | Read path: blocks, merging, single flight, bounded waits, the write queue, scan bypass, size and metadata from resident blocks | `crates/object-store-cache` |
-| Watermarks with the `max(15 %, 4 GiB)` reserve, frequency sketch, reclaim by slab value per byte | `crates/object-store-cache` |
+| Watermarks with the `max(4 GiB, min(15 %, 64 GiB))` reserve, frequency sketch, reclaim by slab value per byte | `crates/object-store-cache` |
 | Eviction fences, prefix-scoped `evict_unreferenced`, evict before delete, put, copy and rename eviction, per-label statistics, last error | `crates/object-store-cache` |
 | Backend namespace | `StoreIdentity` in `crates/runtime-state-location` |
 | Allowlist binding, process-wide handle, reconciler, fallback and reconcile warnings, close | `crates/cayenne` (`disk_cache.rs`, object-native registry, table provider) |

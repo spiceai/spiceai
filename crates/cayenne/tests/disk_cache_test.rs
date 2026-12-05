@@ -243,6 +243,7 @@ async fn open_cache(dir: &TempDir, budget: u64) -> Arc<NodeCache> {
             dir: dir.path().to_path_buf(),
             budget_bytes: budget,
             volume: Arc::new(RoomyVolume),
+            in_container: false,
         })
         .await
         {

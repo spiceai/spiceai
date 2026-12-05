@@ -37,6 +37,7 @@ use object_store_cache::testing::{
 };
 use object_store_cache::{
     Error, NodeCache, NodeCacheConfig, NodeCacheStats, Space, Statvfs, VolumeSpace,
+    volume_floor_bytes,
 };
 use tokio::sync::Notify;
 
@@ -112,6 +113,7 @@ fn roomy_config(dir: &std::path::Path, budget: u64) -> NodeCacheConfig {
         dir: dir.to_path_buf(),
         budget_bytes: budget,
         volume: Arc::new(RoomyVolume),
+        in_container: false,
     }
 }
 
@@ -134,6 +136,7 @@ async fn open_on(
         dir: dir.to_path_buf(),
         budget_bytes: budget,
         volume,
+        in_container: false,
     };
     let tuning = Tuning {
         block_bytes: block,
@@ -467,6 +470,68 @@ async fn restart_keeps_entries() {
     }
 }
 
+/// The free-space floor is 15 % of the volume, at least 4 GiB and, outside a
+/// container, at most 64 GiB (the boundaries are 26.7 GiB and 426.7 GiB);
+/// in a container it has no maximum.
+#[test]
+fn volume_floor_is_15_percent_within_4_and_64_gib() {
+    const GIB: u64 = 1 << 30;
+    const TIB: u64 = 1 << 40;
+    // 15 % of the volume, truncated to whole bytes, as the cache computes it.
+    let share = |total: u64| u64::try_from(u128::from(total) * 150 / 1000).expect("fits");
+    let lower = 4 * GIB * 1000 / 150; // 15 % is exactly 4 GiB just above here
+    let upper = 64 * GIB * 1000 / 150; // and exactly 64 GiB just above here
+    for (total, host, container) in [
+        (0, 4 * GIB, 4 * GIB),
+        (10 * GIB, 4 * GIB, 4 * GIB),
+        (lower - 1000, 4 * GIB, 4 * GIB),
+        (lower + 1000, share(lower + 1000), share(lower + 1000)),
+        (100 * GIB, share(100 * GIB), share(100 * GIB)),
+        (upper - 1000, share(upper - 1000), share(upper - 1000)),
+        (upper + 1000, 64 * GIB, share(upper + 1000)),
+        (TIB, 64 * GIB, share(TIB)),
+        (16 * TIB, 64 * GIB, share(16 * TIB)),
+        (u64::MAX, 64 * GIB, share(u64::MAX)),
+    ] {
+        assert_eq!(volume_floor_bytes(total, false), host, "host, {total}");
+        assert_eq!(volume_floor_bytes(total, true), container, "container, {total}");
+    }
+    assert!(share(lower - 1000) < 4 * GIB && share(lower + 1000) > 4 * GIB);
+    assert!(share(upper - 1000) < 64 * GIB && share(upper + 1000) > 64 * GIB);
+}
+
+/// An opened cache keeps the floor free: on a 1 TiB volume with 200 GiB free,
+/// it may grow by 200 − 64 GiB outside a container, and by 200 − 153.6 GiB in
+/// one.
+#[tokio::test]
+async fn opened_cache_keeps_the_floor_free() {
+    const GIB: u64 = 1 << 30;
+    const TIB: u64 = 1 << 40;
+    for (in_container, floor) in [(false, 64 * GIB), (true, TIB * 150 / 1000)] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = testing::open_with(
+            NodeCacheConfig {
+                dir: tmp.path().to_path_buf(),
+                budget_bytes: TIB,
+                volume: Arc::new(SettableVolume {
+                    available: AtomicU64::new(200 * GIB),
+                }),
+                in_container,
+            },
+            roomy(),
+        )
+        .await
+        .expect("open");
+        let stats = cache.stats();
+        assert_eq!(cache.volume_reserve_bytes(TIB), floor, "{in_container}");
+        assert_eq!(
+            stats.capacity_bytes,
+            200 * GIB - floor,
+            "in a container: {in_container}: {stats:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn tmp_files_removed_on_open() {
     let store = Arc::new(TestStore::default());
@@ -679,6 +744,7 @@ async fn foreign_files_fill_volume() {
         volume_reserve: Reserve {
             permille: 0,
             min_bytes: reserve,
+            max_bytes: u64::MAX,
             refill_permille: 50,
         },
         ..roomy()

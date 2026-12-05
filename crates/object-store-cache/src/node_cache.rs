@@ -72,7 +72,8 @@ limitations under the License.
 //! - **The budget follows the volume.** The capacity (high watermark) is the
 //!   configured budget, or less when the volume would otherwise keep less
 //!   than its reserve free: [`VOLUME_RESERVE_PERMILLE`] of its total, at
-//!   least [`VOLUME_RESERVE_MIN_BYTES`]. The low watermark is
+//!   least [`VOLUME_RESERVE_MIN_BYTES`] and, outside a container, at most
+//!   [`VOLUME_RESERVE_MAX_BYTES`]. The low watermark is
 //!   [`LOW_WATERMARK_PERMILLE`] of the budget, or the capacity less
 //!   [`VOLUME_REFILL_PERMILLE`] of the volume when that is less, so a cache
 //!   other writers pushed below the reserve frees that much more. The volume
@@ -145,6 +146,11 @@ const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const VOLUME_RESERVE_PERMILLE: u64 = 150;
 /// The least free space the cache leaves to other writers.
 const VOLUME_RESERVE_MIN_BYTES: u64 = 4 << 30;
+/// The most free space the cache leaves to other writers, outside a
+/// container. In a container the volume is often a node disk shared with
+/// other pods, which Kubernetes evicts under disk pressure, so the share has
+/// no maximum there.
+const VOLUME_RESERVE_MAX_BYTES: u64 = 64 << 30;
 /// Free space, in thousandths of the volume's total, a cache pushed under the
 /// reserve gives back on top of it.
 const VOLUME_REFILL_PERMILLE: u64 = 50;
@@ -167,6 +173,9 @@ pub struct NodeCacheConfig {
     pub budget_bytes: u64,
     /// Where the free space of the volume holding `dir` is read from.
     pub volume: Arc<dyn VolumeSpace>,
+    /// The process runs in a container: the free space the cache leaves on
+    /// its volume has no maximum ([`volume_floor_bytes`]).
+    pub in_container: bool,
 }
 
 impl NodeCacheConfig {
@@ -178,7 +187,29 @@ impl NodeCacheConfig {
             dir: dir.into(),
             budget_bytes,
             volume: Arc::new(Statvfs),
+            in_container: false,
         }
+    }
+}
+
+/// The free space a cache leaves to other writers on a volume of
+/// `volume_total` bytes: 15 % of it, at least 4 GiB and, outside a container,
+/// at most 64 GiB.
+#[must_use]
+pub fn volume_floor_bytes(volume_total: u64, in_container: bool) -> u64 {
+    default_reserve(in_container).bytes(volume_total)
+}
+
+fn default_reserve(in_container: bool) -> Reserve {
+    Reserve {
+        permille: VOLUME_RESERVE_PERMILLE,
+        min_bytes: VOLUME_RESERVE_MIN_BYTES,
+        max_bytes: if in_container {
+            u64::MAX
+        } else {
+            VOLUME_RESERVE_MAX_BYTES
+        },
+        refill_permille: VOLUME_REFILL_PERMILLE,
     }
 }
 
@@ -210,11 +241,7 @@ impl Default for Tuning {
             write_queue: WRITE_QUEUE,
             concurrent_writes: CONCURRENT_WRITES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
-            volume_reserve: Reserve {
-                permille: VOLUME_RESERVE_PERMILLE,
-                min_bytes: VOLUME_RESERVE_MIN_BYTES,
-                refill_permille: VOLUME_REFILL_PERMILLE,
-            },
+            volume_reserve: default_reserve(false),
             low_watermark_permille: LOW_WATERMARK_PERMILLE,
             scan_bytes: None,
         }
@@ -1017,6 +1044,10 @@ impl NodeCache {
         lock: Option<DirLock>,
     ) -> Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::try_current().context(NoRuntimeSnafu)?;
+        let mut tuning = tuning;
+        if config.in_container {
+            tuning.volume_reserve.max_bytes = u64::MAX;
+        }
         let (writes, writes_rx) = mpsc::channel(tuning.write_queue);
         // Room for two uploads of the largest admitted size: one upload alone
         // never fills the lane.

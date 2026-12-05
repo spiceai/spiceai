@@ -265,6 +265,7 @@ pub(crate) fn config(dir: &std::path::Path) -> NodeCacheConfig {
         dir: dir.to_path_buf(),
         budget_bytes: 1 << 30,
         volume: Arc::new(RoomyVolume),
+        in_container: false,
     }
 }
 

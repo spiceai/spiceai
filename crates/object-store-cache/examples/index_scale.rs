@@ -175,6 +175,7 @@ async fn open_cache(dir: &Path, entries: u64) -> Result<(Arc<NodeCache>, Duratio
         volume_reserve: Reserve {
             permille: 0,
             min_bytes: 0,
+            max_bytes: u64::MAX,
             refill_permille: 50,
         },
         ..Tuning::default()

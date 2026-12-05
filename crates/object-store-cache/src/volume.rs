@@ -59,14 +59,15 @@ pub(crate) struct Watermarks {
     pub low: u64,
 }
 
-/// The free space the cache leaves to other writers on its volume:
-/// `permille` of the volume's total, at least `min_bytes`. Once other writers
-/// take the free space below it, the cache gives back until the free space is
-/// `refill_permille` of the total above it.
+/// The free space the cache leaves to other writers on its volume (the
+/// floor): `permille` of the volume's total, at most `max_bytes` and at least
+/// `min_bytes`. Once other writers take the free space below it, the cache
+/// gives back until the free space is `refill_permille` of the total above it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reserve {
     pub permille: u64,
     pub min_bytes: u64,
+    pub max_bytes: u64,
     pub refill_permille: u64,
 }
 
@@ -74,7 +75,9 @@ impl Reserve {
     /// The free space kept on a volume of `total` bytes.
     #[must_use]
     pub fn bytes(&self, total: u64) -> u64 {
-        permille_of(total, self.permille).max(self.min_bytes)
+        permille_of(total, self.permille)
+            .min(self.max_bytes)
+            .max(self.min_bytes)
     }
 }
 
@@ -125,11 +128,12 @@ mod tests {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    /// The cache's defaults: 15 % of the volume, at least 4 GiB, refilled
-    /// by 5 % of the volume.
+    /// 15 % of the volume, at least 4 GiB and with no maximum, refilled by
+    /// 5 % of the volume.
     const RESERVE: Reserve = Reserve {
         permille: 150,
         min_bytes: 4 * GIB,
+        max_bytes: u64::MAX,
         refill_permille: 50,
     };
 
@@ -191,6 +195,7 @@ mod tests {
         let full = Reserve {
             permille: 1000,
             min_bytes: u64::MAX,
+            max_bytes: u64::MAX,
             refill_permille: 1000,
         };
         assert_eq!(
