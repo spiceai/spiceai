@@ -2,7 +2,7 @@
 # Copyright 2024-2026 The Spice.ai OSS Authors
 """Guard: a build that turns a feature on in `runtime` must turn it on in `runtime-http` too.
 
-The HTTP routes for models, MCP, OpenAPI, CDC ingest, snapshots and the dev
+The HTTP routes for models, MCP, OpenAPI, CDC ingest and the dev
 endpoints live in `runtime-http`, gated on its own features, while the machinery
 behind them lives in `runtime`, gated on `runtime`'s. A binary feature that turns
 on `runtime/models` without `runtime-http/models` compiles cleanly and ships a
@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from rust_guard_common import REPO, cargo_metadata
 
 # The features `runtime-http` declares, each forwarding to the same-named `runtime` feature.
-MIRRORED = frozenset(("debezium", "dev", "mcp", "models", "openapi", "snapshots"))
+MIRRORED = frozenset(("debezium", "dev", "mcp", "models", "openapi"))
 
 
 class Resolver:

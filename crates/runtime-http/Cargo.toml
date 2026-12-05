@@ -126,7 +126,6 @@ dev = ["runtime/dev", "openapi", "mcp"]
 mcp = ["runtime/mcp", "dep:rmcp"]
 models = ["runtime/models", "mcp"]
 openapi = ["runtime/openapi", "dep:utoipa", "dep:utoipa-swagger-ui", "mcp"]
-snapshots = ["runtime/snapshots"]
 
 [lints]
 workspace = true

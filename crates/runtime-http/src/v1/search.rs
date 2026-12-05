@@ -169,6 +169,8 @@ pub(crate) async fn post(
     }
 
     let span = tracing::span!(target: "task_history", tracing::Level::INFO, "search", input = %payload.base.text);
+    let request_context = RequestContext::current(AsyncMarker::new().await);
+    runtime::task_history::correlation::record_task_history_trace_id(&span, &request_context);
 
     let search_request = match SearchRequest::try_from(payload) {
         Ok(r) => r,
@@ -178,7 +180,6 @@ pub(crate) async fn post(
         }
     };
 
-    let request_context = RequestContext::current(AsyncMarker::new().await);
     let cache_provider = vs.search_cache();
     match vs
         .search_with_cache(
