@@ -433,14 +433,14 @@ create_pool_box() {
       err=$(mktemp) || err=/dev/null
       answer=$(amber_json box exec "$id" --timeout 120 -- bash -c '
         s="$HOME/.spiceai-signoff"
-        mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
+        mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 \
+          || { echo "the reservation lock was busy for 30 s" >&2; exit 3; }
         [ ! -e "$s/prepared-$1" ] || exit 0
         if [ ! -e "$s/building-since" ] && [ -f "$s/lease.holder" ]; then
           since=$(sed -n "s/.* since \([0-9TZ:-]*\)$/\1/p" "$s/lease.holder")
-          [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since"
+          [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since" || exit 1
         fi
-        [ ! -d "$s/reserved" ] || [ -s "$s/reserved/box" ] || rm -rf "$s/reserved"
-        touch "$s/prepared-$1"' _ "$id" 2>"$err") || true
+        { [ ! -d "$s/reserved" ] || [ -s "$s/reserved/box" ] || rm -rf "$s/reserved"; } && touch "$s/prepared-$1"' _ "$id" 2>"$err") || true
       if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" || "$(jq -r '.data.exit_code' <<<"$answer" 2>/dev/null)" != "0" ]]; then
         local why
         why=$(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null)

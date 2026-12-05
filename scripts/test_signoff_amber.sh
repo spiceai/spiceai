@@ -742,7 +742,7 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
     alive=0; for f in $mine; do kill -0 "$(cat "$f")" 2>/dev/null && alive=1; done
     (( alive )) || break; sleep 1
   done
-  check "…and both runs end" "$(holds [ -n "$mine" -a "$alive" -eq 0 ])" "runs: $(echo $mine), alive=$alive"
+  check "…and both runs end" "$(holds [ "$(echo "$mine" | grep -c .)" -eq 2 -a "$alive" -eq 0 ])" "runs: $(echo $mine), alive=$alive"
   release
 
   # SIGNOFF_AMBER_BOXES=1 with three boxes: runs use the oldest box only.
