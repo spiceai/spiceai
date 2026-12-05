@@ -88,6 +88,7 @@ impl BlockKey {
     /// store and path each as a u64 length and their bytes, then the object
     /// size, block size and index, all little-endian.
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn encode(&self) -> &[u8] {
         &self.enc
     }
