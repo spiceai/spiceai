@@ -82,7 +82,7 @@ impl Clone for CayenneWriteTarget {
 impl CayenneWriteTarget {
     /// Refuse a write the acceleration may not take now (another instance
     /// writes it), before the source is written either.
-    fn ensure_writes_allowed(&self) -> datafusion::common::Result<()> {
+    pub(crate) fn ensure_writes_allowed(&self) -> datafusion::common::Result<()> {
         match self {
             Self::Staged(provider) => provider.ensure_writes_allowed(),
             // A partitioned acceleration is not in the object-native metastore,

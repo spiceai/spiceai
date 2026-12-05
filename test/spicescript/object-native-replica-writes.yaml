@@ -3,8 +3,8 @@ duration: 47s
 description: >
   Two instances share their accelerations through one state location on
   RustFS (`runtime.params.cayenne_vnext`), and each writes some of the
-  datasets. A SQL write (INSERT, UPDATE, DELETE, a transaction) or a push-CDC
-  request (`POST /v1/datasets/{name}/cdc`) sent to the instance that does not
+  datasets. A SQL write (INSERT, UPDATE, DELETE, a transaction, a write-back
+  INSERT) or a push-CDC request (`POST /v1/datasets/{name}/cdc`) sent to the instance that does not
   write its dataset is refused before it changes anything, with an error that
   names the instance that does. The same writes sent to that instance succeed,
   and every instance then serves them. Answers are checked against the same
@@ -38,14 +38,22 @@ spicepod:
         s3_key: ${sources.lake.key}
         s3_secret: ${sources.lake.secret}
         allow_http: 'true'
-  # Three write units. When B joins it asks A for the unit whose name sorts
-  # first, `aa1`; A keeps `events` and `zz`.
+  # Four write units. When B joins it asks A for its share, two units, by the
+  # names that sort first: `aa1` and `ab`; A keeps `events` and `zz`.
   datasets:
     - from: postgres:public.aa1
       name: aa1
       params: ${sources.src.params}
       access: read_write
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+    # A write-back write reads its whole input before it reaches the
+    # acceleration; on an instance that does not write it, it is refused first.
+    - from: postgres:public.ab
+      name: ab
+      params: { $merge: '${sources.src.params}', pg_replication_slot: 'ab_${sources.src.namespace}' }
+      access: read_write
+      replication: { enabled: true }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, write_mode: write_back, primary_key: k }
     - from: cdc:events
       name: events
       columns:
@@ -72,6 +80,8 @@ steps:
         CREATE TABLE zz (k bigint PRIMARY KEY, v bigint NOT NULL);
         INSERT INTO zz SELECT i, i FROM generate_series(1, 10) AS i;
         CREATE TABLE events_model (id bigint PRIMARY KEY, v text);
+        CREATE TABLE ab (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO ab SELECT i, i FROM generate_series(1, 10) AS i;
     only: a
 
   # A starts first and writes every dataset; B joins and takes `aa1`.
@@ -84,11 +94,11 @@ steps:
   - start: {}
     only: b
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
-    expect: { rows: [['2'], ['1']] }
+    expect: { rows: [['2'], ['2']] }
     eventually: 240s
     only: a
   # B writes `aa1` once it takes up the handed-over lease at its next renewal;
-  # until then each instance names the other. `aa1` is the only dataset B writes.
+  # until then each instance names the other.
   - http: { path: '/v1/datasets?status=true' }
     expect: { status: 200, body-contains: '"writer":"${instances.b.id}"' }
     eventually: 30s
@@ -111,6 +121,14 @@ steps:
   - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
     expect-error: *refused_aa1
     only: a
+  # A does not write `ab`: a write-back INSERT is refused before its input is
+  # read. The input fails when read (division by zero), so only a refusal that
+  # comes first names B. Retried until A learns that B writes `ab`; no attempt
+  # changes anything.
+  - spice-exec: 'BEGIN; INSERT INTO ab SELECT k, v / (k - k) FROM zz; COMMIT;'
+    expect-error: "Failed to write dataset 'ab' (cayenne): instance '${instances.b.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.b.id}'"
+    eventually: 30s
+    only: a
   # B does not write `events`: a push is refused, naming A.
   - http:
       path: /v1/datasets/events/cdc
@@ -128,6 +146,7 @@ steps:
   - query: SELECT id, v FROM events
     oracle-sql: SELECT id, v FROM events_model
     expect-empty: true
+  - query: SELECT k, v FROM ab
 
   # The same writes sent to the instance that writes each dataset succeed, and
   # both instances serve them.
