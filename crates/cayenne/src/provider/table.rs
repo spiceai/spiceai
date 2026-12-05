@@ -3857,6 +3857,14 @@ pub struct CayenneTableProvider {
     /// permanently stuck and fatally stops the changes stream (#11644). Shared
     /// across writer clones.
     last_fired_durable_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The durable epoch of the latest checkpoint whose changes committed but
+    /// whose source position the position store refused, encoded as
+    /// `epoch + 1` (`0`: none). While it exceeds
+    /// [`Self::last_fired_durable_epoch`], a checkpoint of an empty tier
+    /// records that position and releases the committers it covers, which no
+    /// later checkpoint of an idle source would otherwise do. Shared across
+    /// writer clones.
+    owed_position_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Cross-layer handle the runtime installs in memory mode so
     /// `checkpoint_mem_tier` can advance the source slot AFTER the durable fence
     /// (the slot-deferral correctness seam). `None` in file mode (and for
@@ -10689,6 +10697,22 @@ impl CayenneTableProvider {
         Ok(names.all(|name| in_manifest.contains(name)))
     }
 
+    /// Stops holding `files` (`(file name, size)` in `snapshot_id`'s directory),
+    /// which no commit names and none will, and deletes them, keeping any file
+    /// the committed state names. A file whose delete fails is left to the
+    /// orphan sweep, which no longer finds it held.
+    async fn discard_unrecorded_files(&self, snapshot_id: &str, files: Vec<(String, u64)>) {
+        self.uncommitted_files
+            .drop_files(snapshot_id, files.iter().map(|(name, _)| name.as_str()));
+        if let Err(error) = self.delete_uncommitted_uploads(snapshot_id, files).await {
+            tracing::debug!(
+                table = self.table_name(),
+                snapshot_id,
+                "Left unrecorded files to the orphan sweep: {error}"
+            );
+        }
+    }
+
     /// Records `files` (`(file name, size)` in `snapshot_id`'s directory) in the
     /// snapshot's manifest in one commit. A file new to the current snapshot gets
     /// the range `[0, current sequence]`, as the listing-based rebuild gives it.
@@ -13739,6 +13763,7 @@ impl CayenneTableProvider {
                 .into(),
             mem_tier_apply_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_fired_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            owed_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             slot_advancer: Arc::new(ParkingMutex::new(None)),
             mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -16384,6 +16409,7 @@ impl CayenneTableProvider {
             mem_tier_publish_locks: Arc::clone(&self.mem_tier_publish_locks),
             mem_tier_apply_epoch: Arc::clone(&self.mem_tier_apply_epoch),
             last_fired_durable_epoch: Arc::clone(&self.last_fired_durable_epoch),
+            owed_position_epoch: Arc::clone(&self.owed_position_epoch),
             slot_advancer: Arc::clone(&self.slot_advancer),
             mem_tier_max_age_ms: self.mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::clone(&self.mem_tier_shadow_present),
@@ -43853,7 +43879,24 @@ impl CayenneTableProvider {
             // (#11644). Safe because an empty tier carries no un-durable RAM
             // batch, and idempotent because the advancer only drains committers
             // still queued at or below the watermark.
-            self.refire_last_durable_slot_advancer().await;
+            //
+            // A checkpoint whose changes committed and whose source position
+            // was refused released nothing: its position is recorded here, as
+            // a checkpoint of that epoch would, which releases its committers.
+            let owed = self
+                .owed_position_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+            match owed.checked_sub(1) {
+                Some(owed_epoch)
+                    if owed
+                        > self
+                            .last_fired_durable_epoch
+                            .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    self.fire_slot_advancer(owed_epoch).await;
+                }
+                _ => self.refire_last_durable_slot_advancer().await,
+            }
             return Ok(0);
         }
         // The metadata/encode path reads ONE tier's tombstones/epoch. At N==1 that
@@ -44795,6 +44838,12 @@ impl CayenneTableProvider {
             )
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // From here until `fire_slot_advancer` commits the shadow, rows are
+        // marked sealed whose shadow the catalog may not hold: stopped in
+        // between, a later seal would shadow only the rows no seal marked and
+        // still acknowledge its source through the whole tier. The table's
+        // outcome is unknown until that commit settles it.
+        let outcome = CommitOutcomeGuard::arm(self);
 
         #[cfg(test)]
         self.test_mem_tier_step("SealStage").await;
@@ -44817,6 +44866,8 @@ impl CayenneTableProvider {
         // leaves the slot un-advanced, so the source re-streams the tail and the
         // PK-idempotent apply converges exactly-once.
         self.fire_slot_advancer(seal_epoch).await;
+        // Its commit landed, or it marked the outcome unknown itself.
+        outcome.disarm();
 
         tracing::debug!(
             table = %self.table_metadata.table_name,
@@ -45315,6 +45366,11 @@ impl CayenneTableProvider {
             tracing::error!(
                 "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
+            );
+            // Owed to the next checkpoint, an empty tier's too.
+            self.owed_position_epoch.fetch_max(
+                durable_epoch.saturating_add(1),
+                std::sync::atomic::Ordering::SeqCst,
             );
             return;
         }
@@ -46216,6 +46272,11 @@ impl CayenneTableProvider {
                         .await
                         .ok();
                     if landed == Some(false) {
+                        // No commit names the flush's files, and the rows they
+                        // hold stay inline, so a later flush writes those rows
+                        // again: it must not record these files beside its own.
+                        self.discard_unrecorded_files(&current_snapshot_id, flushed_into_current)
+                            .await;
                         outcome.disarm();
                     } else {
                         // Marked unknown when the guard drops armed.

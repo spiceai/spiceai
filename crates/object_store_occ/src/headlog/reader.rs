@@ -9,8 +9,8 @@ use object_store::{GetOptions, ObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
 
 use super::{
-    Batch, Head, HeadState, Result, decode_head, decode_record, invalid, load_checkpoint, numbered,
-    read_head_at, spilled_path,
+    Batch, Error, Head, HeadState, PreparedAttempt, Result, decode_head, decode_record, invalid,
+    load_checkpoint, numbered, read_head_at, spilled_path,
 };
 
 /// Default bound on a reader's concurrent GETs (batches and spilled payloads).
@@ -27,6 +27,8 @@ pub struct RecordWithCommit {
 #[derive(Debug)]
 pub struct Opened {
     pub checkpoint_root: Option<Bytes>,
+    /// The attempts the checkpoint lists as accepted at or below the floor.
+    pub checkpoint_attempts: Vec<Vec<u8>>,
     pub floor: u64,
     pub records: Vec<RecordWithCommit>,
 }
@@ -113,6 +115,58 @@ impl Reader {
         &self.state
     }
 
+    /// Whether `attempt` landed, read from `opened`, the history this reader
+    /// fetched when it opened, without reading the store again, by the rules
+    /// [`super::Writer::commit`] settles an attempt by: `Some(true)` when the
+    /// record at the commit the attempt targeted is its own, or the checkpoint
+    /// past that commit lists it; `Some(false)` when another record holds that
+    /// commit, or the head this reader read had moved off the version the
+    /// attempt replaces without it; `None` while that head was still at that
+    /// version, so the attempt could yet land, and below the floor when the
+    /// checkpoint does not list it (past the attempt horizon, where the log no
+    /// longer holds the evidence). A caller that replaced that version after
+    /// this reader opened, as a takeover does, knows such an attempt can no
+    /// longer land.
+    /// # Errors
+    /// An attempt prepared for another log or for a log of another
+    /// incarnation, and a history without the record at the commit the attempt
+    /// targeted, return an error.
+    pub fn attempt_landed_in(
+        &self,
+        opened: &Opened,
+        attempt: &PreparedAttempt,
+    ) -> Result<Option<bool>> {
+        if attempt.prefix != self.prefix.as_ref() {
+            return invalid("attempt belongs to another log");
+        }
+        let head = &self.state.head;
+        if head.incarnation != attempt.incarnation {
+            return invalid("log incarnation changed");
+        }
+        let Some(target) = attempt.base_commit.checked_add(1) else {
+            return invalid("attempt targets no commit");
+        };
+        if target <= head.floor {
+            return Ok(opened
+                .checkpoint_attempts
+                .contains(&attempt.attempt_id)
+                .then_some(true));
+        }
+        if head.commit >= target {
+            let record = opened
+                .records
+                .iter()
+                .find(|entry| entry.commit == target)
+                .ok_or_else(|| Error::Invalid {
+                    reason: "resolution record missing".into(),
+                })?;
+            return Ok(Some(record.record.attempt_id == attempt.attempt_id));
+        }
+        let replaced = attempt.e_tag != self.state.version.e_tag
+            || attempt.version != self.state.version.version;
+        Ok((replaced || head.commit != attempt.base_commit).then_some(false))
+    }
+
     /// When the head this reader is at was written, as Unix milliseconds on
     /// the store's clock: the publication time of the newest commit it has read.
     #[must_use]
@@ -192,16 +246,21 @@ async fn load(
         } else {
             load_checkpoint(store, prefix, head)
                 .await
-                .map(|c| Some(c.root))
+                .map(|c| Some((c.root, c.attempts)))
         }
     };
     let records = async {
         let records = records_since(store, prefix, head, head.floor, concurrency).await?;
         resolve_spilled(store, prefix, records, concurrency).await
     };
-    let (checkpoint_root, records) = futures::try_join!(checkpoint, records)?;
+    let (checkpoint, records) = futures::try_join!(checkpoint, records)?;
+    let (checkpoint_root, checkpoint_attempts) = checkpoint
+        .map_or((None, Vec::new()), |(root, attempts)| {
+            (Some(root), attempts)
+        });
     Ok(Opened {
         checkpoint_root,
+        checkpoint_attempts,
         floor: head.floor,
         records,
     })

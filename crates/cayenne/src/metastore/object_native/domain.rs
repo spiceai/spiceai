@@ -564,7 +564,7 @@ impl Domain {
         if let Some(until) = valid_until_boot_ns {
             data_writes.hold_until_boot_ns(until);
         }
-        let (inner, opened) = Inner::open(
+        let (inner, opened, _) = Inner::open(
             store,
             prefix,
             config,
@@ -572,6 +572,7 @@ impl Domain {
             anchor,
             Arc::from(dataset),
             generation,
+            None,
             None,
         )
         .await?;
@@ -614,6 +615,34 @@ pub(super) struct Replayed {
     floor_state: DatasetState,
     since_floor: Vec<(u64, Vec<Record>)>,
 }
+/// Whether `carried`, the prepared attempt of a commit whose outcome is
+/// unknown, landed in `opened`, the history `reader` fetched from the head it
+/// read ([`Reader::attempt_landed_in`]). An attempt the history does not show
+/// landed counts as not landed: after a takeover replaced the version it was
+/// read at, here or by another writer, it can no longer land; without one, the
+/// caller's log is a replica that acknowledges nothing either way. A history
+/// that cannot answer (an attempt of another incarnation) counts the same.
+fn carried_landed(
+    dataset: &str,
+    reader: &Reader,
+    opened: &Opened,
+    carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+) -> bool {
+    let Some(attempt) = carried else {
+        return false;
+    };
+    match reader.attempt_landed_in(opened, attempt) {
+        Ok(landed) => landed == Some(true),
+        Err(error) => {
+            tracing::debug!(
+                "{} could not read whether a change whose outcome was unknown landed, so the writes that changed it are told it did not: {error}",
+                subject(dataset)
+            );
+            false
+        }
+    }
+}
+
 pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     let mut state = DatasetState::default();
     if let Some(root) = opened.checkpoint_root {
@@ -1287,9 +1316,13 @@ impl Inner {
     /// `held`, the generation this process wrote under, a log at a newer one
     /// belongs to another instance: neither is taken over, and the error is
     /// [`FENCED_ON_REOPEN`].
+    ///
+    /// `carried` is the prepared attempt of a commit whose outcome is unknown;
+    /// the third value is whether the history this open replays shows it
+    /// landed ([`carried_landed`]).
     #[expect(
         clippy::too_many_arguments,
-        reason = "the log's identity, its tuning and how it is taken over"
+        reason = "the log's identity, its tuning, how it is taken over and the commit it settles"
     )]
     async fn open(
         store: Arc<dyn ObjectStore>,
@@ -1300,14 +1333,16 @@ impl Inner {
         dataset: Arc<str>,
         generation: Option<u64>,
         held: Option<u64>,
-    ) -> CatalogResult<(Self, OpenSummary)> {
+        carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+    ) -> CatalogResult<(Self, OpenSummary, bool)> {
         let (reader, opened) = Reader::open(Arc::clone(&store), prefix.clone())
             .await
             .map_err(invalid)?;
+        let mut landed = carried_landed(&dataset, &reader, &opened, carried);
         let mut replayed = replay_state(opened)?;
         if config.access == Access::Replica {
             let lease = reader.state().head.lease;
-            return Ok(Self::assemble(
+            let (inner, summary) = Self::assemble(
                 store,
                 prefix,
                 config,
@@ -1315,7 +1350,8 @@ impl Inner {
                 anchor,
                 dataset,
                 (Head::Replica(Box::new(reader)), lease, replayed),
-            ));
+            );
+            return Ok((inner, summary, landed));
         }
         if let Some(held) = held
             && reader.state().head.lease > held
@@ -1346,7 +1382,10 @@ impl Inner {
                 .map_err(invalid)?;
         writer.set_attempt_horizon(config.attempt_horizon);
         // Takeover fences the old writer. If it committed during replay,
-        // rebuild from that fenced head before acknowledging the open.
+        // rebuild from that fenced head before acknowledging the open. Without
+        // a commit in between, the takeover replaced the version the history
+        // was read at, so an attempt that history does not show landed can no
+        // longer land.
         if writer.state().head.commit != reader.state().head.commit
             || writer.state().head.incarnation != reader.state().head.incarnation
         {
@@ -1360,9 +1399,10 @@ impl Inner {
                     "catalog changed during takeover; reopen the catalog",
                 ));
             }
+            landed = carried_landed(&dataset, &fenced, &opened, carried);
             replayed = replay_state(opened)?;
         }
-        Ok(Self::assemble(
+        let (inner, summary) = Self::assemble(
             store,
             prefix,
             config,
@@ -1370,7 +1410,8 @@ impl Inner {
             anchor,
             dataset,
             (Head::Writer(Box::new(writer)), generation, replayed),
-        ))
+        );
+        Ok((inner, summary, landed))
     }
     /// Whether a background task has to bring this log back.
     pub(super) fn needs_recovery(&self) -> bool {
@@ -1409,6 +1450,7 @@ impl Inner {
                     );
                     return Ok(());
                 }
+                let carried = self.carried_attempt();
                 let reopened = Self::open(
                     Arc::clone(&self.reader.store),
                     self.reader.prefix.clone(),
@@ -1418,10 +1460,11 @@ impl Inner {
                     Arc::clone(&self.dataset),
                     None,
                     Some(held),
+                    carried.as_ref(),
                 )
                 .await;
                 match reopened {
-                    Ok((mut reopened, _)) => {
+                    Ok((mut reopened, _, carried_landed)) => {
                         reopened.data_writes = self.data_writes.clone();
                         reopened.retake = self.retake;
                         // This recovery keeps running until it succeeds: a
@@ -1432,10 +1475,10 @@ impl Inner {
                         // acknowledged; the reopened state is what committed.
                         // The scopes that buffered them learn they were dropped.
                         // The reopen took the log over at a new generation, so
-                        // the unknown commit can no longer land, and the head
-                        // tells whether it did.
+                        // the unknown commit can no longer land, and the
+                        // history it replayed tells whether it did.
                         let message = self.stop_message(Stop::Unresolved);
-                        self.drop_unconfirmed(message).await;
+                        self.drop_unconfirmed(message, carried_landed);
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
                         // yet keeps the log stopped, so the next retry reopens
@@ -1562,12 +1605,13 @@ impl Inner {
         // Another instance writes the log: send no further data write, then
         // follow its commits from what is committed now.
         self.data_writes.set(false);
-        self.reread_as_replica().await?;
-        // Nothing took the log over here, so a commit the head does not show
-        // landed may still land. Its scopes are told it did not, which changes
-        // nothing for them: this log, now a replica, refuses their
-        // acknowledgement points either way.
-        self.drop_unconfirmed(message).await;
+        let carried = self.carried_attempt();
+        let carried_landed = self.reread_as_replica(carried.as_ref()).await?;
+        // Unless another writer's takeover fenced it, a commit the history
+        // does not show landed may still land: nothing took the log over here.
+        // Its scopes are told it did not, which changes nothing for them: this
+        // log, now a replica, refuses their acknowledgement points either way.
+        self.drop_unconfirmed(message, carried_landed);
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
@@ -1581,7 +1625,8 @@ impl Inner {
     async fn become_writer(&mut self, generation: Option<u64>) -> CatalogResult<()> {
         let mut config = self.config;
         config.access = Access::Writer;
-        let (writer, _) = Self::open(
+        let carried = self.carried_attempt();
+        let (writer, _, carried_landed) = Self::open(
             Arc::clone(&self.reader.store),
             self.reader.prefix.clone(),
             config,
@@ -1590,6 +1635,7 @@ impl Inner {
             Arc::clone(&self.dataset),
             generation,
             None,
+            carried.as_ref(),
         )
         .await?;
         let mut writer = writer;
@@ -1597,12 +1643,19 @@ impl Inner {
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
         // The takeover moved the head to a new generation, so a commit whose
-        // outcome is unknown can no longer land, and the head tells whether it
-        // did.
-        self.drop_unconfirmed(not_writer_message(&self.dataset))
-            .await;
+        // outcome is unknown can no longer land, and the history it replayed
+        // tells whether it did.
+        self.drop_unconfirmed(not_writer_message(&self.dataset), carried_landed);
         *self = writer;
         self.resolve_decided_transactions().await
+    }
+
+    /// The prepared attempt of the commit whose outcome is unknown, if it
+    /// was prepared.
+    fn carried_attempt(&self) -> Option<object_store_occ::headlog::PreparedAttempt> {
+        self.unconfirmed
+            .as_ref()
+            .and_then(|unconfirmed| unconfirmed.attempt.clone())
     }
 
     /// Drop every buffered change, and the changes a commit that did not land
@@ -1611,12 +1664,13 @@ impl Inner {
     /// A scope learns it with the error the carrying commit's caller got, or
     /// with `message` when no commit carried its changes.
     ///
-    /// Whether the commit whose outcome is unknown landed is read from the
-    /// head, without writing: one that landed keeps its changes, in the state
-    /// the log goes on from, and its scopes learn nothing. Otherwise its scopes
-    /// learn their changes were dropped, as they do when the head cannot be
-    /// read or no longer holds the evidence.
-    async fn drop_unconfirmed(&mut self, message: String) {
+    /// `carried_landed` is whether the history the log goes on from shows the
+    /// commit whose outcome is unknown landed ([`carried_landed`]): one that
+    /// landed keeps its changes, in that history, and its scopes learn
+    /// nothing. Otherwise its scopes learn their changes were dropped, as they
+    /// do when the history no longer holds the evidence. Nothing here waits,
+    /// so the scopes are told in the same step that installs that history.
+    fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
         let unconfirmed = self.unconfirmed.take();
         let pending_message = unconfirmed
             .as_ref()
@@ -1629,28 +1683,7 @@ impl Inner {
         let Some(unconfirmed) = unconfirmed else {
             return;
         };
-        let landed = match &unconfirmed.attempt {
-            None => Some(false),
-            Some(attempt) => {
-                match object_store_occ::headlog::attempt_landed(
-                    self.reader.store.as_ref(),
-                    &self.reader.prefix,
-                    attempt,
-                )
-                .await
-                {
-                    Ok(landed) => landed,
-                    Err(error) => {
-                        tracing::debug!(
-                            "{} could not read whether a change whose outcome was unknown landed, so the writes that changed it are told it did not: {error}",
-                            subject(&self.dataset)
-                        );
-                        Some(false)
-                    }
-                }
-            }
-        };
-        if landed != Some(true) {
+        if !carried_landed {
             for scope in unconfirmed.scopes {
                 scope.dropped_by(&unconfirmed.message);
             }
@@ -1852,7 +1885,7 @@ impl Inner {
                 // The writer checkpointed past this replica's cursor and the
                 // records in between may be collected, or a batch failed to
                 // apply after changing part of the state: read the log again.
-                self.reread_as_replica().await?;
+                self.reread_as_replica(None).await?;
                 self.reread = false;
             }
         }
@@ -1935,11 +1968,16 @@ impl Inner {
 
     /// Read the committed log again from its head and follow it from there as
     /// a replica.
-    async fn reread_as_replica(&mut self) -> CatalogResult<()> {
+    /// Whether the history read shows `carried` landed ([`carried_landed`]).
+    async fn reread_as_replica(
+        &mut self,
+        carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+    ) -> CatalogResult<bool> {
         let (reader, opened) =
             Reader::open(Arc::clone(&self.reader.store), self.reader.prefix.clone())
                 .await
                 .map_err(super::read_failure)?;
+        let landed = carried_landed(&self.dataset, &reader, &opened, carried);
         // The records after the floor carry their commit times. Commits folded
         // into the checkpoint are older, so a lag measured from these is a
         // lower bound.
@@ -1952,7 +1990,7 @@ impl Inner {
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         self.head = Head::Replica(Box::new(reader));
-        Ok(())
+        Ok(landed)
     }
 
     /// Apply records followed from the writer, in order.

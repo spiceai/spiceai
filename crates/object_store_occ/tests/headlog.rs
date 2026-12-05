@@ -21,7 +21,7 @@ use object_store::{
 };
 use object_store_occ::headlog::{
     Collected, Collector, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome, Poll,
-    PreparedAttempt, Reader, Record, Writer, attempt_landed,
+    PreparedAttempt, Reader, Record, Writer,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
 use object_store_sim::fault::FaultStore as GatedStore;
@@ -738,21 +738,28 @@ async fn headlog_resolution_rejected_and_below_floor_without_evidence_unresolved
     }
 }
 
-/// `attempt_landed` reads an attempt's outcome from the head without writing
-/// anything: landed once its record holds the commit it targeted, and still
-/// once a checkpoint past that commit lists it; not landed once another record
-/// holds that commit or a takeover moved the head off the version it
-/// replaces; unknown while the head is still at that version, and past the
-/// attempt horizon without evidence.
+/// `Reader::attempt_landed_in` reads an attempt's outcome from the history a
+/// reader fetched when it opened, without reading the store again: landed
+/// once its record holds the commit it targeted, and still once a checkpoint
+/// past that commit lists it; not landed once another record holds that
+/// commit or a takeover moved the head off the version it replaces; unknown
+/// while the head is still at that version, and past the attempt horizon
+/// without evidence.
 #[tokio::test]
-async fn headlog_attempt_landed_reads_the_outcome_without_writing() {
+async fn headlog_attempt_landed_in_reads_the_outcome_from_the_history_opened() {
     for backend in backends() {
-        let store = backend.store.as_ref();
+        let store = &backend.store;
         let prefix = &backend.prefix;
-        let landed_of = |attempt: PreparedAttempt| async move {
-            attempt_landed(store, prefix, &attempt)
+        let open = || async move {
+            Reader::open(Arc::clone(store), prefix.clone())
                 .await
-                .expect("the head is readable")
+                .expect("open the log")
+        };
+        let landed_of = |attempt: PreparedAttempt| async move {
+            let (reader, opened) = open().await;
+            reader
+                .attempt_landed_in(&opened, &attempt)
+                .expect("the history answers")
         };
         let mut first = writer(&backend).await;
         let landed = append(&mut first, Bytes::from_static(b"landed")).await;
@@ -762,8 +769,11 @@ async fn headlog_attempt_landed_reads_the_outcome_without_writing() {
             .prepare(Bytes::from_static(b"undecided"))
             .await
             .expect("prepare undecided");
+        let (before, opened_before) = open().await;
         assert_eq!(
-            landed_of(undecided.clone()).await,
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
             None,
             "the head is still at the version the attempt replaces"
         );
@@ -771,6 +781,13 @@ async fn headlog_attempt_landed_reads_the_outcome_without_writing() {
         assert_eq!(
             first.commit(&undecided).await.expect("commit undecided"),
             Outcome::Accepted { commit: 2 }
+        );
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "a reader answers from the history it opened, not the store"
         );
         assert_eq!(landed_of(undecided).await, Some(true));
 
@@ -834,8 +851,15 @@ async fn headlog_attempt_landed_reads_the_outcome_without_writing() {
             None,
             "below the floor, the checkpoint holds no evidence of the loser"
         );
-        attempt_landed(store, &Path::from("elsewhere"), &landed)
+        let elsewhere = Path::from(format!("{prefix}-elsewhere"));
+        HeadLog::create(Arc::clone(&backend.store), elsewhere.clone(), config())
             .await
+            .expect("create another log");
+        let (other, opened_other) = Reader::open(Arc::clone(&backend.store), elsewhere)
+            .await
+            .expect("open the other log");
+        other
+            .attempt_landed_in(&opened_other, &landed)
             .expect_err("an attempt of another log");
     }
 }

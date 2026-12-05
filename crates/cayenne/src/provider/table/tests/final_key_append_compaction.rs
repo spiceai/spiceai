@@ -1512,6 +1512,221 @@ impl ObjectStore for LostCommitResponse {
     }
 }
 
+/// A state location whose first read of a dataset's head after a head write,
+/// while `armed`, fails once, as a read that times out does.
+#[derive(Debug)]
+struct FailsHeadReadAfterHeadWrite {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    /// Whether a head write landed while armed.
+    written: std::sync::atomic::AtomicBool,
+    /// Whether a head read failed.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl FailsHeadReadAfterHeadWrite {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            written: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl std::fmt::Display for FailsHeadReadAfterHeadWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FailsHeadReadAfterHeadWrite")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FailsHeadReadAfterHeadWrite {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        if self.armed.load(Ordering::Acquire) && location.filename() == Some("head") {
+            self.written.store(true, Ordering::Release);
+        }
+        Ok(put)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.armed.load(Ordering::Acquire)
+            && self.written.load(Ordering::Acquire)
+            && location.filename() == Some("head")
+            && !self.failed.swap(true, Ordering::AcqRel)
+        {
+            return Err(object_store::Error::Generic {
+                store: "FailsHeadReadAfterHeadWrite",
+                source: "the read of the head timed out".into(),
+            });
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A state location that holds a dataset's head write, while `armed`, in
+/// flight past its caller's cancellation, as a request already sent is, and
+/// lands it just after the next read of the head once `lands_on_read` is set:
+/// between a reopen's first read of the head and its takeover.
+#[derive(Debug)]
+struct LandsWhileReopened {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    lands_on_read: std::sync::atomic::AtomicBool,
+    held: std::sync::Mutex<
+        Option<(
+            ObjectStorePath,
+            object_store::PutPayload,
+            object_store::PutOptions,
+        )>,
+    >,
+    /// Whether a head write is held.
+    holding: std::sync::atomic::AtomicBool,
+    /// Whether the held write landed.
+    landed: std::sync::atomic::AtomicBool,
+}
+
+impl LandsWhileReopened {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            lands_on_read: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::Mutex::new(None),
+            holding: std::sync::atomic::AtomicBool::new(false),
+            landed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl std::fmt::Display for LandsWhileReopened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LandsWhileReopened")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for LandsWhileReopened {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if self.armed.load(Ordering::Acquire)
+            && location.filename() == Some("head")
+            && !self.holding.swap(true, Ordering::AcqRel)
+        {
+            *self.held.lock().expect("the held write") = Some((location.clone(), payload, opts));
+            return std::future::pending().await;
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let read = self.inner.get_opts(location, options).await;
+        if location.filename() == Some("head") && self.lands_on_read.swap(false, Ordering::AcqRel) {
+            let held = self.held.lock().expect("the held write").take();
+            if let Some((path, payload, opts)) = held {
+                let landed = self.inner.put_opts(&path, payload, opts).await.is_ok();
+                self.landed.store(landed, Ordering::Release);
+            }
+        }
+        read
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// On the current-thread runtime, so virtual time can stand in for the minute
 /// the append waits to read back whether its commit landed.
 #[tokio::test]
@@ -2313,12 +2528,24 @@ async fn memory_cdc_table_in(
     bucket: Arc<dyn ObjectStore>,
     catalog_store: Arc<dyn ObjectStore>,
 ) -> (CayenneTableProvider, Arc<ObjectNativeCatalog>) {
+    let shards = VortexConfig::default().cdc_mem_tier_shards;
+    memory_cdc_table_with_shards_in(name, bucket, catalog_store, shards).await
+}
+
+/// [`memory_cdc_table_in`], with its in-memory tier split into `shards`.
+async fn memory_cdc_table_with_shards_in(
+    name: &str,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+    shards: usize,
+) -> (CayenneTableProvider, Arc<ObjectNativeCatalog>) {
     let (provider, _uploads, native) = table_and_catalog_in(
         name,
         vec!["id".to_string()],
         VortexConfig {
             deletion_mode: DeletionMode::Key,
             cdc_durability: CdcDurability::Memory,
+            cdc_mem_tier_shards: shards,
             inline_max_rows: 0,
             inline_max_bytes: 0,
             inline_max_buffer_bytes: 0,
@@ -2668,10 +2895,12 @@ async fn a_mem_tier_checkpoint_cancelled_before_its_commit_keeps_serving_queries
 /// the catalog reads its state back without it. The flush must not then go on
 /// as if it had committed, serving files its catalog does not list in place of
 /// inline rows its catalog still holds: it fails and keeps serving the inline
-/// rows, which it clears in memory only once its record commits, and reopened
-/// it serves every row once.
+/// rows, which it clears in memory only once its record commits. A later flush
+/// of the same table writes those rows again and records only its own files,
+/// so it serves every row once, and so does a reopen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inline_rows() {
+async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inline_rows_and_a_later_flush_serves_them_once()
+ {
     const NAME: &str = "inline_flush_record_lost_by_another_commit";
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog_store = Arc::new(LostCommitResponse {
@@ -2761,6 +2990,20 @@ async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inli
         Ok(expected.clone()),
         "the table keeps serving the inline rows its catalog still holds"
     );
+    *provider.test_inline_flush_pre_commit_hook.lock() = None;
+    let flushed_again = provider.checkpoint_inlined_data().await;
+    assert!(
+        flushed_again.is_ok(),
+        "a later flush commits: {flushed_again:?}"
+    );
+    assert_eq!(
+        (
+            provider.cached_inlined_row_count(),
+            ids_served(&provider).await
+        ),
+        (0, Ok(expected.clone())),
+        "the later flush serves every row once, from its own files"
+    );
     assert_eq!(
         ids_after_reopen(&provider, NAME).await,
         expected,
@@ -2776,22 +3019,51 @@ async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inli
 /// already holds, which a table without a primary key appends twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledges_its_source() {
-    const NAME: &str = "mem_tier_record_landed_by_a_cancelled_commit";
+    a_checkpoint_whose_record_a_cancelled_commit_landed(
+        "mem_tier_record_landed_by_a_cancelled_commit",
+        false,
+    )
+    .await;
+}
+
+/// The same, with the first read of the dataset's head after its log took
+/// itself over failing once, as a read that times out does. Whether the
+/// carrying commit landed is read from the history the reopen replayed, which
+/// that read cannot change: a read that failed must not tell the checkpoint
+/// its record was dropped, which would leave its source to resend rows its
+/// catalog holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledges_its_source_when_a_later_head_read_fails()
+ {
+    a_checkpoint_whose_record_a_cancelled_commit_landed(
+        "mem_tier_record_landed_head_read_fails",
+        true,
+    )
+    .await;
+}
+
+/// The body of the two tests above; with `fail_head_read`, the first head
+/// read after the log's takeover fails.
+async fn a_checkpoint_whose_record_a_cancelled_commit_landed(
+    name: &'static str,
+    fail_head_read: bool,
+) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let head_reads = Arc::new(FailsHeadReadAfterHeadWrite::new(Arc::clone(&bucket)));
     let catalog_store = Arc::new(LostCommitResponse {
-        inner: Arc::clone(&bucket),
+        inner: Arc::clone(&head_reads) as Arc<dyn ObjectStore>,
         lands: true,
         hangs: true,
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
     let (provider, native) = memory_cdc_table_in(
-        NAME,
+        name,
         bucket,
         Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
     )
     .await;
-    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, name));
     provider.install_slot_advancer(Arc::clone(&advancer) as _);
     let epoch = write_into_the_mem_tier(&provider, 0..200).await;
     // Once the checkpoint has published its snapshot in memory, and before it
@@ -2800,6 +3072,7 @@ async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledg
     let catalog = Arc::clone(provider.catalog());
     let table_id = provider.table_id().to_string();
     let store = Arc::clone(&catalog_store);
+    let reads = Arc::clone(&head_reads);
     let other = Arc::new(std::sync::Mutex::new(None::<String>));
     let other_result = Arc::clone(&other);
     *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
@@ -2807,6 +3080,7 @@ async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledg
             let catalog = Arc::clone(&catalog);
             let table_id = table_id.clone();
             let store = Arc::clone(&store);
+            let reads = Arc::clone(&reads);
             tokio::spawn(async move {
                 store.armed.store(true, Ordering::Release);
                 let committing = {
@@ -2820,11 +3094,18 @@ async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledg
                 })
                 .await
                 .is_ok();
+                // The head write that landed passed before this: the next one
+                // is the takeover's.
+                reads.armed.store(fail_head_read, Ordering::Release);
                 committing.abort();
                 let cancelled = committing.await.is_err_and(|error| error.is_cancelled());
                 store.armed.store(false, Ordering::Release);
-                let read_back = catalog_read_back(catalog.as_ref(), NAME).await;
-                format!("landed: {landed}; cancelled: {cancelled}; read back: {read_back}")
+                let read_back = catalog_read_back(catalog.as_ref(), name).await;
+                reads.armed.store(false, Ordering::Release);
+                format!(
+                    "landed: {landed}; cancelled: {cancelled}; read back: {read_back}; took over: {}",
+                    reads.written.load(Ordering::Acquire)
+                )
             })
         });
         let other_result = Arc::clone(&other_result);
@@ -2840,8 +3121,12 @@ async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledg
     let other = other.lock().expect("the competing commit's result").clone();
     assert_eq!(
         other.as_deref(),
-        Some("landed: true; cancelled: true; read back: true"),
-        "premise: the competing commit carried the checkpoint's record and landed it, its caller was cancelled, and the catalog read its state back"
+        Some(
+            format!("landed: true; cancelled: true; read back: true; took over: {fail_head_read}")
+                .as_str()
+        ),
+        "premise: the competing commit carried the checkpoint's record and landed it, its caller was cancelled, and the catalog read its state back, taking its log over (head read fails: {fail_head_read}, failed: {})",
+        head_reads.failed.load(Ordering::Acquire)
     );
     assert!(
         checkpointed.is_ok(),
@@ -2860,7 +3145,7 @@ async fn a_mem_tier_checkpoint_whose_record_a_cancelled_commit_landed_acknowledg
         "the table keeps serving its rows"
     );
     assert_eq!(
-        ids_after_reopen(&provider, NAME).await,
+        ids_after_reopen(&provider, name).await,
         expected,
         "every row once after a reopen"
     );
@@ -2904,6 +3189,143 @@ async fn a_mem_tier_checkpoint_whose_position_is_refused_keeps_serving_and_ackno
     assert_eq!(
         ids_after_reopen(&provider, NAME).await,
         (0..250).collect::<Vec<i64>>(),
+        "every row once after a reopen"
+    );
+}
+
+/// A commit to the same table made outside a checkpoint's scope can carry the
+/// checkpoint's buffered record while its head write is still in flight when
+/// its caller is cancelled, and land only once the catalog has begun to read
+/// its state back: after the reopen first read the head and before it took
+/// the log over. The reopen then reads the log again from the head it took
+/// over, which holds the record, and the checkpoint must learn from that read
+/// that its record landed: it saves its position and acknowledges its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mem_tier_checkpoint_whose_record_landed_while_the_log_was_reopened_acknowledges_its_source()
+ {
+    const NAME: &str = "mem_tier_record_landed_while_reopened";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LandsWhileReopened::new(Arc::clone(&bucket)));
+    let (provider, native) = memory_cdc_table_in(
+        NAME,
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let epoch = write_into_the_mem_tier(&provider, 0..200).await;
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let store = Arc::clone(&catalog_store);
+    let other = Arc::new(std::sync::Mutex::new(None::<String>));
+    let other_result = Arc::clone(&other);
+    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+        let competing = (step == "CkPublish").then(|| {
+            let catalog = Arc::clone(&catalog);
+            let table_id = table_id.clone();
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store.armed.store(true, Ordering::Release);
+                let committing = {
+                    let catalog = Arc::clone(&catalog);
+                    tokio::spawn(async move { catalog.clear_table_statistics(&table_id).await })
+                };
+                let held = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while !store.holding.load(Ordering::Acquire) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                store.armed.store(false, Ordering::Release);
+                store.lands_on_read.store(true, Ordering::Release);
+                committing.abort();
+                let cancelled = committing.await.is_err_and(|error| error.is_cancelled());
+                let read_back = catalog_read_back(catalog.as_ref(), NAME).await;
+                format!(
+                    "held: {held}; cancelled: {cancelled}; read back: {read_back}; landed while reopened: {}",
+                    store.landed.load(Ordering::Acquire)
+                )
+            })
+        });
+        let other_result = Arc::clone(&other_result);
+        Box::pin(async move {
+            if let Some(competing) = competing {
+                let outcome = competing.await.expect("the competing commit's task");
+                *other_result.lock().expect("the competing commit's result") = Some(outcome);
+            }
+        })
+    }));
+    let checkpointed = provider.checkpoint_mem_tier().await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    let other = other.lock().expect("the competing commit's result").clone();
+    assert_eq!(
+        other.as_deref(),
+        Some("held: true; cancelled: true; read back: true; landed while reopened: true"),
+        "premise: the competing commit carried the checkpoint's record, its caller was cancelled with its head write in flight, and the write landed while the catalog reopened its log"
+    );
+    assert!(
+        checkpointed.is_ok(),
+        "the checkpoint commits its source position: {checkpointed:?}"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (vec![epoch], Some(epoch)),
+        "the checkpoint saves its position and acknowledges its source"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "the table keeps serving its rows"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+/// A checkpoint whose changes committed and whose source position the
+/// position store refused leaves its source unacknowledged. A later
+/// checkpoint must save that position even when the source has sent nothing
+/// since and the tier is empty: the source commits waiting on those rows are
+/// released only then, and an idle source sends no rows that would make a
+/// checkpoint save a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_source_position_is_saved_by_a_later_checkpoint_of_an_empty_tier() {
+    const NAME: &str = "mem_tier_position_owed";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer =
+        Arc::new(PositionSavingAdvancer::new(&native, NAME).with_fault(PositionFault::Fails));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let epoch = write_into_the_mem_tier(&provider, 0..200).await;
+    let first = provider.checkpoint_mem_tier().await;
+    assert!(
+        first.is_ok(),
+        "the checkpoint commits its record: {first:?}"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (Vec::new(), None),
+        "premise: the position store refused the checkpoint's position"
+    );
+    let again = provider.checkpoint_mem_tier().await;
+    assert!(
+        matches!(again, Ok(0)),
+        "premise: the next checkpoint finds the tier empty: {again:?}"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (vec![epoch], Some(epoch)),
+        "the checkpoint of the empty tier saves the refused position and acknowledges its source"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (0..200).collect::<Vec<i64>>(),
         "every row once after a reopen"
     );
 }
@@ -3049,6 +3471,141 @@ async fn a_seal_after_one_whose_shadow_another_commit_lost_acknowledges_nothing(
     assert!(
         sealed.is_err(),
         "the seal whose shadow was lost fails: {sealed:?}"
+    );
+    let again = provider.seal_mem_tier_durable().await;
+    let reopened = ids_after_reopen(&provider, NAME).await;
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (Vec::new(), None),
+        "no seal acknowledges its source past rows whose shadow its catalog lost (the next seal: {again:?}; a reopen serves {} rows)",
+        reopened.len()
+    );
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|refusal| refusal.to_string().contains(REFUSED_UNTIL_RELOAD)),
+        "the table refuses a seal until it reloads: {again:?}"
+    );
+}
+
+/// A seal of a sharded in-memory tier buffers the shadow of the rows it
+/// captured, marks each shard's rows sealed in turn, and then commits the
+/// shadow with its source position. Stopped between two shards, after a commit
+/// to the same table carried its shadow and did not land, it leaves the first
+/// shard's rows marked sealed with no shadow its catalog holds. A later seal,
+/// which shadows only the rows no seal marked, must not then acknowledge its
+/// source through the whole tier: the table refuses seals until it reloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_stopped_between_shards_after_another_commit_lost_its_shadow_acknowledges_nothing() {
+    const NAME: &str = "seal_stopped_between_shards";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: false,
+        hangs: false,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, native) = memory_cdc_table_with_shards_in(
+        NAME,
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+        2,
+    )
+    .await;
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    write_into_the_mem_tier(&provider, 0..200).await;
+    let unsealed = |provider: &CayenneTableProvider| -> Vec<bool> {
+        (0..2)
+            .map(|shard| {
+                provider
+                    .mem_tier
+                    .shard(shard)
+                    .load()
+                    .has_unsealed_segments()
+            })
+            .collect()
+    };
+    assert_eq!(
+        unsealed(&provider),
+        vec![true, true],
+        "premise: both shards hold rows no seal marked"
+    );
+    // Once the seal has buffered its shadow, another commit carries it and
+    // does not land; the seal then marks shard 0 sealed and waits for shard
+    // 1's publish lock, which a task holds until released.
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let store = Arc::clone(&catalog_store);
+    let locks = Arc::clone(&provider.mem_tier_publish_locks);
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let released = Arc::new(std::sync::Mutex::new(Some(released)));
+    let competing = Arc::new(std::sync::Mutex::new(None::<String>));
+    let competing_result = Arc::clone(&competing);
+    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+        let staged = (step == "SealStage").then(|| {
+            let lost = tokio::spawn(commit_lost_by_the_location(
+                Arc::clone(&catalog),
+                table_id.clone(),
+                NAME,
+                Arc::clone(&store),
+            ));
+            let locks = Arc::clone(&locks);
+            let released = released.lock().expect("the release").take();
+            let (held, holding) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _held = locks[1].lock().await;
+                let _ = held.send(());
+                if let Some(released) = released {
+                    let _ = released.await;
+                }
+            });
+            (lost, holding)
+        });
+        let competing_result = Arc::clone(&competing_result);
+        Box::pin(async move {
+            if let Some((lost, holding)) = staged {
+                let outcome = lost.await.expect("the competing commit's task");
+                *competing_result
+                    .lock()
+                    .expect("the competing commit's result") = Some(outcome);
+                let _ = holding.await;
+            }
+        })
+    }));
+    let sealing = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            provider
+                .seal_mem_tier_durable()
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let marked = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while unsealed(&provider) != vec![false, true] {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    sealing.abort();
+    let stopped = sealing.await.is_err_and(|error| error.is_cancelled());
+    let _ = release.send(());
+    *provider.test_mem_tier_step_hook.lock() = None;
+    let competing = competing
+        .lock()
+        .expect("the competing commit's result")
+        .clone();
+    assert!(
+        marked
+            && stopped
+            && catalog_store.tripped.load(Ordering::Acquire)
+            && competing.as_deref().is_some_and(
+                |outcome| outcome.starts_with("Err(") && outcome.ends_with("read back: true")
+            ),
+        "premise: the competing commit carried the shadow and did not land, and the seal stopped after marking shard 0 sealed (marked: {marked}; stopped: {stopped}; competing commit: {competing:?})"
     );
     let again = provider.seal_mem_tier_durable().await;
     let reopened = ids_after_reopen(&provider, NAME).await;
