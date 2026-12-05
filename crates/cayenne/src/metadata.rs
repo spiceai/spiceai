@@ -786,6 +786,84 @@ mod scan_concurrency_serde {
     }
 }
 
+/// Whether two `partition_by` expressions are the same expression: the same SQL
+/// tokens, read by the tokenizer of the dialect the runtime parses them with
+/// (PostgreSQL), ignoring whitespace and comments between tokens. So `bucket(8, id)`,
+/// `bucket( 8 ,id )` and `bucket(8,id) -- eight` are the same expression, while
+/// `id is null` and `idisnull` are not, and nothing inside a string, quoted identifier
+/// or other token is ignored. The expressions are recorded as written and tokenized on
+/// each comparison, so nothing compared depends on how an earlier release tokenized
+/// them.
+///
+/// When either expression does not tokenize, the two are compared exactly as written:
+/// any difference then reads as a change, which refuses or rebuilds the table rather
+/// than missing one.
+#[must_use]
+pub fn same_partition_expression(left: &str, right: &str) -> bool {
+    match (sql_tokens(left), sql_tokens(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// A `partition_by` entry as a dataset writes it, in YAML flow syntax:
+/// `{"name": "expression"}`, or `"expression"` alone when `name` is the one the entry
+/// has without one (`expr{index}` for an expression, the column's own name for a
+/// column).
+#[must_use]
+pub fn partition_by_entry(index: usize, name: &str, expression: &str) -> String {
+    if name == format!("expr{index}") || name == expression.trim_matches('"') {
+        yaml_string(expression)
+    } else {
+        format!("{{{}: {}}}", yaml_string(name), yaml_string(expression))
+    }
+}
+
+/// `value` as a double-quoted YAML scalar (JSON string syntax), so a `partition_by`
+/// a message shows keeps its commas, quotes and line breaks when copied into a Spicepod.
+#[must_use]
+pub fn yaml_string(value: &str) -> String {
+    serde_json::Value::String(value.to_string()).to_string()
+}
+
+/// The `partition_by` entries a table's partitions were written with: each recorded
+/// expression with the label its partitions record for it, in order
+/// ([`partition_by_entry`]). The expressions alone when `labels` do not pair with them
+/// one to one (unknown, as for a table with no partitions yet).
+#[must_use]
+pub fn stored_partition_by_entries(expressions: &[String], labels: &[String]) -> Vec<String> {
+    if labels.len() != expressions.len() {
+        return expressions
+            .iter()
+            .map(|expression| yaml_string(expression))
+            .collect();
+    }
+    expressions
+        .iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(index, (expression, label))| partition_by_entry(index, label, expression))
+        .collect()
+}
+
+/// The SQL tokens of `expression` without whitespace and comments, or `None` when it
+/// does not tokenize.
+fn sql_tokens(expression: &str) -> Option<Vec<datafusion::sql::sqlparser::tokenizer::Token>> {
+    use datafusion::sql::sqlparser::{
+        dialect::PostgreSqlDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, expression)
+        .tokenize()
+        .ok()?;
+    Some(
+        tokens
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect(),
+    )
+}
+
 /// Configuration for Vortex encodings to optimize compression and performance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1139,6 +1217,15 @@ pub struct VortexConfig {
     /// Runtime-only — `#[serde(skip)]`, never persisted in this configuration.
     #[serde(skip)]
     pub definition: Option<std::sync::Arc<crate::definition::DatasetDefinition>>,
+    /// The dataset's `partition_by` expressions, in order, as the table was written
+    /// with them. A partition records only its labels (a column name, or `expr0`,
+    /// `expr1`, ... for an expression), so this is what tells `bucket(8, id)` from
+    /// `bucket(3, id)`: pruning stored partitions by an expression their rows were not
+    /// written with would skip rows. `None` when nothing is recorded: an unpartitioned
+    /// or partition child table, or one written before this was recorded, which takes
+    /// the requested expressions on its next open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<Vec<String>>,
     /// Goal-driven adaptive-tuning setpoints (each `None` = unset → the legacy
     /// signal-driven controller for that metric). When any is set, the closed loop
     /// drives that high-level SLO toward target with small incremental steps,
@@ -1626,6 +1713,7 @@ impl Default for VortexConfig {
             schema_evolution: SchemaEvolutionMode::default(),
             settings_change: SettingsChangeAction::default(),
             definition: None,
+            partition_by: None,
             goal_replication_lag_secs: None,
             goal_freshness_secs: None,
             goal_query_latency_ms: None,
@@ -1655,7 +1743,10 @@ impl Default for VortexConfig {
     reason = "these tests assert the defaults against the host the test process sees, which is the value the budget resolves to when nothing is configured"
 )]
 mod tests {
-    use super::{DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig};
+    use super::{
+        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig,
+        same_partition_expression, stored_partition_by_entries,
+    };
 
     #[test]
     fn test_deletion_mode_resolved() {
@@ -1681,6 +1772,108 @@ mod tests {
             DeletionMode::Position.resolved(false),
             ResolvedDeletionMode::Position
         );
+    }
+
+    /// Two `partition_by` expressions are the same when they are the same SQL tokens:
+    /// whitespace and comments between tokens are cosmetic, and nothing inside a
+    /// token is. PostgreSQL block comments nest, as the parser reads them, so
+    /// `/* outer /* inner */ +1 -- */` is one comment.
+    /// A refusal names a `partition_by` entry as a Spicepod writes it: by its name only
+    /// where the Spicepod gave one, so an unnamed entry is not shown under its default
+    /// label, and pairs labels with expressions only one to one.
+    #[test]
+    fn stored_partition_by_entries_name_only_written_names() {
+        let strings = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            stored_partition_by_entries(
+                &strings(&["id % 2", "region", "\"Region\"", "bucket(8, id)", "id % 3"]),
+                &strings(&["old_key", "region", "Region", "expr3", "expr0"]),
+            ),
+            [
+                r#"{"old_key": "id % 2"}"#,
+                r#""region""#,
+                r#""\"Region\"""#,
+                r#""bucket(8, id)""#,
+                r#"{"expr0": "id % 3"}"#,
+            ]
+        );
+        assert_eq!(
+            stored_partition_by_entries(&strings(&["id % 2", "w"]), &strings(&["old_key"])),
+            [r#""id % 2""#, r#""w""#],
+            "labels that do not pair one to one are not guessed"
+        );
+        assert_eq!(
+            stored_partition_by_entries(&strings(&["id % 2"]), &[]),
+            [r#""id % 2""#]
+        );
+    }
+
+    #[test]
+    fn same_partition_expression_compares_sql_tokens() {
+        let mut wrong = Vec::new();
+        for (left, right) in [
+            ("bucket(8, id)", "bucket( 8 ,id )"),
+            ("bucket(8, id)", "bucket(8,id)"),
+            ("bucket(8, id)", "bucket(8, id) -- eight"),
+            ("bucket(8, id)", "bucket(8, /* c */ id)"),
+            ("bucket(8, id)", "\n bucket(8,\tid) /* c */"),
+            ("abs(id /* outer /* inner */ +1 -- */\n)", "abs(id)"),
+        ] {
+            if !same_partition_expression(left, right) {
+                wrong.push(format!("{left:?} and {right:?} are the same expression"));
+            }
+        }
+        for (left, right) in [
+            ("bucket(8, id)", "bucket(3, id)"),
+            ("cast(id is null as int)", "cast(idisnull as int)"),
+            ("a or b", "aor b"),
+            ("abs(id --+1\n)", "abs(id --\n+1)"),
+            ("id || $$a + b$$", "id || $$a+b$$"),
+            ("E'a\\n'", "E'a n'"),
+            ("abs(id /* outer /* inner */ +1 -- */\n)", "abs(id +1)"),
+            ("concat('a' 'b')", "concat('a''b')"),
+            ("concat(a, ' x')", "concat(a, 'x')"),
+            ("bucket(4, \"My Col\")", "bucket(4, \"MyCol\")"),
+            ("BUCKET(8, Id)", "bucket(8, id)"),
+        ] {
+            if same_partition_expression(left, right) {
+                wrong.push(format!("{left:?} and {right:?} are different expressions"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // Text that does not tokenize (an unterminated comment) is compared exactly as
+        // written, so any difference reads as a change.
+        assert!(same_partition_expression("abs(id /* x", "abs(id /* x"));
+        assert!(!same_partition_expression("abs(id /* x", "abs(id  /* x"));
+    }
+
+    /// The recorded `partition_by` expressions survive a metastore round trip, a
+    /// config written before the field existed loads with nothing recorded, and a
+    /// table with nothing recorded writes no field, so an older release reads it as
+    /// it always has.
+    #[test]
+    fn partition_by_round_trips_and_is_absent_when_unrecorded() {
+        let recorded = VortexConfig {
+            partition_by: Some(vec!["bucket(8, id)".to_string(), "region".to_string()]),
+            ..VortexConfig::default()
+        };
+        let json = serde_json::to_string(&recorded).expect("serialize");
+        let back: VortexConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            back.partition_by,
+            Some(vec!["bucket(8, id)".to_string(), "region".to_string()])
+        );
+
+        let unrecorded = serde_json::to_value(VortexConfig::default()).expect("serialize");
+        assert!(
+            unrecorded.get("partition_by").is_none(),
+            "an unrecorded table writes no `partition_by`: {unrecorded}"
+        );
+
+        let older: VortexConfig = serde_json::from_str(r#"{"segment_cache_mb": 64}"#)
+            .expect("a config written before the field existed loads");
+        assert_eq!(older.partition_by, None);
     }
 
     /// `scan_concurrency` must survive a metastore round trip, and a config

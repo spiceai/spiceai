@@ -80,6 +80,7 @@ dependencies = [
  "uuid 1.23.2",
  "vortex-datafusion",
  "write-retry",
+ "yaml",
 ]
 
 [[package]]
