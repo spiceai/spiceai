@@ -85,14 +85,9 @@ fn detect_path_storage(_path: &Path) -> ResolvedAccelerationStorage {
 
 #[cfg(target_os = "linux")]
 fn detect_path_storage(path: &Path) -> ResolvedAccelerationStorage {
-    use std::{collections::HashSet, fs, path::PathBuf};
+    use std::{collections::HashSet, path::PathBuf};
 
-    let detection_path = normalize_detection_path(path);
-    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
-        return ResolvedAccelerationStorage::Unknown;
-    };
-
-    let Some(mount) = find_longest_matching_mount(&detection_path, &mountinfo) else {
+    let Ok(mount) = mount_of(path) else {
         return ResolvedAccelerationStorage::Unknown;
     };
 
@@ -199,22 +194,27 @@ pub fn disk_cache_volume_refusal(
 ) -> Result<Option<DiskCacheVolumeRefusal>, DiskCacheVolumeError> {
     #[cfg(target_os = "linux")]
     {
-        let detection_path = normalize_detection_path(path);
-        let mountinfo =
-            std::fs::read_to_string("/proc/self/mountinfo").context(ReadMountinfoSnafu {
-                path: &detection_path,
-            })?;
-        let mount =
-            find_longest_matching_mount(&detection_path, &mountinfo).context(NoMountSnafu {
-                path: &detection_path,
-            })?;
-        Ok(disk_cache_refusal_of_fstype(&mount.fstype))
+        Ok(disk_cache_refusal_of_fstype(&mount_of(path)?.fstype))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
         Ok(None)
     }
+}
+
+/// The mount holding `path` (or its nearest existing ancestor), from
+/// `/proc/self/mountinfo`.
+#[cfg(target_os = "linux")]
+fn mount_of(path: &Path) -> Result<MountInfo, DiskCacheVolumeError> {
+    let detection_path = normalize_detection_path(path);
+    let mountinfo =
+        std::fs::read_to_string("/proc/self/mountinfo").context(ReadMountinfoSnafu {
+            path: &detection_path,
+        })?;
+    find_longest_matching_mount(&detection_path, &mountinfo).context(NoMountSnafu {
+        path: &detection_path,
+    })
 }
 
 #[cfg(target_os = "linux")]
