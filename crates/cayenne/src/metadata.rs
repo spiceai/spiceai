@@ -786,6 +786,203 @@ mod scan_concurrency_serde {
     }
 }
 
+/// One field of a table's partition spec: an `acceleration.partition_by`
+/// entry, by its name and its SQL expression over one column.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PartitionSpecField {
+    /// The entry's name.
+    pub name: String,
+    /// The entry's SQL expression, as the Spicepod gives it.
+    pub expression: String,
+    /// The column the expression reads, which is never widened in place.
+    pub column: String,
+}
+
+/// The columns whose type a table never changes in place: its primary key's,
+/// whose typed row encodings would no longer match, and the columns its
+/// partition spec reads, whose file tags were computed at their type.
+#[must_use]
+pub fn constraint_columns(
+    primary_key: &[String],
+    partition_spec: Option<&[PartitionSpecField]>,
+) -> Vec<String> {
+    let mut columns = primary_key.to_vec();
+    for field in partition_spec.unwrap_or_default() {
+        if !columns.contains(&field.column) {
+            columns.push(field.column.clone());
+        }
+    }
+    columns
+}
+
+/// Whether two partition specs tag files alike: the same number of fields, and
+/// each reads the same column through the same expression text. A field's name
+/// labels it and plays no part in a file's tags. `None` and an empty spec are
+/// both unpartitioned.
+#[must_use]
+pub fn partition_specs_match(
+    stored: Option<&[PartitionSpecField]>,
+    requested: Option<&[PartitionSpecField]>,
+) -> bool {
+    let stored = stored.unwrap_or_default();
+    let requested = requested.unwrap_or_default();
+    stored.len() == requested.len()
+        && stored.iter().zip(requested).all(|(stored, requested)| {
+            stored.column == requested.column
+                && partition_expression_key(&stored.expression)
+                    == partition_expression_key(&requested.expression)
+        })
+}
+
+/// The identity of a partition expression: its SQL parsed, in the dialect the
+/// runtime parses `partition_by` with, and printed back. Whitespace, comments
+/// and keyword case never change what an expression computes, and the parse is
+/// what tells them apart from what does: `x - -1` is not `x --1`, and a line
+/// comment ends at its newline. Parsing at comparison time, rather than storing
+/// a parsed form, keeps a table's identity independent of how an earlier
+/// release printed expressions. Text that does not parse as one expression is
+/// compared as written.
+#[must_use]
+pub fn partition_expression_key(expression: &str) -> String {
+    use datafusion::sql::sqlparser::{
+        dialect::PostgreSqlDialect, parser::Parser, tokenizer::Token,
+    };
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(expression)
+        .and_then(|mut parser| {
+            let parsed = parser.parse_expr()?;
+            parser.expect_token(&Token::EOF)?;
+            Ok(parsed)
+        })
+        .map_or_else(|_| expression.to_string(), |parsed| parsed.to_string())
+}
+
+#[cfg(test)]
+mod partition_spec_tests {
+    use super::{PartitionSpecField, partition_expression_key, partition_specs_match};
+
+    #[test]
+    fn an_expression_keeps_its_identity_only_through_what_cannot_change_it() {
+        for (a, b, same, why) in [
+            (
+                "bucket(16, tenant)",
+                "  bucket( 16 ,tenant )\n",
+                true,
+                "spaces by parentheses and commas, and at the ends",
+            ),
+            ("ts / 3600", "ts \t /  3600", true, "runs of whitespace"),
+            (
+                "date_trunc('hour', ts)",
+                "date_trunc( 'hour' , ts )",
+                true,
+                "outside quotes",
+            ),
+            (
+                "ts / 3600",
+                "ts/3600",
+                true,
+                "a space between operator characters",
+            ),
+            (
+                "x - -1",
+                "x --1",
+                false,
+                "a space that keeps two tokens apart (--1 is a comment)",
+            ),
+            (
+                "name = 'a  b'",
+                "name = 'a b'",
+                false,
+                "whitespace inside a string literal",
+            ),
+            (
+                "\"my col\" % 4",
+                "\"my  col\" % 4",
+                false,
+                "whitespace inside a quoted identifier",
+            ),
+            (
+                "'it''s' = x",
+                "'it''s'  =  x",
+                true,
+                "an escaped quote keeps the literal open and closed",
+            ),
+            ("ID % 4", "id % 4", false, "letter case"),
+            (
+                "id -- note\n + 1",
+                "id -- note + 1",
+                false,
+                "a line comment ends at its newline, so the second swallows `+ 1`",
+            ),
+            ("id /* note */ + 1", "id + 1", true, "a block comment"),
+            (
+                "CAST(f AS VARCHAR)",
+                "cast(f as varchar)",
+                true,
+                "keyword case",
+            ),
+            ("a + b * c", "(a + b) * c", false, "grouping"),
+        ] {
+            assert_eq!(
+                partition_expression_key(a) == partition_expression_key(b),
+                same,
+                "{why}: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn specs_match_by_column_and_expression_in_order() {
+        let field = |name: &str, expression: &str, column: &str| PartitionSpecField {
+            name: name.to_string(),
+            expression: expression.to_string(),
+            column: column.to_string(),
+        };
+        let spec = [
+            field("t", "tenant", "tenant"),
+            field("h", "ts / 3600", "ts"),
+        ];
+        assert!(
+            partition_specs_match(None, Some(&[])),
+            "no spec is an empty one"
+        );
+        assert!(partition_specs_match(
+            Some(&spec),
+            Some(&[
+                field("renamed", "tenant", "tenant"),
+                field("h", " ts  / 3600", "ts")
+            ])
+        ));
+        for (other, why) in [
+            (
+                vec![
+                    field("h", "ts / 3600", "ts"),
+                    field("t", "tenant", "tenant"),
+                ],
+                "order",
+            ),
+            (vec![field("t", "tenant", "tenant")], "fewer fields"),
+            (
+                vec![
+                    field("t", "tenant", "tenant"),
+                    field("h", "ts / 3600", "ts2"),
+                ],
+                "another column",
+            ),
+            (
+                vec![field("t", "tenant", "tenant"), field("h", "ts / 60", "ts")],
+                "another expression",
+            ),
+        ] {
+            assert!(!partition_specs_match(Some(&spec), Some(&other)), "{why}");
+        }
+        assert!(
+            !partition_specs_match(Some(&spec), None),
+            "a spec against none"
+        );
+    }
+}
+
 /// Configuration for Vortex encodings to optimize compression and performance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -795,6 +992,14 @@ mod scan_concurrency_serde {
               mapped 1:1 from spicepod params; grouping them into sub-structs would obscure that mapping"
 )]
 pub struct VortexConfig {
+    /// The table's partition spec: the fields whose values each data file
+    /// records, so a scan skips the files of partitions its filters exclude.
+    /// `None` for an unpartitioned table. Only the object-native catalog keeps
+    /// one, in its own record rather than in this configuration's stored
+    /// form, so a change of settings never alters it; it is part of the
+    /// table's identity.
+    #[serde(skip)]
+    pub partition_spec: Option<std::sync::Arc<[PartitionSpecField]>>,
     /// Runtime-global footer metadata cache size in MB, when explicitly configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_cache_mb: Option<usize>,
@@ -1571,6 +1776,7 @@ impl VortexConfig {
 impl Default for VortexConfig {
     fn default() -> Self {
         Self {
+            partition_spec: None,
             footer_cache_mb: None,
             segment_cache_mb: 256,
             // Derive intra-file decode concurrency from target partitions and the
@@ -2083,6 +2289,11 @@ pub struct SnapshotFile {
     /// file written without them, or in the SQLite metastore, which keeps none.
     /// With them, `row_count` is their `rows`.
     pub recorded_statistics: Option<RecordedFileStatistics>,
+    /// The partition values every row of the file shares, one per field of
+    /// the table's partition spec, in the typed partition-key encoding. `None`
+    /// when the file's rows were not split by partition, so a scan must treat
+    /// it as holding any partition; always `None` in the SQLite metastore.
+    pub partition_values: Option<Vec<String>>,
 }
 
 /// A data file's footer statistics as the writer that wrote it computed them.

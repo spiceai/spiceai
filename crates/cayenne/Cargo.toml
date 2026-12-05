@@ -55,7 +55,7 @@ parking_lot = { workspace = true }
 roaring = { workspace = true }
 runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-request-context = { path = "../runtime-request-context" }
-runtime-table-partition = { path = "../runtime-table-partition", optional = true }
+runtime-table-partition = { path = "../runtime-table-partition" }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 telemetry = { path = "../telemetry" }
@@ -109,7 +109,6 @@ libc = "0.2"
 
 [features]
 default = []
-partition-table-provider = ["dep:runtime-table-partition"]
 # Criterion *performance* comparison benches (`benches/vs_duckdb_*`, `vs_chdb_*`).
 duckdb-bench = []
 chdb-bench = ["dep:chdb-rust"]

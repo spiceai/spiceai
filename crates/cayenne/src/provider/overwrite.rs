@@ -1311,9 +1311,10 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         file_path: &object_store::path::Path,
         size: u64,
         footer: &vortex::file::Footer,
+        partition: Option<&[datafusion::scalar::ScalarValue]>,
     ) {
         if let Some(inner) = &self.inner {
-            inner.file_written(file_path, size, footer);
+            inner.file_written(file_path, size, footer, partition);
         }
     }
 

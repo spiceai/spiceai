@@ -1232,7 +1232,6 @@ mod tests {
     /// On a runtime with fewer than 8 CPU cores, a primary-key table that `CREATE
     /// TABLE` makes in a Cayenne catalog opens as `auto` on key deletes. Runs under
     /// an installed budget of two or three cores.
-    #[cfg(feature = "partition-table-provider")]
     #[tokio::test]
     async fn a_table_created_in_a_catalog_opens_on_key_deletes_on_a_small_host() {
         use std::sync::Arc;

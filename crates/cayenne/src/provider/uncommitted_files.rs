@@ -53,6 +53,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use datafusion::scalar::ScalarValue;
 use parking_lot::Mutex;
 use vortex::file::Footer;
 use vortex::session::VortexSession;
@@ -87,8 +88,19 @@ struct FinalKeyWrite {
 #[derive(Debug)]
 struct HeldFile {
     size: u64,
-    /// The footer statistics its writer computed, for its commit to record.
-    statistics: Option<RecordedFileStatistics>,
+    record: WrittenFileRecord,
+}
+
+/// What the writer of a data file learned about it while writing it, for the
+/// commit that names the file to record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WrittenFileRecord {
+    /// The footer statistics its writer computed.
+    pub(crate) statistics: Option<RecordedFileStatistics>,
+    /// The encoded partition key every row of the file has, when the write split
+    /// its rows by the table's partition spec; `None` when the file may hold
+    /// rows of any key.
+    pub(crate) partition_values: Option<Vec<String>>,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -106,17 +118,11 @@ pub(crate) enum DiscardedFinalKeyWrite {
 }
 
 impl UncommittedFiles {
-    /// Records `name` (`size` bytes, with the footer `statistics` its writer
-    /// computed) as written into `snapshot_id`, or into the write at final keys
-    /// whose key `snapshot_id` is.
-    pub(crate) fn note(
-        &self,
-        snapshot_id: &str,
-        name: &str,
-        size: u64,
-        statistics: Option<RecordedFileStatistics>,
-    ) {
-        let held = HeldFile { size, statistics };
+    /// Records `name` (`size` bytes, with what its writer learned about it) as
+    /// written into `snapshot_id`, or into the write at final keys whose key
+    /// `snapshot_id` is.
+    pub(crate) fn note(&self, snapshot_id: &str, name: &str, size: u64, record: WrittenFileRecord) {
+        let held = HeldFile { size, record };
         if let Some(write) = self.final_key_writes.lock().get_mut(snapshot_id) {
             write.files.insert(name.to_string(), held);
             return;
@@ -128,22 +134,20 @@ impl UncommittedFiles {
             .insert(name.to_string(), held);
     }
 
-    /// The footer statistics the writer of `name`, a data file still held,
-    /// computed. A data file's name is unique to the write that made it.
-    pub(crate) fn statistics(&self, name: &str) -> Option<RecordedFileStatistics> {
+    /// What the writer of `name`, a data file still held, learned about it. A
+    /// data file's name is unique to the write that made it.
+    pub(crate) fn written_record(&self, name: &str) -> Option<WrittenFileRecord> {
         let found = self
             .by_snapshot
             .lock()
             .values()
-            .find_map(|files| files.get(name).map(|held| held.statistics.clone()));
-        found
-            .or_else(|| {
-                self.final_key_writes
-                    .lock()
-                    .values()
-                    .find_map(|write| write.files.get(name).map(|held| held.statistics.clone()))
-            })
-            .flatten()
+            .find_map(|files| files.get(name).map(|held| held.record.clone()));
+        found.or_else(|| {
+            self.final_key_writes
+                .lock()
+                .values()
+                .find_map(|write| write.files.get(name).map(|held| held.record.clone()))
+        })
     }
 
     /// The files written into `snapshot_id`, or by the write at final keys whose
@@ -322,6 +326,13 @@ pub(crate) struct UncommittedFilesObserver {
     /// The session the write's format converts types with, as its scans do.
     pub(crate) session: VortexSession,
     pub(crate) schema: Arc<LiveSchema>,
+    /// The table's partition key, which encodes the key a file reports.
+    pub(crate) partition_key: Option<Arc<super::partition_key::PartitionKey>>,
+    /// The table's name, for the warning a file recorded without its key logs.
+    pub(crate) table_name: String,
+    /// Files of this write recorded without their key; the first logs a
+    /// warning, the rest only count toward it.
+    pub(crate) unkeyed_files: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for UncommittedFilesObserver {
@@ -333,6 +344,37 @@ impl std::fmt::Debug for UncommittedFilesObserver {
 }
 
 impl UncommittedFilesObserver {
+    /// `key`, as the write reported it for the file at `file_path`, in the
+    /// encoding the manifest records. `None` when it has no encoding: the file
+    /// is then recorded untagged, which every scan reads whatever its filter,
+    /// so its rows are never skipped.
+    fn encode_partition_values(
+        &self,
+        file_path: &object_store::path::Path,
+        key: &[ScalarValue],
+    ) -> Option<Vec<String>> {
+        let encoded = self
+            .partition_key
+            .as_ref()
+            .and_then(|partition_key| partition_key.encode(key));
+        if encoded.is_none() {
+            let earlier = self
+                .unkeyed_files
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The key's values are the user's data, so neither message logs them.
+            if earlier == 0 {
+                tracing::warn!("{}", unkeyed_file_message(&self.table_name, file_path));
+            } else {
+                tracing::debug!(
+                    table = self.table_name.as_str(),
+                    file = %file_path,
+                    "Recorded another data file without its partition key"
+                );
+            }
+        }
+        encoded
+    }
+
     /// The statistics a scan infers from `footer`, before it applies deletions.
     /// `None` when they cannot be computed: the file's scans then read its
     /// footer.
@@ -369,6 +411,17 @@ impl UncommittedFilesObserver {
     }
 }
 
+/// The warning for a data file of `table` recorded without its partition key.
+fn unkeyed_file_message(table: &str, file_path: &object_store::path::Path) -> String {
+    format!(
+        "Cayenne table '{table}' recorded data file '{file_path}' without its partition key, because the file's \
+         key value does not convert to the type of its `partition_by` expression. Queries still return every \
+         row, but read this file whatever their partition filter. To keep pruning, make each `partition_by` \
+         expression return its declared type for every row: \
+         https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 impl VortexWriteObserver for UncommittedFilesObserver {
     fn batch_written(
         &self,
@@ -378,10 +431,20 @@ impl VortexWriteObserver for UncommittedFilesObserver {
     ) {
     }
 
-    fn file_written(&self, file_path: &object_store::path::Path, size: u64, footer: &Footer) {
+    fn file_written(
+        &self,
+        file_path: &object_store::path::Path,
+        size: u64,
+        footer: &Footer,
+        partition: Option<&[ScalarValue]>,
+    ) {
         if let Some(name) = file_path.filename() {
-            let statistics = self.recorded_statistics(file_path, footer);
-            self.files.note(&self.snapshot_id, name, size, statistics);
+            let record = WrittenFileRecord {
+                statistics: self.recorded_statistics(file_path, footer),
+                partition_values: partition
+                    .and_then(|key| self.encode_partition_values(file_path, key)),
+            };
+            self.files.note(&self.snapshot_id, name, size, record);
         }
     }
 }
@@ -393,9 +456,9 @@ mod tests {
     #[test]
     fn a_closed_file_is_held_under_its_snapshot_until_forgotten() {
         let files = Arc::new(UncommittedFiles::default());
-        files.note("s1", "w_00001.vortex", 20, None);
-        files.note("s1", "w_00000.vortex", 10, None);
-        files.note("s2", "c.vortex", 5, None);
+        files.note("s1", "w_00001.vortex", 20, WrittenFileRecord::default());
+        files.note("s1", "w_00000.vortex", 10, WrittenFileRecord::default());
+        files.note("s2", "c.vortex", 5, WrittenFileRecord::default());
         assert_eq!(
             files.files("s1"),
             vec![
@@ -420,9 +483,14 @@ mod tests {
     #[test]
     fn a_final_key_write_is_held_apart_from_the_snapshot_it_writes_into() {
         let files = Arc::new(UncommittedFiles::default());
-        files.note("cur", "flush.vortex", 1, None);
+        files.note("cur", "flush.vortex", 1, WrittenFileRecord::default());
         files.begin_final_key_write("_staging/w1", "cur");
-        files.note("_staging/w1", "w1_00000.vortex", 7, None);
+        files.note(
+            "_staging/w1",
+            "w1_00000.vortex",
+            7,
+            WrittenFileRecord::default(),
+        );
         assert_eq!(files.files("cur"), vec![("flush.vortex".to_string(), 1)]);
         assert_eq!(
             files.files("_staging/w1"),
@@ -450,7 +518,12 @@ mod tests {
         assert!(files.held().is_empty());
 
         files.begin_final_key_write("_staging/w2", "cur");
-        files.note("_staging/w2", "w2_00000.vortex", 3, None);
+        files.note(
+            "_staging/w2",
+            "w2_00000.vortex",
+            3,
+            WrittenFileRecord::default(),
+        );
         files.mark_final_key_write_committed("_staging/w2");
         assert_eq!(
             files.discard_final_key_write("_staging/w2"),
@@ -470,6 +543,23 @@ mod tests {
         assert_eq!(
             files.held_deletion_files(),
             HashSet::from(["delete_b.arrow".to_string()])
+        );
+    }
+
+    /// The warning names the table and the file, says what a query still gets,
+    /// and how to keep pruning; it carries none of the key's values.
+    #[test]
+    fn a_file_recorded_without_its_key_warns_with_the_table_and_the_fix() {
+        assert_eq!(
+            unkeyed_file_message(
+                "events",
+                &object_store::path::Path::from("data/01b0_00000.vortex")
+            ),
+            "Cayenne table 'events' recorded data file 'data/01b0_00000.vortex' without its partition key, \
+             because the file's key value does not convert to the type of its `partition_by` expression. \
+             Queries still return every row, but read this file whatever their partition filter. To keep \
+             pruning, make each `partition_by` expression return its declared type for every row: \
+             https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }

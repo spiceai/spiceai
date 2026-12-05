@@ -755,18 +755,18 @@ impl PreparedStagedAppend {
                 .iter()
                 .filter(|(name, _)| source_names.contains(name) && !manifest_names.contains(name))
                 .map(|(file_path, file_size_bytes)| {
-                    let (row_count, recorded_statistics) =
-                        self.table.file_statistics_to_record(file_path, None);
+                    let record = self.table.file_record_to_commit(file_path, None);
                     SnapshotFile {
                         table_id: self.table.table_id().to_string(),
                         snapshot_id: self.target_snapshot_id.clone(),
                         file_path: file_path.clone(),
-                        row_count,
+                        row_count: record.rows,
                         file_size_bytes: i64::try_from(*file_size_bytes).unwrap_or(i64::MAX),
                         min_sequence: 0,
                         max_sequence: new_sequence,
                         digest: None,
-                        recorded_statistics,
+                        recorded_statistics: record.statistics,
+                        partition_values: record.partition_values,
                     }
                 }),
         );
@@ -775,18 +775,18 @@ impl PreparedStagedAppend {
                 .into_iter()
                 .filter(|(name, _)| !source_names.contains(name))
                 .map(|(file_path, file_size_bytes)| {
-                    let (row_count, recorded_statistics) =
-                        self.table.file_statistics_to_record(&file_path, None);
+                    let record = self.table.file_record_to_commit(&file_path, None);
                     SnapshotFile {
                         table_id: self.table.table_id().to_string(),
                         snapshot_id: self.target_snapshot_id.clone(),
-                        row_count,
+                        row_count: record.rows,
                         file_path,
                         file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
                         min_sequence: new_sequence,
                         max_sequence: new_sequence,
                         digest: None,
-                        recorded_statistics,
+                        recorded_statistics: record.statistics,
+                        partition_values: record.partition_values,
                     }
                 }),
         );

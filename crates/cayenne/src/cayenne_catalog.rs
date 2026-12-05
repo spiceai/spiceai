@@ -2755,6 +2755,16 @@ impl MetadataCatalog for CayenneCatalog {
         let base_path = options.base_path.clone();
 
         validate_create_table_options(&options)?;
+        // This metastore partitions a table into child tables, one per value, and has no
+        // record for a spec whose values each file carries.
+        if options.vortex_config.partition_spec.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "table {table_name} has a partition spec, which only the object-native \
+                     metastore keeps"
+                ),
+            });
+        }
 
         // Check if table already exists first (read-only check).
         //
@@ -4710,6 +4720,7 @@ impl MetadataCatalog for CayenneCatalog {
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                 },
             )
@@ -4784,6 +4795,7 @@ impl MetadataCatalog for CayenneCatalog {
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                 },
             )
@@ -7055,6 +7067,16 @@ fn optional_setting_value(value: Option<&str>) -> String {
     value.map_or_else(|| "none".to_string(), |value| format!("'{value}'"))
 }
 
+/// A partition spec as a setting value: its expressions, or `none`.
+fn partition_spec_setting_value(spec: Option<&[crate::metadata::PartitionSpecField]>) -> String {
+    let expressions = spec
+        .unwrap_or_default()
+        .iter()
+        .map(|field| field.expression.clone())
+        .collect::<Vec<_>>();
+    columns_setting_value(&expressions)
+}
+
 fn compression_strategy_setting_value(strategy: &CompressionStrategy) -> String {
     match strategy {
         CompressionStrategy::Btrblocks => "'btrblocks'".to_string(),
@@ -7167,6 +7189,20 @@ pub(crate) fn identity_setting_changes(
             "`partition_by`",
             optional_setting_value(stored.partition_column.as_deref()),
             optional_setting_value(options.partition_column.as_deref()),
+        ));
+    }
+
+    // Every data file is tagged with its key under the stored spec, and a scan skips
+    // files by those tags: under another spec the tags would skip files holding
+    // matching rows.
+    if !crate::metadata::partition_specs_match(
+        stored.vortex_config.partition_spec.as_deref(),
+        options.vortex_config.partition_spec.as_deref(),
+    ) {
+        changes.push(SettingChange::new(
+            "`partition_by`",
+            partition_spec_setting_value(stored.vortex_config.partition_spec.as_deref()),
+            partition_spec_setting_value(options.vortex_config.partition_spec.as_deref()),
         ));
     }
 
@@ -7579,6 +7615,7 @@ mod tests {
             max_sequence: 4,
             digest: Some("xxh3-128:01".to_string()),
             recorded_statistics: None,
+            partition_values: None,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -7674,6 +7711,7 @@ mod tests {
             max_sequence: 11,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         catalog
             .set_snapshot_sequence(
@@ -7726,6 +7764,7 @@ mod tests {
                 max_sequence: i + 1,
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
                 recorded_statistics: None,
+                partition_values: None,
             })
             .collect();
 
@@ -10975,6 +11014,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -11068,6 +11108,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -11279,6 +11320,7 @@ mod tests {
             max_sequence: seq,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -11469,6 +11511,7 @@ mod tests {
             max_sequence: seq,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -11595,6 +11638,7 @@ mod tests {
             max_sequence: seq,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -13819,6 +13863,7 @@ mod tests {
                 max_sequence: 0,
                 digest: None,
                 recorded_statistics: None,
+                partition_values: None,
             });
         }
         catalog
@@ -14017,6 +14062,7 @@ mod tests {
                     max_sequence: 7,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 }],
             )
             .await

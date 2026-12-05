@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -25,6 +26,10 @@ use datafusion_common::arrow::compute::sort_to_indices;
 use datafusion_common::arrow::compute::take;
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::arrow::datatypes::i256;
+use datafusion_common::arrow::row::OwnedRow;
+use datafusion_common::arrow::row::Row;
+use datafusion_common::arrow::row::RowConverter;
+use datafusion_common::arrow::row::SortField;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common_runtime::{JoinSet, SpawnedTask};
@@ -44,8 +49,10 @@ use datafusion_physical_plan::DisplayFormatType;
 use datafusion_physical_plan::metrics::MetricsSet;
 use datafusion_physical_plan::metrics::Time;
 use datafusion_physical_plan::repartition::BatchPartitioner;
+use futures::FutureExt;
 use futures::SinkExt;
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use object_store::Error as ObjectStoreError;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
@@ -147,6 +154,25 @@ pub(super) enum ShardSpec {
         partitions: usize,
         run_sort_bytes: Option<u64>,
     },
+    /// One file per distinct value of the partition key `exprs`: every file the
+    /// write produces holds rows of exactly one key, and reports that key to the
+    /// observer, so a reader can skip a file from its key alone.
+    ///
+    /// Each key has its own encoder task, so a write that spans several keys
+    /// encodes them concurrently; rows of one key are encoded by one task. At
+    /// most `max_open_files` files are open or finishing at once, which bounds
+    /// the encode and upload buffers a write holds. The rows of a key that
+    /// arrives when they all are are held in memory, up to `max_buffered_bytes`
+    /// and while the write's memory pool grants them; past that the largest held
+    /// key gets a file, closing the least recently written one first. A write
+    /// whose batches interleave more keys than it keeps open so writes each key
+    /// in pieces of about `2 * max_buffered_bytes / keys` held at once, never in a
+    /// file per key per batch, and never mixes keys in a file.
+    Partitioned {
+        exprs: Vec<PhysicalExprRef>,
+        max_open_files: usize,
+        max_buffered_bytes: usize,
+    },
 }
 
 impl ShardSpec {
@@ -154,7 +180,7 @@ impl ShardSpec {
     #[must_use]
     fn partitions(&self) -> usize {
         match self {
-            ShardSpec::Single => 1,
+            ShardSpec::Single | ShardSpec::Partitioned { .. } => 1,
             ShardSpec::RoundRobin(n) => *n,
             ShardSpec::Range { partitions, .. } | ShardSpec::Hash { partitions, .. } => *partitions,
         }
@@ -181,6 +207,9 @@ impl ShardSpec {
             }),
             ShardSpec::Single | ShardSpec::RoundRobin(_) => Ok(ShardRouter::Partitioned(
                 BatchPartitioner::new_round_robin_partitioner(num_shards, timer, 0, 1),
+            )),
+            ShardSpec::Partitioned { .. } => Err(exec_datafusion_err!(
+                "A partitioned Vortex write routes rows by partition key, not by shard"
             )),
         }
     }
@@ -658,7 +687,12 @@ impl DataSink for VortexSink {
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        for (path, summary) in summaries {
+        for WrittenFile {
+            path,
+            summary,
+            partition,
+        } in summaries
+        {
             row_count = row_count.checked_add(summary.row_count()).ok_or_else(|| {
                 exec_datafusion_err!(
                     "Row count overflow while aggregating sink summaries (current={}, file={})",
@@ -672,7 +706,12 @@ impl DataSink for VortexSink {
             // listings carrying real store mtimes miss and read the footer as
             // before.
             if let Some(observer) = self.write_observer.as_ref() {
-                observer.file_written(&path, summary.size(), summary.footer());
+                observer.file_written(
+                    &path,
+                    summary.size(),
+                    summary.footer(),
+                    partition.as_deref(),
+                );
             }
             cache_footer(
                 &file_metadata_cache,
@@ -685,6 +724,16 @@ impl DataSink for VortexSink {
 
         Ok(row_count)
     }
+}
+
+/// A file a write produced.
+struct WrittenFile {
+    path: Path,
+    summary: WriteSummary,
+    /// The partition key every row of the file has, in the order of the
+    /// [`ShardSpec::Partitioned`] expressions; `None` for a write that is not
+    /// split by partition.
+    partition: Option<Arc<[ScalarValue]>>,
 }
 
 /// Write batches from a single input stream to one or more output files,
@@ -705,11 +754,45 @@ async fn write_record_batch_stream_to_files(
     dtype: DType,
     mut data: SendableRecordBatchStream,
     output_options: &WriteOutputOptions<'_>,
-) -> DFResult<Vec<(Path, WriteSummary)>> {
+) -> DFResult<Vec<WrittenFile>> {
     let write_observer = output_options.write_observer.map(Arc::clone);
     let target = output_options.target_file_size.map(|t| t.max(1));
     let single_file_output = !output_options.base_output_path.is_collection()
         && output_options.base_output_path.file_extension().is_some();
+
+    if let ShardSpec::Partitioned {
+        exprs,
+        max_open_files,
+        max_buffered_bytes,
+    } = output_options.shard_spec
+    {
+        // One file per key needs a directory to name the files in, and a
+        // Hive-partitioned write already splits rows into directories by value.
+        if single_file_output || !output_options.partition_column_names.is_empty() {
+            return Err(exec_datafusion_err!(
+                "A Vortex write split by partition key writes a directory of files, so it cannot write to the single file '{}' or to Hive partition directories",
+                output_options.base_output_path
+            ));
+        }
+        return write_partitioned_files(
+            PartitionedWrite {
+                writer,
+                object_store,
+                dtype,
+                exprs,
+                max_open_files: (*max_open_files).max(1),
+                max_buffered_bytes: *max_buffered_bytes,
+                memory_pool: output_options.memory_pool,
+                target,
+                base_output_path: output_options.base_output_path,
+                extension: output_options.extension,
+                write_id: output_options.write_id,
+                write_observer,
+            },
+            data,
+        )
+        .await;
+    }
 
     // Single-file output (an exact target path) and Hive-partitioned writes
     // stay on one writer to preserve their path / sub-directory contracts.
@@ -897,11 +980,21 @@ async fn write_record_batch_stream_to_files(
     // Precedence: a real upstream/transform error from the demux, then any
     // shard writer's own error, then a defensive fallback if a shard closed its
     // receiver early yet somehow reported success.
-    let mut results: Vec<(Path, WriteSummary)> = Vec::new();
+    let mut results: Vec<WrittenFile> = Vec::new();
     let mut first_err = demux_result.err();
     for handle in handles {
         match handle.await {
-            Ok(Ok(shard_results)) => results.extend(shard_results),
+            Ok(Ok(shard_results)) => {
+                results.extend(
+                    shard_results
+                        .into_iter()
+                        .map(|(path, summary)| WrittenFile {
+                            path,
+                            summary,
+                            partition: None,
+                        }),
+                );
+            }
             Ok(Err(err)) => {
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -933,6 +1026,561 @@ async fn write_record_batch_stream_to_files(
     }
 
     Ok(results)
+}
+
+/// What a write split by partition key ([`ShardSpec::Partitioned`]) writes with.
+struct PartitionedWrite<'a> {
+    writer: FileWriterConfig,
+    object_store: Arc<dyn ObjectStore>,
+    dtype: DType,
+    exprs: &'a [PhysicalExprRef],
+    max_open_files: usize,
+    /// Most bytes of rows held for keys with no open file.
+    max_buffered_bytes: usize,
+    /// The pool the held rows are reserved from.
+    memory_pool: &'a Arc<dyn MemoryPool>,
+    target: Option<u64>,
+    base_output_path: &'a ListingTableUrl,
+    extension: &'a str,
+    write_id: &'a str,
+    write_observer: Option<Arc<dyn VortexWriteObserver>>,
+}
+
+/// The open file of one partition key.
+struct PartitionFile {
+    key: Arc<[ScalarValue]>,
+    writer: ActiveFileWriter,
+    /// Rows already appended, which is the file-local position of the next row.
+    rows: u64,
+    uncompressed_bytes: u64,
+    /// When a batch was last appended, on the write's own clock.
+    last_written: u64,
+}
+
+/// A partition file whose input is closed, once its encoder has finished.
+struct FinishedPartitionFile {
+    path: Path,
+    key: Arc<[ScalarValue]>,
+    uncompressed_bytes: u64,
+    summary: DFResult<WriteSummary>,
+}
+
+/// Close `file`'s input and wait for its encoder to write the footer.
+async fn finish_partition_file(file: PartitionFile) -> FinishedPartitionFile {
+    let path = file.writer.path.clone();
+    FinishedPartitionFile {
+        path,
+        key: file.key,
+        uncompressed_bytes: file.uncompressed_bytes,
+        summary: finish_file_writer(file.writer).await,
+    }
+}
+
+/// The rows of one partition key in a batch.
+struct PartitionSlice {
+    key: OwnedRow,
+    /// Row of the batch the key's values are read from.
+    first_row: usize,
+    batch: RecordBatch,
+}
+
+/// Split `batch` by the value of the partition key `arrays` (one per key
+/// expression, evaluated over `batch`), keeping each key's rows in arrival order.
+///
+/// Rows are compared in the row format, so the grouping is exact for every type
+/// the format encodes, NULL included (NULL is one key). A batch of one key is
+/// returned whole, without a copy, which is the steady state for input already
+/// clustered by time.
+fn split_by_partition(
+    batch: &RecordBatch,
+    arrays: &[ArrowArrayRef],
+    converter: &RowConverter,
+) -> DFResult<Vec<PartitionSlice>> {
+    let num_rows = batch.num_rows();
+    if num_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = converter.convert_columns(arrays)?;
+    let mut groups: HashMap<Row<'_>, usize> = HashMap::new();
+    let mut indices: Vec<Vec<u32>> = Vec::new();
+    let mut previous: Option<(Row<'_>, usize)> = None;
+    for index in 0..num_rows {
+        let row = rows.row(index);
+        let group = match previous {
+            // Consecutive rows usually share a key; skip the hash then.
+            Some((last, group)) if last == row => group,
+            _ => *groups.entry(row).or_insert_with(|| {
+                indices.push(Vec::new());
+                indices.len() - 1
+            }),
+        };
+        previous = Some((row, group));
+        let position = u32::try_from(index).map_err(|_| {
+            exec_datafusion_err!(
+                "A Vortex write split by partition key cannot address a batch of {num_rows} rows"
+            )
+        })?;
+        indices[group].push(position);
+    }
+
+    if indices.len() == 1 {
+        return Ok(vec![PartitionSlice {
+            key: rows.row(0).owned(),
+            first_row: 0,
+            batch: batch.clone(),
+        }]);
+    }
+    indices
+        .into_iter()
+        .map(|group| {
+            let first_row = group.first().copied().map_or(0, |row| row as usize);
+            let take_indices = UInt32Array::from(group);
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| take(column.as_ref(), &take_indices, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(PartitionSlice {
+                key: rows.row(first_row).owned(),
+                first_row,
+                batch: RecordBatch::try_new(batch.schema(), columns).map_err(|e| {
+                    exec_datafusion_err!(
+                        "A Vortex write split by partition key failed to build the rows of one key: {e}"
+                    )
+                })?,
+            })
+        })
+        .collect()
+}
+
+/// Write `data` as files that each hold one partition key ([`ShardSpec::Partitioned`]).
+///
+/// Every key has at most one open file, and a file rolls at the target size,
+/// like a shard's. At most `max_open_files` files are open or finishing at
+/// once. A key that arrives when they all are is held in memory rather than
+/// given a file at once: up to `max_buffered_bytes`, and only while the
+/// write's memory pool grants it. Past either bound the largest held key gets a
+/// file, closing the least recently written open file first, and its rows go
+/// to that file. So a write whose every batch holds more keys than it keeps
+/// open still writes each key in large pieces, instead of a file per key per
+/// batch. A closed file finishes in the background and counts against
+/// `max_open_files` until it has.
+///
+/// Files are named `{write_id}_{index:05}.{extension}` with one index across the
+/// write, so the names never collide whatever the keys are. On any error every
+/// file the write started is deleted before the error is returned.
+async fn write_partitioned_files(
+    write: PartitionedWrite<'_>,
+    mut data: SendableRecordBatchStream,
+) -> DFResult<Vec<WrittenFile>> {
+    let schema = data.schema();
+    let fields = write
+        .exprs
+        .iter()
+        .map(|expr| Ok(SortField::new(expr.data_type(&schema)?)))
+        .collect::<DFResult<Vec<_>>>()?;
+    if fields.is_empty() {
+        return Err(exec_datafusion_err!(
+            "A Vortex write split by partition key needs at least one key expression"
+        ));
+    }
+    let converter = RowConverter::new(fields)?;
+    let mut files = PartitionFiles::new(&write);
+
+    let outcome: DFResult<()> = async {
+        while let Some(batch) = data.next().await.transpose()? {
+            // Collect files that finished meanwhile, so their errors surface
+            // early and their slots free up without waiting.
+            files.collect_finished()?;
+            let num_rows = batch.num_rows();
+            if num_rows == 0 {
+                continue;
+            }
+            let arrays = write
+                .exprs
+                .iter()
+                .map(|expr| expr.evaluate(&batch)?.into_array(num_rows))
+                .collect::<DFResult<Vec<_>>>()?;
+            for slice in split_by_partition(&batch, &arrays, &converter)? {
+                files.write(slice, &arrays).await?;
+            }
+        }
+        files.finish().await
+    }
+    .await;
+
+    if let Err(err) = outcome {
+        files.abort().await;
+        return Err(err);
+    }
+    Ok(files.results)
+}
+
+/// The rows of one partition key a write holds because no file is open for it,
+/// in arrival order.
+struct HeldKey {
+    key: Arc<[ScalarValue]>,
+    batches: Vec<RecordBatch>,
+    /// Memory the batches and the key hold: its values and its row encoding,
+    /// which for a wide key (a long string) can outweigh its rows.
+    bytes: usize,
+    /// When the key was first held, on the write's own clock.
+    since: u64,
+}
+
+/// The state of a write split by partition key: its open and finishing files,
+/// the rows it holds for keys with no open file, and the files it wrote.
+struct PartitionFiles<'w, 'a> {
+    write: &'w PartitionedWrite<'a>,
+    open: HashMap<OwnedRow, PartitionFile>,
+    finishing: FuturesUnordered<futures::future::BoxFuture<'static, FinishedPartitionFile>>,
+    held: HashMap<OwnedRow, HeldKey>,
+    held_bytes: usize,
+    /// The held rows' share of the write's memory pool.
+    reservation: MemoryReservation,
+    aborts: Vec<tokio::task::AbortHandle>,
+    started: Vec<Path>,
+    results: Vec<WrittenFile>,
+    compression_estimate: CompressionEstimate,
+    file_index: usize,
+    clock: u64,
+}
+
+impl<'w, 'a> PartitionFiles<'w, 'a> {
+    fn new(write: &'w PartitionedWrite<'a>) -> Self {
+        Self {
+            write,
+            open: HashMap::new(),
+            finishing: FuturesUnordered::new(),
+            held: HashMap::new(),
+            held_bytes: 0,
+            reservation: MemoryConsumer::new("VortexPartitionedWrite")
+                .with_can_spill(true)
+                .register(write.memory_pool),
+            aborts: Vec::new(),
+            started: Vec::new(),
+            results: Vec::new(),
+            compression_estimate: CompressionEstimate::identity(),
+            file_index: 0,
+            clock: 0,
+        }
+    }
+
+    /// Record the files that have finished, without waiting for any.
+    fn collect_finished(&mut self) -> DFResult<()> {
+        while let Some(Some(done)) = self.finishing.next().now_or_never() {
+            record_finished_partition_file(
+                done,
+                &mut self.results,
+                &mut self.compression_estimate,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether a file can open without closing another.
+    fn has_free_slot(&self) -> bool {
+        self.open.len() + self.finishing.len() < self.write.max_open_files
+    }
+
+    /// Write the rows of one key in a batch: to the key's open file, or to a new
+    /// one when a slot is free, else held until [`Self::relieve`] or
+    /// [`Self::finish`] gives the key a file.
+    async fn write(&mut self, slice: PartitionSlice, arrays: &[ArrowArrayRef]) -> DFResult<()> {
+        self.clock += 1;
+        if self.open.contains_key(&slice.key) {
+            return self.append(&slice.key, slice.batch).await;
+        }
+        if self.has_free_slot() {
+            // A held key's earlier rows go first, so its rows keep their order.
+            let key = match self.held.remove(&slice.key) {
+                Some(held) => {
+                    let key = Arc::clone(&held.key);
+                    self.send_held(&slice.key, held).await?;
+                    key
+                }
+                None => key_values(arrays, slice.first_row)?,
+            };
+            return self.send(&slice.key, &key, slice.batch).await;
+        }
+        let mut bytes = slice.batch.get_array_memory_size();
+        let since = self.clock;
+        let held = match self.held.entry(slice.key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let key = key_values(arrays, slice.first_row)?;
+                bytes = bytes.saturating_add(held_key_bytes(entry.key(), &key));
+                entry.insert(HeldKey {
+                    key,
+                    batches: Vec::new(),
+                    bytes: 0,
+                    since,
+                })
+            }
+        };
+        held.batches.push(slice.batch);
+        held.bytes = held.bytes.saturating_add(bytes);
+        self.held_bytes = self.held_bytes.saturating_add(bytes);
+        self.relieve().await
+    }
+
+    /// Give the largest held keys files until the held rows are within
+    /// `max_buffered_bytes` and the memory pool grants them.
+    async fn relieve(&mut self) -> DFResult<()> {
+        loop {
+            if self.held_bytes <= self.write.max_buffered_bytes
+                && self.reservation.try_resize(self.held_bytes).is_ok()
+            {
+                return Ok(());
+            }
+            let Some(row) = self
+                .held
+                .iter()
+                .max_by_key(|(_, held)| (held.bytes, std::cmp::Reverse(held.since)))
+                .map(|(row, _)| row.clone())
+            else {
+                // Nothing is held, so nothing is reserved either.
+                self.reservation.free();
+                return Ok(());
+            };
+            self.flush_held(&row).await?;
+        }
+    }
+
+    /// Stop counting `bytes` of held rows, and give their share of the memory
+    /// pool back.
+    fn release(&mut self, bytes: usize) {
+        self.held_bytes = self.held_bytes.saturating_sub(bytes);
+        let over = self.reservation.size().saturating_sub(self.held_bytes);
+        self.reservation.shrink(over);
+    }
+
+    /// Write every row held for `row` to a file of its key.
+    async fn flush_held(&mut self, row: &OwnedRow) -> DFResult<()> {
+        let Some(held) = self.held.remove(row) else {
+            return Ok(());
+        };
+        self.send_held(row, held).await
+    }
+
+    /// Write `held`'s rows to a file of its key, in order. Each batch stays
+    /// counted, and reserved, until its file has it: opening that file can wait
+    /// for another to finish uploading, and the rows are still in memory then.
+    async fn send_held(&mut self, row: &OwnedRow, held: HeldKey) -> DFResult<()> {
+        let HeldKey {
+            key,
+            batches,
+            mut bytes,
+            ..
+        } = held;
+        for batch in batches {
+            let batch_bytes = batch.get_array_memory_size();
+            self.send(row, &key, batch).await?;
+            self.release(batch_bytes);
+            bytes = bytes.saturating_sub(batch_bytes);
+        }
+        // What is left is the key's own share.
+        self.release(bytes);
+        Ok(())
+    }
+
+    /// Append `batch` to `row`'s file, opening one when none is open: closing
+    /// the least recently written file first when every slot is taken.
+    async fn send(
+        &mut self,
+        row: &OwnedRow,
+        key: &Arc<[ScalarValue]>,
+        batch: RecordBatch,
+    ) -> DFResult<()> {
+        if !self.open.contains_key(row) {
+            self.make_room().await?;
+            self.open_file(row.clone(), Arc::clone(key));
+        }
+        self.append(row, batch).await
+    }
+
+    /// Wait until a file can open, closing the least recently written open file
+    /// when none is finishing.
+    async fn make_room(&mut self) -> DFResult<()> {
+        while !self.has_free_slot() {
+            if self.finishing.is_empty() {
+                let Some(oldest) = self
+                    .open
+                    .iter()
+                    .min_by_key(|(_, file)| file.last_written)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                if let Some(file) = self.open.remove(&oldest) {
+                    self.finishing.push(finish_partition_file(file).boxed());
+                }
+            }
+            if let Some(done) = self.finishing.next().await {
+                record_finished_partition_file(
+                    done,
+                    &mut self.results,
+                    &mut self.compression_estimate,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_file(&mut self, row: OwnedRow, key: Arc<[ScalarValue]>) {
+        let path = output_file_path(
+            self.write.base_output_path,
+            self.file_index,
+            self.write.extension,
+            false,
+            self.write.write_id,
+            0,
+            1,
+        );
+        self.file_index += 1;
+        self.started.push(path.clone());
+        let writer = start_file_writer(
+            &self.write.writer,
+            Arc::clone(&self.write.object_store),
+            path,
+            self.write.dtype.clone(),
+        );
+        self.aborts.push(writer.task.abort_handle());
+        self.open.insert(
+            row,
+            PartitionFile {
+                key,
+                writer,
+                rows: 0,
+                uncompressed_bytes: 0,
+                last_written: self.clock,
+            },
+        );
+    }
+
+    /// Append `batch` to `row`'s open file, and close the file once it reaches
+    /// the target size.
+    async fn append(&mut self, row: &OwnedRow, batch: RecordBatch) -> DFResult<()> {
+        let clock = self.clock;
+        let file = self
+            .open
+            .get_mut(row)
+            .ok_or_else(|| exec_datafusion_err!("Missing the open file of a partition key"))?;
+        file.last_written = clock;
+        let batch_bytes = batch_uncompressed_bytes(&batch)?;
+        let batch_rows = batch.num_rows() as u64;
+        // Report placement before the append, as a shard writer does.
+        if let Some(observer) = self.write.write_observer.as_ref() {
+            observer.batch_written(&file.writer.path, file.rows, &batch);
+        }
+        file.rows = file
+            .rows
+            .checked_add(batch_rows)
+            .ok_or_else(|| exec_datafusion_err!("Row counter overflow for a partition file"))?;
+        file.uncompressed_bytes = file
+            .uncompressed_bytes
+            .checked_add(batch_bytes)
+            .ok_or_else(|| {
+                exec_datafusion_err!("Uncompressed byte counter overflow for a partition file")
+            })?;
+        if file.writer.sender.send(batch).await.is_err() {
+            let failed = self
+                .open
+                .remove(row)
+                .ok_or_else(|| exec_datafusion_err!("Missing the open file of a partition key"))?;
+            return Err(failed_send_error(failed.writer).await);
+        }
+        if let Some(target) = self.write.target
+            && self
+                .compression_estimate
+                .estimate_compressed_size(file.uncompressed_bytes)?
+                >= target
+            && let Some(file) = self.open.remove(row)
+        {
+            self.finishing.push(finish_partition_file(file).boxed());
+        }
+        Ok(())
+    }
+
+    /// Write every held key, in the order the keys were first held, then close
+    /// every file and wait for each to finish.
+    async fn finish(&mut self) -> DFResult<()> {
+        let mut held: Vec<(u64, OwnedRow)> = self
+            .held
+            .iter()
+            .map(|(row, held)| (held.since, row.clone()))
+            .collect();
+        held.sort_unstable_by_key(|(since, _)| *since);
+        for (_, row) in held {
+            self.flush_held(&row).await?;
+        }
+        for (_, file) in self.open.drain() {
+            self.finishing.push(finish_partition_file(file).boxed());
+        }
+        while let Some(done) = self.finishing.next().await {
+            record_finished_partition_file(
+                done,
+                &mut self.results,
+                &mut self.compression_estimate,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Stop every encoder and delete every file the write started.
+    async fn abort(&mut self) {
+        for abort in &self.aborts {
+            abort.abort();
+        }
+        // Aborted encoders resolve at once; wait so none writes after the delete.
+        while self.finishing.next().await.is_some() {}
+        self.held.clear();
+        self.reservation.free();
+        cleanup_failed_write(
+            Arc::clone(&self.write.object_store),
+            self.open.drain().map(|(_, file)| file.writer).collect(),
+            std::mem::take(&mut self.started),
+        )
+        .await;
+    }
+}
+
+/// Memory a held key's identity takes besides its rows: its row encoding and
+/// its values.
+fn held_key_bytes(row: &OwnedRow, key: &[ScalarValue]) -> usize {
+    key.iter()
+        .map(ScalarValue::size)
+        .fold(row.row().as_ref().len(), usize::saturating_add)
+}
+
+/// The key values of the row `row` of a batch whose key expressions evaluated
+/// to `arrays`.
+fn key_values(arrays: &[ArrowArrayRef], row: usize) -> DFResult<Arc<[ScalarValue]>> {
+    Ok(Arc::from(
+        arrays
+            .iter()
+            .map(|array| ScalarValue::try_from_array(array, row))
+            .collect::<DFResult<Vec<_>>>()?,
+    ))
+}
+
+/// Record a finished partition file, and learn the compression ratio from it.
+fn record_finished_partition_file(
+    done: FinishedPartitionFile,
+    results: &mut Vec<WrittenFile>,
+    compression_estimate: &mut CompressionEstimate,
+) -> DFResult<()> {
+    let summary = done.summary?;
+    if done.uncompressed_bytes > 0 {
+        *compression_estimate =
+            CompressionEstimate::from_file_sizes(summary.size(), done.uncompressed_bytes)?;
+    }
+    results.push(WrittenFile {
+        path: done.path,
+        summary,
+        partition: Some(done.key),
+    });
+    Ok(())
 }
 
 /// Rows per batch a sorted run is written in: `DataFusion`'s default batch size,
@@ -1542,15 +2190,21 @@ async fn send_batch_to_active_writer(
     let writer = active_writer
         .take()
         .ok_or_else(|| exec_datafusion_err!("Missing active file writer after failed send"))?;
+    Err(failed_send_error(writer).await)
+}
+
+/// The error behind a failed send to `writer`: its task already dropped the
+/// receiver, so joining it yields the real error (e.g. a disk-full write).
+async fn failed_send_error(writer: ActiveFileWriter) -> datafusion_common::DataFusionError {
     let path = writer.path.clone();
-    Err(match finish_file_writer(writer).await {
+    match finish_file_writer(writer).await {
         Ok(_) => {
             exec_datafusion_err!(
                 "Vortex writer task for '{path}' exited before consuming all input"
             )
         }
         Err(real) => real,
-    })
+    }
 }
 
 async fn finish_file_writer(mut writer: ActiveFileWriter) -> DFResult<WriteSummary> {
@@ -3321,6 +3975,12 @@ mod tests {
             },
         )
         .await
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|file| (file.path, file.summary))
+                .collect()
+        })
     }
 
     /// An [`object_store::ObjectStore`] that delegates to `inner` but fails
@@ -4983,6 +5643,1111 @@ mod tests {
             listed.is_empty(),
             "no objects should be written for empty input, found {}",
             listed.len()
+        );
+        Ok(())
+    }
+
+    /// Records every placement and closed file a write reports.
+    #[derive(Debug, Default)]
+    struct RecordingObserver {
+        batches: parking_lot::Mutex<Vec<(String, u64, usize)>>,
+        files: parking_lot::Mutex<Vec<RecordedFile>>,
+    }
+
+    /// A closed file as a write reported it: its path, rows and partition key.
+    type RecordedFile = (String, u64, Option<Vec<ScalarValue>>);
+
+    impl super::VortexWriteObserver for RecordingObserver {
+        fn batch_written(&self, file_path: &Path, first_row_position: u64, batch: &RecordBatch) {
+            self.batches
+                .lock()
+                .push((file_path.to_string(), first_row_position, batch.num_rows()));
+        }
+
+        fn file_written(
+            &self,
+            file_path: &Path,
+            _size: u64,
+            footer: &vortex::file::Footer,
+            partition: Option<&[ScalarValue]>,
+        ) {
+            self.files.lock().push((
+                file_path.to_string(),
+                footer.row_count(),
+                partition.map(<[ScalarValue]>::to_vec),
+            ));
+        }
+    }
+
+    async fn run_partitioned_write(
+        store: Arc<dyn object_store::ObjectStore>,
+        data: SendableRecordBatchStream,
+        target_file_size: Option<u64>,
+        exprs: Vec<PhysicalExprRef>,
+        max_open_files: usize,
+        observer: Option<Arc<dyn super::VortexWriteObserver>>,
+    ) -> datafusion_common::Result<Vec<super::WrittenFile>> {
+        run_partitioned_write_holding(
+            store,
+            data,
+            target_file_size,
+            exprs,
+            max_open_files,
+            PARTITION_HOLD_BYTES,
+            observer,
+        )
+        .await
+    }
+
+    /// What the partitioned-write tests hold for keys with no open file, unless
+    /// a test says otherwise: more than any of their writes.
+    const PARTITION_HOLD_BYTES: usize = 64 * 1024 * 1024;
+
+    async fn run_partitioned_write_holding(
+        store: Arc<dyn object_store::ObjectStore>,
+        data: SendableRecordBatchStream,
+        target_file_size: Option<u64>,
+        exprs: Vec<PhysicalExprRef>,
+        max_open_files: usize,
+        max_buffered_bytes: usize,
+        observer: Option<Arc<dyn super::VortexWriteObserver>>,
+    ) -> datafusion_common::Result<Vec<super::WrittenFile>> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        run_partitioned_write_in(
+            &pool,
+            store,
+            data,
+            target_file_size,
+            exprs,
+            max_open_files,
+            max_buffered_bytes,
+            observer,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors the write's options"
+    )]
+    async fn run_partitioned_write_in(
+        pool: &Arc<dyn MemoryPool>,
+        store: Arc<dyn object_store::ObjectStore>,
+        data: SendableRecordBatchStream,
+        target_file_size: Option<u64>,
+        exprs: Vec<PhysicalExprRef>,
+        max_open_files: usize,
+        max_buffered_bytes: usize,
+        observer: Option<Arc<dyn super::VortexWriteObserver>>,
+    ) -> datafusion_common::Result<Vec<super::WrittenFile>> {
+        let session = VortexSession::default();
+        let dtype = super::writer_dtype(&session, &data.schema())?;
+        let base = ListingTableUrl::parse("file:///table/")
+            .expect("file:///table/ should parse as a listing url");
+        write_record_batch_stream_to_files(
+            super::FileWriterConfig {
+                session,
+                strategy: None,
+                upload: FileUpload::Multipart,
+            },
+            store,
+            dtype,
+            data,
+            &WriteOutputOptions {
+                base_output_path: &base,
+                target_file_size,
+                extension: "vortex",
+                write_id: SHARD_WRITE_ID,
+                partition_column_names: &[],
+                keep_partition_by_columns: false,
+                shard_spec: &ShardSpec::Partitioned {
+                    exprs,
+                    max_open_files,
+                    max_buffered_bytes,
+                },
+                memory_pool: pool,
+                write_observer: observer.as_ref(),
+            },
+        )
+        .await
+    }
+
+    fn tenant_hour_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("payload", DataType::Int64, false),
+        ]))
+    }
+
+    /// `tenant` and `ts / 3600`, the shape of a time-and-tenant partition key.
+    fn tenant_hour_exprs(schema: &SchemaRef) -> Vec<PhysicalExprRef> {
+        use datafusion_physical_expr::expressions::BinaryExpr;
+        use datafusion_physical_expr::expressions::Literal;
+        let tenant: PhysicalExprRef = Arc::new(Column::new(
+            "tenant",
+            schema.index_of("tenant").expect("tenant column"),
+        ));
+        let hour: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("ts", schema.index_of("ts").expect("ts column"))),
+            datafusion_expr::Operator::Divide,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(3600)))),
+        ));
+        vec![tenant, hour]
+    }
+
+    /// Rows whose tenant cycles through `t0`..`t3` and NULL and whose time
+    /// crosses hours, seeded so a failure reproduces.
+    fn tenant_hour_batches(
+        schema: &SchemaRef,
+        seed: i64,
+        batches: usize,
+        rows: usize,
+    ) -> Vec<RecordBatch> {
+        let mut state = seed;
+        (0..batches)
+            .map(|b| {
+                let mut tenants = Vec::with_capacity(rows);
+                let mut times = Vec::with_capacity(rows);
+                let mut payloads = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let pick = (state >> 33).rem_euclid(5);
+                    tenants.push((pick < 4).then(|| format!("t{pick}")));
+                    times.push(((state >> 17).rem_euclid(3 * 3600)) + 7200);
+                    payloads.push(i64::try_from(b * rows + r).expect("row id fits i64"));
+                }
+                RecordBatch::try_new(
+                    Arc::clone(schema),
+                    vec![
+                        Arc::new(datafusion::arrow::array::StringArray::from(tenants)),
+                        Arc::new(Int64Array::from(times)),
+                        Arc::new(Int64Array::from(payloads)),
+                    ],
+                )
+                .expect("tenant/hour batch")
+            })
+            .collect()
+    }
+
+    /// The `(tenant, hour, payload)` rows of the file at `path`, read back
+    /// through a Vortex scan.
+    async fn partitioned_file_rows(
+        ctx: &TestSessionContext,
+        path: &Path,
+    ) -> anyhow::Result<Vec<(Option<String>, i64, i64)>> {
+        let batches = ctx
+            .session
+            .sql(&format!("SELECT tenant, ts / 3600, payload FROM '/{path}'"))
+            .await?
+            .collect()
+            .await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let tenant = datafusion::arrow::compute::cast(batch.column(0), &DataType::Utf8)?;
+            let tenant = tenant
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .expect("tenant column should be Utf8");
+            let hour = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("hour column should be Int64");
+            let payload = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("payload column should be Int64");
+            for i in 0..batch.num_rows() {
+                rows.push((
+                    datafusion::arrow::array::Array::is_valid(tenant, i)
+                        .then(|| tenant.value(i).to_string()),
+                    hour.value(i),
+                    payload.value(i),
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn reported_key(partition: Option<&Arc<[ScalarValue]>>) -> (Option<String>, i64) {
+        let key = partition.expect("a partitioned write reports each file's key");
+        assert_eq!(key.len(), 2, "one value per key expression");
+        let tenant = match &key[0] {
+            ScalarValue::Utf8(value) => value.clone(),
+            other => panic!("tenant key should be Utf8, got {other:?}"),
+        };
+        let hour = match &key[1] {
+            ScalarValue::Int64(Some(hour)) => *hour,
+            other => panic!("hour key should be a non-NULL Int64, got {other:?}"),
+        };
+        (tenant, hour)
+    }
+
+    /// Every file holds rows of exactly the key it reports, NULL tenants
+    /// included, and the files together hold every row once.
+    #[tokio::test]
+    async fn a_partitioned_write_puts_each_key_in_its_own_files() -> anyhow::Result<()> {
+        const SEED: i64 = 0x5EED_0001;
+        println!("seed {SEED:#x}");
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let batches = tenant_hour_batches(&schema, SEED, 6, 2048);
+        let observer = Arc::new(RecordingObserver::default());
+        let files = run_partitioned_write(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            tenant_hour_exprs(&schema),
+            64,
+            Some(Arc::clone(&observer) as Arc<dyn super::VortexWriteObserver>),
+        )
+        .await?;
+
+        // 5 tenants (one NULL) x 3 hours, and nothing forces a roll.
+        assert_eq!(files.len(), 15, "one file per key");
+        let mut seen_keys = HashSet::new();
+        let mut payloads = Vec::new();
+        for file in &files {
+            let key = reported_key(file.partition.as_ref());
+            assert!(
+                seen_keys.insert(key.clone()),
+                "key {key:?} written to two files"
+            );
+            let rows = partitioned_file_rows(&ctx, &file.path).await?;
+            assert_eq!(rows.len() as u64, file.summary.row_count());
+            assert!(!rows.is_empty(), "a file holds at least one row");
+            for (tenant, hour, payload) in rows {
+                assert_eq!(
+                    (tenant, hour),
+                    key,
+                    "file {} holds a row of another key",
+                    file.path
+                );
+                payloads.push(payload);
+            }
+        }
+        payloads.sort_unstable();
+        assert_eq!(
+            payloads,
+            (0..6 * 2048).collect::<Vec<i64>>(),
+            "every row exactly once"
+        );
+        assert!(
+            seen_keys.iter().any(|(tenant, _)| tenant.is_none()),
+            "NULL tenant is a key"
+        );
+        Ok(())
+    }
+
+    /// More interleaved keys than open files, with no rows held: each file
+    /// still holds one key, and a key closed to make room starts a new file.
+    #[tokio::test]
+    async fn a_partitioned_write_over_its_open_file_bound_writes_more_files_never_mixed_ones()
+    -> anyhow::Result<()> {
+        const SEED: i64 = 0x5EED_0002;
+        println!("seed {SEED:#x}");
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let batches = tenant_hour_batches(&schema, SEED, 4, 512);
+        let files = run_partitioned_write_holding(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            tenant_hour_exprs(&schema),
+            1,
+            0,
+            None,
+        )
+        .await?;
+
+        assert!(
+            files.len() > 15,
+            "closing keys to stay under one open file, holding no rows, must split them, got {} files",
+            files.len()
+        );
+        let mut payloads = Vec::new();
+        let mut names = HashSet::new();
+        for file in &files {
+            assert!(
+                names.insert(file.path.to_string()),
+                "file name {} reused",
+                file.path
+            );
+            let key = reported_key(file.partition.as_ref());
+            for (tenant, hour, payload) in partitioned_file_rows(&ctx, &file.path).await? {
+                assert_eq!(
+                    (tenant, hour),
+                    key,
+                    "file {} holds a row of another key",
+                    file.path
+                );
+                payloads.push(payload);
+            }
+        }
+        payloads.sort_unstable();
+        assert_eq!(
+            payloads,
+            (0..4 * 512).collect::<Vec<i64>>(),
+            "every row exactly once"
+        );
+        Ok(())
+    }
+
+    /// `k` and `v` batches where every batch holds every one of `keys` keys,
+    /// row `r` of batch `b` having key `r % keys` and value `b * rows + r`: the
+    /// shape of time-ordered rows from many tenants at once.
+    fn interleaved_key_batches(
+        schema: &SchemaRef,
+        keys: i64,
+        batches: usize,
+        rows: usize,
+    ) -> Vec<RecordBatch> {
+        key_batches(schema, batches, rows, &|_, r| r_key(r, keys))
+    }
+
+    /// Key `r % keys` of row `r`.
+    fn r_key(r: usize, keys: i64) -> i64 {
+        i64::try_from(r).expect("row fits i64").rem_euclid(keys)
+    }
+
+    /// `k` and `v` batches where row `r` of batch `b` has key `key_of(b, r)` and
+    /// value `b * rows + r`.
+    fn key_batches(
+        schema: &SchemaRef,
+        batches: usize,
+        rows: usize,
+        key_of: &dyn Fn(usize, usize) -> i64,
+    ) -> Vec<RecordBatch> {
+        (0..batches)
+            .map(|b| {
+                let keys_column: Vec<i64> = (0..rows).map(|r| key_of(b, r)).collect();
+                let values: Vec<i64> = (0..rows)
+                    .map(|r| i64::try_from(b * rows + r).expect("value fits i64"))
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(schema),
+                    vec![
+                        Arc::new(Int64Array::from(keys_column)),
+                        Arc::new(Int64Array::from(values)),
+                    ],
+                )
+                .expect("interleaved batch")
+            })
+            .collect()
+    }
+
+    /// Check that every file of an [`interleaved_key_batches`] write holds rows of
+    /// one key, and that each key's files, in the order the write named them,
+    /// hold exactly its rows in arrival order. Returns each file's key.
+    async fn assert_interleaved_key_files(
+        ctx: &TestSessionContext,
+        files: &[super::WrittenFile],
+        keys: i64,
+        batches: usize,
+        rows: usize,
+    ) -> anyhow::Result<Vec<i64>> {
+        assert_key_files(ctx, files, keys, batches, rows, &|_, r| r_key(r, keys)).await
+    }
+
+    /// [`assert_interleaved_key_files`] for a write of [`key_batches`] keyed by
+    /// `key_of`.
+    async fn assert_key_files(
+        ctx: &TestSessionContext,
+        files: &[super::WrittenFile],
+        keys: i64,
+        batches: usize,
+        rows: usize,
+        key_of: &dyn Fn(usize, usize) -> i64,
+    ) -> anyhow::Result<Vec<i64>> {
+        let mut by_name: Vec<&super::WrittenFile> = files.iter().collect();
+        by_name.sort_by(|a, b| a.path.as_ref().cmp(b.path.as_ref()));
+        let mut file_keys = Vec::new();
+        let mut values_by_key: HashMap<i64, Vec<i64>> = HashMap::new();
+        for file in by_name {
+            let key = file
+                .partition
+                .as_ref()
+                .expect("a partitioned write reports each file's key");
+            let ScalarValue::Int64(Some(key)) = key[0] else {
+                panic!("k key should be a non-NULL Int64, got {key:?}");
+            };
+            file_keys.push(key);
+            let read = ctx
+                .session
+                .sql(&format!("SELECT k, v FROM '/{}'", file.path))
+                .await?
+                .collect()
+                .await?;
+            let values = values_by_key.entry(key).or_default();
+            for batch in &read {
+                let ks = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("k is Int64");
+                let vs = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("v is Int64");
+                for i in 0..batch.num_rows() {
+                    assert_eq!(
+                        ks.value(i),
+                        key,
+                        "file {} holds a row of another key",
+                        file.path
+                    );
+                    values.push(vs.value(i));
+                }
+            }
+        }
+        for key in 0..keys {
+            // Key `key` is every row with that key, of every batch in turn.
+            let expected: Vec<i64> = (0..batches)
+                .flat_map(|b| {
+                    (0..rows)
+                        .filter(move |r| key_of(b, *r) == key)
+                        .map(move |r| i64::try_from(b * rows + r).expect("value fits i64"))
+                })
+                .collect();
+            assert_eq!(
+                values_by_key.get(&key).cloned().unwrap_or_default(),
+                expected,
+                "key {key}: every row once, in arrival order"
+            );
+        }
+        Ok(file_keys)
+    }
+
+    /// A write that holds less than the rows of the keys it has no file for
+    /// gives the largest held key a file whenever it is over, so each key is
+    /// still written whole, in order and unmixed, in pieces far larger than a
+    /// batch's share: far fewer files than one per key per batch.
+    #[tokio::test]
+    async fn a_write_holding_less_than_its_interleaved_rows_writes_each_key_in_large_pieces()
+    -> anyhow::Result<()> {
+        const KEYS: i64 = 64;
+        const BATCHES: usize = 40;
+        const ROWS: usize = 1_024;
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        const OPEN: usize = 8;
+        const HOLD: usize = 512 * 1024;
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let batches = interleaved_key_batches(&schema, KEYS, BATCHES, ROWS);
+        let bound = largest_first_file_bound(&batches, OPEN, KEYS, HOLD);
+        let files = run_partitioned_write_holding(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            vec![k],
+            OPEN,
+            HOLD,
+            None,
+        )
+        .await?;
+        assert_interleaved_key_files(&ctx, &files, KEYS, BATCHES, ROWS).await?;
+        println!(
+            "{} files for {KEYS} keys in {BATCHES} batches, at most {bound}",
+            files.len()
+        );
+        let per_batch = usize::try_from(KEYS).expect("small") * BATCHES;
+        assert!(
+            files.len() > usize::try_from(KEYS).expect("small"),
+            "the hold binds: {} files for {KEYS} keys",
+            files.len()
+        );
+        assert!(
+            files.len() <= bound && bound < per_batch,
+            "{} files, over the {bound} a write giving its largest held key a file opens (a file per key per batch is {per_batch})",
+            files.len()
+        );
+        Ok(())
+    }
+
+    /// The most files a write of `batches` keyed by column 0 opens when it holds up
+    /// to `hold_bytes` bytes with `open` files and no target size, if each time it is over
+    /// its hold it gives the largest held key a file.
+    ///
+    /// The held key it writes then holds more than `hold_bytes / keys` bytes, so it
+    /// writes fewer than `taken * keys / hold_bytes` times, where `taken` is every
+    /// byte it holds, one file each; it opens at most `open` files for keys that
+    /// find a free slot, and one per key still held at the end. `taken` counts each
+    /// key's rows of each batch as the write holds them, taken out of the batch.
+    fn largest_first_file_bound(
+        batches: &[RecordBatch],
+        open: usize,
+        keys: i64,
+        hold_bytes: usize,
+    ) -> usize {
+        let mut taken = 0_usize;
+        for batch in batches {
+            let k = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("k is Int64");
+            let mut order: Vec<i64> = Vec::new();
+            let mut rows: HashMap<i64, Vec<u32>> = HashMap::new();
+            for (row, key) in k.values().iter().enumerate() {
+                rows.entry(*key)
+                    .or_insert_with(|| {
+                        order.push(*key);
+                        Vec::new()
+                    })
+                    .push(u32::try_from(row).expect("row fits u32"));
+            }
+            for key in order {
+                let indices =
+                    super::UInt32Array::from(rows.remove(&key).expect("each key has rows"));
+                for column in batch.columns() {
+                    taken += super::take(column.as_ref(), &indices, None)
+                        .expect("take a key's rows")
+                        .get_array_memory_size();
+                }
+            }
+        }
+        let keys = usize::try_from(keys).expect("keys fit usize");
+        open + keys + taken * keys / hold_bytes + 1
+    }
+
+    /// What a partitioned write did, in order: each input batch it pulled, the
+    /// end of its input, and each batch it appended to a file, by the input batch
+    /// that batch's rows came from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WriteEvent {
+        Pulled(usize),
+        Ended,
+        Appended { from_batch: usize },
+    }
+
+    /// Records each appended batch of a [`key_batches`] write as a [`WriteEvent`].
+    #[derive(Debug)]
+    struct EventObserver {
+        events: Arc<parking_lot::Mutex<Vec<WriteEvent>>>,
+        rows: usize,
+    }
+
+    impl super::VortexWriteObserver for EventObserver {
+        fn batch_written(&self, _file_path: &Path, _first_row_position: u64, batch: &RecordBatch) {
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("v is Int64");
+            let from_batch =
+                usize::try_from(values.value(0)).expect("v is not negative") / self.rows;
+            self.events.lock().push(WriteEvent::Appended { from_batch });
+        }
+
+        fn file_written(
+            &self,
+            _file_path: &Path,
+            _size: u64,
+            _footer: &vortex::file::Footer,
+            _partition: Option<&[ScalarValue]>,
+        ) {
+        }
+    }
+
+    /// `batches` as a stream that pauses before each batch after the first, long
+    /// enough for the files a write closed to finish, and records each pull and the
+    /// end of the input.
+    fn paced_stream(
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        events: Arc<parking_lot::Mutex<Vec<WriteEvent>>>,
+    ) -> SendableRecordBatchStream {
+        let stream = futures::stream::unfold(
+            (batches.into_iter().enumerate(), events),
+            |(mut batches, events)| async move {
+                let Some((index, batch)) = batches.next() else {
+                    events.lock().push(WriteEvent::Ended);
+                    return None;
+                };
+                if index > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                events.lock().push(WriteEvent::Pulled(index));
+                Some((Ok(batch), (batches, events)))
+            },
+        );
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
+    /// A held key that a closed file's slot is given to while the write runs
+    /// writes the rows it holds before the batch that found the slot, so each of
+    /// its files keeps its rows in arrival order: a sorted rewrite relies on each
+    /// file of a key being sorted. Every append fills its file, so files close and
+    /// free their slots as the write runs, and the keys come in a rotating order,
+    /// so a held key is first to a freed slot.
+    #[tokio::test]
+    async fn a_held_key_given_a_freed_file_writes_its_held_rows_first() -> anyhow::Result<()> {
+        const KEYS: i64 = 16;
+        const BATCHES: usize = 40;
+        const ROWS: usize = 256;
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let rotating = |b: usize, r: usize| r_key(r + b, KEYS);
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let observer: Arc<dyn super::VortexWriteObserver> = Arc::new(EventObserver {
+            events: Arc::clone(&events),
+            rows: ROWS,
+        });
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let files = run_partitioned_write_holding(
+            ctx.store.clone(),
+            paced_stream(
+                Arc::clone(&schema),
+                key_batches(&schema, BATCHES, ROWS, &rotating),
+                Arc::clone(&events),
+            ),
+            Some(1),
+            vec![k],
+            4,
+            PARTITION_HOLD_BYTES,
+            Some(observer),
+        )
+        .await?;
+        assert_key_files(&ctx, &files, KEYS, BATCHES, ROWS, &rotating).await?;
+
+        // The path ran: rows held past a later batch were written before the input
+        // ended. Nothing else writes them then: the hold is never exceeded, and the
+        // end of the input flushes what is still held only after `Ended`.
+        let events = events.lock().clone();
+        let mut pulled = 0;
+        let mut given_a_freed_file = 0;
+        for event in &events {
+            match *event {
+                WriteEvent::Pulled(index) => pulled = index,
+                WriteEvent::Ended => break,
+                WriteEvent::Appended { from_batch } => {
+                    given_a_freed_file += usize::from(from_batch < pulled);
+                }
+            }
+        }
+        assert!(
+            given_a_freed_file > 0,
+            "held keys were given freed files while the write ran: {events:?}"
+        );
+        Ok(())
+    }
+
+    /// A write over its hold gives the largest held key a file, so each file it
+    /// opens takes at least the hold's share per key: one hot key among many cold
+    /// ones is written in large pieces, rather than every cold key in tiny ones.
+    #[tokio::test]
+    async fn a_write_over_its_hold_writes_its_largest_key_first() -> anyhow::Result<()> {
+        const KEYS: i64 = 64;
+        const BATCHES: usize = 40;
+        const ROWS: usize = 1_024;
+        const HOLD: usize = 256 * 1024;
+        const OPEN: usize = 8;
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        // Every other row is key 0; the rest cycle through the other keys.
+        let skewed = |_: usize, r: usize| {
+            if r.is_multiple_of(2) {
+                0
+            } else {
+                1 + r_key(r / 2, KEYS - 1)
+            }
+        };
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let batches = key_batches(&schema, BATCHES, ROWS, &skewed);
+        let bound = largest_first_file_bound(&batches, OPEN, KEYS, HOLD);
+        let files = run_partitioned_write_holding(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            vec![k],
+            OPEN,
+            HOLD,
+            None,
+        )
+        .await?;
+        assert_key_files(&ctx, &files, KEYS, BATCHES, ROWS, &skewed).await?;
+        println!(
+            "{} files for {KEYS} keys in {BATCHES} batches, at most {bound}",
+            files.len()
+        );
+        assert!(
+            files.len() > usize::try_from(KEYS).expect("small") + OPEN,
+            "the hold binds: {} files",
+            files.len()
+        );
+        assert!(
+            files.len() <= bound,
+            "{} files, over the {bound} a write giving its largest held key a file opens",
+            files.len()
+        );
+        Ok(())
+    }
+
+    /// A memory pool that records the most it ever had reserved.
+    #[derive(Debug, Default)]
+    struct PeakPool {
+        inner: UnboundedMemoryPool,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PeakPool {
+        fn note(&self) {
+            self.peak
+                .fetch_max(self.inner.reserved(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool")
+        }
+    }
+
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &'static str {
+            "PeakPool"
+        }
+
+        fn grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            self.note();
+        }
+
+        fn shrink(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.note();
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    /// A held key's own values count against the write's memory pool with its
+    /// rows: a wide key (a long string) held for many narrow rows otherwise
+    /// takes memory no reservation accounts for.
+    #[tokio::test]
+    async fn a_held_wide_key_counts_its_own_bytes_against_the_pool() -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringArray;
+        const KEYS: usize = 16;
+        const WIDTH: usize = 64 * 1024;
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let keys: Vec<String> = (0..KEYS)
+            .map(|key| format!("{key:02}{}", "x".repeat(WIDTH)))
+            .collect();
+        // One row of every key: the write keeps one file open, so every key but
+        // the one it opens a file for is held, each with one narrow row.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(keys.clone())),
+                Arc::new(Int64Array::from_iter_values(0..i64::try_from(KEYS)?)),
+            ],
+        )?;
+        // What each key would hold: its row, cut from the batch as the write
+        // cuts it, and its value.
+        let held: Vec<usize> = (0..KEYS)
+            .map(|row| {
+                let indices = super::UInt32Array::from(vec![u32::try_from(row).expect("small")]);
+                let rows: usize = batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        super::take(column.as_ref(), &indices, None)
+                            .expect("take a key's row")
+                            .get_array_memory_size()
+                    })
+                    .sum();
+                rows + ScalarValue::Utf8(Some(keys[row].clone())).size()
+            })
+            .collect();
+        let at_least = held.iter().sum::<usize>() - held.iter().max().expect("keys");
+
+        let pool = Arc::new(PeakPool::default());
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let files = run_partitioned_write_in(
+            &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), vec![batch]),
+            None,
+            vec![k],
+            1,
+            PARTITION_HOLD_BYTES,
+            None,
+        )
+        .await?;
+        assert_eq!(files.len(), KEYS, "a file per key");
+        let peak = pool.peak.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            peak >= at_least,
+            "the {} held keys reserved {peak} bytes at most, less than the {at_least} their rows and values hold",
+            KEYS - 1
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "the write gave back every byte it reserved"
+        );
+        Ok(())
+    }
+
+    /// A write whose every batch holds more keys than it keeps files open for
+    /// holds the rows of the keys it has no file for, rather than closing a
+    /// file per key per batch: a write whose rows fit its buffer writes exactly
+    /// one file per key, each with its key's rows in arrival order.
+    #[tokio::test]
+    async fn a_write_interleaving_more_keys_than_it_keeps_open_writes_one_file_per_key()
+    -> anyhow::Result<()> {
+        const KEYS: i64 = 64;
+        const BATCHES: usize = 40;
+        const ROWS: usize = 1_024;
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let files = run_partitioned_write(
+            ctx.store.clone(),
+            batches_to_stream(
+                Arc::clone(&schema),
+                interleaved_key_batches(&schema, KEYS, BATCHES, ROWS),
+            ),
+            None,
+            vec![k],
+            8,
+            None,
+        )
+        .await?;
+
+        let mut keys = assert_interleaved_key_files(&ctx, &files, KEYS, BATCHES, ROWS).await?;
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            (0..KEYS).collect::<Vec<_>>(),
+            "one file per key, {} files written",
+            files.len()
+        );
+        Ok(())
+    }
+
+    /// One key past the target size rolls into several files of that key.
+    #[tokio::test]
+    async fn a_partitioned_write_rolls_a_key_at_the_target_size() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch_rows = 8192usize;
+        let batches: Vec<RecordBatch> = (0..128)
+            .map(|i| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(vec![7_i64; batch_rows])),
+                        Arc::new(Int64Array::from(pseudo_random_i64s(
+                            batch_rows,
+                            (i * batch_rows) as i64,
+                        ))),
+                    ],
+                )
+                .expect("k/v batch")
+            })
+            .collect();
+        let files = run_partitioned_write(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            Some(1024 * 1024),
+            vec![Arc::new(Column::new("k", 0))],
+            8,
+            None,
+        )
+        .await?;
+        assert!(
+            files.len() >= 2,
+            "8 MiB of one key at a 1 MiB target must roll, got {} file(s)",
+            files.len()
+        );
+        for file in &files {
+            assert_eq!(
+                file.partition.as_deref(),
+                Some(&[ScalarValue::Int64(Some(7))][..]),
+                "every rolled file reports the key"
+            );
+        }
+        let rows: u64 = files.iter().map(|file| file.summary.row_count()).sum();
+        assert_eq!(rows, (128 * batch_rows) as u64);
+        Ok(())
+    }
+
+    /// The observer sees each file's batches at contiguous positions from zero,
+    /// covering exactly the rows the file holds, and the file's key.
+    #[tokio::test]
+    async fn a_partitioned_write_reports_positions_and_keys_per_file() -> anyhow::Result<()> {
+        const SEED: i64 = 0x5EED_0003;
+        println!("seed {SEED:#x}");
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let observer = Arc::new(RecordingObserver::default());
+        let files = run_partitioned_write(
+            ctx.store.clone(),
+            batches_to_stream(
+                Arc::clone(&schema),
+                tenant_hour_batches(&schema, SEED, 3, 1000),
+            ),
+            None,
+            tenant_hour_exprs(&schema),
+            2,
+            Some(Arc::clone(&observer) as Arc<dyn super::VortexWriteObserver>),
+        )
+        .await?;
+
+        let mut next_position: HashMap<String, u64> = HashMap::new();
+        for (path, first_row, rows) in observer.batches.lock().iter() {
+            let expected = next_position.entry(path.clone()).or_default();
+            assert_eq!(
+                *first_row, *expected,
+                "batch positions in {path} are not contiguous"
+            );
+            *expected += *rows as u64;
+        }
+        assert_eq!(
+            next_position.len(),
+            files.len(),
+            "every file had batches reported"
+        );
+        for file in &files {
+            assert_eq!(
+                next_position.get(&file.path.to_string()).copied(),
+                Some(file.summary.row_count()),
+                "reported positions of {} cover its rows",
+                file.path
+            );
+        }
+        Ok(())
+    }
+
+    /// A failed partitioned write deletes every file it started.
+    #[tokio::test]
+    async fn a_failed_partitioned_write_leaves_no_files() -> anyhow::Result<()> {
+        const SEED: i64 = 0x5EED_0004;
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let mut items: Vec<datafusion_common::Result<RecordBatch>> =
+            tenant_hour_batches(&schema, SEED, 3, 1000)
+                .into_iter()
+                .map(Ok)
+                .collect();
+        items.push(Err(exec_datafusion_err!("injected mid-stream failure")));
+        let data: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(items),
+        ));
+        let error = run_partitioned_write(
+            ctx.store.clone(),
+            data,
+            None,
+            tenant_hour_exprs(&schema),
+            4,
+            None,
+        )
+        .await
+        .err()
+        .expect("a stream error fails the write");
+        assert!(
+            error.to_string().contains("injected mid-stream failure"),
+            "unexpected error: {error}"
+        );
+        let remaining = ctx
+            .store
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "failed write left {} file(s)",
+            remaining.len()
+        );
+        Ok(())
+    }
+
+    /// A partitioned write cannot target one exact file.
+    #[tokio::test]
+    async fn a_partitioned_write_to_a_single_file_is_refused() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let session = VortexSession::default();
+        let dtype = super::writer_dtype(&session, &schema)?;
+        let base = ListingTableUrl::parse("file:///table/out.vortex").expect("file url");
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let result = write_record_batch_stream_to_files(
+            super::FileWriterConfig {
+                session,
+                strategy: None,
+                upload: FileUpload::Multipart,
+            },
+            ctx.store.clone(),
+            dtype,
+            batches_to_stream(Arc::clone(&schema), tenant_hour_batches(&schema, 1, 1, 10)),
+            &WriteOutputOptions {
+                base_output_path: &base,
+                target_file_size: None,
+                extension: "vortex",
+                write_id: SHARD_WRITE_ID,
+                partition_column_names: &[],
+                keep_partition_by_columns: false,
+                shard_spec: &ShardSpec::Partitioned {
+                    exprs: tenant_hour_exprs(&schema),
+                    max_open_files: 4,
+                    max_buffered_bytes: PARTITION_HOLD_BYTES,
+                },
+                memory_pool: &pool,
+                write_observer: None,
+            },
+        )
+        .await;
+        let error = result.err().expect("a single-file target is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot write to the single file"),
+            "unexpected error: {error}"
         );
         Ok(())
     }

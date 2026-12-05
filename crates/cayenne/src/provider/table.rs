@@ -1342,6 +1342,25 @@ fn inline_memtable_pressure_with_thresholds(
     None
 }
 
+/// Most bytes of rows a write of a partitioned table holds, reserved from the
+/// session's memory pool, for keys that arrive while each of its open files
+/// belongs to another key. A partitioned write keeps one file open per encode
+/// shard it runs (see [`CayenneTableProvider::write_shard_config`]), so rows of
+/// many tenants at once, in time order, then reach each key's file in pieces of
+/// about `2 * MAX_BUFFERED_PARTITION_BYTES / keys` rather than a file per key
+/// per batch; compaction merges the pieces by key.
+const MAX_BUFFERED_PARTITION_BYTES: usize = 256 * 1024 * 1024;
+
+/// What a manifest row records about a data file besides its name, size and
+/// sequence range: see [`CayenneTableProvider::file_record_to_commit`].
+pub(crate) struct FileRecordToCommit {
+    pub(crate) rows: i64,
+    pub(crate) statistics: Option<RecordedFileStatistics>,
+    /// The encoded partition key every row of the file has; `None` when the file
+    /// may hold rows of any key.
+    pub(crate) partition_values: Option<Vec<String>>,
+}
+
 /// The listing options a snapshot scan plans with, plus the two session settings
 /// the snapshot scan planner reads alongside them. `DataFusion` reads
 /// `target_partitions` and `collect_statistics` from the scanning session rather
@@ -3053,6 +3072,10 @@ pub struct CayenneTableProvider {
     ///
     /// Used for period-based retention (e.g. `retention_period: 30d`).
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
+    /// The table's partition key, when its data is in the object-native location
+    /// and it is partitioned: every file it writes holds one key, and scans skip
+    /// the files whose key their filters exclude (see [`super::partition_key`]).
+    partition_key: Option<Arc<super::partition_key::PartitionKey>>,
     /// Context containing Vortex format with caches and configuration.
     /// If the same context is reused across multiple instances, all internal operations
     /// share the same footer and segment caches, enabling shared memory management.
@@ -4278,6 +4301,7 @@ pub struct CayenneTableProviderBuilder {
     dataset_name: Option<Arc<str>>,
     snapshot_dir_pins: Option<SnapshotDirPins>,
     partitioned_table_conflict_detection: Option<PkConflictDetection>,
+    partition_key: Vec<super::partition_key::PartitionKeyField>,
 }
 
 /// Whether a table's secondary index runs persist as run files, so a
@@ -4463,6 +4487,9 @@ struct CayenneTableProviderOpenOptions {
     /// resolving a key repeated within one write. A partition is never given the check
     /// this way, since one written without it may hold more than one row per key.
     partitioned_table_conflict_detection: Option<PkConflictDetection>,
+    /// The partition key the table is opened with; empty for an unpartitioned
+    /// table.
+    partition_key: Vec<super::partition_key::PartitionKeyField>,
     /// Whether the table existed before this open, so the orphan sweep runs as it
     /// opens: a table created now has nothing to sweep.
     existed: bool,
@@ -4529,14 +4556,28 @@ impl CayenneTableProviderBuilder {
             dataset_name: None,
             snapshot_dir_pins: None,
             partitioned_table_conflict_detection: None,
+            partition_key: Vec::new(),
         }
+    }
+
+    /// Partition the table by `fields` in one table, as a table in the
+    /// object-native location is partitioned: each data file holds the rows of
+    /// one key and records it (see [`super::partition_key`]). A create records
+    /// the key with the table; an open refuses a table that records another key,
+    /// or none, with [`Error::PartitionKeyChanged`].
+    #[must_use]
+    pub fn with_partition_key(
+        mut self,
+        fields: Vec<super::partition_key::PartitionKeyField>,
+    ) -> Self {
+        self.partition_key = fields;
+        self
     }
 
     /// Open or create a partition of a partitioned table whose metastore row records
     /// `detection`. A partition follows that table turning conflict detection off; see
     /// [`CayenneTableProviderOpenOptions::partitioned_table_conflict_detection`].
     #[must_use]
-    #[cfg(feature = "partition-table-provider")]
     pub(crate) fn with_partitioned_table_conflict_detection(
         mut self,
         detection: PkConflictDetection,
@@ -4715,6 +4756,7 @@ impl CayenneTableProviderBuilder {
             dataset_name: self.dataset_name,
             snapshot_dir_pins: self.snapshot_dir_pins,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
+            partition_key: self.partition_key,
             existed: true,
         };
 
@@ -4729,8 +4771,20 @@ impl CayenneTableProviderBuilder {
     ///
     /// Returns an error if its lookup indexes are invalid or the table cannot be
     /// created in the catalog.
-    pub async fn create(self, options: CreateTableOptions) -> CatalogResult<CayenneTableProvider> {
+    pub async fn create(
+        self,
+        mut options: CreateTableOptions,
+    ) -> CatalogResult<CayenneTableProvider> {
         let table_name = options.table_name.clone();
+        if !self.partition_key.is_empty() {
+            let key =
+                super::partition_key::PartitionKey::try_new(&self.partition_key, &options.schema)
+                    .map_err(|message| Error::InvalidConfiguration {
+                    table: table_name.clone(),
+                    message,
+                })?;
+            options.vortex_config.partition_spec = Some(Arc::from(key.spec()));
+        }
         validated_lookup_index_keys(
             &table_name,
             &options.schema,
@@ -4759,6 +4813,7 @@ impl CayenneTableProviderBuilder {
             dataset_name: self.dataset_name,
             snapshot_dir_pins: self.snapshot_dir_pins,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
+            partition_key: self.partition_key,
             existed,
         };
 
@@ -5940,7 +5995,10 @@ pub(crate) enum EncodeFanOut {
     /// (sharding scatters the clustering the promotion exists to create), and a
     /// globally sorted rewrite (splitting the sorted stream across shard files
     /// would give each file the whole key range, forfeiting the pruning the
-    /// sort exists for — see `rewrite_write_policy`).
+    /// sort exists for — see `rewrite_write_policy`). A partitioned table's
+    /// write is split by key whatever this says, and keeps each key's rows in
+    /// order in that key's files, so there it sizes its fan-out as `Sized` does
+    /// (see `snapshot_shard_count`).
     Serial,
 }
 
@@ -7284,6 +7342,15 @@ impl CayenneTableProvider {
         }
     }
 
+    /// The columns whose type this table never changes in place: see
+    /// [`crate::metadata::constraint_columns`].
+    fn constraint_columns(&self) -> Vec<String> {
+        crate::metadata::constraint_columns(
+            &self.table_metadata.primary_key,
+            self.table_metadata.vortex_config.partition_spec.as_deref(),
+        )
+    }
+
     /// Live (stream-time) widening schema evolution: atomically widen this
     /// table's logical schema to `plan.evolved_schema` without dropping data.
     ///
@@ -7332,9 +7399,11 @@ impl CayenneTableProvider {
         }
 
         // Re-classify against the LIVE schema (not the plan's original base):
-        // rejects stale/foreign plans and re-applies the PK constraint guard.
+        // rejects stale/foreign plans and re-applies the constraint guard on the
+        // primary key and the columns the partition key reads.
+        let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
-            constraint_columns: &self.table_metadata.primary_key,
+            constraint_columns: &constraint_columns,
         };
         match classify(&current, &plan.evolved_schema, &ctx) {
             SchemaEvolution::Widening(_) => {}
@@ -7535,8 +7604,9 @@ impl CayenneTableProvider {
         if stored.schema.as_ref() == current.as_ref() {
             return Ok(());
         }
+        let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
-            constraint_columns: &self.table_metadata.primary_key,
+            constraint_columns: &constraint_columns,
         };
         let change = match classify(&current, &stored.schema, &ctx) {
             SchemaEvolution::Identical => return Ok(()),
@@ -10262,18 +10332,18 @@ impl CayenneTableProvider {
         let rows: Vec<SnapshotFile> = files
             .iter()
             .map(|(file_path, size)| {
-                let (row_count, recorded_statistics) =
-                    self.file_statistics_to_record(file_path, None);
+                let record = self.file_record_to_commit(file_path, None);
                 SnapshotFile {
                     table_id: table_id.clone(),
                     snapshot_id: snapshot_id.to_string(),
                     file_path: file_path.clone(),
-                    row_count,
+                    row_count: record.rows,
                     file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
                     min_sequence: 0,
                     max_sequence,
                     digest: None,
-                    recorded_statistics,
+                    recorded_statistics: record.statistics,
+                    partition_values: record.partition_values,
                 }
             })
             .collect();
@@ -12681,10 +12751,18 @@ impl CayenneTableProvider {
             dataset_name,
             snapshot_dir_pins,
             partitioned_table_conflict_detection,
+            partition_key,
             existed,
         } = options;
 
         let mut table_metadata = catalog.get_table(table_name).await?;
+        let partition_key = super::partition_key::resolve_stored_partition_key(
+            table_name,
+            &table_metadata.schema,
+            table_metadata.vortex_config.partition_spec.as_deref(),
+            &partition_key,
+        )?
+        .map(Arc::new);
         table_metadata.on_conflict =
             upsert_on_primary_key(&table_metadata.primary_key, table_metadata.on_conflict);
         if partitioned_table_conflict_detection == Some(PkConflictDetection::None) {
@@ -13104,6 +13182,7 @@ impl CayenneTableProvider {
             row_count_taint_pending: Arc::new(AtomicBool::new(false)),
             retention_filters,
             time_retention_filter_builder,
+            partition_key,
             context,
             pk_deletion_strategy,
             pk_deletion_mode,
@@ -14002,9 +14081,10 @@ impl CayenneTableProvider {
                 file_path: &object_store::path::Path,
                 size: u64,
                 footer: &vortex::file::Footer,
+                partition: Option<&[datafusion::scalar::ScalarValue]>,
             ) {
                 for observer in &self.0 {
-                    observer.file_written(file_path, size, footer);
+                    observer.file_written(file_path, size, footer, partition);
                 }
             }
         }
@@ -14110,6 +14190,14 @@ impl CayenneTableProvider {
                 .max(1),
             super::delta_encoding::WriteClass::Maintenance => shard_count,
         };
+        // A partitioned write cuts no range bounds for its encoders, so nothing
+        // ties it to the fan-out it sized: in either class it encodes no wider
+        // than its permits pay for.
+        let partition_encoders = encode_permits
+            .as_ref()
+            .map_or(shard_count, super::write_budget::EncodePermits::granted)
+            .min(shard_count)
+            .max(1);
 
         // Construct snapshot directory URL. An append writing at its final keys
         // writes into the snapshot directory it commits to.
@@ -14167,6 +14255,11 @@ impl CayenneTableProvider {
                 // The range bounds beyond the last shard are dropped by the sink,
                 // so a narrower write keeps the ascending prefix of the split.
                 config.write_concurrency = config.write_concurrency.min(encode_shards);
+                // A partitioned write's encoders are its open files: it keeps no
+                // more open than the shards it paid for, and holds the rows of
+                // the keys that must wait (see `MAX_BUFFERED_PARTITION_BYTES`).
+                config.max_open_partition_files =
+                    config.max_open_partition_files.min(partition_encoders);
                 config
             });
         let write_format = match super::delta_encoding::strategy_builder_for_level(encoding_level) {
@@ -14207,6 +14300,9 @@ impl CayenneTableProvider {
                     snapshot_id: snapshot_id.to_string(),
                     session: write_format.session().clone(),
                     schema: self.table_schema.load_full(),
+                    partition_key: self.partition_key.clone(),
+                    table_name: self.table_name().to_string(),
+                    unkeyed_files: std::sync::atomic::AtomicUsize::new(0),
                 },
             ));
         }
@@ -14668,7 +14764,13 @@ impl CayenneTableProvider {
         }
         // The caller requires a single sequence of output files. Checked before
         // the configured concurrency, which must not be able to override it.
-        if matches!(fan_out, EncodeFanOut::Serial) {
+        //
+        // A partitioned table's write already splits its rows into one
+        // sequence of files per key, and the sink keeps each key's rows in
+        // arrival order however many keys' files are open at once (see
+        // `ShardSpec::Partitioned`). So its fan-out decides only how many keys
+        // encode side by side, and is sized as any other write's is.
+        if matches!(fan_out, EncodeFanOut::Serial) && self.partition_key.is_none() {
             // A fan-out of 1 has two causes that call for opposite responses: a
             // structural one (the write's output order is load-bearing, so no
             // knob reaches it) and a configured one (`cayenne_write_concurrency`
@@ -15455,6 +15557,25 @@ impl CayenneTableProvider {
         routing: super::delta_encoding::ShardRouting,
         range_bounds: Option<&[ScalarValue]>,
     ) -> Option<WriteShardConfig> {
+        // A partitioned table's every write splits its rows by key, whatever
+        // its size, so each file it writes holds one key and records it. Each
+        // open file has an encoder of its own, so the write keeps open as many
+        // files as the encode shards it is sized for; the write path narrows
+        // that to the shards its encode permits pay for, as it narrows an
+        // unpartitioned write's `write_concurrency`.
+        if let Some(key) = self.partition_key.as_ref() {
+            return Some(WriteShardConfig {
+                partition_by: key.write_exprs(),
+                max_open_partition_files: self.snapshot_shard_count(
+                    session_target_partitions,
+                    target_size_bytes,
+                    estimated_bytes,
+                    fan_out,
+                ),
+                max_buffered_partition_bytes: MAX_BUFFERED_PARTITION_BYTES,
+                ..WriteShardConfig::default()
+            });
+        }
         let shard_count = self.snapshot_shard_count(
             session_target_partitions,
             target_size_bytes,
@@ -15487,6 +15608,9 @@ impl CayenneTableProvider {
             // opt-in (see `write_to_snapshot_range_partitioned`).
             run_sort_bytes: None,
             range_bounds_estimated: false,
+            partition_by: Vec::new(),
+            max_open_partition_files: 0,
+            max_buffered_partition_bytes: 0,
         })
     }
 
@@ -15627,6 +15751,7 @@ impl CayenneTableProvider {
             context: Arc::clone(&self.context),
             retention_filters: self.retention_filters.clone(),
             time_retention_filter_builder: self.time_retention_filter_builder.clone(),
+            partition_key: self.partition_key.clone(),
             pk_deletion_strategy: self.pk_deletion_strategy.clone(),
             pk_deletion_mode: self.pk_deletion_mode.clone(),
             pk_row_converter: self.pk_row_converter.as_ref().map(Arc::clone),
@@ -24626,7 +24751,10 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        let Some(candidate) = self.pick_small_file_candidates(&files, &cfg) else {
+        let Some((picked_files, candidate)) = self
+            .small_file_merge_set(&snapshot_id, &files, &cfg)
+            .await?
+        else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -24646,10 +24774,9 @@ impl CayenneTableProvider {
         };
 
         self.log_snapshot_maintenance_trigger(SnapshotMaintenanceTrigger::SmallFileCount {
-            number_picker_candidate_files: candidate.paths.len(),
+            number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
-        let candidate = self.append_only_merge_set(candidate, &files, &cfg);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -24843,6 +24970,92 @@ impl CayenneTableProvider {
         } else {
             pick_candidates(entries, cfg)
         }
+    }
+
+    /// The files a small-file pass over `snapshot_id`'s `files` merges, with the
+    /// number the picker chose before an append-only table extends them
+    /// ([`Self::append_only_merge_set`]); `None` when no tier qualifies.
+    ///
+    /// A partitioned table decides whether to merge from all of its files, as an
+    /// unpartitioned table with the same files would: keys that each hold fewer
+    /// small files than would trigger a merge on their own still merge once the
+    /// table as a whole holds enough. It merges files of the keys holding two or
+    /// more in the tier that qualified (the untagged files together count as one
+    /// key), most first, as many as the unpartitioned pass would merge (see
+    /// [`super::compaction::pick_keyed_candidates`]). When no key holds two of
+    /// that tier's files, the next tier is tried.
+    async fn small_file_merge_set<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
+        if self.partition_key.is_none() {
+            return Ok(self
+                .pick_small_file_candidates(files, cfg)
+                .map(|candidate| {
+                    let picked = candidate.paths.len();
+                    (picked, self.append_only_merge_set(candidate, files, cfg))
+                }));
+        }
+        let tags = self.snapshot_file_partition_tags(snapshot_id).await?;
+        let mut qualifying: Vec<(String, u64)> = files.to_vec();
+        while let Some(trigger) = self.pick_small_file_candidates(&qualifying, cfg) {
+            let tier = trigger.tier;
+            let unpartitioned = self.append_only_merge_set(trigger, &qualifying, cfg);
+            let (max_files, max_bytes) = (unpartitioned.paths.len(), unpartitioned.total_bytes);
+            let mut groups: std::collections::BTreeMap<Option<&[String]>, Vec<FileEntry<&'a str>>> =
+                std::collections::BTreeMap::new();
+            for (path, size) in files {
+                groups
+                    .entry(tags.get(path).map(Vec::as_slice))
+                    .or_default()
+                    .push(FileEntry {
+                        path: path.as_str(),
+                        size_bytes: *size,
+                    });
+            }
+            if let Some(candidate) = super::compaction::pick_keyed_candidates(
+                groups.into_values(),
+                tier,
+                max_files,
+                max_bytes,
+                cfg,
+            ) {
+                return Ok(Some((candidate.paths.len(), candidate)));
+            }
+            qualifying.retain(|(_, size)| {
+                super::compaction::Tier::classify(*size, &cfg.tiers) != Some(tier)
+            });
+        }
+        Ok(None)
+    }
+
+    /// The encoded partition key of each of `snapshot_id`'s files that records
+    /// one, by file name: its manifest row's, or its writer's when no commit
+    /// names it yet.
+    async fn snapshot_file_partition_tags(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut tags: HashMap<String, Vec<String>> = self
+            .catalog
+            .get_snapshot_files(&self.table_metadata.table_id, snapshot_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .into_iter()
+            .filter_map(|file| Some((file.file_path, file.partition_values?)))
+            .collect();
+        for (name, _) in self.uncommitted_files.files(snapshot_id) {
+            if let Some(values) = self
+                .uncommitted_files
+                .written_record(&name)
+                .and_then(|record| record.partition_values)
+            {
+                tags.insert(name, values);
+            }
+        }
+        Ok(tags)
     }
 
     /// The files a small-file pass merges: the picker's candidate, which an append-only table
@@ -27927,7 +28140,10 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        let Some(candidate) = self.pick_small_file_candidates(&files, &cfg) else {
+        let Some((_, candidate)) = self
+            .small_file_merge_set(&snapshot_id, &files, &cfg)
+            .await?
+        else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -27946,7 +28162,6 @@ impl CayenneTableProvider {
             return Ok(false);
         };
 
-        let candidate = self.append_only_merge_set(candidate, &files, &cfg);
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
         tracing::debug!(
@@ -28729,17 +28944,21 @@ impl CayenneTableProvider {
         // the scan path persisted for this exact (snapshot, file); the manifest
         // entry is a hint until the manifest becomes the scan's file source, so
         // a 0 here is correct-but-imprecise, never wrong.
-        let (row_count, recorded_statistics) = if self.records_file_statistics() {
-            self.file_statistics_to_record(file_name, existing)
+        let record = if self.records_file_statistics() {
+            self.file_record_to_commit(file_name, existing)
         } else {
-            let row_count = self
+            let rows = self
                 .catalog
                 .get_snapshot_file_statistics(&table_id, snapshot_id, file_name)
                 .await
                 .ok()
                 .flatten()
                 .map_or(0, |stats| stats.num_rows);
-            (row_count, None)
+            FileRecordToCommit {
+                rows,
+                statistics: None,
+                partition_values: None,
+            }
         };
 
         // Reuse a digest a prior flush already recorded for this immutable
@@ -28773,12 +28992,13 @@ impl CayenneTableProvider {
             table_id,
             snapshot_id: snapshot_id.to_string(),
             file_path: file_name.to_string(),
-            row_count,
+            row_count: record.rows,
             file_size_bytes: i64::try_from(size).unwrap_or(i64::MAX),
             min_sequence,
             max_sequence,
             digest,
-            recorded_statistics,
+            recorded_statistics: record.statistics,
+            partition_values: record.partition_values,
         }
     }
 
@@ -28789,25 +29009,34 @@ impl CayenneTableProvider {
         self.data_in_object_native_location()
     }
 
-    /// The row count and footer statistics a manifest row of `file_name`
-    /// records: its writer's if this process wrote it, else `existing`'s, so a
-    /// rebuilt manifest keeps what the file's commit recorded.
-    pub(crate) fn file_statistics_to_record(
+    /// The row count, footer statistics and partition values a manifest row of
+    /// `file_name` records: its writer's if this process wrote it, else
+    /// `existing`'s, so a rebuilt manifest keeps what the file's commit recorded.
+    pub(crate) fn file_record_to_commit(
         &self,
         file_name: &str,
         existing: Option<&SnapshotFile>,
-    ) -> (i64, Option<RecordedFileStatistics>) {
-        let recorded = self
-            .records_file_statistics()
-            .then(|| self.uncommitted_files.statistics(file_name))
-            .flatten()
-            .or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
-        let rows = recorded
+    ) -> FileRecordToCommit {
+        let (written_statistics, written_partition) = self
+            .uncommitted_files
+            .written_record(file_name)
+            .map(|record| (record.statistics, record.partition_values))
+            .unwrap_or_default();
+        let written_statistics = written_statistics.filter(|_| self.records_file_statistics());
+        let statistics =
+            written_statistics.or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
+        let partition_values =
+            written_partition.or_else(|| existing.and_then(|row| row.partition_values.clone()));
+        let rows = statistics
             .as_ref()
             .map(|recorded| recorded.rows)
             .or_else(|| existing.map(|row| row.row_count))
             .unwrap_or(0);
-        (rows, recorded)
+        FileRecordToCommit {
+            rows,
+            statistics,
+            partition_values,
+        }
     }
 
     /// The manifest rows of `files`, written at their final keys into
@@ -47269,6 +47498,10 @@ impl CayenneTableProvider {
                     rows.iter().map(|file| file.file_path.clone()).collect();
                 for (file_path, size) in self.uncommitted_files.files(request.snapshot_id) {
                     if !named.contains(&file_path) {
+                        let partition_values = self
+                            .uncommitted_files
+                            .written_record(&file_path)
+                            .and_then(|record| record.partition_values);
                         rows.push(SnapshotFile {
                             table_id: self.table_metadata.table_id.clone(),
                             snapshot_id: request.snapshot_id.to_string(),
@@ -47279,6 +47512,7 @@ impl CayenneTableProvider {
                             max_sequence: 0,
                             digest: None,
                             recorded_statistics: None,
+                            partition_values,
                         });
                     }
                 }
@@ -47348,6 +47582,11 @@ impl CayenneTableProvider {
                 if let Some(recorded) = file.recorded_statistics {
                     partitioned.extensions.insert(recorded);
                 }
+                if let Some(tags) = file.partition_values {
+                    partitioned
+                        .extensions
+                        .insert(super::partition_key::FilePartitionTags(Arc::from(tags)));
+                }
                 partitioned
             })
             .collect()
@@ -47391,8 +47630,29 @@ impl CayenneTableProvider {
             .await?;
         let table_name = self.table_metadata.table_name.as_str();
         let pk_eq = i64_eq_literal_on_schema(&request.scan_schema, request.data_filters);
+        // The partition keys the filters allow. A file's key is exact, so this
+        // needs no statistics and runs whether or not the scan collects them.
+        let tag_filter = self
+            .partition_key
+            .as_ref()
+            .and_then(|key| key.tag_filter(request.data_filters));
         let mut kept = Vec::new();
         for part_file in unpruned.iter() {
+            if let Some(tag_filter) = tag_filter.as_ref()
+                && part_file
+                    .extensions
+                    .get::<super::partition_key::FilePartitionTags>()
+                    .is_some_and(|tags| tag_filter.excludes(&tags.0))
+            {
+                // Not counted by `track_scan_files`, whose counters measure the
+                // footer-statistics pruning of the files the key leaves.
+                tracing::debug!(
+                    table = %table_name,
+                    file = %part_file.object_meta.location,
+                    "Pruned Vortex file at listing time via its partition key"
+                );
+                continue;
+            }
             let prune = if let Some((col_idx, value)) = pk_eq {
                 super::file_pruning::should_prune_i64_eq(part_file, col_idx, value)
             } else if let Some(ref predicate) = listing_pruning_predicate {
@@ -69851,6 +70111,7 @@ mod tests {
                 max_sequence: 0,
                 digest: None,
                 recorded_statistics: None,
+                partition_values: None,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -70030,6 +70291,7 @@ mod tests {
                     max_sequence: seq,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -70097,6 +70359,7 @@ mod tests {
                     max_sequence: max_seq,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -70300,6 +70563,7 @@ mod tests {
                         max_sequence: seq,
                         digest: None,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -71635,6 +71899,7 @@ mod tests {
                         max_sequence: seq,
                         digest: None,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -72744,6 +73009,7 @@ mod tests {
                         max_sequence: seq,
                         digest: None,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -72851,6 +73117,7 @@ mod tests {
                     max_sequence: 5,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 })
                 .await
                 .expect("pin low write-range");
@@ -73428,6 +73695,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -73478,6 +73746,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         for row in [
             mk("snapA", "a0.vortex"),
@@ -92438,6 +92707,7 @@ mod tests {
     mod layered_upsert_state;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
+    mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;
     mod scan_deletes_across_compaction;

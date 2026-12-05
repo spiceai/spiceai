@@ -859,3 +859,396 @@ async fn shut_down_accelerator_releases_dir_while_still_referenced() {
     );
     drop((first, first_table));
 }
+
+/// `name` under `runtime.params.cayenne_vnext`, refreshed with `refresh_mode` and
+/// partitioned by `expressions`, the field of each named `k{index}`.
+fn partitioned_in_location(
+    base: &Path,
+    name: &str,
+    mode: Mode,
+    refresh_mode: RefreshMode,
+    expressions: &[&str],
+) -> TestAccelerationSource {
+    let mut source = dataset(base, name, "enabled", mode);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(refresh_mode);
+    acceleration.partition_by = expressions
+        .iter()
+        .enumerate()
+        .map(
+            |(index, expression)| spicepod::partitioning::PartitionedBy {
+                name: format!("k{index}"),
+                expression: (*expression).to_string(),
+            },
+        )
+        .collect();
+    source.set_acceleration(acceleration);
+    source
+}
+
+/// The data files a plan opens.
+fn planned_files(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
+    use datafusion::datasource::physical_plan::FileScanConfig;
+    use datafusion::datasource::source::DataSourceExec;
+    if let Some(config) = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+    {
+        return config
+            .file_groups
+            .iter()
+            .map(datafusion_datasource::file_groups::FileGroup::len)
+            .sum();
+    }
+    plan.children()
+        .iter()
+        .map(|child| planned_files(child.as_ref()))
+        .sum()
+}
+
+/// The ids `SELECT id FROM t WHERE {filter}` returns, sorted, and the data files its
+/// plan opens. Planned through SQL, so the filter reaches the table the way a query
+/// pushes it down.
+async fn ids_and_files_where(table: &Arc<dyn TableProvider>, filter: &str) -> (Vec<i64>, usize) {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(table))
+        .expect("register the table");
+    let frame = ctx
+        .sql(&format!("SELECT id FROM t WHERE {filter}"))
+        .await
+        .expect("plan the query");
+    let plan = frame
+        .clone()
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let files = planned_files(plan.as_ref());
+    let mut ids = Vec::new();
+    for batch in frame.collect().await.expect("run the query") {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id is Int64");
+        ids.extend(column.iter().map(|id| id.expect("id is not null")));
+    }
+    ids.sort_unstable();
+    (ids, files)
+}
+
+/// The partition key each data file of the dataset's current snapshot records.
+async fn file_tags(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> Vec<Option<Vec<String>>> {
+    let catalog = accelerator
+        .catalog_for_source(source)
+        .await
+        .expect("the dataset's catalog");
+    let table = catalog
+        .get_table(&source.name().to_string())
+        .await
+        .expect("the dataset's table");
+    catalog
+        .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+        .await
+        .expect("the snapshot's files")
+        .into_iter()
+        .map(|file| file.partition_values)
+        .collect()
+}
+
+/// A partitioned dataset under `runtime.params.cayenne_vnext` keeps its rows in one
+/// table: every data file holds the rows of one key and records that key, and a
+/// query whose filter fixes the key opens only that key's files and returns exactly
+/// the rows the filter selects.
+#[tokio::test]
+async fn a_partitioned_dataset_in_the_location_opens_only_the_files_of_its_filtered_key() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let source = partitioned_in_location(
+        base.path(),
+        "tagged",
+        Mode::File,
+        RefreshMode::Append,
+        &["id % 4"],
+    );
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 0..3_000).await;
+
+    let tags = file_tags(&accelerator, &source).await;
+    assert!(
+        tags.iter().all(Option::is_some),
+        "every file records its key: {tags:?}"
+    );
+    let distinct: std::collections::BTreeSet<_> = tags.iter().flatten().collect();
+    assert_eq!(distinct.len(), 4, "one key per residue of id % 4: {tags:?}");
+    let all_files = tags.len();
+
+    // Expected rows come from the loaded ids, not from the table.
+    let loaded = 0..3_000_i64;
+    let expect = |keep: &dyn Fn(i64) -> bool| loaded.clone().filter(|id| keep(*id)).collect();
+    let files_of_one_key = all_files / 4;
+    for (filter, expected, files, why) in [
+        (
+            "true",
+            expect(&|_| true),
+            all_files,
+            "no filter opens every file",
+        ),
+        (
+            "id % 4 = 1",
+            expect(&|id| id % 4 == 1),
+            files_of_one_key,
+            "a filter on the key expression opens its key's files",
+        ),
+        (
+            "id = 5",
+            vec![5],
+            files_of_one_key,
+            "an equality on the column opens the files of its key",
+        ),
+        (
+            "id IN (5, 6)",
+            vec![5, 6],
+            2 * files_of_one_key,
+            "an IN list opens the files of each of its keys",
+        ),
+        (
+            "id = 5 OR id = 9",
+            vec![5, 9],
+            files_of_one_key,
+            "an OR of equalities opens the files of their keys",
+        ),
+        (
+            "id % 4 IN (2, 3) AND id < 20",
+            expect(&|id| id % 4 >= 2 && id < 20),
+            2 * files_of_one_key,
+            "a conjunction keeps the keys its key filter allows",
+        ),
+        (
+            "id > 2990",
+            expect(&|id| id > 2990),
+            all_files,
+            "a range filter fixes no key, so no file is skipped by its key",
+        ),
+        (
+            "id % 4 = 7",
+            Vec::new(),
+            0,
+            "a key no row has opens no file",
+        ),
+    ] {
+        assert_eq!(
+            ids_and_files_where(&table, filter).await,
+            (expected, files),
+            "{why} (WHERE {filter})"
+        );
+    }
+}
+
+/// A partitioned dataset under `runtime.params.cayenne_vnext` keeps its rows in one
+/// table with one schema, so its schema evolves in place as an unpartitioned
+/// dataset's does, except for a column its key reads: each file's tag was computed
+/// at that column's type.
+#[tokio::test]
+async fn a_partitioned_dataset_in_the_location_evolves_in_place_except_its_key_columns() {
+    use arrow_tools::schema_evolution::WideningPlan;
+
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "evolving";
+    let source = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["id % 4"],
+    );
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 0..3_000).await;
+
+    let relax_key = WideningPlan {
+        added_columns: Vec::new(),
+        widened_columns: Vec::new(),
+        relaxed_nullability: vec!["id".to_string()],
+        evolved_schema: Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ])),
+    };
+    let error = accelerator
+        .evolve_table_schema(name, &source, &relax_key)
+        .await
+        .expect_err("a column the key reads keeps its type");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Invalid Cayenne acceleration configuration: Cannot evolve Cayenne schema for '{name}' in place: The column `id` is part of the dataset's primary key, a unique or index constraint, or its `partition_by`, and cannot be relaxed from non-nullable to nullable"
+        ),
+    );
+
+    let add_and_relax = WideningPlan {
+        added_columns: vec![Arc::new(Field::new("added", DataType::Utf8, true))],
+        widened_columns: Vec::new(),
+        relaxed_nullability: vec!["v".to_string()],
+        evolved_schema: Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, true),
+            Field::new("added", DataType::Utf8, true),
+        ])),
+    };
+    accelerator
+        .evolve_table_schema(name, &source, &add_and_relax)
+        .await
+        .expect("a column the key does not read evolves in place");
+    let stored = accelerator
+        .catalog_for_source(&source)
+        .await
+        .expect("the dataset's catalog")
+        .get_table(name)
+        .await
+        .expect("the dataset's table");
+    let fields: Vec<(&str, bool)> = stored
+        .schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.is_nullable()))
+        .collect();
+    assert_eq!(
+        (fields, stored.vortex_config.partition_spec.is_some()),
+        (vec![("id", false), ("v", true), ("added", true)], true),
+        "the stored schema evolved and the table kept its key"
+    );
+}
+
+/// A partitioned dataset under `runtime.params.cayenne_vnext` keeps the key its
+/// files are tagged with. A reformatted expression is the same key; any other key,
+/// or none, is refused with the fix unless the dataset is rebuilt from its source,
+/// and `mode: file_create` reloads it under the new key.
+#[tokio::test]
+async fn a_partitioned_dataset_in_the_location_keeps_its_key_until_reloaded() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "rekeyed";
+    let first = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["id % 4"],
+    );
+    let (accelerator, table) = start(&first).await;
+    load(&accelerator, &first, &table, 0..3_000).await;
+    drop((accelerator, table));
+
+    let reformatted = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["  id   %  4 "],
+    );
+    let (accelerator, table) = start(&reformatted).await;
+    assert_eq!(
+        row_count(&table).await,
+        3_000,
+        "a reformatted key keeps the table"
+    );
+    drop((accelerator, table));
+
+    for (expressions, configured) in [
+        (&["id % 8"][..], "'partition_by: [id % 8]'"),
+        (&[][..], "no 'partition_by'"),
+    ] {
+        let changed = partitioned_in_location(
+            base.path(),
+            name,
+            Mode::File,
+            RefreshMode::Append,
+            expressions,
+        );
+        let accelerator = Arc::new(CayenneAccelerator::new());
+        let registry = Arc::new(AcceleratorEngineRegistry::new());
+        registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+            )
+            .await;
+        accelerator.init(&changed).await.expect("init");
+        let acceleration = changed.acceleration().expect("acceleration").clone();
+        let error = registry
+            .create_accelerator_table(
+                TableReference::bare(name),
+                schema(),
+                None,
+                &acceleration,
+                changed.secrets(),
+                Some(&changed),
+                Arc::new(SessionContext::new()),
+            )
+            .await
+            .expect_err("another key is refused");
+        let data_accelerator_api::Error::EngineRejectedConfiguration { source } = error else {
+            panic!("refused as configuration, not retried: {error:?}");
+        };
+        assert_eq!(
+            source.to_string(),
+            format!(
+                "Failed to load dataset {name} (cayenne): its acceleration data was written partitioned by [id % 4], but the dataset now sets {configured}. Cayenne does not re-partition existing acceleration data. To keep using the existing data, restore the 'partition_by' it was written with. To apply the new 'partition_by' instead, start Spice once with `acceleration.mode: file_create` to reload the dataset from the source. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            ),
+            "partition_by {expressions:?}"
+        );
+    }
+
+    let rebuilt = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Full,
+        &["id % 8"],
+    );
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let registry = Arc::new(AcceleratorEngineRegistry::new());
+    registry
+        .register_accelerator_engine(
+            Engine::Cayenne,
+            Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+        )
+        .await;
+    accelerator.init(&rebuilt).await.expect("init");
+    let acceleration = rebuilt.acceleration().expect("acceleration").clone();
+    let error = registry
+        .create_accelerator_table(
+            TableReference::bare(name),
+            schema(),
+            None,
+            &acceleration,
+            rebuilt.secrets(),
+            Some(&rebuilt),
+            Arc::new(SessionContext::new()),
+        )
+        .await
+        .expect_err("a dataset rebuilt from its source is rebuilt under the new key");
+    assert!(
+        matches!(error, data_accelerator_api::Error::RebuildRequired { .. }),
+        "the runtime rebuilds it: {error:?}"
+    );
+    drop((accelerator, registry));
+
+    let reloaded = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::FileCreate,
+        RefreshMode::Append,
+        &["id % 8"],
+    );
+    let (accelerator, table) = start(&reloaded).await;
+    assert_eq!(row_count(&table).await, 0, "file_create starts empty");
+    load(&accelerator, &reloaded, &table, 0..800).await;
+    let tags = file_tags(&accelerator, &reloaded).await;
+    let distinct: std::collections::BTreeSet<_> = tags.iter().flatten().collect();
+    assert_eq!(
+        (tags.iter().all(Option::is_some), distinct.len()),
+        (true, 8),
+        "reloaded under the new key: {tags:?}"
+    );
+}

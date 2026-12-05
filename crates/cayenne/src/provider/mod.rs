@@ -107,6 +107,7 @@ pub(crate) mod on_conflict;
 pub mod orphan_sweep;
 pub(crate) mod overwrite;
 pub(crate) mod overwrite_postpass;
+pub mod partition_key;
 pub mod partitioned_wal;
 pub(crate) mod pk_deletion_mode;
 pub(crate) mod pk_index;
@@ -248,6 +249,21 @@ pub enum Error {
     /// An accelerator option is incompatible with the table schema.
     #[snafu(display("Invalid configuration for table '{table}': {message}"))]
     InvalidConfiguration { table: String, message: String },
+
+    /// A table is opened with a partition key other than the one it records.
+    /// The accelerator words it for the dataset; this text names the table.
+    #[snafu(display(
+        "Failed to open table '{table}': its files are partitioned by [{}], but it is configured to partition by [{}]. A table's partition key cannot change in place, so the table must be rebuilt with the new key",
+        stored.join(", "),
+        configured.join(", ")
+    ))]
+    PartitionKeyChanged {
+        table: String,
+        /// The expressions of the key the table records; empty when it has none.
+        stored: Vec<String>,
+        /// The expressions of the key it was opened with; empty when it has none.
+        configured: Vec<String>,
+    },
 
     /// A `mode: memory` (in-RAM) table reached its configured memory limit. Memory
     /// mode never spills to disk, so the write is rejected rather than silently

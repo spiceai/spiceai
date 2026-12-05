@@ -191,11 +191,12 @@ pub fn emit_schema_evolution_event(dataset_name: &str, action: &str, change: &st
 }
 
 /// Column names referenced by the dataset's primary key / unique / index
-/// constraints, merged from the acceleration settings (`primary_key`, `indexes`,
-/// `on_conflict`) and any provider-derived constraints (positional indices
-/// resolved against `provider_schema`). These feed the classifier's constraint
-/// guard: widening or relaxing the nullability of any of them is Incompatible
-/// because engines persist typed key encodings.
+/// constraints and its `partition_by` expressions, merged from the acceleration
+/// settings (`primary_key`, `indexes`, `on_conflict`, `partition_by`) and any
+/// provider-derived constraints (positional indices resolved against
+/// `provider_schema`). These feed the classifier's constraint guard: widening or
+/// relaxing the nullability of any of them is Incompatible because engines persist
+/// typed key encodings, and partition keys computed at the column's type.
 #[must_use]
 pub fn dataset_constraint_columns(
     dataset: &DatasetSpec,
@@ -213,6 +214,12 @@ pub fn dataset_constraint_columns(
         for on_conflict in acceleration.on_conflict.keys() {
             columns.extend(on_conflict.iter().map(ToString::to_string));
         }
+        for partition in &acceleration.partition_by {
+            columns.extend(partition_key_columns(
+                &partition.expression,
+                provider_schema,
+            ));
+        }
     }
     if let Some(constraints) = provider_constraints {
         for constraint in constraints.iter() {
@@ -226,6 +233,60 @@ pub fn dataset_constraint_columns(
     }
     columns.sort_unstable();
     columns.dedup();
+    columns
+}
+
+/// The columns of `schema` a `partition_by` expression may read: each column the
+/// parsed expression names, an unquoted name ignoring ASCII case and a quoted one
+/// exactly. Function names, keywords and the fields of `EXTRACT` are not column
+/// references, so a column that shares their name is not taken.
+///
+/// Taking too many is safe, where too few is not: a column taken for one the key
+/// reads keeps its type instead of widening in place. An expression that does not
+/// parse fails its dataset where it is planned; until then it may read any column.
+fn partition_key_columns(expression: &str, schema: &Schema) -> Vec<String> {
+    use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Ident, visit_expressions};
+    use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+    use std::ops::ControlFlow;
+
+    let every_column = || {
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+    };
+    let Ok(parsed) = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(expression)
+        .and_then(|mut parser| parser.parse_expr())
+    else {
+        return every_column();
+    };
+    let column_named = |ident: &Ident| {
+        schema
+            .fields()
+            .iter()
+            .find(|field| {
+                if ident.quote_style.is_some() {
+                    *field.name() == ident.value
+                } else {
+                    field.name().eq_ignore_ascii_case(&ident.value)
+                }
+            })
+            .map(|field| field.name().clone())
+    };
+    let mut columns = Vec::new();
+    let _: ControlFlow<()> = visit_expressions(&parsed, |expr| {
+        let named = match expr {
+            SqlExpr::Identifier(ident) => Some(ident),
+            // `t.col`: the column is the last part.
+            SqlExpr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        };
+        columns.extend(named.and_then(column_named));
+        ControlFlow::Continue(())
+    });
     columns
 }
 
@@ -294,6 +355,69 @@ pub fn restrict_schema_to(schema: &Schema, allowed: &Schema) -> SchemaRef {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field};
+
+    /// A dataset's `partition_by` expressions name its key columns: each column an
+    /// expression reads is one, a function that shares a column's name is not, and an
+    /// expression that does not tokenize may read any column.
+    #[test]
+    fn a_dataset_constrains_the_columns_its_partition_by_reads() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("Tenant", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, true),
+            Field::new("bucket", DataType::Int64, true),
+            Field::new("note", DataType::Utf8, true),
+            Field::new("year", DataType::Int32, true),
+        ]);
+        let constrained = |expressions: &[&str]| {
+            let mut dataset = DatasetSpec::new(
+                "s3://bucket/data/",
+                datafusion::common::TableReference::bare("ev"),
+            );
+            dataset.acceleration = Some(Acceleration {
+                partition_by: expressions
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(index, expression)| spicepod::partitioning::PartitionedBy {
+                            name: format!("k{index}"),
+                            expression: (*expression).to_string(),
+                        },
+                    )
+                    .collect(),
+                ..Default::default()
+            });
+            dataset_constraint_columns(&dataset, None, &schema)
+        };
+        for (expressions, expected) in [
+            (&[][..], &[][..]),
+            (&["bucket(64, tenant)"][..], &["Tenant"][..]),
+            (
+                &["date_trunc('hour', ts)", "\"Tenant\""][..],
+                &["Tenant", "ts"][..],
+            ),
+            (&["id % 4"][..], &["id"][..]),
+            (&["bucket(8, bucket)"][..], &["bucket"][..]),
+            (&["'note'"][..], &[][..]),
+            (&["CAST(id AS VARCHAR) || 'x'"][..], &["id"][..]),
+            // `YEAR` is the field `EXTRACT` takes, not the `year` column.
+            (&["CAST(EXTRACT(YEAR FROM ts) AS BIGINT)"][..], &["ts"][..]),
+            (&["year + 1"][..], &["year"][..]),
+            (&["ev.ts"][..], &["ts"][..]),
+            // A quoted name is the column of exactly that name.
+            (&["\"tenant\""][..], &[][..]),
+            (
+                &["'unterminated"][..],
+                &["Tenant", "bucket", "id", "note", "ts", "year"][..],
+            ),
+        ] {
+            assert_eq!(
+                constrained(expressions),
+                expected,
+                "partition_by {expressions:?}"
+            );
+        }
+    }
 
     fn widening_plan(
         added: Vec<FieldRef>,

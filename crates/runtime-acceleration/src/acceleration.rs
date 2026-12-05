@@ -179,8 +179,9 @@ pub fn unset_refresh_mode_for_connector(connector: &str) -> RefreshMode {
 /// instances.
 ///
 /// Only a dataset the object-native Cayenne metastore holds is named: a
-/// `cayenne` acceleration in a file mode without `partition_by`. A dataset
-/// accelerated elsewhere never opens in that metastore, so a write unit
+/// `cayenne` acceleration in a file mode, with or without `partition_by`
+/// (a partitioned one is one table there, each file tagged with its key). A
+/// dataset accelerated elsewhere never opens in that metastore, so a write unit
 /// waiting for it would never open its writes.
 ///
 /// # Errors
@@ -201,7 +202,6 @@ pub async fn shared_change_consumer(
                 Ok(Engine::Cayenne)
             )
             && !matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
-            && acceleration.partition_by.is_empty()
     });
     if !in_object_native_metastore
         || dataset.from.split_once(':').map(|(connector, _)| connector) != Some("postgres")
@@ -1580,9 +1580,11 @@ mod tests {
                 serde_json::json!({ "enabled": false, "engine": "cayenne", "mode": "file" }),
                 false,
             ),
+            // A partitioned dataset is one table in the object-native metastore,
+            // its files tagged with their keys, so it shares the slot too.
             (
                 serde_json::json!({ "enabled": true, "engine": "cayenne", "mode": "file", "partition_by": ["bucket(4, id)"] }),
-                false,
+                true,
             ),
         ];
         let secrets = slot_secrets();

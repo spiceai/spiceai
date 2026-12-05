@@ -60,10 +60,8 @@ pub(crate) mod boot_clock;
 pub mod catalog;
 pub mod catalog_provider;
 pub mod cayenne_catalog;
-#[cfg(feature = "partition-table-provider")]
 pub mod ddl;
 pub mod hll;
-#[cfg(feature = "partition-table-provider")]
 pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
@@ -101,7 +99,6 @@ pub fn is_clusterable_type(data_type: &arrow_schema::DataType) -> bool {
     provider::clustering::is_clusterable(data_type)
 }
 pub mod optimizer_rules;
-#[cfg(feature = "partition-table-provider")]
 pub(crate) mod partition_creator;
 pub mod partition_naming;
 pub mod provider;
@@ -144,7 +141,6 @@ pub use metadata::{
 pub use metastore::sqlite::{
     SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config, sqlite_metastore_config,
 };
-#[cfg(feature = "partition-table-provider")]
 pub use partition_creator::{CayennePartitionCreator, partition_column_labels};
 pub use provider::RebuildableWrite;
 pub use provider::constants::{

@@ -976,21 +976,37 @@ impl Domain {
             Some(serde_json::to_string(&options.vortex_config).map_err(invalid)?);
         let (path, path_is_relative) =
             state_reader::stored_path(inner.reader.anchor.as_deref(), &options.base_path);
-        inner
-            .commit(vec![Action::new(Kind::CreateTable(proto::CreateTable {
-                table_id: id.clone(),
-                name: options.table_name,
-                path,
-                path_is_relative,
-                schema,
-                primary_key_json,
-                on_conflict_json: options.on_conflict.as_ref().map(ToString::to_string),
-                partition_column: options.partition_column,
-                vortex_config_json,
-                current_snapshot_id: snapshot,
-                seq: 0,
-            }))])
-            .await?;
+        let mut actions = vec![Action::new(Kind::CreateTable(proto::CreateTable {
+            table_id: id.clone(),
+            name: options.table_name,
+            path,
+            path_is_relative,
+            schema,
+            primary_key_json,
+            on_conflict_json: options.on_conflict.as_ref().map(ToString::to_string),
+            partition_column: options.partition_column,
+            vortex_config_json,
+            current_snapshot_id: snapshot,
+            seq: 0,
+        }))];
+        // In the record that creates the table, so no build ever sees the
+        // table without its spec, and one that predates the spec refuses it.
+        if let Some(fields) = &options.vortex_config.partition_spec {
+            actions.push(Action::new(Kind::SetPartitionSpec(
+                proto::SetPartitionSpec {
+                    table_id: id.clone(),
+                    fields: fields
+                        .iter()
+                        .map(|field| proto::PartitionField {
+                            name: field.name.clone(),
+                            expression: field.expression.clone(),
+                            column: field.column.clone(),
+                        })
+                        .collect(),
+                },
+            )));
+        }
+        inner.commit(actions).await?;
         Ok(id)
     }
     pub(super) async fn persist_schema(
@@ -1149,8 +1165,12 @@ impl Inner {
         }
         if !options.vortex_config.schema_evolution.is_disabled() {
             use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+            let constraint_columns = crate::metadata::constraint_columns(
+                &stored.primary_key,
+                stored.vortex_config.partition_spec.as_deref(),
+            );
             let context = EvolutionContext {
-                constraint_columns: &stored.primary_key,
+                constraint_columns: &constraint_columns,
             };
             if let SchemaEvolution::Widening(plan) =
                 classify(&stored.schema, &options.schema, &context)
