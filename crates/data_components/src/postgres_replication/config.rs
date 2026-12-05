@@ -188,6 +188,18 @@ pub struct ReplicationParams {
     /// that depends on the hold lapsing is otherwise unreachable in under five
     /// minutes. Read from the params of whichever member opened the slot.
     pub unclaimed_reservation_grace: Duration,
+
+    /// The generated slot this dataset used before its slot was named for its
+    /// state location. `None` when there is no such slot: the dataset names its
+    /// slot explicitly (every copy shares that name), or its acceleration is
+    /// not shared through a state location.
+    ///
+    /// Internal, not a spicepod parameter. The connector sets it from
+    /// [`super::previous_slot::previous_slot_name`]. Once the location-scoped
+    /// slot is in place, attaching drops this slot if nothing consumes it, so
+    /// the source does not retain WAL for it; a rollback to the previous
+    /// release rebuilds from the source.
+    pub previous_slot: Option<String>,
 }
 
 impl ReplicationParams {
@@ -885,6 +897,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             pg_output_format: PgOutputFormat::Binary,
             unclaimed_reservation_grace:
                 crate::postgres_replication::shared::DEFAULT_UNCLAIMED_RESERVATION_GRACE,
+            previous_slot: None,
         }
     }
 
