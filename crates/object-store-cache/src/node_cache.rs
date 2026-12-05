@@ -3020,6 +3020,58 @@ impl Staging {
         }
     }
 
+    /// Block `index` of a `size`-byte upload and the blocks right after it
+    /// that `window` holds claims for, read in one blocking call, each with
+    /// an upload permit taken before the read, so the blocks held in memory
+    /// stay within the permits. Empty, and each block is then read on its
+    /// own, when fewer than two permits are free now or the read fails (those
+    /// reads count the failure).
+    async fn read_claimed(
+        &self,
+        index: u64,
+        size: u64,
+        window: &VecDeque<(BlockKey, Option<SlotGuard>)>,
+    ) -> VecDeque<(Bytes, OwnedSemaphorePermit)> {
+        let claimed = 1 + window.iter().take_while(|(_, slot)| slot.is_some()).count();
+        let run = claimed.min(self.core.upload_permits.available_permits());
+        let Some(file) = self.file.get().map(Arc::clone).filter(|_| run > 1) else {
+            return VecDeque::new();
+        };
+        let Some(mut permits) = u32::try_from(run)
+            .ok()
+            .and_then(|n| Arc::clone(&self.core.upload_permits).try_acquire_many_owned(n).ok())
+        else {
+            return VecDeque::new();
+        };
+        let b = self.core.tuning.block_bytes;
+        let start = index.saturating_mul(b);
+        let lens: Vec<usize> = (index..index + run as u64)
+            .map(|i| to_usize(b.min(size.saturating_sub(i.saturating_mul(b)))))
+            .collect();
+        let Ok(blocks) = self
+            .run_staged(StagingOp::Read, move || read_staged_run(&file, start, &lens))
+            .await
+        else {
+            return VecDeque::new();
+        };
+        // One permit per block; the last block takes what is left.
+        let mut out = VecDeque::with_capacity(run);
+        let mut blocks = blocks.into_iter();
+        while out.len() + 1 < run {
+            let Some(permit) = permits.split(1) else {
+                break;
+            };
+            let Some(block) = blocks.next() else {
+                break;
+            };
+            out.push_back((block, permit));
+        }
+        if let Some(block) = blocks.next() {
+            out.push_back((block, permits));
+        }
+        out
+    }
+
     /// Runs staging operation `op` on a blocking thread, the staging hook
     /// first; an I/O error or a failed task is returned as its message.
     async fn run_staged<T: Send + 'static>(
@@ -3156,6 +3208,23 @@ fn read_staged(_file: &std::fs::File, _offset: u64, _len: usize) -> std::io::Res
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// The staged blocks of `lens` bytes each from `offset` on, each in a buffer
+/// of its own, so a block held for its entry write holds no other's bytes.
+fn read_staged_run(
+    file: &std::fs::File,
+    offset: u64,
+    lens: &[usize],
+) -> std::io::Result<Vec<Bytes>> {
+    let mut at = offset;
+    lens.iter()
+        .map(|&len| {
+            let block = read_staged(file, at, len)?;
+            at += len as u64;
+            Ok(block)
+        })
+        .collect()
+}
+
 /// Writes the discard marker with `reason` and syncs it and its directory.
 fn write_discard_marker(dir: &std::path::Path, reason: &str) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -3233,6 +3302,8 @@ impl AdmitUpload {
             core.count_dropped_upload(size);
             return;
         }
+        // Staged blocks read ahead together, each with its upload permit.
+        let mut read_ahead: VecDeque<(Bytes, OwnedSemaphorePermit)> = VecDeque::new();
         for index in 0..blocks {
             let mut ready = None;
             // The window holds every block from `index` to the last claimed.
@@ -3242,11 +3313,20 @@ impl AdmitUpload {
             if let Some(slot) = slot {
                 let offset = index.saturating_mul(b);
                 let len = to_usize(b.min(size.saturating_sub(offset)));
+                if read_ahead.is_empty()
+                    && let UploadSource::Staged(staging) = &source
+                {
+                    read_ahead = staging.read_claimed(index, size, &window).await;
+                }
+                let block = match read_ahead.pop_front() {
+                    Some((block, permit)) => Some((block, Some(permit))),
+                    None => source.block(offset, len).await.map(|block| (block, None)),
+                };
                 // Dropping the slot fails it: waiting reads go to the store.
-                match source.block(offset, len).await {
-                    Some(block) => {
+                match block {
+                    Some((block, permit)) => {
                         slot.ready(block.clone(), &meta);
-                        ready = Some((slot, block));
+                        ready = Some((slot, block, permit));
                     }
                     None => add(&core.counters.dropped_fills, 1),
                 }
@@ -3259,14 +3339,20 @@ impl AdmitUpload {
                 let slot = core.claim_upload(&key, ticket.generation);
                 window.push_back((key, slot));
             }
-            let Some((slot, block)) = ready else {
+            let Some((slot, block, permit)) = ready else {
                 continue;
             };
             // Back-pressure per block: waits for an earlier block to be
             // written rather than drop this one.
-            let Ok(permit) = Arc::clone(&core.upload_permits).acquire_owned().await else {
-                add(&core.counters.dropped_fills, 1);
-                continue;
+            let permit = match permit {
+                Some(permit) => permit,
+                None => match Arc::clone(&core.upload_permits).acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        add(&core.counters.dropped_fills, 1);
+                        continue;
+                    }
+                },
             };
             let job = WriteJob {
                 key,
