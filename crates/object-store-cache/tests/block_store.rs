@@ -17,7 +17,7 @@ limitations under the License.
 //! The slab store's contract: bytes round-trip and survive a reopen, a
 //! same-length corruption, a truncation or another block's entry is a miss
 //! (never other bytes), interrupted writes leave nothing behind, a slab whose
-//! files do not load is quarantined alone, and the rescan and reclaim paths.
+//! files do not verify is quarantined alone, and the rescan and reclaim paths.
 
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -1206,11 +1206,15 @@ async fn slab_id_at_u32_max_does_not_overflow() {
     );
 }
 
+/// A slab whose files cannot be read at open (an I/O error, not a file that
+/// does not verify) is left in place and not loaded, and a later open that
+/// can read it serves its blocks.
 #[tokio::test]
-async fn unreadable_slab_files_quarantine_only_their_slab() {
+async fn unreadable_slab_files_are_kept_for_a_later_open() {
     // Three slabs of three entries. Slab 0's index cannot be read (a
     // directory is in its place) and slab 1 has no index and a `.dat` that
-    // cannot be opened: each is dropped, and slab 2 opens as it was.
+    // cannot be opened: neither is loaded nor deleted, and slab 2 opens as
+    // it was.
     let tmp = tempfile::tempdir().expect("tempdir");
     let len = 4096;
     let slab = 3 * entry_len(len as u64);
@@ -1233,12 +1237,12 @@ async fn unreadable_slab_files_quarantine_only_their_slab() {
     let store = SlabStore::open(tmp.path(), slab)
         .await
         .expect("open with two unreadable slabs");
-    assert_eq!(store.counters().quarantined_slabs, 2);
+    assert_eq!(store.counters().quarantined_slabs, 0);
     assert_eq!(store.len(), 3);
     for i in 0..6 {
         assert!(
             store.get(&key(i)).await.expect("get").is_none(),
-            "block {i} of a quarantined slab was served"
+            "block {i} of an unread slab was served"
         );
     }
     for i in 6..9 {
@@ -1250,18 +1254,35 @@ async fn unreadable_slab_files_quarantine_only_their_slab() {
             "block {i}"
         );
     }
-    assert!(!slabs.join("slab-00000000.dat").exists());
-    assert!(!slabs.join("slab-00000001.dat").exists());
+    assert!(slabs.join("slab-00000000.dat").exists());
+    assert!(slabs.join("slab-00000001.dat").exists());
     // A new slab takes a new number.
     store
         .put(&key(20), block(20, len), &StoredMeta::NONE)
         .await
-        .expect("put after quarantine");
+        .expect("put beside the unread slabs");
     assert!(
         slabs.join("slab-00000003.dat").exists(),
         "{:?}",
         slab_names(tmp.path())
     );
+    store.close().await.expect("close");
+    drop(store);
+
+    // Once the files can be read, every block is served again.
+    std::fs::remove_dir(slabs.join("slab-00000000.idx")).expect("rm idx 0 dir");
+    set_mode(&slabs.join("slab-00000001.dat"), 0o600);
+    let store = SlabStore::open(tmp.path(), slab).await.expect("reopen");
+    assert_eq!(store.counters().quarantined_slabs, 0);
+    for i in (0..9).chain([20]) {
+        assert!(
+            same(
+                store.get(&key(i)).await.expect("get").as_ref(),
+                &block(i, len)
+            ),
+            "block {i} after the files can be read"
+        );
+    }
 }
 
 #[tokio::test]

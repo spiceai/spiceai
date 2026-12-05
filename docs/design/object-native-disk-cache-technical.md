@@ -762,7 +762,8 @@ progress or finds the entry written.
 | Volume filled by another writer | The next check (within 1 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
 | Disk full on an entry write | The write fails and is counted; the read already returned its bytes. | Crate |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched from the store. | Crate |
-| Corrupt `.idx`, `.del`, or unreadable slab at open | That slab is quarantined; the others open. | Crate |
+| Corrupt `.idx` or `.del` at open | That slab is quarantined; the others open. | Crate |
+| Unreadable slab at open (I/O error, permission) | That slab is left in place and not loaded; the others open, and a later open loads it. | Crate |
 | Slow disk | Entry writes stay off the query path. A slow read of a resident block is not timed out. | Crate |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store itself. | Crate |
 | Store returns another size | The read goes to the store; the remembered size is dropped. | Crate |

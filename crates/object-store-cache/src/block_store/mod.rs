@@ -395,8 +395,8 @@ pub struct StoreCounters {
     pub corrupt_reads: u64,
     /// Block bytes of the entries counted in `corrupt_reads`.
     pub corrupt_bytes: u64,
-    /// Slabs dropped at open because one of their files did not verify or
-    /// could not be read.
+    /// Slabs dropped at open because one of their files did not verify. A
+    /// slab whose files could not be read is not loaded and not counted.
     pub quarantined_slabs: u64,
     /// Bytes of [`BlockStore::disk_bytes`] given back since the open; never
     /// decreases.

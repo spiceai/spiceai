@@ -382,7 +382,7 @@ pub struct NodeCacheStats {
     /// Waits on another read's fetch that timed out and read the store.
     pub shared_wait_timeouts: u64,
     /// Slabs dropped when the cache was opened because one of their files did
-    /// not verify or could not be read; their blocks are read from the store.
+    /// not verify; their blocks are read from the store.
     pub quarantined_slabs: u64,
     /// Bytes on disk the cache's files take, headers, padding and removed
     /// entries not yet reclaimed included.
