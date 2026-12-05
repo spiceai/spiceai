@@ -35,6 +35,7 @@ limitations under the License.
 //! first.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use arrow::error::ArrowError;
 use rayon::prelude::*;
@@ -53,6 +54,28 @@ pub const COMPRESS_MIN_BYTES: usize = 64 * 1024;
 /// several-fold at it, and the entry is compressed inside the serialized write.
 const ZSTD_LEVEL: i32 = 1;
 
+/// The most threads [`compress_pool`] runs. An append's entry is compressed inside the serialized
+/// write, so every queued append waits on it; on rayon's global pool that compression queues
+/// behind whatever else runs there (an OTLP export's decode tasks, for one). A pool of its own
+/// keeps it off that queue, and a few threads cover the frames of one entry.
+const COMPRESS_POOL_MAX_THREADS: usize = 8;
+
+static COMPRESS_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(COMPRESS_POOL_MAX_THREADS.min(rayon::current_num_threads()))
+        .thread_name(|index| format!("cayenne-inline-zstd-{index}"))
+        .build()
+        .ok()
+});
+
+/// The pool to run [`compress`] on: its own, of at most [`COMPRESS_POOL_MAX_THREADS`] threads and
+/// never more than rayon's global pool has. `None` when the pool could not be started; callers
+/// then use the global pool.
+#[must_use]
+pub fn compress_pool() -> Option<&'static rayon::ThreadPool> {
+    COMPRESS_POOL.as_ref()
+}
+
 const HEADER_BYTES: usize = MAGIC.len() + 8 + 4;
 const FRAME_ENTRY_BYTES: usize = 4 + 4;
 
@@ -67,7 +90,7 @@ pub fn worth_compressing(len: usize) -> bool {
 /// to compress.
 ///
 /// CPU-bound: call it off the async runtime. Its frames compress in parallel on
-/// rayon's pool.
+/// the rayon pool it runs in ([`compress_pool`] for the write path).
 #[must_use]
 pub fn compress(ipc: Vec<u8>) -> Vec<u8> {
     if !worth_compressing(ipc.len()) {

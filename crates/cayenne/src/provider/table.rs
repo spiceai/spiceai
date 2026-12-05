@@ -37324,19 +37324,24 @@ impl CayenneTableProvider {
     }
 
     /// The payload to store for an inline entry's IPC stream
-    /// ([`crate::inline_payload::compress`]), compressed on rayon rather than on
-    /// the async task when the stream is long enough to be compressed.
+    /// ([`crate::inline_payload::compress`]), compressed on its own rayon pool
+    /// ([`crate::inline_payload::compress_pool`]) rather than on the async task
+    /// when the stream is long enough to be compressed.
     async fn compress_inline_payload(&self, ipc_bytes: Vec<u8>) -> Result<Vec<u8>> {
         if !crate::inline_payload::worth_compressing(ipc_bytes.len()) {
             return Ok(ipc_bytes);
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        rayon::spawn(move || {
+        let job = move || {
             let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::inline_payload::compress(ipc_bytes)
             }));
             let _ = tx.send(stored);
-        });
+        };
+        match crate::inline_payload::compress_pool() {
+            Some(pool) => pool.spawn(job),
+            None => rayon::spawn(job),
+        }
         match rx.await {
             Ok(Ok(stored)) => Ok(stored),
             Ok(Err(_)) | Err(_) => Err(Error::Internal {
