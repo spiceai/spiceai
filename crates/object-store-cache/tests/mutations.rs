@@ -35,8 +35,9 @@ use object_store_cache::testing::{
 use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
 
-use crate::read_path::{MIB, TestStore, assert_same, config, data, put};
-use crate::support::{FaultStore, poll_until, reclaim_one};
+use crate::support::{
+    FaultStore, MIB, TestStore, assert_same, config, data, poll_until, put, reclaim_one,
+};
 
 const NS: &str = "s3://bucket/";
 

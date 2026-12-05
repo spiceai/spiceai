@@ -41,8 +41,10 @@ use object_store_cache::{
 };
 use tokio::sync::Notify;
 
-use crate::read_path::{MIB, TestStore, all_paths, assert_same, data, find_in_slabs, put};
-use crate::support::{FaultStore, RoomyVolume, poll_until};
+use crate::support::{
+    FaultStore, MIB, RoomyVolume, TestStore, all_paths, assert_same, data, find_in_slabs,
+    poll_until, put,
+};
 
 // ---------------------------------------------------------------------------
 // Volumes and block stores

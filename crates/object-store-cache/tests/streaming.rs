@@ -29,8 +29,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::NodeCache;
 use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 
-use crate::read_path::{MIB, TestStore, all_paths, config, data, put};
-use crate::support::FaultStore;
+use crate::support::{FaultStore, MIB, TestStore, all_paths, config, data, put};
 
 const SIZE: u64 = 4 * MIB;
 

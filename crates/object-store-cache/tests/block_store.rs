@@ -28,7 +28,7 @@ use object_store_cache::testing::{
     BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, entry_len,
 };
 
-use crate::support::reclaim_one;
+use crate::support::{data, reclaim_one};
 
 const MIB: usize = 1 << 20;
 
@@ -55,19 +55,9 @@ fn key(i: u64) -> BlockKey {
     )
 }
 
-/// Deterministic bytes for block `seed` (splitmix64).
+/// Deterministic bytes for block `seed`.
 fn block(seed: u64, len: usize) -> Bytes {
-    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
-    let mut out = Vec::with_capacity(len + 8);
-    while out.len() < len {
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = x;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
-    }
-    out.truncate(len);
-    Bytes::from(out)
+    data(seed, u64::try_from(len).expect("len"))
 }
 
 /// The slab file and offset of the first data byte of `data`.

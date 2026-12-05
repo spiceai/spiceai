@@ -44,8 +44,9 @@ use object_store_cache::{Cacheable, NodeCache};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::read_path::{MIB, TestStore, assert_same, config, data, put};
-use crate::support::{FaultStore, ThreadGate, poll_until};
+use crate::support::{
+    FaultStore, MIB, TestStore, ThreadGate, assert_same, config, data, poll_until, put,
+};
 
 const NS: &str = "s3://bucket/";
 

@@ -14,10 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Test doubles and helpers the test modules share: a block store with
-//! injectable faults, a volume with plenty of room, polling, and reclaiming
-//! one slab at a time.
+//! Test doubles and helpers the test modules share: an object store and a
+//! block store with injectable faults, a volume with plenty of room, the
+//! default cache config, deterministic data, polling, and reclaiming one slab
+//! at a time.
 
+use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,11 +28,20 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+};
 use object_store_cache::testing::{
     BlockHeat, BlockKey, BlockStore, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
     StoreCounters, StoredMeta,
 };
-use object_store_cache::{Error, Space, VolumeSpace};
+use object_store_cache::{Cacheable, Error, NodeCacheConfig, Space, VolumeSpace};
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 /// A block store over another that forwards every call, with faults a test
@@ -268,4 +279,311 @@ impl Drop for OpenOnDrop {
     fn drop(&mut self) {
         self.0.open();
     }
+}
+
+pub(crate) const MIB: u64 = 1 << 20;
+
+/// Called with each path as it reaches [`TestStore`]'s delete.
+pub(crate) type DeleteHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// An in-memory store that counts GETs and HEADs, and can fail every call,
+/// fail only HEADs, fail deletes, delay every GET, or stall the first GET (or
+/// `get_ranges`, or, with `stall_heads`, HEAD) of one path until released (and
+/// then fail it, with `fail_stalled`). A delete hook sees each path as its
+/// delete arrives.
+#[derive(Default)]
+pub(crate) struct TestStore {
+    pub(crate) inner: InMemory,
+    pub(crate) gets: AtomicU64,
+    pub(crate) heads: AtomicU64,
+    pub(crate) fail: AtomicBool,
+    pub(crate) fail_heads: AtomicBool,
+    pub(crate) fail_stalled: AtomicBool,
+    pub(crate) stall_heads: AtomicBool,
+    pub(crate) get_delay: Mutex<Duration>,
+    pub(crate) stall: Mutex<Option<(Path, Arc<Notify>)>>,
+    pub(crate) get_started: Notify,
+    pub(crate) fail_deletes: AtomicBool,
+    pub(crate) delete_hook: Mutex<Option<DeleteHook>>,
+    /// `(n, path, bytes)`: the `n`th GET (counting every GET) first replaces
+    /// `path` with `bytes` behind the wrapper's back, then is served.
+    pub(crate) swap_before_get: Mutex<Option<(u64, Path, Bytes)>>,
+    /// Reports a version for every object (`v` and its e-tag), as a
+    /// versioned bucket does, and serves a GET pinned to another version as
+    /// a precondition failure.
+    pub(crate) versioned: AtomicBool,
+}
+
+impl TestStore {
+    fn check(&self) -> object_store::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "TestStore",
+                source: "store unreachable".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn gets(&self) -> u64 {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the release if this is the stalled call; signals
+    /// `get_started` first.
+    async fn stall_point(&self, location: &Path) -> object_store::Result<()> {
+        self.get_started.notify_waiters();
+        let gate = {
+            let mut stall = self.stall.lock();
+            if stall.as_ref().is_some_and(|(p, _)| p == location) {
+                stall.take().map(|(_, n)| n)
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+            if self.fail_stalled.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "TestStore",
+                    source: "stalled GET failed".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for TestStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TestStore")
+    }
+}
+
+impl fmt::Debug for TestStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TestStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for TestStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.check()?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.check()?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.check()?;
+        if options.head {
+            self.heads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_heads.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "TestStore",
+                    source: "HEAD refused".into(),
+                });
+            }
+            if self.stall_heads.load(Ordering::SeqCst) {
+                self.stall_point(location).await?;
+            }
+        } else {
+            let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+            let swap = {
+                let mut swap = self.swap_before_get.lock();
+                if swap.as_ref().is_some_and(|(at, _, _)| *at == n) {
+                    swap.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, path, bytes)) = swap {
+                self.inner.put(&path, PutPayload::from_bytes(bytes)).await?;
+            }
+            self.stall_point(location).await?;
+            let delay = *self.get_delay.lock();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        if !self.versioned.load(Ordering::SeqCst) {
+            return self.inner.get_opts(location, options).await;
+        }
+        let mut options = options;
+        let pinned = options.version.take();
+        let mut result = self.inner.get_opts(location, options).await?;
+        let version = result.meta.e_tag.as_ref().map(|t| format!("v{t}"));
+        if pinned.is_some() && pinned != version {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "another version".into(),
+            });
+        }
+        result.meta.version = version;
+        Ok(result)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.check()?;
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.stall_point(location).await?;
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let hook = self.delete_hook.lock().clone();
+        let fail = self.fail_deletes.load(Ordering::SeqCst);
+        let locations = locations
+            .map(move |location| {
+                let location = location?;
+                if let Some(hook) = &hook {
+                    hook(&location);
+                }
+                if fail {
+                    return Err(object_store::Error::Generic {
+                        store: "TestStore",
+                        source: format!("delete of {location} refused").into(),
+                    });
+                }
+                Ok(location)
+            })
+            .boxed();
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.check()?;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.check()?;
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.check()?;
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+/// A 1 GiB cache in `dir`, with the default 1 MiB blocks, on a volume with
+/// plenty of room (the volume a test runs on may be short of the free space
+/// the cache keeps for other writers).
+pub(crate) fn config(dir: &std::path::Path) -> NodeCacheConfig {
+    NodeCacheConfig {
+        dir: dir.to_path_buf(),
+        budget_bytes: 1 << 30,
+        volume: Arc::new(RoomyVolume),
+        in_container: false,
+    }
+}
+
+pub(crate) fn all_paths() -> Cacheable {
+    Arc::new(|_| true)
+}
+
+/// Deterministic bytes (splitmix64 of `seed`).
+pub(crate) fn data(seed: u64, len: u64) -> Bytes {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    let len = usize::try_from(len).expect("len");
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out.truncate(len);
+    Bytes::from(out)
+}
+
+/// Panics with a short message (not the 1 MiB values) when the two differ.
+pub(crate) fn assert_same(got: &Bytes, want: &Bytes, what: &str) {
+    if got != want {
+        let first_diff = got.iter().zip(want.iter()).position(|(a, b)| a != b);
+        panic!(
+            "{what}: got {} bytes, want {} bytes, first differing byte at {first_diff:?}",
+            got.len(),
+            want.len()
+        );
+    }
+}
+
+pub(crate) async fn put(store: &TestStore, path: &str, bytes: &Bytes) {
+    store
+        .inner
+        .put(&Path::from(path), PutPayload::from_bytes(bytes.clone()))
+        .await
+        .expect("put");
+}
+
+/// The slab file holding `needle` and the offset of its first byte.
+pub(crate) fn find_in_slabs(dir: &std::path::Path, needle: &[u8]) -> (PathBuf, u64) {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir.join("slabs")).expect("list slabs") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|e| e != "dat") {
+            continue;
+        }
+        let hay = std::fs::read(&path).expect("read slab");
+        let mut at = 0;
+        while let Some(pos) = hay[at..].windows(needle.len()).position(|w| w == needle) {
+            found.push((path.clone(), (at + pos) as u64));
+            at += pos + 1;
+        }
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "expected one copy of the block in the slabs, found {found:?}"
+    );
+    found.remove(0)
 }
