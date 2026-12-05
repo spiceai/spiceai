@@ -14306,12 +14306,14 @@ impl CayenneTableProvider {
             // per-batch work done inline here caps the whole write at one core.
             // Each batch's cast and column statistics instead run as their own
             // task, as many at a time as the write has encode shards: the stage
-            // that feeds the encoders is as wide as they are, and draws on the
-            // same process-wide encode budget, so a large write does not crowd
-            // out the CPU that concurrent writes to other tables need. `buffered`
-            // yields the batches in input order, and `ConcurrentColumnStats`
-            // folds statistics order-independently, so the written data and its
-            // statistics are the same as a serial pass.
+            // that feeds the encoders is as wide as the fan-out the
+            // process-wide encode budget allowed them, so a large write does not
+            // crowd out the CPU that concurrent writes to other tables need. A
+            // single-shard write gains nothing from a task and prepares each
+            // batch inline. `buffered` yields the batches in input order, and
+            // `ConcurrentColumnStats` folds statistics order-independently, so
+            // the written data and its statistics are the same as a serial pass.
+            let prepare_width = encode_shards.max(1);
             let prepare_batch = Arc::new(move |batch: RecordBatch| {
                 // Internal compaction reads can come from the query scan path,
                 // whose output schema may intentionally differ from the stored
@@ -14342,7 +14344,18 @@ impl CayenneTableProvider {
                     let elapsed = start.elapsed();
                     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                     let last_logged = last_progress_ms.load(Ordering::Relaxed);
-                    if elapsed_ms.saturating_sub(last_logged) >= 10_000 {
+                    // Batches are prepared concurrently: only the task that
+                    // advances the mark logs, so a report is never duplicated.
+                    if elapsed_ms.saturating_sub(last_logged) >= 10_000
+                        && last_progress_ms
+                            .compare_exchange(
+                                last_logged,
+                                elapsed_ms,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
                         let bytes_so_far = total_bytes_written.load(Ordering::Relaxed);
                         let throughput = if elapsed.as_secs_f64() > 0.0 {
                             #[expect(clippy::cast_precision_loss)]
@@ -14358,7 +14371,6 @@ impl CayenneTableProvider {
                             elapsed.as_secs_f64(),
                             throughput
                         );
-                        last_progress_ms.store(elapsed_ms, Ordering::Relaxed);
                     }
                 }
 
@@ -14370,13 +14382,16 @@ impl CayenneTableProvider {
                     let prepare_batch = Arc::clone(&prepare_batch);
                     async move {
                         let batch = batch_result?;
+                        if prepare_width == 1 {
+                            return prepare_batch(batch);
+                        }
                         SpawnedTask::spawn(async move { prepare_batch(batch) }.in_current_span())
                             .join_unwind()
                             .await
                             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
                     }
                 })
-                .buffered(encode_shards.max(1))
+                .buffered(prepare_width)
         };
 
         let tracked_stream =
