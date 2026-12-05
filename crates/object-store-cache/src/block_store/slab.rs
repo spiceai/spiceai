@@ -104,12 +104,6 @@ const OPEN_CONCURRENCY: usize = 8;
 const FD_CACHE: usize = 512;
 const IDX_MAGIC: [u8; 4] = *b"OSCI";
 const IDX_VERSION: u16 = 4;
-/// Buffers at most this large are kept for cache-hit reads.
-const READ_BUFFER_LEN: usize = 2 << 20;
-/// The open path already limits disk work to `OPEN_CONCURRENCY`; retaining
-/// twice that many read buffers caps idle pool memory at 32 MiB. Concurrent
-/// reads past the cap allocate temporary buffers that are dropped on return.
-const READ_POOL_BUFFERS: usize = OPEN_CONCURRENCY * 2;
 /// Most blocking tasks one `get_parts` call spreads its independent reads
 /// over.
 const READ_TASKS: usize = 16;
@@ -274,80 +268,6 @@ struct Completed {
     ready: ReadyIdx,
 }
 
-#[derive(Debug, Default)]
-struct ReadBufferPool {
-    buffers: Mutex<Vec<Vec<u8>>>,
-}
-
-impl ReadBufferPool {
-    /// A buffer holding at least `len` bytes. Pooled buffers are zeroed once
-    /// when allocated and reused as they are: a read overwrites `0..len`, and
-    /// only that prefix is ever exposed.
-    fn take(self: &Arc<Self>, len: usize) -> ReadBuffer {
-        if len <= READ_BUFFER_LEN {
-            let bytes = self
-                .buffers
-                .lock()
-                .pop()
-                .unwrap_or_else(|| vec![0u8; READ_BUFFER_LEN]);
-            return ReadBuffer {
-                bytes,
-                len,
-                pool: Some(Arc::clone(self)),
-            };
-        }
-        ReadBuffer {
-            bytes: vec![0u8; len],
-            len,
-            pool: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn available(&self) -> usize {
-        self.buffers.lock().len()
-    }
-}
-
-/// A read buffer whose storage returns to its pool only when the last
-/// [`Bytes`] slice backed by it is dropped.
-struct ReadBuffer {
-    bytes: Vec<u8>,
-    /// The prefix of `bytes` the last read filled.
-    len: usize,
-    pool: Option<Arc<ReadBufferPool>>,
-}
-
-impl ReadBuffer {
-    fn into_bytes(mut self) -> Bytes {
-        if self.pool.is_some() {
-            Bytes::from_owner(self)
-        } else {
-            let mut bytes = std::mem::take(&mut self.bytes);
-            bytes.truncate(self.len);
-            Bytes::from(bytes)
-        }
-    }
-}
-
-impl AsRef<[u8]> for ReadBuffer {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-impl Drop for ReadBuffer {
-    fn drop(&mut self) {
-        let Some(pool) = self.pool.take() else {
-            return;
-        };
-        let mut buffers = pool.buffers.lock();
-        if buffers.len() < READ_POOL_BUFFERS {
-            buffers.push(std::mem::take(&mut self.bytes));
-        }
-    }
-}
-
 /// Locks are taken in the order `slabs`, `index`, `objects`: none is taken
 /// while one after it is held. `fds` and `tombstones` are taken with none of
 /// the others held.
@@ -361,7 +281,6 @@ pub struct SlabStore {
     objects: Arc<Mutex<Objects>>,
     slabs: Arc<Mutex<Slabs>>,
     fds: Arc<Mutex<HashMap<u32, Arc<File>>>>,
-    read_pool: Arc<ReadBufferPool>,
     /// Held across each batch of tombstone appends, so an append that finds
     /// a slab's `.del` already there knows the append that created it synced
     /// its directory entry.
@@ -1060,7 +979,6 @@ impl SlabStore {
             objects: Arc::new(Mutex::new(objects)),
             slabs: Arc::new(Mutex::new(slabs)),
             fds: Arc::new(Mutex::new(HashMap::new())),
-            read_pool: Arc::new(ReadBufferPool::default()),
             tombstones: Arc::new(Mutex::new(())),
             resident: AtomicU64::new(resident),
             disk: Arc::new(AtomicU64::new(disk)),
@@ -1642,12 +1560,11 @@ impl SlabStore {
             let share: Vec<Vec<PartPlan>> = runs.by_ref().take(per_task).collect();
             let fds = Arc::clone(&self.fds);
             let root = self.root.clone();
-            let pool = Arc::clone(&self.read_pool);
             let parts: usize = share.iter().map(Vec::len).sum();
             let task = tokio::task::spawn_blocking(move || {
                 share
                     .into_iter()
-                    .map(|run| read_one_run(&fds, &root, &pool, run))
+                    .map(|run| read_one_run(&fds, &root, run))
                     .collect::<Vec<RunRead>>()
             });
             tasks.push(async move { (parts, task.await) });
@@ -1800,7 +1717,6 @@ fn coalesce(plans: Vec<PartPlan>) -> Vec<Vec<PartPlan>> {
 fn read_one_run(
     fds: &Mutex<HashMap<u32, Arc<File>>>,
     root: &Path,
-    pool: &Arc<ReadBufferPool>,
     run: Vec<PartPlan>,
 ) -> RunRead {
     let started = Instant::now();
@@ -1813,7 +1729,7 @@ fn read_one_run(
         };
     };
     let read = match open_slab(fds, root, slab, false) {
-        Ok(file) => read_run(&file, pool, &run),
+        Ok(file) => read_run(&file, &run),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(run.iter().map(|_| PartRead::Gone).collect())
         }
@@ -1835,15 +1751,12 @@ fn expected_len(key: &BlockKey) -> u64 {
     start.saturating_add(key.block_size).min(key.object_size) - start.min(key.object_size)
 }
 
-fn read_buffer(
-    file: &File,
-    pool: &Arc<ReadBufferPool>,
-    len: usize,
-    offset: u64,
-) -> std::io::Result<Option<ReadBuffer>> {
-    let mut buffer = pool.take(len);
-    match file.read_exact_at(&mut buffer.bytes[..len], offset) {
-        Ok(()) => Ok(Some(buffer)),
+/// `len` bytes at `offset`, in a buffer of exactly that size, so a slice of it
+/// holds only what was read; `None` when the file ends first.
+fn read_buffer(file: &File, len: usize, offset: u64) -> std::io::Result<Option<Bytes>> {
+    let mut buffer = vec![0u8; len];
+    match file.read_exact_at(&mut buffer, offset) {
+        Ok(()) => Ok(Some(Bytes::from(buffer))),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
         Err(e) => Err(e),
     }
@@ -1851,14 +1764,10 @@ fn read_buffer(
 
 /// Reads adjacent entries with a header read followed by one read spanning
 /// only the chunks that cover their requested parts. Every returned
-/// slice is backed by that spanning buffer and keeps it out of the pool.
+/// slice is backed by that spanning buffer.
 /// Each entry is verified on its own, so one that does not verify leaves its
 /// neighbours' results intact.
-fn read_run(
-    file: &File,
-    pool: &Arc<ReadBufferPool>,
-    run: &[PartPlan],
-) -> std::io::Result<Vec<PartRead>> {
+fn read_run(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRead>> {
     let (Some(first), Some(last)) = (run.first(), run.last()) else {
         return Ok(Vec::new());
     };
@@ -1867,7 +1776,7 @@ fn read_run(
     match file.read_exact_at(&mut first_page, first.loc.offset) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && run.len() > 1 => {
-            return read_separately(file, pool, run);
+            return read_separately(file, run);
         }
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             return Ok(vec![PartRead::Corrupt]);
@@ -1888,13 +1797,12 @@ fn read_run(
         .ok_or_else(|| std::io::Error::other("read offset is out of range"))?;
     let region_len = usize::try_from(region_end.saturating_sub(region_start))
         .map_err(|_| std::io::Error::other("read length is out of range"))?;
-    let Some(buffer) = read_buffer(file, pool, region_len, region_start)? else {
+    let Some(region) = read_buffer(file, region_len, region_start)? else {
         if run.len() > 1 {
-            return read_separately(file, pool, run);
+            return read_separately(file, run);
         }
         return Ok(vec![PartRead::Corrupt]);
     };
-    let region = buffer.into_bytes();
     Ok(run
         .iter()
         .enumerate()
@@ -1938,14 +1846,10 @@ fn verified_part(page: &[u8], region: &Bytes, region_start: u64, plan: &PartPlan
     (to <= region.len()).then(|| region.slice(from..to))
 }
 
-fn read_separately(
-    file: &File,
-    pool: &Arc<ReadBufferPool>,
-    run: &[PartPlan],
-) -> std::io::Result<Vec<PartRead>> {
+fn read_separately(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRead>> {
     let mut out = Vec::with_capacity(run.len());
     for plan in run {
-        let mut read = read_run(file, pool, std::slice::from_ref(plan))?;
+        let mut read = read_run(file, std::slice::from_ref(plan))?;
         out.push(read.pop().unwrap_or(PartRead::Corrupt));
     }
     Ok(out)
@@ -2387,8 +2291,9 @@ mod tests {
         assert_eq!(reopened.len(), 3, "an invalid part tombstoned an entry");
     }
 
+    /// A small hit holds only the chunks it read, not a large shared buffer.
     #[tokio::test]
-    async fn returned_bytes_hold_their_read_buffer_out_of_the_pool() {
+    async fn small_hit_holds_only_the_chunks_it_read() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SlabStore::open(tmp.path(), 8 << 20).await.expect("open");
         let bytes = Bytes::from(
@@ -2401,38 +2306,14 @@ mod tests {
             .put(&key, bytes.clone(), &StoredMeta::NONE)
             .await
             .expect("put");
-
-        let held_range = 123u64..16_507;
-        let held_start = usize::try_from(held_range.start).expect("held start");
-        let held_end = usize::try_from(held_range.end).expect("held end");
-        let mut held = store
-            .get_parts(&[(key.clone(), held_range.clone())])
-            .await
-            .found;
-        let held = held.pop().flatten().expect("resident part");
-        assert_eq!(held, bytes.slice(held_start..held_end));
-        assert_eq!(store.read_pool.available(), 0, "held buffer was pooled");
-
-        for i in 0..READ_POOL_BUFFERS * 4 {
-            let start = (i % 16) * (64 << 10) + (i * 97) % 4096;
-            let end = start + 1024;
-            let range = u64::try_from(start).expect("start")..u64::try_from(end).expect("end");
-            let mut got = store.get_parts(&[(key.clone(), range)]).await.found;
-            let got = got.pop().flatten().expect("resident part");
-            assert_eq!(got, bytes.slice(start..end), "later hit {i}");
-        }
-        assert_eq!(held, bytes.slice(held_start..held_end));
-        assert_eq!(
-            store.read_pool.available(),
-            1,
-            "later hits did not reuse a buffer"
-        );
-        drop(held);
-        assert_eq!(
-            store.read_pool.available(),
-            2,
-            "held buffer was not returned"
-        );
+        let mut got = store.get_parts(&[(key.clone(), 70_000..71_024)]).await.found;
+        let got = got.pop().flatten().expect("resident part");
+        assert_eq!(got, bytes.slice(70_000..71_024));
+        let held = got
+            .try_into_mut()
+            .expect("the part owns its buffer outright");
+        // At most two 64 KiB chunks cover a 1 KiB part.
+        assert!(held.capacity() <= 128 << 10, "a 1 KiB hit holds {} bytes", held.capacity());
     }
 
     /// A read that looked a block up, then found that copy's slab gone or the

@@ -283,7 +283,8 @@ returns one slice per block, cut to the requested range, without copies.
 3. **Look up.** Claimed blocks are read from the slab store in one batch.
    Entries of the object that sit next to each other in a slab are read with
    one `pread` of only the 64 KiB chunks that cover the requested range, into
-   a reused 2 MiB buffer from a bounded pool; independent runs go to up to 16
+   a buffer of exactly that size, so a small hit holds only the chunks it
+   read; independent runs go to up to 16
    blocking threads. Each entry is checked on its own: its header, key and
    length, and the CRC32C of every chunk read. A corrupt entry is tombstoned
    alone, and a failed run sends only its own blocks to the store. A hit is
