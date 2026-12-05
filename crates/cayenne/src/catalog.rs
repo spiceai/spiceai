@@ -483,7 +483,8 @@ impl DataWriteGate {
         );
     }
 
-    /// The error for a write this gate does not allow now, to `dataset`.
+    /// The error for a write this gate does not allow now, to `dataset`,
+    /// refused before any of it ran.
     ///
     /// While another instance writes the dataset, it names that instance: the
     /// write never runs here, so the caller sends it there. Otherwise this
@@ -493,6 +494,24 @@ impl DataWriteGate {
     /// reloads or the lease renews.
     #[must_use]
     pub fn refusal(&self, dataset: &str) -> String {
+        self.refusal_with(dataset, runtime_status::write_refused_off_writer_message)
+    }
+
+    /// The error for a write this gate stopped while it ran, to `dataset`: a
+    /// sequence reservation or a data upload refused after planning. Unlike
+    /// [`Self::refusal`] it does not say that nothing changed, because a write
+    /// that commits in parts (a segmented streaming insert) may have committed
+    /// some of them.
+    #[must_use]
+    pub fn refusal_during_write(&self, dataset: &str) -> String {
+        self.refusal_with(dataset, runtime_status::write_stopped_off_writer_message)
+    }
+
+    fn refusal_with(
+        &self,
+        dataset: &str,
+        off_writer: fn(&str, Option<&str>) -> String,
+    ) -> String {
         use std::sync::atomic::Ordering;
         let another_writes = !self.state.allowed.load(Ordering::Acquire)
             && !self.state.suspended.load(Ordering::Acquire);
@@ -501,7 +520,7 @@ impl DataWriteGate {
         }
         // A log with no lease that refuses writes is a replica.
         let Some(names) = self.state.names.get() else {
-            return runtime_status::write_refused_off_writer_message(dataset, None);
+            return off_writer(dataset, None);
         };
         let writer = names.writer.borrow().clone();
         match writer {
@@ -510,7 +529,7 @@ impl DataWriteGate {
             Some(writer) if writer == names.own => {
                 crate::metastore::object_native::not_writer_message(dataset)
             }
-            writer => runtime_status::write_refused_off_writer_message(dataset, writer.as_deref()),
+            writer => off_writer(dataset, writer.as_deref()),
         }
     }
 

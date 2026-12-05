@@ -622,7 +622,7 @@ impl MultipartUpload for GatedUpload {
 fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: writes.refusal(dataset).into(),
+        source: writes.refusal_during_write(dataset).into(),
     }
 }
 
@@ -1204,7 +1204,7 @@ mod tests {
         gate.name_writers(follows, Arc::from("spice-a"));
         gate.set(false);
         writer.send_replace(Some(Arc::from("spice-b")));
-        let refusal = runtime_status::write_refused_off_writer_message("orders", Some("spice-b"));
+        let refusal = runtime_status::write_stopped_off_writer_message("orders", Some("spice-b"));
         let part = upload
             .put_part(PutPayload::from_static(b"second"))
             .await
@@ -1255,7 +1255,7 @@ mod tests {
             .await
             .expect_err("no put goes once another instance writes");
         // No lease names the writer: the refusal names none.
-        let refusal = runtime_status::write_refused_off_writer_message("orders", None);
+        let refusal = runtime_status::write_stopped_off_writer_message("orders", None);
         assert!(refused.to_string().contains(&refusal), "{refused}");
         assert!(
             matches!(

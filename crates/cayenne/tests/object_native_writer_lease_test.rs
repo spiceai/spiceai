@@ -616,6 +616,171 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
     assert_eq!(a.count_and_sum().await, expected(1..=200));
 }
 
+/// Batches sent to a streaming insert, one at a time, as a long-lived client
+/// stream (an ADBC bulk ingest) sends them.
+#[derive(Debug)]
+struct Feed {
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<arrow::record_batch::RecordBatch>>>,
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for Feed {
+    fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
+    }
+
+    fn execute(
+        &self,
+        _ctx: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::physical_plan::SendableRecordBatchStream {
+        let batches = self
+            .batches
+            .lock()
+            .expect("feed lock")
+            .take()
+            .expect("the feed is read once");
+        let stream = futures::stream::unfold(batches, |mut batches| async move {
+            batches.recv().await.map(|batch| (Ok(batch), batches))
+        });
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream,
+            ),
+        )
+    }
+}
+
+/// Rows `first..=last` with `v = id * 10`.
+fn rows(first: i64, last: i64) -> arrow::record_batch::RecordBatch {
+    let ids: Vec<i64> = (first..=last).collect();
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    arrow::record_batch::RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// A streaming insert publishes its rows in segments. When another instance
+/// takes the dataset over after one segment is published, the next segment is
+/// refused, and the refusal does not claim that nothing changed: the published
+/// segment stays, and the writer serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_changed() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let a_table = Arc::new(
+        a.builder(&a.data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: a.data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    stream_publish_interval_ms: 100,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table"),
+    );
+    a.ctx
+        .register_table(
+            TABLE,
+            Arc::clone(&a_table) as Arc<dyn datafusion::datasource::TableProvider>,
+        )
+        .expect("register");
+    let data_url = a.data_url.clone();
+    // A stored row, so the stream below publishes in segments.
+    a.insert(1, 100).await.expect("A writes");
+    let b = Instance::start(&objects, "b", LEASE).await;
+    b.open_table(&data_url).await;
+
+    let (send, batches) = tokio::sync::mpsc::channel(1);
+    let feed = Arc::new(Feed {
+        schema: schema(),
+        batches: std::sync::Mutex::new(Some(batches)),
+    });
+    let input = Arc::new(
+        datafusion::physical_plan::streaming::StreamingTableExec::try_new(
+            schema(),
+            vec![feed as Arc<dyn datafusion::physical_plan::streaming::PartitionStream>],
+            None,
+            Vec::new(),
+            false,
+            None,
+        )
+        .expect("input"),
+    );
+    let state = a.ctx.state();
+    let insert = datafusion::datasource::TableProvider::insert_into(
+        a_table.as_ref(),
+        &state,
+        input,
+        datafusion::logical_expr::dml::InsertOp::Append,
+    )
+    .await
+    .expect("A plans the insert while it writes the dataset");
+    let task_ctx = a.ctx.task_ctx();
+    let streaming =
+        tokio::spawn(async move { datafusion::physical_plan::collect(insert, task_ctx).await });
+
+    // The first segment is published while the stream stays open.
+    send.send(rows(101, 110)).await.expect("send");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while b.count_and_sum().await != expected(1..=110) {
+        assert!(Instant::now() < deadline, "the first segment was never published");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // B takes the dataset over while A's lease requests fail, and A then
+    // learns that B writes it.
+    let is_lease = |path: &Path| path.as_ref().contains("/leases/");
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests.fail_while(op, is_lease);
+    }
+    b.insert_once_writer(&data_url, 201, 300).await;
+    a.requests.clear_rules();
+    let deadline = Instant::now() + LEASE * 10;
+    while a.named_writer().as_deref() != Some("b") {
+        assert!(Instant::now() < deadline, "A never learned that B writes");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The next segment is refused.
+    send.send(rows(111, 120)).await.expect("send");
+    drop(send);
+    let refused = streaming
+        .await
+        .expect("join")
+        .expect_err("A writes no segment once B writes the dataset")
+        .to_string();
+    assert!(
+        !refused.contains("nothing was changed"),
+        "the refusal claims nothing changed, but a segment was published: {refused}"
+    );
+    assert!(
+        refused.contains(&runtime_status::write_stopped_off_writer_message(
+            TABLE,
+            Some("b")
+        )),
+        "{refused}"
+    );
+    assert_eq!(
+        b.count_and_sum().await,
+        expected((1..=110).chain(201..=300)),
+        "the published segment stays, and nothing of the refused one"
+    );
+}
+
 /// `orders` from one `from`, at the server `host` names.
 fn defined_at(app: &str, host: &str) -> cayenne::DatasetDefinition {
     cayenne::DatasetDefinition::new(app)

@@ -1888,7 +1888,7 @@ pub(crate) async fn reserve_sequences_in(
     // wrote the dataset) refuses before it changes anything.
     if !allocator.writes.allows() {
         return Err(CatalogError::InvalidOperationNoSource {
-            message: allocator.writes.refusal(table_name),
+            message: allocator.writes.refusal_during_write(table_name),
         });
     }
 

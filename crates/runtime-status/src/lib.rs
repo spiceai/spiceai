@@ -172,6 +172,27 @@ pub fn write_refused_off_writer_message(dataset: &str, writer: Option<&str>) -> 
     )
 }
 
+/// The refusal of a write that this instance stopped while it ran, because
+/// another instance now writes `dataset`'s shared acceleration. Unlike
+/// [`write_refused_off_writer_message`] it cannot say that nothing changed: a
+/// write that commits in parts keeps the parts committed before it stopped.
+#[must_use]
+pub fn write_stopped_off_writer_message(dataset: &str, writer: Option<&str>) -> String {
+    let (writes_it, send_to) = match writer {
+        Some(writer) => (
+            format!("instance '{writer}' writes it now"),
+            format!("instance '{writer}'"),
+        ),
+        None => (
+            "another Spice instance writes it now".to_string(),
+            "the instance that writes it".to_string(),
+        ),
+    };
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): {writes_it}, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on {send_to} before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 /// What [`RuntimeStatus`] records for a dataset whose acceleration is built.
 #[derive(Clone, Debug)]
 enum WriterEntry {
@@ -1187,6 +1208,18 @@ mod tests {
         assert_eq!(
             write_refused_off_writer_message("aa1", None),
             "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it, so this instance accepts no change to it and nothing was changed. Send the write to the instance that writes it; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn write_stopped_off_writer_message_does_not_claim_nothing_changed() {
+        assert_eq!(
+            write_stopped_off_writer_message("aa1", Some("spice-b")),
+            "Failed to write dataset 'aa1' (cayenne): instance 'spice-b' writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on instance 'spice-b' before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            write_stopped_off_writer_message("aa1", None),
+            "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on the instance that writes it before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
