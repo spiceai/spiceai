@@ -1024,7 +1024,10 @@ mod tests {
         for i in 0..4 {
             add(own(&format!("d{i}"), i), lease("a", "a-process"));
         }
-        add("v1/leases/consumer-slot.json".into(), lease("a", "a-process"));
+        add(
+            "v1/leases/consumer-slot.json".into(),
+            lease("a", "a-process"),
+        );
         add(own("s1", 10), lease("a", "a-process"));
         add(own("s2", 11), lease("a", "a-process"));
         // B: three units, and a fourth A is handing over to it.
@@ -1063,7 +1066,10 @@ mod tests {
                 lease("a", "a-process"),
             ),
         ];
-        assert_eq!(count_lease_holders(&records, &["s1"]).expect("count"), vec![3]);
+        assert_eq!(
+            count_lease_holders(&records, &["s1"]).expect("count"),
+            vec![3]
+        );
         assert_eq!(count_lease_holders(&records, &[]).expect("count"), vec![4]);
     }
 
