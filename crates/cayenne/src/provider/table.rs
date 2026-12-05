@@ -37944,7 +37944,7 @@ impl CayenneTableProvider {
         };
         match rx.await {
             Ok(Ok(decoded)) => decoded,
-            Ok(Err(_panic)) | Err(_) => Err(failed()),
+            Ok(Err(_)) | Err(_) => Err(failed()),
         }
     }
 
