@@ -376,19 +376,22 @@ the wrapper's remembered size for the paths it changes.
 
 ### Write-through caching (cache on write)
 
-The store write completes first; only then are the bytes admitted. Every
-upload's bytes go through `<cache dir>/staging/<n>.part`: a multipart upload
-writes each part there at its offset while the part uploads (parts may finish
-in any order), and a put's payload is written there once the store's call
-returned. Staging writes run in the background and never delay the upload.
-Bytes accepted for staging and not yet written count against a 256 MiB
-backlog across the cache, and are written in chunks of 4 blocks, each waiting
-for its share of 64 write permits while the disk is busy, so concurrent
-uploads take turns rather than give up. Only when the backlog has no room
-(the disk is behind the store) or a write fails is that upload's caching
-abandoned and its blocks counted as dropped fills; an upload abandoned
-before it completes claims no blocks, so no read waits on it. A payload is
-released as soon as it is staged. On success the
+The store write completes first; only then are the bytes admitted. Neither
+an upload nor a read waits on the cache's disk. A multipart upload's parts go
+through `<cache dir>/staging/<n>.part`: each part is written there at its
+offset while it uploads (parts may finish in any order), and the file itself
+is created by the first part's background write, so starting the upload and
+its parts never touch the disk. A put's payload is not staged: once the
+store's call returned, its blocks are copied out of it in the background, and
+the payload is released once the last one is copied. Bytes held for
+write-through (parts not yet staged, payloads not yet copied) count against a
+256 MiB backlog across the cache; staging writes go in chunks of 4 blocks,
+each waiting for its share of 64 write permits while the disk is busy, so
+concurrent uploads take turns rather than give up. Only when the backlog has
+no room (the disk is behind the store) or the staging file's create or a
+write fails is that upload's caching abandoned and its blocks counted as
+dropped fills; an upload abandoned before it completes claims no blocks, so
+no read waits on it. On success the
 wrapper admits the object through the same hold that evicted the path
 (`Hold::convert_for_upload`), only if no other change of the path started or
 ended meanwhile and, for a multipart upload, every part uploaded. A failed put
@@ -396,12 +399,24 @@ ended meanwhile and, for a multipart upload, every part uploaded. A failed put
 an abort, a dropped upload, or an overlapping delete, rename or copy admits
 nothing, and the staged file is removed; the cache's open removes files a
 crash left in `staging/`. Staged bytes are never read by queries, and they
-count against the volume's free-space floor, not the budget. Once every
-staging write landed, the blocks are read back from the staged file one block
-at a time; each block takes one of 64 permits before it is queued on the
-upload lane, and waits for one in the background admission task rather than
-being dropped. The writer asks the read-fill lane and the upload lane first in
-turn, so neither starves the other.
+count against the volume's free-space floor, not the budget. Admission takes
+the blocks in order (a multipart upload's once every staging write landed,
+read back one block at a time off the async executor); each block takes one
+of 64 permits before it is queued on the upload lane, and waits for one in
+the background rather than being dropped. Admission claims only the 16 blocks
+ahead of the one it is taking, so its memory and in-flight claims do not grow
+with the object: a read of one of those blocks waits for it, and a read of a
+later block fetches it from the store at once and fills it like any read, and
+admission then skips it. The writer asks the read-fill lane and the upload
+lane first in turn, so neither starves the other. A reconcile
+(`evict_unreferenced`) leaves alone a path being uploaded or still being
+admitted: it is not in the caller's snapshot until the upload commits, and a
+later reconcile removes it if it is still not kept.
+
+A lookup of resident blocks that the block store does not answer within the
+shared-fetch wait (1 s; a stalled cache disk) is counted as a read error, and
+those blocks are read from the store without being written again, so a hung
+disk delays a read by at most that wait.
 
 The upload reports a size, an e-tag and a version, but no modification time,
 so a HEAD of an uploaded object asks the store once; when the answer matches

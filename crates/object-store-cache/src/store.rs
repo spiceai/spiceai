@@ -37,10 +37,13 @@ limitations under the License.
 //! Write-through caching (cache on write): the store write completes first;
 //! only then are the bytes admitted. A successful put or completed multipart
 //! upload of a cacheable path records the object's size and the e-tag and
-//! version the store reported, and, for an object no larger than the scan
-//! threshold, admits the uploaded bytes as its blocks, unless another change
-//! of the path overlapped the upload. A multipart upload is admitted only when
-//! every part it started resolved successfully. A HEAD of such an object with
+//! version the store reported, and admits the uploaded bytes as its blocks,
+//! unless another change of the path overlapped the upload. A multipart
+//! upload is admitted only when every part it started resolved successfully.
+//! Neither an upload nor a read waits on the cache's disk: a multipart
+//! upload's parts are staged in the background, a put's blocks are copied
+//! from its payload, and a lookup of resident blocks the disk does not
+//! answer in time reads the store instead. A HEAD of such an object with
 //! no precondition, range or extension is answered without the store once the
 //! store's own answer to an earlier HEAD matched the upload's size, e-tag and
 //! version; nothing about it is persisted, so after a restart HEADs go to the
@@ -850,8 +853,7 @@ struct HeldUpload {
     location: Path,
     hold: Option<Hold>,
     parts: Arc<Mutex<UploadParts>>,
-    /// `None` when no staging file could be created: the upload then admits
-    /// its size and e-tag but no bytes.
+    /// Taken by `complete` or `abort`.
     staging: Option<Arc<Staging>>,
 }
 
@@ -948,7 +950,7 @@ impl ObjectStore for CachedObjectStore {
         }
         let hold = self.hold(&[location]).await?;
         let inner = self.inner.put_multipart_opts(location, opts).await?;
-        let staging = self.cache.begin_staging().await;
+        let staging = Some(self.cache.begin_staging());
         Ok(Box::new(HeldUpload {
             inner,
             cache: Arc::clone(&self.cache),

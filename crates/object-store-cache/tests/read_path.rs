@@ -1390,6 +1390,101 @@ async fn slow_entry_write_does_not_delay_read() {
     assert_eq!(stats.fill_bytes, 4 * MIB, "{stats:?}");
 }
 
+/// A read of resident blocks whose lookup in the block store stalls (a hung
+/// cache disk) reads them from the store once the shared-fetch deadline
+/// passes, returns the right bytes, and leaves no claim behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_resident_lookup_reads_from_the_store() {
+    let store = Arc::new(TestStore::default());
+    let obj = data(13, 3 * MIB);
+    put(&store, "d/a.vortex", &obj).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slab");
+    let stalling = Arc::new(FaultStore {
+        get_delay: Duration::from_secs(30),
+        ..FaultStore::new(slab)
+    });
+    let wait = Duration::from_millis(200);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            shared_fetch_wait: wait,
+            ..Tuning::default()
+        },
+        Arc::clone(&stalling) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let p = Path::from("d/a.vortex");
+    assert_same(
+        &cached
+            .get(&p)
+            .await
+            .expect("get")
+            .bytes()
+            .await
+            .expect("bytes"),
+        &obj,
+        "fill",
+    );
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 3);
+    assert_eq!(store.gets(), 1);
+
+    stalling.slow_gets.store(true, Ordering::SeqCst);
+    for (i, range) in [0..3 * MIB, MIB + 7..2 * MIB + 9].into_iter().enumerate() {
+        let t0 = Instant::now();
+        let got =
+            tokio::time::timeout(Duration::from_secs(10), cached.get_range(&p, range.clone()))
+                .await
+                .expect("the read returned while the cache's disk stalls")
+                .expect("bytes");
+        let elapsed = t0.elapsed();
+        assert_same(
+            &got,
+            &obj.slice(
+                usize::try_from(range.start).expect("start")
+                    ..usize::try_from(range.end).expect("end"),
+            ),
+            "read with a stalled lookup",
+        );
+        assert!(
+            elapsed >= wait && elapsed < wait + Duration::from_secs(1),
+            "read {i} took {elapsed:?}"
+        );
+        assert_eq!(store.gets(), 2 + i as u64, "read {i} went to the store");
+        assert_eq!(testing::pending_claims(&cache), 0, "read {i} left a claim");
+    }
+    let stats = cache.stats();
+    assert_eq!(stats.shared_wait_timeouts, 0, "{stats:?}");
+    // Blocks already resident are not written again.
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().fill_bytes, 3 * MIB, "{:?}", cache.stats());
+
+    stalling.slow_gets.store(false, Ordering::SeqCst);
+    let gets = store.gets();
+    assert_same(
+        &cached
+            .get(&p)
+            .await
+            .expect("get")
+            .bytes()
+            .await
+            .expect("bytes"),
+        &obj,
+        "hit",
+    );
+    assert_eq!(
+        store.gets(),
+        gets,
+        "served from the cache once the disk answers"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_shared_fetch_wait_is_bounded() {
     let store = Arc::new(TestStore::default());

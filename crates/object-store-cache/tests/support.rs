@@ -232,3 +232,47 @@ pub(crate) async fn reclaim_one(store: &dyn BlockStore) -> object_store_cache::R
         None => Ok((reclaimed.freed > 0).then_some(reclaimed.freed)),
     }
 }
+
+/// A gate that blocks threads (the cache's staging file operations, through
+/// its hook) until it is opened. A thread waits at most a minute, so a test
+/// that fails before opening it never leaves the runtime unable to shut down.
+#[derive(Debug, Default)]
+pub(crate) struct ThreadGate {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+    /// Threads that reached the gate.
+    pub(crate) arrivals: AtomicU64,
+}
+
+impl ThreadGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn wait(&self) {
+        self.arrivals.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.lock().expect("gate lock");
+        let _open = self
+            .opened
+            .wait_timeout_while(open, Duration::from_secs(60), |open| !*open)
+            .expect("gate lock");
+    }
+
+    pub(crate) fn open(&self) {
+        *self.open.lock().expect("gate lock") = true;
+        self.opened.notify_all();
+    }
+
+    /// Opens the gate when the returned guard is dropped, also on a panic.
+    pub(crate) fn open_on_drop(self: &Arc<Self>) -> OpenOnDrop {
+        OpenOnDrop(Arc::clone(self))
+    }
+}
+
+pub(crate) struct OpenOnDrop(Arc<ThreadGate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}

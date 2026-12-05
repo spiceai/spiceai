@@ -63,6 +63,8 @@ pub mod testing {
         BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError,
         Reclaimed, StoreCounters, StoredMeta,
     };
-    pub use crate::node_cache::{Tuning, open_with, with_block_store};
+    pub use crate::node_cache::{
+        StagingHook, StagingOp, Tuning, open_with, pending_claims, with_block_store,
+    };
     pub use crate::volume::Reserve;
 }
