@@ -14305,7 +14305,10 @@ impl CayenneTableProvider {
             // The writer polls this stream as a single coordinated input, so
             // per-batch work done inline here caps the whole write at one core.
             // Each batch's cast and column statistics instead run as their own
-            // task, up to the write's `target_partitions` at a time. `buffered`
+            // task, as many at a time as the write has encode shards: the stage
+            // that feeds the encoders is as wide as they are, and draws on the
+            // same process-wide encode budget, so a large write does not crowd
+            // out the CPU that concurrent writes to other tables need. `buffered`
             // yields the batches in input order, and `ConcurrentColumnStats`
             // folds statistics order-independently, so the written data and its
             // statistics are the same as a serial pass.
@@ -14373,7 +14376,7 @@ impl CayenneTableProvider {
                             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
                     }
                 })
-                .buffered(target_partitions.max(1))
+                .buffered(encode_shards.max(1))
         };
 
         let tracked_stream =
