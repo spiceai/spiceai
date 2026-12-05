@@ -230,11 +230,19 @@ fn load_and_run(
         Ok::<_, Box<dyn std::error::Error>>(app_bundle)
     })?;
 
-    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cpu_budget::cpu_budget().main_runtime_worker_threads())
-        .enable_all()
-        .build()?;
-    tokio_runtime.block_on(spiced::run(args, app_bundle, open_file_limit))?;
+    // Tokio runtime telemetry, off unless `DIAL9_ENABLED=true`. The recorder's
+    // handle is installed process-wide so every dedicated runtime built later
+    // (`ManagedTokioRuntime`) records into the same trace.
+    let (recorder, tokio_runtime) = dial9::recorder_from_env_with(|builder| {
+        builder.worker_threads(cpu_budget::cpu_budget().main_runtime_worker_threads());
+    })?;
+    if recorder.handle().is_enabled() {
+        let _ = recorder.install_global_handle();
+    }
+    let result = tokio_runtime.block_on(spiced::run(args, app_bundle, open_file_limit));
+    drop(tokio_runtime);
+    recorder.graceful_shutdown(std::time::Duration::from_secs(5));
+    result?;
     Ok(())
 }
 

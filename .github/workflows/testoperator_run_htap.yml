@@ -383,7 +383,7 @@ jobs:
             for r in $reserved_names; do
               [ "$key" = "$r" ] && reserved=1 && break
             done
-            if [[ "$line" != *"="* ]] || [[ ! "$key" =~ ^SPICED?_[A-Za-z0-9_]+$ ]] || [ "$reserved" = "1" ]; then
+            if [[ "$line" != *"="* ]] || [[ ! "$key" =~ ^(SPICED?|DIAL9)_[A-Za-z0-9_]+$ ]] || [ "$reserved" = "1" ]; then
               # Workflow-command values must have %, CR, LF escaped (%25/%0D/%0A) or an
               # untrusted line containing them could corrupt the log or smuggle in
               # additional workflow commands.
@@ -476,6 +476,22 @@ jobs:
           S3_KEY: ${{ steps.rustfs.outputs.access-key-id }}
           S3_SECRET: ${{ steps.rustfs.outputs.secret-access-key }}
           S3_SESSION_TOKEN: ${{ steps.rustfs.outputs.session-token }}
+          # dial9 Tokio telemetry traces land here when `DIAL9_ENABLED=true` is passed in spiced_env.
+          DIAL9_TRACE_DIR: ${{ github.workspace }}/dial9-traces
+
+      # dial9 traces are too large for an Actions artifact, so they go to the CI object store.
+      - name: Upload dial9 traces
+        if: always()
+        run: |
+          dir="${GITHUB_WORKSPACE}/dial9-traces"
+          if [ ! -d "$dir" ] || [ -z "$(ls -A "$dir")" ]; then
+            echo "No dial9 traces recorded."
+            exit 0
+          fi
+          du -sh "$dir"
+          target="spice-minio/benchmarks/dial9-traces/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/"
+          mc cp --recursive "$dir/" "$target"
+          echo "dial9 traces: ${target}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Upload the under-load diagnostics dir
       - name: Upload HTAP diagnostics

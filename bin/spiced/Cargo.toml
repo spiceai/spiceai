@@ -107,10 +107,15 @@ tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 util = { path = "../../crates/util"}
 vortex-utils.workspace = true
+dial9 = { version = "0.5.9", features = ["tokio"] }
 
 # Raising the soft open file limit at startup (`open_file_limit.rs`).
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["resource"] }
+
+# dial9 CPU sampling and kernel scheduler events (perf_event_open) exist only on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+dial9 = { version = "0.5.9", features = ["tokio", "cpu-profiling"] }
 
 # Non-default features should be added to `lint-rust` make target.
 [dev-dependencies]

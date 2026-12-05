@@ -15,6 +15,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util.workspace = true
 snafu.workspace = true
 cpu-budget = { path = "../cpu-budget" }
+dial9 = { version = "0.5.9", features = ["tokio", "schedule-latency"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

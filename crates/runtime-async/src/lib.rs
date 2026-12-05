@@ -11,6 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use dial9::Dial9HandleTokioExt;
 use std::{future::Future, sync::Arc};
 
 use snafu::prelude::*;
@@ -163,10 +164,13 @@ impl ManagedTokioRuntimeBuilder {
             builder.thread_name(name);
         }
 
+        // dial9 owns the builder's hooks when it records this runtime, so the nice
+        // value is set through its hook list rather than on the builder directly.
+        let mut hooks = dial9::TokioHooks::default();
         // Set the worker threads' nice value if requested (Unix only)
         #[cfg(unix)]
         if let Some(nice) = self.nice {
-            builder.on_thread_start(move || {
+            hooks.on_thread_start(move || {
                 // SAFETY: setpriority is safe to call with PRIO_PROCESS and 0 (current thread)
                 unsafe {
                     libc::setpriority(libc::PRIO_PROCESS, 0, nice);
@@ -174,7 +178,16 @@ impl ManagedTokioRuntimeBuilder {
             });
         }
 
-        let runtime = builder.build()?;
+        // With no recorder installed the handle is disabled: dial9 installs only
+        // `hooks` and builds a plain runtime.
+        let runtime = dial9::Dial9Handle::current().attach_tokio_runtime(
+            builder,
+            dial9::TokioAttachOptions::builder()
+                .runtime_name(self.thread_name.as_deref().unwrap_or("cpu"))
+                .task_tracking_enabled(true)
+                .tokio_hooks(hooks)
+                .build(),
+        )?;
         let handle = runtime.handle().clone();
         let notify_shutdown = Arc::new(Notify::new());
         let notify_shutdown_captured = Arc::clone(&notify_shutdown);
