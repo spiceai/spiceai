@@ -856,6 +856,7 @@ fn insert_catalog_message(
 }
 
 struct CustomStream {
+    _producer: tokio_util::task::AbortOnDropHandle<()>,
     receiver: mpsc::Receiver<Result<CreateChatCompletionStreamResponse, OpenAIError>>,
 }
 
@@ -905,9 +906,6 @@ fn choice_disposition(choice: &ChatChoiceStream) -> ChoiceDisposition {
 
 /// Passes `stream` through to the client, and records `turn` in `traces` once the stream ends:
 /// unless it yielded an error, or the request was cancelled first.
-///
-/// The stream is drained even after its client goes away (see `http::v1::chat`), and the
-/// request's cancellation is what tells such a turn apart from one the client received whole.
 fn record_turn_at_end(
     mut stream: ChatCompletionResponseStream,
     traces: Arc<ToolTraceStore>,
@@ -950,7 +948,7 @@ fn make_a_stream(
         .unwrap_or(false);
     let wants_logprobs = req.logprobs == Some(true);
 
-    tokio::spawn(
+    let producer = tokio::spawn(
         request_context
             .scope(async move {
                 // Ordered by (choice index, tool call index), so the calls run, and go back to
@@ -1220,7 +1218,10 @@ fn make_a_stream(
             })
             .instrument(span),
     );
-    Box::pin(CustomStream { receiver }) as ChatCompletionResponseStream
+    Box::pin(CustomStream {
+        receiver,
+        _producer: tokio_util::task::AbortOnDropHandle::new(producer),
+    }) as ChatCompletionResponseStream
 }
 
 /// Takes the tool calls of the choice at `choice_index`, accumulated from its chunks, in call
