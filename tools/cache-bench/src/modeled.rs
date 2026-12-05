@@ -17,7 +17,8 @@ limitations under the License.
 //! The remote store as queries see it: counts every request and, unless the
 //! profile is `none`, adds a modeled remote latency to it.
 //!
-//! First-byte latency is log-normal with a given median and P99; transfer time is
+//! First-byte latency is log-normal with a given median and P99
+//! ([`object_store_sim::latency::Delay`]); transfer time is
 //! the payload at a per-request bandwidth, and all transfers share one link of a
 //! given bandwidth. The random stream is seeded, so a run is repeatable. Profile
 //! `none` adds nothing, for a store that has real latency of its own.
@@ -48,7 +49,10 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
+use object_store_sim::latency::Delay;
 use parking_lot::Mutex;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 #[derive(Clone, Debug)]
 pub struct Profile {
@@ -173,32 +177,6 @@ impl Stats {
     }
 }
 
-/// `SplitMix64`: small, seeded, good enough for latency sampling.
-struct Rng(u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "53-bit values convert to f64 exactly"
-    )]
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit(), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-    }
-}
-
 /// The byte regions of one object.
 #[derive(Clone, Debug, Default)]
 pub struct Regions {
@@ -210,7 +188,9 @@ pub struct Regions {
 pub struct ModeledStore {
     inner: Arc<dyn ObjectStore>,
     profile: Profile,
-    rng: Mutex<Rng>,
+    /// The profile's first-byte distribution.
+    first_byte: Delay,
+    rng: Mutex<StdRng>,
     link_free_at: Mutex<Instant>,
     regions: Mutex<HashMap<Path, Regions>>,
     pub stats: Arc<Stats>,
@@ -218,10 +198,12 @@ pub struct ModeledStore {
 
 impl ModeledStore {
     pub fn new(inner: Arc<dyn ObjectStore>, profile: Profile, seed: u64) -> Self {
+        let ms = |v: f64| Duration::from_secs_f64(v / 1000.0);
         Self {
             inner,
+            first_byte: Delay::new(ms(profile.median_ms), ms(profile.p99_ms)),
             profile,
-            rng: Mutex::new(Rng(seed)),
+            rng: Mutex::new(StdRng::seed_from_u64(seed)),
             link_free_at: Mutex::new(Instant::now()),
             regions: Mutex::new(HashMap::new()),
             stats: Arc::new(Stats::default()),
@@ -265,18 +247,13 @@ impl ModeledStore {
     /// says which). Profiles without a tail draw exactly what
     /// [`ModeledStore::first_byte`] draws.
     fn draw(&self) -> (Duration, bool) {
-        let sigma = (self.profile.p99_ms / self.profile.median_ms).ln() / 2.326;
         let mut rng = self.rng.lock();
-        if self.profile.tail_prob > 0.0 && rng.unit() < self.profile.tail_prob {
+        if self.profile.tail_prob > 0.0 && rng.random::<f64>() < self.profile.tail_prob {
             let ms = self.profile.tail_min_ms
-                + rng.unit() * (self.profile.tail_max_ms - self.profile.tail_min_ms);
+                + rng.random::<f64>() * (self.profile.tail_max_ms - self.profile.tail_min_ms);
             return (Duration::from_secs_f64(ms / 1000.0), true);
         }
-        let z = rng.normal();
-        (
-            Duration::from_secs_f64(self.profile.median_ms * (sigma * z).exp() / 1000.0),
-            false,
-        )
+        (self.first_byte.sample(&mut rng), false)
     }
 
     /// When the payload of a request whose first byte arrives now finishes:
@@ -338,9 +315,7 @@ impl ModeledStore {
     }
 
     fn first_byte(&self) -> Duration {
-        let sigma = (self.profile.p99_ms / self.profile.median_ms).ln() / 2.326;
-        let z = self.rng.lock().normal();
-        Duration::from_secs_f64(self.profile.median_ms * (sigma * z).exp() / 1000.0)
+        self.first_byte.sample(&mut self.rng.lock())
     }
 
     /// When a transfer of `bytes` that starts now completes; `None` when no

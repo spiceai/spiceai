@@ -42,8 +42,9 @@ The latency model (`src/modeled.rs`), per request:
 | `express` | median 4 ms, P99 10 ms | same |
 | `none` | nothing added | nothing added (for a real store) |
 
-HEAD and LIST pay the first-byte latency only. The random stream is seeded by
-`--seed`, so a run repeats. The model has no throttling, retries or
+HEAD and LIST pay the first-byte latency only. The first byte is drawn with
+`object_store_sim::latency::Delay` from a `StdRng` seeded by `--seed`, so a run
+repeats (result files from before that change drew a different sequence). The model has no throttling, retries or
 connection setup, so it is kinder than real S3 at the tail. `s3tail` adds a
 heavy tail (the hang rate StarRocks measured on cold scans, 1.3 %, with the
 stall shortened from ~59 s to 2–10 s so runs finish). A GET whose first byte

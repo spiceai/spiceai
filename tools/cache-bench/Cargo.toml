@@ -22,7 +22,9 @@ futures = { workspace = true }
 libc = "0.2"
 object_store = { workspace = true }
 object-store-cache = { path = "../../crates/object-store-cache" }
+object_store_sim = { path = "../../crates/object_store_sim" }
 parking_lot = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
