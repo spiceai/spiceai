@@ -44,6 +44,16 @@ pub static ES_SCORE_COLUMN_NAME: &str = "_score";
 /// The column name for the document `_id`.
 pub static ES_ID_COLUMN_NAME: &str = "_id";
 
+/// Elasticsearch's largest accepted kNN `num_candidates`.
+const MAX_KNN_NUM_CANDIDATES: usize = 10_000;
+
+/// `num_candidates` for a kNN query returning `k` hits: twice `k` for recall, capped at
+/// Elasticsearch's maximum so a large `k` is not rejected, and never below `k`, which
+/// Elasticsearch also rejects.
+fn knn_num_candidates(k: usize) -> usize {
+    k.saturating_mul(2).min(MAX_KNN_NUM_CANDIDATES).max(k)
+}
+
 /// Trait for lazily computing query embedding vectors.
 ///
 /// This allows the kNN table provider to be constructed in a sync context
@@ -222,7 +232,7 @@ impl ExecutionPlan for ElasticsearchKnnExec {
                     field: vector_field,
                     query_vector,
                     k,
-                    num_candidates: k.saturating_mul(2),
+                    num_candidates: knn_num_candidates(k),
                 }),
                 size: Some(k),
                 ..Default::default()
@@ -485,4 +495,17 @@ pub fn search_result_schema(primary_fields: &[Field], extra_fields: &[Field]) ->
     fields.extend_from_slice(extra_fields);
     fields.push(Field::new(ES_SCORE_COLUMN_NAME, DataType::Float64, true));
     Arc::new(Schema::new(fields))
+}
+
+#[cfg(test)]
+mod knn_num_candidates_tests {
+    use super::{MAX_KNN_NUM_CANDIDATES, knn_num_candidates};
+
+    #[test]
+    fn num_candidates_doubles_k_up_to_the_elasticsearch_maximum() {
+        assert_eq!(knn_num_candidates(5), 10);
+        assert_eq!(knn_num_candidates(1_251), 2_502);
+        assert_eq!(knn_num_candidates(5_001), MAX_KNN_NUM_CANDIDATES);
+        assert_eq!(knn_num_candidates(10_000), MAX_KNN_NUM_CANDIDATES);
+    }
 }

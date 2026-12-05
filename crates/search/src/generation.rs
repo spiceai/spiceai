@@ -79,7 +79,16 @@ pub trait CandidateGeneration: Sync + Send {
     /// [`LogicalPlan`] output [`DFSchema`] expects at least a [`super::SEARCH_SCORE_COLUMN_NAME`] column of type [`arrow::array::Float64Array`].
     ///
     /// Rows in the [`RecordBatch`] must be ordered by [`super::SEARCH_SCORE_COLUMN_NAME`] descendingly.
-    fn search(&self, query: String) -> DataFusionResult<Arc<dyn TableProvider>>;
+    ///
+    /// `limit` is the number of candidates the caller needs. A generator must return at least
+    /// `limit` candidates when that many match: a lower internal default (such as the 1,000 rows
+    /// `text_search` and `vector_search` return when called without a `limit`) would truncate
+    /// the caller's results without saying so. `None` leaves the generator's own default.
+    fn search(
+        &self,
+        query: String,
+        limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn TableProvider>>;
 
     /// Returns the name of the column that is used to derive the value in the [`SEARCH_VALUE_COLUMN_NAME`] column.
     fn value_derived_from(&self) -> String;
