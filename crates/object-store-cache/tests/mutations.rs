@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 
 use crate::support::{
     FaultStore, MIB, TestStore, assert_same, config, data, open_retrying, poll_until, put,
-    reclaim_one,
+    reclaim_one, slab_files,
 };
 
 const NS: &str = "s3://bucket/";
@@ -370,11 +370,7 @@ async fn read_after_a_put_never_joins_a_fetch_from_before_it() {
 
 /// The `.dat` of the slab holding `dir`'s cached blocks (one slab).
 fn only_slab(dir: &std::path::Path) -> std::path::PathBuf {
-    let slabs: Vec<_> = std::fs::read_dir(dir.join("slabs"))
-        .expect("list slabs")
-        .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "dat"))
-        .collect();
+    let slabs: Vec<_> = slab_files(dir, "dat").into_iter().map(|(p, _)| p).collect();
     assert_eq!(slabs.len(), 1, "{slabs:?}");
     slabs.into_iter().next().expect("one slab")
 }
@@ -488,20 +484,15 @@ async fn eviction_during_a_failed_reclaim_survives_a_restart() {
 
 /// The `.dat` files under `dir`'s slab directory, with their lengths.
 fn dat_files(dir: &std::path::Path) -> Vec<(String, u64)> {
-    let mut files: Vec<(String, u64)> = std::fs::read_dir(dir.join("slabs"))
-        .expect("list slabs")
-        .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "dat"))
-        .map(|p| {
-            let len = std::fs::metadata(&p).expect("stat").len();
+    slab_files(dir, "dat")
+        .into_iter()
+        .map(|(p, len)| {
             (
                 p.file_name().expect("name").to_string_lossy().into_owned(),
                 len,
             )
         })
-        .collect();
-    files.sort();
-    files
+        .collect()
 }
 
 /// A slab dropped whole because its tombstones cannot be written (a directory

@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 
 use crate::support::{
     FaultStore, MIB, TestStore, TestVolume, all_paths, assert_same, data, find_in_slabs,
-    ThreadGate, open_retrying, poll_until, put,
+    ThreadGate, dat_bytes, names_in, open_retrying, poll_until, put, slab_names,
 };
 
 // ---------------------------------------------------------------------------
@@ -168,19 +168,9 @@ impl VolumeSpace for GatedVolume {
     }
 }
 
-/// Sorted names of the files in `dir`.
-fn names_in(dir: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .expect("list")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
-/// Number of files in `slabs/` with the extension `ext`.
+/// Number of entries in the slab directory with the extension `ext`.
 fn count_ext(dir: &std::path::Path, ext: &str) -> u64 {
-    names_in(&dir.join("slabs"))
+    slab_names(dir)
         .iter()
         .filter(|n| {
             std::path::Path::new(n)
@@ -213,16 +203,6 @@ async fn read_check(cached: &Arc<dyn ObjectStore>, path: &Path, range: Range<u64
         &want.slice(usize_range(&range)),
         &format!("{path} {range:?}"),
     );
-}
-
-/// Sum of the lengths of the slab data files under `dir`.
-fn dat_bytes(dir: &std::path::Path) -> u64 {
-    std::fs::read_dir(dir.join("slabs"))
-        .expect("list slabs")
-        .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "dat"))
-        .map(|p| std::fs::metadata(&p).expect("stat").len())
-        .sum()
 }
 
 /// Polls `cond` every 20 ms until it holds or `timeout` passes; returns the
@@ -288,7 +268,7 @@ async fn budget_is_respected() {
         assert_eq!(stats.dropped_fills, 0, "object {n}: {stats:?}");
         // One `.dat` per resident entry, an `.idx` for every slab but the
         // active one, and nothing else: no tombstones, no temporaries.
-        let names = names_in(&tmp.path().join("slabs"));
+        let names = slab_names(tmp.path());
         let (dat, idx) = (count_ext(tmp.path(), "dat"), count_ext(tmp.path(), "idx"));
         assert_eq!(dat, stats.entries, "object {n}: {names:?}");
         assert_eq!(idx, dat - 1, "object {n}: {names:?}");

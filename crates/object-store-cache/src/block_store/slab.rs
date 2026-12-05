@@ -98,7 +98,7 @@ use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_di
 /// Default slab size.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
 /// The block store's subdirectory of the cache directory.
-pub(crate) const SLAB_DIR: &str = "slabs";
+pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;
 /// Open slab descriptors kept.

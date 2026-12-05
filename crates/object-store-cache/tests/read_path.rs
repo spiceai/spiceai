@@ -47,8 +47,8 @@ use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, all_paths, assert_same, config, data, find_in_slabs,
-    put,
+    FaultStore, MIB, TestStore, all_paths, assert_same, config, data, dat_bytes, find_in_slabs,
+    flip_byte, put,
 };
 
 struct Rng(u64);
@@ -829,16 +829,7 @@ async fn corrupt_block_same_length_is_refetched() {
     // Flip one byte inside block 1's data, in place: same length.
     let block1 = &obj[1 << 20..(1 << 20) + 64];
     let (slab, at) = find_in_slabs(tmp.path(), block1);
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&slab)
-        .expect("open slab");
-    let mut b = [0u8; 1];
-    f.read_exact_at(&mut b, at + 777).expect("read byte");
-    b[0] ^= 0x5A;
-    f.write_all_at(&b, at + 777).expect("write byte");
-    drop(f);
+    flip_byte(&slab, at + 777, 0x5A);
 
     let got = cached
         .get(&p)
@@ -889,19 +880,7 @@ async fn corrupt_requested_chunk_is_dropped_and_refetched() {
 
     let (slab, data_at) = find_in_slabs(tmp.path(), &obj[..64]);
     let corrupt_at = 5 * CHUNK + 123;
-    let slab_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(slab)
-        .expect("open slab");
-    let mut byte = [0u8; 1];
-    slab_file
-        .read_exact_at(&mut byte, data_at + corrupt_at)
-        .expect("read byte");
-    byte[0] ^= 0x80;
-    slab_file
-        .write_all_at(&byte, data_at + corrupt_at)
-        .expect("write byte");
+    flip_byte(&slab, data_at + corrupt_at, 0x80);
 
     let range = 5 * CHUNK + 100..5 * CHUNK + 16_484;
     let got = cached.get_range(&path, range.clone()).await.expect("read");
@@ -1736,14 +1715,6 @@ async fn failed_reclaim_keeps_disk_within_budget() {
         all_paths(),
     );
     let slabs = tmp.path().join("slabs");
-    let dat_bytes = || -> u64 {
-        std::fs::read_dir(&slabs)
-            .expect("list")
-            .map(|e| e.expect("entry").path())
-            .filter(|p| p.extension().is_some_and(|e| e == "dat"))
-            .map(|p| std::fs::metadata(&p).expect("stat").len())
-            .sum()
-    };
     let read = |i: usize, r: Range<u64>| {
         let cached = Arc::clone(&cached);
         let (p, bytes) = objects[i].clone();
@@ -1780,7 +1751,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
     read(1, 0..16 * BLOCK).await;
     read(2, 0..16 * BLOCK).await;
     cache.wait_idle().await;
-    let on_disk = dat_bytes();
+    let on_disk = dat_bytes(tmp.path());
     let stats = cache.stats();
     eprintln!("slab files {on_disk} bytes, budget {budget}: {stats:?}");
     assert!(
@@ -2340,13 +2311,8 @@ async fn stats_count_blocks_bytes_and_errors() {
     // A corrupt entry is dropped and read from the store.
     let block0 = a_bytes.slice(0..usize::try_from(MIB).expect("MiB"));
     let (slab, at) = find_in_slabs(tmp.path(), &block0[..4096]);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&slab)
-        .expect("open slab");
-    file.write_all_at(&[block0[100] ^ 0xFF], at + 100)
-        .expect("corrupt");
-    drop(file);
+    // The slab holds `block0` at `at`, so this writes `block0[100] ^ 0xFF`.
+    flip_byte(&slab, at + 100, 0xFF);
     let got = read(&a, 0..MIB).await;
     assert_same(&got, &block0, "a block 0 after corruption");
     let s = cache.stats();

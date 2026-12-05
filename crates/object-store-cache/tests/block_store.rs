@@ -28,7 +28,7 @@ use object_store_cache::testing::{
     BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, entry_len,
 };
 
-use crate::support::{data, reclaim_one};
+use crate::support::{dat_bytes, data, find_once, flip_byte, reclaim_one, slab_dir, slab_names};
 
 const MIB: usize = 1 << 20;
 
@@ -62,40 +62,12 @@ fn block(seed: u64, len: usize) -> Bytes {
 
 /// The slab file and offset of the first data byte of `data`.
 fn locate(dir: &Path, data: &[u8]) -> (PathBuf, u64) {
-    search(&dir.join("slabs"), data)
-}
-
-/// Finds the only occurrence of `data`'s first 64 bytes under `dir`.
-fn search(dir: &Path, data: &[u8]) -> (PathBuf, u64) {
-    let needle = &data[..64];
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("list") {
-        let path = entry.expect("entry").path();
-        let hay = std::fs::read(&path).expect("read");
-        let mut at = 0;
-        while let Some(pos) = hay[at..].windows(64).position(|w| w == needle) {
-            found.push((path.clone(), (at + pos) as u64));
-            at += pos + 1;
-        }
-    }
-    assert_eq!(
-        found.len(),
-        1,
-        "expected one copy of the block, found {found:?}"
-    );
-    found.remove(0)
-}
-
-fn flip_byte(path: &Path, offset: u64) {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("open");
-    let mut b = [0u8; 1];
-    f.read_exact_at(&mut b, offset).expect("read byte");
-    b[0] ^= 0x5A;
-    f.write_all_at(&b, offset).expect("write byte");
+    find_once(
+        &slab_dir(dir),
+        None,
+        &data[..64],
+        "expected one copy of the block",
+    )
 }
 
 #[tokio::test]
@@ -164,7 +136,7 @@ async fn same_length_corruption_is_a_miss() {
 
         let (k3, v3) = &entries[3];
         let (path, data_at) = locate(tmp.path(), v3);
-        flip_byte(&path, data_at + 777_777);
+        flip_byte(&path, data_at + 777_777, 0x5A);
 
         assert!(
             store.get(k3).await.expect("get").is_none(),
@@ -291,7 +263,7 @@ async fn unsealed_slab_is_rescanned_and_torn_tail_dropped() {
     // entry's data so its CRC fails (the header still verifies).
     let (path, at) = store.data_location(&key(4)).expect("located");
     drop(store);
-    flip_byte(&path, at + 5);
+    flip_byte(&path, at + 5, 0x5A);
     assert!(!tmp.path().join("slabs").join("slab-00000000.idx").exists());
 
     // The rescan checks every entry's data, so the torn entry is not listed
@@ -333,8 +305,8 @@ async fn torn_tail_is_not_relisted() {
     drop(store);
     assert!(tmp.path().join("slabs").join("slab-00000000.idx").exists());
     assert!(!tmp.path().join("slabs").join("slab-00000001.idx").exists());
-    flip_byte(&sealed_path, sealed_at + 99);
-    flip_byte(&torn_path, torn_at + 5);
+    flip_byte(&sealed_path, sealed_at + 99, 0x5A);
+    flip_byte(&torn_path, torn_at + 5, 0x5A);
 
     let mut corrupt = Vec::new();
     for round in 0..3 {
@@ -443,25 +415,6 @@ async fn slab_reclaim_drops_the_emptiest_slab() {
     }
 }
 
-/// Sum of the lengths of every slab file under `dir`.
-fn slab_file_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir.join("slabs"))
-        .expect("list slabs")
-        .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "dat"))
-        .map(|p| std::fs::metadata(&p).expect("stat").len())
-        .sum()
-}
-
-fn slab_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.join("slabs"))
-        .expect("list slabs")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
@@ -516,7 +469,7 @@ async fn holes_in_unsealed_slab_drop_later_entries_and_disk_matches_files() {
     assert_eq!(store.len(), 2);
     assert_eq!(
         store.disk_bytes(),
-        slab_file_bytes(tmp.path()),
+        dat_bytes(tmp.path()),
         "disk accounting vs slab files on disk"
     );
     assert_eq!(store.counters().corrupt_reads, 0);
@@ -567,7 +520,7 @@ async fn stray_header_in_a_hole_is_not_an_entry() {
     }
     let (path, entry0_data) = store.data_location(&key(0)).expect("located");
     drop(store);
-    flip_byte(&path, entry0_data - 4096);
+    flip_byte(&path, entry0_data - 4096, 0x5A);
     assert!(!tmp.path().join("slabs").join("slab-00000000.idx").exists());
     let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
         .await
@@ -581,7 +534,7 @@ async fn stray_header_in_a_hole_is_not_an_entry() {
     );
     // Nothing past the damaged entry is listed: the scan stops there.
     assert_eq!(store.len(), 0);
-    assert_eq!(store.disk_bytes(), slab_file_bytes(tmp.path()));
+    assert_eq!(store.disk_bytes(), dat_bytes(tmp.path()));
     drop(store);
 
     // 2. Entry 2's region holds no entry, but its second page holds a header
@@ -625,7 +578,7 @@ async fn stray_header_in_a_hole_is_not_an_entry() {
     }
     assert_eq!(recovered, vec![0, 1]);
     assert_eq!(store.len(), 2);
-    assert_eq!(store.disk_bytes(), slab_file_bytes(tmp.path()));
+    assert_eq!(store.disk_bytes(), dat_bytes(tmp.path()));
 }
 
 #[tokio::test]
@@ -698,9 +651,9 @@ async fn torn_tombstone_tail_does_not_hide_later_removals() {
             );
         }
         assert!(
-            slab_files(tmp.path()).is_empty(),
+            slab_names(tmp.path()).is_empty(),
             "{:?}",
-            slab_files(tmp.path())
+            slab_names(tmp.path())
         );
     }
 }
@@ -790,10 +743,10 @@ async fn tombstone_racing_reclaim_leaves_no_sidecar() {
     assert!(
         !slabs.join("slab-00000001.del").exists(),
         "tombstones of a reclaimed slab were recreated: {:?}",
-        slab_files(tmp.path())
+        slab_names(tmp.path())
     );
     assert_eq!(
-        slab_files(tmp.path()),
+        slab_names(tmp.path()),
         vec![
             "slab-00000000.dat".to_string(),
             "slab-00000000.del".to_string(),
@@ -966,7 +919,7 @@ async fn reopen_with_smaller_slab_size_accounts_whole_files() {
         }
         assert_eq!(
             store.disk_bytes(),
-            slab_file_bytes(tmp.path()),
+            dat_bytes(tmp.path()),
             "sealed={sealed}: disk accounting vs slab files on disk"
         );
     }
@@ -997,7 +950,7 @@ async fn failed_reclaim_keeps_the_slab_accounted_and_retries() {
     assert!(slabs.join("slab-00000000.dat").exists());
     assert_eq!(
         store.disk_bytes(),
-        slab_file_bytes(tmp.path()),
+        dat_bytes(tmp.path()),
         "a slab whose files could not be removed is still counted"
     );
     assert_eq!(store.slab_count(), 4);
@@ -1008,7 +961,7 @@ async fn failed_reclaim_keeps_the_slab_accounted_and_retries() {
     assert!(!slabs.join("slab-00000000.dat").exists());
     assert!(!slabs.join("slab-00000000.idx").exists());
     assert_eq!(store.slab_count(), 3);
-    assert_eq!(store.disk_bytes(), slab_file_bytes(tmp.path()));
+    assert_eq!(store.disk_bytes(), dat_bytes(tmp.path()));
 }
 
 #[tokio::test]
@@ -1047,14 +1000,14 @@ async fn failed_index_write_does_not_leak_the_reservation() {
         store.slab_count(),
         0,
         "slabs left: {:?}, disk_bytes {}",
-        slab_files(tmp.path()),
+        slab_names(tmp.path()),
         store.disk_bytes()
     );
     assert_eq!(store.disk_bytes(), 0);
     assert!(
-        slab_files(tmp.path()).is_empty(),
+        slab_names(tmp.path()).is_empty(),
         "{:?}",
-        slab_files(tmp.path())
+        slab_names(tmp.path())
     );
 }
 
@@ -1083,7 +1036,7 @@ async fn failed_index_rename_leaves_no_temporary() {
             "put {i} with a failing index: {sealing:?}"
         );
         std::fs::remove_dir(&blocker).expect("restore");
-        let leftovers: Vec<String> = slab_files(tmp.path())
+        let leftovers: Vec<String> = slab_names(tmp.path())
             .into_iter()
             .filter(|n| Path::new(n).extension().is_some_and(|e| e == "tmp"))
             .collect();
@@ -1093,9 +1046,9 @@ async fn failed_index_rename_leaves_no_temporary() {
     while reclaim_one(&*store).await.expect("reclaim").is_some() {}
     assert_eq!(store.disk_bytes(), 0);
     assert!(
-        slab_files(tmp.path()).is_empty(),
+        slab_names(tmp.path()).is_empty(),
         "{:?}",
-        slab_files(tmp.path())
+        slab_names(tmp.path())
     );
 }
 
@@ -1141,7 +1094,7 @@ async fn cancelled_put_does_not_leak_the_reservation() {
         store.slab_count(),
         0,
         "slabs never reclaimable: {:?}, disk_bytes {}",
-        slab_files(tmp.path()),
+        slab_names(tmp.path()),
         store.disk_bytes()
     );
     assert_eq!(store.disk_bytes(), 0);
@@ -1211,7 +1164,7 @@ async fn index_write_racing_reclaim_leaves_no_orphan_index() {
     assert!(
         !slabs.join("slab-00000000.idx").exists(),
         "an index without its slab: {:?}",
-        slab_files(tmp.path())
+        slab_names(tmp.path())
     );
     // The second entry, in slab 1, is intact and served.
     assert!(
@@ -1241,7 +1194,7 @@ async fn slab_id_at_u32_max_does_not_overflow() {
     );
     assert!(store.get(&key(1)).await.expect("get").is_none());
     assert_eq!(
-        slab_files(tmp.path()),
+        slab_names(tmp.path()),
         vec![
             "slab-4294967295.dat".to_string(),
             "slab-4294967295.idx".to_string()
@@ -1303,7 +1256,7 @@ async fn unreadable_slab_files_quarantine_only_their_slab() {
     assert!(
         slabs.join("slab-00000003.dat").exists(),
         "{:?}",
-        slab_files(tmp.path())
+        slab_names(tmp.path())
     );
 }
 
@@ -1347,7 +1300,7 @@ async fn untombstonable_superseded_copy_quarantines_only_its_slab() {
     assert_eq!(store.len(), 1);
     assert!(same(store.get(&key(1)).await.expect("get").as_ref(), &v));
     assert_eq!(
-        slab_files(tmp.path()),
+        slab_names(tmp.path()),
         vec![
             "slab-00000001.dat".to_string(),
             "slab-00000001.idx".to_string()

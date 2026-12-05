@@ -53,15 +53,15 @@ pub use store::Cacheable;
 pub use volume::{Space, Statvfs, VolumeSpace};
 
 /// Internals the crate's own integration tests reach: the block-store
-/// contract for fault injection, the slab store, the entry size, and the
-/// tuning knobs. Not part of the supported API; built only with the
-/// `test-util` feature.
+/// contract for fault injection, the slab store and its directory, the entry
+/// size, and the tuning knobs. Not part of the supported API; built only with
+/// the `test-util` feature.
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub mod testing {
     pub use crate::block_store::codec::entry_len;
     #[cfg(unix)]
-    pub use crate::block_store::slab::SlabStore;
+    pub use crate::block_store::slab::{SLAB_DIR, SlabStore};
     pub use crate::block_store::{
         BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError,
         Reclaimed, StoreCounters, StoredMeta,

@@ -21,6 +21,7 @@ limitations under the License.
 
 use std::fmt;
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -607,12 +608,59 @@ pub(crate) async fn put(store: &TestStore, path: &str, bytes: &Bytes) {
         .expect("put");
 }
 
-/// The slab file holding `needle` and the offset of its first byte.
-pub(crate) fn find_in_slabs(dir: &std::path::Path, needle: &[u8]) -> (PathBuf, u64) {
+/// The slab directory of the cache or slab store in `dir`.
+pub(crate) fn slab_dir(dir: &std::path::Path) -> PathBuf {
+    dir.join(testing::SLAB_DIR)
+}
+
+/// Sorted names of the entries in `dir`.
+pub(crate) fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Sorted names of the entries in `dir`'s slab directory.
+pub(crate) fn slab_names(dir: &std::path::Path) -> Vec<String> {
+    names_in(&slab_dir(dir))
+}
+
+/// The entries in `dir`'s slab directory with the extension `ext`, sorted,
+/// with their lengths.
+pub(crate) fn slab_files(dir: &std::path::Path, ext: &str) -> Vec<(PathBuf, u64)> {
+    let mut files: Vec<(PathBuf, u64)> = std::fs::read_dir(slab_dir(dir))
+        .expect("list slabs")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
+        .map(|p| {
+            let len = std::fs::metadata(&p).expect("stat").len();
+            (p, len)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Sum of the lengths of the slab data files under `dir`.
+pub(crate) fn dat_bytes(dir: &std::path::Path) -> u64 {
+    slab_files(dir, "dat").iter().map(|(_, len)| len).sum()
+}
+
+/// The only file in `dir` (with the extension `ext`, when given) holding
+/// `needle`, and the offset of its first byte; fails with `what` otherwise.
+pub(crate) fn find_once(
+    dir: &std::path::Path,
+    ext: Option<&str>,
+    needle: &[u8],
+    what: &str,
+) -> (PathBuf, u64) {
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir.join("slabs")).expect("list slabs") {
+    for entry in std::fs::read_dir(dir).expect("list slabs") {
         let path = entry.expect("entry").path();
-        if path.extension().is_none_or(|e| e != "dat") {
+        if ext.is_some_and(|ext| path.extension().is_none_or(|e| e != ext)) {
             continue;
         }
         let hay = std::fs::read(&path).expect("read slab");
@@ -622,10 +670,29 @@ pub(crate) fn find_in_slabs(dir: &std::path::Path, needle: &[u8]) -> (PathBuf, u
             at += pos + 1;
         }
     }
-    assert_eq!(
-        found.len(),
-        1,
-        "expected one copy of the block in the slabs, found {found:?}"
-    );
+    assert_eq!(found.len(), 1, "{what}, found {found:?}");
     found.remove(0)
+}
+
+/// The slab file holding `needle` and the offset of its first byte.
+pub(crate) fn find_in_slabs(dir: &std::path::Path, needle: &[u8]) -> (PathBuf, u64) {
+    find_once(
+        &slab_dir(dir),
+        Some("dat"),
+        needle,
+        "expected one copy of the block in the slabs",
+    )
+}
+
+/// XORs the byte at `offset` of `path` with `mask`, in place.
+pub(crate) fn flip_byte(path: &std::path::Path, offset: u64, mask: u8) {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open");
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, offset).expect("read byte");
+    b[0] ^= mask;
+    f.write_all_at(&b, offset).expect("write byte");
 }
