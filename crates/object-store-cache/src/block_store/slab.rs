@@ -92,6 +92,7 @@ use super::{
 };
 use crate::Result;
 use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu};
+use crate::lru::Lru;
 use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
 /// Default slab size.
@@ -286,7 +287,8 @@ pub struct SlabStore {
     /// Objects with resident blocks.
     objects: Arc<Mutex<Objects>>,
     slabs: Arc<Mutex<Slabs>>,
-    fds: Arc<Mutex<HashMap<u32, Arc<File>>>>,
+    /// Open slab files, the least recently used closed first.
+    fds: Arc<Mutex<Lru<u32, Arc<File>>>>,
     /// Held across each batch of tombstone appends, so an append that finds
     /// a slab's `.del` already there knows the append that created it synced
     /// its directory entry.
@@ -424,7 +426,7 @@ fn discarded_error(dat: PathBuf) -> crate::Error {
 }
 
 fn open_slab(
-    fds: &Mutex<HashMap<u32, Arc<File>>>,
+    fds: &Mutex<Lru<u32, Arc<File>>>,
     root: &Path,
     id: u32,
     create: bool,
@@ -446,12 +448,11 @@ fn open_slab(
     if file.metadata()?.nlink() == 0 {
         return Ok(file);
     }
-    if map.len() >= FD_CACHE
-        && let Some(victim) = map.keys().next().copied()
-    {
-        map.remove(&victim);
+    if let Some(cached) = map.get(&id) {
+        return Ok(Arc::clone(cached));
     }
-    Ok(Arc::clone(map.entry(id).or_insert(file)))
+    map.insert(id, Arc::clone(&file));
+    Ok(file)
 }
 
 /// The `.idx` format (version 4), little-endian:
@@ -968,7 +969,7 @@ impl SlabStore {
             index: Arc::new(RwLock::new(index)),
             objects: Arc::new(Mutex::new(objects)),
             slabs: Arc::new(Mutex::new(slabs)),
-            fds: Arc::new(Mutex::new(HashMap::new())),
+            fds: Arc::new(Mutex::new(Lru::new(FD_CACHE))),
             tombstones: Arc::new(Mutex::new(())),
             resident: AtomicU64::new(resident),
             disk: Arc::new(AtomicU64::new(disk)),
@@ -1704,7 +1705,7 @@ fn coalesce(plans: Vec<PartPlan>) -> Vec<Vec<PartPlan>> {
     runs
 }
 
-fn read_one_run(fds: &Mutex<HashMap<u32, Arc<File>>>, root: &Path, run: Vec<PartPlan>) -> RunRead {
+fn read_one_run(fds: &Mutex<Lru<u32, Arc<File>>>, root: &Path, run: Vec<PartPlan>) -> RunRead {
     let Some(slab) = run.first().map(|plan| plan.loc.slab) else {
         return RunRead {
             plans: run,
@@ -1721,7 +1722,7 @@ fn read_one_run(fds: &Mutex<HashMap<u32, Arc<File>>>, root: &Path, run: Vec<Part
     };
     RunRead {
         parts: run.len(),
-        read: read.context(IoSnafu {
+        read: read.with_context(|_| IoSnafu {
             action: "read",
             path: dat_path(root, slab),
         }),

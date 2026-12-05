@@ -14014,6 +14014,7 @@ dependencies = [
  "object-store-cache",
  "object_store 0.13.2",
  "parking_lot",
+ "runtime-resources",
  "snafu",
  "tempfile",
  "tokio",

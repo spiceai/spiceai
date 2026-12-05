@@ -29,6 +29,7 @@ test-util = []
 [dev-dependencies]
 libc = "0.2"
 object-store-cache = { path = ".", features = ["test-util"] }
+runtime-resources = { path = "../runtime-resources" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "fs", "process", "io-util"] }
 

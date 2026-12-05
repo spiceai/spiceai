@@ -31,7 +31,6 @@ limitations under the License.
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,11 +51,10 @@ const PUTS_IN_FLIGHT: usize = 128;
 const NAMESPACE: &str = "s3://scale-bucket/warehouse/";
 
 fn rss_mib() -> Result<f64, Error> {
-    let out = Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()?;
-    let kib: f64 = String::from_utf8_lossy(&out.stdout).trim().parse()?;
-    Ok(kib / 1024.0)
+    let bytes = runtime_resources::process_resident_memory_bytes()
+        .ok_or("the process's resident memory is unavailable")?;
+    #[expect(clippy::cast_precision_loss, reason = "display")]
+    Ok(bytes as f64 / (1024.0 * 1024.0))
 }
 
 #[expect(clippy::cast_precision_loss, reason = "display")]
