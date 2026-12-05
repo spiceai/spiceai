@@ -37146,28 +37146,27 @@ impl CayenneTableProvider {
         // (`prepared_append`) brings its concatenation, stream length and
         // payload, made from exactly these batches.
         let prepared = super::prepared_append::take(batches);
-        let (coalesced, ipc_len, ipc_bytes) = match prepared {
-            Some(prepared) => (
+        let (coalesced, ipc_len, ipc_bytes) = if let Some(prepared) = prepared {
+            (
                 prepared.coalesced,
                 prepared.ipc_len,
                 PayloadState::Ready(prepared.payload),
-            ),
-            None => {
-                let coalesced = if batches.len() > 1 {
-                    Some(
-                        arrow::compute::concat_batches(batches[0].schema_ref(), batches)
-                            .map_err(|e| Error::Arrow { source: e })?,
-                    )
-                } else {
-                    None
-                };
-                let ipc_bytes = match &coalesced {
-                    Some(coalesced) => serialize_batches_to_ipc(std::slice::from_ref(coalesced)),
-                    None => serialize_batches_to_ipc(batches),
-                }
-                .map_err(|e| Error::Arrow { source: e })?;
-                (coalesced, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
+            )
+        } else {
+            let coalesced = if batches.len() > 1 {
+                Some(
+                    arrow::compute::concat_batches(batches[0].schema_ref(), batches)
+                        .map_err(|e| Error::Arrow { source: e })?,
+                )
+            } else {
+                None
+            };
+            let ipc_bytes = match &coalesced {
+                Some(coalesced) => serialize_batches_to_ipc(std::slice::from_ref(coalesced)),
+                None => serialize_batches_to_ipc(batches),
             }
+            .map_err(|e| Error::Arrow { source: e })?;
+            (coalesced, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
         };
         if ipc_len > inline_max_bytes {
             return Ok(None);
