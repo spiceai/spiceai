@@ -42,16 +42,19 @@ use rayon::prelude::*;
 /// Leading bytes of a compressed payload.
 pub const MAGIC: [u8; 4] = *b"CYZ\x01";
 
-/// Uncompressed bytes per zstd frame.
-const CHUNK_BYTES: usize = 256 * 1024;
+/// Uncompressed bytes per zstd frame: small enough that one append's entry
+/// splits into many frames, which compress in parallel inside the serialized
+/// write.
+const CHUNK_BYTES: usize = 64 * 1024;
 
 /// Streams shorter than this are stored raw: a small entry's commit is cheap,
 /// and the CDC path writes many of them.
 pub const COMPRESS_MIN_BYTES: usize = 64 * 1024;
 
-/// zstd's fastest regular level; the inline tier's rows already compress
-/// several-fold at it, and the entry is compressed inside the serialized write.
-const ZSTD_LEVEL: i32 = 1;
+/// zstd's first fast (negative) level: the entry is compressed inside the
+/// serialized write, so compression speed is worth more than its last share of
+/// ratio.
+const ZSTD_LEVEL: i32 = -1;
 
 const HEADER_BYTES: usize = MAGIC.len() + 8 + 4;
 const FRAME_ENTRY_BYTES: usize = 4 + 4;
