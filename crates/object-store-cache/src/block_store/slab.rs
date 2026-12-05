@@ -184,6 +184,11 @@ impl SlabState {
         self.phase != Phase::Open
     }
 
+    /// No write pending in it, and no reclaim or discard taking it.
+    fn is_idle(&self) -> bool {
+        self.pending == 0 && !self.reclaiming && !self.discarded
+    }
+
     /// Stops appends to the slab.
     fn seal(&mut self) {
         if self.phase == Phase::Open {
@@ -1023,17 +1028,30 @@ impl SlabStore {
         let mut slabs = self.slabs.lock();
         let mut index = self.index.write();
         let mut objects = self.objects.lock();
-        let mut forgotten = Vec::new();
-        for d in digests {
-            if !index.get(d).is_some_and(&listed) {
-                continue;
-            }
-            if let Some(loc) = index.remove(d) {
-                self.unlisted(&mut objects, Some(&mut *slabs), d, &loc);
-                forgotten.push(loc);
-            }
+        digests
+            .into_iter()
+            .filter_map(|d| {
+                self.unlist(&mut index, &mut objects, Some(&mut *slabs), d, &listed)
+            })
+            .collect()
+    }
+
+    /// Drops `digest` from the index while it lists a copy `listed` accepts,
+    /// and returns that copy. The caller holds the locks in their order.
+    fn unlist(
+        &self,
+        index: &mut HashMap<Digest, Loc>,
+        objects: &mut Objects,
+        slabs: Option<&mut Slabs>,
+        digest: &Digest,
+        listed: impl Fn(&Loc) -> bool,
+    ) -> Option<Loc> {
+        if !index.get(digest).is_some_and(listed) {
+            return None;
         }
-        forgotten
+        let loc = index.remove(digest)?;
+        self.unlisted(objects, slabs, digest, &loc);
+        Some(loc)
     }
 
     /// Drops the block from the index only while it still lists the copy at
@@ -1167,13 +1185,10 @@ impl SlabStore {
     async fn delete_if_dead(&self, id: u32) -> Result<()> {
         let dead = {
             let mut slabs = self.slabs.lock();
-            let dead = slabs.map.get(&id).is_some_and(|s| {
-                s.is_sealed()
-                    && s.pending == 0
-                    && !s.reclaiming
-                    && !s.discarded
-                    && s.live_bytes == 0
-            });
+            let dead = slabs
+                .map
+                .get(&id)
+                .is_some_and(|s| s.is_sealed() && s.is_idle() && s.live_bytes == 0);
             if dead { slabs.map.remove(&id) } else { None }
         };
         let Some(mut state) = dead else {
@@ -1224,7 +1239,7 @@ impl SlabStore {
             .lock()
             .map
             .iter()
-            .filter(|(_, s)| s.is_sealed() && s.pending == 0 && !s.reclaiming && !s.discarded)
+            .filter(|(_, s)| s.is_sealed() && s.is_idle())
             .map(|(id, s)| (*id, s.reserved_end, Arc::clone(&s.entries)))
             .collect();
         if candidates.is_empty() {
@@ -1263,6 +1278,44 @@ impl SlabStore {
         .context(JoinSnafu)
     }
 
+    /// [`BlockStore::reclaim`], adding the bytes each slab it takes frees to
+    /// `freed`; stops at the first slab that fails to go.
+    async fn reclaim_into(
+        &self,
+        heat: &BlockHeat,
+        over: &(dyn Fn() -> bool + Send + Sync),
+        freed: &mut u64,
+    ) -> Result<()> {
+        let mut order = VecDeque::new();
+        loop {
+            if !over() {
+                return Ok(());
+            }
+            let mut weighed = false;
+            let taken = loop {
+                if let Some(id) = order.pop_front() {
+                    match self.reclaim_slab(Some(id)).await? {
+                        Some(bytes) => break Some(bytes),
+                        None => continue,
+                    }
+                }
+                if weighed {
+                    break None;
+                }
+                weighed = true;
+                order = self.reclaim_order(Arc::clone(heat)).await?;
+            };
+            let taken = match taken {
+                Some(bytes) => Some(bytes),
+                None => self.reclaim_slab(None).await?,
+            };
+            match taken {
+                Some(bytes) => *freed += bytes,
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// Reclaims sealed slab `victim`, or the active slab for `None`, dropping
     /// every entry still in it, if it is still idle (no write pending, no
     /// other reclaim on it). Taking the active slab lets a cache that writes
@@ -1278,12 +1331,11 @@ impl SlabStore {
             let Some(id) = victim.or(active) else {
                 return Ok(None);
             };
-            let Some(state) = slabs.map.get_mut(&id).filter(|s| {
-                s.pending == 0
-                    && !s.reclaiming
-                    && !s.discarded
-                    && (s.is_sealed() || active == Some(id))
-            }) else {
+            let Some(state) = slabs
+                .map
+                .get_mut(&id)
+                .filter(|s| s.is_idle() && (s.is_sealed() || active == Some(id)))
+            else {
                 return Ok(None);
             };
             state.seal();
@@ -1312,13 +1364,9 @@ impl SlabStore {
             let mut index = self.index.write();
             let mut objects = self.objects.lock();
             for e in state.entries.iter() {
-                if index
-                    .get(&e.digest)
-                    .is_some_and(|l| l.is_copy(id, e.offset))
-                    && let Some(loc) = index.remove(&e.digest)
-                {
-                    self.unlisted(&mut objects, None, &e.digest, &loc);
-                }
+                self.unlist(&mut index, &mut objects, None, &e.digest, |l| {
+                    l.is_copy(id, e.offset)
+                });
             }
         }
         drop(slabs);
@@ -1442,7 +1490,7 @@ impl SlabStore {
     ) -> Result<Option<Bytes>> {
         let part = 0..to_usize(expected);
         let mut parts = self
-            .read_wanted(1, vec![Wanted::new(0, key, *d, loc, part, expected)])
+            .read_planned(1, vec![plan(0, key, *d, loc, part, expected)])
             .await;
         if let Some(failed) = parts.errors.into_iter().next() {
             return Err(failed.error);
@@ -1450,46 +1498,18 @@ impl SlabStore {
         Ok(parts.found.pop().flatten())
     }
 
-    async fn get_parts_impl(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts {
-        let located: Vec<Option<(Digest, Loc)>> = {
-            let index = self.index.read();
-            reads
-                .iter()
-                .map(|(key, part)| {
-                    // An empty part is a caller error, never a reason to read.
-                    if part.start >= part.end {
-                        return None;
-                    }
-                    let digest = key.digest();
-                    index.get(&digest).map(|loc| (digest, loc.clone()))
-                })
-                .collect()
-        };
-        let wanted = reads
-            .iter()
-            .zip(located)
-            .enumerate()
-            .filter_map(|(pos, ((key, part), located))| {
-                let (digest, loc) = located?;
-                let part = usize::try_from(part.start).ok()?..usize::try_from(part.end).ok()?;
-                Some(Wanted::new(pos, key, digest, loc, part, expected_len(key)))
-            })
-            .collect();
-        self.read_wanted(reads.len(), wanted).await
-    }
-
-    /// Reads the `wanted` parts (positions below `n`) and settles what the
+    /// Reads the `planned` parts (positions below `n`) and settles what the
     /// reads found: copies whose slab is gone are forgotten, and corrupt ones
     /// are tombstoned together, in one durable write per slab.
-    async fn read_wanted(&self, n: usize, wanted: Vec<Wanted>) -> Parts {
+    async fn read_planned(&self, n: usize, planned: Vec<Planned>) -> Parts {
         let mut parts = Parts {
             found: vec![None; n],
             ..Parts::default()
         };
         let mut corrupt = Vec::new();
-        let mut plans = Vec::with_capacity(wanted.len());
-        for w in wanted {
-            match w.plan() {
+        let mut plans = Vec::with_capacity(planned.len());
+        for p in planned {
+            match p {
                 Planned::Read(plan) => plans.push(plan),
                 Planned::Corrupt(digest, loc) => corrupt.push((digest, loc)),
                 Planned::Invalid => {}
@@ -1598,17 +1618,7 @@ impl SlabStore {
     }
 }
 
-/// One requested part of a located copy, before it is checked.
-struct Wanted {
-    pos: usize,
-    enc: Vec<u8>,
-    digest: Digest,
-    loc: Loc,
-    part: Range<usize>,
-    /// The block's length, from its key.
-    expected: u64,
-}
-
+/// One requested part of a located copy, checked.
 enum Planned {
     Read(PartPlan),
     /// The index lists a copy of the wrong length.
@@ -1618,46 +1628,35 @@ enum Planned {
     Invalid,
 }
 
-impl Wanted {
-    fn new(
-        pos: usize,
-        key: &BlockKey,
-        digest: Digest,
-        loc: Loc,
-        part: Range<usize>,
-        expected: u64,
-    ) -> Self {
-        Self {
-            pos,
-            enc: key.encode(),
-            digest,
-            loc,
-            part,
-            expected,
-        }
+/// Checks `part` of block `key` (digest `digest`), whose copy is at `loc`,
+/// against the block's length `expected` before any read, so a copy that
+/// cannot be read is never coalesced with its neighbours. `pos` is the
+/// part's position in its call.
+fn plan(
+    pos: usize,
+    key: &BlockKey,
+    digest: Digest,
+    loc: Loc,
+    part: Range<usize>,
+    expected: u64,
+) -> Planned {
+    if part.start > part.end || part.end as u64 > expected {
+        return Planned::Invalid;
     }
-
-    /// Checks the part against the block's length before any read, so a
-    /// copy that cannot be read is never coalesced with its neighbours.
-    fn plan(self) -> Planned {
-        if self.part.start > self.part.end || self.part.end as u64 > self.expected {
-            return Planned::Invalid;
-        }
-        if u64::from(self.loc.data_len) != self.expected {
-            return Planned::Corrupt(self.digest, self.loc);
-        }
-        let Some(covering) = codec::covering(self.loc.data_len as usize, &self.part) else {
-            return Planned::Invalid;
-        };
-        Planned::Read(PartPlan {
-            pos: self.pos,
-            enc: self.enc,
-            digest: self.digest,
-            loc: self.loc,
-            part: self.part,
-            covering,
-        })
+    if u64::from(loc.data_len) != expected {
+        return Planned::Corrupt(digest, loc);
     }
+    let Some(covering) = codec::covering(loc.data_len as usize, &part) else {
+        return Planned::Invalid;
+    };
+    Planned::Read(PartPlan {
+        pos,
+        enc: key.encode(),
+        digest,
+        loc,
+        part,
+        covering,
+    })
 }
 
 /// A checked part read: `part` lies within the copy at `loc`, whose length
@@ -1728,11 +1727,6 @@ fn read_one_run(fds: &Mutex<HashMap<u32, Arc<File>>>, root: &Path, run: Vec<Part
         }),
         plans: run,
     }
-}
-
-fn expected_len(key: &BlockKey) -> u64 {
-    let start = key.index.saturating_mul(key.block_size);
-    start.saturating_add(key.block_size).min(key.object_size) - start.min(key.object_size)
 }
 
 /// `len` bytes at `offset`, in a buffer of exactly that size, so a slice of it
@@ -1950,7 +1944,31 @@ impl BlockStore for SlabStore {
     }
 
     async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts {
-        self.get_parts_impl(reads).await
+        let located: Vec<Option<(Digest, Loc)>> = {
+            let index = self.index.read();
+            reads
+                .iter()
+                .map(|(key, part)| {
+                    // An empty part is a caller error, never a reason to read.
+                    if part.start >= part.end {
+                        return None;
+                    }
+                    let digest = key.digest();
+                    index.get(&digest).map(|loc| (digest, loc.clone()))
+                })
+                .collect()
+        };
+        let planned = reads
+            .iter()
+            .zip(located)
+            .enumerate()
+            .filter_map(|(pos, ((key, part), located))| {
+                let (digest, loc) = located?;
+                let part = usize::try_from(part.start).ok()?..usize::try_from(part.end).ok()?;
+                Some(plan(pos, key, digest, loc, part, key.block_len()))
+            })
+            .collect();
+        self.read_planned(reads.len(), planned).await
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -2004,51 +2022,9 @@ impl BlockStore for SlabStore {
     /// only once that order is used up; when a fresh order has no slab that
     /// can go, the active slab, once idle.
     async fn reclaim(&self, heat: BlockHeat, over: &(dyn Fn() -> bool + Send + Sync)) -> Reclaimed {
-        let mut out = Reclaimed::default();
-        let mut order = VecDeque::new();
-        loop {
-            if !over() {
-                return out;
-            }
-            let mut weighed = false;
-            let taken = loop {
-                if let Some(id) = order.pop_front() {
-                    match self.reclaim_slab(Some(id)).await {
-                        Ok(Some(freed)) => break Some(freed),
-                        Ok(None) => continue,
-                        Err(e) => {
-                            out.error = Some(e);
-                            return out;
-                        }
-                    }
-                }
-                if weighed {
-                    break None;
-                }
-                weighed = true;
-                match self.reclaim_order(Arc::clone(&heat)).await {
-                    Ok(next) => order = next,
-                    Err(e) => {
-                        out.error = Some(e);
-                        return out;
-                    }
-                }
-            };
-            let taken = match taken {
-                Some(freed) => Some(freed),
-                None => match self.reclaim_slab(None).await {
-                    Ok(freed) => freed,
-                    Err(e) => {
-                        out.error = Some(e);
-                        return out;
-                    }
-                },
-            };
-            match taken {
-                Some(freed) => out.freed += freed,
-                None => return out,
-            }
-        }
+        let mut freed = 0;
+        let error = self.reclaim_into(&heat, over, &mut freed).await.err();
+        Reclaimed { freed, error }
     }
 
     fn paths_under(&self, store: &str, prefix: &str) -> Vec<Arc<str>> {

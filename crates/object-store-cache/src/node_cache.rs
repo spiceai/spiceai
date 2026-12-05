@@ -1552,6 +1552,15 @@ impl NodeCache {
         }
     }
 
+    /// Evicts `path` of `ns` durably: the store holds another version of the
+    /// object, or none. Its size, upload and blocks are forgotten. A failed
+    /// eviction is counted, recorded and turns the cache off for the
+    /// namespace.
+    pub(crate) async fn forget(&self, ns: &Arc<Namespace>, path: &Path) {
+        let hold = self.hold(ns);
+        let _evicted = hold.evict(vec![Arc::from(path.as_ref())]).await;
+    }
+
     pub(crate) fn count_bypass(&self) {
         add(&self.core.counters.bypass_reads, 1);
     }
@@ -2105,7 +2114,13 @@ impl Core {
 
     /// Counts a cache error of `op` and records its message as the last one.
     fn record_error(&self, op: ErrorOp, message: String) {
-        add(self.error_counter(op), 1);
+        self.record_errors(op, 1, message);
+    }
+
+    /// Counts `n` cache errors of `op` (at least one) and records `message`,
+    /// which covers them all, as the last one.
+    fn record_errors(&self, op: ErrorOp, n: usize, message: String) {
+        add(self.error_counter(op), n.max(1) as u64);
         *self.last_error.lock() = Some(message);
     }
 
@@ -2128,12 +2143,9 @@ impl Core {
         }
         let wait = self.tuning.lookup_deadline;
         let Ok(parts) = tokio::time::timeout(wait, self.store.get_parts(reads)).await else {
-            add(
-                &self.counters.read_errors,
-                reads.len().saturating_sub(1) as u64,
-            );
-            self.record_error(
+            self.record_errors(
                 ErrorOp::Read,
+                reads.len(),
                 format!(
                     "The node cache's disk did not return {} blocks within {wait:?}, so they were read from the object store",
                     reads.len()
@@ -2142,21 +2154,14 @@ impl Core {
             return None;
         };
         for failed in parts.errors {
-            add(
-                &self.counters.read_errors,
-                failed.parts.saturating_sub(1) as u64,
-            );
-            self.record_error(ErrorOp::Read, failed.error.to_string());
+            self.record_errors(ErrorOp::Read, failed.parts, failed.error.to_string());
         }
         if parts.found.len() == reads.len() {
             return Some(parts.found);
         }
-        add(
-            &self.counters.read_errors,
-            reads.len().saturating_sub(1) as u64,
-        );
-        self.record_error(
+        self.record_errors(
             ErrorOp::Read,
+            reads.len(),
             format!(
                 "A cache part read returned {} results for {} blocks",
                 parts.found.len(),
@@ -2860,17 +2865,10 @@ impl Staging {
                 }
                 let dir = self.core.config.dir.join(STAGING_DIR);
                 let path = self.path.clone();
-                let hook = self.core.tuning.staging_hook.clone();
-                let created = tokio::task::spawn_blocking(move || {
-                    hook.run(StagingOp::Create);
-                    create_staging(&dir, &path)
-                })
-                .await;
-                match created {
-                    Ok(Ok(file)) => Ok(Arc::new(file)),
-                    Ok(Err(e)) => Err(Some(staging_error("create", &self.path, &e))),
-                    Err(e) => Err(Some(staging_error("create", &self.path, &e))),
-                }
+                self.run_staged(StagingOp::Create, move || create_staging(&dir, &path))
+                    .await
+                    .map(Arc::new)
+                    .map_err(Some)
             })
             .await;
         match created {
@@ -2907,19 +2905,11 @@ impl Staging {
                 return false;
             };
             let file = Arc::clone(&file);
-            let hook = self.core.tuning.staging_hook.clone();
-            let written = tokio::task::spawn_blocking(move || {
-                hook.run(StagingOp::Write);
-                write_staged(&file, at, &chunk)
-            })
-            .await;
+            let written = self
+                .run_staged(StagingOp::Write, move || write_staged(&file, at, &chunk))
+                .await;
             drop(permit);
-            let failed = match written {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(staging_error("write", &self.path, &e)),
-                Err(e) => Some(staging_error("write", &self.path, &e)),
-            };
-            if let Some(failed) = failed {
+            if let Err(failed) = written {
                 self.core.record_error(ErrorOp::Fill, failed);
                 return false;
             }
@@ -2931,15 +2921,10 @@ impl Staging {
     /// Waits for every write started; true when each one landed and none was
     /// skipped.
     async fn finished(&self) -> bool {
-        loop {
-            let written = self.written.notified();
-            let mut written = std::pin::pin!(written);
-            written.as_mut().enable();
-            if self.writing.load(Ordering::Acquire) == 0 {
-                return !self.abandoned.load(Ordering::Acquire);
-            }
-            written.await;
-        }
+        wait_until(&self.written, || {
+            (self.writing.load(Ordering::Acquire) == 0).then(|| !self.is_abandoned())
+        })
+        .await
     }
 
     /// The `len` staged bytes at `offset`; `None` (counted as a fill error)
@@ -2952,19 +2937,41 @@ impl Staging {
             );
             return None;
         };
+        match self
+            .run_staged(StagingOp::Read, move || read_staged(&file, offset, len))
+            .await
+        {
+            Ok(bytes) => Some(bytes),
+            Err(failed) => {
+                self.core.record_error(ErrorOp::Fill, failed);
+                None
+            }
+        }
+    }
+
+    /// Runs staging operation `op` on a blocking thread, the staging hook
+    /// first; an I/O error or a failed task is returned as its message.
+    async fn run_staged<T: Send + 'static>(
+        &self,
+        op: StagingOp,
+        f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T, String> {
         let hook = self.core.tuning.staging_hook.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            hook.run(StagingOp::Read);
-            read_staged(&file, offset, len)
-        })
-        .await;
-        let failed = match read {
-            Ok(Ok(bytes)) => return Some(bytes),
-            Ok(Err(e)) => staging_error("read", &self.path, &e),
-            Err(e) => staging_error("read", &self.path, &e),
+        let action = match op {
+            StagingOp::Create => "create",
+            StagingOp::Write => "write",
+            StagingOp::Read => "read",
         };
-        self.core.record_error(ErrorOp::Fill, failed);
-        None
+        match tokio::task::spawn_blocking(move || {
+            hook.run(op);
+            f()
+        })
+        .await
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(staging_error(action, &self.path, &e)),
+            Err(e) => Err(staging_error(action, &self.path, &e)),
+        }
     }
 }
 

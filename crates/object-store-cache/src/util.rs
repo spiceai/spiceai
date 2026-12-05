@@ -17,12 +17,40 @@ limitations under the License.
 //! Small helpers the cache's modules share: file system calls and integer
 //! conversions.
 
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 
 /// `n` as a `usize`, saturating where `usize` is narrower.
 pub(crate) fn to_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// Calls `visit` with each entry of `map` keyed by a path at `prefix` or under
+/// it on a segment boundary (every entry for an empty prefix), in path order.
+/// A trailing `/` of `prefix` is ignored.
+pub(crate) fn visit_under<K: Borrow<str> + Ord, V>(
+    map: &BTreeMap<K, V>,
+    prefix: &str,
+    mut visit: impl FnMut(&K, &V),
+) {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        map.iter().for_each(|(k, v)| visit(k, v));
+        return;
+    }
+    // Paths under `prefix` sort as `prefix` itself, then `prefix/...`, which
+    // ends before `prefix0` ('0' follows '/').
+    let (lower, upper) = (format!("{prefix}/"), format!("{prefix}0"));
+    map.get_key_value(prefix)
+        .into_iter()
+        .chain(map.range::<str, _>((
+            Bound::Included(lower.as_str()),
+            Bound::Excluded(upper.as_str()),
+        )))
+        .for_each(|(k, v)| visit(k, v));
 }
 
 /// `result`, with a `NotFound` error counted as success: for removals of

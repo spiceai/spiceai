@@ -100,7 +100,7 @@ limitations under the License.
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::{Bound, Range};
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -117,6 +117,7 @@ use parking_lot::Mutex;
 
 use crate::block_store::StoredMeta;
 use crate::lru::Lru;
+use crate::util::visit_under;
 use crate::node_cache::{
     Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Staging, UploadBytes,
 };
@@ -256,28 +257,12 @@ impl Sizes {
     pub(crate) fn retain_noted(&mut self, prefix: &Path, keep: impl Fn(&Path) -> bool) -> usize {
         let mut visited = 0;
         let mut gone = Vec::new();
-        let mut visit = |key: &NotedPath| {
+        visit_under(&self.noted, prefix.as_ref(), |key, _| {
             visited += 1;
             if !keep(&key.0) {
                 gone.push(key.clone());
             }
-        };
-        if prefix.is_root() {
-            self.noted.keys().for_each(&mut visit);
-        } else {
-            // Paths under `prefix` sort as `prefix` itself, then `prefix/...`,
-            // which ends before `prefix0` ('0' follows '/').
-            let p = prefix.as_ref();
-            let (lower, upper) = (format!("{p}/"), format!("{p}0"));
-            self.noted
-                .get_key_value(p)
-                .into_iter()
-                .chain(self.noted.range::<str, _>((
-                    Bound::Included(lower.as_str()),
-                    Bound::Excluded(upper.as_str()),
-                )))
-                .for_each(|(key, _)| visit(key));
-        }
+        });
         for key in gone {
             self.noted.remove(key.0.as_ref());
         }
@@ -435,7 +420,7 @@ impl CachedObjectStore {
     /// or of another size or version than the cache holds: it was deleted or
     /// rewritten around the wrapper. Its size, upload and blocks are evicted.
     async fn forget_object(&self, location: &Path) {
-        drop(self.hold(&[location]).await);
+        self.cache.forget(&self.ns, location).await;
     }
 
     async fn get_opts_inner(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -744,10 +729,7 @@ impl StreamedRead {
             self.cache.read_uncached(&ctx, range).await
         };
         if matches!(read, Err(ReadError::Changed)) {
-            // The store holds another version: what the cache holds of the
-            // object is evicted, as `CachedObjectStore::forget_object` does.
-            let hold = self.cache.hold(&self.ns);
-            let _evicted = hold.evict(vec![Arc::from(self.path.as_ref())]).await;
+            self.cache.forget(&self.ns, &self.path).await;
         }
         read
     }

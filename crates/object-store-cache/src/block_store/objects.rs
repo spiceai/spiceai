@@ -22,10 +22,10 @@ limitations under the License.
 //! remove one object by looking at its own entries only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
 use std::sync::Arc;
 
 use super::{Digest, ObjectInfo, ObjectKey, StoredMeta};
+use crate::util::visit_under;
 
 #[derive(Debug)]
 struct Resident {
@@ -123,25 +123,11 @@ impl Objects {
     /// The paths of `store` with resident blocks at `prefix` or under it on a
     /// segment boundary (every path for an empty prefix).
     pub(crate) fn paths_under(&self, store: &str, prefix: &str) -> Vec<Arc<str>> {
-        let Some(paths) = self.stores.get(store) else {
-            return Vec::new();
-        };
-        let prefix = prefix.trim_end_matches('/');
-        if prefix.is_empty() {
-            return paths.keys().cloned().collect();
+        let mut out = Vec::new();
+        if let Some(paths) = self.stores.get(store) {
+            visit_under(paths, prefix, |path, _| out.push(Arc::clone(path)));
         }
-        let under = format!("{prefix}/");
-        paths
-            .get_key_value(prefix)
-            .map(|(path, _)| Arc::clone(path))
-            .into_iter()
-            .chain(
-                paths
-                    .range::<str, _>((Bound::Included(under.as_str()), Bound::Unbounded))
-                    .take_while(|(path, _)| path.starts_with(&under))
-                    .map(|(path, _)| Arc::clone(path)),
-            )
-            .collect()
+        out
     }
 
     pub(crate) fn of_path(&self, store: &str, path: &str) -> Vec<ObjectKey> {

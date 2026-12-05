@@ -92,6 +92,14 @@ impl BlockKey {
         })
     }
 
+    /// The block's length in bytes: the block size, less for the object's
+    /// last block.
+    #[must_use]
+    pub fn block_len(&self) -> u64 {
+        let start = self.index.saturating_mul(self.block_size);
+        start.saturating_add(self.block_size).min(self.object_size) - start.min(self.object_size)
+    }
+
     /// 128-bit digest of [`BlockKey::encode`], used as the file name and the
     /// in-memory index key.
     #[must_use]
