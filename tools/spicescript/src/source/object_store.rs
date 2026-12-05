@@ -247,9 +247,16 @@ impl ObjectStore {
     /// `${sources.<name>.shared_bucket}`), from every lease object (a JSON
     /// file in a `leases/` folder, not a handoff request) except the name
     /// registry's (under `catalog/`), as [`count_lease_holders`] counts them.
+    /// `members` names the datasets that share a change source's consumer:
+    /// the consumer's lease is their unit, so their own leases are not units.
     /// One row per holder, the largest count first, as `writes`. Read straight
     /// from the bucket, so it shares no code with Spice.
-    async fn lease_holders(&self, bucket: &str, prefix: &str) -> Result<TextResult> {
+    async fn lease_holders(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        members: &[&str],
+    ) -> Result<TextResult> {
         let prefix = prefix.trim_end_matches('/');
         let registry = format!("{prefix}/catalog/");
         let mut records = Vec::new();
@@ -279,7 +286,7 @@ impl ObjectStore {
                 .with_context(|| format!("Lease '{key}' is not JSON"))?;
             records.push((key, record));
         }
-        let counts = count_lease_holders(&records)?;
+        let counts = count_lease_holders(&records, members)?;
         Ok(TextResult {
             columns: vec!["writes".into()],
             rows: counts
@@ -361,15 +368,26 @@ impl ObjectCommand {
 }
 
 /// How many write units each instance holds among the lease objects
-/// `records` (each one's key and contents), the largest count first. A unit
-/// counts for its `handoff-to` while a handoff is under way, or else its
-/// `holder-identity`. A unit's leases share one `holder-process` (a shared
-/// consumer's unit lease and each member's own `writer.json`), so a unit
-/// counts once however many leases it holds. A released lease (a zero
-/// `lease-duration-ms` handed to nobody) counts for no one.
-fn count_lease_holders(records: &[(String, serde_json::Value)]) -> Result<Vec<usize>> {
-    let mut units = std::collections::BTreeMap::<String, String>::new();
+/// `records` (each one's key and contents), the largest count first. Every
+/// lease is a unit except the own lease (`<datasets>/<folder>/leases/
+/// writer.json`) of a dataset in `members`: such a dataset shares a change
+/// source's consumer, whose lease is the unit, and the consumer's holder
+/// holds the member's own lease beside it. A unit counts for its
+/// `handoff-to` while a handoff is under way, or else its `holder-identity`.
+/// A released lease (a zero `lease-duration-ms` handed to nobody) counts for
+/// no one.
+///
+/// `holder-process` does not tell units apart: every lease one process holds
+/// names the same process.
+fn count_lease_holders(
+    records: &[(String, serde_json::Value)],
+    members: &[&str],
+) -> Result<Vec<usize>> {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for (key, record) in records {
+        if is_member_lease(key, members) {
+            continue;
+        }
         let handoff_to = record.get("handoff-to").and_then(serde_json::Value::as_str);
         let duration_ms = record
             .get("lease-duration-ms")
@@ -385,26 +403,35 @@ fn count_lease_holders(records: &[(String, serde_json::Value)]) -> Result<Vec<us
                     .and_then(serde_json::Value::as_str)
             })
             .with_context(|| format!("Lease '{key}' names no holder"))?;
-        let process = record
-            .get("holder-process")
-            .and_then(serde_json::Value::as_str)
-            .with_context(|| format!("Lease '{key}' names no holder process"))?;
-        // A unit being handed over counts for the instance it goes to, even
-        // while its members' own leases still name the one handing it over.
-        let unit = units
-            .entry(process.to_string())
-            .or_insert_with(|| holder.to_string());
-        if handoff_to.is_some() {
-            *unit = holder.to_string();
-        }
-    }
-    let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for holder in units.into_values() {
-        *counts.entry(holder).or_default() += 1;
+        *counts.entry(holder.to_string()).or_default() += 1;
     }
     let mut counts: Vec<usize> = counts.into_values().collect();
     counts.sort_unstable_by(|a, b| b.cmp(a));
     Ok(counts)
+}
+
+/// Whether `key` is the own lease of one of `members`: a `writer.json` in
+/// the `leases/` folder of a dataset folder Cayenne names
+/// `<dataset>-<UUID>` (for a dataset name of lowercase letters, digits and
+/// `_`).
+fn is_member_lease(key: &str, members: &[&str]) -> bool {
+    let mut parts = key.rsplit('/');
+    let (Some("writer.json"), Some("leases"), Some(folder)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    members.iter().any(|member| {
+        folder
+            .strip_prefix(*member)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|uuid| {
+                uuid.len() == 36
+                    && uuid
+                        .bytes()
+                        .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+            })
+    })
 }
 
 /// `list-objects-v2 --query "Contents[].[Key,Size]" --output text`: one
@@ -829,9 +856,11 @@ impl Source for ObjectStore {
 
     async fn query(&self, _namespace: &str, sql: &str) -> Result<TextResult> {
         match sql.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["lease-holders", bucket, prefix] => self.lease_holders(bucket, prefix).await,
+            ["lease-holders", bucket, prefix, members @ ..] => {
+                self.lease_holders(bucket, prefix, members).await
+            }
             _ => bail!(
-                "an object store answers only `lease-holders <bucket> <prefix>`, not `{sql}`; mirror its rows into a database"
+                "an object store answers only `lease-holders <bucket> <prefix> [<shared-consumer member>...]`, not `{sql}`; mirror its rows into a database"
             ),
         }
     }
@@ -976,44 +1005,66 @@ mod tests {
         })
     }
 
-    /// Nine held write units split five and four: a shared-slot unit counts once
-    /// although its holder also holds each member's own `writer.json`, a
-    /// unit being handed over counts for the instance it goes to, and a
-    /// released lease counts for nobody.
+    /// A dataset's own lease, in its folder `<name>-<UUID>`.
+    fn own(name: &str, n: u32) -> String {
+        format!("v1/datasets/{name}-0193a1b2-c3d4-7e5f-8a9b-{n:012x}/leases/writer.json")
+    }
+
+    /// Nine held write units split five and four, every lease of an instance
+    /// naming its one process: a shared-slot unit counts once although its
+    /// holder also holds each member's own `writer.json`, a unit being handed
+    /// over counts for the instance it goes to, and a released lease counts
+    /// for nobody.
     #[test]
     fn each_unit_counts_once_for_its_holder_and_a_released_lease_for_none() {
+        let members = ["s1", "s2", "s3", "s4"];
         let mut records = Vec::new();
         let mut add = |key: String, record: serde_json::Value| records.push((key, record));
         // A: four single-dataset units and one shared-slot unit with two members.
         for i in 0..4 {
-            add(
-                format!("v1/d{i}/leases/writer.json"),
-                lease("a", &format!("a-{i}")),
-            );
+            add(own(&format!("d{i}"), i), lease("a", "a-process"));
         }
-        add("v1/leases/consumer-slot.json".into(), lease("a", "a-slot"));
-        add("v1/s1/leases/writer.json".into(), lease("a", "a-slot"));
-        add("v1/s2/leases/writer.json".into(), lease("a", "a-slot"));
+        add("v1/leases/consumer-slot.json".into(), lease("a", "a-process"));
+        add(own("s1", 10), lease("a", "a-process"));
+        add(own("s2", 11), lease("a", "a-process"));
         // B: three units, and a fourth A is handing over to it.
         for i in 4..7 {
-            add(
-                format!("v1/d{i}/leases/writer.json"),
-                lease("b", &format!("b-{i}")),
-            );
+            add(own(&format!("d{i}"), i), lease("b", "b-process"));
         }
-        // A shared-slot unit A is handing over to B: its member's own lease
-        // still names A, under the same process.
-        add("v1/s3/leases/writer.json".into(), lease("a", "a-7"));
-        let mut handed = lease("a", "a-7");
+        // A shared-slot unit A is handing over to B: its members' own leases
+        // still name A.
+        let mut handed = lease("a", "a-process");
         handed["handoff-to"] = json!("b");
         add("v1/leases/consumer-slot2.json".into(), handed);
-        add("v1/s4/leases/writer.json".into(), lease("a", "a-7"));
+        add(own("s3", 12), lease("a", "a-process"));
+        add(own("s4", 13), lease("a", "a-process"));
         // A lease its holder released on shutdown, still naming it.
-        let mut released = lease("c", "c-8");
+        let mut released = lease("c", "c-process");
         released["lease-duration-ms"] = json!(0);
-        add("v1/d8/leases/writer.json".into(), released);
+        add(own("d8", 8), released);
 
-        assert_eq!(count_lease_holders(&records).expect("count"), vec![5, 4]);
+        assert_eq!(
+            count_lease_holders(&records, &members).expect("count"),
+            vec![5, 4]
+        );
+    }
+
+    /// Only a member's own lease is folded into its consumer's: a dataset
+    /// whose name a member's begins with, or a member's lease outside a
+    /// dataset folder, still counts.
+    #[test]
+    fn only_a_named_members_own_lease_is_folded() {
+        let records = vec![
+            (own("s1", 1), lease("a", "a-process")),
+            (own("s10", 2), lease("a", "a-process")),
+            (own("s1_x", 3), lease("a", "a-process")),
+            (
+                "v1/datasets/s1-not-a-uuid/leases/writer.json".to_string(),
+                lease("a", "a-process"),
+            ),
+        ];
+        assert_eq!(count_lease_holders(&records, &["s1"]).expect("count"), vec![3]);
+        assert_eq!(count_lease_holders(&records, &[]).expect("count"), vec![4]);
     }
 
     #[test]
