@@ -647,13 +647,19 @@ impl ObjectNativeCatalog {
         match domain.get_table(name).await {
             Ok(stored) if self.folder_named_by(name, &stored.path).is_some() => Ok(stored.path),
             Ok(_) => Ok(base_path),
-            Err(CatalogError::TableNotFound { .. }) => Ok(base_path
-                .trim_end_matches('/')
-                .strip_suffix(&format!("{minted}/data"))
-                .map_or_else(
-                    || base_path.clone(),
-                    |prefix| format!("{prefix}{}/data", domain.folder),
-                )),
+            Err(CatalogError::TableNotFound { .. }) => {
+                // Built from the key, as the minted path was recognized, so any
+                // spelling of the location reads the log folder's data path.
+                let key = self
+                    .datasets
+                    .clone()
+                    .join(domain.folder.as_str())
+                    .join("data");
+                Ok(url::Url::parse(&base_path)
+                    .ok()
+                    .and_then(|url| url_of_object_key(&url, &key))
+                    .map_or(base_path, |url| url.to_string()))
+            }
             Err(error) => Err(error),
         }
     }
