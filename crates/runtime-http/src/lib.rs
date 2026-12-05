@@ -14,10 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#![expect(
-    clippy::missing_errors_doc,
-    reason = "the HTTP handlers and route builders return errors the response already describes"
-)]
 #![recursion_limit = "256"]
 
 //! The Spice HTTP API: `/health`, `/v1/*`, the OpenAI-compatible API, MCP, OTLP/HTTP and the
