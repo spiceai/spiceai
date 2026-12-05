@@ -770,24 +770,23 @@ impl Remaining {
                 ChunkTask(tokio::spawn(async move { read.read_chunk(range).await }))
             })
             .buffered(ahead)
-            // Checked when handed out, not when read: a change that started
-            // while later chunks were in flight still ends the stream.
-            .map(move |read| match read {
-                Ok(_) if checked.cache.is_changed(&checked.stamp) => Err(ReadError::Changed),
-                other => other,
-            })
             // Bytes were handed out already: the stream ends at the first error.
-            .scan(false, |failed, read| {
-                let item = (!*failed).then(|| {
-                    *failed = read.is_err();
-                    read
-                });
-                futures::future::ready(item)
-            })
-            .map(move |read| match read {
-                Ok(served) => Ok(served.parts),
-                Err(ReadError::Store(e)) => Err(e),
-                Err(ReadError::Changed) => Err(changed_error(&path)),
+            .scan(false, move |failed, read| {
+                if *failed {
+                    return futures::future::ready(None);
+                }
+                // Checked when handed out, not when read: a change that started
+                // while later chunks were in flight still ends the stream.
+                let read = match read {
+                    Ok(_) if checked.cache.is_changed(&checked.stamp) => Err(ReadError::Changed),
+                    other => other,
+                };
+                *failed = read.is_err();
+                futures::future::ready(Some(match read {
+                    Ok(served) => Ok(served.parts),
+                    Err(ReadError::Store(e)) => Err(e),
+                    Err(ReadError::Changed) => Err(changed_error(&path)),
+                }))
             })
             .map_ok(|parts| stream::iter(parts.into_iter().map(Ok)))
             .try_flatten()

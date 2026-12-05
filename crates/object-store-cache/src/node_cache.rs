@@ -127,7 +127,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
-use crate::block_store::codec::{HEADER_LEN, MIN_CHUNK_BYTES, entry_len};
+use crate::block_store::codec::{HEADER_LEN, entry_len};
 use crate::block_store::{
     BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, StoredMeta,
 };
@@ -148,6 +148,10 @@ const SHARED_FETCH_WAIT: Duration = Duration::from_secs(1);
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(1);
 /// Largest ranged GET a run of missing blocks is split into.
 const MAX_GET_BYTES: u64 = 8 << 20;
+/// The longest part of a fetched block a read copies out of its GET's buffer
+/// rather than slice: a caller keeping a small part then holds no more than a
+/// resident hit of it would, whose smallest read unit is 64 KiB.
+const SMALL_PART_BYTES: usize = 64 << 10;
 /// Ranged GETs one read keeps in flight. One S3 GET streams at about 100 MB/s,
 /// so a single large read needs this many 8 MiB GETs at once to reach the
 /// instance's network throughput. The bound is fixed per stream, not shared
@@ -1776,7 +1780,7 @@ impl NodeCache {
         let part = |j: usize, block: &Bytes| {
             let p = part_of(j);
             let (from, to) = (to_usize(p.start), to_usize(p.end));
-            if to - from <= MIN_CHUNK_BYTES {
+            if to - from <= SMALL_PART_BYTES {
                 Bytes::copy_from_slice(&block[from..to])
             } else {
                 block.slice(from..to)
