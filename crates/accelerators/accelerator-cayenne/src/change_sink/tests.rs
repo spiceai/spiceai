@@ -830,3 +830,368 @@ async fn an_object_native_durable_cdc_write_commits_its_position_with_its_data()
         Some(b"lsn 7".to_vec())
     );
 }
+
+/// The catalog's store: armed, it fails the next head write before it lands,
+/// and every request after it until it is disarmed, as a state location that
+/// stops answering as it refuses a commit.
+#[derive(Debug)]
+struct DropsHeadWrites {
+    inner: Arc<dyn object_store::ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    tripped: std::sync::atomic::AtomicBool,
+}
+
+impl DropsHeadWrites {
+    fn unanswered(&self) -> object_store::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.armed.load(Ordering::Acquire) && self.tripped.load(Ordering::Acquire) {
+            return Err(object_store::Error::Generic {
+                store: "DropsHeadWrites",
+                source: "the state location does not answer".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for DropsHeadWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DropsHeadWrites")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for DropsHeadWrites {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        use std::sync::atomic::Ordering;
+        self.unanswered()?;
+        if self.armed.load(Ordering::Acquire) && location.filename() == Some("head") {
+            self.tripped.store(true, Ordering::Release);
+            return Err(object_store::Error::Generic {
+                store: "DropsHeadWrites",
+                source: "the head write did not reach the state location".into(),
+            });
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.unanswered()?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.unanswered()?;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        match self.unanswered() {
+            Ok(()) => self.inner.delete_stream(locations),
+            Err(error) => futures::StreamExt::boxed(futures::stream::once(async { Err(error) })),
+        }
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        match self.unanswered() {
+            Ok(()) => self.inner.list(prefix),
+            Err(error) => futures::StreamExt::boxed(futures::stream::once(async { Err(error) })),
+        }
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.unanswered()?;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.unanswered()?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// When, in a durable CDC write, another commit drops the rows the write
+/// buffered.
+#[derive(Clone, Copy, Debug)]
+enum RowsLost {
+    /// Before the write saves its source position. A commit made after it,
+    /// outside the write, would publish the position if the write buffered it.
+    BeforePosition,
+    /// After it saves its position, before its acknowledgement point.
+    AfterPosition,
+}
+
+/// A durable CDC write buffers its rows and its source position in one scope
+/// and commits them as one record at its acknowledgement point. A commit to the
+/// same table made meanwhile, outside that scope, publishes what the write
+/// buffered with its own change; when that publish does not land, the catalog
+/// reads its state back without it. The write must not then commit or buffer
+/// its position without its rows, nor report its rows published, which would
+/// acknowledge the source past rows the catalog lacks: the write fails, and the
+/// catalog holds no position the rows it holds do not cover.
+async fn assert_a_durable_cdc_write_whose_rows_another_commit_lost_saves_no_position(
+    lost: RowsLost,
+) {
+    use arrow::{
+        array::{ListArray, StructArray},
+        buffer::OffsetBuffer,
+    };
+    use cayenne::metastore::object_native::{
+        NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+    };
+    use std::sync::atomic::Ordering;
+
+    const POSITION_KEY: &str = "spice_sys_applied_lsn/positions";
+    let ctx = SessionContext::new();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let catalog_store = Arc::new(DropsHeadWrites {
+        inner: Arc::clone(&store),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&catalog_store) as Arc<dyn object_store::ObjectStore>,
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+            NativeCatalogConfig {
+                // The catalog reads its state back soon after the location answers.
+                retry_delay: Duration::from_millis(10),
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("object-native catalog"),
+    );
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder("positions")
+    );
+    let object_store_config = cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&store),
+    };
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .with_object_store(object_store_config.clone())
+        .create(CreateTableOptions {
+            table_name: "positions".into(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            primary_key: vec!["id".into()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cdc_durability: CdcDurability::File,
+                deletion_mode: DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create table"),
+    );
+    let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+        TableReference::bare("positions"),
+        Arc::clone(&table) as Arc<dyn TableProvider>,
+    ))
+    .expect("native backend");
+    let sink = ChangeSink::new(backend, ctx.clone(), &Handle::current(), 2);
+    let keys = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::new(vec![0_i32, 1, 2].into()),
+        Arc::new(StringArray::from(vec!["id", "id"])),
+        None,
+    )
+    .expect("keys");
+    let record = RecordBatch::try_new(
+        Arc::new(data_components::cdc::changes_schema(&table.schema())),
+        vec![
+            Arc::new(StringArray::from(vec!["c", "c"])),
+            Arc::new(keys),
+            Arc::new(StructArray::from(batch(&table, vec![1, 2]))),
+        ],
+    )
+    .expect("source changes");
+
+    // The position is saved once the write's rows are buffered and before its
+    // record commits. Around that, another task, outside the write's scope,
+    // commits to the same table while the location drops head writes, and the
+    // catalog reads its state back; before the position, a further commit to
+    // the table follows, which lands.
+    let competing_catalog = Arc::clone(&catalog);
+    let table_id = table.table_id().to_string();
+    let competing_store = Arc::clone(&catalog_store);
+    let position_catalog = Arc::clone(&catalog);
+    let competing = Arc::new(std::sync::Mutex::new(None::<String>));
+    let competing_result = Arc::clone(&competing);
+    let position: runtime_acceleration::change_sink::PositionWrite = Box::pin(async move {
+        let lose_the_rows = async {
+            let catalog = Arc::clone(&competing_catalog);
+            let table_id = table_id.clone();
+            let store = Arc::clone(&competing_store);
+            let outcome = tokio::spawn(async move {
+                store.armed.store(true, Ordering::Release);
+                let committed = catalog.clear_table_statistics(&table_id).await;
+                store.armed.store(false, Ordering::Release);
+                let read_back = tokio::time::timeout(Duration::from_secs(30), async {
+                    while catalog.get_table("positions").await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                format!("{committed:?}; read back: {read_back}")
+            })
+            .await
+            .expect("the competing commit's task");
+            *competing_result
+                .lock()
+                .expect("the competing commit's result") = Some(outcome);
+        };
+        let saved = match lost {
+            RowsLost::BeforePosition => {
+                lose_the_rows.await;
+                let saved = position_catalog
+                    .set_sidecar_value(POSITION_KEY, Some(b"lsn 7".to_vec()))
+                    .await;
+                let catalog = Arc::clone(&competing_catalog);
+                let table_id = table_id.clone();
+                tokio::spawn(async move { catalog.clear_table_statistics(&table_id).await })
+                    .await
+                    .expect("the later commit's task")
+                    .expect("a later commit to the table lands");
+                saved
+            }
+            RowsLost::AfterPosition => {
+                let saved = position_catalog
+                    .set_sidecar_value(POSITION_KEY, Some(b"lsn 7".to_vec()))
+                    .await;
+                lose_the_rows.await;
+                saved
+            }
+        };
+        saved.map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    });
+    let written = tokio::time::timeout(Duration::from_secs(60), async {
+        let receipt = sink
+            .reserve()
+            .await
+            .expect("capacity")
+            .submit_with_position(
+                ChangeBatch::cdc(CdcBatch::try_new(record).expect("CDC batch")),
+                WriteOptions {
+                    recovery: Recovery::Durable,
+                    ..WriteOptions::default()
+                },
+                Some(position),
+            )
+            .expect("admit CDC")
+            .wait()
+            .await?;
+        receipt.published().await
+    })
+    .await
+    .expect("the write finishes");
+    let competing = competing
+        .lock()
+        .expect("the competing commit's result")
+        .clone();
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire)
+            && competing.as_deref().is_some_and(
+                |outcome| outcome.starts_with("Err(") && outcome.ends_with("read back: true")
+            ),
+        "premise: the competing commit carried the write's rows and did not land, and the catalog read its state back (competing commit: {competing:?})"
+    );
+
+    let reopened = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .with_object_store(object_store_config)
+    .open("positions")
+    .await
+    .expect("reopen the table from its catalog");
+    let plan = reopened
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("scan the reopened table");
+    let ids: Vec<i64> = collect(plan, ctx.task_ctx())
+        .await
+        .expect("read the reopened table")
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    let saved = catalog
+        .sidecar_value(POSITION_KEY)
+        .await
+        .expect("read the saved position");
+    // Expected rows and position come from what the test wrote, never from
+    // the table.
+    assert!(
+        saved.is_none() || ids.len() == 2,
+        "the catalog saved position {saved:?} for rows it lacks (reopened ids: {ids:?}; write: {written:?})"
+    );
+    assert_eq!(
+        (saved, ids, written.is_err()),
+        (None, Vec::new(), true),
+        "the write fails, and the catalog holds neither its rows nor its position"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_cdc_write_whose_rows_are_lost_before_its_position_saves_no_position() {
+    assert_a_durable_cdc_write_whose_rows_another_commit_lost_saves_no_position(
+        RowsLost::BeforePosition,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_cdc_write_whose_rows_are_lost_after_its_position_saves_no_position() {
+    assert_a_durable_cdc_write_whose_rows_another_commit_lost_saves_no_position(
+        RowsLost::AfterPosition,
+    )
+    .await;
+}

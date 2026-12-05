@@ -21,7 +21,7 @@ use super::{
         actions,
         state_reader::{self, DatasetStateReader},
     },
-    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, ValueChange,
+    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, Unconfirmed, ValueChange,
     fenced_message, invalid, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
@@ -763,6 +763,11 @@ impl Inner {
 
     pub(super) async fn commit(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
         self.ensure_accepting()?;
+        // A scope whose earlier changes were dropped buffers nothing more: a
+        // later commit would save these without them.
+        if let Some(scope) = crate::catalog::scope_changes() {
+            scope.ensure_kept()?;
+        }
         let mut actions = actions;
         self.stamp(&mut actions);
         let record = Record {
@@ -1424,6 +1429,8 @@ impl Inner {
                         reopened.recovering = self.recovering;
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
+                        // The scopes that buffered them learn they were dropped.
+                        self.drop_unconfirmed();
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
                         // yet keeps the log stopped, so the next retry reopens
@@ -1549,7 +1556,7 @@ impl Inner {
         // follow its commits from what is committed now.
         self.data_writes.set(false);
         self.reread_as_replica().await?;
-        self.pending.clear();
+        self.drop_unconfirmed();
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
@@ -1578,8 +1585,25 @@ impl Inner {
         writer.data_writes = self.data_writes.clone();
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
+        self.drop_unconfirmed();
         *self = writer;
         self.resolve_decided_transactions().await
+    }
+
+    /// Drop every buffered change, and the changes a commit that has not
+    /// landed carried, telling each deferred scope that buffered any of them
+    /// ([`crate::catalog::ScopeChanges`]): the log goes on from what committed.
+    fn drop_unconfirmed(&mut self) {
+        let (mut scopes, message) = match self.unconfirmed.take() {
+            Some(Unconfirmed { scopes, message }) => (scopes, message),
+            None => (Vec::new(), fenced_message(&self.dataset)),
+        };
+        for buffer in std::mem::take(&mut self.pending) {
+            scopes.extend(buffer.scopes);
+        }
+        for scope in scopes {
+            scope.dropped_by(&message);
+        }
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
@@ -1696,6 +1720,7 @@ impl Inner {
                 stop,
                 recovering: false,
                 unresolved_attempt: None,
+                unconfirmed: None,
                 retake: super::Retake::Reopen,
                 dataset,
                 config,

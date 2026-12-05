@@ -47,6 +47,14 @@ limitations under the License.
 //! fail too: the lost-response test requires the same refusal, and once the
 //! location answers again, a reopen that serves the commit's rows.
 //!
+//! A write that defers its commit to an acknowledgement point buffers its
+//! changes, and any commit to the same table made outside it carries them. When
+//! that commit does not land, the catalog reads its state back without them.
+//! The lost-record tests make such a commit between a checkpoint's or an inline
+//! flush's buffering and its commit, and require the write to fail rather than
+//! commit or acknowledge the rest without the changes it lost, and the table to
+//! refuse queries until it reloads.
+//!
 //! An append staged before such a cancelled compaction must not then commit
 //! into the snapshot the catalog replaced, and an inline flush cancelled after
 //! its commit was accepted, in its commit or before it lists its files, must
@@ -71,6 +79,7 @@ use crate::metastore::object_native::{
     NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
 use arrow::array::Int64Array;
+use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
 
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
@@ -254,9 +263,44 @@ async fn table_in(
     catalog_store: Arc<dyn ObjectStore>,
     catalog_config: NativeCatalogConfig,
 ) -> (CayenneTableProvider, Arc<HeldUploads>) {
+    let (provider, uploads, _) = table_and_catalog_in(
+        name,
+        primary_key,
+        vortex_config,
+        bucket,
+        catalog_store,
+        catalog_config,
+        None,
+        |location| location.as_ref().ends_with(".vortex"),
+    )
+    .await;
+    (provider, uploads)
+}
+
+/// [`table_in`] for a table with `on_conflict`, whose data store holds the
+/// uploads `holds` selects while armed, and the object-native catalog the
+/// table is in.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one part of the table a test builds"
+)]
+async fn table_and_catalog_in(
+    name: &str,
+    primary_key: Vec<String>,
+    vortex_config: VortexConfig,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+    catalog_config: NativeCatalogConfig,
+    on_conflict: Option<OnConflict>,
+    holds: fn(&ObjectStorePath) -> bool,
+) -> (
+    CayenneTableProvider,
+    Arc<HeldUploads>,
+    Arc<ObjectNativeCatalog>,
+) {
     let uploads = Arc::new(HeldUploads {
         inner: bucket,
-        holds: |location| location.as_ref().ends_with(".vortex"),
+        holds,
         skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
@@ -275,7 +319,8 @@ async fn table_in(
         native.datasets_prefix(),
         new_dataset_folder(name)
     );
-    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let native = Arc::new(native);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::<ObjectNativeCatalog>::clone(&native);
     let ctx = SessionContext::new();
     let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
         .with_object_store(ObjectStoreConfig {
@@ -286,14 +331,14 @@ async fn table_in(
             table_name: name.to_string(),
             schema: schema(),
             primary_key,
-            on_conflict: None,
+            on_conflict,
             base_path: data_url.clone(),
             partition_column: None,
             vortex_config,
         })
         .await
         .expect("create the table");
-    (provider, uploads)
+    (provider, uploads, native)
 }
 
 /// Holds off the compaction `provider`'s writes schedule, so the passes a test
@@ -1607,19 +1652,27 @@ enum InlineFlushCancel {
     ListingRefresh,
 }
 
-/// An inline flush moves the table's inline rows into a data file, records it
-/// in the current snapshot's manifest and clears the inline rows in one commit,
-/// then lists the file for scans. Cancelled at `cancel` once that commit was
-/// accepted, it leaves the table refusing queries until it reloads, rather than
-/// serving neither the inline rows nor the file that holds them.
+/// An inline flush moves the table's inline rows into data files and clears
+/// the inline rows in one commit, then lists the files for scans. Without a
+/// primary key the commit records the files in the current snapshot's manifest;
+/// with one (`primary_key`) it makes a new protected snapshot that holds them
+/// live. Cancelled at `cancel` once that commit was accepted, it leaves the
+/// table refusing queries until it reloads, rather than serving the inline rows
+/// its catalog no longer holds, or neither copy.
 async fn assert_a_cancelled_inline_flush_refuses_queries_until_reload(
     name: &str,
+    primary_key: &[&str],
     cancel: InlineFlushCancel,
 ) {
     let (provider, checkpoints) = table_checkpointing_each_commit(
         name,
-        vec![],
+        primary_key.iter().map(ToString::to_string).collect(),
         VortexConfig {
+            deletion_mode: if primary_key.is_empty() {
+                VortexConfig::default().deletion_mode
+            } else {
+                DeletionMode::Key
+            },
             inline_max_rows: 100_000,
             inline_max_bytes: 64 * 1024 * 1024,
             inline_max_buffer_bytes: 64 * 1024 * 1024,
@@ -1698,6 +1751,7 @@ async fn assert_a_cancelled_inline_flush_refuses_queries_until_reload(
 async fn an_inline_flush_cancelled_after_its_commit_is_accepted_refuses_queries_until_reload() {
     assert_a_cancelled_inline_flush_refuses_queries_until_reload(
         "inline_flush_cancelled_after_accept",
+        &[],
         InlineFlushCancel::CommitCheckpoint,
     )
     .await;
@@ -1707,6 +1761,28 @@ async fn an_inline_flush_cancelled_after_its_commit_is_accepted_refuses_queries_
 async fn an_inline_flush_cancelled_before_it_lists_its_files_refuses_queries_until_reload() {
     assert_a_cancelled_inline_flush_refuses_queries_until_reload(
         "inline_flush_cancelled_before_listing",
+        &[],
+        InlineFlushCancel::ListingRefresh,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_inline_flush_cancelled_after_its_commit_is_accepted_refuses_queries_until_reload()
+{
+    assert_a_cancelled_inline_flush_refuses_queries_until_reload(
+        "keyed_inline_flush_cancelled_after_accept",
+        &["id"],
+        InlineFlushCancel::CommitCheckpoint,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_inline_flush_cancelled_before_it_lists_its_files_refuses_queries_until_reload() {
+    assert_a_cancelled_inline_flush_refuses_queries_until_reload(
+        "keyed_inline_flush_cancelled_before_listing",
+        &["id"],
         InlineFlushCancel::ListingRefresh,
     )
     .await;
@@ -1811,8 +1887,8 @@ async fn a_mem_tier_checkpoint_cancelled_before_its_publish_refuses_queries_unti
 /// write it made.
 #[derive(Clone, Copy, Debug)]
 enum LostAt {
-    /// The commit that saves the source position the checkpoint acknowledges,
-    /// made after the checkpoint publishes its snapshot.
+    /// The commit of the checkpoint's record with the source position it
+    /// acknowledges, made after the checkpoint publishes its snapshot.
     SourcePosition,
     /// The checkpoint's own record, before it publishes its snapshot. Its
     /// commit writes the head itself only when the catalog commits each change
@@ -1820,12 +1896,14 @@ enum LostAt {
     Record,
 }
 
-/// A checkpoint of the in-memory tier commits its record, publishes the
-/// snapshot it names, then commits the source position it acknowledges. When
-/// the head write at `lost_at` lands but its response is lost, the table
-/// refuses queries and checkpoints until it reloads; reopened, it serves every
-/// row once. On the current-thread runtime, so virtual time, paused once the
-/// checkpoint has encoded, can stand in for the wait to read the outcome back.
+/// A checkpoint of the in-memory tier buffers its record, publishes the
+/// snapshot it names, then commits the record with the source position it
+/// acknowledges. When the head write at `lost_at` lands but its response is
+/// lost, the table refuses queries and checkpoints until it reloads, and
+/// acknowledges nothing; reopened, it serves every row once, and its catalog
+/// holds the position exactly when the commit that saved it landed. On the
+/// current-thread runtime, so virtual time, paused once the checkpoint has
+/// encoded, can stand in for the wait to read the outcome back.
 async fn assert_a_mem_tier_checkpoint_whose_response_is_lost_refuses_queries_until_reload(
     name: &str,
     lost_at: LostAt,
@@ -1837,7 +1915,7 @@ async fn assert_a_mem_tier_checkpoint_whose_response_is_lost_refuses_queries_unt
         armed: std::sync::atomic::AtomicBool::new(false),
         tripped: std::sync::atomic::AtomicBool::new(false),
     });
-    let (provider, _uploads) = table_in(
+    let (provider, _uploads, native) = table_and_catalog_in(
         name,
         vec!["id".to_string()],
         VortexConfig {
@@ -1861,24 +1939,14 @@ async fn assert_a_mem_tier_checkpoint_whose_response_is_lost_refuses_queries_unt
             commit_each_change: matches!(lost_at, LostAt::Record),
             ..NativeCatalogConfig::default()
         },
+        None,
+        |location| location.as_ref().ends_with(".vortex"),
     )
     .await;
     hold_off_scheduled_compaction(&provider);
-    provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
-    let ctx = SessionContext::new();
-    let write = provider
-        .write_cdc_append_stream(single_batch_stream(rows(0..200)), &ctx.task_ctx())
-        .await
-        .expect("write into the in-memory tier");
-    assert!(
-        write.in_memory_epoch().is_some(),
-        "premise: the rows are in the in-memory tier"
-    );
-    write.finish().await.expect("the in-memory write publishes");
-    provider
-        .flush_pending_maintenance()
-        .await
-        .expect("finish the write's maintenance");
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, name));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let epoch = write_into_the_mem_tier(&provider, 0..200).await;
     // Armed once the checkpoint has encoded, so the head write that lands is
     // one of its commits. Each later step is recorded with whether the store
     // had tripped when the checkpoint reached it: `CkStage` follows the
@@ -1929,6 +1997,17 @@ async fn assert_a_mem_tier_checkpoint_whose_response_is_lost_refuses_queries_unt
         ids_after_reopen(&provider, name).await,
         expected,
         "every row of the landed checkpoint once after a reopen"
+    );
+    // The position commits with the record only when the record waits for
+    // it; a record committed on its own lands before any position is saved.
+    let saved = match lost_at {
+        LostAt::SourcePosition => Some(epoch),
+        LostAt::Record => None,
+    };
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (Vec::new(), saved),
+        "the checkpoint acknowledges nothing, and its catalog holds the position exactly when it landed"
     );
 }
 
@@ -2084,5 +2163,482 @@ async fn a_mem_tier_checkpoint_whose_commit_does_not_land_acknowledges_no_row_it
             .as_ref()
             .is_err_and(|refusal| refusal.to_string().contains(REFUSED_UNTIL_RELOAD)),
         "the next checkpoint is refused until the table reloads: {again:?}"
+    );
+}
+
+/// Saves the source position a checkpoint covers in the table's catalog, as a
+/// source's position store does, and records the epochs it acknowledges.
+struct PositionSavingAdvancer {
+    catalog: Arc<ObjectNativeCatalog>,
+    /// `<store>/<dataset>`, as a source's position store names it.
+    key: String,
+    acknowledged: std::sync::Mutex<Vec<u64>>,
+}
+
+impl PositionSavingAdvancer {
+    fn new(catalog: &Arc<ObjectNativeCatalog>, dataset: &str) -> Self {
+        Self {
+            catalog: Arc::clone(catalog),
+            key: format!("spice_sys_applied_lsn/{dataset}"),
+            acknowledged: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn acknowledged(&self) -> Vec<u64> {
+        self.acknowledged
+            .lock()
+            .expect("the acknowledged epochs")
+            .clone()
+    }
+
+    /// The position the catalog holds, as a restart reads it.
+    async fn saved(&self) -> Option<u64> {
+        self.catalog
+            .sidecar_value(&self.key)
+            .await
+            .expect("read the saved position")
+            .map(|bytes| {
+                u64::from_be_bytes(
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .expect("a saved position is 8 bytes"),
+                )
+            })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::provider::mem_tier::SlotAdvancer for PositionSavingAdvancer {
+    async fn on_checkpoint_durable(&self, durable_epoch: u64) {
+        self.acknowledged
+            .lock()
+            .expect("the acknowledged epochs")
+            .push(durable_epoch);
+    }
+
+    async fn record_position(&self, durable_epoch: u64) -> std::result::Result<(), String> {
+        self.catalog
+            .set_sidecar_value(&self.key, Some(durable_epoch.to_be_bytes().to_vec()))
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// A checkpoint of the in-memory tier buffers its record, publishes the
+/// snapshot it names in memory, and then commits the record with the source
+/// position it acknowledges. A commit to the same table made meanwhile, outside
+/// the checkpoint, publishes the buffered record with its own change; when that
+/// publish does not land, the catalog reads its state back without the record.
+/// The checkpoint must not then commit its position alone and acknowledge its
+/// source past rows its catalog lacks, which a restart never replays: it
+/// acknowledges nothing and saves no position, and the table refuses queries
+/// and checkpoints until it reloads from what committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_nothing() {
+    const NAME: &str = "mem_tier_record_lost_by_another_commit";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: false,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, _uploads, native) = table_and_catalog_in(
+        NAME,
+        vec!["id".to_string()],
+        VortexConfig {
+            deletion_mode: DeletionMode::Key,
+            cdc_durability: CdcDurability::Memory,
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 1,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            // The catalog reads its state back soon after the location answers.
+            retry_delay: std::time::Duration::from_millis(10),
+            ..NativeCatalogConfig::default()
+        },
+        None,
+        |location| location.as_ref().ends_with(".vortex"),
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let ctx = SessionContext::new();
+    let write = provider
+        .write_cdc_append_stream(single_batch_stream(rows(0..200)), &ctx.task_ctx())
+        .await
+        .expect("write into the in-memory tier");
+    let epoch = write
+        .in_memory_epoch()
+        .expect("premise: the rows are in the in-memory tier");
+    write.finish().await.expect("the in-memory write publishes");
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the write's maintenance");
+    // Once the checkpoint has published its snapshot in memory, and before it
+    // commits: another task, outside the checkpoint's deferred scope, commits
+    // to the same table while the location drops head writes, and the catalog
+    // reads its state back before the checkpoint goes on.
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let store = Arc::clone(&catalog_store);
+    let other = Arc::new(std::sync::Mutex::new(None::<String>));
+    let other_result = Arc::clone(&other);
+    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+        let competing = (step == "CkPublish").then(|| {
+            let catalog = Arc::clone(&catalog);
+            let table_id = table_id.clone();
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store.armed.store(true, Ordering::Release);
+                let committed = catalog.clear_table_statistics(&table_id).await;
+                store.armed.store(false, Ordering::Release);
+                let read_back = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while catalog.get_table(NAME).await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                format!("{committed:?}; read back: {read_back}")
+            })
+        });
+        let other_result = Arc::clone(&other_result);
+        Box::pin(async move {
+            if let Some(competing) = competing {
+                let outcome = competing.await.expect("the competing commit's task");
+                *other_result.lock().expect("the competing commit's result") = Some(outcome);
+            }
+        })
+    }));
+    let checkpointed = provider.checkpoint_mem_tier().await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    let other = other.lock().expect("the competing commit's result").clone();
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire)
+            && other.as_deref().is_some_and(
+                |other| other.starts_with("Err(") && other.ends_with("read back: true")
+            ),
+        "premise: the competing commit carried the checkpoint's record and did not land, and the catalog read its state back (competing commit: {other:?})"
+    );
+    let reopened = ids_after_reopen(&provider, NAME).await;
+    let acknowledged = advancer.acknowledged();
+    // Expected rows come from the generated ids, never from the table.
+    let acknowledged_rows: Vec<i64> = if acknowledged.iter().any(|acked| *acked >= epoch) {
+        (0..200).collect()
+    } else {
+        Vec::new()
+    };
+    let missing: Vec<i64> = acknowledged_rows
+        .iter()
+        .copied()
+        .filter(|id| reopened.binary_search(id).is_err())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the source was acknowledged through {acknowledged:?} (the rows' epoch is {epoch}), but a reopen lacks {} of those rows (checkpoint: {checkpointed:?})",
+        missing.len()
+    );
+    assert_eq!(
+        (acknowledged, advancer.saved().await),
+        (Vec::new(), None),
+        "the checkpoint acknowledges nothing and saves no position (checkpoint: {checkpointed:?})"
+    );
+    assert!(
+        checkpointed.is_err(),
+        "the checkpoint reports that it did not commit: {checkpointed:?}"
+    );
+    assert_queries_are_refused_until_reload(&provider, "once the checkpoint's record is lost")
+        .await;
+    let again = provider.checkpoint_mem_tier().await;
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|refusal| refusal.to_string().contains(REFUSED_UNTIL_RELOAD)),
+        "a following checkpoint is refused until the table reloads: {again:?}"
+    );
+}
+
+/// Writes `ids` into `provider`'s in-memory tier and finishes the write's
+/// maintenance, returning the write's epoch.
+async fn write_into_the_mem_tier(
+    provider: &CayenneTableProvider,
+    ids: std::ops::Range<i64>,
+) -> u64 {
+    let ctx = SessionContext::new();
+    let write = provider
+        .write_cdc_append_stream(single_batch_stream(rows(ids)), &ctx.task_ctx())
+        .await
+        .expect("write into the in-memory tier");
+    let epoch = write
+        .in_memory_epoch()
+        .expect("premise: the rows are in the in-memory tier");
+    write.finish().await.expect("the in-memory write publishes");
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the write's maintenance");
+    epoch
+}
+
+/// An upserting table whose in-memory tier, after a first checkpoint made ids
+/// 0..200 durable, deletes the durable ids 0..50, rewrites the durable ids
+/// 100..150 and adds ids 200..250: its next checkpoint writes delete vectors,
+/// nets 50 superseded rows out of its row count, and writes a snapshot. Its
+/// catalog holds back the uploads `holds` names while `uploads.armed` is set.
+async fn table_whose_next_checkpoint_writes_delete_vectors(
+    name: &str,
+    holds: fn(&ObjectStorePath) -> bool,
+) -> (CayenneTableProvider, Arc<HeldUploads>) {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, uploads, _) = table_and_catalog_in(
+        name,
+        vec!["id".to_string()],
+        VortexConfig {
+            deletion_mode: DeletionMode::Key,
+            cdc_durability: CdcDurability::Memory,
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+        // In-memory deletes need an upserting table.
+        Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
+        holds,
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+    write_into_the_mem_tier(&provider, 0..200).await;
+    provider
+        .checkpoint_mem_tier()
+        .await
+        .expect("the first checkpoint makes the rows durable");
+    let keys = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from((0..50).collect::<Vec<i64>>()))],
+    )
+    .expect("the deleted keys");
+    let deleted = provider
+        .write_cdc_delete_keys_in_memory(&keys)
+        .await
+        .expect("delete in the in-memory tier");
+    assert!(
+        deleted.is_some(),
+        "premise: the deletes are in the in-memory tier"
+    );
+    write_into_the_mem_tier(&provider, 100..150).await;
+    write_into_the_mem_tier(&provider, 200..250).await;
+    (provider, uploads)
+}
+
+/// The row count the table's catalog maintains.
+async fn maintained_row_count(provider: &CayenneTableProvider) -> Option<i64> {
+    provider
+        .catalog()
+        .get_table_statistics(provider.table_id())
+        .await
+        .expect("read the table's statistics")
+        .map(|statistics| statistics.num_rows)
+}
+
+/// A checkpoint of the in-memory tier writes the delete vectors of the keys the
+/// tier deleted before it commits its record. Cancelled while it writes them,
+/// it has committed nothing, so the table goes on serving queries and taking
+/// checkpoints rather than refusing them until it reloads, its next checkpoint
+/// still nets the rows the tier superseded out of the table's row count, and it
+/// serves every row once after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mem_tier_checkpoint_cancelled_before_its_commit_keeps_serving_queries() {
+    const NAME: &str = "mem_tier_checkpoint_cancelled_before_commit";
+    let (provider, uploads) = table_whose_next_checkpoint_writes_delete_vectors(NAME, |location| {
+        location
+            .filename()
+            .is_some_and(|name| name.starts_with("delete_"))
+    })
+    .await;
+    let held_before = *uploads.held.borrow();
+    let mut held = uploads.held.subscribe();
+    uploads.armed.send_replace(true);
+    let checkpointer = provider.clone_for_write();
+    let checkpoint =
+        tokio::spawn(async move { checkpointer.checkpoint_mem_tier().await.map(|_| ()) });
+    let reached = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            held.wait_for(|held| *held > held_before),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    assert!(
+        reached,
+        "premise: the checkpoint is writing a delete vector"
+    );
+    checkpoint.abort();
+    let outcome = checkpoint.await;
+    uploads.armed.send_replace(false);
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "premise: the checkpoint was cancelled while it wrote a delete vector: {outcome:?}"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (50..250).collect();
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "the table serves its rows once the checkpoint is cancelled before its commit"
+    );
+    let again = provider.checkpoint_mem_tier().await;
+    assert!(
+        again.is_ok(),
+        "a following checkpoint commits the tier: {again:?}"
+    );
+    // The same writes and one checkpoint, never cancelled, are the oracle for
+    // the row count the catalog maintains.
+    let (uncancelled, _) = table_whose_next_checkpoint_writes_delete_vectors(
+        "mem_tier_checkpoint_not_cancelled",
+        |_| false,
+    )
+    .await;
+    uncancelled
+        .checkpoint_mem_tier()
+        .await
+        .expect("the uncancelled table's checkpoint commits the tier");
+    let counts = (
+        maintained_row_count(&provider).await,
+        maintained_row_count(&uncancelled).await,
+    );
+    assert!(
+        counts.1.is_some(),
+        "premise: the uncancelled table maintains a row count"
+    );
+    assert_eq!(
+        counts.0, counts.1,
+        "a checkpoint cancelled before its commit leaves the supersedes it took owed to the next one"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+/// An inline flush of a table without a primary key buffers the record that
+/// lists its files in the current snapshot and clears the inline rows, then
+/// commits it. A commit to the same table made meanwhile, outside the flush,
+/// publishes that record with its own change; when that publish does not land,
+/// the catalog reads its state back without it. The flush must not then go on
+/// as if it had committed, serving files its catalog does not list in place of
+/// inline rows its catalog still holds: it fails, the table refuses queries
+/// until it reloads, and reopened it serves every row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_flush_whose_record_another_commit_lost_refuses_queries_until_reload() {
+    const NAME: &str = "inline_flush_record_lost_by_another_commit";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        lands: false,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 100_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            inline_max_buffer_bytes: 64 * 1024 * 1024,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 1,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            // The catalog reads its state back soon after the location answers.
+            retry_delay: std::time::Duration::from_millis(10),
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    seed(&provider).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        200,
+        "premise: the seed rows are inline"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let store = Arc::clone(&catalog_store);
+    let competing = Arc::new(std::sync::Mutex::new(None::<String>));
+    let competing_result = Arc::clone(&competing);
+    *provider.test_inline_flush_pre_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let outcome = tokio::spawn(async move {
+                store.armed.store(true, Ordering::Release);
+                let committed = catalog.clear_table_statistics(&table_id).await;
+                store.armed.store(false, Ordering::Release);
+                let read_back = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while catalog.get_table(NAME).await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                format!("{committed:?}; read back: {read_back}")
+            })
+            .await
+            .expect("the competing commit's task");
+            *competing_result
+                .lock()
+                .expect("the competing commit's result") = Some(outcome);
+        })
+    }));
+    let flushed = provider.checkpoint_inlined_data().await;
+    let competing = competing
+        .lock()
+        .expect("the competing commit's result")
+        .clone();
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire)
+            && competing.as_deref().is_some_and(
+                |outcome| outcome.starts_with("Err(") && outcome.ends_with("read back: true")
+            ),
+        "premise: the competing commit carried the flush's record and did not land, and the catalog read its state back (competing commit: {competing:?})"
+    );
+    assert!(
+        flushed.is_err(),
+        "the flush reports that it did not commit: {flushed:?}"
+    );
+    assert_queries_are_refused_until_reload(&provider, "once the flush's record is lost").await;
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row once after a reopen"
     );
 }

@@ -223,3 +223,159 @@ async fn drain_quiesces_the_cayenne_accelerators_maintenance() {
     .await
     .expect("drain finishes");
 }
+
+/// Wraps a provider backend whose close fails, as a Cayenne table's does once a
+/// write's outcome could not be learned: it refuses every later write and its
+/// close with it.
+struct RefusedClose(ProviderChangeSinkBackend);
+
+const REFUSED_CLOSE: &str = "table refuses writes until it is reopened";
+
+#[async_trait::async_trait]
+impl runtime_acceleration::change_sink::ChangeSinkBackend for RefusedClose {
+    fn schema(&self) -> arrow::datatypes::SchemaRef {
+        self.0.schema()
+    }
+
+    fn capabilities(&self) -> runtime_acceleration::change_sink::ChangeCapabilities {
+        self.0.capabilities()
+    }
+
+    async fn apply(
+        &self,
+        write: runtime_acceleration::change_sink::ChangeWrite,
+        options: WriteOptions,
+        context: &SessionContext,
+        positions: Vec<runtime_acceleration::change_sink::PositionWrite>,
+    ) -> datafusion::error::Result<runtime_acceleration::change_sink::BackendWrite> {
+        self.0.apply(write, options, context, positions).await
+    }
+
+    fn set_durability_observer(
+        &self,
+        observer: Arc<dyn runtime_acceleration::change_sink::DurabilityObserver>,
+    ) {
+        self.0.set_durability_observer(observer);
+    }
+
+    async fn flush(&self) -> datafusion::error::Result<()> {
+        Err(datafusion::error::DataFusionError::Execution(
+            REFUSED_CLOSE.to_string(),
+        ))
+    }
+
+    async fn evolve_schema(
+        &self,
+        plan: &arrow_tools::schema_evolution::WideningPlan,
+    ) -> datafusion::error::Result<()> {
+        self.0.evolve_schema(plan).await
+    }
+}
+
+/// Where the writer records its completed initial load; nothing reads it here.
+struct InitialLoad(parking_lot::Mutex<Option<String>>);
+
+#[async_trait::async_trait]
+impl runtime_checkpoint_api::BlobCheckpointStore for InitialLoad {
+    async fn get(
+        &self,
+    ) -> Result<
+        Option<runtime_checkpoint_api::BlobCheckpoint>,
+        runtime_checkpoint_api::CheckpointError,
+    > {
+        Ok(self
+            .0
+            .lock()
+            .clone()
+            .map(|data| runtime_checkpoint_api::BlobCheckpoint {
+                data,
+                updated_at: None,
+            }))
+    }
+
+    async fn upsert(&self, data: &str) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+        *self.0.lock() = Some(data.to_string());
+        Ok(())
+    }
+
+    async fn delete(&self) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+        *self.0.lock() = None;
+        Ok(())
+    }
+}
+
+/// Drain a table this instance writes through one location, whose change sink's
+/// close is refused, after the engine asked for `reopens_requested` reopens of
+/// it since its role was read.
+async fn drain_a_shared_writer_whose_close_is_refused(
+    reopens_requested: u64,
+) -> datafusion::error::Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let source = Arc::new(
+        data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+            .expect("source"),
+    );
+    let accelerator: Arc<dyn TableProvider> = Arc::new(
+        data_components::arrow::write::MemTable::try_new(schema, vec![vec![]])
+            .expect("Arrow accelerator"),
+    );
+    let (_writes_tx, writes) = tokio::sync::watch::channel(true);
+    let (reopens_tx, reopens) = tokio::sync::watch::channel(0_u64);
+    let mut builder = Builder::new(
+        runtime_status::RuntimeStatus::new(),
+        TableReference::bare("shared_drain"),
+        Arc::new(FederatedTable::new_unchecked(source)),
+        "arrow".into(),
+        Arc::clone(&accelerator),
+        refresh::Refresh::new(super::RefreshMode::Disabled),
+        Handle::current(),
+    );
+    builder.shared(super::SharedAcceleration::Writer {
+        initial_load: Arc::new(InitialLoad(parking_lot::Mutex::new(None))),
+        writes,
+        reopens,
+        reload: Arc::new(|| {}),
+    });
+    let mut table = builder.build().await.expect("table");
+    let context = ChangeSinkContext::new(TableReference::bare("shared_drain"), accelerator);
+    table.change_sink = Some(ChangeSink::new(
+        Arc::new(RefusedClose(ProviderChangeSinkBackend::new(context))),
+        SessionContext::new(),
+        &Handle::current(),
+        2,
+    ));
+    for _ in 0..reopens_requested {
+        reopens_tx.send_modify(|requests| *requests += 1);
+    }
+    let result = table.drain_changes().await;
+    // Held until the drain has finished, as the engine holds its side.
+    drop(reopens_tx);
+    result
+}
+
+/// A shared writer whose close is refused and that nobody asked to reopen
+/// fails its drain, so its dataset is fenced rather than rebuilt over storage
+/// whose state is unknown.
+#[tokio::test]
+async fn a_refused_close_fails_the_drain_of_a_writer_not_being_reopened() {
+    let error = tokio::time::timeout(WAIT, drain_a_shared_writer_whose_close_is_refused(0))
+        .await
+        .expect("drain finishes")
+        .expect_err("the refused close fails the drain");
+    assert!(
+        error.to_string().contains(REFUSED_CLOSE),
+        "the drain reports the refused close: {error}"
+    );
+}
+
+/// A shared writer the engine asked to reopen refuses every write, so its close
+/// is refused too. Nothing it could not save was acknowledged, and the table
+/// that replaces it reads what the location committed, so its drain succeeds
+/// and the dataset is rebuilt rather than fenced until a restart.
+#[tokio::test]
+async fn a_refused_close_does_not_fail_the_drain_of_a_writer_being_reopened() {
+    tokio::time::timeout(WAIT, drain_a_shared_writer_whose_close_is_refused(1))
+        .await
+        .expect("drain finishes")
+        .expect("a writer being reopened drains though its close is refused");
+}

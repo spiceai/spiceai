@@ -139,6 +139,15 @@ struct UnresolvedAttempt {
     record: Record,
 }
 
+/// The deferred scopes whose buffered changes a commit that has not landed
+/// carried, and the error that commit's caller got. If the log goes on without
+/// the commit (it reopens or reloads from what committed), those changes are
+/// dropped, and each scope learns it ([`crate::catalog::ScopeChanges`]).
+struct Unconfirmed {
+    scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
+    message: String,
+}
+
 struct Inner {
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
@@ -171,6 +180,9 @@ struct Inner {
     /// prepared attempt is known: recovery resolves it from the head, which
     /// takes one read once the store answers, before reopening the log.
     unresolved_attempt: Option<UnresolvedAttempt>,
+    /// The scopes a commit that has not landed carried changes for, from the
+    /// moment it is sent until it lands or the log goes on without it.
+    unconfirmed: Option<Unconfirmed>,
     /// How the log is taken over again after a commit whose outcome is unknown.
     retake: Retake,
     /// The dataset this log holds, for what it reports; empty for the registry.
@@ -204,6 +216,17 @@ struct Pending {
     /// Table ids, and `""` for changes no table owns.
     tables: std::collections::BTreeSet<String>,
     actions: Vec<Action>,
+    /// The deferred scopes that buffered these changes, each once.
+    scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
+}
+
+impl Pending {
+    /// Add `scope`, unless the buffer already holds changes of it.
+    fn add_scope(&mut self, scope: Arc<crate::catalog::ScopeChanges>) {
+        if !self.scopes.iter().any(|held| Arc::ptr_eq(held, &scope)) {
+            self.scopes.push(scope);
+        }
+    }
 }
 
 /// Head-log tuning for a native catalog.

@@ -3358,6 +3358,11 @@ pub struct CayenneTableProvider {
     /// Consumed on first fire.
     #[cfg(test)]
     test_inline_flush_pre_listing_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after an inline flush of a table without a primary
+    /// key has buffered its record and before it commits it, so a test can make
+    /// another commit to the table in between. Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_pre_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after an append has read the snapshot it will write
     /// into at final keys and before it begins that write, so a test can run a
     /// compaction in between. Consumed on first fire.
@@ -5007,6 +5012,45 @@ impl Drop for CommitOutcomeGuard<'_> {
                 "A commit was cancelled before its outcome was published, so the table reloads from its catalog"
             );
             self.table.mark_publication_outcome_unknown();
+        }
+    }
+}
+
+/// The durable supersedes a mem-tier checkpoint takes from
+/// `mem_tier_pending_superseded` to net out of its row-count delta. Dropped
+/// before the checkpoint's commit recorded them (an error, or a cancellation
+/// while it prepares or commits), it returns them, so the next checkpoint's
+/// count still nets them.
+#[must_use]
+struct OwedSupersedes<'a> {
+    pending: &'a AtomicI64,
+    taken: i64,
+}
+
+impl<'a> OwedSupersedes<'a> {
+    fn take(pending: &'a AtomicI64) -> Self {
+        Self {
+            pending,
+            taken: pending.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    /// The checkpoint's commit recorded the count that nets them.
+    fn recorded(mut self) {
+        self.taken = 0;
+    }
+}
+
+impl Drop for OwedSupersedes<'_> {
+    fn drop(&mut self) {
+        let taken = self.taken;
+        if taken != 0 {
+            // Saturating, as the appends that accumulate it.
+            let _ = self
+                .pending
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_add(taken))
+                });
         }
     }
 }
@@ -13520,6 +13564,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_inline_flush_pre_listing_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_inline_flush_pre_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -16233,6 +16279,8 @@ impl CayenneTableProvider {
             test_inline_flush_pre_listing_hook: Arc::clone(
                 &self.test_inline_flush_pre_listing_hook,
             ),
+            #[cfg(test)]
+            test_inline_flush_pre_commit_hook: Arc::clone(&self.test_inline_flush_pre_commit_hook),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
@@ -22122,6 +22170,39 @@ impl CayenneTableProvider {
         clear_inlined: bool,
         extras: CheckpointCommitExtras,
     ) -> CatalogResult<OnConflictUpdate> {
+        let (commit, deletion_update) = self
+            .prepare_mem_tier_checkpoint_commit(
+                snapshot,
+                target_snapshot_id,
+                snapshot_sequence,
+                corpus_keys,
+                inline_data,
+                clear_inlined,
+                extras,
+            )
+            .await?;
+        self.catalog.commit_mem_tier_durable(commit).await?;
+        Ok(OnConflictUpdate::from_deletion_update(deletion_update))
+    }
+
+    /// The first part of [`Self::commit_mem_tier_checkpoint_metadata`]: writes
+    /// the durable delete vectors and returns the one metastore commit that
+    /// names them, with the deletion delta its publish folds into memory.
+    /// Nothing reaches the catalog until the caller commits it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the one metastore commit"
+    )]
+    async fn prepare_mem_tier_checkpoint_commit(
+        &self,
+        snapshot: &crate::provider::mem_tier::MemTier,
+        target_snapshot_id: Option<&str>,
+        snapshot_sequence: i64,
+        corpus_keys: &CheckpointCorpusKeys,
+        inline_data: Vec<InlinedData>,
+        clear_inlined: bool,
+        extras: CheckpointCommitExtras,
+    ) -> CatalogResult<(MemTierDurableCommit, OnConflictDeletionUpdate)> {
         let mut pure_delete_files: Vec<crate::metadata::DeleteFile> = Vec::new();
         let mut reinsert_delete_files: Vec<crate::metadata::DeleteFile> = Vec::new();
         let mut insert_pk_bytes: Vec<Vec<u8>> = Vec::new();
@@ -22220,8 +22301,8 @@ impl CayenneTableProvider {
             PkDeletionStrategyWithCache::PositionBased { .. } => OnConflictDeletionUpdate::None,
         };
 
-        self.catalog
-            .commit_mem_tier_durable(MemTierDurableCommit {
+        Ok((
+            MemTierDurableCommit {
                 table_id: self.table_metadata.table_id.clone(),
                 pure_delete_files,
                 reinsert_delete_files,
@@ -22237,10 +22318,9 @@ impl CayenneTableProvider {
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
-            })
-            .await?;
-
-        Ok(OnConflictUpdate::from_deletion_update(deletion_update))
+            },
+            deletion_update,
+        ))
     }
 
     /// Durably write the deletion vectors for a CDC upsert and reserve the new
@@ -37891,6 +37971,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only inline-flush pre-commit hook, if one is
+    /// installed. See [`Self::test_inline_flush_pre_commit_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_pre_commit_hook(&self) {
+        let hook = self.test_inline_flush_pre_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only pre-rewrite-commit hook, if one is
     /// installed. See [`Self::test_pre_rewrite_commit_hook`].
     #[cfg(test)]
@@ -43375,15 +43465,9 @@ impl CayenneTableProvider {
             let inner_start = Instant::now();
             // The checkpoint's metastore changes commit as one record, before
             // `fire_slot_advancer` acknowledges the source.
-            let result =
-                crate::catalog::with_deferred_commits(self.checkpoint_mem_tier_inner(write)).await;
-            let result = match (
-                result,
-                self.catalog().commit_pending_for(self.table_id()).await,
-            ) {
-                (Ok(_), Err(error)) => Err(error.into()),
-                (result, _) => result,
-            };
+            let result = self
+                .in_one_record(self.checkpoint_mem_tier_inner(write))
+                .await;
             (
                 result,
                 capture_lock_ms,
@@ -43478,17 +43562,32 @@ impl CayenneTableProvider {
                 .checkpoint_mem_tier_inner(owned_capture_write_lock)
                 .await;
         }
-        let result = crate::catalog::with_deferred_commits(
-            self.checkpoint_mem_tier_inner(owned_capture_write_lock),
-        )
-        .await;
-        match (
-            result,
-            self.catalog().commit_pending_for(self.table_id()).await,
-        ) {
-            (Ok(_), Err(error)) => Err(error.into()),
-            (result, _) => result,
-        }
+        self.in_one_record(self.checkpoint_mem_tier_inner(owned_capture_write_lock))
+            .await
+    }
+
+    /// Run `work` with its metastore changes deferred, then commit this
+    /// table's pending changes as its acknowledgement point. The commit runs
+    /// inside the deferred scope, so a catalog that dropped a change `work`
+    /// buffered (another caller's commit carried it and did not land) refuses
+    /// it, rather than commit `work`'s other changes without it
+    /// ([`crate::catalog::ScopeChanges`]). A failed `work` still commits what
+    /// it buffered, and returns its own error.
+    async fn in_one_record<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        crate::catalog::with_deferred_commits(async {
+            let result = work.await;
+            match (
+                result,
+                self.catalog().commit_pending_for(self.table_id()).await,
+            ) {
+                (Ok(_), Err(error)) => Err(error.into()),
+                (result, _) => result,
+            }
+        })
+        .await
     }
 
     /// `owned_capture_write_lock` decides who releases `write_lock` after the
@@ -44109,11 +44208,11 @@ impl CayenneTableProvider {
                 .flushed_pk_insert_records(&flushed_pks, Self::mem_tier_has_tombstones(&snapshot))
                 .await?;
             let stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
-            let pending_superseded = self.mem_tier_pending_superseded.swap(0, Ordering::Relaxed);
+            let owed_supersedes = OwedSupersedes::take(&self.mem_tier_pending_superseded);
             let table_statistics = self
                 .prepare_table_stats_locked(
                     &stats,
-                    self.checkpoint_row_count_update(flushed_mem_rows, pending_superseded),
+                    self.checkpoint_row_count_update(flushed_mem_rows, owed_supersedes.taken),
                     false,
                 )
                 .await;
@@ -44129,9 +44228,8 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|row| row.file_path.clone())
                 .collect();
-            let outcome = CommitOutcomeGuard::arm(self);
-            let committed = self
-                .commit_mem_tier_checkpoint_metadata(
+            let prepared = self
+                .prepare_mem_tier_checkpoint_commit(
                     &snapshot,
                     Some(&new_snapshot_id),
                     sequence_number,
@@ -44146,12 +44244,24 @@ impl CayenneTableProvider {
                     },
                 )
                 .await;
+            // Nothing reached the catalog on an error, or when cancelled until
+            // the commit: the supersedes stay owed to the next checkpoint's
+            // count (`owed_supersedes` returns them when dropped).
+            let (commit, deletion_update) = prepared?;
+            let outcome = CommitOutcomeGuard::arm(self);
+            let committed = self
+                .catalog
+                .commit_mem_tier_durable(commit)
+                .await
+                .map(|()| OnConflictUpdate::from_deletion_update(deletion_update));
             let OnConflictUpdate {
                 deletion_update,
                 inlined_tombstone_written,
             } = match committed {
                 Ok(update) => {
-                    // The commit named the snapshot's files.
+                    // The commit named the snapshot's files, and its count
+                    // netted the supersedes.
+                    owed_supersedes.recorded();
                     self.uncommitted_files.forget(&new_snapshot_id);
                     if let Some(table_statistics) = table_statistics {
                         self.table_stats_recorded(table_statistics);
@@ -44161,8 +44271,7 @@ impl CayenneTableProvider {
                 Err(error) => {
                     // Nothing was recorded, or the table reloads: the
                     // supersedes stay owed to the next checkpoint's count.
-                    self.mem_tier_pending_superseded
-                        .fetch_add(pending_superseded, Ordering::Relaxed);
+                    drop(owed_supersedes);
                     // A commit to a catalog outside the object-native location
                     // fails whole. One in it landed exactly when the snapshot's
                     // manifest names its files; a checkpoint that wrote none
@@ -44468,15 +44577,7 @@ impl CayenneTableProvider {
         // The seal's metastore changes and the source position it acknowledges
         // commit as one record, as a checkpoint's do: `fire_slot_advancer` stages
         // the position into this scope and commits the table's changes.
-        let result =
-            crate::catalog::with_deferred_commits(self.seal_mem_tier_durable_inner()).await;
-        match (
-            result,
-            self.catalog().commit_pending_for(self.table_id()).await,
-        ) {
-            (Ok(_), Err(error)) => Err(error.into()),
-            (result, _) => result,
-        }
+        self.in_one_record(self.seal_mem_tier_durable_inner()).await
     }
 
     async fn seal_mem_tier_durable_inner(&self) -> Result<u64> {
@@ -45123,6 +45224,17 @@ impl CayenneTableProvider {
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
         let advancer = self.slot_advancer.lock().clone();
+        // The source is acknowledged below, so the metastore changes this
+        // checkpoint made must be committed first. A failed commit acknowledges
+        // nothing: the source replays from its last acknowledged position. The
+        // checkpoint published those changes in memory before this commit, so
+        // until it commits the table's outcome is unknown: stopped before then,
+        // cancelled or failed, the table could serve changes its catalog never
+        // holds, and a later checkpoint would acknowledge the source past them.
+        // That holds from here, as a position that cannot be recorded leaves
+        // the commit undone too: the catalog refuses it once it has dropped a
+        // change this checkpoint buffered.
+        let outcome = CommitOutcomeGuard::arm(self);
         // A metastore that commits the source position in the same record as the
         // data it covers stages it here; it commits just below, and only then is
         // the source acknowledged.
@@ -45135,16 +45247,9 @@ impl CayenneTableProvider {
                 "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
+            // Marked unknown when the guard drops armed.
             return;
         }
-        // The source is acknowledged below, so the metastore changes this
-        // checkpoint made must be committed first. A failed commit acknowledges
-        // nothing: the source replays from its last acknowledged position. The
-        // checkpoint published those changes in memory before this commit, so
-        // until it commits the table's outcome is unknown: stopped before then,
-        // cancelled or failed, the table could serve changes its catalog never
-        // holds, and a later checkpoint would acknowledge the source past them.
-        let outcome = CommitOutcomeGuard::arm(self);
         if let Err(error) = self.catalog().commit_pending_for(self.table_id()).await {
             tracing::error!(
                 "Dataset '{}' could not commit its checkpoint to the metastore, so its source is not acknowledged and replays these changes after a restart: {error}",
@@ -45953,7 +46058,7 @@ impl CayenneTableProvider {
         let stats = {
             let _fence = self.listing_fence.write().await;
 
-            let stats = if self.pk_deletion_strategy.is_position_based() {
+            let (stats, folded) = if self.pk_deletion_strategy.is_position_based() {
                 let target_size_bytes = self.context.target_file_size_bytes();
                 let (_rows, _ops, stats) = self
                     .write_to_snapshot(
@@ -45965,19 +46070,21 @@ impl CayenneTableProvider {
                         super::delta_encoding::WritePolicy::DELTA,
                     )
                     .await?;
-                stats
+                (stats, None)
             } else {
                 // Lever B2: the checkpoint flush's new snapshot sequence comes
                 // from the same allocator as every other handout for this table.
                 let sequence_number = self.reserve_sequences_local(1).await?;
-                self.fold_inline_into_new_snapshot(
-                    stream,
-                    sequence_number,
-                    ctx.state().config().target_partitions(),
-                    estimated_bytes,
-                    &flushed_int64_pks,
-                )
-                .await?
+                let (stats, outcome) = self
+                    .fold_inline_into_new_snapshot(
+                        stream,
+                        sequence_number,
+                        ctx.state().config().target_partitions(),
+                        estimated_bytes,
+                        &flushed_int64_pks,
+                    )
+                    .await?;
+                (stats, Some(outcome))
             };
 
             // A table in the object-native location scans only its manifest, so
@@ -45992,7 +46099,7 @@ impl CayenneTableProvider {
             };
             let outcome = if inline_cleared {
                 self.clear_inlined_state_after_checkpoint();
-                None
+                folded
             } else if flushed_into_current.is_empty() {
                 self.clear_inlined_metadata_after_checkpoint().await?;
                 None
@@ -46004,12 +46111,14 @@ impl CayenneTableProvider {
                 })
                 .await;
                 recorded?;
+                #[cfg(test)]
+                self.run_test_inline_flush_pre_commit_hook().await;
                 // The inline rows are cleared in memory and the flushed files
                 // are not listed yet, so from the commit until the listing
                 // below serves them the table serves neither.
                 let outcome = CommitOutcomeGuard::arm(self);
-                self.catalog
-                    .commit_pending_for(&self.table_metadata.table_id)
+                deletes
+                    .commit_pending_for(self.catalog.as_ref(), &self.table_metadata.table_id)
                     .await?;
                 deletes.run().await;
                 self.uncommitted_files.forget(&current_snapshot_id);
@@ -46045,6 +46154,10 @@ impl CayenneTableProvider {
     /// re-inserted `flushed_pks` visible after a restart, and the clear of the
     /// inline rows it now holds. Committed apart, a crash after the snapshot is
     /// live and before the clear serves every flushed row twice after a restart.
+    ///
+    /// Returns the guard that marks the table's outcome unknown if dropped armed:
+    /// the caller disarms it once it has cleared the inline rows in memory and
+    /// listed the snapshot's files.
     async fn fold_inline_into_new_snapshot(
         &self,
         stream: SendableRecordBatchStream,
@@ -46052,7 +46165,7 @@ impl CayenneTableProvider {
         target_partitions: usize,
         estimated_bytes: Option<u64>,
         flushed_pks: &[i64],
-    ) -> Result<Arc<ColumnStatsAccumulator>> {
+    ) -> Result<(Arc<ColumnStatsAccumulator>, CommitOutcomeGuard<'_>)> {
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         let (_rows, _chunks, stats) = self
             .write_to_snapshot(
@@ -46070,7 +46183,20 @@ impl CayenneTableProvider {
             .new_protected_snapshot_manifest(&new_snapshot_id, sequence_number)
             .await?;
         let insert_records = self.flushed_pk_insert_records(flushed_pks, false).await?;
-        self.catalog
+        let committed_files: Vec<String> = manifest_files
+            .iter()
+            .map(|row| row.file_path.clone())
+            .collect();
+        // The commit makes the snapshot live and clears the inline rows it
+        // holds; the table serves the snapshot only once it is published below
+        // and the caller has cleared the inline rows in memory and listed its
+        // files. A flush stopped in between, cancelled or failed, leaves the
+        // table serving inline rows its catalog no longer holds, so from the
+        // commit until then the table's outcome is unknown, unless the commit
+        // is known not to have landed.
+        let outcome = CommitOutcomeGuard::arm(self);
+        let committed = self
+            .catalog
             .commit_mem_tier_durable(MemTierDurableCommit {
                 table_id: self.table_metadata.table_id.clone(),
                 sequence_number,
@@ -46083,7 +46209,32 @@ impl CayenneTableProvider {
                 manifest_files,
                 ..MemTierDurableCommit::default()
             })
-            .await?;
+            .await;
+        if let Err(error) = committed {
+            // A commit to a catalog outside the object-native location fails
+            // whole. One in it landed exactly when the snapshot's manifest
+            // names its files; a flush that wrote none cannot be read back,
+            // and stays unknown.
+            let landed = if !self.data_in_object_native_location() {
+                Some(false)
+            } else if committed_files.is_empty() {
+                None
+            } else {
+                self.manifest_names_every_file(
+                    &new_snapshot_id,
+                    committed_files.iter().map(String::as_str),
+                )
+                .await
+                .ok()
+            };
+            if landed == Some(false) {
+                outcome.disarm();
+            } else {
+                // Marked unknown when the guard drops armed.
+                drop(outcome);
+            }
+            return Err(error.into());
+        }
         self.uncommitted_files.forget(&new_snapshot_id);
         // The snapshot's own sequence is its deletion threshold: the value just
         // committed, which `load_protected_snapshots` reloads on restart. The
@@ -46094,7 +46245,7 @@ impl CayenneTableProvider {
         self.commit_protected_snapshot_with_scan_lock(&new_snapshot_id, sequence_number)
             .await;
         self.upgrade_flushed_pk_tombstones_in_memory(flushed_pks, sequence_number);
-        Ok(stats)
+        Ok((stats, outcome))
     }
 
     async fn clear_inlined_metadata_after_checkpoint(&self) -> Result<()> {

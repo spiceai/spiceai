@@ -584,6 +584,45 @@ enum CommitScope {
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
     static AFTER_COMMIT: Arc<AfterCommit>;
+    static SCOPE_CHANGES: Arc<ScopeChanges>;
+}
+
+/// What a catalog that buffers changes tells the deferred scope it buffered
+/// them for ([`with_deferred_commits`], [`with_same_record_commits`]): that it
+/// dropped some of them without committing them. A scope's buffered changes
+/// commit with any change to the same table made outside a scope, and a
+/// commit that does not land drops them all once the catalog reads its state
+/// back. The scope's later changes and its acknowledgement points are then
+/// refused with the error of that commit, so it never acknowledges what
+/// depends on the dropped changes, nor commits the rest of its changes
+/// without them. A scope nested in another shares the outer scope's.
+#[derive(Debug, Default)]
+pub(crate) struct ScopeChanges {
+    dropped: std::sync::OnceLock<String>,
+}
+
+impl ScopeChanges {
+    /// Record that changes buffered for this scope were dropped by a commit
+    /// that failed with `message`. The first message is kept.
+    pub(crate) fn dropped_by(&self, message: &str) {
+        let _ = self.dropped.set(message.to_string());
+    }
+
+    /// Refuse a change or an acknowledgement point of a scope whose buffered
+    /// changes were dropped, with the error of the commit that dropped them.
+    pub(crate) fn ensure_kept(&self) -> CatalogResult<()> {
+        match self.dropped.get() {
+            Some(message) => Err(CatalogError::InvalidOperationNoSource {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The changes of the deferred scope the current task is in, if any.
+pub(crate) fn scope_changes() -> Option<Arc<ScopeChanges>> {
+    SCOPE_CHANGES.try_with(Arc::clone).ok()
 }
 
 /// One step a write inside [`with_same_record_commits`] left for the scope's
@@ -618,13 +657,18 @@ pub struct AfterCommit {
     /// Identifies the scope to the tables it writes, which tell its own
     /// unpublished changes from those of other scopes.
     scope: u64,
+    /// What the catalog reports about the changes it buffered for the scope.
+    changes: Arc<ScopeChanges>,
     publishes: parking_lot::Mutex<Vec<LeftForCommit<()>>>,
     deletes: parking_lot::Mutex<Vec<LeftForCommit<Result<(), String>>>>,
 }
 
 impl Default for AfterCommit {
     fn default() -> Self {
-        Self::in_scope(NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        Self::in_scope(
+            NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            scope_changes().unwrap_or_default(),
+        )
     }
 }
 
@@ -632,6 +676,7 @@ impl std::fmt::Debug for AfterCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AfterCommit")
             .field("scope", &self.scope)
+            .field("changes", &self.changes)
             .field("publishes", &self.publishes.lock().len())
             .field("deletes", &self.deletes.lock().len())
             .finish()
@@ -639,9 +684,10 @@ impl std::fmt::Debug for AfterCommit {
 }
 
 impl AfterCommit {
-    fn in_scope(scope: u64) -> Self {
+    fn in_scope(scope: u64, changes: Arc<ScopeChanges>) -> Self {
         Self {
             scope,
+            changes,
             publishes: parking_lot::Mutex::new(Vec::new()),
             deletes: parking_lot::Mutex::new(Vec::new()),
         }
@@ -690,12 +736,38 @@ impl AfterCommit {
         &self,
         work: F,
     ) -> (F::Output, AfterCommit) {
-        same_record_scope(Arc::new(Self::in_scope(self.scope)), work).await
+        same_record_scope(
+            Arc::new(Self::in_scope(self.scope, Arc::clone(&self.changes))),
+            work,
+        )
+        .await
+    }
+
+    /// Commit `table_id`'s pending changes, as the acknowledgement point of
+    /// this scope: part of it, so a catalog that dropped a change it buffered
+    /// for the scope refuses the commit rather than commit the scope's other
+    /// changes without it ([`ScopeChanges`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog's error when the commit is not accepted.
+    pub async fn commit_pending_for(
+        &self,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        SCOPE_CHANGES
+            .scope(
+                Arc::clone(&self.changes),
+                catalog.commit_pending_for(table_id),
+            )
+            .await
     }
 
     fn take(&self) -> Self {
         Self {
             scope: self.scope,
+            changes: Arc::clone(&self.changes),
             publishes: parking_lot::Mutex::new(std::mem::take(&mut *self.publishes.lock())),
             deletes: parking_lot::Mutex::new(std::mem::take(&mut *self.deletes.lock())),
         }
@@ -769,7 +841,10 @@ pub(crate) fn commit_left_to_scope_owner() -> bool {
 /// instead of one commit per change. The caller must call `commit_pending`
 /// before acknowledging anything that depends on them.
 pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output {
-    DEFERRED_COMMITS.scope(CommitScope::Deferred, work).await
+    let changes = scope_changes().unwrap_or_default();
+    DEFERRED_COMMITS
+        .scope(CommitScope::Deferred, SCOPE_CHANGES.scope(changes, work))
+        .await
 }
 
 /// [`with_deferred_commits`], where a write path inside `work` that would commit
@@ -787,10 +862,11 @@ async fn same_record_scope<F: std::future::Future>(
     after: Arc<AfterCommit>,
     work: F,
 ) -> (F::Output, AfterCommit) {
+    let changes = Arc::clone(&after.changes);
     let output = DEFERRED_COMMITS
         .scope(
             CommitScope::SameRecord,
-            AFTER_COMMIT.scope(Arc::clone(&after), work),
+            AFTER_COMMIT.scope(Arc::clone(&after), SCOPE_CHANGES.scope(changes, work)),
         )
         .await;
     (output, after.take())

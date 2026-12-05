@@ -383,6 +383,10 @@ pub struct AcceleratedTable {
     /// For an acceleration shared through one location: `true` while this
     /// instance may write it, which a table built as a replica never may.
     shared_writes: Option<tokio::sync::watch::Receiver<bool>>,
+    /// For an acceleration this instance writes through one location: changes
+    /// once the engine asks for the table to be reopened from what the location
+    /// committed (see [`SharedAcceleration::Writer`]).
+    shared_reopens: Option<tokio::sync::watch::Receiver<u64>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
@@ -497,6 +501,13 @@ pub enum SharedAcceleration {
         /// handed it over) the refresh stops, releasing its change stream for
         /// the new writer at once rather than when the dataset reloads.
         writes: tokio::sync::watch::Receiver<bool>,
+        /// Changes once the engine asks for the acceleration to be reopened from
+        /// what its location committed, because a write's outcome could not be
+        /// learned (`WriterRole::reopens`). Its seen version is the one at the
+        /// moment the role was read, so a request made since then counts. Such
+        /// a table refuses every write and query until it is replaced, so its
+        /// drain does not fail on the changes it could no longer save.
+        reopens: tokio::sync::watch::Receiver<u64>,
         /// Asks for the dataset to be reloaded once its refresh is stopped, so
         /// a table whose refresh stopped is replaced even when writing comes
         /// back to this instance before the change of role is seen.
@@ -1787,6 +1798,10 @@ impl Builder {
                 }
                 None => None,
             },
+            shared_reopens: match &self.shared {
+                Some(SharedAcceleration::Writer { reopens, .. }) => Some(reopens.clone()),
+                Some(SharedAcceleration::Replica { .. }) | None => None,
+            },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
             changes_drain: std::sync::OnceLock::new(),
             zero_results_action: self.zero_results_action,
@@ -1883,6 +1898,7 @@ impl AcceleratedTable {
                     .flatten();
                 let claims = Arc::clone(&self.in_flight_revalidations);
                 let shared_writes = self.shared_writes.clone();
+                let shared_reopens = self.shared_reopens.clone();
                 let accelerator = Arc::clone(&self.accelerator);
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
@@ -1925,6 +1941,23 @@ impl AcceleratedTable {
                         (Err(error), Some(writes)) if !*writes.borrow() => {
                             tracing::debug!(
                                 "Dataset '{dataset}' is written by another instance, so the changes it had not saved are left to that instance: {error}"
+                            );
+                            Ok(())
+                        }
+                        (result, _) => result,
+                    };
+                    // The engine asked for this table to be reopened from what
+                    // its location committed: a write's outcome could not be
+                    // learned, so the table refuses every write and query, and
+                    // its close refuses the changes it had not saved. None of
+                    // them was acknowledged to its source or its writer, and
+                    // the table that replaces this one reads the committed
+                    // state, so the refusal is expected. A drop of the engine's
+                    // side reads as no request, which keeps the failure.
+                    let storage_result = match (storage_result, &shared_reopens) {
+                        (Err(error), Some(reopens)) if reopens.has_changed().unwrap_or(false) => {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is reopened from what its location committed, so the changes it had not saved are dropped: {error}"
                             );
                             Ok(())
                         }
