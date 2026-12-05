@@ -428,9 +428,9 @@ admitted: it is not in the caller's snapshot until the upload commits, and a
 later reconcile removes it if it is still not kept.
 
 A lookup of resident blocks that the block store does not answer within the
-shared-fetch wait (1 s; a stalled cache disk) is counted as a read error, and
+lookup deadline (1 s; a stalled cache disk) is counted as a read error, and
 those blocks are read from the store without being written again, so a hung
-disk delays a read by at most that wait.
+disk delays a read by at most that deadline.
 
 The upload reports a size, an e-tag and a version, but no modification time,
 so a HEAD of an uploaded object asks the store once; when the answer matches
@@ -731,7 +731,7 @@ through the downward API) is a follow-up.
 | Slab store `index` (read-write lock) | Digest → slab, offset, length | Taken before `objects`; a reclaim takes it per slab, never across the whole walk |
 | Slab store `objects` (mutex) | Resident block digests (about 20–40 bytes per entry, so removing an object looks at its own entries only) and metadata per object | Taken after `index` |
 | Slab store `slabs` (mutex) | Active slab, reserved ends, pending writes, entry lists | Neither of the above held while taking it; offsets are reserved under it and written outside it |
-| Descriptor cache | Up to 512 open slab files | A reclaim unlinks the `.dat` before dropping its descriptor; a descriptor of an unlinked file is never cached |
+| Descriptor cache | Up to 512 open slab files, the least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor; a descriptor of an unlinked file is never cached |
 | In-flight map | Blocks being fetched, with their state | A block leaves it only after its entry write finishes |
 | Gates (per object) | Read tickets, running puts, eviction generation | Eviction advances the generation, then waits for running puts |
 | Admission counter | Bytes admitted, not yet written | Check and reserve in one step |

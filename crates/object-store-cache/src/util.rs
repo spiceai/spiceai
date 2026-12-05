@@ -38,7 +38,9 @@ pub(crate) fn visit_under<K: Borrow<str> + Ord, V>(
 ) {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
-        map.iter().for_each(|(k, v)| visit(k, v));
+        for (k, v) in map {
+            visit(k, v);
+        }
         return;
     }
     // Paths under `prefix` sort as `prefix` itself, then `prefix/...`, which
@@ -81,7 +83,10 @@ pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
 /// Opens `path` as mode `0600`. The mode given at creation is narrowed by the
 /// umask, so it is set again on the open file.
 #[cfg(unix)]
-pub(crate) fn owner_open(options: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn owner_open(
+    options: &mut std::fs::OpenOptions,
+    path: &Path,
+) -> io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let file = options.mode(0o600).open(path)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;

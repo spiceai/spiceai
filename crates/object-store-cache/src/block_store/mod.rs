@@ -425,7 +425,11 @@ mod tests {
     use super::*;
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
     }
 
     /// The key encoding is stored in every entry and its digest names the
@@ -472,7 +476,11 @@ mod tests {
             let key = object.block(index);
             assert_eq!(hex(&key.encode()), enc, "{store:?} {path:?}");
             assert_eq!(key.digest().to_hex(), digest, "{store:?} {path:?}");
-            assert_eq!(BlockKey::decode(&key.encode()), Some(key), "{store:?} {path:?}");
+            assert_eq!(
+                BlockKey::decode(&key.encode()),
+                Some(key),
+                "{store:?} {path:?}"
+            );
         }
     }
 }

@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 use snafu::ResultExt;
 
 use crate::Result;
-use crate::util::{owner_dir, owner_open};
 use crate::error::{IoSnafu, LockedSnafu};
+use crate::util::{owner_dir, owner_open};
 
 #[derive(Debug)]
 pub(crate) struct DirLock {

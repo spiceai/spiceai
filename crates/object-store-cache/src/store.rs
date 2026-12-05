@@ -117,10 +117,10 @@ use parking_lot::Mutex;
 
 use crate::block_store::StoredMeta;
 use crate::lru::Lru;
-use crate::util::visit_under;
 use crate::node_cache::{
     Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Staging, UploadBytes,
 };
+use crate::util::visit_under;
 
 /// Decides which paths of a wrapped store hold immutable objects the cache
 /// may keep.
@@ -476,19 +476,18 @@ impl CachedObjectStore {
                 return self.pass(location, options).await;
             }
         };
-        let meta = match known.meta {
-            Some(meta) => meta,
-            None => {
-                let reported = fetched_meta
-                    .and_then(|m| object_meta(location, size, &m))
-                    .or_else(|| self.resident_meta(location, size));
-                match reported {
-                    Some(meta) => {
-                        self.ns.sizes.lock().insert_meta(meta.clone());
-                        meta
-                    }
-                    None => self.head(location).await?,
+        let meta = if let Some(meta) = known.meta {
+            meta
+        } else {
+            let reported = fetched_meta
+                .and_then(|m| object_meta(location, size, &m))
+                .or_else(|| self.resident_meta(location, size));
+            match reported {
+                Some(meta) => {
+                    self.ns.sizes.lock().insert_meta(meta.clone());
+                    meta
                 }
+                None => self.head(location).await?,
             }
         };
         // Nothing has been handed out yet: any sign of another version sends

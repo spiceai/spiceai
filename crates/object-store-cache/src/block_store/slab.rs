@@ -1030,9 +1030,7 @@ impl SlabStore {
         let mut objects = self.objects.lock();
         digests
             .into_iter()
-            .filter_map(|d| {
-                self.unlist(&mut index, &mut objects, Some(&mut *slabs), d, &listed)
-            })
+            .filter_map(|d| self.unlist(&mut index, &mut objects, Some(&mut *slabs), d, &listed))
             .collect()
     }
 
