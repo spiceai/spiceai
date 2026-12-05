@@ -1018,6 +1018,7 @@ async fn fetch_blocks(
     let meta = StoredMeta {
         e_tag: result.meta.e_tag.clone(),
         last_modified: Some(result.meta.last_modified),
+        version: result.meta.version.clone(),
     };
     let bytes = result.bytes().await.map_err(ReadError::Store)?;
     if bytes.len() as u64 != end - start {
@@ -1422,6 +1423,7 @@ impl NodeCache {
             meta: Arc::new(StoredMeta {
                 e_tag: put.e_tag.clone(),
                 last_modified: None,
+                version: put.version.clone(),
             }),
             bytes,
             permits: Arc::clone(&core.upload_permits),

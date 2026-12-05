@@ -209,7 +209,7 @@ fn object_meta(location: &Path, size: u64, stored: &StoredMeta) -> Option<Object
         last_modified,
         size,
         e_tag: stored.e_tag.clone(),
-        version: None,
+        version: stored.version.clone(),
     })
 }
 

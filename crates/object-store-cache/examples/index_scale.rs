@@ -123,6 +123,7 @@ fn block_key(n: u64) -> (BlockKey, StoredMeta) {
             1_700_000_000 + i64::try_from(object).unwrap_or(0),
             0,
         ),
+        version: None,
     };
     (key, meta)
 }

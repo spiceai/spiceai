@@ -80,6 +80,10 @@ pub(crate) struct TestStore {
     /// `(n, path, bytes)`: the `n`th GET (counting every GET) first replaces
     /// `path` with `bytes` behind the wrapper's back, then is served.
     pub(crate) swap_before_get: Mutex<Option<(u64, Path, Bytes)>>,
+    /// Reports a version for every object (`v` and its e-tag), as a
+    /// versioned bucket does, and serves a GET pinned to another version as
+    /// a precondition failure.
+    pub(crate) versioned: AtomicBool,
 }
 
 impl TestStore {
@@ -193,7 +197,21 @@ impl ObjectStore for TestStore {
                 tokio::time::sleep(delay).await;
             }
         }
-        self.inner.get_opts(location, options).await
+        if !self.versioned.load(Ordering::SeqCst) {
+            return self.inner.get_opts(location, options).await;
+        }
+        let mut options = options;
+        let pinned = options.version.take();
+        let mut result = self.inner.get_opts(location, options).await?;
+        let version = result.meta.e_tag.as_ref().map(|t| format!("v{t}"));
+        if pinned.is_some() && pinned != version {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "another version".into(),
+            });
+        }
+        result.meta.version = version;
+        Ok(result)
     }
 
     async fn get_ranges(
@@ -2412,4 +2430,41 @@ async fn get_ranges_past_the_end_match_the_store() {
             _ => panic!("{ranges:?}: want {want:?}, got {got:?}"),
         }
     }
+}
+
+/// The version a versioned store reports survives a restart: a read served
+/// from resident blocks reports the store's version, not none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_survives_a_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    store.versioned.store(true, Ordering::SeqCst);
+    let p = Path::from("t/versioned.vortex");
+    let bytes = data(50, 3 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let want = store.head(&p).await.expect("head").version;
+    assert!(want.is_some(), "the store reports a version");
+    {
+        let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+        let cached = cache.wrap("s3://bucket/", Arc::clone(&store) as Arc<dyn ObjectStore>, all_paths());
+        let result = cached.get(&p).await.expect("get");
+        assert_eq!(result.meta.version, want, "first read");
+        assert_same(&result.bytes().await.expect("bytes"), &bytes, "first read");
+        cache.wait_idle().await;
+    }
+    let cache = loop {
+        match NodeCache::open(config(tmp.path())).await {
+            Ok(cache) => break cache,
+            Err(object_store_cache::Error::Locked { .. }) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("reopen: {e}"),
+        }
+    };
+    let cached = cache.wrap("s3://bucket/", Arc::clone(&store) as Arc<dyn ObjectStore>, all_paths());
+    let gets = store.gets();
+    let result = cached.get(&p).await.expect("get after a restart");
+    assert_eq!(result.meta.version, want, "after a restart");
+    assert_same(&result.bytes().await.expect("bytes"), &bytes, "after a restart");
+    assert_eq!(store.gets(), gets, "served from the cache");
 }

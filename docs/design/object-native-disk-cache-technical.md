@@ -216,7 +216,7 @@ digest collision is a miss, never another block's bytes.
 **What the size protects, and what it does not.** A rewrite of a path at
 another size never matches old blocks. A rewrite at the same size would. The
 cache does not store or compare the e-tag as part of the key; it keeps the
-e-tag and modification time as metadata to answer `get_opts` after a restart
+e-tag, modification time and version as metadata to answer `get_opts` after a restart
 without a HEAD. Safety therefore rests on the allowlist admitting only kinds
 written once under unique names (see below).
 
@@ -484,7 +484,7 @@ entry.
 | 12..16 | Data length |
 | 16..20 | CRC32C of the data |
 | 20..24 | CRC32C of bytes 0..20, the key, the metadata and the chunk table |
-| 24.. | Canonical key, the object's metadata (e-tag, modification time), one CRC32C per data chunk, zero padding to 4096 |
+| 24.. | Canonical key, the object's metadata (e-tag, modification time, version), one CRC32C per data chunk, zero padding to 4096 |
 | 4096.. | Data, zero padding to a 4 KiB boundary |
 
 A hit verifies only the chunks it reads, so corruption in a chunk that no
@@ -494,9 +494,9 @@ entry or index version is not served: its indexes are quarantined and its
 unindexed entries fail to decode.
 
 Metadata that does not fit beside the key and the chunk table is left out, and
-the object then reads back without a modification time. An e-tag longer than 65,535 bytes is
+the object then reads back without a modification time. An e-tag or version longer than 65,535 bytes is
 not stored at all, so the metadata reads as unknown, never as an object with
-no e-tag.
+no e-tag or version.
 
 ### Slab index
 

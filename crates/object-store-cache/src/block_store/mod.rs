@@ -163,12 +163,14 @@ impl ObjectKey {
 }
 
 /// The object metadata kept with every cached object, so a restarted cache
-/// serves an object's metadata without asking the store: its e-tag and its
-/// modification time, each `None` when the store did not report it.
+/// serves an object's metadata without asking the store: its e-tag, its
+/// modification time and its version, each `None` when the store did not
+/// report it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct StoredMeta {
     pub e_tag: Option<String>,
     pub last_modified: Option<DateTime<Utc>>,
+    pub version: Option<String>,
 }
 
 impl StoredMeta {
@@ -176,25 +178,23 @@ impl StoredMeta {
     pub const NONE: StoredMeta = StoredMeta {
         e_tag: None,
         last_modified: None,
+        version: None,
     };
 
     /// Appends the encoding: a flags byte (bit 0 an e-tag, bit 1 a
-    /// modification time), then the time as seconds (i64) and nanoseconds
-    /// (u32), then the e-tag as a u16 length and its bytes, little-endian.
-    /// With an e-tag longer than `u16::MAX` bytes nothing is kept (flags 0):
-    /// the metadata reads back as unknown, never as an object without one.
+    /// modification time, bit 2 a version), then the time as seconds (i64)
+    /// and nanoseconds (u32), then the e-tag and then the version, each as a
+    /// u16 length and its bytes, little-endian. With an e-tag or version
+    /// longer than `u16::MAX` bytes nothing is kept (flags 0): the metadata
+    /// reads back as unknown, never as an object without one.
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
-        let e_tag = self
-            .e_tag
-            .as_deref()
-            .map(|t| u16::try_from(t.len()).ok().map(|len| (len, t)));
-        let e_tag = match e_tag {
-            Some(None) => {
-                out.push(0);
-                return;
-            }
-            Some(Some(t)) => Some(t),
-            None => None,
+        fn sized(s: Option<&str>) -> Result<Option<(u16, &str)>, std::num::TryFromIntError> {
+            s.map(|t| u16::try_from(t.len()).map(|len| (len, t))).transpose()
+        }
+        let (Ok(e_tag), Ok(version)) = (sized(self.e_tag.as_deref()), sized(self.version.as_deref()))
+        else {
+            out.push(0);
+            return;
         };
         let mut flags = 0u8;
         if e_tag.is_some() {
@@ -203,12 +203,15 @@ impl StoredMeta {
         if self.last_modified.is_some() {
             flags |= 2;
         }
+        if version.is_some() {
+            flags |= 4;
+        }
         out.push(flags);
         if let Some(t) = self.last_modified {
             out.extend_from_slice(&t.timestamp().to_le_bytes());
             out.extend_from_slice(&t.timestamp_subsec_nanos().to_le_bytes());
         }
-        if let Some((len, t)) = e_tag {
+        for (len, t) in [e_tag, version].into_iter().flatten() {
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(t.as_bytes());
         }
@@ -225,7 +228,7 @@ impl StoredMeta {
     /// of bytes it took, or `None` for anything else.
     pub(crate) fn decode(buf: &[u8]) -> Option<(Self, usize)> {
         let flags = *buf.first()?;
-        if flags & !3 != 0 {
+        if flags & !7 != 0 {
             return None;
         }
         let mut at = 1usize;
@@ -236,20 +239,27 @@ impl StoredMeta {
             meta.last_modified = Some(DateTime::<Utc>::from_timestamp(secs, nanos)?);
             at += 12;
         }
+        let text = |at: &mut usize| -> Option<String> {
+            let len = usize::from(u16::from_le_bytes(buf.get(*at..*at + 2)?.try_into().ok()?));
+            *at += 2;
+            let s = std::str::from_utf8(buf.get(*at..at.checked_add(len)?)?).ok()?;
+            *at += len;
+            Some(s.to_owned())
+        };
         if flags & 1 != 0 {
-            let len = usize::from(u16::from_le_bytes(buf.get(at..at + 2)?.try_into().ok()?));
-            at += 2;
-            let tag = std::str::from_utf8(buf.get(at..at.checked_add(len)?)?).ok()?;
-            meta.e_tag = Some(tag.to_owned());
-            at += len;
+            meta.e_tag = Some(text(&mut at)?);
+        }
+        if flags & 4 != 0 {
+            meta.version = Some(text(&mut at)?);
         }
         Some((meta, at))
     }
 
-    /// True when neither the e-tag nor the modification time is known.
+    /// True when none of the e-tag, the modification time and the version
+    /// is known.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.e_tag.is_none() && self.last_modified.is_none()
+        self.e_tag.is_none() && self.last_modified.is_none() && self.version.is_none()
     }
 }
 

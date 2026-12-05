@@ -319,6 +319,7 @@ mod tests {
         let meta = StoredMeta {
             e_tag: Some("\"0a1b2c\"".to_string()),
             last_modified: chrono::DateTime::from_timestamp(1_761_955_200, 123_456_789),
+            version: Some("3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY".to_string()),
         };
         let meta_bytes = meta.encode();
         let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
@@ -363,8 +364,17 @@ mod tests {
         let meta = StoredMeta {
             e_tag: Some("e".repeat(70_000)),
             last_modified: chrono::DateTime::from_timestamp(1_761_955_200, 0),
+            version: None,
         };
         let bytes = meta.encode();
+        assert_eq!(StoredMeta::decode(&bytes), Some((StoredMeta::NONE, 1)));
+        // The same for a version too long to store.
+        let long_version = StoredMeta {
+            e_tag: Some("e".to_string()),
+            last_modified: meta.last_modified,
+            version: Some("v".repeat(70_000)),
+        };
+        let bytes = long_version.encode();
         assert_eq!(StoredMeta::decode(&bytes), Some((StoredMeta::NONE, 1)));
         let fits = StoredMeta {
             e_tag: Some("e".repeat(usize::from(u16::MAX))),
