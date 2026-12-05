@@ -326,10 +326,14 @@ A read of any size is served through the cache in chunks of one GET
 first chunk before it returns; when the caller polls, up to `gets_in_flight`
 (16) chunks are read ahead and each is handed out in order as soon as it
 lands, so the first bytes never wait for a whole window, a slow caller stops
-the fetches and a dropped stream fetches nothing more. Each chunk is checked,
-when it is handed out, against the path's change generation and pinned to the object's e-tag or version (sent as
-`If-Match` or a version); if the object changed, the stream ends with an error
-instead of mixing bytes of two versions. `get_ranges` serves its ranges four at
+the fetches and a dropped stream fetches nothing more. Each chunk is read by a
+task of its own, so a caller that stops polling holds no claim another read of
+those blocks would wait on. Each chunk is checked,
+when it is handed out, against the path's change count and pinned to the object's e-tag or version (sent as
+`If-Match` or a version); if the object changed through the wrapper, the stream ends with an error
+instead of mixing bytes of two versions. A reconcile that evicts the file, or
+the cache turning off for the namespace, is not a change: the stream reads its
+remaining chunks from the store, still pinned, and admits none of them. `get_ranges` serves its ranges four at
 a time under the same checks. Every fetched block is admitted, whatever the
 size of the read.
 

@@ -18,16 +18,19 @@ limitations under the License.
 //! bytes of two versions of an object.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::NodeCache;
-use object_store_cache::testing::{self, Tuning};
+use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 
 use crate::read_path::{MIB, TestStore, all_paths, config, data, put};
+use crate::support::FaultStore;
 
 const SIZE: u64 = 4 * MIB;
 
@@ -57,7 +60,13 @@ fn wrap(cache: &Arc<NodeCache>, store: &Arc<TestStore>) -> Arc<dyn ObjectStore> 
 
 /// The bytes a streamed read handed out, and whether it ended with an error.
 async fn drain(cached: &Arc<dyn ObjectStore>, p: &Path) -> (Bytes, bool) {
-    let mut stream = cached.get(p).await.expect("get").into_stream();
+    drain_stream(cached.get(p).await.expect("get").into_stream()).await
+}
+
+/// The rest of `stream`, and whether it ended with an error.
+async fn drain_stream(
+    mut stream: BoxStream<'static, object_store::Result<Bytes>>,
+) -> (Bytes, bool) {
     let mut got = BytesMut::new();
     while let Some(chunk) = stream.next().await {
         match chunk {
@@ -68,6 +77,22 @@ async fn drain(cached: &Arc<dyn ObjectStore>, p: &Path) -> (Bytes, bool) {
     (got.freeze(), false)
 }
 
+/// Appends the next `n` items of `stream` to `got`.
+async fn take(
+    stream: &mut BoxStream<'static, object_store::Result<Bytes>>,
+    got: &mut BytesMut,
+    n: usize,
+) {
+    for _ in 0..n {
+        let item = stream.next().await.expect("an item").expect("bytes");
+        got.extend_from_slice(&item);
+    }
+}
+
+fn to_usize(n: u64) -> usize {
+    usize::try_from(n).expect("usize")
+}
+
 /// True when `got` is all of `a`, all of `b`, or, for a read that ended with
 /// an error, a prefix of one of them: never bytes of both.
 fn one_version(got: &Bytes, failed: bool, a: &Bytes, b: &Bytes) -> bool {
@@ -76,29 +101,48 @@ fn one_version(got: &Bytes, failed: bool, a: &Bytes, b: &Bytes) -> bool {
     whole(a) || whole(b) || prefix(a) || prefix(b)
 }
 
-/// A caller that takes one chunk and drops the stream fetches one GET
-/// only, and the store sees no further GET.
+/// A caller that takes two chunks under the default read-ahead and drops
+/// the stream: the store sees the first chunk's GET and at most
+/// `gets_in_flight` read-ahead GETs, and none after the drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_stream_stops_fetching() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(TestStore::default());
     let p = Path::from("t/a.vortex");
-    let a = data(1, SIZE);
+    let tuning = Tuning::default();
+    let ahead = tuning.gets_in_flight as u64;
+    let chunk = tuning.max_get_bytes;
+    let blocks_per_chunk = usize::try_from(chunk / tuning.block_bytes).expect("blocks");
+    // Twice as many chunks as the first two plus the read-ahead window.
+    let size = 2 * (2 + ahead) * chunk;
+    let a = data(1, size);
     put(&store, p.as_ref(), &a).await;
-    let cache = open(tmp.path()).await;
+    let cache = testing::open_with(config(tmp.path()), tuning)
+        .await
+        .expect("open cache");
     let cached = wrap(&cache, &store);
     let mut stream = cached.get(&p).await.expect("get").into_stream();
-    let first = stream.next().await.expect("chunk").expect("chunk");
-    assert_eq!(first, a.slice(..first.len()));
-    assert_eq!(store.gets(), 1, "one GET before the first chunk");
+    let mut got = BytesMut::new();
+    take(&mut stream, &mut got, 2 * blocks_per_chunk).await;
+    assert_eq!(got.freeze(), a.slice(..to_usize(2 * chunk)));
     drop(stream);
     tokio::time::sleep(Duration::from_millis(100)).await;
     cache.wait_idle().await;
-    assert_eq!(
-        store.gets(),
-        1,
-        "nothing fetched after the stream was dropped"
+    let (gets, fetched) = (store.gets(), cache.stats().fetched_bytes_query);
+    assert!(
+        (2..=1 + ahead).contains(&gets),
+        "{gets} GETs: the first chunk and at most {ahead} read ahead"
     );
+    assert!(
+        fetched <= (1 + ahead) * chunk,
+        "{fetched} bytes fetched, more than {} chunks of {chunk}",
+        1 + ahead
+    );
+    // Past one shared wait, when any part a dropped read left would give up.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    cache.wait_idle().await;
+    assert_eq!(store.gets(), gets, "no GET after the stream was dropped");
+    assert_eq!(cache.stats().fetched_bytes_query, fetched);
     // The path is free: an overwrite through the wrapper completes and is
     // served.
     let b = data(2, SIZE);
@@ -195,4 +239,198 @@ async fn same_size_overwrite_between_two_ranges_never_mixes_versions() {
             "get_ranges: the ranges are of different versions"
         );
     }
+}
+
+/// Default read-ahead, one block per GET: a stream of [`LONG`] bytes has
+/// more chunks than its read-ahead window past the second one.
+fn read_ahead() -> Tuning {
+    Tuning {
+        block_bytes: MIB,
+        max_get_bytes: MIB,
+        ..Tuning::default()
+    }
+}
+
+const LONG: u64 = 24 * MIB;
+
+/// What happens to the cache while a stream of a file that does not change
+/// is past its first chunk.
+#[derive(Debug, Clone, Copy)]
+enum Invalidation {
+    /// A reconcile whose snapshot does not keep the streamed file.
+    ReconcileThis,
+    /// A delete of another file through the wrapper whose eviction fails,
+    /// turning the namespace off.
+    DeleteOtherFailing,
+    /// A reconcile of another file whose eviction fails, turning the
+    /// namespace off.
+    ReconcileOtherFailing,
+}
+
+/// Streams a warm `LONG` file, invalidates the cache after the second chunk
+/// with read-ahead in flight, and checks the stream hands out every byte of
+/// the file and ends cleanly.
+async fn stream_across(invalidation: Invalidation) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let (p, other) = (Path::from("t/a.vortex"), Path::from("t/b.vortex"));
+    let (a, b) = (data(7, LONG), data(8, 2 * MIB));
+    put(&store, p.as_ref(), &a).await;
+    put(&store, other.as_ref(), &b).await;
+    let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
+    let faults = Arc::new(FaultStore::new(slabs));
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        read_ahead(),
+        Arc::clone(&faults) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = wrap(&cache, &store);
+    assert_eq!(drain(&cached, &p).await, (a.clone(), false), "warm-up");
+    assert_eq!(drain(&cached, &other).await, (b, false), "warm-up");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 26, "both files resident");
+
+    let mut stream = cached.get(&p).await.expect("get").into_stream();
+    let mut got = BytesMut::new();
+    take(&mut stream, &mut got, 2).await;
+    let gets = store.gets();
+    match invalidation {
+        Invalidation::ReconcileThis => {
+            let removed = cache
+                .evict_unreferenced("s3://bucket/", &Path::from("t"), |f| f == &other)
+                .await;
+            assert_eq!(removed, LONG, "the streamed file's blocks are removed");
+        }
+        Invalidation::DeleteOtherFailing => {
+            faults.fail_remove.store(true, Ordering::SeqCst);
+            cached.delete(&other).await.expect("delete forwarded");
+            assert_eq!(cache.disabled().len(), 1, "the namespace is off");
+        }
+        Invalidation::ReconcileOtherFailing => {
+            faults.fail_remove.store(true, Ordering::SeqCst);
+            cache
+                .evict_unreferenced("s3://bucket/", &Path::from("t"), |f| f == &p)
+                .await;
+            assert_eq!(cache.disabled().len(), 1, "the namespace is off");
+        }
+    }
+    let (rest, failed) = drain_stream(stream).await;
+    got.extend_from_slice(&rest);
+    assert!(
+        !failed,
+        "{invalidation:?}: the stream of an unchanged file ended with an error after {} bytes",
+        got.len()
+    );
+    assert_eq!(got.freeze(), a, "{invalidation:?}: every byte of the file");
+    // Chunks past the read-ahead window could only come from the store.
+    let fetched = store.gets() - gets;
+    assert!(
+        (7..=22).contains(&fetched),
+        "{invalidation:?}: {fetched} GETs for the rest of the stream"
+    );
+    cache.wait_idle().await;
+    if matches!(invalidation, Invalidation::ReconcileThis) {
+        assert_eq!(
+            cache.stats().entries,
+            2,
+            "no fill of the stream lands after the eviction"
+        );
+    }
+}
+
+/// A reconcile that evicts the file a stream reads, while it is past its
+/// first chunk, leaves the stream to finish from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconcile_during_a_streamed_read_serves_every_byte() {
+    stream_across(Invalidation::ReconcileThis).await;
+}
+
+/// The cache turning itself off for the namespace mid-stream, after a delete
+/// of another file failed its eviction, leaves the stream to finish from
+/// the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn namespace_off_during_a_streamed_read_serves_every_byte() {
+    stream_across(Invalidation::DeleteOtherFailing).await;
+}
+
+/// The same when a reconcile of another file failed its eviction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_reconcile_during_a_streamed_read_serves_every_byte() {
+    stream_across(Invalidation::ReconcileOtherFailing).await;
+}
+
+/// A delete of the streamed file through the wrapper, with read-ahead in
+/// flight, ends the stream with an error after a prefix of the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_during_a_streamed_read_ends_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let a = data(9, LONG);
+    put(&store, p.as_ref(), &a).await;
+    let cache = testing::open_with(config(tmp.path()), read_ahead())
+        .await
+        .expect("open cache");
+    let cached = wrap(&cache, &store);
+    let mut stream = cached.get(&p).await.expect("get").into_stream();
+    let mut got = BytesMut::new();
+    take(&mut stream, &mut got, 2).await;
+    cached.delete(&p).await.expect("delete");
+    let (rest, failed) = drain_stream(stream).await;
+    got.extend_from_slice(&rest);
+    assert!(failed, "the stream ends once the file is deleted");
+    assert!(
+        a.starts_with(&got) && (got.len() as u64) < LONG,
+        "{} bytes: a strict prefix of the file",
+        got.len()
+    );
+}
+
+/// A consumer that stops polling a stream holds no claim on the blocks its
+/// read-ahead covers: another read of one of them is served from the cache
+/// at once, not after a shared wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paused_stream_holds_no_block_claims() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let a = data(10, 8 * MIB);
+    put(&store, p.as_ref(), &a).await;
+    let cache = testing::open_with(config(tmp.path()), read_ahead())
+        .await
+        .expect("open cache");
+    let cached = wrap(&cache, &store);
+    assert_eq!(drain(&cached, &p).await, (a.clone(), false), "warm-up");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 8);
+
+    let mut stream = cached.get(&p).await.expect("get").into_stream();
+    let mut got = BytesMut::new();
+    // The first chunk, then one read ahead: the rest are in flight.
+    take(&mut stream, &mut got, 2).await;
+    // The consumer pauses; its read-ahead claimed blocks 2..8.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (before, gets) = (cache.stats(), store.gets());
+    let started = std::time::Instant::now();
+    let other = cached
+        .get_range(&p, 5 * MIB..6 * MIB)
+        .await
+        .expect("other read");
+    let took = started.elapsed();
+    assert_eq!(other, a.slice(to_usize(5 * MIB)..to_usize(6 * MIB)));
+    let after = cache.stats();
+    assert_eq!(
+        after.shared_wait_timeouts - before.shared_wait_timeouts,
+        0,
+        "the other read waited out a claim of the paused stream ({took:?})"
+    );
+    assert_eq!(store.gets(), gets, "served from the cache");
+    assert!(
+        took < Duration::from_millis(500),
+        "the other read took {took:?}"
+    );
+    let (rest, failed) = drain_stream(stream).await;
+    got.extend_from_slice(&rest);
+    assert_eq!((got.freeze(), failed), (a, false), "the stream resumes");
 }

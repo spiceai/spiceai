@@ -398,14 +398,20 @@ struct InFlight {
 }
 
 /// The reads and entry writes of one object in progress, how many times the
-/// object was evicted while any were, and the changes (deletes, renames,
-/// uploads) of it in progress, during which nothing of it is written.
+/// object was evicted while any were, and the holds of it in progress (for
+/// a change through the wrapper or a reconcile), during which nothing of it
+/// is written.
 #[derive(Debug, Default)]
 struct Gate {
     tickets: u64,
     putting: u64,
     held: u64,
     generation: u64,
+    /// Of `held`, the holds for a change through the wrapper.
+    changing: u64,
+    /// Advanced when a change through the wrapper starts or ends; unlike
+    /// `generation`, never by the cache dropping blocks it still could serve.
+    changes: u64,
 }
 
 /// Namespace → path → gate, for objects with reads in progress.
@@ -517,7 +523,17 @@ impl Namespace {
 pub(crate) struct Hold {
     core: Arc<Core>,
     ns: Arc<Namespace>,
+    kind: HoldKind,
     paths: Mutex<HashMap<Arc<str>, Held>>,
+}
+
+/// Why paths are held: a change of the object (reads of it in progress must
+/// not hand out more bytes) or the cache dropping its own blocks of objects
+/// that did not change (reads in progress finish from the store).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldKind {
+    Change,
+    Reclaim,
 }
 
 /// One path of a [`Hold`]: how many times it holds the path, and the path's
@@ -550,6 +566,10 @@ impl Hold {
                 let gate = by_path.entry(Arc::clone(path)).or_default();
                 gate.held += 1;
                 gate.generation += 1;
+                if self.kind == HoldKind::Change {
+                    gate.changing += 1;
+                    gate.changes += 1;
+                }
                 let entry = held.entry(Arc::clone(path)).or_default();
                 entry.count += 1;
                 entry.fenced_at = gate.generation;
@@ -573,7 +593,7 @@ impl Hold {
             held.remove(path);
         }
         drop(held);
-        self.core.unhold(&self.ns.name, path, 1);
+        self.core.unhold(&self.ns.name, path, 1, self.kind);
     }
 
     /// Releases this hold's only hold of `location`, taken for an upload
@@ -596,7 +616,8 @@ impl Hold {
         let (path, entry) = held.get_key_value(location.as_ref())?;
         let (path, entry) = (Arc::clone(path), *entry);
         let gate = gates.get_mut(&self.ns.name, &path)?;
-        if entry.count != 1
+        if self.kind != HoldKind::Change
+            || entry.count != 1
             || gate.held != 1
             || gate.generation != entry.fenced_at
             || self.ns.is_disabled()
@@ -605,9 +626,12 @@ impl Hold {
         }
         held.remove(&path);
         gate.held = 0;
+        gate.changing = 0;
+        gate.changes += 1;
         gate.generation += 1;
         gate.tickets += 1;
         let generation = gate.generation;
+        let changes = gate.changes;
         self.ns.sizes.lock().insert_size(location, size);
         let id = self.core.next_upload.fetch_add(1, Ordering::Relaxed);
         self.ns.uploads.lock().insert(
@@ -625,6 +649,7 @@ impl Hold {
             ns: Arc::clone(&self.ns),
             path,
             generation,
+            changes,
         });
         // No read holds a ticket of this generation yet, so every block is
         // led here; a read entering now waits on these slots.
@@ -637,7 +662,8 @@ impl Drop for Hold {
     fn drop(&mut self) {
         let held = std::mem::take(&mut *self.paths.lock());
         for (path, entry) in held {
-            self.core.unhold(&self.ns.name, &path, entry.count);
+            self.core
+                .unhold(&self.ns.name, &path, entry.count, self.kind);
         }
     }
 }
@@ -771,14 +797,15 @@ impl Drop for SlotGuard {
     }
 }
 
-/// A read's hold on its object's gate, with the eviction generation it saw;
-/// the read's entry writes share it.
+/// A read's hold on its object's gate, with the eviction generation and the
+/// change count it saw; the read's entry writes share it.
 #[derive(Debug)]
 struct Ticket {
     core: Arc<Core>,
     ns: Arc<Namespace>,
     path: Arc<str>,
     generation: u64,
+    changes: u64,
 }
 
 impl Drop for Ticket {
@@ -912,9 +939,10 @@ impl Pin {
 }
 
 /// A read's hold on its object for the read's whole lifetime, across every
-/// window it streams: the ticket its fills carry. Every change of the path
-/// through the wrapper advances the path's generation, which the read checks
-/// before it hands out bytes.
+/// window it streams: the ticket its fills carry. A change of the path
+/// through the wrapper ends the read ([`NodeCache::is_changed`]); the cache
+/// dropping the path's blocks or turning off only stops the read using the
+/// cache ([`NodeCache::is_current`]).
 pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
@@ -999,7 +1027,7 @@ async fn wait_until<T>(notify: &Notify, mut ready: impl FnMut() -> Option<T>) ->
     }
 }
 
-fn join_error(e: &tokio::task::JoinError) -> object_store::Error {
+pub(crate) fn join_error(e: &tokio::task::JoinError) -> object_store::Error {
     object_store::Error::Generic {
         store: "NodeCache",
         source: format!("a block fetch task failed: {e}").into(),
@@ -1021,7 +1049,27 @@ async fn fetch_blocks(
     // Saturates before the cap: `blocks.end` is one past the object's last
     // block, so the product can exceed `u64::MAX` for the largest objects.
     let end = blocks.end.saturating_mul(block_bytes).min(size);
-    let mut options = GetOptions::new().with_range(Some(start..end));
+    let (bytes, meta) = get_pinned(inner, path, size, start..end, pin).await?;
+    let blocks = blocks
+        .map(|i| {
+            let span = block_span(block_bytes, size, i);
+            bytes.slice(to_usize(span.start - start)..to_usize(span.end - start))
+        })
+        .collect();
+    Ok((blocks, meta))
+}
+
+/// One ranged GET of `range` of an object of `size` bytes, pinned to `pin`,
+/// with the object's metadata as the store reported it.
+async fn get_pinned(
+    inner: &Arc<dyn ObjectStore>,
+    path: &Path,
+    size: u64,
+    range: Range<u64>,
+    pin: &Pin,
+) -> Result<(Bytes, StoredMeta), ReadError> {
+    let len = range.end - range.start;
+    let mut options = GetOptions::new().with_range(Some(range));
     options.if_match.clone_from(&pin.e_tag);
     options.version.clone_from(&pin.version);
     let result = match inner.get_opts(path, options).await {
@@ -1041,16 +1089,10 @@ async fn fetch_blocks(
         version: result.meta.version.clone(),
     };
     let bytes = result.bytes().await.map_err(ReadError::Store)?;
-    if bytes.len() as u64 != end - start {
+    if bytes.len() as u64 != len {
         return Err(ReadError::SizeChanged);
     }
-    let blocks = blocks
-        .map(|i| {
-            let span = block_span(block_bytes, size, i);
-            bytes.slice(to_usize(span.start - start)..to_usize(span.end - start))
-        })
-        .collect();
-    Ok((blocks, meta))
+    Ok((bytes, meta))
 }
 
 /// Opens the cache in `config.dir` with `tuning`: the block store under
@@ -1377,9 +1419,12 @@ impl NodeCache {
                 Path::parse(&**p).is_ok_and(|path| path.prefix_matches(prefix) && !keep(&path))
             })
             .collect();
+        // Files under read here did not change: their reads finish from the
+        // store.
         let hold = Hold {
             core: Arc::clone(core),
             ns,
+            kind: HoldKind::Reclaim,
             paths: Mutex::new(HashMap::new()),
         };
         hold.evict(due).await.unwrap_or(0)
@@ -1390,11 +1435,13 @@ impl NodeCache {
         self.core.namespace(name)
     }
 
-    /// A hold on paths of `ns`, empty until [`Hold::evict`] adds them.
+    /// A hold on paths of `ns` for a change of them through the wrapper,
+    /// empty until [`Hold::evict`] adds them.
     pub(crate) fn hold(&self, ns: &Arc<Namespace>) -> Hold {
         Hold {
             core: Arc::clone(&self.core),
             ns: Arc::clone(ns),
+            kind: HoldKind::Change,
             paths: Mutex::new(HashMap::new()),
         }
     }
@@ -1498,14 +1545,14 @@ impl NodeCache {
 
     /// A stamp for a read of `path` in `ns`, taken before any lookup, so a
     /// change of the path that starts after it fences the read's writes and
-    /// fails [`NodeCache::is_current`].
+    /// sets [`NodeCache::is_changed`].
     pub(crate) fn stamp(&self, ns: &Arc<Namespace>, path: &Path) -> ReadStamp {
         ReadStamp(self.core.enter(ns, path.as_ref()))
     }
 
-    /// True while no change of the stamped path through the wrapper started
-    /// since the stamp was taken and the namespace is on: bytes read under
-    /// the stamp are still of the version it started on.
+    /// True while the stamped path was neither changed through the wrapper
+    /// nor evicted or held since the stamp was taken, and the namespace is
+    /// on: the read may still look its blocks up and fill them.
     pub(crate) fn is_current(&self, stamp: &ReadStamp) -> bool {
         let t = &stamp.0;
         let mut gates = self.core.gates.lock();
@@ -1513,6 +1560,33 @@ impl NodeCache {
             .get_mut(&t.ns.name, &t.path)
             .is_some_and(|g| g.generation == t.generation && g.held == 0)
             && !t.ns.is_disabled()
+    }
+
+    /// True once a change of the stamped path through the wrapper started
+    /// since the stamp was taken (or one was in progress then): bytes read
+    /// under the stamp may be of two versions.
+    pub(crate) fn is_changed(&self, stamp: &ReadStamp) -> bool {
+        let t = &stamp.0;
+        let mut gates = self.core.gates.lock();
+        gates
+            .get_mut(&t.ns.name, &t.path)
+            .is_none_or(|g| g.changes != t.changes || g.changing > 0)
+    }
+
+    /// The bytes of `range` (non-empty, within the object, at most one GET)
+    /// of `ctx`'s object, read from the store with one GET pinned to
+    /// `ctx.pin` and nothing admitted, counted as a bypass.
+    pub(crate) async fn read_uncached(
+        &self,
+        ctx: &ReadCtx<'_>,
+        range: Range<u64>,
+    ) -> Result<Served, ReadError> {
+        self.count_bypass();
+        let (bytes, meta) = get_pinned(ctx.inner, ctx.path, ctx.size, range, ctx.pin).await?;
+        Ok(Served {
+            parts: vec![bytes],
+            fetched_meta: Some(Arc::new(meta)),
+        })
     }
 
     /// The most bytes one chunk of a streamed read covers: the blocks of one
@@ -1942,12 +2016,13 @@ impl Core {
         };
         let gate = paths.entry(Arc::clone(&path)).or_default();
         gate.tickets += 1;
-        let generation = gate.generation;
+        let (generation, changes) = (gate.generation, gate.changes);
         Arc::new(Ticket {
             core: Arc::clone(self),
             ns: Arc::clone(ns),
             path,
             generation,
+            changes,
         })
     }
 
@@ -1964,13 +2039,18 @@ impl Core {
         Some(PutGuard { ticket })
     }
 
-    /// Releases `n` holds of the object, advancing its generation so fills of
-    /// reads that started while it was held stay dropped.
-    fn unhold(&self, store: &str, path: &str, n: u64) {
+    /// Releases `n` holds of `kind` of the object, advancing its generation
+    /// so fills of reads that started while it was held stay dropped, and,
+    /// for a change, its change count, so those reads end.
+    fn unhold(&self, store: &str, path: &str, n: u64, kind: HoldKind) {
         let mut gates = self.gates.lock();
         if let Some(gate) = gates.get_mut(store, path) {
             gate.held = gate.held.saturating_sub(n);
             gate.generation += 1;
+            if kind == HoldKind::Change {
+                gate.changing = gate.changing.saturating_sub(n);
+                gate.changes += 1;
+            }
         }
         gates.prune(store, path);
     }

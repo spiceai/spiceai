@@ -82,8 +82,10 @@ limitations under the License.
 //! before each chunk is handed out the read checks that no change of the
 //! path through the wrapper started. A check that fails before any byte was
 //! handed out sends the read to the store; one that fails later ends the
-//! stream with an error, never with bytes of two versions. `get_ranges`
-//! reads its ranges a few at a time.
+//! stream with an error, never with bytes of two versions. A reconcile that
+//! evicts the path, or the cache turning off for the namespace, is not a
+//! change: the stream reads its remaining chunks from the store, pinned, and
+//! admits none of them. `get_ranges` reads its ranges a few at a time.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -195,7 +197,9 @@ impl Sizes {
             size,
             meta: meta.filter(|m| m.size == size).cloned(),
         };
-        if let Some(noted) = self.noted.get_mut(location) { *noted = known(noted.meta.as_ref()) } else {
+        if let Some(noted) = self.noted.get_mut(location) {
+            *noted = known(noted.meta.as_ref());
+        } else {
             let next = known(self.others.peek(location).and_then(|k| k.meta.as_ref()));
             self.others.insert(location.clone(), next);
         }
@@ -648,7 +652,9 @@ fn one_version(served: &[Served]) -> bool {
 /// The chunks of a streamed read after its first. Up to `gets_in_flight`
 /// chunks of one GET each are read ahead of the caller, and each is handed
 /// out, in order, as soon as it and the chunks before it landed, under the
-/// read's stamp and pin.
+/// read's stamp and pin. Each chunk is read by a task of its own, so a
+/// caller that stops polling holds no block claim; dropping the stream
+/// aborts the chunks not yet handed out.
 struct Remaining {
     read: Arc<StreamedRead>,
     next: u64,
@@ -664,6 +670,48 @@ struct StreamedRead {
     size: u64,
     pin: Pin,
     stamp: ReadStamp,
+}
+
+impl StreamedRead {
+    /// Reads `range` through the cache while the stamp is current; once the
+    /// cache dropped the object's blocks or turned off, from the store, pinned
+    /// to the version the read started on.
+    async fn read_chunk(&self, range: Range<u64>) -> Result<Served, ReadError> {
+        let ctx = ReadCtx {
+            ns: &self.ns,
+            path: &self.path,
+            size: self.size,
+            inner: &self.inner,
+            pin: &self.pin,
+        };
+        if self.cache.is_current(&self.stamp) {
+            self.cache.read(&ctx, range, &self.stamp).await
+        } else {
+            self.cache.read_uncached(&ctx, range).await
+        }
+    }
+}
+
+/// A spawned chunk read, aborted when dropped.
+struct ChunkTask(tokio::task::JoinHandle<Result<Served, ReadError>>);
+
+impl std::future::Future for ChunkTask {
+    type Output = Result<Served, ReadError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx).map(|joined| {
+            joined.unwrap_or_else(|e| Err(ReadError::Store(crate::node_cache::join_error(&e))))
+        })
+    }
+}
+
+impl Drop for ChunkTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Remaining {
@@ -682,22 +730,13 @@ impl Remaining {
         chunks
             .map(move |range| {
                 let read = Arc::clone(&read);
-                async move {
-                    let ctx = ReadCtx {
-                        ns: &read.ns,
-                        path: &read.path,
-                        size: read.size,
-                        inner: &read.inner,
-                        pin: &read.pin,
-                    };
-                    read.cache.read(&ctx, range, &read.stamp).await
-                }
+                ChunkTask(tokio::spawn(async move { read.read_chunk(range).await }))
             })
             .buffered(ahead)
             // Checked when handed out, not when read: a change that started
             // while later chunks were in flight still ends the stream.
             .map(move |read| match read {
-                Ok(_) if !checked.cache.is_current(&checked.stamp) => Err(ReadError::Changed),
+                Ok(_) if checked.cache.is_changed(&checked.stamp) => Err(ReadError::Changed),
                 other => other,
             })
             // Bytes were handed out already: the stream ends at the first error.
