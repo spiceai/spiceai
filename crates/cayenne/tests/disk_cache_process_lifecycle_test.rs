@@ -149,3 +149,38 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
     .expect("the next catalog's wait for the cache ends");
     assert!(later.is_some(), "the next catalog gets the cache");
 }
+
+/// A shutdown during an open that never finishes waits no longer than the
+/// time it gives the cache to close, then goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_during_a_stuck_open_returns_within_its_time() {
+    crate::common::require_process_per_test("it registers the process disk cache opener");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    assert!(cayenne::disk_cache::register_opener({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move || async move {
+            started.notify_one();
+            release.notified().await;
+        }
+    }));
+    let opening = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
+    started.notified().await;
+
+    let begun = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(1)),
+    )
+    .await
+    .expect("the close returns while the open is stuck");
+    assert!(
+        begun.elapsed() < Duration::from_secs(3),
+        "the close took {:?}",
+        begun.elapsed()
+    );
+    assert!(cayenne::disk_cache::process_disk_cache().is_none());
+    release.notify_one();
+    assert!(opening.await.expect("the open ends").is_none());
+}

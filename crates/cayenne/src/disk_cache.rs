@@ -253,11 +253,14 @@ pub async fn process_disk_cache_or_open() -> Option<Arc<NodeCache>> {
 /// Close the process's disk cache, once, giving it `within` (at least
 /// [`CLOSE_FLOOR`]): running entry writes finish, and the slab
 /// being written is sealed so the next start does not rescan it. Reads keep
-/// working afterwards, without filling the cache.
+/// working afterwards, without filling the cache. An open still running gets
+/// the same `within`; one that has not finished by then is left unclosed, and
+/// the next start rescans its last file.
 pub async fn close_process_disk_cache(within: Duration) {
+    let deadline = tokio::time::Instant::now() + within;
     let deferred = DEFERRED_PROCESS_DISK_CACHE.read().as_ref().map(Arc::clone);
     if let Some(deferred) = deferred {
-        deferred.close().await;
+        let _ = tokio::time::timeout_at(deadline, deferred.close()).await;
     }
     // Taken out of the process, so the directory lock goes with the last
     // reference and a later runtime can open the same directory again.
@@ -272,7 +275,9 @@ pub async fn close_process_disk_cache(within: Duration) {
         installed.closed.cancel();
         installed
     };
-    let within = within.max(CLOSE_FLOOR);
+    let within = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(CLOSE_FLOOR);
     let dir = installed.dir.display().to_string();
     match tokio::time::timeout(within, installed.cache.close()).await {
         Ok(Ok(())) => {}
