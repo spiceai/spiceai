@@ -155,7 +155,9 @@ pub(crate) async fn post(
 /// A push finds a dataset by the names the ingest registry keys it by: its
 /// parsed name, unquoted (`'"events"'` in a Spicepod is `events`), and that
 /// name's bare table name, so the writer accepts the push a refusal points
-/// to. An exact name wins over another dataset's bare table name. The parsed
+/// to. Only `cdc:` datasets are registered, so only they are matched: a
+/// dataset of another kind never hides a `cdc:` dataset's bare name. An exact
+/// name wins over another `cdc:` dataset's bare table name. The parsed
 /// name is returned as it is, never parsed again from its unquoted text,
 /// which would fold a quoted mixed-case name (`'"Events"'`) to lowercase.
 #[cfg(feature = "debezium")]
@@ -165,27 +167,24 @@ fn pushed_cdc_dataset(
 ) -> Option<datafusion::common::TableReference> {
     use datafusion::common::TableReference;
 
-    let registered: Vec<(
-        &spicepod::component::dataset::Dataset,
-        TableReference,
-        String,
-    )> = datasets
+    let registered: Vec<(TableReference, String)> = datasets
         .iter()
+        .filter(|dataset| dataset.from.starts_with("cdc:"))
         .map(|dataset| {
             let parsed = TableReference::parse_str(&dataset.name);
             let key = parsed.to_string();
-            (dataset, parsed, key)
+            (parsed, key)
         })
         .collect();
-    let (dataset, parsed, _) = registered
+    registered
         .iter()
-        .find(|(_, _, key)| key == name)
+        .find(|(_, key)| key == name)
         .or_else(|| {
             registered
                 .iter()
-                .find(|(_, _, key)| key.rsplit('.').next() == Some(name))
-        })?;
-    dataset.from.starts_with("cdc:").then(|| parsed.clone())
+                .find(|(_, key)| key.rsplit('.').next() == Some(name))
+        })
+        .map(|(parsed, _)| parsed.clone())
 }
 
 /// The refusal of a push to `name` on an instance that does not write it: the
@@ -249,6 +248,8 @@ mod tests {
             Dataset::new("cdc:lines", "shop.lines"),
             Dataset::new("cdc:lines", "lines"),
             Dataset::new("postgres:public.items", "items"),
+            Dataset::new("cdc:items", "shop.items"),
+            Dataset::new("postgres:public.goods", "goods"),
         ];
         // A quoted name is found by its unquoted text, and keeps its case.
         assert_eq!(
@@ -273,8 +274,13 @@ mod tests {
             pushed_cdc_dataset(&datasets, "lines"),
             Some(TableReference::bare("lines"))
         );
+        // A dataset of another kind does not hide a `cdc:` dataset's bare name.
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "items"),
+            Some(TableReference::partial("shop", "items"))
+        );
         // Only a `cdc:` dataset takes pushes, and only a dataset's names find it.
-        assert_eq!(pushed_cdc_dataset(&datasets, "items"), None);
+        assert_eq!(pushed_cdc_dataset(&datasets, "goods"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, "missing"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, "mixed"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, r#""events""#), None);
