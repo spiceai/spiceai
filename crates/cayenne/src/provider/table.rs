@@ -37142,10 +37142,10 @@ impl CayenneTableProvider {
         // batches -- paying one schema header and a 64-byte-padded buffer per leaf
         // once per ROW instead of once per write. The coalesced copy outlives the
         // awaits below only when the cache may take it.
-        // An append prepared before it reached this serialized write
+        // An append prepared while it queued for this serialized write
         // (`prepared_append`) brings its concatenation, stream length and
         // payload, made from exactly these batches.
-        let prepared = super::prepared_append::take(batches);
+        let prepared = super::prepared_append::take(batches).await;
         let (coalesced, ipc_len, ipc_bytes) = if let Some(prepared) = prepared {
             (
                 prepared.coalesced,
