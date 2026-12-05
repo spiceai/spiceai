@@ -1158,6 +1158,108 @@ async fn multipart_upload_does_not_wait_for_staging() {
     }
 }
 
+/// Multipart staging shares the cache's capacity: crossing it abandons and
+/// removes the staged file without delaying or failing the object-store upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_staging_cannot_exceed_the_cache_capacity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 6 * MIB;
+    let cache = testing::open_with(cache_config, Tuning::default())
+        .await
+        .expect("cache");
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/capacity.vortex");
+    let first = data(62, 5 * MIB);
+    let second = data(63, 2 * MIB);
+    let all: Bytes = [&first[..], &second[..]].concat().into();
+    let mut upload = cached.put_multipart(&p).await.expect("multipart");
+
+    upload
+        .put_part(PutPayload::from_bytes(first))
+        .await
+        .expect("first part");
+    poll_until(Duration::from_secs(5), "first part staged", || {
+        !staging_files(tmp.path()).is_empty()
+    })
+    .await;
+    poll_until(
+        Duration::from_secs(5),
+        "the staged part counted in the cache's use",
+        || cache.stats().used_bytes == 5 * MIB,
+    )
+    .await;
+    upload
+        .put_part(PutPayload::from_bytes(second))
+        .await
+        .expect("second part");
+    poll_until(
+        Duration::from_secs(5),
+        "staging removed after crossing the cache capacity",
+        || staging_files(tmp.path()).is_empty(),
+    )
+    .await;
+
+    upload.complete().await.expect("complete");
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
+    assert_eq!(stats.entries, 0, "{stats:?}");
+    assert_eq!(stats.used_bytes, 0, "staging released: {stats:?}");
+    assert_eq!(
+        stats.dropped_fills,
+        (all.len() as u64).div_ceil(MIB),
+        "every upload block is counted: {stats:?}"
+    );
+    assert_same(&get_all(&cached, &p).await, &all, "store holds the upload");
+    assert!(gets(&store) > 0, "the abandoned upload was not cached");
+}
+
+/// Staging makes room the way entry writes do: on a cache filled with other
+/// objects, a multipart upload that fits evicts older entries and is
+/// written through whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_upload_to_a_full_cache_is_written_through() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 16 * MIB;
+    let cache = testing::open_with(cache_config, Tuning::default())
+        .await
+        .expect("cache");
+    let cached = wrap(&cache, &store);
+    for i in 0..7 {
+        let p = Path::from(format!("t/resident-{i}.vortex"));
+        cached
+            .put(&p, PutPayload::from_bytes(data(70 + i, 2 * MIB)))
+            .await
+            .expect("put");
+        cache.wait_idle().await;
+    }
+    let before = cache.stats();
+    assert_eq!(before.written_through_bytes, 14 * MIB, "{before:?}");
+    assert!(
+        before.used_bytes + 2 * MIB > before.capacity_bytes,
+        "the upload does not fit without evicting: {before:?}"
+    );
+
+    let p = Path::from("t/after-full.vortex");
+    let all = upload(&cached, &p, &[data(80, MIB), data(81, MIB)]).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        stats.written_through_bytes - before.written_through_bytes,
+        all.len() as u64,
+        "{stats:?}"
+    );
+    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
+    let gets_before = gets(&store);
+    assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
+    assert_eq!(gets(&store), gets_before, "no GET for the uploaded object");
+}
+
 /// A put never waits on the cache's disk and is admitted without staging:
 /// with every staging file operation stuck, the put returns at once, its
 /// payload is released, and its blocks are written and served.

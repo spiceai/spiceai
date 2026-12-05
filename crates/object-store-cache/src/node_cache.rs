@@ -791,6 +791,9 @@ struct Core {
     stage_permits: Arc<Semaphore>,
     /// Bytes held for write-through and not yet staged or copied into blocks.
     stage_backlog: AtomicU64,
+    /// Bytes held in multipart staging files. They share the cache's capacity
+    /// with resident entries even though the block store does not own them.
+    staged_bytes: AtomicU64,
     /// The next staged upload's file name.
     next_stage: AtomicU64,
     /// Set once the discard marker is durable.
@@ -1384,6 +1387,7 @@ impl NodeCache {
             upload_permits: Arc::new(Semaphore::new(UPLOAD_BLOCKS_IN_FLIGHT)),
             stage_permits,
             stage_backlog: AtomicU64::new(0),
+            staged_bytes: AtomicU64::new(0),
             next_stage: AtomicU64::new(0),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
@@ -1449,7 +1453,9 @@ impl NodeCache {
             dropped_fills: load(&c.dropped_fills),
             shared_wait_timeouts: load(&c.shared_wait_timeouts),
             quarantined_slabs: store_counters.quarantined_slabs,
-            used_bytes: store.disk_bytes(),
+            used_bytes: store
+                .disk_bytes()
+                .saturating_add(self.core.staged_bytes.load(Ordering::Acquire)),
             capacity_bytes: marks.high,
             low_watermark_bytes: marks.low,
             resident_bytes: store.resident_bytes(),
@@ -1715,6 +1721,8 @@ impl NodeCache {
             file: tokio::sync::OnceCell::new(),
             writing: AtomicUsize::new(0),
             abandoned: AtomicBool::new(false),
+            reserved: AtomicU64::new(0),
+            cleanup_started: AtomicBool::new(false),
             written: Notify::new(),
         })
     }
@@ -2561,13 +2569,13 @@ impl Core {
         // counted twice or not at all. A volume read during which the cache's
         // use changed is made again.
         let (space, own) = loop {
-            let before = self.store.disk_bytes();
+            let before = self.disk_bytes();
             let volume = Arc::clone(&self.config.volume);
             let dir = self.config.dir.clone();
             let space = tokio::task::spawn_blocking(move || volume.space(&dir))
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-            let own = self.store.disk_bytes();
+            let own = self.disk_bytes();
             if own == before || space.is_err() {
                 break (space, own);
             }
@@ -2608,19 +2616,45 @@ impl Core {
         marks
     }
 
-    /// Disk use counting entry writes admitted but not finished, each once:
-    /// every put the cache makes was admitted first, so a running put is
-    /// counted in `admitted` and its pending bytes are not counted again.
+    fn disk_bytes(&self) -> u64 {
+        self.store
+            .disk_bytes()
+            .saturating_add(self.staged_bytes.load(Ordering::Acquire))
+    }
+
+    /// Disk use counting staged uploads and entry writes admitted but not
+    /// finished, each once: every put the cache makes was admitted first, so
+    /// a running put is counted in `admitted` and its pending bytes are not
+    /// counted again.
     fn committed_with(&self, admitted: u64) -> u64 {
         self.store
             .disk_bytes()
             .saturating_sub(self.store.pending_bytes())
-            + admitted
+            .saturating_add(admitted)
+            .saturating_add(self.staged_bytes.load(Ordering::Acquire))
     }
 
     fn committed_bytes(&self) -> u64 {
         let admitted = *self.admitted.lock();
         self.committed_with(admitted)
+    }
+
+    /// Reserves `bytes` of the cache's capacity for a multipart staging file,
+    /// reclaiming entries first as an entry write would. False when they do
+    /// not fit even then.
+    async fn reserve_staging(self: &Arc<Self>, bytes: u64) -> bool {
+        let Some(room) = self.make_room(bytes).await else {
+            return false;
+        };
+        // Counted as staged before the admission ends, so the bytes are never
+        // missing from the committed use.
+        self.staged_bytes.fetch_add(bytes, Ordering::AcqRel);
+        drop(room);
+        true
+    }
+
+    fn release_staging(&self, bytes: u64) {
+        self.staged_bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     /// Admits an entry of `entry_bytes` if it keeps committed disk use within
@@ -2863,9 +2897,14 @@ pub(crate) struct Staging {
     file: tokio::sync::OnceCell<Arc<std::fs::File>>,
     /// Writes started and not yet finished.
     writing: AtomicUsize,
-    /// Set when a write found no room in the backlog, or the file's create
-    /// or a write failed: the upload admits no bytes.
+    /// Set when a write found no room in the backlog or the cache's capacity,
+    /// or the file's create or a write failed: the upload admits no bytes.
     abandoned: AtomicBool,
+    /// Bytes this upload has reserved from the cache capacity.
+    reserved: AtomicU64,
+    /// Ensures abandonment removes the staging file and releases its capacity
+    /// exactly once.
+    cleanup_started: AtomicBool,
     written: Notify,
 }
 
@@ -2881,15 +2920,16 @@ impl Staging {
     /// Starts writing `payload` at `offset` in the background; the caller
     /// never waits. The bytes are written in chunks of a few blocks, each
     /// waiting for staging permits while the disk is busy. When the staging
-    /// backlog has no room for `payload` (the disk is behind the store), or
-    /// the file's create or a write fails (counted as a fill error), the
-    /// upload admits no bytes.
+    /// backlog has no room for `payload` (the disk is behind the store), a
+    /// chunk does not fit in the cache's capacity, or the file's create or a
+    /// write fails (counted as a fill error), the upload admits no bytes and
+    /// its staging file is removed.
     pub(crate) fn start_write(self: &Arc<Self>, offset: u64, payload: PutPayload) {
         if self.is_abandoned() {
             return;
         }
         let Some(backlog) = self.core.reserve_backlog(payload.content_length() as u64) else {
-            self.abandoned.store(true, Ordering::Release);
+            self.abandon();
             return;
         };
         self.writing.fetch_add(1, Ordering::AcqRel);
@@ -2898,7 +2938,7 @@ impl Staging {
             let written = staging.write_chunks(offset, payload).await;
             drop(backlog);
             if !written {
-                staging.abandoned.store(true, Ordering::Release);
+                staging.abandon();
             }
             if staging.writing.fetch_sub(1, Ordering::AcqRel) == 1 {
                 staging.written.notify_waiters();
@@ -2909,6 +2949,35 @@ impl Staging {
     /// True once the upload's caching was given up.
     pub(crate) fn is_abandoned(&self) -> bool {
         self.abandoned.load(Ordering::Acquire)
+    }
+
+    /// Gives up write-through for the upload, then removes its staging file
+    /// after every write already using it has stopped.
+    fn abandon(self: &Arc<Self>) {
+        self.abandoned.store(true, Ordering::Release);
+        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let staging = Arc::clone(self);
+        drop(self.core.runtime.spawn(async move {
+            let _finished = staging.finished().await;
+            let path = staging.path.clone();
+            let file = staging.file.get().map(Arc::clone);
+            let core = Arc::clone(&staging.core);
+            let reserved = staging.reserved.swap(0, Ordering::AcqRel);
+            drop(
+                tokio::task::spawn_blocking(move || {
+                    // The upload keeps the file open until it ends; truncating
+                    // frees its blocks now, as the released capacity assumes.
+                    if let Some(file) = file {
+                        let _ = file.set_len(0);
+                    }
+                    let _ = std::fs::remove_file(path);
+                    core.release_staging(reserved);
+                })
+                .await,
+            );
+        }));
     }
 
     /// The staging file, created by the first caller; `None` (counted as a
@@ -2954,6 +3023,12 @@ impl Staging {
                 return false;
             }
             let len = chunk.iter().map(Bytes::len).sum::<usize>() as u64;
+            // Staged bytes share the cache's capacity with its entries; an
+            // upload that does not fit is not cached.
+            if !self.core.reserve_staging(len).await {
+                return false;
+            }
+            self.reserved.fetch_add(len, Ordering::AcqRel);
             let blocks = u32::try_from(len.div_ceil(b).max(1)).unwrap_or(chunk_blocks);
             let Ok(permit) = Arc::clone(&self.core.stage_permits)
                 .acquire_many_owned(blocks.min(chunk_blocks))
@@ -3089,7 +3164,9 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
+        let reserved = self.reserved.swap(0, Ordering::AcqRel);
         if !self.file.initialized() {
+            self.core.release_staging(reserved);
             return;
         }
         let path = std::mem::take(&mut self.path);
@@ -3100,6 +3177,7 @@ impl Drop for Staging {
         let core = Arc::clone(&self.core);
         drop(self.core.runtime.spawn_blocking(move || {
             let _ = std::fs::remove_file(path);
+            core.release_staging(reserved);
             drop(core);
         }));
     }
