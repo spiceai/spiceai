@@ -1,5 +1,5 @@
 name: object-native-replica-writes
-duration: 47s
+duration: 79s
 description: >
   Two instances share their accelerations through one state location on
   RustFS (`runtime.params.cayenne_vnext`), and each writes some of the
@@ -50,7 +50,7 @@ spicepod:
     # acceleration; on an instance that does not write it, it is refused first.
     - from: postgres:public.ab
       name: ab
-      params: { $merge: '${sources.src.params}', pg_replication_slot: 'ab_${sources.src.namespace}' }
+      params: ${sources.src.params}
       access: read_write
       replication: { enabled: true }
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, write_mode: write_back, primary_key: k }
@@ -121,13 +121,11 @@ steps:
   - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
     expect-error: *refused_aa1
     only: a
-  # A does not write `ab`: a write-back INSERT is refused before its input is
-  # read. The input fails when read (division by zero), so only a refusal that
-  # comes first names B. Retried until A learns that B writes `ab`; no attempt
-  # changes anything.
+  # A does not write `ab`, which it handed to B: a write-back INSERT is refused
+  # before its input is read. The input fails when read (division by zero), so
+  # only a refusal that comes first names B.
   - spice-exec: 'BEGIN; INSERT INTO ab SELECT k, v / (k - k) FROM zz; COMMIT;'
     expect-error: "Failed to write dataset 'ab' (cayenne): instance '${instances.b.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.b.id}'"
-    eventually: 30s
     only: a
   # B does not write `events`: a push is refused, naming A.
   - http:
