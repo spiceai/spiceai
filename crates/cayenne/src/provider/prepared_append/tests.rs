@@ -163,7 +163,7 @@ async fn a_write_of_several_appends_stores_their_rows_in_the_writes_order() {
         let mut rng = Lcg(seed);
         let appends: Vec<Vec<RecordBatch>> = (0..2 + rng.below(5))
             .map(|_| {
-                (0..1 + rng.below(3))
+                (0..=rng.below(3))
                     .map(|_| {
                         let rows = 1_500 + usize::try_from(rng.below(6_000)).expect("rows");
                         random_batch(&mut rng, rows)
