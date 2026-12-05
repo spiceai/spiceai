@@ -375,6 +375,11 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
     let path = with_query(&instance.sql(&step.path)?, &query);
+    let json = step
+        .json
+        .iter()
+        .map(|a| a.substituted(&|text: &str| instance.sql(text)))
+        .collect::<Result<Vec<_>>>()?;
     let body_contains = step
         .body_contains
         .as_deref()
@@ -442,7 +447,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                     ));
                 }
             }
-            problems.extend(crate::json_assert::check_all(&step.json, &text));
+            problems.extend(crate::json_assert::check_all(&json, &text));
             ensure!(problems.is_empty(), "{}", problems.join("; "));
             let shown: Vec<String> = step
                 .expect_headers

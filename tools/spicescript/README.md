@@ -900,6 +900,11 @@ that matches nothing fails instead of passing vacuously. `count: N`, `'>=N'` or
 `count: '>=1'` is "some row", `count: 0` is "no row". Like the other
 expectations, `json` retries under `eventually` and `consistently`.
 
+Strings in `equals` expand `${…}` placeholders, as a path or body does:
+`{ pointer: /0/writer, equals: '${instances.b.id}' }`. When any assertion
+fails, the failure ends with the whole body, pretty-printed and cut at 16,000
+characters, so it shows everything the assertions saw.
+
 ### Structural plan checks
 
 A `query` or `corpus` step can require every source to read Cayenne or the

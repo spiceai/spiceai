@@ -97,12 +97,24 @@ steps:
     expect: { rows: [['2'], ['2']] }
     eventually: 240s
     only: a
-  # B writes `aa1` once it takes up the handed-over lease at its next renewal;
-  # until then each instance names the other.
+  # Balancing hands B the units whose labels sort first, `aa1` then `ab`, and
+  # B writes each once it takes up the handed-over lease at its next renewal.
+  # Every later step relies on this layout, so both instances must report it
+  # (datasets list in Spicepod order); a failure prints the whole response.
   - http: { path: '/v1/datasets?status=true' }
-    expect: { status: 200, body-contains: '"writer":"${instances.b.id}"' }
+    expect:
+      status: 200
+      json:
+        - { pointer: '', length: 4 }
+        - { pointer: /0/name, equals: aa1 }
+        - { pointer: /0/writer, equals: '${instances.b.id}' }
+        - { pointer: /1/name, equals: ab }
+        - { pointer: /1/writer, equals: '${instances.b.id}' }
+        - { pointer: /2/name, equals: events }
+        - { pointer: /2/writer, equals: '${instances.a.id}' }
+        - { pointer: /3/name, equals: zz }
+        - { pointer: /3/writer, equals: '${instances.a.id}' }
     eventually: 30s
-    only: b
   - query: SELECT count(*) AS n, sum(v) AS s FROM aa1
     oracle-sql: SELECT count(*) AS n, sum(v) AS s FROM aa1_model
     eventually: 60s
