@@ -1086,8 +1086,9 @@ pub(crate) struct Served {
 /// Blocks by their position in a read.
 type Positioned = Vec<(usize, Bytes)>;
 
-/// Blocks a read fetched, and the object's metadata as the GET reported it.
-type Fetched = (Positioned, Option<Arc<StoredMeta>>);
+/// Blocks a read fetched, and the object's metadata as each of its GETs
+/// reported it, in order.
+type Fetched = (Positioned, Vec<Arc<StoredMeta>>);
 
 /// One object a read is for.
 pub(crate) struct ReadCtx<'a> {
@@ -1139,6 +1140,27 @@ fn runs<T>(
         }
     }
     out
+}
+
+/// The blocks of each GET, in order, and each GET's metadata.
+fn by_get(gets: Vec<(Positioned, Arc<StoredMeta>)>) -> Fetched {
+    let mut blocks = Vec::new();
+    let mut metas = Vec::with_capacity(gets.len());
+    for (got, meta) in gets {
+        blocks.extend(got);
+        metas.push(meta);
+    }
+    (blocks, metas)
+}
+
+/// Narrows `version` to what `meta` reports; [`ReadError::Changed`] when it
+/// names another version.
+fn narrow(version: &mut Pin, meta: &StoredMeta) -> Result<(), ReadError> {
+    if version.narrow(meta) {
+        Ok(())
+    } else {
+        Err(ReadError::Changed)
+    }
 }
 
 /// Returns the first `Some` that `ready` gives, asking again each time
@@ -1767,7 +1789,7 @@ impl NodeCache {
         self.count_bypass();
         let (bytes, meta) = get_pinned(ctx.inner, ctx.path, ctx.size, range, ctx.pin).await?;
         let mut version = ctx.pin.clone();
-        version.narrow(&meta);
+        narrow(&mut version, &meta)?;
         Ok(Served {
             parts: vec![bytes],
             fetched_meta: Some(Arc::new(meta)),
@@ -1840,14 +1862,16 @@ impl NodeCache {
             self.fill(ctx, &keys, to_fetch, ticket),
             self.core.await_shared(waiting)
         );
-        let (fetched, mut fetched_meta) = fetched?;
+        let (fetched, metas) = fetched?;
         // Every block the read returns is of the version it is pinned to, or,
-        // unpinned, of the version its first GET reported: blocks fetched by
-        // this read or another, and (checked below) resident ones.
+        // unpinned, of the version its first source reported. Each source
+        // narrows `version` the same way: this read's GETs, blocks another
+        // read fetched, direct GETs and the resident blocks.
         let mut version = ctx.pin.clone();
-        if fetched_meta.as_ref().is_some_and(|m| !version.narrow(m)) {
-            return Err(ReadError::Changed);
+        for meta in &metas {
+            narrow(&mut version, meta)?;
         }
+        let mut fetched_meta = metas.into_iter().next();
         for (j, bytes) in fetched {
             blocks[j] = Some(part(j, &bytes));
         }
@@ -1855,9 +1879,7 @@ impl NodeCache {
         for (j, got) in shared {
             match got {
                 Shared::Bytes(bytes, meta) => {
-                    if !version.narrow(&meta) {
-                        return Err(ReadError::Changed);
-                    }
+                    narrow(&mut version, &meta)?;
                     hit += 1;
                     blocks[j] = Some(part(j, &bytes));
                 }
@@ -1873,24 +1895,23 @@ impl NodeCache {
         unresolved.extend(timed_out);
         add(&self.core.counters.hits, hit);
         if !unresolved.is_empty() {
-            let (direct, meta) = self.fetch_direct(ctx, first, &unresolved).await?;
-            if meta.as_ref().is_some_and(|m| !version.narrow(m)) {
-                return Err(ReadError::Changed);
+            let (direct, metas) = self.fetch_direct(ctx, first, &unresolved).await?;
+            for meta in &metas {
+                narrow(&mut version, meta)?;
             }
             for (j, bytes) in direct {
                 blocks[j] = Some(part(j, &bytes));
             }
-            fetched_meta = fetched_meta.or(meta);
+            fetched_meta = fetched_meta.or_else(|| metas.into_iter().next());
         }
         // The object's resident blocks are all of the version their stored
-        // metadata names (entry writes of another version are dropped): one
-        // that is not this read's version means the object changed.
+        // metadata names (the block store refuses another version): one that
+        // is not this read's version means the object changed.
         if !version.is_empty()
             && let Some(info) = self.resident_info(&ctx.ns.name, ctx.path)
             && info.size == ctx.size
-            && !version.narrow(&info.meta)
         {
-            return Err(ReadError::Changed);
+            narrow(&mut version, &info.meta)?;
         }
 
         let parts = blocks
@@ -1964,7 +1985,7 @@ impl NodeCache {
         ticket: &Arc<Ticket>,
     ) -> Result<Fetched, ReadError> {
         if lead.is_empty() {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), Vec::new()));
         }
         // `lead` is in position order, so runs of adjacent positions are
         // runs of adjacent blocks.
@@ -2002,14 +2023,7 @@ impl NodeCache {
             .buffered(self.core.tuning.gets_in_flight)
             .try_collect()
             .await?;
-        // Each run is its own GET: runs that report different versions mean
-        // the object changed between them.
-        let mut version = Pin::default();
-        if filled.iter().any(|(_, m)| !version.narrow(m)) {
-            return Err(ReadError::Changed);
-        }
-        let meta = filled.first().map(|(_, m)| Arc::clone(m));
-        Ok((filled.into_iter().flat_map(|(b, _)| b).collect(), meta))
+        Ok(by_get(filled))
     }
 
     /// Reads blocks from the store without the cache: blocks whose shared
@@ -2021,33 +2035,24 @@ impl NodeCache {
         positions: &[usize],
     ) -> Result<Fetched, ReadError> {
         let b = self.core.tuning.block_bytes;
-        let fetched: Vec<(Positioned, Option<StoredMeta>)> = stream::iter(runs(
+        let fetched: Vec<(Positioned, Arc<StoredMeta>)> = stream::iter(runs(
             positions.iter().copied(),
             self.max_blocks_per_get(),
             |a, b| a + 1 == *b,
         ))
         .map(|run| async move {
             let (Some(&lo), Some(&hi)) = (run.first(), run.last()) else {
-                return Ok((Vec::new(), None));
+                return Ok((Vec::new(), Arc::new(StoredMeta::NONE)));
             };
             let blocks = first + lo as u64..first + hi as u64 + 1;
             let (bytes, meta) =
                 fetch_blocks(ctx.inner, ctx.path, ctx.size, b, blocks, ctx.pin).await?;
-            Ok::<_, ReadError>((run.into_iter().zip(bytes).collect(), Some(meta)))
+            Ok::<_, ReadError>((run.into_iter().zip(bytes).collect(), Arc::new(meta)))
         })
         .buffered(self.core.tuning.gets_in_flight)
         .try_collect()
         .await?;
-        let mut version = Pin::default();
-        if fetched
-            .iter()
-            .flat_map(|(_, m)| m)
-            .any(|m| !version.narrow(m))
-        {
-            return Err(ReadError::Changed);
-        }
-        let meta = fetched.iter().find_map(|(_, m)| m.clone()).map(Arc::new);
-        Ok((fetched.into_iter().flat_map(|(b, _)| b).collect(), meta))
+        Ok(by_get(fetched))
     }
 }
 

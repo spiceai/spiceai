@@ -491,26 +491,16 @@ impl CachedObjectStore {
             self.cache.chunk_bytes(),
             self.cache.block_bytes(),
         );
-        let object = self.cache.object_key(&self.ns, location, size);
+        let mut read = self.pinned(location, size, pin, stamp);
         let Served {
             parts,
             fetched_meta,
             ..
-        } = match self
-            .cache
-            .read(
-                &self.ctx(location, size, &object, &pin),
-                range.start..first,
-                &stamp,
-            )
-            .await
-        {
+        } = match read.read_cached(range.start..first).await {
             Ok(served) => served,
             Err(ReadError::Store(e)) => return Err(e),
-            Err(ReadError::Changed) => {
-                self.forget_object(location).await;
-                return self.pass(location, options).await;
-            }
+            // The read forgot the object.
+            Err(ReadError::Changed) => return self.pass(location, options).await,
         };
         let meta = if let Some(meta) = known.meta {
             meta
@@ -527,25 +517,18 @@ impl CachedObjectStore {
             }
         };
         // Nothing has been handed out yet: any sign of another version sends
-        // the whole read to the store.
-        if meta.size != size {
+        // the whole read to the store. The rest of the read is pinned to the
+        // metadata returned with it.
+        read.pin = Pin::of(&meta);
+        if meta.size != size || !read.agree(&read.pin) {
             self.forget_object(location).await;
             return self.pass(location, options).await;
         }
-        if !self.cache.is_current(&stamp) {
+        if !self.cache.is_current(&read.stamp) {
             return self.pass(location, options).await;
         }
         let rest = Remaining {
-            read: Arc::new(StreamedRead {
-                cache: Arc::clone(&self.cache),
-                ns: Arc::clone(&self.ns),
-                inner: Arc::clone(&self.inner),
-                path: location.clone(),
-                size,
-                object,
-                pin: Pin::of(&meta),
-                stamp,
-            }),
+            read: Arc::new(read),
             next: first,
             end: range.end,
         };
@@ -576,32 +559,25 @@ impl CachedObjectStore {
         if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
             return self.pass_ranges(location, ranges).await;
         }
-        let object = self.cache.object_key(&self.ns, location, size);
-        let ctx = self.ctx(location, size, &object, &pin);
-        let read: Result<Vec<Served>, ReadError> = stream::iter(ranges.iter().cloned())
-            .map(|r| self.cache.read(&ctx, r, &stamp))
+        let read = self.pinned(location, size, pin, stamp);
+        // Ranges fetched by separate GETs agree on one version, or the read
+        // forgets the object.
+        let served: Result<Vec<Served>, ReadError> = stream::iter(ranges.iter().cloned())
+            .map(|r| read.read_cached(r))
             .buffered(RANGES_IN_FLIGHT)
             .try_collect()
             .await;
-        let served = match read {
+        let served = match served {
             Ok(served) => served,
             Err(ReadError::Store(e)) => return Err(e),
-            Err(ReadError::Changed) => {
-                self.forget_object(location).await;
-                return self.pass_ranges(location, ranges).await;
-            }
+            Err(ReadError::Changed) => return self.pass_ranges(location, ranges).await,
         };
-        // Ranges fetched by separate GETs agree on one version.
-        if !one_version(&served, &pin) {
-            self.forget_object(location).await;
-            return self.pass_ranges(location, ranges).await;
-        }
         // No change of the path started meanwhile.
-        if !self.cache.is_current(&stamp) {
+        if !self.cache.is_current(&read.stamp) {
             return self.pass_ranges(location, ranges).await;
         }
         // Later reads are pinned to the version this one fetched.
-        if pin == Pin::default()
+        if read.pin == Pin::default()
             && let Some(meta) = served
                 .iter()
                 .find_map(|s| s.fetched_meta.as_ref())
@@ -625,20 +601,18 @@ impl CachedObjectStore {
         self.inner.get_ranges(location, ranges).await
     }
 
-    fn ctx<'a>(
-        &'a self,
-        location: &'a Path,
-        size: u64,
-        object: &'a ObjectKey,
-        pin: &'a Pin,
-    ) -> ReadCtx<'a> {
-        ReadCtx {
-            ns: &self.ns,
-            path: location,
+    /// A read of `location`, of `size` bytes, pinned to `pin`, under `stamp`.
+    fn pinned(&self, location: &Path, size: u64, pin: Pin, stamp: ReadStamp) -> PinnedRead {
+        PinnedRead {
+            cache: Arc::clone(&self.cache),
+            ns: Arc::clone(&self.ns),
+            inner: Arc::clone(&self.inner),
+            path: location.clone(),
             size,
-            object,
-            inner: &self.inner,
+            object: self.cache.object_key(&self.ns, location, size),
+            agreed: Mutex::new(pin.clone()),
             pin,
+            stamp,
         }
     }
 
@@ -713,13 +687,6 @@ fn window_end(start: u64, end: u64, window: u64, block: u64) -> u64 {
     }
 }
 
-/// True when the reads' blocks are all of the version (e-tag and version)
-/// `pin` names, or, unpinned, of one version.
-fn one_version(served: &[Served], pin: &Pin) -> bool {
-    let mut version = pin.clone();
-    served.iter().all(|s| version.narrow_pin(&s.version))
-}
-
 /// The chunks of a streamed read after its first. Up to `gets_in_flight`
 /// chunks of one GET each are read ahead of the caller, and each is handed
 /// out, in order, as soon as it and the chunks before it landed, under the
@@ -727,45 +694,77 @@ fn one_version(served: &[Served], pin: &Pin) -> bool {
 /// caller that stops polling holds no block claim; dropping the stream
 /// aborts the chunks not yet handed out.
 struct Remaining {
-    read: Arc<StreamedRead>,
+    read: Arc<PinnedRead>,
     next: u64,
     end: u64,
 }
 
-/// What every chunk of a streamed read shares.
-struct StreamedRead {
+/// One read of an object under one stamp: a `get_opts` (its first chunk and
+/// its stream) or a `get_ranges`. Every range it reads is pinned to `pin`
+/// and must be of the version the ranges read before it are of; a range of
+/// another version means the object changed, and the read forgets it.
+struct PinnedRead {
     cache: Arc<NodeCache>,
     ns: Arc<Namespace>,
     inner: Arc<dyn ObjectStore>,
     path: Path,
     size: u64,
     object: ObjectKey,
+    /// The version each GET asks for.
     pin: Pin,
+    /// The version of every range read so far, as far as it is known.
+    agreed: Mutex<Pin>,
     stamp: ReadStamp,
 }
 
-impl StreamedRead {
-    /// Reads `range` through the cache while the stamp is current; once the
-    /// cache dropped the object's blocks or turned off, from the store, pinned
-    /// to the version the read started on.
-    async fn read_chunk(&self, range: Range<u64>) -> Result<Served, ReadError> {
-        let ctx = ReadCtx {
+impl PinnedRead {
+    fn ctx(&self) -> ReadCtx<'_> {
+        ReadCtx {
             ns: &self.ns,
             path: &self.path,
             size: self.size,
             object: &self.object,
             inner: &self.inner,
             pin: &self.pin,
-        };
-        let read = if self.cache.is_current(&self.stamp) {
-            self.cache.read(&ctx, range, &self.stamp).await
-        } else {
-            self.cache.read_uncached(&ctx, range).await
-        };
+        }
+    }
+
+    /// Reads `range` through the cache.
+    async fn read_cached(&self, range: Range<u64>) -> Result<Served, ReadError> {
+        let read = self.cache.read(&self.ctx(), range, &self.stamp).await;
+        self.settle(read).await
+    }
+
+    /// Reads `range` through the cache while the stamp is current; once the
+    /// cache dropped the object's blocks or turned off, from the store.
+    async fn read(&self, range: Range<u64>) -> Result<Served, ReadError> {
+        if self.cache.is_current(&self.stamp) {
+            return self.read_cached(range).await;
+        }
+        let read = self.cache.read_uncached(&self.ctx(), range).await;
+        self.settle(read).await
+    }
+
+    /// `read`, unless it is of another version than the ranges read before
+    /// it; the object is forgotten when the read shows it changed.
+    async fn settle(&self, read: Result<Served, ReadError>) -> Result<Served, ReadError> {
+        let read = read.and_then(|served| {
+            if self.agree(&served.version) {
+                Ok(served)
+            } else {
+                Err(ReadError::Changed)
+            }
+        });
         if matches!(read, Err(ReadError::Changed)) {
             self.cache.forget(&self.ns, &self.path).await;
         }
         read
+    }
+
+    /// Narrows the version every range read so far is of to `version`:
+    /// false when it names another one.
+    fn agree(&self, version: &Pin) -> bool {
+        self.agreed.lock().narrow_pin(version)
     }
 }
 
@@ -807,7 +806,7 @@ impl Remaining {
         chunks
             .map(move |range| {
                 let read = Arc::clone(&read);
-                ChunkTask(tokio::spawn(async move { read.read_chunk(range).await }))
+                ChunkTask(tokio::spawn(async move { read.read(range).await }))
             })
             .buffered(ahead)
             // Bytes were handed out already: the stream ends at the first error.
