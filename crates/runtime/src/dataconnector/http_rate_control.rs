@@ -60,19 +60,23 @@ mod tests {
     use std::time::Duration;
     use url::Url;
 
-    use crate::dataconnector::DataConnectorError;
+    use crate::dataconnector::{DataConnectorError, DataConnectorResult};
     #[cfg(feature = "rate-control")]
     use futures::{StreamExt, TryStreamExt};
     #[cfg(feature = "rate-control")]
     use object_store::ObjectStore;
 
     async fn test_dataset() -> Dataset {
+        named_test_dataset("rate_control_registry_test").await
+    }
+
+    async fn named_test_dataset(name: &str) -> Dataset {
         let app = Arc::new(app::AppBuilder::new("rate_control_registry_test".to_string()).build());
         let runtime = Arc::new(crate::Runtime::builder().build().await);
 
         DatasetBuilder::try_new(
             "https://rate-control-registry.example.com/data".to_string(),
-            "rate_control_registry_test",
+            name,
         )
         .expect("test dataset builder should be valid")
         .with_app(app)
@@ -212,75 +216,210 @@ mod tests {
         let registry = Arc::new(HttpRateControlRegistry::default());
         let url = Url::parse("https://rate-control-registry.example.com/data")
             .expect("test URL should parse");
-        let dataset = test_dataset().await;
+        let first = named_test_dataset("first").await;
+        let second = named_test_dataset("second").await;
 
-        let reservation = Arc::clone(&registry)
-            .reserve_shared_rate_controller_for_component(
-                &url,
-                &test_config(2),
-                dataset.app.name.as_str(),
-                &ConnectorComponent::from(&dataset),
-                "https",
-            )
+        reserve(&registry, &url, 2, &first)
             .await
-            .expect("initial reservation should succeed");
-        reservation.rollback().await;
+            .expect("initial reservation should succeed")
+            .rollback()
+            .await;
 
-        let reservation = Arc::clone(&registry)
-            .reserve_shared_rate_controller_for_component(
-                &url,
-                &test_config(3),
-                dataset.app.name.as_str(),
-                &ConnectorComponent::from(&dataset),
-                "https",
-            )
+        let reservation = reserve(&registry, &url, 3, &second)
             .await
             .expect("rolled back reservation should not leave stale config");
-        let shared = reservation.commit().await;
 
-        assert_eq!(shared.config.max_concurrent_requests, Some(3));
+        assert_eq!(reservation.shared().config.max_concurrent_requests, Some(3));
+    }
+
+    async fn reserve(
+        registry: &Arc<HttpRateControlRegistry>,
+        url: &Url,
+        max_concurrent_requests: usize,
+        dataset: &Dataset,
+    ) -> DataConnectorResult<SharedRateControllerReservation> {
+        Arc::clone(registry)
+            .reserve_shared_rate_controller_for_component(
+                url,
+                &test_config(max_concurrent_requests),
+                dataset.app.name.as_str(),
+                &ConnectorComponent::from(dataset),
+                "https",
+            )
+            .await
+    }
+
+    /// Registers `dataset` as a component that loaded.
+    async fn load(
+        registry: &Arc<HttpRateControlRegistry>,
+        url: &Url,
+        max_concurrent_requests: usize,
+        dataset: &Dataset,
+    ) -> SharedRateController {
+        reserve(registry, url, max_concurrent_requests, dataset)
+            .await
+            .expect("the reservation should succeed")
+            .commit()
+            .await
+            .expect("the reservation should commit")
+    }
+
+    fn conflict_message(error: DataConnectorError) -> String {
+        match error {
+            DataConnectorError::InvalidConfigurationNoSource { message, .. } => message,
+            other => panic!("expected rate-control conflict, got: {other}"),
+        }
     }
 
     #[tokio::test]
-    async fn committed_controller_reservation_rejects_new_config() {
+    async fn another_components_registration_keeps_the_origin_config() {
         let registry = Arc::new(HttpRateControlRegistry::default());
         let url = Url::parse("https://rate-control-registry-conflict.example.com/data")
             .expect("test URL should parse");
+        let first = named_test_dataset("first").await;
+        let second = named_test_dataset("second").await;
+
+        load(&registry, &url, 2, &first).await;
+        let error = reserve(&registry, &url, 3, &second)
+            .await
+            .expect_err("another component's settings keep the origin config");
+
+        let message = conflict_message(error);
+        assert!(
+            message.contains(
+                "differs from those already targeting it: `max_concurrent_requests` is 3 here and 2 there."
+            ),
+            "expected conflict message, got: {message}"
+        );
+    }
+
+    /// A reload builds the component again with its new settings: the
+    /// registration it kept from before must not refuse them.
+    #[tokio::test]
+    async fn a_component_reloaded_with_new_settings_replaces_its_own() {
+        let registry = Arc::new(HttpRateControlRegistry::default());
+        let url = Url::parse("https://rate-control-registry-reload.example.com/data")
+            .expect("test URL should parse");
+        let dataset = test_dataset().await;
+        let other = named_test_dataset("other").await;
+
+        load(&registry, &url, 2, &dataset).await;
+        let reloaded = load(&registry, &url, 3, &dataset).await;
+        assert_eq!(reloaded.config.max_concurrent_requests, Some(3));
+
+        let error = reserve(&registry, &url, 2, &other)
+            .await
+            .expect_err("the reloaded settings are the origin's");
+        let message = conflict_message(error);
+        assert!(
+            message.contains("`max_concurrent_requests` is 2 here and 3 there."),
+            "expected conflict message, got: {message}"
+        );
+    }
+
+    /// A reload that fails to build rolls its reservation back, and the dataset
+    /// keeps serving with its earlier settings, so the origin keeps them too.
+    #[tokio::test]
+    async fn a_rolled_back_reload_keeps_the_earlier_settings() {
+        let registry = Arc::new(HttpRateControlRegistry::default());
+        let url = Url::parse("https://rate-control-registry-rollback.example.com/data")
+            .expect("test URL should parse");
+        let dataset = test_dataset().await;
+        let other = named_test_dataset("other").await;
+
+        load(&registry, &url, 2, &dataset).await;
+        reserve(&registry, &url, 3, &dataset)
+            .await
+            .expect("the component's own registration does not conflict")
+            .rollback()
+            .await;
+
+        let error = reserve(&registry, &url, 3, &other)
+            .await
+            .expect_err("the rolled back reload left the earlier settings");
+        let message = conflict_message(error);
+        assert!(
+            message.contains("`max_concurrent_requests` is 3 here and 2 there."),
+            "expected conflict message, got: {message}"
+        );
+    }
+
+    /// Until a reload commits, its component keeps the origin's settings, and
+    /// another component may join them; the reload then cannot replace them.
+    #[tokio::test]
+    async fn a_reload_does_not_replace_settings_another_component_joined() {
+        let registry = Arc::new(HttpRateControlRegistry::default());
+        let url = Url::parse("https://rate-control-registry-pending.example.com/data")
+            .expect("test URL should parse");
+        let dataset = test_dataset().await;
+        let other = named_test_dataset("other").await;
+
+        load(&registry, &url, 2, &dataset).await;
+        let reload = reserve(&registry, &url, 3, &dataset)
+            .await
+            .expect("the component's own registration does not conflict");
+        load(&registry, &url, 2, &other).await;
+
+        let error = reload
+            .commit()
+            .await
+            .expect_err("another component holds the earlier settings");
+        let message = conflict_message(error);
+        assert!(
+            message.contains("`max_concurrent_requests` is 3 here and 2 there."),
+            "expected conflict message, got: {message}"
+        );
+    }
+
+    /// Of two overlapping reloads with the same settings, the second commit finds
+    /// them registered, by the first and by another component, and succeeds
+    /// instead of failing the reload.
+    #[tokio::test]
+    async fn a_reload_commits_when_its_settings_are_already_registered() {
+        let registry = Arc::new(HttpRateControlRegistry::default());
+        let url = Url::parse("https://rate-control-registry-overlap.example.com/data")
+            .expect("test URL should parse");
+        let dataset = test_dataset().await;
+        let other = named_test_dataset("other").await;
+
+        load(&registry, &url, 2, &dataset).await;
+        let first = reserve(&registry, &url, 3, &dataset)
+            .await
+            .expect("the component's own registration does not conflict");
+        load(&registry, &url, 3, &dataset).await;
+        load(&registry, &url, 3, &other).await;
+
+        let committed = first
+            .commit()
+            .await
+            .expect("the same settings are already the origin's");
+        assert_eq!(committed.config.max_concurrent_requests, Some(3));
+    }
+
+    /// With cluster rate control, the leases this instance holds belong to the
+    /// controller that leased them, so a component keeps its settings until a
+    /// restart.
+    #[cfg(feature = "rate-control")]
+    #[tokio::test]
+    async fn cluster_rate_control_keeps_a_components_settings_until_restart() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let registry = Arc::new(HttpRateControlRegistry::with_persisted_governor_state(
+            store,
+            "",
+            Duration::from_secs(30),
+        ));
+        let url = Url::parse("https://rate-control-registry-cluster.example.com/data")
+            .expect("test URL should parse");
         let dataset = test_dataset().await;
 
-        let reservation = Arc::clone(&registry)
-            .reserve_shared_rate_controller_for_component(
-                &url,
-                &test_config(2),
-                dataset.app.name.as_str(),
-                &ConnectorComponent::from(&dataset),
-                "https",
-            )
+        load(&registry, &url, 2, &dataset).await;
+        let error = reserve(&registry, &url, 3, &dataset)
             .await
-            .expect("initial reservation should succeed");
-        reservation.commit().await;
-
-        let error = Arc::clone(&registry)
-            .reserve_shared_rate_controller_for_component(
-                &url,
-                &test_config(3),
-                dataset.app.name.as_str(),
-                &ConnectorComponent::from(&dataset),
-                "https",
-            )
-            .await
-            .expect_err("committed reservation should keep the origin config");
-
-        match error {
-            DataConnectorError::InvalidConfigurationNoSource { message, .. } => {
-                assert!(
-                    message.contains(
-                        "differs from those already targeting it: `max_concurrent_requests` is 3 here and 2 there."
-                    ),
-                    "expected conflict message, got: {message}"
-                );
-            }
-            other => panic!("expected rate-control conflict, got: {other}"),
-        }
+            .expect_err("cluster rate control keeps the component's settings");
+        let message = conflict_message(error);
+        assert!(
+            message.contains("`max_concurrent_requests` is 3 here and 2 there."),
+            "expected conflict message, got: {message}"
+        );
     }
 }
