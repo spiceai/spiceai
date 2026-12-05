@@ -195,7 +195,7 @@ pub(crate) fn encode_header(key: &[u8], meta: &[u8], data: &[u8]) -> Result<Vec<
 /// positional write covering whole pages.
 pub(crate) fn encode_entry(key: &[u8], meta: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let mut entry = encode_header(key, meta, data)?;
-    let total = usize::try_from(entry_len(data.len() as u64)).unwrap_or(usize::MAX);
+    let total = crate::util::to_usize(entry_len(data.len() as u64));
     entry.reserve_exact(total - HEADER_LEN);
     entry.extend_from_slice(data);
     entry.resize(total, 0);

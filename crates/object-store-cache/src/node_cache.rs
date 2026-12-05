@@ -135,6 +135,7 @@ use crate::error::{InvalidConfigSnafu, IoSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
 use crate::lru::Lru;
 use crate::store::{Cacheable, CachedObjectStore, MAX_SIZES, Sizes};
+use crate::util::{not_found_ok, sync_dir, to_usize};
 use crate::volume::{Reserve, Statvfs, VolumeSpace, Watermarks, watermarks};
 
 /// Size of the blocks objects are cached in.
@@ -1064,10 +1065,6 @@ fn object_key(ns: &Namespace, path: &Path, size: u64, block_bytes: u64) -> Objec
         object_size: size,
         block_size: block_bytes,
     }
-}
-
-fn to_usize(n: u64) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 /// Byte range of block `index` (a block of the object, so `index *
@@ -3033,7 +3030,7 @@ fn staging_error(action: &str, path: &std::path::Path, e: &dyn std::fmt::Display
 
 #[cfg(unix)]
 fn create_staging(dir: &std::path::Path, path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use crate::block_store::slab::{owner_dir, owner_open};
+    use crate::util::{owner_dir, owner_open};
     owner_dir(dir)?;
     owner_open(
         std::fs::OpenOptions::new()
@@ -3094,16 +3091,6 @@ fn write_discard_marker(dir: &std::path::Path, reason: &str) -> std::io::Result<
     sync_dir(dir)
 }
 
-#[cfg(unix)]
-fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
 /// With the discard marker in `dir`, removes every entry and staged part,
 /// then the marker, so the cache opens empty; a crash part-way repeats it.
 fn discard_if_marked(dir: &std::path::Path) -> Result<()> {
@@ -3120,15 +3107,10 @@ fn discard_if_marked(dir: &std::path::Path) -> Result<()> {
     }
     for sub in [crate::block_store::slab::SLAB_DIR, STAGING_DIR] {
         let path = dir.join(sub);
-        match std::fs::remove_dir_all(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).context(IoSnafu {
-                    action: "discard the entries in",
-                    path,
-                });
-            }
-            _ => {}
-        }
+        not_found_ok(std::fs::remove_dir_all(&path)).context(IoSnafu {
+            action: "discard the entries in",
+            path,
+        })?;
     }
     sync_dir(dir).context(IoSnafu {
         action: "sync",
@@ -3146,13 +3128,10 @@ fn discard_if_marked(dir: &std::path::Path) -> Result<()> {
 
 /// Removes the staging directory and every part in it.
 fn clear_staging(dir: &std::path::Path) -> Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context(IoSnafu {
-            action: "remove the staged uploads in",
-            path: dir.to_path_buf(),
-        }),
-        _ => Ok(()),
-    }
+    not_found_ok(std::fs::remove_dir_all(dir)).context(IoSnafu {
+        action: "remove the staged uploads in",
+        path: dir.to_path_buf(),
+    })
 }
 
 impl AdmitUpload {

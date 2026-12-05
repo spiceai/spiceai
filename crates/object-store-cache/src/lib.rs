@@ -44,6 +44,7 @@ mod frequency;
 mod lru;
 mod node_cache;
 mod store;
+mod util;
 mod volume;
 
 pub use error::{Error, Result};

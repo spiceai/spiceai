@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use snafu::ResultExt;
 
 use crate::Result;
-use crate::block_store::slab::{owner_dir, owner_open};
+use crate::util::{owner_dir, owner_open};
 use crate::error::{IoSnafu, LockedSnafu};
 
 #[derive(Debug)]

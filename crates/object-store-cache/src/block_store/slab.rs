@@ -74,7 +74,7 @@ limitations under the License.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::ops::Range;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,6 +92,7 @@ use super::{
 };
 use crate::Result;
 use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu};
+use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
 /// Default slab size.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
@@ -391,15 +392,19 @@ fn append_tombstones(root: &Path, id: u32, offsets: &[u64]) -> std::io::Result<(
     f.write_all(&buf)?;
     f.sync_data()?;
     if created {
-        File::open(root)?.sync_all()?;
+        sync_dir(root)?;
     }
-    if !dat_path(root, id).exists() {
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+    remove_if_slab_gone(root, id, &path)
+}
+
+/// Removes `path`, a file of slab `id` just written, when the slab's `.dat`
+/// is gone: a reclaim removes the `.dat` first, so checking for it after the
+/// write leaves no file without its slab, whichever ran first.
+fn remove_if_slab_gone(root: &Path, id: u32, path: &Path) -> std::io::Result<()> {
+    if dat_path(root, id).exists() {
+        return Ok(());
     }
-    Ok(())
+    remove_if_exists(path)
 }
 
 /// The error of a write into a slab dropped while the write ran.
@@ -442,24 +447,6 @@ fn open_slab(
         map.remove(&victim);
     }
     Ok(Arc::clone(map.entry(id).or_insert(file)))
-}
-
-/// Opens `path` as mode `0600`. The mode given at creation is narrowed by the
-/// umask, so it is set again on the open file.
-pub(crate) fn owner_open(options: &mut OpenOptions, path: &Path) -> std::io::Result<File> {
-    let file = options.mode(0o600).open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-/// Creates `path` (and missing parents) as mode `0700`, and sets that mode on
-/// a directory that already existed.
-pub(crate) fn owner_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
 /// The `.idx` format (version 4), little-endian:
@@ -602,7 +589,7 @@ fn write_idx(
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, &final_path)?;
-        File::open(root)?.sync_all()
+        sync_dir(root)
     });
     if let Err(e) = written {
         // A temporary left behind is counted in no budget and removed only
@@ -610,16 +597,8 @@ fn write_idx(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // The slab may have been reclaimed while its index was written. A reclaim
-    // removes the `.dat` before the `.idx`, so checking for the `.dat` after
-    // the rename leaves no index without its slab, whichever ran first.
-    if !dat_path(root, id).exists() {
-        match std::fs::remove_file(&final_path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
+    // The slab may have been reclaimed while its index was written.
+    remove_if_slab_gone(root, id, &final_path)
 }
 
 /// True when the data of the entry whose header `h` sits at `offset` matches
@@ -702,10 +681,7 @@ type Loaded = (u32, Vec<IdxEntry>, Vec<(Arc<ObjectKey>, StoredMeta)>, u64);
 /// its `.idx` and `.del` stay too, so the next open quarantines it again
 /// instead of loading its entries without their tombstones.
 fn quarantine_slab(root: &Path, id: u32) {
-    let gone = |path: PathBuf| match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    };
+    let gone = |path: PathBuf| remove_if_exists(&path).is_ok();
     if gone(dat_path(root, id)) {
         gone(idx_path(root, id));
         gone(del_path(root, id));
@@ -836,12 +812,10 @@ impl SlabStore {
             // So a `.del` created before a crash has a durable directory
             // entry before an append finds it in place (see
             // `append_tombstones`).
-            File::open(&r)
-                .and_then(|dir| dir.sync_all())
-                .context(IoSnafu {
-                    action: "sync",
-                    path: r,
-                })?;
+            sync_dir(&r).context(IoSnafu {
+                action: "sync",
+                path: r,
+            })?;
             ids.sort_unstable();
             Ok(ids)
         })
@@ -1219,15 +1193,10 @@ impl SlabStore {
     /// removed file (see `open_slab`).
     async fn drop_dat(&self, id: u32) -> Result<()> {
         let path = dat_path(&self.root, id);
-        match tokio::fs::remove_file(&path).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).context(IoSnafu {
-                    action: "remove",
-                    path,
-                });
-            }
-            _ => {}
-        }
+        not_found_ok(tokio::fs::remove_file(&path).await).context(IoSnafu {
+            action: "remove",
+            path,
+        })?;
         self.fds.lock().remove(&id);
         Ok(())
     }
@@ -1236,15 +1205,10 @@ impl SlabStore {
     async fn drop_files(&self, id: u32) -> Result<()> {
         self.drop_dat(id).await?;
         for path in [idx_path(&self.root, id), del_path(&self.root, id)] {
-            match tokio::fs::remove_file(&path).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).context(IoSnafu {
-                        action: "remove",
-                        path,
-                    });
-                }
-                _ => {}
-            }
+            not_found_ok(tokio::fs::remove_file(&path).await).context(IoSnafu {
+                action: "remove",
+                path,
+            })?;
         }
         Ok(())
     }
@@ -1476,7 +1440,7 @@ impl SlabStore {
         loc: Loc,
         expected: u64,
     ) -> Result<Option<Bytes>> {
-        let part = 0..usize::try_from(expected).unwrap_or(usize::MAX);
+        let part = 0..to_usize(expected);
         let mut parts = self
             .read_wanted(1, vec![Wanted::new(0, key, *d, loc, part, expected)])
             .await;
@@ -1884,7 +1848,7 @@ impl BlockStore for SlabStore {
             entry_len <= self.slab_bytes,
             BlockTooLargeSnafu {
                 len: bytes.len(),
-                max: usize::try_from(self.slab_bytes).unwrap_or(usize::MAX) - HEADER_LEN,
+                max: to_usize(self.slab_bytes) - HEADER_LEN,
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
