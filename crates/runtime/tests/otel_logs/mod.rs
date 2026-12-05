@@ -50,7 +50,7 @@ use spicepod::param::Params;
 
 use crate::{
     RecordBatch, configure_test_datafusion, init_tracing,
-    utils::{register_test_connectors, run_query, runtime_ready_check},
+    utils::{local_operator_context, register_test_connectors, run_query, runtime_ready_check},
 };
 
 const TABLE: &str = "otel_logs";
@@ -94,8 +94,8 @@ async fn start_runtime(ds: &Dataset) -> Arc<Runtime> {
 async fn export(rt: &Arc<Runtime>, request: ExportLogsServiceRequest) -> Result<(), anyhow::Error> {
     let service =
         runtime::opentelemetry_logs::build_logs_service(rt.datafusion(), Some(Arc::downgrade(rt)));
-    let response = service
-        .export(tonic::Request::new(request))
+    let response = local_operator_context()
+        .scope(service.export(tonic::Request::new(request)))
         .await
         .map_err(|status| anyhow::anyhow!("OTLP logs export failed: {status}"))?
         .into_inner();
