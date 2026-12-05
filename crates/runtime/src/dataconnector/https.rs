@@ -1501,18 +1501,17 @@ impl Https {
                 "https",
             )
             .await?;
-        self.metrics.set_config(&rate_controller.shared().config);
-        self.metrics
-            .set_rate_controller(rate_controller.shared().controller.as_ref());
         provider = provider
             .with_rate_limiter(Some(rate_limiter))
             .with_rate_controller(rate_controller.shared().controller.as_ref().map(Arc::clone));
 
         let provider = Arc::new(provider);
+        let shared = rate_controller.commit().await?;
+        self.metrics.set_config(&shared.config);
+        self.metrics.set_rate_controller(shared.controller.as_ref());
         if let Some(metric_source) = &self.rate_control_metric_source {
             let _ = metric_source.claim_owner();
         }
-        rate_controller.commit().await;
         Self::spawn_endpoint_validation(Arc::clone(&provider), dataset.name.to_string());
 
         Ok(provider)
@@ -2426,10 +2425,21 @@ mod tests {
         refresh_mode: RefreshMode,
         refresh_sql: Option<&str>,
     ) -> Dataset {
+        named_test_dataset(from, "http_test", refresh_mode, refresh_sql).await
+    }
+
+    /// A test dataset with its own name: datasets that share an origin must be
+    /// distinct components for their rate-control settings to be compared.
+    async fn named_test_dataset(
+        from: &str,
+        name: &str,
+        refresh_mode: RefreshMode,
+        refresh_sql: Option<&str>,
+    ) -> Dataset {
         let app = Arc::new(AppBuilder::new("test").build());
         let runtime = Arc::new(crate::Runtime::builder().build().await);
 
-        let mut dataset = DatasetBuilder::try_new(from.to_string(), "http_test")
+        let mut dataset = DatasetBuilder::try_new(from.to_string(), name)
             .expect("dataset builder should be created")
             .with_app(app)
             .with_runtime(runtime)
@@ -2809,8 +2819,9 @@ uGgYIHbi/F+GaiUPzDyqe5p9
             .expect_err("invalid health_probe should fail provider validation");
 
         let succeeding = test_connector_with(&[]).await;
-        let succeeding_dataset = test_dataset(
+        let succeeding_dataset = named_test_dataset(
             "https://failed-provider-validation.example.com/other",
+            "http_test_other",
             RefreshMode::Append,
             None,
         )
@@ -2866,8 +2877,9 @@ uGgYIHbi/F+GaiUPzDyqe5p9
             None,
         )
         .await;
-        let unconfigured_dataset = test_dataset(
+        let unconfigured_dataset = named_test_dataset(
             "https://mixed-origin-enabled-first.example.com/other",
+            "http_test_other",
             RefreshMode::Append,
             None,
         )
@@ -2896,8 +2908,9 @@ uGgYIHbi/F+GaiUPzDyqe5p9
             None,
         )
         .await;
-        let configured_dataset = test_dataset(
+        let configured_dataset = named_test_dataset(
             "https://mixed-origin-disabled-first.example.com/other",
+            "http_test_other",
             RefreshMode::Append,
             None,
         )
@@ -2927,8 +2940,13 @@ uGgYIHbi/F+GaiUPzDyqe5p9
     ) -> DataConnectorResult<()> {
         for (index, params) in datasets.iter().enumerate() {
             let connector = test_connector_with(params).await;
-            let dataset =
-                test_dataset(&format!("{origin}/data{index}"), RefreshMode::Append, None).await;
+            let dataset = named_test_dataset(
+                &format!("{origin}/data{index}"),
+                &format!("http_test_{index}"),
+                RefreshMode::Append,
+                None,
+            )
+            .await;
             connector.create_http_table_provider(&dataset).await?;
         }
         Ok(())
