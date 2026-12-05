@@ -50,8 +50,8 @@ limitations under the License.
 //!
 //! Admission:
 //!
-//! - **Reads of any size are admitted block by block.** A read streams one
-//!   bounded window of blocks at a time ([`crate::store`]), so its memory
+//! - **Reads of any size are admitted block by block.** A read streams in
+//!   chunks of one GET, a bounded number ahead ([`crate::store`]), so its memory
 //!   does not grow with its size, and each block it fetches is admitted like
 //!   any other; reclaiming by slab value keeps a one-off large read from
 //!   pushing out blocks read often.
@@ -1509,15 +1509,16 @@ impl NodeCache {
             && !t.ns.is_disabled()
     }
 
-    /// The most bytes one window of a streamed read covers: as many blocks
-    /// as its GETs in flight fetch at once, so a read's memory is bounded by
-    /// `gets_in_flight` GETs whatever its size.
-    pub(crate) fn window_bytes(&self) -> u64 {
+    /// The most bytes one chunk of a streamed read covers: the blocks of one
+    /// GET. A read keeps at most `gets_in_flight` chunks ahead of its caller.
+    pub(crate) fn chunk_bytes(&self) -> u64 {
         let t = &self.core.tuning;
-        let blocks = (t.max_get_bytes / t.block_bytes).max(1);
-        blocks
-            .saturating_mul(t.gets_in_flight as u64)
-            .saturating_mul(t.block_bytes)
+        (t.max_get_bytes / t.block_bytes).max(1).saturating_mul(t.block_bytes)
+    }
+
+    /// Chunks a streamed read keeps in flight ahead of its caller.
+    pub(crate) fn gets_in_flight(&self) -> usize {
+        self.core.tuning.gets_in_flight
     }
 
     async fn read_blocks(

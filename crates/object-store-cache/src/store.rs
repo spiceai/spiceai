@@ -70,12 +70,14 @@ limitations under the License.
 //! which returns bytes only, needs only the size. A modification time is
 //! never made up.
 //!
-//! A `get_opts` read of any size streams: it reads one window of blocks
-//! ([`NodeCache::window_bytes`]) per poll of its payload, from disk or with
-//! ranged GETs, so its memory is bounded whatever its size and a slow
-//! consumer stops further fetches. Every read is pinned to one version of
+//! A `get_opts` read of any size streams in chunks of one GET
+//! ([`NodeCache::chunk_bytes`]), from disk or from the store. It reads the
+//! first chunk before it returns, then keeps up to `gets_in_flight` chunks in
+//! flight ahead of the caller and hands each out in order as it lands, so its
+//! memory is bounded whatever its size and a slow consumer stops further
+//! fetches. Every read is pinned to one version of
 //! the object: its GETs ask for the e-tag and version it started on, and
-//! before each window is handed out the read checks that no change of the
+//! before each chunk is handed out the read checks that no change of the
 //! path through the wrapper started. A check that fails before any byte was
 //! handed out sends the read to the store; one that fails later ends the
 //! stream with an error, never with bytes of two versions. `get_ranges`
@@ -364,7 +366,7 @@ impl CachedObjectStore {
         if range.is_empty() {
             return self.pass(location, options).await;
         }
-        let first = window_end(range.start, range.end, self.cache.window_bytes(), self.cache.block_bytes());
+        let first = window_end(range.start, range.end, self.cache.chunk_bytes(), self.cache.block_bytes());
         let Served {
             parts,
             fetched_meta,
@@ -410,13 +412,15 @@ impl CachedObjectStore {
             return self.pass(location, options).await;
         }
         let rest = Remaining {
-            cache: Arc::clone(&self.cache),
-            ns: Arc::clone(&self.ns),
-            inner: Arc::clone(&self.inner),
-            path: location.clone(),
-            size,
-            pin: Pin::of(&meta),
-            stamp,
+            read: Arc::new(StreamedRead {
+                cache: Arc::clone(&self.cache),
+                ns: Arc::clone(&self.ns),
+                inner: Arc::clone(&self.inner),
+                path: location.clone(),
+                size,
+                pin: Pin::of(&meta),
+                stamp,
+            }),
             next: first,
             end: range.end,
         };
@@ -576,7 +580,7 @@ fn is_conditional(options: &GetOptions) -> bool {
         || options.version.is_some()
 }
 
-/// The end of the window of a read at `start`: at most `window` bytes on,
+/// The end of the chunk of a read at `start`: at most `window` bytes on,
 /// on a block boundary unless that is `end`, and past `start`.
 fn window_end(start: u64, end: u64, window: u64, block: u64) -> u64 {
     let to = start.saturating_add(window);
@@ -593,9 +597,18 @@ fn one_version(served: &[Served]) -> bool {
         .is_none_or(|first| tags.all(|t| t == first))
 }
 
-/// The windows of a streamed read after its first: each is read when the
-/// payload is polled for it, under the read's stamp and pin.
+/// The chunks of a streamed read after its first. Up to `gets_in_flight`
+/// chunks of one GET each are read ahead of the caller, and each is handed
+/// out, in order, as soon as it and the chunks before it landed, under the
+/// read's stamp and pin.
 struct Remaining {
+    read: Arc<StreamedRead>,
+    next: u64,
+    end: u64,
+}
+
+/// What every chunk of a streamed read shares.
+struct StreamedRead {
     cache: Arc<NodeCache>,
     ns: Arc<Namespace>,
     inner: Arc<dyn ObjectStore>,
@@ -603,48 +616,58 @@ struct Remaining {
     size: u64,
     pin: Pin,
     stamp: ReadStamp,
-    next: u64,
-    end: u64,
 }
 
 impl Remaining {
     fn into_stream(self) -> BoxStream<'static, Result<Bytes>> {
-        stream::unfold(self, |mut st| async move {
-            if st.next >= st.end {
-                return None;
-            }
-            let to = window_end(st.next, st.end, st.cache.window_bytes(), st.cache.block_bytes());
-            let ctx = ReadCtx {
-                ns: &st.ns,
-                path: &st.path,
-                size: st.size,
-                inner: &st.inner,
-                pin: &st.pin,
-            };
-            let read = st.cache.read(&ctx, st.next..to, &st.stamp).await;
-            let read = match read {
-                Ok(_) if !st.cache.is_current(&st.stamp) => Err(ReadError::Changed),
-                other => other,
-            };
-            match read {
-                Ok(served) => {
-                    st.next = to;
-                    Some((Ok(served.parts), st))
-                }
-                Err(e) => {
-                    // Bytes were handed out already: the stream ends here.
-                    st.next = st.end;
-                    let e = match e {
-                        ReadError::Store(e) => e,
-                        ReadError::SizeChanged | ReadError::Changed => changed_error(&st.path),
+        let Self { read, next, end } = self;
+        let (chunk, block) = (read.cache.chunk_bytes(), read.cache.block_bytes());
+        let ahead = read.cache.gets_in_flight();
+        let chunks = stream::unfold(next, move |at| async move {
+            (at < end).then(|| {
+                let to = window_end(at, end, chunk, block);
+                (at..to, to)
+            })
+        });
+        let checked = Arc::clone(&read);
+        let path = read.path.clone();
+        chunks
+            .map(move |range| {
+                let read = Arc::clone(&read);
+                async move {
+                    let ctx = ReadCtx {
+                        ns: &read.ns,
+                        path: &read.path,
+                        size: read.size,
+                        inner: &read.inner,
+                        pin: &read.pin,
                     };
-                    Some((Err(e), st))
+                    read.cache.read(&ctx, range, &read.stamp).await
                 }
-            }
-        })
-        .map_ok(|parts| stream::iter(parts.into_iter().map(Ok)))
-        .try_flatten()
-        .boxed()
+            })
+            .buffered(ahead)
+            // Checked when handed out, not when read: a change that started
+            // while later chunks were in flight still ends the stream.
+            .map(move |read| match read {
+                Ok(_) if !checked.cache.is_current(&checked.stamp) => Err(ReadError::Changed),
+                other => other,
+            })
+            // Bytes were handed out already: the stream ends at the first error.
+            .scan(false, |failed, read| {
+                let item = (!*failed).then(|| {
+                    *failed = read.is_err();
+                    read
+                });
+                futures::future::ready(item)
+            })
+            .map(move |read| match read {
+                Ok(served) => Ok(served.parts),
+                Err(ReadError::Store(e)) => Err(e),
+                Err(ReadError::SizeChanged | ReadError::Changed) => Err(changed_error(&path)),
+            })
+            .map_ok(|parts| stream::iter(parts.into_iter().map(Ok)))
+            .try_flatten()
+            .boxed()
     }
 }
 

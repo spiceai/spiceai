@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Reads through the cache stream one window at a time and never hand out
+//! Reads through the cache stream one GET-sized chunk at a time and never hand out
 //! bytes of two versions of an object.
 
 use std::sync::Arc;
@@ -31,8 +31,8 @@ use crate::read_path::{MIB, TestStore, all_paths, config, data, put};
 
 const SIZE: u64 = 4 * MIB;
 
-/// One block per GET and one GET at a time: every window is one GET, so
-/// each window boundary is a point where the object can change.
+/// One block per GET and one GET at a time: every chunk is one GET, so
+/// each chunk boundary is a point where the object can change.
 async fn open(dir: &std::path::Path) -> Arc<NodeCache> {
     testing::open_with(
         config(dir),
@@ -76,7 +76,7 @@ fn one_version(got: &Bytes, failed: bool, a: &Bytes, b: &Bytes) -> bool {
     whole(a) || whole(b) || prefix(a) || prefix(b)
 }
 
-/// A caller that takes one chunk and drops the stream fetches one window
+/// A caller that takes one chunk and drops the stream fetches one GET
 /// only, and the store sees no further GET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_stream_stops_fetching() {
@@ -90,7 +90,7 @@ async fn dropped_stream_stops_fetching() {
     let mut stream = cached.get(&p).await.expect("get").into_stream();
     let first = stream.next().await.expect("chunk").expect("chunk");
     assert_eq!(first, a.slice(..first.len()));
-    assert_eq!(store.gets(), 1, "one window fetched before the first chunk");
+    assert_eq!(store.gets(), 1, "one GET before the first chunk");
     drop(stream);
     tokio::time::sleep(Duration::from_millis(100)).await;
     cache.wait_idle().await;

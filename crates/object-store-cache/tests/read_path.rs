@@ -2018,6 +2018,8 @@ async fn failed_reclaim_keeps_disk_within_budget() {
 struct GeneratedStore {
     meta: ObjectMeta,
     pulled: Arc<AtomicU64>,
+    /// GETs starting at or past the offset wait for a permit.
+    gate: Option<(u64, Arc<tokio::sync::Semaphore>)>,
 }
 
 const GEN_CHUNK: u64 = 1 << 20;
@@ -2080,6 +2082,14 @@ impl ObjectStore for GeneratedStore {
                 source: e.into(),
             })?,
         };
+        if let Some((from, gate)) = &self.gate
+            && range.start >= *from
+        {
+            drop(gate.acquire().await.map_err(|e| object_store::Error::Generic {
+                store: "GeneratedStore",
+                source: e.into(),
+            })?);
+        }
         let pulled = Arc::clone(&self.pulled);
         let end = range.end;
         let chunks = futures::stream::unfold(range.start, move |at| {
@@ -2131,7 +2141,7 @@ impl ObjectStore for GeneratedStore {
 
 /// A read of an object far larger than 64 MiB (and than an eighth of the
 /// budget) streams through the cache: when the caller holds its first chunk
-/// the store has produced at most one window, a paused caller stops further
+/// the store has produced at most one GET, a paused caller stops further
 /// fetches, every block is either admitted or counted as a dropped fill (a
 /// full write queue never delays the read), and a second read fetches from the
 /// store exactly the blocks that were not admitted.
@@ -2149,6 +2159,7 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
         let generated_store = Arc::new(GeneratedStore {
             meta,
             pulled: Arc::clone(&pulled),
+            gate: None,
         });
         let tmp = tempfile::tempdir().expect("tempdir");
         let cache = NodeCache::open(NodeCacheConfig {
@@ -2162,8 +2173,8 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
             Arc::clone(&generated_store) as Arc<dyn ObjectStore>,
             all_paths(),
         );
-        // One window: 16 GETs of 8 MiB.
-        let window = 128 * MIB;
+        // The first chunk is one GET of at most 8 MiB.
+        let window = 8 * MIB;
         let result = cached.get(&p).await.expect("get");
         assert_eq!(result.meta.size, size);
         assert_eq!(result.range, 0..size);
@@ -2214,6 +2225,54 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
             "{size}: the second read fetches only the blocks the first did not admit"
         );
     }
+}
+
+/// A streamed read hands out its first GET's bytes while its later GETs are
+/// still in flight, rather than after a whole window landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_bytes_are_handed_out_before_later_gets_finish() {
+    let size = 64 * MIB;
+    let mem = InMemory::new();
+    let p = Path::from("t/big.vortex");
+    mem.put(&p, PutPayload::from_static(b"x"))
+        .await
+        .expect("put");
+    let mut meta = mem.head(&p).await.expect("head");
+    meta.size = size;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let generated_store = Arc::new(GeneratedStore {
+        meta,
+        pulled: Arc::new(AtomicU64::new(0)),
+        gate: Some((8 * MIB, Arc::clone(&gate))),
+    });
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&generated_store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), async {
+        cached.get(&p).await.expect("get").into_stream()
+    })
+    .await
+    .expect("the read starts while every GET past the first is held");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the first bytes arrive while every GET past the first is held")
+        .expect("a chunk")
+        .expect("chunk");
+    assert!(!first.is_empty() && first.len() as u64 <= 8 * MIB, "{}", first.len());
+    assert_same(&first, &generated(0..first.len() as u64), "first chunk");
+    gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS >> 1);
+    let mut at = first.len() as u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.expect("chunk");
+        let end = at + chunk.len() as u64;
+        assert_same(&chunk, &generated(at..end), &format!("{at}..{end}"));
+        at = end;
+    }
+    assert_eq!(at, size);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

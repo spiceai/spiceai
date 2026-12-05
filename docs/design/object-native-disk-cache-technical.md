@@ -319,12 +319,13 @@ without a second fetch.
 
 ### Large reads and compaction reads
 
-A read of any size is served through the cache one window at a time: the
-window is `gets_in_flight × max_get_bytes` (128 MiB by default), aligned to
-blocks. `get_opts` reads the first window before it returns and each later
-window only when the caller polls for it, so a slow caller stops the fetches
-and a dropped stream fetches nothing more. Each window is checked against the
-path's change generation and pinned to the object's e-tag or version (sent as
+A read of any size is served through the cache in chunks of one GET
+(`max_get_bytes`, 8 MiB by default), aligned to blocks. `get_opts` reads the
+first chunk before it returns; when the caller polls, up to `gets_in_flight`
+(16) chunks are read ahead and each is handed out in order as soon as it
+lands, so the first bytes never wait for a whole window, a slow caller stops
+the fetches and a dropped stream fetches nothing more. Each chunk is checked,
+when it is handed out, against the path's change generation and pinned to the object's e-tag or version (sent as
 `If-Match` or a version); if the object changed, the stream ends with an error
 instead of mixing bytes of two versions. `get_ranges` serves its ranges four at
 a time under the same checks. Every fetched block is admitted, whatever the
@@ -1059,7 +1060,7 @@ Each invariant names what keeps it.
 9. **Two caches never share a directory.** An exclusive lock, held until the
     last task that can touch the files is gone.
 10. **No HEAD, conditional read, or non-allowlisted path is served from the
-    cache**, and no read holds more than one window in memory or hands out
+    cache**, and no read holds more than `gets_in_flight` chunks in memory or hands out
     bytes of two versions of an object.
 11. **An index or tombstone file never outlives its slab**, and slab numbers
     are never reused.
