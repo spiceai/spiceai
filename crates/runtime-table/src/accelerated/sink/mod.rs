@@ -241,11 +241,10 @@ pub(crate) async fn prepare_tables_for_reads(
 }
 
 async fn prepare_table_for_reads(provider: &dyn datafusion::datasource::TableProvider) {
-    if let Some(cayenne) = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
-        provider,
-        spice_table::LayerWalk::Write,
-    ) {
-        cayenne.prepare_scan_view_for_reads().await;
+    if let Some(store) =
+        data_accelerator_api::find_engine_store(provider, spice_table::LayerWalk::Write)
+    {
+        store.prepare_scan_view_for_reads().await;
     }
 }
 
