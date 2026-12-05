@@ -1848,7 +1848,8 @@ impl<'a> AppendMutationWriter<'a> {
             // distinct-count for free when the inline memtable later spills to
             // a Vortex file at checkpoint (`write_to_snapshot` folds NDV
             // there). Min/max/null-count stats are maintained regardless.
-            let stats = InlineStats::spawn(&schema, buffer.batches(), self.table.table_name())?;
+            let pending_stats =
+                InlineStats::spawn(&schema, buffer.batches(), self.table.table_name())?;
 
             // Taken before the inline write's publish, which makes its rows
             // visible. The resident-inline-row proxy covers that window today,
@@ -1867,7 +1868,7 @@ impl<'a> AppendMutationWriter<'a> {
                 )
                 .await?
             {
-                let stats_acc = stats.finish(buffer.batches()).await?;
+                let stats_acc = pending_stats.finish(buffer.batches()).await?;
 
                 // Net live-row delta: inlined inserts minus rows superseded by
                 // this inline upsert (across inlined + file-backed deletes).
