@@ -32,7 +32,9 @@ struct Resident {
     key: Arc<ObjectKey>,
     /// One per entry the index lists: about 20 to 40 bytes per entry.
     digests: HashSet<Digest>,
-    meta: StoredMeta,
+    /// Shared with every [`ObjectInfo`] handed out, so a lookup copies no
+    /// strings.
+    meta: Arc<StoredMeta>,
 }
 
 /// Store URL → path → the sizes held (normally one). Paths are ordered, so
@@ -70,8 +72,8 @@ impl Objects {
             .find(|r| r.key.object_size == object_size && r.key.block_size == block_size)
         {
             r.digests.extend(digests);
-            if !meta.is_empty() && r.meta != *meta {
-                r.meta = meta.clone();
+            if !meta.is_empty() && *r.meta != *meta {
+                r.meta = Arc::new(meta.clone());
             }
             return Arc::clone(&r.key);
         }
@@ -84,7 +86,7 @@ impl Objects {
         sizes.push(Resident {
             key: Arc::clone(&key),
             digests: digests.into_iter().collect(),
-            meta: meta.clone(),
+            meta: Arc::new(meta.clone()),
         });
         key
     }
@@ -149,7 +151,7 @@ impl Objects {
     /// The metadata recorded for the object, or `None` when it holds no
     /// blocks.
     pub(crate) fn meta_of(&self, key: &ObjectKey) -> Option<StoredMeta> {
-        self.find(key).map(|r| r.meta.clone())
+        self.find(key).map(|r| (*r.meta).clone())
     }
 
     /// The object's resident blocks.
@@ -167,7 +169,7 @@ impl Objects {
         // store.
         held.next().is_none().then(|| ObjectInfo {
             size: first.key.object_size,
-            meta: first.meta.clone(),
+            meta: Arc::clone(&first.meta),
         })
     }
 }

@@ -2308,8 +2308,8 @@ impl Core {
                 .object_info(&object.store, &object.path, object.block_size)
                 .filter(|info| info.size == object.object_size)
                 .map(|info| Pin {
-                    e_tag: info.meta.e_tag,
-                    version: info.meta.version,
+                    e_tag: info.meta.e_tag.clone(),
+                    version: info.meta.version.clone(),
                 })
                 .unwrap_or_default(),
         };

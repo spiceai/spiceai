@@ -332,7 +332,7 @@ impl StoredMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectInfo {
     pub size: u64,
-    pub meta: StoredMeta,
+    pub meta: Arc<StoredMeta>,
 }
 
 /// An estimate of how often a block is read: the node cache's frequency
