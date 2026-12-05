@@ -655,7 +655,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         description: "Cumulative bytes added to the Cayenne disk cache, by cause: a read that fetched them from the object store, or a write of the file through Spice.",
         unit: Some("By"),
         series: &[
-            (|stats| stats.fetched_bytes_query, Some(("cause", "read"))),
+            (|stats| stats.read_fill_bytes, Some(("cause", "read"))),
             (
                 |stats| stats.written_through_bytes,
                 Some(("cause", "write")),
@@ -828,6 +828,37 @@ mod disk_cache_metrics_tests {
                 "cayenne_disk_cache_inserted_bytes{cause=read} 0",
                 "cayenne_disk_cache_inserted_bytes{cause=write} 0",
                 "cayenne_disk_cache_used_bytes{} 0",
+            ]
+        );
+    }
+
+    /// `inserted_bytes{cause="read"}` is the bytes reads added to the cache:
+    /// fetched blocks that were dropped instead of written are not in it.
+    #[test]
+    fn read_inserted_bytes_exclude_dropped_fills() {
+        const MIB: u64 = 1 << 20;
+        let series = scrape(|| {
+            Some(object_store_cache::NodeCacheStats {
+                fetched_bytes_query: 8 * MIB,
+                fill_bytes: 3 * MIB,
+                written_through_bytes: MIB,
+                read_fill_bytes: 2 * MIB,
+                dropped_fills: 6,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        let inserted: Vec<&String> = series
+            .iter()
+            .filter(|s| s.starts_with("cayenne_disk_cache_inserted_bytes"))
+            .collect();
+        assert_eq!(
+            inserted,
+            [
+                &format!(
+                    "cayenne_disk_cache_inserted_bytes{{cause=read}} {}",
+                    2 * MIB
+                ),
+                &format!("cayenne_disk_cache_inserted_bytes{{cause=write}} {MIB}"),
             ]
         );
     }

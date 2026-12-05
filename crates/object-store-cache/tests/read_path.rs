@@ -1049,6 +1049,56 @@ async fn slow_entry_write_does_not_delay_read() {
     assert_eq!(stats.fill_bytes, 4 * MIB, "{stats:?}");
 }
 
+/// Bytes reads add to the cache count only blocks written: with entry writes
+/// stalled and a one-entry write queue, most fetched blocks are dropped, and
+/// those are fetched but not counted as added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_fill_bytes_exclude_dropped_fills() {
+    let store = Arc::new(TestStore::default());
+    let obj = data(19, 8 * MIB);
+    put(&store, "d/a.vortex", &obj).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slab");
+    let gated = Arc::new(FaultStore::new(slab));
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            write_queue: 1,
+            concurrent_writes: 1,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let got = cached
+        .get(&Path::from("d/a.vortex"))
+        .await
+        .expect("get")
+        .bytes()
+        .await
+        .expect("bytes");
+    assert_same(&got, &obj, "cold read");
+    gated.open_gate();
+    cache.wait_idle().await;
+
+    let stats = cache.stats();
+    assert_eq!(stats.fetched_bytes_query, 8 * MIB, "{stats:?}");
+    assert!(stats.dropped_fills > 0, "fills were dropped: {stats:?}");
+    assert_eq!(stats.read_fill_bytes, stats.entries * MIB, "{stats:?}");
+    assert_eq!(stats.fill_bytes, stats.read_fill_bytes, "{stats:?}");
+    assert_eq!(
+        stats.read_fill_bytes + stats.dropped_fills * MIB,
+        stats.fetched_bytes_query,
+        "each fetched block is added or dropped: {stats:?}"
+    );
+}
+
 /// A read of resident blocks whose lookup in the block store stalls (a hung
 /// cache disk) reads them from the store once the shared-fetch deadline
 /// passes, returns the right bytes, and leaves no claim behind.

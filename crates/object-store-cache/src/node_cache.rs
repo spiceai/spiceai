@@ -347,6 +347,9 @@ pub struct NodeCacheStats {
     pub written_through_bytes: u64,
     /// Block bytes written into the cache.
     pub fill_bytes: u64,
+    /// Of `fill_bytes`, those reads fetched; the rest are
+    /// `written_through_bytes`. Fetched blocks that were dropped are not in it.
+    pub read_fill_bytes: u64,
     /// Bytes on disk freed to stay within the capacity.
     pub evicted_bytes_size: u64,
     /// Block bytes evicted because their object is no longer referenced, or
@@ -413,6 +416,7 @@ struct Counters {
     fetched_query: AtomicU64,
     written_through: AtomicU64,
     fill_bytes: AtomicU64,
+    read_fill_bytes: AtomicU64,
     evicted_size: AtomicU64,
     evicted_unreferenced: AtomicU64,
     read_errors: AtomicU64,
@@ -1451,6 +1455,7 @@ impl NodeCache {
             fetched_bytes_query: load(&c.fetched_query),
             written_through_bytes: load(&c.written_through),
             fill_bytes: load(&c.fill_bytes),
+            read_fill_bytes: load(&c.read_fill_bytes),
             evicted_bytes_size: load(&c.evicted_size),
             evicted_bytes_unreferenced: load(&c.evicted_unreferenced),
             evicted_bytes_corrupt: store_counters.corrupt_bytes,
@@ -2553,6 +2558,8 @@ impl Core {
                 add(&self.counters.fill_bytes, len);
                 if matches!(cause, WriteCause::Upload { .. }) {
                     add(&self.counters.written_through, len);
+                } else {
+                    add(&self.counters.read_fill_bytes, len);
                 }
             }
             Ok(false) => add(&self.counters.dropped_fills, 1),
