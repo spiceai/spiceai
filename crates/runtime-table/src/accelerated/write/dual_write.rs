@@ -668,7 +668,9 @@ pub async fn cayenne_refuses_work_until_reload(table_provider: &Arc<dyn TablePro
 /// Every Cayenne instance `table_provider` serves from: the provider itself,
 /// each partition of a partitioned table, and what a poly or upsert-dedup
 /// wrapper writes to.
-async fn cayenne_instances(table_provider: &Arc<dyn TableProvider>) -> Vec<Arc<dyn AcceleratedStore>> {
+async fn cayenne_instances(
+    table_provider: &Arc<dyn TableProvider>,
+) -> Vec<Arc<dyn AcceleratedStore>> {
     let mut instances = Vec::new();
     let mut pending = vec![Arc::clone(table_provider)];
     while let Some(provider) = pending.pop() {

@@ -3872,11 +3872,18 @@ pub struct CayenneTableProvider {
     /// The durable epoch of the latest checkpoint whose changes committed but
     /// whose source position the position store refused, encoded as
     /// `epoch + 1` (`0`: none). While it exceeds
-    /// [`Self::last_fired_durable_epoch`], a checkpoint of an empty tier
+    /// [`Self::last_recorded_position_epoch`], a checkpoint of an empty tier
     /// records that position and releases the committers it covers, which no
     /// later checkpoint of an idle source would otherwise do. Shared across
     /// writer clones.
     owed_position_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The latest source position an installed source callback recorded with
+    /// a checkpoint's commit, encoded as `epoch + 1` (`0`: none). Unlike
+    /// [`Self::last_fired_durable_epoch`], which every checkpoint advances as
+    /// its rows become durable, a checkpoint while no callback is installed
+    /// leaves it alone, so a position owed then stays owed. Shared across
+    /// writer clones.
+    last_recorded_position_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Cross-layer handle the runtime installs in memory mode so
     /// `checkpoint_mem_tier` can advance the source slot AFTER the durable fence
     /// (the slot-deferral correctness seam). `None` in file mode (and for
@@ -13769,6 +13776,7 @@ impl CayenneTableProvider {
             mem_tier_apply_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_fired_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             owed_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_recorded_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             slot_advancer: Arc::new(ParkingMutex::new(None)),
             mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -16417,6 +16425,7 @@ impl CayenneTableProvider {
             mem_tier_apply_epoch: Arc::clone(&self.mem_tier_apply_epoch),
             last_fired_durable_epoch: Arc::clone(&self.last_fired_durable_epoch),
             owed_position_epoch: Arc::clone(&self.owed_position_epoch),
+            last_recorded_position_epoch: Arc::clone(&self.last_recorded_position_epoch),
             slot_advancer: Arc::clone(&self.slot_advancer),
             mem_tier_max_age_ms: self.mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::clone(&self.mem_tier_shadow_present),
@@ -45086,11 +45095,18 @@ impl CayenneTableProvider {
     /// (TRUNCATE / `DELETE … WHERE TRUE`). Returns the count of visible rows
     /// dropped so the caller can fold it into the delete's reported row count.
     /// The caller MUST hold `write_lock` (as the delete sinks do), so no
-    /// concurrent CDC apply mutates the tier between the capture and the clear.
+    /// concurrent CDC apply mutates the tier between the capture and the clear,
+    /// and must not hold `mem_checkpoint_lock`, which this takes after it.
     pub(crate) async fn purge_mem_tier_all(&self) -> Result<u64> {
         if self.mem_tier.is_empty() {
             return Ok(0);
         }
+        // In the `write -> mem` order a spill takes. A checkpoint or seal in
+        // flight holds `mem_checkpoint_lock` until it has told its source its
+        // position, which is earlier than the discard's: every position is told
+        // under this lock, so in epoch order, and one told out of order would
+        // replace the later position its store holds.
+        let _checkpoint = self.mem_checkpoint_lock_for_writer().lock_owned().await;
         // Count the visible rows removed BEFORE the clear empties the segments
         // (write_lock held by the caller, so no append lands in between).
         let mut removed_rows: u64 = 0;
@@ -45364,17 +45380,16 @@ impl CayenneTableProvider {
     }
 
     /// Whether a source position refused after its checkpoint committed is
-    /// still owed: past every position recorded since (both encoded
-    /// `epoch + 1`), with a source callback installed to record it. Without
-    /// one it stays owed: a fire then records nothing, yet would count it
-    /// recorded.
+    /// still owed: past every position a source callback recorded since (both
+    /// encoded `epoch + 1`), with one installed to record it. A fire without
+    /// one records nothing, so the position stays owed until one is installed.
     fn owes_source_position(&self) -> bool {
         self.has_slot_advancer()
             && self
                 .owed_position_epoch
                 .load(std::sync::atomic::Ordering::SeqCst)
                 > self
-                    .last_fired_durable_epoch
+                    .last_recorded_position_epoch
                     .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -45416,11 +45431,12 @@ impl CayenneTableProvider {
         // position acknowledged. The commit runs whether or not the position was
         // staged: it holds the checkpoint's own changes.
         let (position, committed) = crate::catalog::with_deferred_commits(async {
+            // `Ok(true)` once an installed callback recorded the position.
             let position = match &advancer {
                 Some(advancer) if self.catalog().commits_source_positions() => {
-                    advancer.record_position(durable_epoch).await
+                    advancer.record_position(durable_epoch).await.map(|()| true)
                 }
-                _ => Ok(()),
+                _ => Ok(false),
             };
             let committed = self.catalog().commit_pending_for(self.table_id()).await;
             (position, committed)
@@ -45440,17 +45456,26 @@ impl CayenneTableProvider {
         if let Some(settling) = settling {
             settling.disarm();
         }
-        if let Err(error) = position {
-            tracing::error!(
-                "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
-                self.table_name()
-            );
-            // Owed to the next checkpoint, an empty tier's too.
-            self.owed_position_epoch.fetch_max(
+        let recorded = match position {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::error!(
+                    "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
+                    self.table_name()
+                );
+                // Owed to the next checkpoint, an empty tier's too.
+                self.owed_position_epoch.fetch_max(
+                    durable_epoch.saturating_add(1),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                return;
+            }
+        };
+        if recorded {
+            self.last_recorded_position_epoch.fetch_max(
                 durable_epoch.saturating_add(1),
                 std::sync::atomic::Ordering::SeqCst,
             );
-            return;
         }
         // Record the durable high-watermark (encoded `epoch + 1`, monotone via
         // `fetch_max`) so the `nothing_to_flush` path can RE-fire the advancer for
@@ -46250,7 +46275,7 @@ impl CayenneTableProvider {
         // both cases, clearing the inline metastore rows must be indivisible
         // with making the Vortex files visible to scans, or a reader can see
         // both copies of the same rows.
-        let stats = {
+        let (stats, credited_files) = {
             let _fence = self.listing_fence.write().await;
             let current_snapshot_id = self.get_current_snapshot_id();
             // A table in the object-native location scans only its manifest, so
@@ -46319,6 +46344,12 @@ impl CayenneTableProvider {
                 .as_ref()
                 .map(|(write_key, _)| self.uncommitted_files.files(write_key))
                 .unwrap_or_default();
+            // Counted toward the compaction trigger below once the commit lands.
+            let credited_files = if inline_cleared {
+                0
+            } else {
+                flushed_into_current.len()
+            };
             let outcome = if inline_cleared {
                 self.clear_inlined_state_after_checkpoint();
                 folded
@@ -46413,11 +46444,13 @@ impl CayenneTableProvider {
             // The flush moved every inline row to a file, but the keyset still tags
             // those rows `Inlined`. Without this flip a later upsert will lead to duplicate record.
             self.flip_inlined_keyset_entries_to_file_unlocated();
-            stats
+            (stats, credited_files)
         };
         // The files counted toward the compaction trigger above may make a
         // pass due that no later write would schedule.
-        self.schedule_post_write_compaction();
+        if credited_files > 0 {
+            self.schedule_post_write_compaction();
+        }
 
         // Persist table stats from the checkpoint write (best-effort; logs on
         // error). The flushed rows were already counted on insert (inline-data
@@ -46720,13 +46753,10 @@ impl CayenneTableProvider {
     /// scans its `ListingTable`s directly rather than under `listing_fence`, so it
     /// carries no barrier of its own against a checkpoint still in flight.
     ///
-    /// There is deliberately no empty-tier fast path. An empty tier does not imply
-    /// nothing is in flight: [`Self::purge_mem_tier_all`] clears a captured but
-    /// not-yet-published prefix while holding only `write_lock`, so a checkpoint
-    /// that captured those rows and is still encoding off-lock leaves the tier
-    /// reading empty with its snapshot unpublished. Awaiting `mem_checkpoint_lock`
-    /// unconditionally is what makes that checkpoint's snapshot visible before the
-    /// caller captures its scan sources.
+    /// There is deliberately no empty-tier fast path. A checkpoint holds
+    /// `mem_checkpoint_lock` from its capture until it has told its source, so
+    /// awaiting the lock unconditionally lets any checkpoint in flight finish,
+    /// whatever the tier reads, before the caller captures its scan sources.
     ///
     /// The caller holds `write_lock`; the checkpoint takes `mem_checkpoint_lock`
     /// itself — the `write -> mem` order every other holder settles on, and the one
