@@ -3870,13 +3870,6 @@ pub struct CayenneTableProvider {
     /// later checkpoint of an idle source would otherwise do. Shared across
     /// writer clones.
     owed_position_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// Held by [`Self::fire_slot_advancer`] from recording a source position
-    /// until [`Self::last_fired_durable_epoch`] holds it, so callers under
-    /// different locks (a checkpoint or seal under `mem_checkpoint_lock`, a
-    /// discard of the tier under `write_lock`) record one position at a time,
-    /// and one never overwrites a later position recorded before it. Taken
-    /// last, under any other lock. Shared across writer clones.
-    source_position_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cross-layer handle the runtime installs in memory mode so
     /// `checkpoint_mem_tier` can advance the source slot AFTER the durable fence
     /// (the slot-deferral correctness seam). `None` in file mode (and for
@@ -13762,7 +13755,6 @@ impl CayenneTableProvider {
             mem_tier_apply_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_fired_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             owed_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            source_position_lock: Arc::new(tokio::sync::Mutex::new(())),
             slot_advancer: Arc::new(ParkingMutex::new(None)),
             mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -16411,7 +16403,6 @@ impl CayenneTableProvider {
             mem_tier_apply_epoch: Arc::clone(&self.mem_tier_apply_epoch),
             last_fired_durable_epoch: Arc::clone(&self.last_fired_durable_epoch),
             owed_position_epoch: Arc::clone(&self.owed_position_epoch),
-            source_position_lock: Arc::clone(&self.source_position_lock),
             slot_advancer: Arc::clone(&self.slot_advancer),
             mem_tier_max_age_ms: self.mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::clone(&self.mem_tier_shadow_present),
@@ -43900,7 +43891,8 @@ impl CayenneTableProvider {
                 .load(std::sync::atomic::Ordering::SeqCst);
             match owed.checked_sub(1) {
                 Some(owed_epoch) if self.owes_source_position() => {
-                    self.fire_slot_advancer(owed_epoch).await;
+                    self.fire_slot_advancer_settling(owed_epoch, None, false)
+                        .await;
                 }
                 _ => self.refire_last_durable_slot_advancer().await,
             }
@@ -44874,7 +44866,7 @@ impl CayenneTableProvider {
         // PK-idempotent apply converges exactly-once.
         // Its commit settles the seal's outcome: landed, the guard disarms
         // before the source is told; failed, it marks the outcome unknown.
-        self.fire_slot_advancer_settling(seal_epoch, Some(outcome))
+        self.fire_slot_advancer_settling(seal_epoch, Some(outcome), true)
             .await;
 
         tracing::debug!(
@@ -45347,37 +45339,46 @@ impl CayenneTableProvider {
             && self.owes_source_position()
             && self.ensure_publication_outcome_known().is_ok()
         {
-            self.fire_slot_advancer(owed_epoch).await;
+            self.fire_slot_advancer_settling(owed_epoch, None, false)
+                .await;
         }
     }
 
     /// Whether a source position refused after its checkpoint committed is
     /// still owed: past every position recorded since (both encoded
-    /// `epoch + 1`).
+    /// `epoch + 1`), with a source callback installed to record it. Without
+    /// one it stays owed: a fire then records nothing, yet would count it
+    /// recorded.
     fn owes_source_position(&self) -> bool {
-        self.owed_position_epoch
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > self
-                .last_fired_durable_epoch
+        self.has_slot_advancer()
+            && self
+                .owed_position_epoch
                 .load(std::sync::atomic::Ordering::SeqCst)
+                > self
+                    .last_fired_durable_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Fire the installed [`SlotAdvancer`] for `durable_epoch`, if one is wired
     /// up (memory mode). A no-op in file mode / when the runtime did not install
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
-        self.fire_slot_advancer_settling(durable_epoch, None).await;
+        self.fire_slot_advancer_settling(durable_epoch, None, true)
+            .await;
     }
 
     /// [`Self::fire_slot_advancer`], whose commit also settles `settling`, a
     /// guard its caller armed over changes that commit covers: disarmed once
     /// the commit lands, before the source is told, so a caller cancelled while
     /// the source answers leaves the table serving; dropped armed, marking the
-    /// outcome unknown, when the commit fails.
+    /// outcome unknown, when the commit fails. `made_durable` is false for a
+    /// position owed since its rows became durable, whose record leaves the
+    /// seal cadence alone: rows the tier holds past it are no less due.
     async fn fire_slot_advancer_settling(
         &self,
         durable_epoch: u64,
         settling: Option<CommitOutcomeGuard<'_>>,
+        made_durable: bool,
     ) {
         let advancer = self.slot_advancer.lock().clone();
         // The source is acknowledged below, so the metastore changes this
@@ -45388,16 +45389,6 @@ impl CayenneTableProvider {
         // cancelled or failed, the table could serve changes its catalog never
         // holds, and a later checkpoint would acknowledge the source past them.
         let outcome = CommitOutcomeGuard::arm(self);
-        // A checkpoint captures its epoch before a discard of the tier, under
-        // `write_lock` alone, may record a later one, and the two record in
-        // either order: a position at or below one already recorded is not
-        // recorded again, since it would move the source back over changes
-        // the later one covers, and a restart would replay them.
-        let source_position = self.source_position_lock.lock().await;
-        let recorded_past = self
-            .last_fired_durable_epoch
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > durable_epoch;
         // A metastore that commits the source position in the same record as the
         // data it covers stages it here, and the commit below is its
         // acknowledgement point. Both run in one deferred scope, so a commit made
@@ -45407,7 +45398,7 @@ impl CayenneTableProvider {
         // staged: it holds the checkpoint's own changes.
         let (position, committed) = crate::catalog::with_deferred_commits(async {
             let position = match &advancer {
-                Some(advancer) if self.catalog().commits_source_positions() && !recorded_past => {
+                Some(advancer) if self.catalog().commits_source_positions() => {
                     advancer.record_position(durable_epoch).await
                 }
                 _ => Ok(()),
@@ -45450,10 +45441,11 @@ impl CayenneTableProvider {
             durable_epoch.saturating_add(1),
             std::sync::atomic::Ordering::SeqCst,
         );
-        drop(source_position);
         // Reset the freshness clock: the slot just advanced (via a seal or a bake),
         // so the next seal is due one `seal_age` from now. Read by `seal_due`.
-        *self.last_slot_advance_at.lock() = Instant::now();
+        if made_durable {
+            *self.last_slot_advance_at.lock() = Instant::now();
+        }
         // Observability: emit the durable watermark alongside the live apply-epoch
         // counter so `cayenne_mem_tier_{durable,apply}_epoch` expose the slot-ack
         // gap. A gap that GROWS while checkpoints keep firing is a stuck watermark
@@ -46404,6 +46396,9 @@ impl CayenneTableProvider {
             self.flip_inlined_keyset_entries_to_file_unlocated();
             stats
         };
+        // The files counted toward the compaction trigger above may make a
+        // pass due that no later write would schedule.
+        self.schedule_post_write_compaction();
 
         // Persist table stats from the checkpoint write (best-effort; logs on
         // error). The flushed rows were already counted on insert (inline-data
