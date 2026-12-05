@@ -2564,8 +2564,17 @@ async fn attach_member(
     }
 
     // Slot + publication DDL (idempotent, retried on transient errors).
-    let setup = slot::setup_shared_member(&source.params, &schema_name, &table_name).await?;
+    let setup = slot::setup_shared_member(
+        &source.params,
+        &schema_name,
+        &table_name,
+        params.previous_slot.as_deref(),
+    )
+    .await?;
     apply_slot_setup(source, &setup, &metrics).await;
+    if let (Some(previous), Some(outcome)) = (&params.previous_slot, &setup.previous_slot) {
+        super::previous_slot::report(&dataset_name, previous, outcome);
+    }
 
     let rejoining = lock(&source.detached).remove(&member_key);
     // Snapshot when this slot epoch has no usable history for the table:
@@ -4965,6 +4974,7 @@ mod tests {
             member_channel_capacity: DEFAULT_MEMBER_CHANNEL_CAPACITY,
             pg_output_format: crate::postgres_replication::PgOutputFormat::Binary,
             ready_lag: crate::cdc::DEFAULT_READY_LAG,
+            previous_slot: None,
         }
     }
 
@@ -4997,6 +5007,7 @@ mod tests {
             generated_columns: vec![],
             column_type_oids: HashMap::new(),
             publication_tables: tables.iter().map(|t| key(t)).collect(),
+            previous_slot: None,
         }
     }
 
