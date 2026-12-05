@@ -171,6 +171,10 @@ const STAGE_BLOCKS_IN_FLIGHT: u32 = 64;
 /// Where multipart upload parts are staged until the upload completes;
 /// cleared when the cache opens.
 const STAGING_DIR: &str = "staging";
+/// Written, and synced, before a change goes ahead whose eviction could not
+/// be made durable; the next open discards the cache's entries while it is
+/// there, so entries that should have been removed are never served again.
+const DISCARD_MARKER: &str = "DISCARD";
 
 /// Where the cache lives and how much it may hold.
 #[derive(Debug, Clone)]
@@ -675,6 +679,8 @@ struct Core {
     stage_permits: Semaphore,
     /// The next staged upload's file name.
     next_stage: AtomicU64,
+    /// Set once the discard marker is durable.
+    discard_marked: AtomicBool,
     /// Cancelled when the cache is closed or dropped: queued entry writes are
     /// skipped.
     closed: CancellationToken,
@@ -1045,6 +1051,11 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         let lock = tokio::task::spawn_blocking(move || DirLock::acquire(&dir))
             .await
             .context(JoinSnafu)??;
+        // Entries an earlier process failed to evict are never served.
+        let marked = config.dir.clone();
+        tokio::task::spawn_blocking(move || discard_if_marked(&marked))
+            .await
+            .context(JoinSnafu)??;
         // Parts of uploads that never completed, left by a crash.
         let staging = config.dir.join(STAGING_DIR);
         tokio::task::spawn_blocking(move || clear_staging(&staging))
@@ -1141,6 +1152,7 @@ impl NodeCache {
             upload_permits: Arc::new(Semaphore::new(UPLOAD_BLOCKS_IN_FLIGHT)),
             stage_permits: Semaphore::new(STAGE_BLOCKS_IN_FLIGHT as usize),
             next_stage: AtomicU64::new(0),
+            discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
             _dir_lock: lock,
         });
@@ -1975,9 +1987,33 @@ impl Core {
             }
             Err(e) => {
                 self.disable(ns, &e);
-                Err(e)
+                // Survives a restart, which forgets the namespace is off.
+                match self.mark_for_discard(&e).await {
+                    Ok(()) => Err(e),
+                    Err(source) => Err(crate::Error::DiscardNotRecorded {
+                        dir: self.config.dir.clone(),
+                        eviction: e.to_string(),
+                        source,
+                    }),
+                }
             }
         }
+    }
+
+    /// Makes the discard marker durable, once per process.
+    async fn mark_for_discard(&self, cause: &crate::Error) -> std::io::Result<()> {
+        if self.discard_marked.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let dir = self.config.dir.clone();
+        let reason = cause.to_string();
+        let written = tokio::task::spawn_blocking(move || write_discard_marker(&dir, &reason))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if written.is_ok() {
+            self.discard_marked.store(true, Ordering::SeqCst);
+        }
+        written
     }
 
     /// Turns the cache off for `ns` after an eviction could not be made
@@ -2469,6 +2505,69 @@ fn read_staged(file: &std::fs::File, offset: u64, len: usize) -> std::io::Result
 #[cfg(not(unix))]
 fn read_staged(_file: &std::fs::File, _offset: u64, _len: usize) -> std::io::Result<Bytes> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Writes the discard marker with `reason` and syncs it and its directory.
+fn write_discard_marker(dir: &std::path::Path, reason: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dir.join(DISCARD_MARKER))?;
+    file.write_all(reason.as_bytes())?;
+    file.sync_all()?;
+    sync_dir(dir)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// With the discard marker in `dir`, removes every entry and staged part,
+/// then the marker, so the cache opens empty; a crash part-way repeats it.
+fn discard_if_marked(dir: &std::path::Path) -> Result<()> {
+    let marker = dir.join(DISCARD_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).context(IoSnafu {
+                action: "check for the discard marker",
+                path: marker,
+            });
+        }
+        Ok(_) => {}
+    }
+    for sub in [crate::block_store::slab::SLAB_DIR, STAGING_DIR] {
+        let path = dir.join(sub);
+        match std::fs::remove_dir_all(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context(IoSnafu {
+                    action: "discard the entries in",
+                    path,
+                });
+            }
+            _ => {}
+        }
+    }
+    sync_dir(dir).context(IoSnafu {
+        action: "sync",
+        path: dir.to_path_buf(),
+    })?;
+    std::fs::remove_file(&marker).context(IoSnafu {
+        action: "remove the discard marker",
+        path: marker,
+    })?;
+    sync_dir(dir).context(IoSnafu {
+        action: "sync",
+        path: dir.to_path_buf(),
+    })
 }
 
 /// Removes the staging directory and every part in it.

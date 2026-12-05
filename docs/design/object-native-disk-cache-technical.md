@@ -356,8 +356,12 @@ the wrapper's remembered size for the paths it changes.
   delete leaves an object that is still in the store and no longer resident:
   one refetch, never a deleted object served.
 - **Eviction failure does not block reclamation.** If durable eviction fails,
-  the cache turns itself off for that namespace (stops serving and filling it)
-  and forwards the delete.
+  the cache turns itself off for that namespace (stops serving and filling it),
+  writes and syncs `<cache dir>/DISCARD`, and forwards the delete. The next
+  open finds the marker, removes every slab and staged part, then the marker,
+  and starts empty, so entries that should have been removed are never served
+  after a restart. Only if the marker cannot be written either is the change
+  refused with an error (the disk accepts no writes).
 - **Put, upload or copy onto a resident path.** The target is evicted durably
   first, and no fill of it is written until the store's call returns (an
   upload: until it completes, is aborted or is dropped). Allowlisted paths are

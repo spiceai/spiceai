@@ -17,7 +17,8 @@ limitations under the License.
 //! Writes, renames and deletes through the wrapper: a cached object is
 //! evicted durably before the store changes it, so a deleted or replaced
 //! object is never served, not even after a restart; a failed eviction turns
-//! the cache off for the namespace and still lets the delete through; and the
+//! the cache off for the namespace, is discarded at the next open, and still
+//! lets the delete through unless that cannot be recorded; and the
 //! wrapper remembers the objects uploaded through it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -581,4 +582,86 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
         !slabs.contains(&big),
         "the dropped slab's write is listed: {state:?}"
     );
+}
+
+/// A cache over a slab store in `dir` whose removals fail when `fail_remove`
+/// is set, leaving the entries on disk.
+async fn failing_cache(dir: &std::path::Path) -> (Arc<NodeCache>, Arc<FaultStore>, Arc<SlabStore>) {
+    let slabs = SlabStore::open(dir, 256 * MIB).await.expect("slabs");
+    let failing = Arc::new(FaultStore::new(Arc::clone(&slabs) as Arc<dyn BlockStore>));
+    let cache = testing::with_block_store(
+        config(dir),
+        tuning(),
+        Arc::clone(&failing) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    (cache, failing, slabs)
+}
+
+/// A failed eviction is not forgotten by a restart: the overwrite goes
+/// ahead, and the reopened cache discards the entries it could not remove
+/// instead of serving the replaced bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_eviction_is_not_forgotten_by_a_restart() {
+    let store = Arc::new(TestStore::default());
+    let a = Path::from("t/a.vortex");
+    let (old, new) = (data(6, 2 * MIB), data(7, 2 * MIB));
+    put(&store, a.as_ref(), &old).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    {
+        let (cache, failing, slabs) = failing_cache(tmp.path()).await;
+        let cached = wrap(&cache, &store);
+        read_all(&cached, &a, &old).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 2);
+        failing.fail_remove.store(true, Ordering::SeqCst);
+        cached
+            .put(&a, PutPayload::from_bytes(new.clone()))
+            .await
+            .expect("the overwrite is forwarded although the eviction failed");
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 2, "the old entries are still on disk");
+        drop(cached);
+        drop(cache);
+        slabs.close().await.expect("close");
+    }
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let gets = store.gets();
+    read_all(&cached, &a, &new).await;
+    assert_eq!(store.gets() - gets, 1, "read from the store");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 2, "only the new bytes are cached");
+}
+
+/// When neither the eviction nor the record that the cache must be
+/// discarded can be made durable, the change is refused with an error and
+/// never reaches the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_is_refused_when_a_failed_eviction_cannot_be_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = Arc::new(TestStore::default());
+    let a = Path::from("t/a.vortex");
+    let (old, new) = (data(8, 2 * MIB), data(9, 2 * MIB));
+    put(&store, a.as_ref(), &old).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cache, failing, _slabs) = failing_cache(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    read_all(&cached, &a, &old).await;
+    cache.wait_idle().await;
+    failing.fail_remove.store(true, Ordering::SeqCst);
+    // A directory nothing can be created in: the record cannot be written.
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    std::fs::set_permissions(tmp.path(), mode(0o500)).expect("read-only");
+    let put = cached.put(&a, PutPayload::from_bytes(new)).await;
+    let delete = cached.delete(&a).await;
+    std::fs::set_permissions(tmp.path(), mode(0o700)).expect("writable");
+    let err = put.expect_err("the overwrite is refused");
+    assert!(
+        err.to_string().contains("refused"),
+        "the error says the change was refused: {err}"
+    );
+    delete.expect_err("the delete is refused");
+    let in_store = store.inner.get(&a).await.expect("get").bytes().await.expect("bytes");
+    assert_same(&in_store, &old, "the store still holds the old bytes");
 }

@@ -96,6 +96,9 @@ use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu};
 /// Default slab size.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
 /// Slab indexes loaded concurrently at open.
+/// The block store's subdirectory of the cache directory.
+pub(crate) const SLAB_DIR: &str = "slabs";
+
 const OPEN_CONCURRENCY: usize = 8;
 /// Open slab descriptors kept.
 const FD_CACHE: usize = 512;
@@ -870,7 +873,7 @@ impl SlabStore {
     ///
     /// An I/O error creating or listing the slab directory.
     pub async fn open(dir: &Path, slab_bytes: u64) -> Result<Arc<Self>> {
-        let root = dir.join("slabs");
+        let root = dir.join(SLAB_DIR);
         let r = root.clone();
         let ids = tokio::task::spawn_blocking(move || -> Result<Vec<u32>> {
             owner_dir(&r).context(IoSnafu {
