@@ -148,6 +148,39 @@ pub(crate) async fn post(
     }
 }
 
+/// The `cdc:` dataset a push to `/v1/datasets/{name}/cdc` is for, under the
+/// name the ingest registry keys it by; `None` when no `cdc:` dataset has that
+/// name.
+///
+/// The registry keys a dataset by its parsed name (`'"events"'` in a Spicepod
+/// is `events`) and by that name's bare table name, so the writer accepts the
+/// push a refusal points to. An exact name wins over another dataset's bare
+/// table name.
+#[cfg(feature = "debezium")]
+fn pushed_cdc_dataset(
+    datasets: &[spicepod::component::dataset::Dataset],
+    name: &str,
+) -> Option<String> {
+    use datafusion::common::TableReference;
+
+    let registered: Vec<(&spicepod::component::dataset::Dataset, String)> = datasets
+        .iter()
+        .map(|dataset| (dataset, TableReference::parse_str(&dataset.name).to_string()))
+        .collect();
+    let (dataset, registered) = registered
+        .iter()
+        .find(|(_, registered)| registered == name)
+        .or_else(|| {
+            registered
+                .iter()
+                .find(|(_, registered)| registered.rsplit('.').next() == Some(name))
+        })?;
+    dataset
+        .from
+        .starts_with("cdc:")
+        .then(|| registered.clone())
+}
+
 /// The refusal of a push to `name` on an instance that does not write it: the
 /// change stream that applies pushes runs only on the instance that writes the
 /// dataset's shared acceleration. `None` unless `name` is a `from: cdc:…`
@@ -157,23 +190,11 @@ pub(crate) async fn post(
 async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<String> {
     use datafusion::common::TableReference;
 
-    // The names the ingest registry accepts: a dataset's own name and its
-    // bare table name, so the writer accepts the push the refusal points to.
     let dataset = {
         let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
             .await
             .ok()?;
-        // An exact name wins over another dataset's bare table name.
-        let datasets = &app.as_ref()?.datasets;
-        let dataset = datasets.iter().find(|d| d.name == name).or_else(|| {
-            datasets
-                .iter()
-                .find(|d| d.name.rsplit('.').next().is_some_and(|bare| bare == name))
-        })?;
-        if !dataset.from.starts_with("cdc:") {
-            return None;
-        }
-        dataset.name.clone()
+        pushed_cdc_dataset(&app.as_ref()?.datasets, name)?
     };
     let context = runtime_request_context::RequestContext::current(
         runtime_request_context::AsyncMarker::new().await,
@@ -208,4 +229,45 @@ fn ingest_error_response(err: &IngestError) -> Response {
         IngestError::ApplyTimeout { .. } => (StatusCode::GATEWAY_TIMEOUT, err.to_string()),
     };
     (status, Json(json!({ "message": message }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "debezium")]
+    #[test]
+    fn a_push_finds_its_cdc_dataset_by_the_name_the_registry_keys() {
+        use super::pushed_cdc_dataset;
+        use spicepod::component::dataset::Dataset;
+
+        let datasets = [
+            Dataset::new("cdc:events", r#""events""#),
+            Dataset::new("cdc:orders", "shop.orders"),
+            Dataset::new("cdc:lines", "shop.lines"),
+            Dataset::new("cdc:lines", "lines"),
+            Dataset::new("postgres:public.items", "items"),
+        ];
+        // A quoted name is registered as parsed.
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "events").as_deref(),
+            Some("events")
+        );
+        // A qualified name, and its bare table name.
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "shop.orders").as_deref(),
+            Some("shop.orders")
+        );
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "orders").as_deref(),
+            Some("shop.orders")
+        );
+        // An exact name wins over another dataset's bare table name.
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "lines").as_deref(),
+            Some("lines")
+        );
+        // Only a `cdc:` dataset takes pushes, and only a dataset's names find it.
+        assert_eq!(pushed_cdc_dataset(&datasets, "items"), None);
+        assert_eq!(pushed_cdc_dataset(&datasets, "missing"), None);
+        assert_eq!(pushed_cdc_dataset(&datasets, r#""events""#), None);
+    }
 }
