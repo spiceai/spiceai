@@ -248,6 +248,9 @@ yaml = { path = "../yaml" }
 
 [dev-dependencies]
 cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
+# The HTTP API, for the integration tests that serve it through `start_servers`.
+# Each feature it shares with `runtime` is turned on below with `runtime`'s.
+runtime-http = { path = "../runtime-http" }
 anyhow.workspace = true
 object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which
@@ -335,6 +338,8 @@ tracing-subscriber.workspace = true
 yaml = { path = "../yaml" }
 
 [features]
+# Test-only helpers that `runtime-http`'s unit tests call. Never enabled by a shipped build.
+test-support = []
 adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "data_components/adbc", "datafusion-table-providers/adbc-federation"]
 aws-secrets-manager = ["dep:aws-sdk-sts", "runtime-secrets/aws-secrets-manager"]
 azure-keyvault = ["runtime-secrets/azure-keyvault"]
@@ -343,9 +348,9 @@ bedrock = []
 cosmosdb = []
 cuda = ["llms/cuda"]
 databricks = ["data_components/databricks", "dep:duration-parse"]
-debezium = ["kafka", "data_components/debezium", "runtime-table/debezium"]
+debezium = ["kafka", "data_components/debezium", "runtime-table/debezium", "runtime-http/debezium"]
 delta_lake = ["data_components/delta_lake"]
-dev = ["openapi", "otel-arrow/dev", "mcp"]
+dev = ["openapi", "otel-arrow/dev", "mcp", "runtime-http/dev"]
 dremio = []
 elasticsearch = [
     "data_components/elasticsearch",
@@ -370,7 +375,7 @@ iceberg-write = []
 imap = []
 kafka = ["data_components/kafka", "runtime-table/kafka"]
 keyring-secret-store = ["runtime-secrets/keyring-secret-store"]
-mcp = ["dep:rmcp", "runtime-tools/mcp", "tools/mcp"]
+mcp = ["dep:rmcp", "runtime-tools/mcp", "tools/mcp", "runtime-http/mcp"]
 metal = ["llms/metal"]
 distributed = ["llms/distributed", "models"]
 models = [
@@ -380,6 +385,7 @@ models = [
     "search/llms",
     "llms/local_llm",
     "llms/local_embed",
+    "runtime-http/models",
 ]
 mongodb = [] # marker: gates the driver-free spice_sys/mongodb resume-token checkpoint; connector lives in connector-mongodb
 mssql = ["dep:tiberius", "data_components/mssql"]
@@ -397,6 +403,7 @@ openapi = [
     "runtime-api-types/openapi",
     "runtime-search/openapi",
     "runtime-tools/openapi",
+    "runtime-http/openapi",
 ]
 oracle = ["data_components/oracle"]
 pingora = ["cache/pingora"]

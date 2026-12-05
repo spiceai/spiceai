@@ -1,0 +1,131 @@
+[package]
+description = "The Spice HTTP API, served by spiced"
+edition.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+name = "runtime-http"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+runtime = { path = "../runtime" }
+data-accelerator-api = { path = "../data-accelerator-api" }
+app = { path = "../app" }
+arrow.workspace = true
+arrow-csv.workspace = true
+arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-json.workspace = true
+async-openai.workspace = true
+async-stream.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+axum-extra = { version = "0.12.5", features = ["typed-header", "query"] }
+bytes.workspace = true
+cache = { path = "../cache" }
+chrono.workspace = true
+csv = "1.3.0"
+data_components = { path = "../data_components", features = ["flightsql"] }
+datafusion.workspace = true
+evaluate-api = { path = "../evaluate-api" }
+evaluate-chat = { path = "../evaluate-chat" }
+event_stream = { path = "../event_stream" }
+flight_client = { path = "../flight_client" }
+futures.workspace = true
+gemini-api = { path = "../gemini-api" }
+gemini-chat = { path = "../gemini-chat" }
+headers-accept = "0.3.0"
+http.workspace = true
+http-body = "1.0.1"
+http-body-limit = { path = "../http-body-limit" }
+http-body-util = "0.1.3"
+iceberg.workspace = true
+iceberg-catalog-rest.workspace = true
+iceberg-datafusion.workspace = true
+itertools.workspace = true
+llms = { path = "../llms", default-features = false }
+mediatype = "0.21.0"
+messages-api = { path = "../messages-api" }
+messages-chat = { path = "../messages-chat" }
+model-capabilities = { path = "../model-capabilities" }
+object_store = { workspace = true, features = ["aws", "http", "azure", "gcp"] }
+opentelemetry.workspace = true
+package = { path = "../package" }
+parking_lot.workspace = true
+percent-encoding.workspace = true
+pin-project.workspace = true
+redact = { path = "../redact" }
+reqwest.workspace = true
+rmcp = { workspace = true, optional = true, features = [
+    "client",
+    "server",
+    "transport-io",
+    "transport-child-process",
+    "transport-streamable-http-server",
+    "transport-streamable-http-client-reqwest",
+] }
+runtime-acceleration = { path = "../runtime-acceleration" }
+runtime-api-types = { path = "../runtime-api-types" }
+runtime-auth = { path = "../runtime-auth" }
+runtime-cluster = { path = "../runtime-cluster" }
+runtime-datafusion = { path = "../runtime-datafusion" }
+runtime-metrics = { path = "../runtime-metrics" }
+runtime-object-store = { path = "../runtime-object-store" }
+runtime-query-engine = { path = "../runtime-query-engine" }
+runtime-request-context = { path = "../runtime-request-context" }
+runtime-search = { path = "../runtime-search" }
+runtime-secrets = { path = "../runtime-secrets", default-features = false }
+runtime-status = { path = "../runtime-status" }
+runtime-table = { path = "../runtime-table" }
+runtime-tls = { path = "../runtime-tls" }
+runtime-tools = { path = "../runtime-tools" }
+rustls.workspace = true
+scheduler = { path = "../scheduler" }
+search = { path = "../search", default-features = false, features = [
+    "text_search",
+], optional = false }
+secrecy.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+snafu.workspace = true
+spice-table = { path = "../spice-table" }
+spicepod = { path = "../spicepod" }
+telemetry = { path = "../telemetry" }
+tokio.workspace = true
+tokio-rustls = "0.26.0"
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tools = { path = "../tools" }
+tower = { workspace = true, features = ["util"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-futures.workspace = true
+tracing-subscriber.workspace = true
+util = { path = "../util", features = ["datafusion", "http"] }
+utoipa = { workspace = true, features = ["axum_extras"], optional = true }
+utoipa-swagger-ui = { version = "10", features = [
+    "axum",
+    "vendored",
+], optional = true }
+uuid = { workspace = true, features = ["v4", "v7", "serde"] }
+
+[dev-dependencies]
+# Registers the Cayenne engine, which the tests that accelerate a dataset need.
+accelerator-cayenne = { path = "../accelerators/accelerator-cayenne" }
+runtime = { path = "../runtime", features = ["test-support"] }
+insta = { workspace = true, features = ["json", "redactions"] }
+tempfile.workspace = true
+twox-hash.workspace = true
+
+# The HTTP code keeps the `runtime` feature gates it had inside `runtime`; each one
+# turns on the `runtime` feature of the same name.
+[features]
+debezium = ["runtime/debezium"]
+dev = ["runtime/dev", "openapi", "mcp"]
+mcp = ["runtime/mcp", "dep:rmcp"]
+models = ["runtime/models", "mcp"]
+openapi = ["runtime/openapi", "dep:utoipa", "dep:utoipa-swagger-ui", "mcp"]
+
+[lints]
+workspace = true

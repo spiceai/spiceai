@@ -628,7 +628,13 @@ async fn an_accelerated_dataset_reports_the_query_and_refresh_families() {
         })
         .build();
 
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
 
     tokio::time::timeout(Duration::from_mins(1), Arc::clone(&rt).load_components())
         .await
@@ -726,7 +732,13 @@ async fn a_cayenne_dataset_reports_its_maintenance_and_footprint_families() {
         })
         .build();
 
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     tokio::time::timeout(Duration::from_mins(1), Arc::clone(&rt).load_components())
         .await
         .expect("the dataset to load within a minute");
@@ -849,7 +861,11 @@ async fn a_mid_stream_pool_refusal_is_counted_as_resources_exhausted() {
         })
         .build();
 
-    let rt = Runtime::builder().with_app(app).build().await;
+    let rt = Runtime::builder()
+        .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+        .with_app(app)
+        .build()
+        .await;
 
     // Other tests share this registry and also record failures, so bracket the
     // query and attribute only the change to it.
@@ -971,7 +987,13 @@ async fn start_servers_with_auth(
     drop(http_listener);
 
     let app = AppBuilder::new("flight_request_metrics").build();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     Arc::clone(&rt).load_components().await;
 
     let api_config = Config::new()
@@ -1166,7 +1188,13 @@ async fn runtime_with_results_cache_ttls(
         })
         .build();
 
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     tokio::time::timeout(Duration::from_mins(1), Arc::clone(&rt).load_components())
         .await
         .expect("the dataset to load within a minute");
@@ -1675,7 +1703,13 @@ async fn a_cayenne_refresh_reports_the_rows_it_supersedes_by_reason() {
             ..Default::default()
         })
         .build();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     tokio::time::timeout(Duration::from_mins(1), Arc::clone(&rt).load_components())
         .await
         .expect("the datasets to load within a minute");
@@ -1747,7 +1781,13 @@ async fn a_cayenne_statement_reports_the_rows_it_supersedes() {
             ..Default::default()
         })
         .build();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     tokio::time::timeout(Duration::from_mins(1), Arc::clone(&rt).load_components())
         .await
         .expect("the dataset to load within a minute");
@@ -2277,7 +2317,13 @@ async fn model_request_durations_are_recorded_in_milliseconds() {
             ..Default::default()
         })
         .build();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     tokio::time::timeout(Duration::from_mins(1), Arc::clone(&rt).load_components())
         .await
         .expect("the model and embedding to load within a minute");

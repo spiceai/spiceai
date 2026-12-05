@@ -491,7 +491,7 @@ async fn federated_and_accelerated_postgres_answers_match_postgres() -> Result<(
             }
             let app = app.build();
             configure_test_datafusion();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_mins(2)) => {
                     anyhow::bail!("Timed out waiting for the datasets to load");

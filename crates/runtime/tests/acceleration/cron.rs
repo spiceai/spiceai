@@ -88,7 +88,13 @@ async fn test_cron_schedule_creates() -> Result<(), anyhow::Error> {
                 .build();
 
             configure_test_datafusion();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
@@ -177,7 +183,13 @@ async fn test_multiple_cron_schedule_creates() -> Result<(), anyhow::Error> {
             let app = app.build();
 
             configure_test_datafusion();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             // align schedule start to be at least a few seconds before the next 10th second
             tokio::time::sleep(time_till_second(10, Some(2))).await;
@@ -321,6 +333,7 @@ async fn test_cron_reload() -> Result<(), anyhow::Error> {
 
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_app(app)
                     .with_pods_watcher(pods_watcher)
                     .build()
@@ -449,7 +462,13 @@ async fn test_append_cron_schedule() -> Result<(), anyhow::Error> {
             .expect("Should load app from spicepod string");
 
             configure_test_datafusion();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
@@ -547,7 +566,13 @@ async fn test_cron_view() -> Result<(), anyhow::Error> {
             .expect("Should load app from spicepod string");
 
             configure_test_datafusion();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {

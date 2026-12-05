@@ -1832,7 +1832,7 @@ mod tests {
             let (stream, _) = listener.accept().await.expect("to accept connection");
             process_tls_tcp_stream(
                 stream,
-                crate::http::test_tls_acceptor(),
+                crate::http_server::test_tls_acceptor(),
                 ClientAuthEnforcement::Disabled,
                 prometheus::Registry::new(),
                 None,

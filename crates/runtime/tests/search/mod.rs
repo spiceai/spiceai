@@ -756,7 +756,13 @@ pub async fn start_app(app: App) -> Result<Config, anyhow::Error> {
     register_test_connectors().await;
     configure_test_datafusion();
     let api_config = create_api_bindings_config();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
 
     let _ = init_tracing_with_task_history(DEFAULT_TRACING_MODELS, &rt);
 

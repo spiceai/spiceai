@@ -55,6 +55,7 @@ async fn test_enabled_cors_endpoints() -> Result<(), anyhow::Error> {
 
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_app(
                         AppBuilder::new("test")
                             .with_cors_config(CorsConfig {
@@ -135,6 +136,7 @@ async fn test_disabled_cors_endpoints() -> Result<(), anyhow::Error> {
             // Default cors config is disabled
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_app(AppBuilder::new("test").build())
                     .build()
                     .await,

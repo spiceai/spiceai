@@ -414,7 +414,13 @@ impl Spice {
 
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(
+            Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                .with_app(app)
+                .build()
+                .await,
+        );
 
         // `Full`: the request of each round, whole.
         let (tracing, trace_provider) = init_tracing_with_task_history_captured_context(

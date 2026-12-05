@@ -110,6 +110,7 @@ async fn test_tls_endpoints() -> Result<(), anyhow::Error> {
 
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
                     .with_app(app)
                     .build()

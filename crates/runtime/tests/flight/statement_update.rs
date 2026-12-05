@@ -104,8 +104,9 @@ async fn start_cayenne_flight_app(
     let registry = prometheus::Registry::new();
 
     configure_test_datafusion();
-    let rt_builder =
-        Runtime::builder().with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry);
+    let rt_builder = Runtime::builder()
+        .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+        .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry);
 
     let app = app::AppBuilder::new("flightsql_statement_update_test")
         .with_catalog(catalog)

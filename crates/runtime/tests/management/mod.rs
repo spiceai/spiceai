@@ -90,7 +90,7 @@ async fn management_data_export() -> Result<(), anyhow::Error> {
                 .with_management(management)
                 .build();
 
-            let rt =Arc::new(Runtime::builder()
+            let rt =Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                 .with_app(app)
                 .build()
                 .await);
@@ -196,7 +196,13 @@ async fn create_data_export_endpoint() -> Result<DataExportEndpoint, anyhow::Err
         .with_runtime(runtime_recording_query_previews())
         .build();
 
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
 
     // Load components to initialize 'spice.runtime.task_history'
     Arc::clone(&rt).load_components().await;
@@ -274,7 +280,7 @@ async fn management_minimal_block_missing_secret_errors_before_region() -> Resul
             let app = AppBuilder::new("management_minimal_missing_secret")
                 .with_management(management)
                 .build();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
             Arc::clone(&rt).load_components().await;
 
             let management_status = rt
@@ -327,7 +333,13 @@ async fn management_minimal_block_defaults_region() -> Result<(), anyhow::Error>
             let app = AppBuilder::new("management_minimal_block")
                 .with_management(management)
                 .build();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
             Arc::clone(&rt).load_components().await;
 
             let management_status = rt

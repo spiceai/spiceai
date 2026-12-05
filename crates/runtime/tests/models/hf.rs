@@ -115,7 +115,7 @@ mod nsql {
                 let api_config = create_api_bindings_config();
                 let http_base_url = format!("http://{}", api_config.http_bind_address);
 
-                let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+                let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
                 let (_tracing, trace_provider) = init_tracing_with_task_history(DEFAULT_TRACING_MODELS, &rt);
 
@@ -448,7 +448,7 @@ async fn huggingface_test_chat_completion() -> Result<(), anyhow::Error> {
 
         let api_config = create_api_bindings_config();
         let http_base_url = format!("http://{}", api_config.http_bind_address);
-        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
 
         let rt_ref_copy = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -520,7 +520,13 @@ async fn huggingface_test_gemma_chat_completion() -> Result<(), anyhow::Error> {
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {
@@ -590,7 +596,13 @@ async fn huggingface_test_gemma4_chat_completion() -> Result<(), anyhow::Error> 
 
             let api_config = create_api_bindings_config();
             let http_base_url = format!("http://{}", api_config.http_bind_address);
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
 
             let rt_ref_copy = Arc::clone(&rt);
             tokio::spawn(async move {

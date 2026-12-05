@@ -1,6 +1,6 @@
 ---
 name: verify-request-metric-labels
-description: Live-check that HTTP request metrics (http_requests, http_requests_total, http_requests_duration_ms) never take label values from caller-chosen headers, and that 401 responses carry no client dimension. Use after touching track_metrics in crates/runtime/src/http/routes.rs, RequestContext dimensions in crates/runtime-request-context, or the auth layer order.
+description: Live-check that HTTP request metrics (http_requests, http_requests_total, http_requests_duration_ms) never take label values from caller-chosen headers, and that 401 responses carry no client dimension. Use after touching track_metrics in crates/runtime-http/src/routes.rs, RequestContext dimensions in crates/runtime-request-context, or the auth layer order.
 ---
 
 # Verify request metric labels against a live runtime

@@ -417,7 +417,11 @@ async fn test_cayenne_with_partitioned_tpch() -> Result<(), String> {
                 .build();
 
             configure_test_datafusion();
-            let rt = Runtime::builder().with_app(app).build().await;
+            let rt = Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                .with_app(app)
+                .build()
+                .await;
             let cloned_rt = Arc::new(rt.clone());
 
             // Set a timeout for the test
@@ -564,7 +568,7 @@ async fn test_cayenne_s3_express_multi_zone_live() -> Result<(), String> {
                 .build();
 
             configure_test_datafusion();
-            let rt = Runtime::builder().with_app(app).build().await;
+            let rt = Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await;
             let cloned_rt = Arc::new(rt.clone());
 
             tokio::select! {
@@ -861,6 +865,7 @@ async fn test_cayenne_doput_upsert_cycle_stale() -> Result<(), String> {
             let registry = prometheus::Registry::new();
             let rt = Arc::new(
                 Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                     .with_metrics_server(
                         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port),
                         registry,
@@ -1048,6 +1053,7 @@ impl CayenneTestHarness {
         let registry = prometheus::Registry::new();
         let rt = Arc::new(
             Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                 .with_metrics_server(
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port),
                     registry,
@@ -2193,7 +2199,11 @@ async fn datalake_e2e_inner(
             ))
             .build();
         configure_test_datafusion();
-        let rt = Runtime::builder().with_app(app).build().await;
+        let rt = Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await;
         let cloned_rt = Arc::new(rt.clone());
         tokio::select! {
             () = tokio::time::sleep(Duration::from_mins(4)) => {
@@ -2261,7 +2271,11 @@ async fn datalake_e2e_inner(
                 RefreshMode::Append,
             ))
             .build();
-        let rt = Runtime::builder().with_app(app).build().await;
+        let rt = Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await;
         let cloned_rt = Arc::new(rt.clone());
         tokio::select! {
             () = tokio::time::sleep(Duration::from_mins(4)) => {

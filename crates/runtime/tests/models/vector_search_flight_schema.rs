@@ -145,7 +145,13 @@ async fn start_runtime(dir: &std::path::Path) -> Result<(Arc<Runtime>, Channel),
     configure_test_datafusion();
     let api_config = create_api_bindings_config();
     let flight_url = format!("http://{}", api_config.flight_bind_address);
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
 
     let servers = Arc::clone(&rt);
     tokio::spawn(async move {

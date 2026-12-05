@@ -96,7 +96,7 @@ async fn write_mode_acceleration_is_refused_with_a_default_change_stream() {
             let app = AppBuilder::new("cdc_write_mode_acceleration")
                 .with_dataset(dataset)
                 .build();
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
             // A refused dataset is retried, so loading never finishes: watch its status.
             let load = tokio::spawn(Arc::clone(&rt).load_components());
             let name = datafusion::common::TableReference::from("orders");
@@ -173,7 +173,7 @@ async fn cdc_ingest_json_create_update_delete() -> anyhow::Result<()> {
                 .with_dataset(cdc_orders_dataset())
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
             let load_rt = Arc::clone(&rt);
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_mins(1)) => {
@@ -415,7 +415,7 @@ async fn cdc_ingest_delete_removes_a_cayenne_memory_mode_row() -> anyhow::Result
                 .with_dataset(cdc_orders_dataset_cayenne_memory())
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).with_app(app).build().await);
             let load_rt = Arc::clone(&rt);
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_mins(1)) => {

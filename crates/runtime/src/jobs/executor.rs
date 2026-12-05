@@ -28,7 +28,7 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 
 use crate::datafusion::DataFusion;
 use crate::datafusion::query::{QueryBuilder, QueryHandle, QueryHandleError};
-use crate::http::v1::queries::SubmitQueryRequest;
+use crate::jobs::SubmitQueryRequest;
 use crate::jobs::state::JobErrorCode;
 
 use super::Result;
@@ -854,8 +854,9 @@ impl JobExecutor {
 
     /// Counts `bytes` of results expiring at `expires_at_ms` against `owner`'s budget here, as a
     /// finished query's result.
-    #[cfg(test)]
-    pub(crate) fn keep_stored_for_test(&self, owner: &str, bytes: u64, expires_at_ms: u64) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn keep_stored_for_test(&self, owner: &str, bytes: u64, expires_at_ms: u64) {
         self.runner.budgets.keep_stored(
             owner,
             StoredEntry {

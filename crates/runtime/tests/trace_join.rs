@@ -55,6 +55,7 @@ async fn start_empty_runtime() -> anyhow::Result<String> {
 
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_app(AppBuilder::new("trace_join").build())
             .build()
             .await,

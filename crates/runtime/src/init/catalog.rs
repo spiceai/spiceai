@@ -181,7 +181,8 @@ impl Runtime {
     }
 
     /// Returns a list of valid catalogs from the given App, skipping any that fail to parse and logging an error for them.
-    pub(crate) fn get_valid_catalogs(
+    #[must_use]
+    pub fn get_valid_catalogs(
         self: Arc<Self>,
         app: &Arc<App>,
         log_errors: LogErrors,

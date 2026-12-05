@@ -234,7 +234,13 @@ async fn start_runtime_with(model: Model) -> anyhow::Result<String> {
     drop(http_listener);
 
     let app = AppBuilder::new("chat_tool_use").with_model(model).build();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+            .with_app(app)
+            .build()
+            .await,
+    );
     Arc::clone(&rt).load_components().await;
 
     let api_config = Config::new()

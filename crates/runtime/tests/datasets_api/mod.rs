@@ -189,7 +189,13 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
                 .with_dataset(get_s3_parquet_dataset("test_dataset"))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
             let cloned_rt = Arc::clone(&rt);
 
             // Start the servers
@@ -243,7 +249,9 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
             // compared here, against a real runtime, on every status this test
             // drives the dataset through.
             assert_eq!(
-                serde_json::to_value(runtime::dataset_infos_with_status(&rt).await)?,
+                serde_json::to_value(
+                    runtime_http::v1::datasets::dataset_infos_with_status(&rt).await
+                )?,
                 datasets_json,
                 "GetDatasets must answer the /v1/datasets?status=true document (Ready)"
             );
@@ -279,7 +287,9 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
 
             let datasets_json: Value = response.json().await?;
             assert_eq!(
-                serde_json::to_value(runtime::dataset_infos_with_status(&rt).await)?,
+                serde_json::to_value(
+                    runtime_http::v1::datasets::dataset_infos_with_status(&rt).await
+                )?,
                 datasets_json,
                 "GetDatasets must answer the /v1/datasets?status=true document (Error)"
             );
@@ -350,7 +360,13 @@ async fn test_datasets_api_permission_edge_cases_update_statuses() -> Result<(),
                 .with_dataset(get_permission_status_dataset("permission_denied"))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
             let cloned_rt = Arc::clone(&rt);
 
             tokio::spawn(async move {
@@ -445,7 +461,13 @@ async fn test_datasets_api_without_status_param() -> Result<(), anyhow::Error> {
                 .with_dataset(get_s3_parquet_dataset("test_dataset_no_status"))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
             let cloned_rt = Arc::clone(&rt);
 
             tokio::spawn(async move {
@@ -550,7 +572,13 @@ async fn test_datasets_api_csv_format() -> Result<(), anyhow::Error> {
                 .with_dataset(get_permission_status_dataset("permission_denied"))
                 .build();
 
-            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
             let cloned_rt = Arc::clone(&rt);
 
             tokio::spawn(async move {

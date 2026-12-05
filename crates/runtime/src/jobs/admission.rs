@@ -351,7 +351,7 @@ impl Budgets {
     }
 
     /// Counts `stored` against `owner`'s budget until it expires, as a finished query's result.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn keep_stored(&self, owner: &str, stored: StoredEntry) {
         self.callers
             .lock()

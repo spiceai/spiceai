@@ -62,6 +62,7 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
             let app = app::AppBuilder::new("test_app").build();
 
             let rt = Runtime::builder()
+                .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
                 .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
                 .with_app(app)
                 .build()

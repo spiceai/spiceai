@@ -78,6 +78,7 @@ async fn rows(runtime: &Arc<Runtime>, sql: &str) -> anyhow::Result<Vec<RecordBat
 async fn start_sidecar(name: &str, dataset: Dataset) -> anyhow::Result<Arc<Runtime>> {
     let sidecar = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_app(AppBuilder::new(name).with_dataset(dataset).build())
             .with_runtime_config(Config {
                 cluster: ClusterConfig::default().with_role(Role::Sidecar),
@@ -140,6 +141,7 @@ datasets:
     configure_test_datafusion();
     let upstream = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_app(AppBuilder::build_from_path(dir.to_path_buf()).await?)
             .build()
             .await,
