@@ -155,8 +155,9 @@ pub(crate) async fn post(
 /// A push finds a dataset by the names the ingest registry keys it by: its
 /// parsed name, unquoted (`'"events"'` in a Spicepod is `events`), and that
 /// name's bare table name, so the writer accepts the push a refusal points
-/// to. Only `cdc:` datasets are registered, so only they are matched: a
-/// dataset of another kind never hides a `cdc:` dataset's bare name. An exact
+/// to. Only datasets whose source is `cdc` (`from: cdc:…`, `cdc/…` or
+/// `cdc://…`) are registered, so only they are matched: a dataset of another
+/// kind never hides a `cdc` dataset's bare name. An exact
 /// name wins over another `cdc:` dataset's bare table name. The parsed
 /// name is returned as it is, never parsed again from its unquoted text,
 /// which would fold a quoted mixed-case name (`'"Events"'`) to lowercase.
@@ -169,7 +170,7 @@ fn pushed_cdc_dataset(
 
     let registered: Vec<(TableReference, String)> = datasets
         .iter()
-        .filter(|dataset| dataset.from.starts_with("cdc:"))
+        .filter(|dataset| is_cdc_source(&dataset.from))
         .map(|dataset| {
             let parsed = TableReference::parse_str(&dataset.name);
             let key = parsed.to_string();
@@ -185,6 +186,13 @@ fn pushed_cdc_dataset(
                 .find(|(_, key)| key.rsplit('.').next() == Some(name))
         })
         .map(|(parsed, _)| parsed.clone())
+}
+
+/// Whether `from` selects the `cdc` connector, as the runtime reads a
+/// dataset's source: the text before the first `://`, `:` or `/`.
+#[cfg(feature = "debezium")]
+fn is_cdc_source(from: &str) -> bool {
+    runtime_component::find_first_delimiter(from).is_some_and(|(at, _)| &from[..at] == "cdc")
 }
 
 /// The refusal of a push to `name` on an instance that does not write it: the
@@ -250,6 +258,9 @@ mod tests {
             Dataset::new("postgres:public.items", "items"),
             Dataset::new("cdc:items", "shop.items"),
             Dataset::new("postgres:public.goods", "goods"),
+            Dataset::new("cdc/slashed", "slashed"),
+            Dataset::new("cdc://schemed", "schemed"),
+            Dataset::new("cdcx:prefixed", "prefixed"),
         ];
         // A quoted name is found by its unquoted text, and keeps its case.
         assert_eq!(
@@ -280,6 +291,16 @@ mod tests {
             Some(TableReference::partial("shop", "items"))
         );
         // Only a `cdc:` dataset takes pushes, and only a dataset's names find it.
+        // Every spelling of the `cdc` source the runtime accepts.
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "slashed"),
+            Some(TableReference::bare("slashed"))
+        );
+        assert_eq!(
+            pushed_cdc_dataset(&datasets, "schemed"),
+            Some(TableReference::bare("schemed"))
+        );
+        assert_eq!(pushed_cdc_dataset(&datasets, "prefixed"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, "goods"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, "missing"), None);
         assert_eq!(pushed_cdc_dataset(&datasets, "mixed"), None);
