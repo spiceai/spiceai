@@ -62,7 +62,9 @@ type DatafusionConfigurationCallback = fn(&mut DataFusion);
 const CAYENNE_FOOTER_CACHE_MB_PARAM: &str = "cayenne_footer_cache_mb";
 const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
 /// The node disk cache's budget in MiB for Cayenne data in an `s3://`
-/// `runtime.state.location`; unset sizes it from memory, `0` turns it off.
+/// `runtime.state.location`; `0` turns it off. Unset, it is most of the volume
+/// when `cayenne_disk_cache_path` is set, otherwise half the volume, or in a
+/// container an eighth of memory clamped to 2–16 GiB.
 const CAYENNE_DISK_CACHE_MB_PARAM: &str = "cayenne_disk_cache_mb";
 /// The directory the node disk cache keeps its files in; unset, it is
 /// `<data dir>/cache/objects`. A relative path is against the working directory.
