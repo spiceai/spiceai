@@ -63,6 +63,9 @@ fn crc32c_concat(a: &[u8], b: &[u8]) -> u32 {
 
 pub(crate) const HEADER_LEN: usize = 4096;
 const MIN_CHUNK_LOG2: u8 = 16;
+/// The smallest chunk a resident read reads, and so the most a small hit
+/// holds beyond its own bytes.
+pub(crate) const MIN_CHUNK_BYTES: usize = 1 << MIN_CHUNK_LOG2;
 const MAX_CHUNKS: usize = 64;
 const MAGIC: [u8; 4] = *b"OSCB";
 const VERSION: u16 = 3;

@@ -278,7 +278,9 @@ A read of bytes `[start, end)` touches blocks `start / 1 MiB` through
 `(end − 1) / 1 MiB`. Block `i` covers `[i × 1 MiB, min((i + 1) × 1 MiB,
 size))`; the last block of an object is short. Products saturate before they
 are capped at the size, so the math is exact for any `u64` size. The read
-returns one slice per block, cut to the requested range, without copies.
+returns one slice per block, cut to the requested range, without copies; a
+fetched part of at most 64 KiB is copied, so a caller keeping a small range
+does not hold the GET's buffer.
 
 ### Claim, look up, fetch
 

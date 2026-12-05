@@ -127,7 +127,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
-use crate::block_store::codec::{HEADER_LEN, entry_len};
+use crate::block_store::codec::{HEADER_LEN, MIN_CHUNK_BYTES, entry_len};
 use crate::block_store::{
     BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, StoredMeta,
 };
@@ -1897,9 +1897,15 @@ impl NodeCache {
                 if partial[j] {
                     return Ok(blk);
                 }
-                let from = range.start.max(s.start) - s.start;
-                let to = range.end.min(s.end) - s.start;
-                Ok(blk.slice(to_usize(from)..to_usize(to)))
+                let from = to_usize(range.start.max(s.start) - s.start);
+                let to = to_usize(range.end.min(s.end) - s.start);
+                // A fetched block is a slice of its GET's buffer (up to 8 MiB):
+                // a small part is copied so a caller keeping it holds no more
+                // than a small hit would.
+                if to - from <= MIN_CHUNK_BYTES {
+                    return Ok(Bytes::copy_from_slice(&blk[from..to]));
+                }
+                Ok(blk.slice(from..to))
             })
             .collect::<Result<Vec<Bytes>, ReadError>>()?;
         Ok(Served {

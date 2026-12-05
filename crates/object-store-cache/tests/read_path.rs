@@ -2817,3 +2817,47 @@ async fn read_miss_does_not_wait_for_the_write_queue() {
     );
     stuck.open_gate();
 }
+
+/// A small range fetched on a miss holds only its own bytes, not the GET's
+/// buffer of up to 8 MiB, as a small resident read holds only its chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_miss_holds_only_its_own_bytes() {
+    let store = Arc::new(TestStore::default());
+    let path = Path::from("d/large.vortex");
+    let bytes = data(44, 8 * MIB);
+    put(&store, path.as_ref(), &bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let range = 3 * MIB + 100..3 * MIB + 100 + 4096;
+    let mut got = cached
+        .get_ranges(&path, std::slice::from_ref(&range))
+        .await
+        .expect("read");
+    assert_eq!(store.gets.load(Ordering::SeqCst), 1, "the range missed");
+    let got = got.pop().expect("one range");
+    assert_same(
+        &got,
+        &bytes.slice(
+            usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end"),
+        ),
+        "small miss",
+    );
+    // A slice of a larger buffer is not uniquely owned (the store keeps the
+    // in-memory object), so only a copy converts.
+    let held = got
+        .try_into_mut()
+        .map_err(|shared| format!("{} bytes share a larger buffer", shared.len()))
+        .expect("the range owns its buffer outright");
+    assert_eq!(
+        held.capacity(),
+        4096,
+        "a 4 KiB miss holds {} bytes",
+        held.capacity()
+    );
+    cache.wait_idle().await;
+}
