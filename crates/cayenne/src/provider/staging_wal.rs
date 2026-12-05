@@ -168,7 +168,9 @@ impl CayenneStagedAppend {
         staging_snapshot_id: String,
         row_count: u64,
     ) -> Self {
-        // An append at its final keys commits to the snapshot it wrote into.
+        // An append at its final keys commits to the snapshot it wrote into, or,
+        // when it follows the current snapshot, to whichever is current when it
+        // applies (`PreparedStagedAppend::snapshot_to_commit_into`).
         let target_snapshot_id = table
             .uncommitted_files()
             .final_key_directory(&staging_snapshot_id)
@@ -879,14 +881,28 @@ impl PreparedStagedAppend {
         }
     }
 
-    fn ensure_current_snapshot_target_unchanged(&self) -> Result<()> {
+    /// The snapshot this append commits into, read under the caller's
+    /// `write_lock` and listing fence, which every pass that replaces the
+    /// current snapshot takes to commit: its target, or for a current-snapshot
+    /// append that follows a replaced snapshot
+    /// ([`CayenneTableProvider::appends_follow_snapshot_replacement`]) the
+    /// snapshot current now. A current-snapshot append whose target was
+    /// replaced and that cannot follow it is refused.
+    fn snapshot_to_commit_into(&self) -> Result<String> {
         if self.target_kind != StagingWalTargetKind::CurrentSnapshot {
-            return Ok(());
+            return Ok(self.target_snapshot_id.clone());
         }
 
         let current_snapshot_id = self.table.get_current_snapshot_id();
         if current_snapshot_id == self.target_snapshot_id {
-            return Ok(());
+            return Ok(current_snapshot_id);
+        }
+        if self
+            .table
+            .uncommitted_files()
+            .final_key_write_follows_current(&self.staging_snapshot_id)
+        {
+            return Ok(current_snapshot_id);
         }
         // An append at its final keys has no staging WAL to resolve: it is not
         // committed, its files are orphans, and it can be retried.
@@ -938,9 +954,9 @@ impl PreparedStagedAppend {
         // holds `listing_fence.read()` across DataFusion's listing call) can
         // interleave with the move and observe a torn directory snapshot.
         let _fence = self.table.lock_listing_fence_write_owned().await;
-        self.ensure_current_snapshot_target_unchanged()?;
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &target_snapshot_id)
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -978,9 +994,9 @@ impl PreparedStagedAppend {
     /// Returns an error if moving the staged files or removing the WAL fails.
     pub async fn apply_under_held_barrier(&self) -> Result<()> {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
-        self.ensure_current_snapshot_target_unchanged()?;
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &target_snapshot_id)
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -1006,7 +1022,10 @@ impl PreparedStagedAppend {
     }
 
     /// The snapshot containing this prepared append's complete post-commit
-    /// contents.
+    /// contents. A current-snapshot append that follows a replaced snapshot
+    /// commits into the one current when it applies instead; no caller that
+    /// reads this publishes one (only an append with no primary key follows, and
+    /// the cross-partition barrier pins its appends).
     #[must_use]
     pub fn target_snapshot_id(&self) -> &str {
         &self.target_snapshot_id
@@ -1354,8 +1373,13 @@ impl CayenneTableProvider {
         }
 
         let staging_snapshot_id = Self::new_staging_snapshot_id();
+        // Its caller may publish it through a cross-partition barrier that
+        // records the snapshot it commits into, so it stays pinned to that one.
         let (_, final_key_write) = self
-            .begin_append_into_current_snapshot(&staging_snapshot_id)
+            .begin_append_into_current_snapshot(
+                &staging_snapshot_id,
+                super::uncommitted_files::FinalKeyTarget::Pinned,
+            )
             .await;
         if final_key_write.is_none() {
             self.clear_new_staging_snapshot_dir(&staging_snapshot_id)

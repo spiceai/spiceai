@@ -4968,6 +4968,44 @@ pub(crate) fn ensure_outcome_known(
     Ok(())
 }
 
+/// Marks its table's publication outcome unknown when dropped armed: by a
+/// caller cancelled once its catalog commit could have landed and before this
+/// process published the commit's outcome in memory. The catalog may then hold
+/// a change the table does not serve, so the table refuses work until it is
+/// reloaded from its catalog
+/// ([`CayenneTableProvider::mark_publication_outcome_unknown`]). Armed under
+/// the listing fence its commit holds, it drops before the fence on a
+/// cancellation, so the next holder of the fence sees the mark.
+#[must_use]
+struct CommitOutcomeGuard<'a> {
+    table: &'a CayenneTableProvider,
+    armed: bool,
+}
+
+impl<'a> CommitOutcomeGuard<'a> {
+    fn arm(table: &'a CayenneTableProvider) -> Self {
+        Self { table, armed: true }
+    }
+
+    /// The commit's outcome is published in memory, or known not to have
+    /// landed.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CommitOutcomeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            tracing::debug!(
+                table = self.table.table_metadata.table_name.as_str(),
+                "A commit was cancelled before its outcome was published, so the table reloads from its catalog"
+            );
+            self.table.mark_publication_outcome_unknown();
+        }
+    }
+}
+
 pub(crate) fn record_cayenne_write_phase(table_name: &str, phase: &'static str, start: Instant) {
     let elapsed = start.elapsed();
     tracing::debug!(
@@ -7725,6 +7763,24 @@ impl CayenneTableProvider {
         self.data_in_store()
     }
 
+    /// Whether an append that writes at final keys may commit into whichever
+    /// snapshot is current when it publishes, rather than the one it began in
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsCurrent`]).
+    ///
+    /// Two things tie an append to the snapshot it began in, and such a table
+    /// has neither. Its files' location: on a table in the object-native
+    /// location every snapshot's files are directly under the table's directory,
+    /// so the files an append wrote are where any snapshot's files are. Its
+    /// rows' dependence on the rows it began over: a table without a primary key
+    /// holds no key for an append to supersede, so an append's rows are the
+    /// same whichever snapshot they join, and committing them after a pass that
+    /// replaced the snapshot is the order in which they commit.
+    pub(crate) fn appends_follow_snapshot_replacement(&self) -> bool {
+        self.writes_at_final_keys()
+            && self.data_in_object_native_location()
+            && self.table_metadata.primary_key.is_empty()
+    }
+
     /// The snapshot the staged append `staging_snapshot_id` commits into: the
     /// current one. When the table writes at final keys
     /// ([`Self::writes_at_final_keys`]) the append's final-key write into it
@@ -7732,18 +7788,34 @@ impl CayenneTableProvider {
     /// before it commits. Call it before the append writes its first file; with
     /// no guard returned, the append stages its files.
     ///
+    /// `target` is the snapshot the append's publish commits into. An append
+    /// whose publish reads the current snapshot when it applies asks to follow
+    /// it ([`super::uncommitted_files::FinalKeyTarget::FollowsCurrent`]); it
+    /// does so only on a table whose appends may
+    /// ([`Self::appends_follow_snapshot_replacement`]), and is pinned to the
+    /// snapshot returned otherwise.
+    ///
     /// The snapshot is read and the write begun under `listing_fence.read()`.
-    /// A compaction checks for such writes and flips the current snapshot inside
-    /// one `listing_fence.write()` ([`Self::final_key_append_open_into`]), so an
-    /// append that begins here either begins before that check, which then
-    /// sees it, or after the flip, and writes into the new snapshot.
+    /// A compaction checks for writes pinned to the snapshot it replaces and
+    /// flips the current snapshot inside one `listing_fence.write()`
+    /// ([`Self::pinned_final_key_append_open_into`]), so a pinned append that
+    /// begins here either begins before that check, which then sees it, or
+    /// after the flip, and writes into the new snapshot.
     pub(crate) async fn begin_append_into_current_snapshot(
         &self,
         staging_snapshot_id: &str,
+        target: super::uncommitted_files::FinalKeyTarget,
     ) -> (String, Option<super::uncommitted_files::FinalKeyWriteGuard>) {
+        use super::uncommitted_files::FinalKeyTarget;
         if !self.writes_at_final_keys() {
             return (self.get_current_snapshot_id(), None);
         }
+        let target = match target {
+            FinalKeyTarget::FollowsCurrent if self.appends_follow_snapshot_replacement() => {
+                FinalKeyTarget::FollowsCurrent
+            }
+            FinalKeyTarget::FollowsCurrent | FinalKeyTarget::Pinned => FinalKeyTarget::Pinned,
+        };
         let _fence = self.listing_fence.read().await;
         let target_snapshot_id = self.get_current_snapshot_id();
         #[cfg(test)]
@@ -7752,6 +7824,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.uncommitted_files),
             staging_snapshot_id,
             &target_snapshot_id,
+            target,
         );
         (target_snapshot_id, Some(write))
     }
@@ -7772,14 +7845,18 @@ impl CayenneTableProvider {
                 Arc::clone(&self.uncommitted_files),
                 staging_snapshot_id,
                 target_snapshot_id,
+                super::uncommitted_files::FinalKeyTarget::Pinned,
             )
         })
     }
 
     /// Whether a compaction that replaces `source_snapshot_id` must not commit
-    /// now, because an append is writing at final keys into that snapshot's
-    /// directory: such an append commits into that snapshot and no other, so the
-    /// replacement would leave its files outside the table and refuse its commit.
+    /// now, because an append pinned to that snapshot is writing at final keys
+    /// into its directory: such an append commits into that snapshot and no
+    /// other, so the replacement would leave its files outside the table and
+    /// refuse its commit. An append that follows the current snapshot
+    /// ([`Self::appends_follow_snapshot_replacement`]) does not hold the
+    /// compaction off: it commits into the compaction's snapshot.
     ///
     /// An append chooses the current snapshot as its directory and begins its
     /// final-key write under `listing_fence.read()`
@@ -7788,9 +7865,9 @@ impl CayenneTableProvider {
     /// flip therefore orders every append either before the check, where it is
     /// seen, or after the flip, where it writes into the new snapshot, and waits
     /// for no writer.
-    pub(crate) fn final_key_append_open_into(&self, source_snapshot_id: &str) -> bool {
+    pub(crate) fn pinned_final_key_append_open_into(&self, source_snapshot_id: &str) -> bool {
         self.uncommitted_files
-            .has_final_key_write_into(source_snapshot_id)
+            .has_pinned_final_key_write_into(source_snapshot_id)
     }
 
     /// Whether the staged append `staging_snapshot_id` writes at final keys and
@@ -7981,6 +8058,26 @@ impl CayenneTableProvider {
         !self.inflight_staging_appends.lock().is_empty()
     }
 
+    /// Whether an append is staged and not yet published that commits into the
+    /// snapshot it began in. A pass that replaces the current snapshot waits for
+    /// such an append, or declines; an append that follows the current snapshot
+    /// ([`Self::appends_follow_snapshot_replacement`]) commits into the pass's
+    /// snapshot instead, so it is not counted. An append counted before it
+    /// begins its write is counted as pinned.
+    pub(crate) fn has_inflight_staging_appends_pinned_to_their_snapshot(&self) -> bool {
+        let staged: Vec<String> = self
+            .inflight_staging_appends
+            .lock()
+            .keys()
+            .cloned()
+            .collect();
+        staged.iter().any(|staging| {
+            !self
+                .uncommitted_files
+                .final_key_write_follows_current(staging)
+        })
+    }
+
     /// Whether a write that tombstones keys waits for the appends staged before
     /// it to commit ([`Self::lock_write_after_staged_appends`]): the table
     /// deletes by key and upserts, so an append still staging can hold a new
@@ -8086,6 +8183,26 @@ impl CayenneTableProvider {
     pub(crate) async fn drain_inflight_staged_writes(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.staged_writes_inflight_by_others() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// [`Self::drain_inflight_staged_writes`] for a pass that replaces the
+    /// current snapshot: it leaves out the appends that follow the current
+    /// snapshot ([`Self::appends_follow_snapshot_replacement`]), which commit
+    /// into the pass's snapshot and so need not be waited for.
+    pub(crate) async fn drain_staged_writes_pinned_to_their_snapshot(
+        &self,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.staging_appends_pinned_inflight_by_others()
+            || self.inline_changes_unpublished_by_others()
+        {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -11864,7 +11981,10 @@ impl CayenneTableProvider {
     /// Commits the append `write_key`, which wrote its files once at their final
     /// keys in `directory`, to `target_snapshot_id`: one commit records the files
     /// in that snapshot's manifest, which is what makes them part of the table.
-    /// Nothing is copied, moved, listed or deleted.
+    /// Nothing is copied, moved, listed or deleted. The target is the snapshot
+    /// the append wrote into, or for an append that follows the current snapshot
+    /// ([`Self::appends_follow_snapshot_replacement`]) the one current now, whose
+    /// files are where the append's are.
     ///
     /// When the commit fails, its outcome may still be that it landed, so the
     /// files are neither deleted nor held any longer: from then on the table's
@@ -11881,8 +12001,14 @@ impl CayenneTableProvider {
         directory: &str,
         target_snapshot_id: &str,
     ) -> Result<()> {
+        let table_id = self.table_metadata.table_id.as_str();
         ensure!(
-            directory == target_snapshot_id,
+            directory == target_snapshot_id
+                || (self
+                    .uncommitted_files
+                    .final_key_write_follows_current(write_key)
+                    && Self::snapshot_dir_url(self.data_root(), table_id, directory)
+                        == Self::snapshot_dir_url(self.data_root(), table_id, target_snapshot_id)),
             InternalSnafu {
                 table: self.table_metadata.table_name.clone(),
                 message: format!(
@@ -11891,12 +12017,16 @@ impl CayenneTableProvider {
             }
         );
         let files = self.uncommitted_files.files(write_key);
+        // Its caller publishes the commit in memory without suspending once
+        // this returns, so this covers the commit until its publish.
+        let outcome = CommitOutcomeGuard::arm(self);
         if let Err(error) = self
             .record_files_in_manifest(target_snapshot_id, &files)
             .await
         {
             if !self.data_in_object_native_location() {
                 self.uncommitted_files.end_final_key_write(write_key);
+                outcome.disarm();
                 return Err(error);
             }
             match self
@@ -11911,11 +12041,13 @@ impl CayenneTableProvider {
                 }
                 Ok(false) => {
                     self.uncommitted_files.end_final_key_write(write_key);
+                    outcome.disarm();
                     return Err(error);
                 }
                 Err(read_error) => {
                     self.uncommitted_files.end_final_key_write(write_key);
-                    self.mark_publication_outcome_unknown();
+                    // Marked unknown when the guard drops armed.
+                    drop(outcome);
                     return Err(unresolved_commit_error(
                         self.table_metadata.table_name.clone(),
                         "a write",
@@ -11934,6 +12066,7 @@ impl CayenneTableProvider {
             self.table_metadata.table_name,
         );
         self.record_current_snapshot_files_added(files.len());
+        outcome.disarm();
         Ok(())
     }
 
@@ -24392,7 +24525,8 @@ impl CayenneTableProvider {
     #[doc(hidden)]
     pub async fn force_full_compaction(&self) -> Result<bool> {
         let _compaction_guard = self.compaction_lock.write().await;
-        if self.has_inflight_staging_appends() || self.has_held_publishes() {
+        if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
+        {
             maintenance_metrics::track_compaction(
                 self.table_metadata.table_name.as_str(),
                 CompactionKind::Full,
@@ -24713,8 +24847,11 @@ impl CayenneTableProvider {
         let table_name = self.table_metadata.table_name.as_str();
         // A staged append is mid-finalization, or a write's publish waits for
         // its record's commit; files would be neither cleanly in nor out of
-        // our scan, and the deletes would not yet be in the deletion index.
-        if self.has_inflight_staging_appends() || self.has_held_publishes() {
+        // our scan, and the deletes would not yet be in the deletion index. An
+        // append that follows the current snapshot publishes into this pass's
+        // snapshot if the pass commits first, so it does not hold the pass off.
+        if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
+        {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -25720,8 +25857,8 @@ impl CayenneTableProvider {
             }
             // Checked under the fence held through the flip, so no append begins
             // writing at final keys into the snapshot this pass replaces between
-            // the check and the flip (`final_key_append_open_into`).
-            if self.final_key_append_open_into(source_snapshot_id) {
+            // the check and the flip (`pinned_final_key_append_open_into`).
+            if self.pinned_final_key_append_open_into(source_snapshot_id) {
                 tracing::debug!(
                     target: "cayenne::compaction",
                     table = self.table_metadata.table_name.as_str(),
@@ -25749,7 +25886,21 @@ impl CayenneTableProvider {
                     .await;
                 return Ok(false);
             }
+            // The catalog may hold a commit this pass did not read: the table
+            // reloads from its catalog before it compacts again.
+            if self.publication_outcome_unknown.load(Ordering::Acquire) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    "Aborting subset small-file rewrite: an earlier commit's outcome is unknown"
+                );
+                drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                return Ok(false);
+            }
 
+            let outcome = CommitOutcomeGuard::arm(self);
             if let Err(e) = self
                 .catalog
                 .set_current_snapshot(
@@ -25760,6 +25911,7 @@ impl CayenneTableProvider {
                 .await
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
+                outcome.disarm();
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
@@ -25784,6 +25936,7 @@ impl CayenneTableProvider {
 
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id(&new_snapshot_id);
+            outcome.disarm();
             // As for a subset merge of protected snapshots: the tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
@@ -25890,7 +26043,9 @@ impl CayenneTableProvider {
     ///   between would have replaced. So the commit takes `write_lock` only once no such
     ///   append is in flight, waiting them out first (they cannot publish while it holds the
     ///   lock); the pass aborts if they keep it from that within
-    ///   [`STAGED_WRITE_DRAIN_TIMEOUT`];
+    ///   [`STAGED_WRITE_DRAIN_TIMEOUT`]. An append that follows the current snapshot
+    ///   ([`Self::appends_follow_snapshot_replacement`]) is not waited for: it publishes into
+    ///   whichever snapshot is current then, this pass's once it commits;
     /// - a position delete or a replacement that landed during the encode aborts the pass,
     ///   and so does a listed file that is gone, which a file-unlinking retention delete
     ///   removes: the encode read the rows it held;
@@ -25914,7 +26069,9 @@ impl CayenneTableProvider {
         let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
         let write = loop {
             if !self
-                .drain_inflight_staged_writes(deadline.saturating_duration_since(Instant::now()))
+                .drain_staged_writes_pinned_to_their_snapshot(
+                    deadline.saturating_duration_since(Instant::now()),
+                )
                 .await
             {
                 tracing::debug!(
@@ -25925,11 +26082,21 @@ impl CayenneTableProvider {
                 return Ok(None);
             }
             let write = self.write_lock_arc().lock_owned().await;
-            if !self.has_inflight_staging_appends() {
+            if !self.has_inflight_staging_appends_pinned_to_their_snapshot() {
                 break write;
             }
-            // An append reserved between the wait and the lock; let it publish.
             drop(write);
+            // An append reserved between the wait and the lock: let it publish,
+            // within the same deadline. One the wait does not count is this
+            // task's own scope's, which publishes only after this pass returns.
+            if Instant::now() >= deadline || !self.staging_appends_pinned_inflight_by_others() {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table,
+                    "Aborting subset small-file rewrite: in-flight staged writes did not drain"
+                );
+                return Ok(None);
+            }
         };
         let visibility = self.visibility_lock_arc().lock_owned().await;
         let guards = PositionRewriteGuards {
@@ -28353,7 +28520,8 @@ impl CayenneTableProvider {
         let pass_start = std::time::Instant::now();
         let table_name = self.table_metadata.table_name.as_str();
 
-        if self.has_inflight_staging_appends() || self.has_held_publishes() {
+        if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
+        {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -30929,8 +31097,8 @@ impl CayenneTableProvider {
             }
             // Checked under the fence held through the flip, so no append begins
             // writing at final keys into the snapshot this pass replaces between
-            // the check and the flip (`final_key_append_open_into`).
-            if self.final_key_append_open_into(&snapshot_id_before) {
+            // the check and the flip (`pinned_final_key_append_open_into`).
+            if self.pinned_final_key_append_open_into(&snapshot_id_before) {
                 tracing::debug!(
                     target: "cayenne::compaction",
                     table = self.table_metadata.table_name.as_str(),
@@ -30949,12 +31117,33 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
+            // The catalog may hold a commit this pass did not read: the table
+            // reloads from its catalog before it compacts again.
+            if self.publication_outcome_unknown.load(Ordering::Acquire) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    new_snapshot_id = new_snapshot_id.as_str(),
+                    "Aborting current-snapshot compaction: an earlier commit's outcome is unknown"
+                );
+                drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Full,
+                    CompactionOutcome::AbortedConcurrentChange,
+                );
+                return Ok(false);
+            }
             let cold_cap = self.cold_tombstone_prune_cap().await;
+            let outcome = CommitOutcomeGuard::arm(self);
             if let Err(e) = self
                 .commit_snapshot_rewrite(&snapshot_id_before, &new_snapshot_id, &scope, cold_cap)
                 .await
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
+                outcome.disarm();
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
@@ -31045,6 +31234,7 @@ impl CayenneTableProvider {
                     );
                 }
             }
+            outcome.disarm();
             let reclaimed =
                 held_before_clear.saturating_sub(self.pk_deletion_snapshot().delete_len());
             self.record_reclaim_yield(
@@ -39179,6 +39369,27 @@ impl CayenneTableProvider {
             .lock()
             .keys()
             .any(|staging| !scopes.stages(scope, staging))
+    }
+
+    /// [`Self::staging_appends_inflight_by_others`], counting only the appends
+    /// that commit into the snapshot they began in
+    /// ([`Self::has_inflight_staging_appends_pinned_to_their_snapshot`]).
+    fn staging_appends_pinned_inflight_by_others(&self) -> bool {
+        let scope = crate::catalog::same_record_scope_id();
+        let staged: Vec<String> = {
+            let scopes = self.held_publishes.borrow();
+            self.inflight_staging_appends
+                .lock()
+                .keys()
+                .filter(|staging| !scopes.stages(scope, staging))
+                .cloned()
+                .collect()
+        };
+        staged.iter().any(|staging| {
+            !self
+                .uncommitted_files
+                .final_key_write_follows_current(staging)
+        })
     }
 
     /// Keep `keys`, which a write whose publish waits for its scope's commit

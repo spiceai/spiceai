@@ -30,7 +30,10 @@ limitations under the License.
 //! as well ([`UncommittedFiles::begin_final_key_write`]). Its files are held
 //! under the write's own key, not under that snapshot, so another writer that
 //! records the snapshot's files from this record never commits them: only the
-//! append's own commit names them.
+//! append's own commit names them. An append whose files are where every
+//! snapshot's files are may commit into whichever snapshot is current when it
+//! publishes ([`FinalKeyTarget::FollowsCurrent`]) rather than the one it began
+//! in.
 //!
 //! Deletion vectors a write puts in the dataset's store are held by name
 //! ([`UncommittedFiles::hold_deletion_files`]) from before their upload until
@@ -73,11 +76,29 @@ pub(crate) struct UncommittedFiles {
     deletion_files: Mutex<HashSet<String>>,
 }
 
+/// The snapshot an append writing at its final keys commits into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalKeyTarget {
+    /// The snapshot whose directory it writes into, and no other: a pass that
+    /// replaces that snapshot while the write is open leaves the write's files
+    /// outside the table, so it must wait for the write
+    /// ([`UncommittedFiles::has_pinned_final_key_write_into`]).
+    Pinned,
+    /// Whichever snapshot is current when it publishes. Only an append whose
+    /// files are where every snapshot's files are, and whose rows depend on no
+    /// other row of the table, is begun so: a pass that replaces the snapshot it
+    /// began in need not wait for it.
+    FollowsCurrent,
+}
+
 /// One append writing its files at their final keys in `directory`.
 #[derive(Debug)]
 struct FinalKeyWrite {
-    /// The snapshot directory the files are written into and committed to.
+    /// The snapshot directory the files are written into: the snapshot that was
+    /// current when the write began.
     directory: String,
+    /// The snapshot it commits into.
+    target: FinalKeyTarget,
     files: BTreeMap<String, HeldFile>,
     /// The commit naming the files was accepted: discarding the write must
     /// not delete them.
@@ -120,9 +141,10 @@ pub(crate) enum DiscardedFinalKeyWrite {
 /// Ends a write at final keys whose owner stops without committing or
 /// discarding it, above all an append whose future is dropped mid-upload.
 ///
-/// A begun write blocks every compaction of the snapshot it writes into
-/// ([`UncommittedFiles::has_final_key_write_into`]) until it ends, so one that
-/// never ends would stop that snapshot's compaction for the life of the process.
+/// A begun write pinned to the snapshot it writes into blocks every compaction
+/// of that snapshot ([`UncommittedFiles::has_pinned_final_key_write_into`])
+/// until it ends, so one that never ends would stop that snapshot's compaction
+/// for the life of the process.
 /// Dropped armed, the guard discards the write and deletes nothing: the write may
 /// have committed, and a file no commit names is the orphan sweep's to reclaim.
 /// A write that already ended is unknown to the registry by then, so dropping
@@ -136,10 +158,15 @@ pub(crate) struct FinalKeyWriteGuard {
 }
 
 impl FinalKeyWriteGuard {
-    /// Begins the write `write_key` into `directory` in `files`
-    /// ([`UncommittedFiles::begin_final_key_write`]) and guards it.
-    pub(crate) fn begin(files: Arc<UncommittedFiles>, write_key: &str, directory: &str) -> Self {
-        files.begin_final_key_write(write_key, directory);
+    /// Begins the write `write_key` into `directory`, committing into `target`,
+    /// in `files` ([`UncommittedFiles::begin_final_key_write`]) and guards it.
+    pub(crate) fn begin(
+        files: Arc<UncommittedFiles>,
+        write_key: &str,
+        directory: &str,
+        target: FinalKeyTarget,
+    ) -> Self {
+        files.begin_final_key_write(write_key, directory, target);
         Self {
             files,
             write_key: write_key.to_string(),
@@ -231,13 +258,20 @@ impl UncommittedFiles {
     }
 
     /// Starts the write `write_key`, which puts its files at their final keys in
-    /// `directory`'s directory: from now on the files it closes are held under
-    /// `write_key` (see [`Self::note`]) until it commits or is discarded.
-    pub(crate) fn begin_final_key_write(&self, write_key: &str, directory: &str) {
+    /// `directory`'s directory and commits into `target`: from now on the files
+    /// it closes are held under `write_key` (see [`Self::note`]) until it
+    /// commits or is discarded.
+    pub(crate) fn begin_final_key_write(
+        &self,
+        write_key: &str,
+        directory: &str,
+        target: FinalKeyTarget,
+    ) {
         self.final_key_writes.lock().insert(
             write_key.to_string(),
             FinalKeyWrite {
                 directory: directory.to_string(),
+                target,
                 files: BTreeMap::new(),
                 committed: false,
             },
@@ -245,15 +279,28 @@ impl UncommittedFiles {
     }
 
     /// Whether a write that puts its files at their final keys in `directory`'s
-    /// directory has begun and not yet ended. Such a write commits into that
-    /// snapshot and no other (its files are already in its directory), so a pass
-    /// that replaces the snapshot while one is open leaves the write's files
-    /// outside the table and its commit refused.
-    pub(crate) fn has_final_key_write_into(&self, directory: &str) -> bool {
+    /// directory, and commits into that snapshot and no other
+    /// ([`FinalKeyTarget::Pinned`]), has begun and not yet ended. A pass that
+    /// replaces the snapshot while one is open leaves the write's files outside
+    /// the table and its commit refused. A write that follows the current
+    /// snapshot ([`FinalKeyTarget::FollowsCurrent`]) is not counted: it commits
+    /// into the pass's snapshot.
+    pub(crate) fn has_pinned_final_key_write_into(&self, directory: &str) -> bool {
         self.final_key_writes
             .lock()
             .values()
-            .any(|write| write.directory == directory)
+            .any(|write| write.target == FinalKeyTarget::Pinned && write.directory == directory)
+    }
+
+    /// Whether the write `write_key` writes at final keys and commits into
+    /// whichever snapshot is current when it publishes
+    /// ([`FinalKeyTarget::FollowsCurrent`]). False for any other write, and once
+    /// the write ends.
+    pub(crate) fn final_key_write_follows_current(&self, write_key: &str) -> bool {
+        self.final_key_writes
+            .lock()
+            .get(write_key)
+            .is_some_and(|write| write.target == FinalKeyTarget::FollowsCurrent)
     }
 
     /// The snapshot directory the write `write_key` puts its files in, when it
@@ -543,7 +590,7 @@ mod tests {
     fn a_final_key_write_is_held_apart_from_the_snapshot_it_writes_into() {
         let files = Arc::new(UncommittedFiles::default());
         files.note("cur", "flush.vortex", 1, WrittenFileRecord::default());
-        files.begin_final_key_write("_staging/w1", "cur");
+        files.begin_final_key_write("_staging/w1", "cur", FinalKeyTarget::Pinned);
         files.note(
             "_staging/w1",
             "w1_00000.vortex",
@@ -576,7 +623,7 @@ mod tests {
         );
         assert!(files.held().is_empty());
 
-        files.begin_final_key_write("_staging/w2", "cur");
+        files.begin_final_key_write("_staging/w2", "cur", FinalKeyTarget::Pinned);
         files.note(
             "_staging/w2",
             "w2_00000.vortex",
@@ -592,6 +639,25 @@ mod tests {
             files.discard_final_key_write("_staging/w2"),
             DiscardedFinalKeyWrite::Unknown
         );
+    }
+
+    /// Only a write pinned to the snapshot it writes into holds off a pass that
+    /// replaces that snapshot; one that follows the current snapshot does not,
+    /// and is known as such until it ends.
+    #[test]
+    fn only_a_pinned_final_key_write_holds_off_its_snapshot() {
+        let files = UncommittedFiles::default();
+        files.begin_final_key_write("_staging/f", "cur", FinalKeyTarget::FollowsCurrent);
+        assert!(!files.has_pinned_final_key_write_into("cur"));
+        assert!(files.final_key_write_follows_current("_staging/f"));
+        files.begin_final_key_write("_staging/p", "cur", FinalKeyTarget::Pinned);
+        assert!(files.has_pinned_final_key_write_into("cur"));
+        assert!(!files.has_pinned_final_key_write_into("other"));
+        assert!(!files.final_key_write_follows_current("_staging/p"));
+        files.end_final_key_write("_staging/p");
+        assert!(!files.has_pinned_final_key_write_into("cur"));
+        files.end_final_key_write("_staging/f");
+        assert!(!files.final_key_write_follows_current("_staging/f"));
     }
 
     #[test]

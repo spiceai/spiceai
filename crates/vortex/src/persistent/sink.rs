@@ -1099,15 +1099,33 @@ struct PartitionSlice {
 /// beside the rows it already holds.
 const MAX_ROUTED_KEY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Whether a write split by partition key routes rows by a key of `data_type`:
+/// a primitive, boolean, string or binary type, whose row format copies each
+/// row's own value and which [`row_value_bytes`] counts exactly. A nested,
+/// dictionary or run-end encoded key copies values for each row that this does
+/// not count, and no table's partition key has one.
+fn routes_by_key_type(data_type: &DataType) -> bool {
+    data_type.is_primitive()
+        || matches!(
+            data_type,
+            DataType::Null
+                | DataType::Boolean
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_)
+        )
+}
+
 /// The variable-width bytes each row's value in `array` holds, which the row
 /// format copies for that row; `None` for a fixed-width type, whose rows encode
 /// to a few bytes each.
 ///
-/// A nested value holds what its children hold for it: a struct row its
-/// fields' values, a list row the values of its elements. The row format copies
-/// each of those for the row, so a struct of a view over one long string costs
-/// that string once per row, as the view alone does. A nested type this does
-/// not walk charges each row the whole array, more than any one of its rows
+/// A write routes only by keys of the types [`routes_by_key_type`] admits. Any
+/// other type charges each row the whole array, more than any one of its rows
 /// can copy.
 fn row_value_bytes(array: &dyn Array) -> Option<Vec<usize>> {
     use datafusion_common::arrow::array::AsArray;
@@ -1126,36 +1144,6 @@ fn row_value_bytes(array: &dyn Array) -> Option<Vec<usize>> {
             .map(|view| usize::try_from(*view & u128::from(u32::MAX)).unwrap_or(usize::MAX))
             .collect()
     }
-    /// The bytes of the elements `values[start..end]` of each row's range: the
-    /// variable-width bytes of each element, or its width when it has none.
-    fn element_range_lengths(
-        ranges: impl Iterator<Item = (usize, usize)>,
-        values: &dyn Array,
-    ) -> Vec<usize> {
-        let elements = row_value_bytes(values).unwrap_or_else(|| {
-            let width = values.data_type().primitive_width().unwrap_or(1);
-            vec![width; values.len()]
-        });
-        let mut prefix = Vec::with_capacity(elements.len() + 1);
-        prefix.push(0_usize);
-        for bytes in &elements {
-            let total = prefix.last().copied().unwrap_or(0);
-            prefix.push(total.saturating_add(*bytes));
-        }
-        // An offset past the values (which arrow does not produce) costs the
-        // whole child, more than any row could copy.
-        let at = |index: usize| prefix.get(index).copied().unwrap_or(usize::MAX);
-        ranges
-            .map(|(start, end)| at(end).saturating_sub(at(start)))
-            .collect()
-    }
-    fn offset_ranges<O: datafusion_common::arrow::array::OffsetSizeTrait>(
-        offsets: &[O],
-    ) -> impl Iterator<Item = (usize, usize)> + '_ {
-        offsets
-            .windows(2)
-            .map(|pair| (pair[0].as_usize(), pair[1].as_usize()))
-    }
     Some(match array.data_type() {
         DataType::Utf8 => offset_lengths(array.as_string::<i32>().value_offsets()),
         DataType::LargeUtf8 => offset_lengths(array.as_string::<i64>().value_offsets()),
@@ -1163,55 +1151,11 @@ fn row_value_bytes(array: &dyn Array) -> Option<Vec<usize>> {
         DataType::LargeBinary => offset_lengths(array.as_binary::<i64>().value_offsets()),
         DataType::Utf8View => view_lengths(array.as_string_view().views()),
         DataType::BinaryView => view_lengths(array.as_binary_view().views()),
-        DataType::Dictionary(_, _) => {
-            let dictionary = array.as_any_dictionary();
-            let values = row_value_bytes(dictionary.values().as_ref())?;
-            dictionary
-                .normalized_keys()
-                .into_iter()
-                .map(|key| values.get(key).copied().unwrap_or(0))
-                .collect()
-        }
         DataType::FixedSizeBinary(width) => {
             vec![usize::try_from(*width).unwrap_or(0); array.len()]
         }
-        DataType::Struct(_) => {
-            let mut rows = vec![0_usize; array.len()];
-            let mut holds_any = false;
-            for field in array.as_struct().columns() {
-                if let Some(bytes) = row_value_bytes(field.as_ref()) {
-                    holds_any = true;
-                    for (row, field_bytes) in rows.iter_mut().zip(bytes) {
-                        *row = row.saturating_add(field_bytes);
-                    }
-                }
-            }
-            if !holds_any {
-                return None;
-            }
-            rows
-        }
-        DataType::List(_) => {
-            let list = array.as_list::<i32>();
-            element_range_lengths(offset_ranges(list.value_offsets()), list.values().as_ref())
-        }
-        DataType::LargeList(_) => {
-            let list = array.as_list::<i64>();
-            element_range_lengths(offset_ranges(list.value_offsets()), list.values().as_ref())
-        }
-        DataType::Map(_, _) => {
-            let map = array.as_map();
-            element_range_lengths(offset_ranges(map.value_offsets()), map.entries())
-        }
-        DataType::FixedSizeList(_, size) => {
-            // A slice of a fixed-size list slices its values with it.
-            let size = usize::try_from(*size).unwrap_or(0);
-            element_range_lengths(
-                (0..array.len()).map(|row| (row * size, (row + 1) * size)),
-                array.as_fixed_size_list().values().as_ref(),
-            )
-        }
-        data_type if !data_type.is_nested() => return None,
+        data_type if data_type.is_primitive() || data_type == &DataType::Boolean => return None,
+        DataType::Null => return None,
         _ => vec![array.get_array_memory_size(); array.len()],
     })
 }
@@ -1346,7 +1290,15 @@ async fn write_partitioned_files(
     let fields = write
         .exprs
         .iter()
-        .map(|expr| Ok(SortField::new(expr.data_type(&schema)?)))
+        .map(|expr| {
+            let data_type = expr.data_type(&schema)?;
+            if !routes_by_key_type(&data_type) {
+                return Err(exec_datafusion_err!(
+                    "A Vortex write split by partition key cannot split rows by '{expr}', of type {data_type}: a partition key must be of a primitive, boolean, string or binary type"
+                ));
+            }
+            Ok(SortField::new(data_type))
+        })
         .collect::<DFResult<Vec<_>>>()?;
     if fields.is_empty() {
         return Err(exec_datafusion_err!(
@@ -6708,126 +6660,108 @@ mod tests {
         Ok(())
     }
 
-    /// A nested key holds what its children hold for each row: a struct row
-    /// its fields' bytes, a list or map row its elements' bytes (a fixed-width
-    /// element its width), a fixed-size list row its slice of the values. A
-    /// struct of a view over one shared long string costs that string per row.
-    #[test]
-    fn a_nested_key_holds_what_its_children_hold_for_each_row() {
+    /// A write split by partition key refuses a key whose rows the row format
+    /// would copy more of than [`super::row_value_bytes`] counts — a nested,
+    /// dictionary or run-end encoded key — before it writes any file.
+    #[tokio::test]
+    async fn a_key_of_a_type_the_write_cannot_bound_is_refused() -> anyhow::Result<()> {
         use datafusion::arrow::array::{
-            Array as _, FixedSizeListArray, ListArray, MapArray, StringArray, StringViewArray,
-            StringViewBuilder, StructArray, UnionArray,
+            DictionaryArray, Int32Array, ListArray, RunArray, StringArray, StructArray,
         };
-        use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-        use datafusion::arrow::datatypes::Int64Type;
-        use datafusion::arrow::datatypes::UnionFields;
-        let wide = "w".repeat(1_000);
-        let views: super::ArrowArrayRef = Arc::new(StringViewArray::from_iter_values(
-            std::iter::repeat_n(wide.as_str(), 3),
-        ));
-        let shared = StructArray::from(vec![
-            (Arc::new(Field::new("s", DataType::Utf8View, false)), views),
+        use datafusion::arrow::datatypes::{Int32Type, Int64Type};
+        let strings: super::ArrowArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let keys: Vec<(&str, super::ArrowArrayRef)> = vec![
             (
-                Arc::new(Field::new("i", DataType::Int64, false)),
-                Arc::new(Int64Array::from(vec![1, 2, 3])) as super::ArrowArrayRef,
-            ),
-        ]);
-        assert_eq!(
-            super::row_value_bytes(&shared),
-            Some(vec![1_000, 1_000, 1_000]),
-            "each struct row holds the shared string; its fixed-width field adds nothing"
-        );
-        let fixed_only = StructArray::from(vec![(
-            Arc::new(Field::new("i", DataType::Int64, false)),
-            Arc::new(Int64Array::from(vec![1, 2])) as super::ArrowArrayRef,
-        )]);
-        assert_eq!(
-            super::row_value_bytes(&fixed_only),
-            None,
-            "a struct of fixed-width fields is fixed-width"
-        );
-        let strings = ListArray::new(
-            Arc::new(Field::new_list_field(DataType::Utf8, false)),
-            OffsetBuffer::from_lengths([2, 0, 1]),
-            Arc::new(StringArray::from(vec!["ab", "cde", "fghi"])),
-            None,
-        );
-        assert_eq!(
-            super::row_value_bytes(&strings),
-            Some(vec![5, 0, 4]),
-            "a list row holds its elements' bytes"
-        );
-        assert_eq!(
-            super::row_value_bytes(&strings.slice(1, 2)),
-            Some(vec![0, 4]),
-            "a slice of a list counts its own rows' elements"
-        );
-        let ints = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
-            Some(vec![Some(1), Some(2), Some(3)]),
-            Some(vec![]),
-        ]);
-        assert_eq!(
-            super::row_value_bytes(&ints),
-            Some(vec![24, 0]),
-            "a list of fixed-width elements holds their widths"
-        );
-        let pairs = FixedSizeListArray::new(
-            Arc::new(Field::new_list_field(DataType::Utf8, false)),
-            2,
-            Arc::new(StringArray::from(vec!["a", "bb", "ccc", "dddd", "e", "f"])),
-            None,
-        );
-        assert_eq!(
-            super::row_value_bytes(&pairs),
-            Some(vec![3, 7, 2]),
-            "a fixed-size list row holds its slice of the values"
-        );
-        assert_eq!(
-            super::row_value_bytes(&pairs.slice(1, 2)),
-            Some(vec![7, 2]),
-            "a slice of a fixed-size list counts its own rows' values"
-        );
-        let entries = StructArray::from(vec![
-            (
-                Arc::new(Field::new("keys", DataType::Utf8, false)),
-                Arc::new(StringArray::from(vec!["k1", "k22", "k333"])) as super::ArrowArrayRef,
+                "struct",
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(Field::new("s", DataType::Utf8, false)),
+                    Arc::clone(&strings),
+                )])),
             ),
             (
-                Arc::new(Field::new("values", DataType::Int64, true)),
-                Arc::new(Int64Array::from(vec![1, 2, 3])) as super::ArrowArrayRef,
+                "list",
+                Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                    Some(vec![Some(1)]),
+                    Some(vec![Some(2)]),
+                ])),
             ),
-        ]);
-        let map = MapArray::try_new(
-            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
-            OffsetBuffer::from_lengths([1, 2]),
-            entries,
-            None,
-            false,
-        )
-        .expect("a map array");
-        assert_eq!(
-            super::row_value_bytes(&map),
-            Some(vec![2, 7]),
-            "a map row holds its entries' key bytes"
-        );
-        // Many rows over one copy of the value, so its buffers spread over them
-        // would charge each row far less than the value.
-        let mut shared_values = StringViewBuilder::new().with_deduplicate_strings();
-        for _ in 0..1_000 {
-            shared_values.append_value(&wide);
+            (
+                "dictionary",
+                Arc::new(DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(vec![0, 1]),
+                    Arc::clone(&strings),
+                )?),
+            ),
+            (
+                "run-end encoded",
+                Arc::new(RunArray::<Int32Type>::try_new(
+                    &Int32Array::from(vec![2]),
+                    &StringArray::from(vec!["a"]),
+                )?),
+            ),
+        ];
+        for (kind, key) in keys {
+            let ctx = TestSessionContext::default();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", key.data_type().clone(), true),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![key, Arc::new(Int64Array::from(vec![1, 2]))],
+            )?;
+            let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+            let outcome = run_partitioned_write(
+                ctx.store.clone(),
+                batches_to_stream(Arc::clone(&schema), vec![batch]),
+                None,
+                vec![k],
+                4,
+                None,
+            )
+            .await;
+            let Err(error) = outcome else {
+                panic!("a {kind} key is refused, not written");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot split rows by 'k@0', of type"),
+                "a {kind} key is refused for its type: {error}"
+            );
+            let written: Vec<_> = futures::TryStreamExt::try_collect(ctx.store.list(None)).await?;
+            assert!(
+                written.is_empty(),
+                "a refused {kind} key writes no file: {written:?}"
+            );
         }
-        let union = UnionArray::try_new(
-            UnionFields::from_iter([(0_i8, Arc::new(Field::new("s", DataType::Utf8View, false)))]),
-            ScalarBuffer::from(vec![0_i8; 1_000]),
-            None,
-            vec![Arc::new(shared_values.finish()) as super::ArrowArrayRef],
+        Ok(())
+    }
+
+    /// A type the write does not route by charges each row the whole array,
+    /// at least what any one row copies; fixed-width types charge nothing.
+    #[test]
+    fn a_key_type_not_counted_charges_each_row_the_whole_array() {
+        use datafusion::arrow::array::{Array as _, Int32Array, RunArray, StringArray};
+        use datafusion::arrow::datatypes::Int32Type;
+        let wide = "w".repeat(1_000);
+        let runs = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![3]),
+            &StringArray::from(vec![wide.as_str()]),
         )
-        .expect("a union array");
-        let charged = super::row_value_bytes(&union).expect("a union is charged");
+        .expect("a run array");
+        let charged = super::row_value_bytes(&runs).expect("a run array is charged");
+        assert_eq!(charged.len(), 3, "a charge per row");
         assert!(
             charged.iter().all(|bytes| *bytes >= 1_000),
-            "a nested type not walked charges each row at least what any row holds: {charged:?}"
+            "each row is charged at least the value it copies: {charged:?}"
         );
+        assert_eq!(
+            super::row_value_bytes(&Int32Array::from(vec![1, 2])),
+            None,
+            "a fixed-width key holds no variable-width bytes"
+        );
+        assert!(!super::routes_by_key_type(runs.data_type()));
     }
 
     /// Runs cut where the next row's key would take the run past the budget, a
@@ -6904,15 +6838,24 @@ mod tests {
         }
         // libtest names a test by its path without the crate.
         let module = module_path!().split_once("::").map_or("", |(_, path)| path);
-        let status =
+        let output =
             std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
                 .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
                 .env(WIDE_KEY_PROBE, "1")
-                .status()
+                .output()
                 .expect("the test runs in its own process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("{stdout}{stderr}");
         assert!(
-            status.success(),
-            "{name} failed in its own process: {status}"
+            output.status.success(),
+            "{name} failed in its own process: {}",
+            output.status
+        );
+        // A filter that names no test passes with none run.
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "{name} ran in its own process"
         );
         false
     }
@@ -7023,26 +6966,6 @@ mod tests {
             keys.append_value(&wide);
         }
         assert_a_shared_wide_key_encodes_in_bounded_runs(Arc::new(keys.finish())).await
-    }
-
-    /// [`rows_sharing_one_wide_key_encode_it_in_bounded_runs`] with the wide
-    /// value inside a struct key: the struct's rows hold what their fields hold.
-    #[tokio::test]
-    async fn rows_sharing_one_wide_nested_key_encode_it_in_bounded_runs() -> anyhow::Result<()> {
-        use datafusion::arrow::array::{StringViewBuilder, StructArray};
-        if !in_own_process("rows_sharing_one_wide_nested_key_encode_it_in_bounded_runs") {
-            return Ok(());
-        }
-        let wide = "w".repeat(WIDE_KEY_BYTES);
-        let mut values = StringViewBuilder::new().with_deduplicate_strings();
-        for _ in 0..WIDE_KEY_ROWS {
-            values.append_value(&wide);
-        }
-        let keys = StructArray::from(vec![(
-            Arc::new(Field::new("s", DataType::Utf8View, false)),
-            Arc::new(values.finish()) as super::ArrowArrayRef,
-        )]);
-        assert_a_shared_wide_key_encodes_in_bounded_runs(Arc::new(keys)).await
     }
 
     /// A held key's own values count against the write's memory pool with its

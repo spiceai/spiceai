@@ -84,6 +84,7 @@ use super::on_conflict::{PostValidationState, PreparedShardedInsertStream};
 use super::pk_index::PkDigestSet;
 use super::staging_wal::{CayenneStagedAppend, PreparedStagedAppend, StagingWalTargetKind};
 use super::table::{CayenneCdcWrite, CayenneTableProvider, record_cayenne_write_phase};
+use super::uncommitted_files::FinalKeyTarget;
 
 /// Record METRIC 4 (`cayenne_cdc_burst_rows` / `cayenne_cdc_burst_bytes`) for one
 /// prepared CDC batch at the staged/inlined write entry, labeled by table. The
@@ -700,10 +701,18 @@ impl<'a> AppendMutationWriter<'a> {
                             final_key_write,
                         )
                     } else {
+                        // Published by `apply_under_barrier`, which reads the
+                        // current snapshot under the locks a compaction's flip
+                        // takes, so on a table whose appends may follow a
+                        // replaced snapshot it commits into whichever is current
+                        // then, and holds no compaction off meanwhile.
                         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
                         let (target_snapshot_id, final_key_write) = self
                             .table
-                            .begin_append_into_current_snapshot(&staging_snapshot_id)
+                            .begin_append_into_current_snapshot(
+                                &staging_snapshot_id,
+                                FinalKeyTarget::FollowsCurrent,
+                            )
                             .await;
                         (
                             staging_snapshot_id,
@@ -725,10 +734,10 @@ impl<'a> AppendMutationWriter<'a> {
                 // prepared receipt would block a second pipelined Stage A on this
                 // write's finalize and self-deadlock finish()'s
                 // `lock_current_snapshot_for_apply` re-acquire. Compaction-skip
-                // (via the in-flight registration) and apply-time consistency
-                // (`ensure_current_snapshot_target_unchanged` + the re-acquired
-                // lock under the listing fence) do not need the guard held across
-                // the staged window. The cross-partition coordinator retains its
+                // (via the in-flight registration, for an append pinned to its
+                // snapshot) and apply-time consistency (`snapshot_to_commit_into`
+                // + the re-acquired lock under the listing fence) do not need the
+                // guard held across the staged window. The cross-partition coordinator retains its
                 // own guard via a separate entry point (`begin_deferred_snapshot_append`).
                 let (write_guard_for_prepare, held_write_guard) = (None, Some(write_guard));
 
@@ -2002,9 +2011,12 @@ impl<'a> AppendMutationWriter<'a> {
         estimated_bytes: Option<u64>,
     ) -> Result<StagedPlainAppend> {
         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
+        // It holds `write_lock` from here through its publish, so no pass that
+        // replaces the snapshot commits meanwhile on a table that takes the lock
+        // to commit; it stays pinned to that snapshot.
         let (_, final_key_write) = self
             .table
-            .begin_append_into_current_snapshot(&staging_snapshot_id)
+            .begin_append_into_current_snapshot(&staging_snapshot_id, FinalKeyTarget::Pinned)
             .await;
         if final_key_write.is_none() {
             self.table

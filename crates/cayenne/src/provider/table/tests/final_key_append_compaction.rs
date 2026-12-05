@@ -27,12 +27,31 @@ limitations under the License.
 //!
 //! An append whose write at final keys is open blocks compaction of its
 //! snapshot, so an append that stops before it commits must end that write:
-//! the last tests cancel appends mid-upload, and drop a staged append, and
-//! then require the compaction to commit.
+//! the cancellation tests cancel appends mid-upload, and drop a staged append,
+//! and then require the compaction to commit.
+//!
+//! On a table without a primary key a streamed append instead commits into
+//! whichever snapshot is current when it publishes, so a stream that always
+//! keeps an append open cannot hold compaction off: the keyless tests compact
+//! while such an append is open and require the compaction to commit and the
+//! append's rows to join its snapshot.
+//!
+//! A publish, or a compaction, can be cancelled after the catalog accepted its
+//! commit, while the commit's checkpoint uploads, and before this process
+//! published the commit in memory. The cancelled-commit tests hold that upload
+//! and cancel there, and require the table to refuse queries, writes and
+//! compaction until it reloads from its catalog, and once reopened to serve
+//! every row the catalog accepted, once.
+//!
+//! A commit's response can be lost, and the read-back of whether it landed can
+//! fail too: the lost-response test requires the same refusal, and once the
+//! location answers again, a reopen that serves the commit's rows.
 
 use super::*;
 use crate::metadata::{CdcDurability, DeletionMode, ObjectStoreConfig};
-use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::metastore::object_native::{
+    NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
 use arrow::array::Int64Array;
 use object_store::memory::InMemory;
 
@@ -64,21 +83,41 @@ fn rows(ids: std::ops::Range<i64>) -> RecordBatch {
     .expect("a batch")
 }
 
-/// The table's data store: while armed, an upload of a data file waits until
-/// the store is disarmed, so an append that began writing stays open. Every
-/// other request passes through.
+/// A store that, while armed, holds each upload `holds` selects until it is
+/// disarmed, so the write making it stays open. Every other request passes
+/// through.
 #[derive(Debug)]
 struct HeldUploads {
     inner: Arc<dyn ObjectStore>,
+    /// Which uploads an armed store holds, by location.
+    holds: fn(&ObjectStorePath) -> bool,
+    /// How many of those uploads an armed store lets through before it holds
+    /// the next.
+    skip: std::sync::atomic::AtomicUsize,
     armed: tokio::sync::watch::Sender<bool>,
+    /// How many uploads have been held, ever.
+    held: tokio::sync::watch::Sender<usize>,
 }
 
 impl HeldUploads {
     async fn wait_if_held(&self, location: &ObjectStorePath) {
-        if !location.as_ref().ends_with(".vortex") {
+        if !(self.holds)(location) {
             return;
         }
         let mut armed = self.armed.subscribe();
+        if !*armed.borrow_and_update() {
+            return;
+        }
+        if self
+            .skip
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |skip| {
+                skip.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return;
+        }
+        self.held.send_modify(|held| *held += 1);
         // The sender lives as long as the store, so the wait ends only when the
         // store is disarmed.
         let _ = armed.wait_for(|armed| !*armed).await;
@@ -175,14 +214,40 @@ async fn table_with(
     vortex_config: VortexConfig,
 ) -> (CayenneTableProvider, Arc<HeldUploads>) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let uploads = Arc::new(HeldUploads {
-        inner: Arc::clone(&bucket),
-        armed: tokio::sync::watch::Sender::new(false),
-    });
-    let native = ObjectNativeCatalog::open_or_create_at(
+    table_in(
+        name,
+        primary_key,
+        vortex_config,
         Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await
+}
+
+/// A table in `bucket` whose catalog keeps its logs through `catalog_store`
+/// (the bucket, or a store over it) with `catalog_config`, and the table's
+/// data store, which holds data-file uploads while armed.
+async fn table_in(
+    name: &str,
+    primary_key: Vec<String>,
+    vortex_config: VortexConfig,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+    catalog_config: NativeCatalogConfig,
+) -> (CayenneTableProvider, Arc<HeldUploads>) {
+    let uploads = Arc::new(HeldUploads {
+        inner: bucket,
+        holds: |location| location.as_ref().ends_with(".vortex"),
+        skip: std::sync::atomic::AtomicUsize::new(0),
+        armed: tokio::sync::watch::Sender::new(false),
+        held: tokio::sync::watch::Sender::new(0),
+    });
+    let native = ObjectNativeCatalog::open_or_create_at_with_config(
+        catalog_store,
         ObjectStorePath::from(CATALOG_PREFIX),
         LOCATION,
+        catalog_config,
     )
     .await
     .expect("open the object-native catalog");
@@ -245,7 +310,7 @@ fn begin_append_inside_the_commit(
             let task = tokio::spawn(append(writer.clone_for_write(), rows(appended)));
             let mut open = false;
             for _ in 0..5_000 {
-                if writer.final_key_append_open_into(&snapshot) {
+                if writer.pinned_final_key_append_open_into(&snapshot) {
                     open = true;
                     break;
                 }
@@ -295,6 +360,10 @@ async fn assert_the_append_survives_the_compaction(
     assert!(
         append.is_ok(),
         "the append that was writing during the compaction's commit succeeds (compaction committed: {compacted}): {append:?}"
+    );
+    assert!(
+        !compacted,
+        "an append to a table with a primary key is pinned to the snapshot it writes into, so the compaction does not replace that snapshot while it is open"
     );
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = written.chain(appended).collect();
@@ -377,7 +446,7 @@ fn stage_cdc_append_inside_the_commit(
                 .await
                 .expect("stage the CDC append");
             assert!(
-                writer.final_key_append_open_into(&snapshot)
+                writer.pinned_final_key_append_open_into(&snapshot)
                     && writer.write_lock_arc().try_lock().is_ok(),
                 "premise: the staged append writes into the snapshot the compaction replaces and holds no lock"
             );
@@ -408,6 +477,10 @@ async fn assert_the_staged_append_publishes_after_the_compaction(
     assert!(
         published.is_ok(),
         "the staged append publishes after the compaction (compaction committed: {compacted}): {published:?}"
+    );
+    assert!(
+        !compacted,
+        "an append to a table with a primary key is pinned to the snapshot it writes into, so the compaction does not replace that snapshot while it is open"
     );
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = written.chain(appended).collect();
@@ -486,6 +559,14 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
         .expect("list the current snapshot");
     assert_eq!(files.len(), 4, "premise: one file per append");
     let compactor = provider.clone_for_write();
+    // Signals once the compaction has encoded its output and is about to take
+    // the fence, so the window below starts at its commit, not its encode.
+    let (at_commit_tx, at_commit_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = at_commit_tx.send(());
+        })
+    }));
     let (compaction_tx, compaction_rx) = tokio::sync::oneshot::channel();
     *provider.test_append_target_chosen_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
@@ -504,6 +585,12 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
                     )
                     .await
             });
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(30), at_commit_rx)
+                    .await
+                    .is_ok_and(|reached| reached.is_ok()),
+                "premise: the compaction encoded its output and reached its commit"
+            );
             // A compaction the fence does not hold off commits well within the
             // window; one it holds off is still waiting when the window ends.
             let finished_inside = tokio::time::timeout(COMMIT_WINDOW, &mut compaction)
@@ -551,11 +638,16 @@ async fn cancel_mid_upload(
     write: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> String {
     let snapshot = provider.get_current_snapshot_id();
+    let held_before = *uploads.held.borrow();
     uploads.armed.send_replace(true);
     let task = tokio::spawn(write);
     assert!(
-        holds_soon(|| provider.final_key_append_open_into(&snapshot)).await,
+        holds_soon(|| provider.pinned_final_key_append_open_into(&snapshot)).await,
         "premise: the write is writing at final keys into the current snapshot"
+    );
+    assert!(
+        holds_soon(|| *uploads.held.borrow() > held_before).await,
+        "premise: the write is uploading a data file, which the store holds"
     );
     task.abort();
     let joined = task.await;
@@ -577,9 +669,10 @@ async fn assert_the_compaction_commits_after_the_stopped_write(
     snapshot: &str,
     written: std::ops::Range<i64>,
 ) {
-    // Tasks the write spawned wind down after it stops, so the end is polled.
+    // Polled within a bound, so the check does not depend on which task drops
+    // the stopped write's guard, or when.
     assert!(
-        holds_soon(|| !provider.final_key_append_open_into(snapshot)).await,
+        holds_soon(|| !provider.pinned_final_key_append_open_into(snapshot)).await,
         "an append that stopped before it committed ends its write at final keys, or every \
          compaction of its snapshot aborts for the life of the process"
     );
@@ -651,9 +744,717 @@ async fn a_dropped_staged_append_does_not_block_compaction_of_its_snapshot() {
         .await
         .expect("stage the append");
     assert!(
-        provider.final_key_append_open_into(&snapshot),
+        provider.pinned_final_key_append_open_into(&snapshot),
         "premise: the staged append writes at final keys into the current snapshot"
     );
     drop(staged);
     assert_the_compaction_commits_after_the_stopped_write(&provider, &snapshot, 0..200).await;
+}
+
+/// A table without a primary key, whose streamed appends follow the current
+/// snapshot. Four small files qualify a small-file pass.
+async fn keyless_table(name: &str) -> (CayenneTableProvider, Arc<HeldUploads>) {
+    let (provider, uploads) = table_with(
+        name,
+        vec![],
+        VortexConfig {
+            // The staged write, whose publish follows its staging.
+            cdc_durability: CdcDurability::File,
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 4,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    assert!(
+        provider.appends_follow_snapshot_replacement(),
+        "premise: the table's appends follow the current snapshot"
+    );
+    (provider, uploads)
+}
+
+/// Stages a streamed (CDC) append of `appended` on `provider` and returns it
+/// unpublished, writing at final keys.
+async fn stage_streamed_append(
+    provider: &CayenneTableProvider,
+    appended: std::ops::Range<i64>,
+) -> CayenneCdcWrite {
+    let ctx = SessionContext::new();
+    let staged = provider
+        .write_cdc_append_stream(single_batch_stream(rows(appended)), &ctx.task_ctx())
+        .await
+        .expect("stage the streamed append");
+    assert!(
+        provider.has_inflight_staging_appends(),
+        "premise: the streamed append is staged and not yet published"
+    );
+    staged
+}
+
+/// The ids the table holds once reopened from its catalog, as after a restart.
+async fn ids_after_reopen(provider: &CayenneTableProvider, name: &str) -> Vec<i64> {
+    let ctx = SessionContext::new();
+    let reopened =
+        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
+            .with_object_store(
+                provider
+                    .require_object_store()
+                    .expect("the table has a store")
+                    .clone(),
+            )
+            .open(name)
+            .await
+            .expect("reopen the table from its catalog");
+    scan_sorted_ids(&reopened).await
+}
+
+/// Requires `compacted` (a pass run while `staged` was open) to have replaced
+/// `snapshot`, then publishes `staged` and requires every row once, now and
+/// after a reopen.
+async fn assert_the_streamed_append_joins_the_compaction(
+    provider: &CayenneTableProvider,
+    name: &str,
+    snapshot: &str,
+    compacted: bool,
+    staged: CayenneCdcWrite,
+) {
+    assert!(
+        compacted && provider.get_current_snapshot_id() != snapshot,
+        "the compaction commits while the streamed append is open (committed: {compacted})"
+    );
+    staged
+        .finish()
+        .await
+        .expect("the streamed append publishes into the compaction's snapshot");
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).chain(1_000..1_050).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected, "every row once");
+    assert_eq!(
+        ids_after_reopen(provider, name).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_open() {
+    const NAME: &str = "keyless_subset_open_stream";
+    let (provider, _uploads) = keyless_table(NAME).await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let snapshot_id = provider.get_current_snapshot_id();
+    let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot_id)
+        .await
+        .expect("list the current snapshot");
+    assert_eq!(files.len(), 4, "premise: one file per append");
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
+    };
+    let staged = stage_streamed_append(&provider, 1_000..1_050).await;
+    let compacted = provider
+        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot_id, generation)
+        .await
+        .expect("the compaction pass runs");
+    assert_the_streamed_append_joins_the_compaction(
+        &provider,
+        NAME,
+        &snapshot_id,
+        compacted,
+        staged,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_open() {
+    const NAME: &str = "keyless_full_open_stream";
+    let (provider, _uploads) = keyless_table(NAME).await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let snapshot_id = provider.get_current_snapshot_id();
+    let staged = stage_streamed_append(&provider, 1_000..1_050).await;
+    let compacted = provider
+        .rewrite_current_snapshot_for_compaction_tracked(None)
+        .await
+        .expect("the compaction pass runs");
+    assert_the_streamed_append_joins_the_compaction(
+        &provider,
+        NAME,
+        &snapshot_id,
+        compacted,
+        staged,
+    )
+    .await;
+}
+
+/// The small-file pass a write schedules declines while an append that
+/// commits into the snapshot it began in is staged; one that follows the
+/// current snapshot does not hold it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_on_a_keyless_table_runs_while_a_streamed_append_is_open() {
+    const NAME: &str = "keyless_pass_open_stream";
+    let (provider, _uploads) = keyless_table(NAME).await;
+    // Hold off the pass each write schedules, so the pass below is the only one.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let snapshot_id = provider.get_current_snapshot_id();
+    let staged = stage_streamed_append(&provider, 1_000..1_050).await;
+    let trigger = provider.context.compaction_picker_config().trigger_files;
+    provider
+        .new_files_since_last_compaction
+        .store(trigger, Ordering::Release);
+    let compacted = provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the compaction pass runs");
+    assert_the_streamed_append_joins_the_compaction(
+        &provider,
+        NAME,
+        &snapshot_id,
+        compacted,
+        staged,
+    )
+    .await;
+}
+
+/// A table with a primary key whose catalog checkpoints after every commit, and
+/// the catalog's store: armed, it holds each checkpoint upload until it is
+/// disarmed. A checkpoint is the last step of a commit the catalog has already
+/// accepted, so a writer held there has made its commit durable and has not
+/// yet returned.
+async fn keyed_table_checkpointing_each_commit(
+    name: &str,
+) -> (CayenneTableProvider, Arc<HeldUploads>) {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let checkpoints = Arc::new(HeldUploads {
+        inner: Arc::clone(&bucket),
+        holds: |location| location.as_ref().contains("/checkpoints/"),
+        skip: std::sync::atomic::AtomicUsize::new(0),
+        armed: tokio::sync::watch::Sender::new(false),
+        held: tokio::sync::watch::Sender::new(0),
+    });
+    let (provider, _uploads) = table_in(
+        name,
+        vec!["id".to_string()],
+        VortexConfig {
+            deletion_mode: DeletionMode::Key,
+            cdc_durability: CdcDurability::File,
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        bucket,
+        Arc::clone(&checkpoints) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 1,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            checkpoint_after_batches: 1,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await;
+    (provider, checkpoints)
+}
+
+/// Publishes `staged`, an append to `provider`'s current snapshot, and cancels
+/// its publish once the catalog has accepted its commit, while the commit's
+/// checkpoint uploads.
+async fn cancel_after_the_commit_is_accepted(
+    provider: &CayenneTableProvider,
+    checkpoints: &HeldUploads,
+    staged: CayenneCdcWrite,
+) {
+    let snapshot = provider.get_current_snapshot_id();
+    let manifest = async || {
+        provider
+            .catalog()
+            .get_snapshot_files(provider.table_id(), &snapshot)
+            .await
+            .expect("read the snapshot's manifest from the catalog")
+            .len()
+    };
+    let files_before = manifest().await;
+    let held_before = *checkpoints.held.borrow();
+    let mut held = checkpoints.held.subscribe();
+    checkpoints.armed.send_replace(true);
+    let publish = tokio::spawn(async move { staged.finish().await.map(|_| ()) });
+    let reached = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            held.wait_for(|held| *held > held_before),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    assert!(
+        reached,
+        "premise: the append's commit was accepted and its checkpoint is uploading"
+    );
+    publish.abort();
+    let outcome = publish.await;
+    checkpoints.armed.send_replace(false);
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "premise: the publish was cancelled while its checkpoint uploaded: {outcome:?}"
+    );
+    let files_after = manifest().await;
+    assert!(
+        files_after > files_before,
+        "premise: the catalog holds the cancelled publish's files in snapshot '{snapshot}' ({files_before} before, {files_after} after)"
+    );
+}
+
+/// The sorted ids a full scan of `provider` serves, or the error it refuses
+/// the scan with.
+async fn ids_served(provider: &CayenneTableProvider) -> std::result::Result<Vec<i64>, String> {
+    let ctx = SessionContext::new();
+    let plan = provider
+        .scan(&ctx.state(), Some(&vec![0]), &[], None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let batches = collect(plan, ctx.task_ctx())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an id column")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// The refusal a table gives its queries and writes, until it reloads from
+/// its catalog, once it could not learn whether a commit landed.
+const REFUSED_UNTIL_RELOAD: &str = "could not confirm whether it committed";
+
+/// Requires `provider` to refuse queries until it reloads from its catalog,
+/// rather than serve rows that may miss a commit its catalog holds.
+async fn assert_queries_are_refused_until_reload(provider: &CayenneTableProvider, when: &str) {
+    let served = ids_served(provider).await;
+    assert!(
+        served
+            .as_ref()
+            .is_err_and(|refusal| refusal.contains(REFUSED_UNTIL_RELOAD)),
+        "{when}, the table refuses queries until it reloads from its catalog: {served:?}"
+    );
+}
+
+/// Requires a commit whose publish was cancelled after the catalog accepted it
+/// to be kept through `compacted`, a compaction that ran meanwhile or after:
+/// the compaction does not commit, the table refuses queries until it reloads
+/// from its catalog, and reopened it serves every row once.
+async fn assert_the_accepted_commit_is_kept(
+    provider: &CayenneTableProvider,
+    name: &str,
+    compacted: &Result<bool>,
+) {
+    assert!(
+        matches!(compacted, Ok(false)),
+        "a compaction does not commit while an earlier commit's outcome is unknown: {compacted:?}"
+    );
+    assert_queries_are_refused_until_reload(provider, "after the compaction").await;
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).chain(1_000..1_050).collect();
+    assert_eq!(
+        ids_after_reopen(provider, name).await,
+        expected,
+        "every row of the accepted commit once after a reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_cancelled_after_its_commit_is_accepted_refuses_queries_until_reload() {
+    const NAME: &str = "cancelled_after_accept";
+    let (provider, checkpoints) = keyed_table_checkpointing_each_commit(NAME).await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let staged = stage_streamed_append(&provider, 1_000..1_050).await;
+    cancel_after_the_commit_is_accepted(&provider, &checkpoints, staged).await;
+    assert_queries_are_refused_until_reload(&provider, "once the publish is cancelled").await;
+    let compacted = provider
+        .rewrite_current_snapshot_for_compaction_tracked(None)
+        .await;
+    assert_the_accepted_commit_is_kept(&provider, NAME, &compacted).await;
+}
+
+/// The compaction reads the snapshot's files, then the append commits into it
+/// and its publish is cancelled after the catalog accepted it, and then the
+/// compaction reaches its commit.
+async fn assert_a_compaction_keeps_a_commit_accepted_after_its_read(
+    name: &str,
+    compaction: impl AsyncFnOnce(&CayenneTableProvider) -> Result<bool>,
+) {
+    let (provider, checkpoints) = keyed_table_checkpointing_each_commit(name).await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let writer = provider.clone_for_write();
+    let checkpoints_in_hook = Arc::clone(&checkpoints);
+    let (ran_tx, ran_rx) = tokio::sync::oneshot::channel();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let staged = stage_streamed_append(&writer, 1_000..1_050).await;
+            cancel_after_the_commit_is_accepted(&writer, &checkpoints_in_hook, staged).await;
+            let _ = ran_tx.send(());
+        })
+    }));
+    let compacted = compaction(&provider).await;
+    drop(provider.test_pre_rewrite_commit_hook.lock().take());
+    assert!(
+        ran_rx.await.is_ok(),
+        "premise: the append committed between the compaction's read and its commit"
+    );
+    assert_the_accepted_commit_is_kept(&provider, name, &compacted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
+    assert_a_compaction_keeps_a_commit_accepted_after_its_read(
+        "full_rewrite_cancelled_after_accept",
+        async |provider| {
+            provider
+                .rewrite_current_snapshot_for_compaction_tracked(None)
+                .await
+        },
+    )
+    .await;
+}
+
+/// A subset rewrite of the current snapshot's first two files.
+async fn rewrite_the_first_two_files(provider: &CayenneTableProvider) -> Result<bool> {
+    let snapshot_id = provider.get_current_snapshot_id();
+    let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot_id)
+        .await
+        .expect("list the current snapshot");
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
+    };
+    provider
+        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot_id, generation)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
+    assert_a_compaction_keeps_a_commit_accepted_after_its_read(
+        "subset_rewrite_cancelled_after_accept",
+        async |provider| rewrite_the_first_two_files(provider).await,
+    )
+    .await;
+}
+
+/// Which pass replaces the current snapshot.
+#[derive(Clone, Copy, Debug)]
+enum Rewrite {
+    Full,
+    Subset,
+}
+
+/// Cancels `rewrite` once the catalog has accepted its commit, while the
+/// commit's checkpoint uploads, then requires the table to refuse queries and
+/// an append until it reloads from its catalog, and reopened to serve every
+/// row once.
+async fn assert_an_append_after_a_cancelled_compaction_is_refused(name: &str, rewrite: Rewrite) {
+    let (provider, checkpoints) = keyed_table_checkpointing_each_commit(name).await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let snapshot = provider.get_current_snapshot_id();
+    let held_before = *checkpoints.held.borrow();
+    let mut held = checkpoints.held.subscribe();
+    // Armed once the rewrite is about to commit, so the upload it holds is the
+    // checkpoint of the commit that makes the rewrite's snapshot current. A
+    // subset rewrite first commits the new snapshot's manifest on its own.
+    let skip = match rewrite {
+        Rewrite::Full => 0,
+        Rewrite::Subset => 1,
+    };
+    let arm = Arc::clone(&checkpoints);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            arm.skip.store(skip, Ordering::Release);
+            arm.armed.send_replace(true);
+        })
+    }));
+    let compactor = provider.clone_for_write();
+    let compaction = tokio::spawn(async move {
+        match rewrite {
+            Rewrite::Full => {
+                compactor
+                    .rewrite_current_snapshot_for_compaction_tracked(None)
+                    .await
+            }
+            Rewrite::Subset => rewrite_the_first_two_files(&compactor).await,
+        }
+        .map(|_| ())
+    });
+    let reached = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            held.wait_for(|held| *held > held_before),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    assert!(
+        reached,
+        "premise: the {rewrite:?} compaction's commit was accepted and its checkpoint is uploading"
+    );
+    compaction.abort();
+    let outcome = compaction.await;
+    checkpoints.armed.send_replace(false);
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "premise: the {rewrite:?} compaction was cancelled while its checkpoint uploaded: {outcome:?}"
+    );
+    let in_catalog = provider
+        .catalog()
+        .get_table(name)
+        .await
+        .expect("read the table from its catalog")
+        .current_snapshot_id;
+    assert_ne!(
+        in_catalog, snapshot,
+        "premise: the catalog's current snapshot is the {rewrite:?} compaction's"
+    );
+    assert_queries_are_refused_until_reload(&provider, "once the compaction is cancelled").await;
+    let appended = append(provider.clone_for_write(), rows(1_000..1_050)).await;
+    assert!(
+        appended
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains(REFUSED_UNTIL_RELOAD)),
+        "an append is refused until the table reloads from its catalog, rather than committed to the snapshot the catalog replaced: {appended:?}"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        ids_after_reopen(&provider, name).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_after_a_full_rewrite_cancelled_once_its_commit_is_accepted_is_refused() {
+    assert_an_append_after_a_cancelled_compaction_is_refused(
+        "full_rewrite_cancelled_on_commit",
+        Rewrite::Full,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_after_a_subset_rewrite_cancelled_once_its_commit_is_accepted_is_refused() {
+    assert_an_append_after_a_cancelled_compaction_is_refused(
+        "subset_rewrite_cancelled_on_commit",
+        Rewrite::Subset,
+    )
+    .await;
+}
+
+/// The catalog's store: armed, it lets the next head write land and then
+/// fails it, as when a commit's response is lost, and fails every request
+/// after it until it is disarmed: a state location that stops answering just
+/// as it accepts a commit.
+#[derive(Debug)]
+struct LostCommitResponse {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    /// Whether a head write landed while armed.
+    tripped: std::sync::atomic::AtomicBool,
+}
+
+impl LostCommitResponse {
+    fn unanswered(&self) -> object_store::Result<()> {
+        if self.armed.load(Ordering::Acquire) && self.tripped.load(Ordering::Acquire) {
+            return Err(object_store::Error::Generic {
+                store: "LostCommitResponse",
+                source: "the state location does not answer".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for LostCommitResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LostCommitResponse")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for LostCommitResponse {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.unanswered()?;
+        let commits = self.armed.load(Ordering::Acquire) && location.filename() == Some("head");
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        if commits {
+            self.tripped.store(true, Ordering::Release);
+            return Err(object_store::Error::Generic {
+                store: "LostCommitResponse",
+                source: "the response to the head write was lost".into(),
+            });
+        }
+        Ok(put)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.unanswered()?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.unanswered()?;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        match self.unanswered() {
+            Ok(()) => self.inner.delete_stream(locations),
+            Err(error) => futures::StreamExt::boxed(futures::stream::once(async { Err(error) })),
+        }
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        match self.unanswered() {
+            Ok(()) => self.inner.list(prefix),
+            Err(error) => futures::StreamExt::boxed(futures::stream::once(async { Err(error) })),
+        }
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.unanswered()?;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.unanswered()?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// On the current-thread runtime, so virtual time can stand in for the minute
+/// the append waits to read back whether its commit landed.
+#[tokio::test]
+async fn an_append_that_cannot_read_back_whether_it_committed_refuses_queries_until_reload() {
+    const NAME: &str = "lost_commit_response";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog_store = Arc::new(LostCommitResponse {
+        inner: Arc::clone(&bucket),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            cdc_durability: CdcDurability::File,
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        bucket,
+        Arc::clone(&catalog_store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let staged = stage_streamed_append(&provider, 1_000..1_050).await;
+    // Each wait for the location to answer ends as soon as nothing else can run.
+    tokio::time::pause();
+    catalog_store.armed.store(true, Ordering::Release);
+    let published = staged.finish().await;
+    assert!(
+        catalog_store.tripped.load(Ordering::Acquire),
+        "premise: the append's commit landed and its response was lost"
+    );
+    assert!(
+        published.as_ref().is_err_and(|error| error
+            .to_string()
+            .contains("reading back whether it committed failed too")),
+        "the append fails with its unknown outcome: {published:?}"
+    );
+    assert_queries_are_refused_until_reload(&provider, "once the append's outcome is unknown")
+        .await;
+    let appended = append(provider.clone_for_write(), rows(2_000..2_010)).await;
+    assert!(
+        appended
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains(REFUSED_UNTIL_RELOAD)),
+        "an append is refused until the table reloads from its catalog: {appended:?}"
+    );
+    catalog_store.armed.store(false, Ordering::Release);
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).chain(1_000..1_050).collect();
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row of the landed append once after a reopen"
+    );
 }
