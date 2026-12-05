@@ -171,7 +171,10 @@ box_built() {
   local answer
   answer=$(amber_json box exec "$1" --timeout 60 -- bash -c '
     s="$HOME/.spiceai-signoff"
-    if [ -e "$s/building-since" ] && [ -s "$s/sha.building" ]; then cat "$s/sha.building"
+    # sha.building only while a run holds the lease: a killed run leaves it
+    # behind, naming a build the next run will partly discard.
+    if [ -e "$s/building-since" ] && [ -s "$s/sha.building" ] && [ -f "$s/lease" ] && ! flock -n "$s/lease" true; then
+      cat "$s/sha.building"
     elif [ -s "$s/sha.built" ]; then cat "$s/sha.built"
     fi') || true
   jq -r 'select(.ok and .data.exit_code == 0) | .data.stdout' <<<"$answer" 2>/dev/null \
@@ -190,9 +193,39 @@ rebuild_scores() {
   local sha="$1"
   shift
   python3 - "$sha" "$REMOTE" "$@" <<'PY'
-import collections, json, os, subprocess, sys, tomllib
+import collections, json, os, re, subprocess, sys
 
 sha, remote, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+
+def packages(text):
+    """Cargo.lock's [[package]] tables. Its layout is cargo's own and fixed:
+    `key = "value"` lines, and a `dependencies = [...]` list of strings, so
+    this works without tomllib (Python 3.11), which macOS's python3 lacks."""
+    out, cur, deps = [], None, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "[[package]]":
+            cur = {}
+            out.append(cur)
+        elif cur is None or not line or line.startswith("#"):
+            continue
+        elif deps is not None:
+            if line.startswith("]"):
+                deps = None
+            else:
+                deps.append(line.strip(",").strip('"'))
+        elif line.startswith("dependencies = ["):
+            deps = cur["dependencies"] = re.findall(r'"([^"]*)"', line)
+            if line.endswith("]"):
+                deps = None
+        elif line.startswith("["):
+            cur = None
+        else:
+            m = re.match(r'([A-Za-z_-]+) = "(.*)"$', line)
+            if m:
+                cur[m.group(1)] = m.group(2)
+    return out
 
 
 def git(*a):
@@ -213,7 +246,7 @@ for p in meta["packages"]:
 
 def lock(rev):
     r = git("show", f"{rev}:Cargo.lock")
-    return tomllib.loads(r.stdout)["package"] if r.returncode == 0 else None
+    return packages(r.stdout) if r.returncode == 0 else None
 
 
 def score(built):
@@ -236,7 +269,7 @@ def score(built):
         if old is None or new is None:
             return str(len(dirs))
         key = lambda p: (p["name"], p.get("version"), p.get("source"), tuple(sorted(p.get("dependencies", []))))
-        moved = {p["name"] for p in new if key(p) not in {key(q) for q in old}}
+        moved = {k[0] for k in {key(p) for p in new} ^ {key(q) for q in old}}
         rdeps = collections.defaultdict(set)
         for p in new:
             for d in p.get("dependencies", []):
@@ -271,12 +304,19 @@ order_boxes() {
   local branch="$1" sha="$2" box built scores ranked i=0 best
   shift 2
   local -a pairs=()
-  for box in "$@"; do
-    built=$(box_built "$box")
-    pairs+=("${box}=${built}")
-  done
+  local tmp err
+  # Every box at once: one that does not answer costs its timeout once.
+  tmp=$(mktemp -d) || return 1
+  for box in "$@"; do box_built "$box" >"${tmp}/${box}" & done
+  wait
+  for box in "$@"; do pairs+=("${box}=$(cat "${tmp}/${box}")"); done
   # Best effort: without python3 or cargo here, the rendezvous order alone.
-  scores=$(rebuild_scores "$sha" "${pairs[@]}" 2>/dev/null) || scores=""
+  if ! scores=$(rebuild_scores "$sha" "${pairs[@]}" 2>"${tmp}/err"); then
+    err=$(tail -n 1 "${tmp}/err")
+    info "Could not tell which box is warmest (${err:-no reason given}); choosing by branch"
+    scores=""
+  fi
+  rm -rf "$tmp"
   ranked=$(rank_boxes "$branch" "$@")
   best=$(while IFS= read -r box; do
       i=$((i + 1))
@@ -429,11 +469,11 @@ new_box_id() {
   echo "$id"
 }
 
-# The box to run launch ID of this branch in. SIGNOFF_AMBER_BOX pins one.
-# Otherwise, the branch's preferred box that is free; if every box answers
-# busy, a new box while the pool may grow; else queue on the branch's first
-# preference that answers, where its build is warmest. A box that does not
-# answer is skipped, and the pool does not grow past it: it may be back soon.
+# The box to run launch ID of this branch's commit SHA in. SIGNOFF_AMBER_BOX
+# pins one. Otherwise, the free box warmest for SHA (order_boxes); if every box
+# answers busy, a new box while the pool may grow; else queue on the busy box
+# warmest for SHA. A box that does not answer is skipped, and the pool does not
+# grow past it: it may be back soon.
 choose_box() {
   local branch="$1" id="$2" sha="$3" answer box rc
   if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
@@ -533,12 +573,17 @@ unpack_debs() {
 # `<name>-<16 hex>` in <profile>/.fingerprint, with its outputs under deps/ and
 # build/ carrying the same hash (and hard links to them at the profile root).
 #
-#   evict TARGET NEW_LOCK OLD_LOCK...  Remove the units of every package whose
-#     Cargo.lock entry differs between an OLD_LOCK and NEW_LOCK, and of every
-#     package depending on one. A unit's hash covers its dependencies' versions
-#     and sources, so the build would write those units again under new hashes,
-#     next to the old ones, and never read the old ones. By name, any version,
-#     any profile: a unit evicted that was still good only costs its rebuild.
+#   evict TARGET NEW_LOCK NEW_FEATURES [OLD_LOCK OLD_FEATURES]...  Remove the
+#     units of every package whose Cargo.lock entry or resolved features differ
+#     between an old build and this one (present on either side only counts),
+#     and every unit built from one, along cargo's own dependency edges. A
+#     unit's hash covers its features and its dependencies' versions, sources
+#     and features, so the build would write those units again under new
+#     hashes, next to the old ones, and never read the old ones. By name, any
+#     version, any profile: a unit evicted that was still good only costs its
+#     rebuild. A FEATURES file may be empty (not known): Cargo.lock alone then.
+#   resolved-features  Read `cargo metadata` JSON on stdin; print each
+#     package's resolved features, one line each, for evict.
 #   build-inputs  Print the checkout's cargo profiles and config, which (with
 #     the toolchain) re-key every unit when they change.
 #   prune TARGET STAMP  Remove the units whose fingerprint files no one read
@@ -547,7 +592,8 @@ unpack_debs() {
 #
 # Prints `freed_gib=N` (and, for prune, `read_pct=N`) as its last lines. Deletes
 # a unit's fingerprint first: a unit cut short with its fingerprint gone is
-# rebuilt, never taken as fresh.
+# rebuilt, never taken as fresh. A file it cannot delete fails the whole call
+# (exit status 1), so the caller never counts space that was not freed.
 upkeep_script() {
   cat <<'PY'
 import collections, json, os, re, shutil, sys, tomllib
@@ -571,7 +617,7 @@ def tree_bytes(p):
 
 def remove(p, inodes):
     if os.path.isdir(p) and not os.path.islink(p):
-        shutil.rmtree(p, ignore_errors=True)
+        shutil.rmtree(p)
     elif os.path.lexists(p):
         s = os.lstat(p)
         inodes.add((s.st_dev, s.st_ino))
@@ -629,53 +675,86 @@ def unit_graph(pdir):
     their own nodes, as are host and target copies of one package.
     """
     fp = os.path.join(pdir, ".fingerprint")
-    own, needs = {}, collections.defaultdict(set)
+    own, needs, hashless = {}, collections.defaultdict(set), set()
+    named = collections.defaultdict(set)  # unit -> its dependencies' crate names
     for e in os.listdir(fp):
         m = HASH.match(e)
         d = os.path.join(fp, e)
         if not m or not os.path.isdir(d):
             continue
+        hashless.add(m.group(2))
         for f in os.listdir(d):
             p = os.path.join(d, f)
             try:
                 if f.endswith(".json"):
                     for dep in json.load(open(p)).get("deps", []):
-                        needs[m.group(2)].add(int(dep[3]).to_bytes(8, "little").hex())
+                        v = int(dep[3]).to_bytes(8, "little").hex()
+                        needs[m.group(2)].add(v)
+                        named[m.group(2)].add((v, dep[1]))
                 elif not f.startswith(("dep-", "output-")) and "." not in f:
                     v = open(p).read().strip()
                     if re.fullmatch(r"[0-9a-f]{16}", v):
                         own[v] = m.group(2)
+                        hashless.discard(m.group(2))
             except (OSError, ValueError, TypeError, IndexError):
                 pass
-    return {h: {own[v] for v in vs if v in own} for h, vs in needs.items()}
+    graph = {h: {own[v] for v in vs if v in own} for h, vs in needs.items()}
+    # An edge whose value no unit holds (the dependency lost its hash file in a
+    # build cut short, or was rebuilt in place since): by crate name instead,
+    # to every unit of that crate. A build script's units all share one name,
+    # but each package's are also seeded by package name.
+    by_crate = collections.defaultdict(set)
+    for e in os.listdir(fp):
+        m = HASH.match(e)
+        if m:
+            by_crate[m.group(1).replace("-", "_")].add(m.group(2))
+    for h, deps in named.items():
+        for v, crate in deps:
+            if v not in own and crate != "build_script_build":
+                graph.setdefault(h, set()).update(by_crate[crate] - {h})
+    return graph, hashless
 
 
-def evict(target, new_lock, old_locks):
+def lock_keys(path):
     # A package whose dependency list changed is re-keyed too (a unit's hash
     # covers its dependencies), even when its own version did not move.
-    def key(p):
-        return (p["name"], p.get("version"), p.get("source"), p.get("checksum"), tuple(sorted(p.get("dependencies", []))))
+    return {(p["name"], p.get("version"), p.get("source"), p.get("checksum"), tuple(sorted(p.get("dependencies", []))))
+            for p in tomllib.load(open(path, "rb"))["package"]}
 
-    new = tomllib.load(open(new_lock, "rb"))["package"]
+
+def feature_lines(path):
+    with open(path) as f:
+        return {l.rstrip("\n") for l in f if l.strip()}
+
+
+def evict(target, new_lock, new_features, olds):
+    new = lock_keys(new_lock)
+    new_f = feature_lines(new_features)
     changed = set()
-    for old_lock in old_locks:
-        old = {key(p) for p in tomllib.load(open(old_lock, "rb"))["package"]}
-        changed |= {p["name"] for p in new if key(p) not in old}
+    for old_lock, old_features in zip(olds[::2], olds[1::2]):
+        old = lock_keys(old_lock)
+        changed |= {k[0] for k in new ^ old}
+        old_f = feature_lines(old_features)
+        if old_f and new_f:
+            changed |= {l.split("\t", 1)[0] for l in new_f ^ old_f}
     names = changed | {n.replace("-", "_") for n in changed}
     # The fallback: the lockfile's package graph, which cannot tell a
     # dev-dependency or a platform's dependency from one a unit was built with.
     rdeps = collections.defaultdict(set)
-    for p in new:
+    for p in tomllib.load(open(new_lock, "rb"))["package"]:
         for d in p.get("dependencies", []):
             rdeps[d.split(" ")[0]].add(p["name"])
     freed = n = 0
     if os.path.isdir(target):
         for pdir in profiles(target):
             us = units(pdir)
-            # Seeds: every unit of a changed package (any version, any kind).
-            # Then every unit built from a dead one, along cargo's own edges.
-            dead = {h for h, u in us.items() if u["fingerprint"] and u["name"] in names}
-            graph = unit_graph(pdir)
+            graph, hashless = unit_graph(pdir)
+            # Seeds: every unit of a changed package (any version, any kind),
+            # and every unit with no hash file (a build cut short lost it):
+            # cargo rebuilds those anyway, and without their hash the edges
+            # through them cannot be followed. Then every unit built from a
+            # dead one, along cargo's own edges.
+            dead = {h for h, u in us.items() if u["fingerprint"] and u["name"] in names} | (hashless & us.keys())
             users = collections.defaultdict(set)
             if any(graph.values()):
                 for h, deps in graph.items():
@@ -699,8 +778,17 @@ def evict(target, new_lock, old_locks):
                         stack.append(r)
             n += len(dead)
             freed += drop(pdir, {h: us[h] for h in dead})
-    print(f"Cargo.lock: {len(changed)} changed packages; evicted {n} units built from them")
+    print(f"Cargo.lock and features: {len(changed)} changed packages; evicted {n} units built from them")
     print(f"freed_gib={freed // G}")
+
+
+def resolved_features():
+    meta = json.load(sys.stdin)
+    names = {p["id"]: p["name"] for p in meta["packages"]}
+    for node in meta["resolve"]["nodes"]:
+        # Path packages by name: their id holds the checkout's path.
+        ident = node["id"] if not node["id"].startswith("path+") else names[node["id"]]
+        print(f"{names[node['id']]}\t{ident}\t{','.join(sorted(node.get('features', [])))}")
 
 
 def prune(target, stamp):
@@ -749,7 +837,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "build-inputs":
         build_inputs()
     elif sys.argv[1] == "evict":
-        evict(sys.argv[2], sys.argv[3], sys.argv[4:])
+        evict(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:])
+    elif sys.argv[1] == "resolved-features":
+        resolved_features()
     elif sys.argv[1] == "prune":
         prune(sys.argv[2], sys.argv[3])
     else:
@@ -761,6 +851,12 @@ free_gib() { df -Pk "$HOME" | awk 'NR==2 {print int($4 / 1048576)}'; }
 
 # Empty target/, and forget which commit it held (the pool's chooser reads it).
 clear_target() { rm -rf target "$state/sha.built"; }
+
+# The resolved-features record beside lock.WHICH (built or building); an empty
+# file, read as "not known", when an earlier runner kept none.
+features_file() {
+  if [[ -f "$state/features.$1" ]]; then echo "$state/features.$1"; else echo /dev/null; fi
+}
 
 # Keep target/ warm and within the disk, before a build. One gate's target/ is
 # 72 GiB on a 126 GiB box, and a build writes the units it rebuilds under new
@@ -782,14 +878,25 @@ keep_target_within_disk() {
   upkeep_script >"$upkeep" || return 1
   { rustc -vV && python3 "$upkeep" build-inputs; } >"$state/build-inputs.now" 2>&1 \
     || { echo "✗ could not read the toolchain and cargo profiles: $(tail -n 1 "$state/build-inputs.now")"; return 1; }
+  # Each package's features as the gate resolves them: a feature change re-keys
+  # units as a version change does, and Cargo.lock does not show it. Not known
+  # (empty) when cargo cannot resolve the workspace, which the build will then
+  # report itself.
+  local gate_features
+  gate_features=$(make -s print-rust-gate-features 2>/dev/null) || gate_features=""
+  if ! cargo metadata -q --format-version 1 ${gate_features:+--features "$gate_features"} 2>"$state/features.err" \
+      | python3 "$upkeep" resolved-features >"$state/features.now" 2>>"$state/features.err"; then
+    echo "Could not resolve the workspace's features ($(tail -n 1 "$state/features.err")); evicting by Cargo.lock alone"
+    : >"$state/features.now"
+  fi
   if [[ -d target ]]; then
     local -a old=()
-    [[ ! -f "$state/lock.built" ]] || old+=("$state/lock.built")
+    [[ ! -f "$state/lock.built" ]] || old+=("$state/lock.built" "$(features_file built)")
     if [[ -f "$state/build-inputs.built" ]] && ! cmp -s "$state/build-inputs.built" "$state/build-inputs.now"; then
       reason="the toolchain, a cargo profile or the cargo config changed"
     fi
     if (( unfinished )); then
-      [[ ! -f "$state/lock.building" ]] || old+=("$state/lock.building")
+      [[ ! -f "$state/lock.building" ]] || old+=("$state/lock.building" "$(features_file building)")
       if [[ -f "$state/build-inputs.building" ]] && ! cmp -s "$state/build-inputs.building" "$state/build-inputs.now"; then
         reason="the toolchain, a cargo profile or the cargo config changed"
       fi
@@ -799,11 +906,14 @@ keep_target_within_disk() {
       clear_target
     elif (( ${#old[@]} == 0 )); then
       echo "No record of the Cargo.lock target/ was built against; nothing evicted"
-    elif out=$(python3 "$upkeep" evict target Cargo.lock "${old[@]}" 2>&1); then
+    elif out=$(python3 "$upkeep" evict target Cargo.lock "$state/features.now" "${old[@]}" 2>&1); then
       grep -v '^freed_gib=' <<<"$out"
       freed=$(sed -n 's/^freed_gib=//p' <<<"$out")
       [[ "$freed" =~ ^[0-9]+$ ]] || freed=0
       echo "Evicted ${freed} GiB from target/ that this build cannot reuse"
+      # target/ no longer holds what sha.built names; this run's build will
+      # say what it holds.
+      grep -q 'evicted 0 units' <<<"$out" || rm -f "$state/sha.built"
     else
       echo "Could not evict from target/ ($(tail -n 1 <<<"$out")); clearing it"
       clear_target
@@ -1021,6 +1131,7 @@ run() {
   # What this build is built against, for the next run's eviction: .building
   # until verify returns, .built after.
   cp Cargo.lock "$state/lock.building" && cp "$state/build-inputs.now" "$state/build-inputs.building" \
+    && cp "$state/features.now" "$state/features.building" \
     && echo "$sha" >"$state/sha.building" && date -u +%FT%TZ >"$state/building-since" || return 1
   "${wrap[@]}" scripts/signoff "${args[@]}"
   rc=$?
@@ -1028,6 +1139,7 @@ run() {
   # fingerprints describe it.
   mv -f "$state/lock.building" "$state/lock.built"
   mv -f "$state/build-inputs.building" "$state/build-inputs.built"
+  mv -f "$state/features.building" "$state/features.built"
   # sha.built names the commit target/ holds, for the pool's chooser: this one
   # after a pass that built something; unchanged when nothing was built (no
   # Rust changes, or nothing to rebuild); unknown after a failure that built
@@ -1059,10 +1171,16 @@ run() {
     printf 'sha=%s\nverdict=%s\nelapsed=%s\ndescription=%s\nmessage=\n' \
       "$sha" "$verdict" "$elapsed" "$desc" >"$run_dir/verdict"
   fi
+  # A failure with the disk full, or with a tool that said so (the linker
+  # deletes its partial output, so free space may be back by now), is the
+  # box's, not the branch's: no verdict, so nothing is posted on the commit.
   local left
   left=$(free_gib)
-  if [[ "$left" =~ ^[0-9]+$ ]] && (( left < 2 )); then
-    echo "✗ the box's disk filled during the run: what failed may be the disk, not the branch. The next run clears space before it builds"
+  if (( rc != 0 )) && { { [[ "$left" =~ ^[0-9]+$ ]] && (( left < 2 )); } \
+      || grep -qE 'No space left on device|errno=28' "$run_dir/log"; }; then
+    echo "✗ the box's disk filled during the run, so the checks reached no verdict and nothing will be posted. The next run clears space before it builds"
+    printf 'sha=%s\nverdict=incomplete\nelapsed=%s\ndescription=\nmessage=%s\n' \
+      "$sha" "$(( SECONDS - start ))" "the sign-off box's disk filled during the run — sign off again" >"$run_dir/verdict"
   fi
   # Only after a pass: a failed run may have stopped before building what the
   # next run needs.
