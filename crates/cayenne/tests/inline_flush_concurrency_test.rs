@@ -287,11 +287,10 @@ fn appends_and_a_flush_keep_the_inline_cache_without_refills_object_native() -> 
 
 /// Once a scan has filled the inline cache of a table without a primary key,
 /// the table's own appends and a flush keep it current: each append's entry
-/// is added after its publish, and the flush's publish drops the entries it
-/// wrote to its file. The scans after every step (each first waiting for the
-/// appends' background stores) read each acknowledged row once without
-/// refilling the cache from the metastore, and the rows read after reopen,
-/// from the metastore alone, are the same.
+/// is added at its publish, and the flush's publish drops the entries it
+/// wrote to its file. The scans after every step read each acknowledged row
+/// once without refilling the cache from the metastore, and the rows read
+/// after reopen, from the metastore alone, are the same.
 async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     fixture: common::TestFixture,
 ) -> TestResult {
@@ -303,7 +302,6 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     let mut hold = table.hold_inline_flush_encode().await;
 
     common::insert_batch(&table, logs_batch(&schema, 0..1_000)).await?;
-    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..1_000),
@@ -319,7 +317,6 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     // the first scan's fill once it has.
     let mut refills = Vec::new();
     common::insert_batch(&table, logs_batch(&schema, 1_000..2_000)).await?;
-    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..2_000)
@@ -329,7 +326,6 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     // The third append makes a flush due; it holds in its encode with the
     // three entries as its input.
     common::insert_batch(&table, logs_batch(&schema, 2_000..3_000)).await?;
-    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..3_000)
@@ -340,7 +336,6 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
         .map_err(|_| "the inline flush never reached its encode step")??;
 
     common::insert_batch(&table, logs_batch(&schema, 3_000..4_000)).await?;
-    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..4_000)
@@ -362,7 +357,6 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
     refills.push(("the flush's publish", table.inline_cache_refills() - filled));
 
     common::insert_batch(&table, logs_batch(&schema, 4_000..5_000)).await?;
-    table.wait_for_inline_cache_stores().await;
     assert_eq!(
         scan_rows(Arc::clone(&table)).await?,
         expected_rows(0..5_000)
@@ -393,6 +387,88 @@ async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
         expected_rows(0..5_000),
         "after reopen, which reads the inline corpus from the metastore, every acknowledged row \
          is read once"
+    );
+    Ok(())
+}
+
+#[test]
+fn back_to_back_appends_keep_the_inline_cache_current_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        back_to_back_appends_keep_the_inline_cache_current,
+    )
+}
+
+#[test]
+fn back_to_back_appends_keep_the_inline_cache_current_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        back_to_back_appends_keep_the_inline_cache_current,
+    )
+}
+
+/// A table's own appends keep its inline cache current when they run back to
+/// back, as an ingest stream's do: each append adds its entry to the cache at
+/// its publish, so the next append finds the cache current and adds its own.
+/// Once a scan has filled the cache, many appends with nothing between them
+/// leave it holding every acknowledged row, and the scan after them reads each
+/// row once without refilling the cache from the metastore.
+async fn back_to_back_appends_keep_the_inline_cache_current(
+    fixture: common::TestFixture,
+) -> TestResult {
+    const APPENDS: i64 = 40;
+    let schema = logs_schema();
+    let name = "inline_cache_back_to_back";
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                SessionContext::new().runtime_env(),
+                CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: logs_schema(),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(name),
+                    partition_column: None,
+                    // No flush: every append's entry stays inline.
+                    vortex_config: VortexConfig {
+                        inline_flush_max_rows: 1_000_000_000,
+                        ..inline_config()
+                    },
+                },
+            )
+            .await?,
+    );
+
+    common::insert_batch(&table, logs_batch(&schema, 0..ROWS_PER_APPEND)).await?;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..ROWS_PER_APPEND),
+        "the first scan reads the first append's rows"
+    );
+    let filled = table.inline_cache_refills();
+    assert!(
+        filled >= 1,
+        "precondition: the first scan fills the inline cache from the metastore"
+    );
+
+    for append in 1..=APPENDS {
+        let first = append * ROWS_PER_APPEND;
+        common::insert_batch(&table, logs_batch(&schema, first..first + ROWS_PER_APPEND)).await?;
+    }
+    let total = (APPENDS + 1) * ROWS_PER_APPEND;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..total),
+        "the scan after the appends reads every acknowledged row once"
+    );
+    assert_eq!(
+        table.inline_cache_refills() - filled,
+        0,
+        "{APPENDS} back-to-back appends left the inline cache behind, so the scan after them \
+         refilled it from the metastore"
     );
     Ok(())
 }
