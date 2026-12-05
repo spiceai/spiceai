@@ -298,39 +298,7 @@ impl ColumnStatsAccumulator {
     }
 
     /// Update accumulated stats from a `RecordBatch`.
-    ///
-    /// The per-column scans (min/max/null count and the NDV sketch) run without
-    /// the lock; only folding their results into the accumulated state holds it.
-    /// Writers that share one accumulator across concurrent tasks therefore
-    /// compute batch statistics in parallel. Every fold is order-independent
-    /// (an unordered `StatsSet` merge and a register-wise-max sketch merge), so
-    /// the result does not depend on which batch finishes first.
     pub(crate) fn update(&self, batch: &RecordBatch) {
-        let tracks_ndv: Vec<bool> = {
-            let Ok(state) = self.state.lock() else {
-                tracing::warn!("ColumnStatsAccumulator: mutex poisoned in update(), skipping");
-                return;
-            };
-            state.ndv.iter().map(Option::is_some).collect()
-        };
-
-        // Collected before taking the lock, so the scans above run outside it.
-        let mut batch_columns: Vec<_> = batch
-            .columns()
-            .iter()
-            .zip(&tracks_ndv)
-            .map(|(col, &tracks_ndv)| {
-                let stats =
-                    crate::stats::column_stats_to_stats_set(&Self::compute_column_stats(col));
-                let sketch = tracks_ndv.then(|| {
-                    let mut hll = crate::hll::HyperLogLog::new();
-                    Self::add_column_to_hll(col.as_ref(), &mut hll);
-                    hll
-                });
-                (stats, sketch)
-            })
-            .collect();
-
         let Ok(mut state) = self.state.lock() else {
             tracing::warn!("ColumnStatsAccumulator: mutex poisoned in update(), skipping");
             return;
@@ -347,10 +315,14 @@ impl ColumnStatsAccumulator {
             |current| Some(current.saturating_add(delta)),
         );
 
-        for (i, (batch_stats, sketch)) in batch_columns.drain(..).enumerate() {
+        for (i, col) in batch.columns().iter().enumerate() {
             if i >= state.columns.len() || i >= self.dtypes.len() || i >= state.seeded.len() {
                 continue;
             }
+
+            // Build a StatsSet for this batch's column
+            let batch_stats =
+                crate::stats::column_stats_to_stats_set(&Self::compute_column_stats(col));
 
             // For the first batch, seed directly. `StatsSet::default()` is
             // treated by Vortex as "unknown" — and `merge_unordered(unknown,
@@ -368,11 +340,8 @@ impl ColumnStatsAccumulator {
 
             // Maintain the per-column NDV sketch for NDV-tracked columns
             // (integers, strings, temporal).
-            if let (Some(sketch), Some(slot)) = (sketch, state.ndv.get_mut(i)) {
-                match slot {
-                    Some(hll) => hll.merge(&sketch),
-                    None => *slot = Some(sketch),
-                }
+            if let Some(Some(hll)) = state.ndv.get_mut(i) {
+                Self::add_column_to_hll(col.as_ref(), hll);
             }
         }
     }
@@ -825,6 +794,51 @@ impl ColumnStatsAccumulator {
     }
 }
 
+/// Folds batches into one [`ColumnStatsAccumulator`] from concurrent tasks.
+///
+/// [`ColumnStatsAccumulator::update`] holds the accumulator's lock for the whole
+/// per-batch scan, so tasks sharing one accumulator would take turns. Each
+/// [`update`](Self::update) here instead folds its batch into an accumulator no
+/// other task is using, taken from a pool that grows to the number of tasks
+/// running at once, and [`finish`](Self::finish) merges the pool into the
+/// target. Min/max/null merges are unordered and NDV sketches merge
+/// register-wise, so the target ends up as one serial pass over every batch
+/// would have left it.
+#[derive(Debug)]
+pub(crate) struct ConcurrentColumnStats {
+    target: std::sync::Arc<ColumnStatsAccumulator>,
+    idle: parking_lot::Mutex<Vec<ColumnStatsAccumulator>>,
+}
+
+impl ConcurrentColumnStats {
+    pub(crate) fn new(target: std::sync::Arc<ColumnStatsAccumulator>) -> Self {
+        Self {
+            target,
+            idle: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Fold `batch` into an accumulator no concurrent call is using.
+    pub(crate) fn update(&self, batch: &RecordBatch) {
+        let local = self
+            .idle
+            .lock()
+            .pop()
+            .unwrap_or_else(|| self.target.empty_like());
+        local.update(batch);
+        self.idle.lock().push(local);
+    }
+
+    /// Merge every batch folded so far into the target accumulator. Call once
+    /// the tasks calling [`update`](Self::update) have finished.
+    pub(crate) fn finish(&self) {
+        let folded = std::mem::take(&mut *self.idle.lock());
+        for local in &folded {
+            self.target.merge_from(local);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -893,9 +907,9 @@ mod tests {
         );
     }
 
-    /// Writers share one accumulator across concurrent tasks. Folding batches
-    /// from several threads, in an order unrelated to the input, must persist
-    /// the same statistics and NDV sketches as one pass over all the rows.
+    /// A file write folds its batches from concurrent tasks. Folding them from
+    /// several threads, in an order unrelated to the input, must persist the
+    /// same statistics and NDV sketches as one pass over all the rows.
     #[test]
     fn concurrent_updates_match_a_single_pass_over_all_rows() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![
@@ -939,18 +953,20 @@ mod tests {
         single_pass
             .update(&arrow::compute::concat_batches(&schema, &batches).expect("concat batches"));
 
-        let concurrent = ColumnStatsAccumulator::new(&schema).expect("supported schema");
+        let concurrent = Arc::new(ColumnStatsAccumulator::new(&schema).expect("supported schema"));
+        let folder = ConcurrentColumnStats::new(Arc::clone(&concurrent));
         std::thread::scope(|scope| {
             for worker in 0..8 {
-                let concurrent = &concurrent;
+                let folder = &folder;
                 let batches = &batches;
                 scope.spawn(move || {
                     for batch in batches.iter().rev().skip(worker).step_by(8) {
-                        concurrent.update(batch);
+                        folder.update(batch);
                     }
                 });
             }
         });
+        folder.finish();
 
         assert_eq!(concurrent.row_count(), single_pass.row_count());
         assert_eq!(

@@ -31,7 +31,7 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
-use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
+use super::column_stats::{ColumnStatsAccumulator, ConcurrentColumnStats, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
 };
@@ -162,6 +162,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
+use tracing::Instrument;
 use vortex_datafusion::FileUpload;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
@@ -14279,6 +14280,7 @@ impl CayenneTableProvider {
                 source: Box::new(e),
             })?,
         );
+        let batch_stats = Arc::new(ConcurrentColumnStats::new(Arc::clone(&stats_accumulator)));
 
         // Log when starting S3 upload process
         if is_s3_storage {
@@ -14296,17 +14298,17 @@ impl CayenneTableProvider {
             let total_bytes_written = Arc::clone(&total_bytes_written);
             let total_rows_written = Arc::clone(&total_rows_written);
             let last_progress_ms = Arc::clone(&last_progress_ms);
-            let stats_acc = Arc::clone(&stats_accumulator);
+            let stats = Arc::clone(&batch_stats);
             let table_name = self.table_metadata.table_name.clone();
             let start = start_time;
 
             // The writer polls this stream as a single coordinated input, so
             // per-batch work done inline here caps the whole write at one core.
             // Each batch's cast and column statistics instead run as their own
-            // task, up to `target_partitions` at a time. `buffered` yields the
-            // batches in input order, and the accumulator folds statistics
-            // order-independently, so the written data and its statistics are
-            // the same as a serial pass.
+            // task, up to the write's `target_partitions` at a time. `buffered`
+            // yields the batches in input order, and `ConcurrentColumnStats`
+            // folds statistics order-independently, so the written data and its
+            // statistics are the same as a serial pass.
             let prepare_batch = Arc::new(move |batch: RecordBatch| {
                 // Internal compaction reads can come from the query scan path,
                 // whose output schema may intentionally differ from the stored
@@ -14331,7 +14333,7 @@ impl CayenneTableProvider {
 
                 total_bytes_written.fetch_add(batch.get_array_memory_size(), Ordering::Relaxed);
                 total_rows_written.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
-                stats_acc.update(&batch);
+                stats.update(&batch);
 
                 if is_s3_storage {
                     let elapsed = start.elapsed();
@@ -14365,13 +14367,13 @@ impl CayenneTableProvider {
                     let prepare_batch = Arc::clone(&prepare_batch);
                     async move {
                         let batch = batch_result?;
-                        SpawnedTask::spawn(async move { prepare_batch(batch) })
+                        SpawnedTask::spawn(async move { prepare_batch(batch) }.in_current_span())
                             .join_unwind()
                             .await
                             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
                     }
                 })
-                .buffered(session_state.config().target_partitions().max(1))
+                .buffered(target_partitions.max(1))
         };
 
         let tracked_stream =
@@ -14425,6 +14427,7 @@ impl CayenneTableProvider {
         };
 
         collect(insert_plan, session_state.task_ctx()).await?;
+        batch_stats.finish();
 
         let total_rows = total_rows_written.load(Ordering::Relaxed);
         // Files added ≈ number of concurrent shard writers (each writes ≥1 file

@@ -16,15 +16,16 @@ limitations under the License.
 
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-/// The shortest time between two samples taken by
+/// The shortest time, in milliseconds, between two samples taken by
 /// [`ResourceMonitor::check_memory_usage`]. Callers check once per record batch,
 /// which on a fast load is thousands of times a second, and each sample reads
 /// the process's entries under `/proc`. The check only logs threshold warnings,
 /// so sampling a few times a second loses nothing an operator would see.
-const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const MEMORY_CHECK_INTERVAL_MS: u64 = 250;
 
 /// Monitors process resource usage and provides warnings at configurable thresholds.
 ///
@@ -40,6 +41,47 @@ const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub struct ResourceMonitor {
     inner: Arc<RwLock<ResourceMonitorInner>>,
+    sample_clock: Arc<SampleClock>,
+}
+
+/// Admits at most one memory sample per [`MEMORY_CHECK_INTERVAL_MS`] across
+/// every clone of a monitor without taking its lock: a call that is not due
+/// reads one atomic and returns, and of the calls that are due, only the one
+/// that wins the exchange samples.
+#[derive(Debug)]
+struct SampleClock {
+    epoch: Instant,
+    /// Milliseconds after `epoch` at which the last sample was admitted, plus
+    /// one; zero before the first sample.
+    last_admitted: AtomicU64,
+}
+
+impl SampleClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_admitted: AtomicU64::new(0),
+        }
+    }
+
+    fn try_admit(&self) -> bool {
+        let now = u64::try_from(self.epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        self.try_admit_at(now)
+    }
+
+    /// Admit a sample at `now` (milliseconds after `epoch`, plus one) if none
+    /// was admitted in the preceding interval.
+    fn try_admit_at(&self, now: u64) -> bool {
+        let last = self.last_admitted.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < MEMORY_CHECK_INTERVAL_MS {
+            return false;
+        }
+        self.last_admitted
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
 }
 
 #[derive(Debug)]
@@ -47,13 +89,6 @@ struct ResourceMonitorInner {
     pid: Pid,
     total_memory: u64,
     last_warning_threshold: u8,
-    /// When the last sample was taken; `None` before the first.
-    last_check: Option<Instant>,
-}
-
-/// Whether a check at `now` takes a new sample, given when the last one was taken.
-fn memory_check_due(last_check: Option<Instant>, now: Instant) -> bool {
-    last_check.is_none_or(|last| now.saturating_duration_since(last) >= MEMORY_CHECK_INTERVAL)
 }
 
 /// The effective cgroup memory limit for this process, from
@@ -307,8 +342,8 @@ impl ResourceMonitor {
                 pid,
                 total_memory,
                 last_warning_threshold: 0,
-                last_check: None,
             })),
+            sample_clock: Arc::new(SampleClock::new()),
         }
     }
 
@@ -317,24 +352,24 @@ impl ResourceMonitor {
     /// Warnings are only logged once per threshold (70%, 80%, 90%, 95%, 99%) to avoid
     /// log spam. The threshold state resets if memory usage drops below the last warning level.
     ///
-    /// Memory is sampled at most once per [`MEMORY_CHECK_INTERVAL`] across all
-    /// callers sharing this monitor; a call inside that interval returns without
-    /// sampling, so it is cheap to call once per record batch.
+    /// Memory is sampled at most once per [`MEMORY_CHECK_INTERVAL_MS`] across all
+    /// callers sharing this monitor. A call inside that interval returns after
+    /// one atomic load, without sampling or locking, so it is cheap to call once
+    /// per record batch.
     ///
     /// # Arguments
     /// * `context` - A descriptive context string (e.g., dataset name) to include in warning messages
     ///
     /// # Performance
-    /// A call that samples performs blocking I/O (process info refresh).
+    /// A call that samples performs blocking I/O operations (process info refresh). When calling from
+    /// async contexts, wrap in `tokio::task::spawn_blocking` to avoid blocking the async runtime.
     pub fn check_memory_usage(&self, context: &str) {
         const THRESHOLDS: &[u8] = &[70, 80, 90, 95, 99];
 
-        let mut inner = self.inner.write();
-        let now = Instant::now();
-        if !memory_check_due(inner.last_check, now) {
+        if !self.sample_clock.try_admit() {
             return;
         }
-        inner.last_check = Some(now);
+        let mut inner = self.inner.write();
 
         let mut system = System::new();
         system.refresh_processes(ProcessesToUpdate::Some(&[inner.pid]), true);
@@ -383,31 +418,38 @@ impl Default for ResourceMonitor {
 #[cfg(test)]
 mod tests {
     use super::{
-        MEMORY_CHECK_INTERVAL, ResidentMemory, available_within, get_available_memory,
-        get_host_memory, memory_check_due, parse_proc_status_resident, process_resident_memory,
+        MEMORY_CHECK_INTERVAL_MS, ResidentMemory, SampleClock, available_within,
+        get_available_memory, get_host_memory, parse_proc_status_resident, process_resident_memory,
     };
-    use std::time::{Duration, Instant};
 
-    /// The first check always samples, a check inside the interval does not, and
-    /// one at or past it samples again. A clock that reads earlier than the last
-    /// sample (an `Instant` from another thread) counts as no time elapsed.
+    /// The first check samples, a check inside the interval does not, and one
+    /// at or past it samples again. A clock read earlier than the last
+    /// admission (another thread's stale read) counts as no time elapsed.
     #[test]
-    fn memory_check_samples_once_per_interval() {
-        let start = Instant::now();
-        assert!(memory_check_due(None, start));
-        assert!(!memory_check_due(Some(start), start));
-        assert!(!memory_check_due(
-            Some(start),
-            start
-                + MEMORY_CHECK_INTERVAL
-                    .checked_sub(Duration::from_millis(1))
-                    .expect("the interval is longer than 1ms")
-        ));
-        assert!(memory_check_due(Some(start), start + MEMORY_CHECK_INTERVAL));
-        assert!(!memory_check_due(
-            Some(start + Duration::from_millis(1)),
-            start
-        ));
+    fn memory_samples_are_admitted_once_per_interval() {
+        let clock = SampleClock::new();
+        assert!(clock.try_admit_at(1));
+        assert!(!clock.try_admit_at(1));
+        assert!(!clock.try_admit_at(MEMORY_CHECK_INTERVAL_MS));
+        assert!(clock.try_admit_at(1 + MEMORY_CHECK_INTERVAL_MS));
+        assert!(!clock.try_admit_at(10));
+    }
+
+    /// Calls that come due together admit exactly one sample between them.
+    #[test]
+    fn concurrent_due_checks_admit_one_sample() {
+        let clock = SampleClock::new();
+        let admitted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    if clock.try_admit_at(1 + MEMORY_CHECK_INTERVAL_MS) {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(admitted.into_inner(), 1);
     }
 
     /// A real `/proc/self/status` excerpt, in the order and units the kernel
