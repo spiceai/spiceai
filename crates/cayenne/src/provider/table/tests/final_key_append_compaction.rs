@@ -2411,6 +2411,14 @@ struct PositionSavingAdvancer {
     blocks_acknowledgement: std::sync::atomic::AtomicBool,
     /// Whether an acknowledgement is waiting.
     acknowledgement_waiting: std::sync::atomic::AtomicBool,
+    /// Whether the next position it records waits for `record_released`.
+    blocks_record: std::sync::atomic::AtomicBool,
+    /// Whether a record is waiting.
+    record_waiting: std::sync::atomic::AtomicBool,
+    /// Releases a waiting record.
+    record_released: tokio::sync::Notify,
+    /// How many positions it was asked to record, refused ones included.
+    records_asked: std::sync::atomic::AtomicUsize,
 }
 
 /// What happens to the next position a [`PositionSavingAdvancer`] records.
@@ -2439,7 +2447,30 @@ impl PositionSavingAdvancer {
             fault: std::sync::Mutex::new(None),
             blocks_acknowledgement: std::sync::atomic::AtomicBool::new(false),
             acknowledgement_waiting: std::sync::atomic::AtomicBool::new(false),
+            blocks_record: std::sync::atomic::AtomicBool::new(false),
+            record_waiting: std::sync::atomic::AtomicBool::new(false),
+            record_released: tokio::sync::Notify::new(),
+            records_asked: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn records_asked(&self) -> usize {
+        self.records_asked.load(Ordering::Acquire)
+    }
+
+    /// Its next record waits, before it writes the position, until
+    /// [`Self::release_record`].
+    fn with_blocked_record(self) -> Self {
+        self.blocks_record.store(true, Ordering::Release);
+        self
+    }
+
+    fn record_waiting(&self) -> bool {
+        self.record_waiting.load(Ordering::Acquire)
+    }
+
+    fn release_record(&self) {
+        self.record_released.notify_one();
     }
 
     fn with_fault(self, fault: PositionFault) -> Self {
@@ -2495,6 +2526,11 @@ impl crate::provider::mem_tier::SlotAdvancer for PositionSavingAdvancer {
     }
 
     async fn record_position(&self, durable_epoch: u64) -> std::result::Result<(), String> {
+        self.records_asked.fetch_add(1, Ordering::AcqRel);
+        if self.blocks_record.swap(false, Ordering::AcqRel) {
+            self.record_waiting.store(true, Ordering::Release);
+            self.record_released.notified().await;
+        }
         let fault = self.fault.lock().expect("the position fault").take();
         if matches!(fault, Some(PositionFault::Fails)) {
             return Err("the position store refused the write".to_string());
@@ -3882,12 +3918,20 @@ async fn an_inline_flush_cancelled_after_writing_its_files_leaves_them_out_of_a_
         "premise: the flush was cancelled after writing its files (wrote: {wrote}; stopped: {stopped})"
     );
     assert_eq!(
+        provider.uncommitted_files.held(),
+        HashSet::new(),
+        "the cancelled flush holds none of its files"
+    );
+    assert_eq!(
         ids_served(&provider).await,
         Ok(expected.clone()),
         "the cancelled flush leaves the inline rows served"
     );
-    let flushed = provider.checkpoint_inlined_data().await;
-    assert!(flushed.is_ok(), "a later flush commits: {flushed:?}");
+    let flushed = provider
+        .checkpoint_inlined_data()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(flushed, Ok(200), "a later flush commits every inline row");
     assert_eq!(
         (
             provider.cached_inlined_row_count(),
@@ -3950,15 +3994,392 @@ async fn a_seal_cancelled_while_its_source_is_told_keeps_the_table_serving() {
         Ok(expected.clone()),
         "the table keeps serving its rows"
     );
-    let checkpointed = provider.checkpoint_mem_tier().await;
-    assert!(
-        checkpointed.is_ok(),
-        "a later checkpoint is not refused: {checkpointed:?}"
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row once after a reopen, from the seal's shadow"
+    );
+    let checkpointed = provider
+        .checkpoint_mem_tier()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        checkpointed,
+        Ok(200),
+        "a later checkpoint is not refused and makes every sealed row durable"
     );
     assert_eq!(
         ids_after_reopen(&provider, NAME).await,
         expected,
         "every row once after a reopen"
+    );
+}
+
+/// A keyless table's inline flush writes its files into the current snapshot
+/// and lists them in its own commit. Those files count toward the snapshot's
+/// small-file compaction trigger as an append's do, so a table whose rows
+/// arrive only through inline flushes is compacted once they reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_flushes_of_a_keyless_table_alone_reach_the_compaction_trigger() {
+    const NAME: &str = "inline_flushes_reach_the_trigger";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 100_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            inline_max_buffer_bytes: 64 * 1024 * 1024,
+            compaction_background_interval_ms: 3_600_000,
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 4,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+        assert_eq!(
+            provider.cached_inlined_row_count(),
+            50,
+            "premise: the append's rows are inline"
+        );
+        let flushed = provider
+            .checkpoint_inlined_data()
+            .await
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            flushed,
+            Ok(50),
+            "premise: the flush moves the rows to a file"
+        );
+    }
+    let snapshot_id = provider.get_current_snapshot_id();
+    let before = provider
+        .list_snapshot_files_with_sizes(&snapshot_id)
+        .await
+        .expect("list the current snapshot")
+        .len();
+    assert_eq!(before, 4, "premise: one file per flush");
+    let compacted = provider
+        .compact_current_snapshot_small_files()
+        .await
+        .map_err(|error| error.to_string());
+    let after = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the compacted snapshot")
+        .len();
+    assert_eq!(
+        (compacted, after),
+        (Ok(true), 1),
+        "the flushed files reach the trigger, and the pass rewrites them into one"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "every row once"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+/// A seal commits its shadow with its source position; a position store that
+/// refuses it leaves the position owed while the sealed rows stay in the tier.
+/// The periodic tick records the owed position without a checkpoint of the
+/// tier, which the churn gate holds back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_position_refused_at_a_seal_is_saved_by_the_periodic_tick() {
+    const NAME: &str = "seal_position_owed_to_the_tick";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer =
+        Arc::new(PositionSavingAdvancer::new(&native, NAME).with_fault(PositionFault::Fails));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let epoch = write_into_the_mem_tier(&provider, 0..200).await;
+    let sealed = provider
+        .seal_mem_tier_durable()
+        .await
+        .map_err(|error| error.to_string());
+    assert!(sealed.is_ok(), "the seal commits its shadow: {sealed:?}");
+    assert_eq!(
+        (
+            advancer.acknowledged(),
+            advancer.saved().await,
+            provider.mem_tier.total_rows()
+        ),
+        (Vec::new(), None, 200),
+        "premise: the position store refused the seal's position, and the sealed rows stay in the tier"
+    );
+    provider.run_mem_tier_checkpoint_tick_now().await;
+    assert_eq!(
+        (
+            advancer.acknowledged(),
+            advancer.saved().await,
+            provider.mem_tier.total_rows()
+        ),
+        (vec![epoch], Some(epoch), 200),
+        "the periodic tick saves the refused position and acknowledges its source, without a checkpoint of the tier"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (0..200).collect::<Vec<i64>>(),
+        "every row once after a reopen"
+    );
+}
+
+/// A checkpoint captures its epoch, and before it records its source position
+/// a truncate discards the rows that arrived since and records their later
+/// position. The checkpoint must not then record its own earlier position over
+/// it: a restart would replay, from the earlier position, changes the later one
+/// covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_after_a_truncate_recorded_a_later_position_keeps_it() {
+    const NAME: &str = "checkpoint_after_a_truncate_position";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let first = write_into_the_mem_tier(&provider, 0..100).await;
+    // Once the checkpoint has published, rows 100..200 arrive and a truncate
+    // discards them, recording their position.
+    let truncate = Arc::new(std::sync::Mutex::new(
+        None::<(u64, std::result::Result<u64, String>)>,
+    ));
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let writer = provider.clone_for_write();
+        let truncate = Arc::clone(&truncate);
+        let fired = Arc::clone(&fired);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            if step != "CkPublish" || fired.swap(true, Ordering::AcqRel) {
+                return Box::pin(async {});
+            }
+            let writer = writer.clone_for_write();
+            let truncate = Arc::clone(&truncate);
+            Box::pin(async move {
+                let ctx = SessionContext::new();
+                let write = writer
+                    .write_cdc_append_stream(single_batch_stream(rows(100..200)), &ctx.task_ctx())
+                    .await
+                    .expect("write into the in-memory tier");
+                let epoch = write
+                    .in_memory_epoch()
+                    .expect("premise: the rows are in the in-memory tier");
+                write.finish().await.expect("the in-memory write publishes");
+                let _write = writer.write_lock_arc().lock_owned().await;
+                let purged = writer
+                    .purge_mem_tier_all()
+                    .await
+                    .map_err(|error| error.to_string());
+                *truncate.lock().expect("the truncate's outcome") = Some((epoch, purged));
+            })
+        }));
+    }
+    let checkpointed = provider
+        .checkpoint_mem_tier()
+        .await
+        .map_err(|error| error.to_string());
+    *provider.test_mem_tier_step_hook.lock() = None;
+    let truncated = truncate.lock().expect("the truncate's outcome").clone();
+    let later = truncated.as_ref().map_or(0, |(epoch, _)| *epoch);
+    assert!(
+        checkpointed == Ok(100)
+            && later > first
+            && truncated
+                .as_ref()
+                .is_some_and(|(_, purged)| *purged == Ok(100)),
+        "premise: the checkpoint made rows 0..100 durable, and a truncate discarded rows 100..200 at a later epoch before it recorded its position (checkpoint: {checkpointed:?}; truncate: {truncated:?}; first epoch: {first})"
+    );
+    assert_eq!(
+        (advancer.saved().await, advancer.acknowledged()),
+        (Some(later), vec![later, first]),
+        "the checkpoint keeps the truncate's later position"
+    );
+}
+
+/// Two callers that release source commits under different locks, as a
+/// checkpoint under `mem_checkpoint_lock` and a truncate under `write_lock`,
+/// record their positions one at a time: the earlier position, whose record
+/// began first, never overwrites the later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_positions_recorded_at_once_keep_the_later_one() {
+    const NAME: &str = "positions_recorded_at_once";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer = Arc::new(PositionSavingAdvancer::new(&native, NAME).with_blocked_record());
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let first = write_into_the_mem_tier(&provider, 0..100).await;
+    let later = write_into_the_mem_tier(&provider, 100..200).await;
+    assert!(
+        later > first,
+        "premise: the second write has the later epoch"
+    );
+    let earlier_record = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move { provider.fire_slot_advancer(first).await })
+    };
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !advancer.record_waiting() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(waiting, "premise: the earlier position's record is waiting");
+    let later_record = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move { provider.fire_slot_advancer(later).await })
+    };
+    // The later record either completes meanwhile or waits for the earlier one.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !advancer.acknowledged().contains(&later) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    advancer.release_record();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        (earlier_record.await.is_ok(), later_record.await.is_ok())
+    })
+    .await;
+    assert_eq!(finished, Ok((true, true)), "premise: both records finished");
+    let mut acknowledged = advancer.acknowledged();
+    acknowledged.sort_unstable();
+    assert_eq!(
+        (advancer.saved().await, acknowledged),
+        (Some(later), vec![first, later]),
+        "the later position is the one saved"
+    );
+}
+
+/// A table whose outcome is unknown refuses work until it reloads, and the
+/// periodic tick records no owed position meanwhile: the reload reads what its
+/// catalog committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_whose_outcome_is_unknown_records_no_owed_position_until_it_reloads() {
+    const NAME: &str = "owed_position_while_outcome_unknown";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer =
+        Arc::new(PositionSavingAdvancer::new(&native, NAME).with_fault(PositionFault::Fails));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    write_into_the_mem_tier(&provider, 0..200).await;
+    let checkpointed = provider
+        .checkpoint_mem_tier()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (
+            checkpointed,
+            advancer.records_asked(),
+            advancer.saved().await
+        ),
+        (Ok(200), 1, None),
+        "premise: the checkpoint committed and the position store refused its position"
+    );
+    provider.mark_publication_outcome_unknown();
+    provider.run_mem_tier_checkpoint_tick_now().await;
+    assert_eq!(
+        (
+            advancer.records_asked(),
+            advancer.acknowledged(),
+            advancer.saved().await
+        ),
+        (1, Vec::new(), None),
+        "the tick asks for no position while the outcome is unknown"
+    );
+}
+
+/// A position owed while a checkpoint is in flight waits for it: the
+/// checkpoint records its later position, which supersedes the owed one, and
+/// the tick then records nothing of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owed_position_waits_for_a_checkpoint_in_flight() {
+    const NAME: &str = "owed_position_waits_for_a_checkpoint";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, native) = memory_cdc_table_in(NAME, Arc::clone(&bucket), bucket).await;
+    let advancer =
+        Arc::new(PositionSavingAdvancer::new(&native, NAME).with_fault(PositionFault::Fails));
+    provider.install_slot_advancer(Arc::clone(&advancer) as _);
+    let owed = write_into_the_mem_tier(&provider, 0..100).await;
+    let first = provider
+        .checkpoint_mem_tier()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (first, advancer.saved().await),
+        (Ok(100), None),
+        "premise: the first checkpoint committed and its position was refused"
+    );
+    let later = write_into_the_mem_tier(&provider, 100..200).await;
+    // The next checkpoint stops just before it records its position.
+    let (reached, reaching) = tokio::sync::oneshot::channel::<()>();
+    let reached = Arc::new(std::sync::Mutex::new(Some(reached)));
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let release = Arc::clone(&release);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let signal = (step == "CkPublish")
+                .then(|| reached.lock().expect("the publish signal").take())
+                .flatten();
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if let Some(signal) = signal {
+                    let _ = signal.send(());
+                    release.notified().await;
+                }
+            })
+        }));
+    }
+    let checkpointing = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            provider
+                .checkpoint_mem_tier()
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let at_publish = tokio::time::timeout(std::time::Duration::from_secs(30), reaching)
+        .await
+        .is_ok_and(|signal| signal.is_ok());
+    assert!(at_publish, "premise: the checkpoint reached its publish");
+    let ticking = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move { provider.run_mem_tier_checkpoint_tick_now().await })
+    };
+    // The tick either records the owed position meanwhile or waits.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !advancer.acknowledged().contains(&owed) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    release.notify_one();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        (checkpointing.await.ok(), ticking.await.is_ok())
+    })
+    .await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    assert_eq!(
+        finished,
+        Ok((Some(Ok(100)), true)),
+        "premise: the checkpoint and the tick finished"
+    );
+    assert_eq!(
+        (advancer.acknowledged(), advancer.saved().await),
+        (vec![later], Some(later)),
+        "only the checkpoint's later position is recorded and acknowledged"
     );
 }
 

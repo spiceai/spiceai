@@ -3870,6 +3870,13 @@ pub struct CayenneTableProvider {
     /// later checkpoint of an idle source would otherwise do. Shared across
     /// writer clones.
     owed_position_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Held by [`Self::fire_slot_advancer`] from recording a source position
+    /// until [`Self::last_fired_durable_epoch`] holds it, so callers under
+    /// different locks (a checkpoint or seal under `mem_checkpoint_lock`, a
+    /// discard of the tier under `write_lock`) record one position at a time,
+    /// and one never overwrites a later position recorded before it. Taken
+    /// last, under any other lock. Shared across writer clones.
+    source_position_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cross-layer handle the runtime installs in memory mode so
     /// `checkpoint_mem_tier` can advance the source slot AFTER the durable fence
     /// (the slot-deferral correctness seam). `None` in file mode (and for
@@ -13755,6 +13762,7 @@ impl CayenneTableProvider {
             mem_tier_apply_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_fired_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             owed_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            source_position_lock: Arc::new(tokio::sync::Mutex::new(())),
             slot_advancer: Arc::new(ParkingMutex::new(None)),
             mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -16403,6 +16411,7 @@ impl CayenneTableProvider {
             mem_tier_apply_epoch: Arc::clone(&self.mem_tier_apply_epoch),
             last_fired_durable_epoch: Arc::clone(&self.last_fired_durable_epoch),
             owed_position_epoch: Arc::clone(&self.owed_position_epoch),
+            source_position_lock: Arc::clone(&self.source_position_lock),
             slot_advancer: Arc::clone(&self.slot_advancer),
             mem_tier_max_age_ms: self.mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::clone(&self.mem_tier_shadow_present),
@@ -45319,6 +45328,29 @@ impl CayenneTableProvider {
         Ok(matched)
     }
 
+    /// Records a source position refused after its checkpoint committed, if
+    /// one is still owed, and releases the source commits it covers. That
+    /// checkpoint committed every change at or below it, so this needs no
+    /// checkpoint of the tier, which may hold later rows. Under
+    /// `mem_checkpoint_lock`, as checkpoints and seals, which supersede an
+    /// owed position, record theirs. A table whose outcome is unknown records
+    /// nothing until it reloads.
+    async fn record_owed_source_position(&self) {
+        if !self.owes_source_position() {
+            return;
+        }
+        let _checkpoint = self.mem_checkpoint_lock_for_writer().lock_owned().await;
+        let owed = self
+            .owed_position_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(owed_epoch) = owed.checked_sub(1)
+            && self.owes_source_position()
+            && self.ensure_publication_outcome_known().is_ok()
+        {
+            self.fire_slot_advancer(owed_epoch).await;
+        }
+    }
+
     /// Whether a source position refused after its checkpoint committed is
     /// still owed: past every position recorded since (both encoded
     /// `epoch + 1`).
@@ -45356,6 +45388,16 @@ impl CayenneTableProvider {
         // cancelled or failed, the table could serve changes its catalog never
         // holds, and a later checkpoint would acknowledge the source past them.
         let outcome = CommitOutcomeGuard::arm(self);
+        // A checkpoint captures its epoch before a discard of the tier, under
+        // `write_lock` alone, may record a later one, and the two record in
+        // either order: a position at or below one already recorded is not
+        // recorded again, since it would move the source back over changes
+        // the later one covers, and a restart would replay them.
+        let source_position = self.source_position_lock.lock().await;
+        let recorded_past = self
+            .last_fired_durable_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > durable_epoch;
         // A metastore that commits the source position in the same record as the
         // data it covers stages it here, and the commit below is its
         // acknowledgement point. Both run in one deferred scope, so a commit made
@@ -45365,7 +45407,7 @@ impl CayenneTableProvider {
         // staged: it holds the checkpoint's own changes.
         let (position, committed) = crate::catalog::with_deferred_commits(async {
             let position = match &advancer {
-                Some(advancer) if self.catalog().commits_source_positions() => {
+                Some(advancer) if self.catalog().commits_source_positions() && !recorded_past => {
                     advancer.record_position(durable_epoch).await
                 }
                 _ => Ok(()),
@@ -45408,6 +45450,7 @@ impl CayenneTableProvider {
             durable_epoch.saturating_add(1),
             std::sync::atomic::Ordering::SeqCst,
         );
+        drop(source_position);
         // Reset the freshness clock: the slot just advanced (via a seal or a bake),
         // so the next seal is due one `seal_age` from now. Read by `seal_due`.
         *self.last_slot_advance_at.lock() = Instant::now();
@@ -46345,6 +46388,9 @@ impl CayenneTableProvider {
                     write.disarm();
                     self.uncommitted_files.end_final_key_write(&write_key);
                 }
+                // Written under the flush's own write key, so the write did not
+                // count them toward the current snapshot's compaction trigger.
+                self.record_current_snapshot_files_added(flushed_into_current.len());
                 Some(outcome)
             };
             #[cfg(test)]
@@ -53345,6 +53391,10 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
             emit_tick("no_advancer");
             return;
         }
+        // A source position refused after its checkpoint committed is owed, and
+        // an idle source sends nothing that would make a later checkpoint record
+        // it, nor does a tier the churn gate holds back: the tick records it.
+        self.record_owed_source_position().await;
         // Cheap lock-free early-out: skip taking the checkpoint lock on an idle
         // tick. `checkpoint_mem_tier` also early-returns `Ok(0)` on an empty
         // tier, so this is purely to avoid contending the lock with the write
@@ -53354,16 +53404,11 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
         // below). Deadline-driven firings (age-due, critical pressure,
         // flush-every-tick, due seal) stay guaranteed so they cannot be starved.
         let mut best_effort = false;
-        // A source position refused after its checkpoint committed is owed, and
-        // an idle source sends nothing that would make a later checkpoint record
-        // it: the guaranteed checkpoint of the empty tier below records it.
-        let tier_empty = self.mem_tier.is_empty();
-        let owed_position = tier_empty && self.owes_source_position();
         {
             // Whole-tier gate (SUM/oldest across shards, never per-shard): a
             // checkpoint is always all-shards-atomic (§3.4 Fix 2), so the trigger
             // is the aggregate. At N==1 these are exactly shard 0's bytes/age.
-            if tier_empty && !owed_position {
+            if self.mem_tier.is_empty() {
                 emit_tick("skipped_empty");
                 return;
             }
@@ -53412,7 +53457,7 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
                     "Critical memory pressure: forcing a mem-tier checkpoint (bypassing the churn gate) to release resident RAM"
                 );
             }
-            if min_flush > 0 && !pressure_bypass && !owed_position {
+            if min_flush > 0 && !pressure_bypass {
                 let size_ready = resident >= min_flush;
                 let age_reached = self.mem_tier_age_cap_reached_whole_tier();
                 if !size_ready && !age_reached {
