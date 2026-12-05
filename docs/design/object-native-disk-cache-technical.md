@@ -250,9 +250,10 @@ cache. Everything below is in the crate.
 ### Sizing the object
 
 A block key needs the object's size before any lookup. The wrapper takes it,
-in order, from: a size it remembers, from reconciliation (`note_size`, with
-the size the manifest records), a put, a listing or an earlier
-HEAD (at most 65,536 objects per namespace, shared by every wrapper of it,
+in order, from: a size it remembers, shared by every wrapper of the
+namespace (every size reconciliation notes for a live file, with the size
+the manifest records, kept until a reconcile drops the file; and from a put,
+a listing or an earlier HEAD, at most 65,536 other objects per namespace,
 least recently used dropped first); the resident blocks' keys, which survive
 a restart; and a HEAD on the first read in this process. A
 failed HEAD sends the read to the store, which returns its own error.

@@ -1282,15 +1282,11 @@ impl NodeCache {
     /// read of it needs no HEAD to find its blocks: a caller that knows the
     /// sizes of the objects it reads (from a manifest) notes them, after a
     /// restart in particular. A size that is wrong only sends reads of the
-    /// object to the store: every fill checks the size the store reports. At
-    /// most 65,536 sizes are kept per namespace, the least recently used
-    /// dropped first.
+    /// object to the store: every fill checks the size the store reports.
+    /// Every noted size is kept until the path changes through the wrapper or
+    /// [`Self::evict_unreferenced`] drops it, so note only live files.
     pub fn note_size(&self, namespace: &str, path: &Path, size: u64) {
-        self.core
-            .namespace(namespace)
-            .sizes
-            .lock()
-            .insert_size(path, size);
+        self.core.namespace(namespace).sizes.lock().note(path, size);
     }
 
     /// Returns once no entry write is queued or running.
@@ -1343,6 +1339,8 @@ impl NodeCache {
         // Created if missing: blocks from before a restart belong to a
         // namespace no call may have named yet.
         let ns = core.namespace(namespace);
+        // Noted sizes of files no longer kept go too, resident or not.
+        ns.sizes.lock().retain_noted(prefix, &keep);
         let mut paths: HashSet<Arc<str>> = core
             .store
             .paths_under(namespace, prefix.as_ref())

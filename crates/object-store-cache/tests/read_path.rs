@@ -2275,6 +2275,41 @@ async fn first_bytes_are_handed_out_before_later_gets_finish() {
     assert_eq!(at, size);
 }
 
+/// Sizes noted for live files are all kept, however many there are, until
+/// a reconcile drops the file: past 65,536 noted files a read still needs no
+/// HEAD, and a dropped file's next read asks the store for its size again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_noted_size_is_kept_until_reconciled_away() {
+    let store = Arc::new(TestStore::default());
+    let first = Path::from("d/f-000000.vortex");
+    let bytes = data(43, MIB + 5);
+    put(&store, first.as_ref(), &bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let files = 70_000;
+    for i in 0..files {
+        let size = if i == 0 { MIB + 5 } else { 1 };
+        cache.note_size("s3://bucket/", &Path::from(format!("d/f-{i:06}.vortex")), size);
+    }
+    let heads = || store.heads.load(Ordering::SeqCst);
+    let got = cached.get_range(&first, 0..MIB + 5).await.expect("read");
+    assert_same(&got, &bytes, "first noted file");
+    assert_eq!(heads(), 0, "the first of {files} noted sizes was kept");
+
+    cache
+        .evict_unreferenced("s3://bucket/", &Path::from("d"), |p| *p != first)
+        .await;
+    cache.wait_idle().await;
+    let got = cached.get_range(&first, 0..MIB + 5).await.expect("read again");
+    assert_same(&got, &bytes, "after the reconcile dropped it");
+    assert_eq!(heads(), 1, "a file the reconcile dropped is sized by the store again");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[expect(clippy::single_range_in_vec_init, reason = "lists of one byte range")]
 async fn noted_size_needs_no_head_after_a_restart() {

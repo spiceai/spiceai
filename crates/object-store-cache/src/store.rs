@@ -54,8 +54,10 @@ limitations under the License.
 //! without asking the store); otherwise from a HEAD on the first read of the
 //! object in this process. They are kept per namespace, shared by every
 //! wrapper of it, and dropped when the wrapper writes, deletes, copies onto
-//! or renames the path. At most [`MAX_SIZES`] objects' sizes are kept per
-//! namespace, the least recently used dropped first. A read whose HEAD fails
+//! or renames the path. Noted sizes of live files are all kept until a
+//! reconcile ([`NodeCache::evict_unreferenced`]) drops the file; at most
+//! [`MAX_SIZES`] other objects' sizes are kept per namespace, the least
+//! recently used dropped first. A read whose HEAD fails
 //! goes to the wrapped store. Every fill checks the size the store reports,
 //! so a size that is no longer right only sends the read to the store.
 //!
@@ -83,6 +85,7 @@ limitations under the License.
 //! stream with an error, never with bytes of two versions. `get_ranges`
 //! reads its ranges a few at a time.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -119,8 +122,8 @@ use crate::node_cache::{
 /// heads, manifests, logs).
 pub type Cacheable = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
-/// Objects whose sizes one namespace keeps; a forgotten size costs one HEAD
-/// on the object's next read.
+/// Objects whose sizes one namespace keeps beyond those noted for live
+/// files; a forgotten size costs one HEAD on the object's next read.
 pub(crate) const MAX_SIZES: usize = 65_536;
 
 /// Paths one delete evicts at once: one durable removal per batch.
@@ -137,49 +140,91 @@ pub(crate) struct Known {
     meta: Option<ObjectMeta>,
 }
 
-/// Known objects by path, at most [`MAX_SIZES`] entries, least recently used
-/// dropped first.
+/// Known objects by path. Sizes noted for live files ([`NodeCache::note_size`])
+/// are all kept, until the path changes through the wrapper or
+/// [`NodeCache::evict_unreferenced`] drops it; other paths' sizes are kept
+/// for at most [`MAX_SIZES`] objects, least recently used dropped first.
 #[derive(Debug)]
-pub(crate) struct Sizes(Lru<Path, Known>);
+pub(crate) struct Sizes {
+    noted: HashMap<Path, Known>,
+    others: Lru<Path, Known>,
+}
 
 impl Default for Sizes {
     fn default() -> Self {
-        Self(Lru::new(MAX_SIZES))
+        Self {
+            noted: HashMap::new(),
+            others: Lru::new(MAX_SIZES),
+        }
     }
 }
 
 impl Sizes {
     fn get(&mut self, location: &Path) -> Option<Known> {
-        self.0.get(location).cloned()
+        match self.noted.get(location) {
+            Some(known) => Some(known.clone()),
+            None => self.others.get(location).cloned(),
+        }
     }
 
     /// The object's size, without its metadata.
     fn size_of(&mut self, location: &Path) -> Option<u64> {
-        self.0.get(location).map(|known| known.size)
+        self.get(location).map(|known| known.size)
     }
 
+    /// Records what a HEAD, listing, GET or resident blocks reported, where
+    /// the path's size is kept.
     fn insert_meta(&mut self, meta: ObjectMeta) {
-        let location = meta.location.clone();
-        self.0.insert(
-            location,
-            Known {
-                size: meta.size,
-                meta: Some(meta),
-            },
-        );
+        let known = Known {
+            size: meta.size,
+            meta: Some(meta),
+        };
+        let location = known.meta.as_ref().map(|m| m.location.clone());
+        let Some(location) = location else {
+            return;
+        };
+        match self.noted.get_mut(&location) {
+            Some(noted) => *noted = known,
+            None => self.others.insert(location, known),
+        }
     }
 
     /// Records the size, keeping the metadata already known for that size.
     pub(crate) fn insert_size(&mut self, location: &Path, size: u64) {
+        let known = |meta: Option<&ObjectMeta>| Known {
+            size,
+            meta: meta.filter(|m| m.size == size).cloned(),
+        };
+        match self.noted.get_mut(location) {
+            Some(noted) => *noted = known(noted.meta.as_ref()),
+            None => {
+                let next = known(self.others.peek(location).and_then(|k| k.meta.as_ref()));
+                self.others.insert(location.clone(), next);
+            }
+        }
+    }
+
+    /// Records the size of a live file, kept until the path changes through
+    /// the wrapper or a reconcile drops it.
+    pub(crate) fn note(&mut self, location: &Path, size: u64) {
         let meta = self
-            .0
-            .peek(location)
+            .noted
+            .get(location)
+            .or_else(|| self.others.peek(location))
             .and_then(|k| k.meta.clone().filter(|m| m.size == size));
-        self.0.insert(location.clone(), Known { size, meta });
+        self.others.remove(location);
+        self.noted.insert(location.clone(), Known { size, meta });
+    }
+
+    /// Drops noted sizes under `prefix` for which `keep` returns false.
+    pub(crate) fn retain_noted(&mut self, prefix: &Path, keep: impl Fn(&Path) -> bool) {
+        self.noted
+            .retain(|path, _| !path.prefix_matches(prefix) || keep(path));
     }
 
     fn remove(&mut self, location: &Path) {
-        self.0.remove(location);
+        self.noted.remove(location);
+        self.others.remove(location);
     }
 
     pub(crate) fn remove_str(&mut self, location: &str) {
@@ -1015,7 +1060,7 @@ mod tests {
         assert_eq!(bound, MAX_SIZES);
         // Exactly the bound is kept: the `bound` most recently listed objects
         // (the in-memory store lists in path order), none listed before them.
-        assert_eq!(metas.0.len(), bound, "sizes remembered");
+        assert_eq!(metas.others.len(), bound, "sizes remembered");
         let name = |i: usize| Path::from(format!("t/obj-{i:06}"));
         for i in [n - bound - 1, n - bound - 2, 0] {
             assert!(metas.get(&name(i)).is_none(), "obj-{i:06} kept");
