@@ -2583,12 +2583,22 @@ impl Core {
                 return limits.marks;
             }
         }
-        let volume = Arc::clone(&self.config.volume);
-        let dir = self.config.dir.clone();
-        let space = tokio::task::spawn_blocking(move || volume.space(&dir))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-        let own = self.store.disk_bytes();
+        // The volume's free space and the cache's own use must be of one
+        // instant: bytes reclaimed or written between the two reads would be
+        // counted twice or not at all. A volume read during which the cache's
+        // use changed is made again.
+        let (space, own) = loop {
+            let before = self.store.disk_bytes();
+            let volume = Arc::clone(&self.config.volume);
+            let dir = self.config.dir.clone();
+            let space = tokio::task::spawn_blocking(move || volume.space(&dir))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            let own = self.store.disk_bytes();
+            if own == before || space.is_err() {
+                break (space, own);
+            }
+        };
         let space = match space {
             Ok(space) => space,
             Err(e) => {

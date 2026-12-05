@@ -641,9 +641,10 @@ The budget is continuous (`watermarks` in
 
 "Bytes on disk" counts whole slab files: headers, padding and removed entries
 not yet reclaimed. The volume is read again every second, by a background task
-and by entry writes. A write that would cross `high`, or a check that finds the
-cache above it because another writer filled the volume, reclaims down to
-`low`. Admission is checked and reserved in one step, so concurrent writes
+and by entry writes, with the cache's bytes on disk read at the same instant: a
+volume read during which the cache's use changed is made again. A write that
+would cross `high`, or a check that finds the cache above it because another
+writer filled the volume, reclaims down to `low`. Admission is checked and reserved in one step, so concurrent writes
 cannot together overshoot. A volume whose space cannot be read keeps the
 watermarks last measured, or, before the first measurement, holds the cache
 at its current size (nothing is admitted into an empty cache); the failure
