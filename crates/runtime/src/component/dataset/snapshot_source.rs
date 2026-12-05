@@ -239,41 +239,6 @@ impl SnapshotSource {
         }
     }
 
-    /// The acceleration the dataset runs with once its snapshots are known to have been
-    /// created with `engine`: the user's block, completed as a read-only snapshot reader.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the block contradicts reading the snapshots — see
-    /// [`Self::validate`] — or names an engine other than `engine`.
-    pub(crate) fn acceleration(
-        &self,
-        dataset: &TableReference,
-        engine: Engine,
-    ) -> Result<spicepod_acceleration::Acceleration> {
-        let name = dataset.to_string();
-        self.validate(&name)?;
-
-        let mut acceleration = self.acceleration.clone().unwrap_or_default();
-        if let Some(configured) = acceleration.engine.as_deref() {
-            ensure!(
-                Engine::try_from(configured).is_ok_and(|configured| configured == engine),
-                InvalidConfigurationSnafu {
-                    config_key: "acceleration.engine",
-                    message: engine_mismatch_message(&name, &self.location, engine, configured),
-                }
-            );
-        }
-
-        acceleration.enabled = true;
-        acceleration.engine = Some(engine.to_string());
-        acceleration.mode = Mode::File;
-        acceleration.refresh_mode = Some(RefreshMode::Snapshot);
-        acceleration.snapshots = SnapshotBehavior::BootstrapOnly;
-
-        Ok(acceleration)
-    }
-
     /// Rejects an `acceleration` block that contradicts reading snapshots. Everything
     /// checked here is independent of the snapshots' engine, so it fails before the
     /// snapshot metadata is read.
@@ -394,14 +359,6 @@ pub(crate) struct SnapshotSourceRegistry {
 }
 
 impl SnapshotSourceRegistry {
-    /// The engine `dataset`'s snapshots at `location` were created with, once known.
-    pub(crate) fn engine(&self, dataset: &TableReference, location: &str) -> Option<Engine> {
-        self.engines
-            .read()
-            .contains(&(dataset.clone(), registry_location(location)))
-            .then_some(Engine::Cayenne)
-    }
-
     /// Records that `dataset`'s snapshots at `location` were created with `engine`.
     pub(crate) fn record(&self, dataset: &TableReference, location: &str, engine: Engine) {
         match engine {
@@ -492,19 +449,6 @@ fn snapshot_behavior_name(behavior: SnapshotBehavior) -> &'static str {
     }
 }
 
-/// The configuration error for an `acceleration.engine` that differs from the engine
-/// that created the snapshots.
-pub(crate) fn engine_mismatch_message(
-    dataset: &str,
-    location: &str,
-    snapshot_engine: Engine,
-    configured: &str,
-) -> String {
-    format!(
-        "Dataset '{dataset}' reads snapshots from '{location}' that were created with the '{snapshot_engine}' engine, but `acceleration.engine` is '{configured}'. Remove `acceleration.engine`, which a snapshot dataset takes from its snapshots. See: {SNAPSHOT_SOURCE_DOCS}"
-    )
-}
-
 /// The warning for a snapshot dataset that cannot load yet and is retried: no snapshot
 /// has been published for it, or its metadata could not be read.
 pub(crate) fn waiting_for_snapshot_message(
@@ -564,7 +508,6 @@ pub(crate) fn resolved_message(dataset: &TableReference, location: &str, engine:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spicepod::param::ParamValue;
 
     use object_store::Error as ObjectStoreError;
     use spicepod::component::dataset::Dataset as SpicepodDataset;
@@ -701,148 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn the_acceleration_is_a_read_only_snapshot_reader_in_the_recorded_engine() {
-        let mut declared = snapshot_dataset();
-        declared.acceleration = Some(spicepod_acceleration::Acceleration {
-            refresh_check_interval: Some("10s".to_string()),
-            ..Default::default()
-        });
-        let source = source(&declared);
-        assert_eq!(
-            source.refresh_check_interval(),
-            Some(Duration::from_secs(10))
-        );
-
-        let acceleration = source
-            .acceleration(&TableReference::bare("modules"), Engine::Cayenne)
-            .expect("the acceleration is completed");
-
-        assert!(acceleration.enabled);
-        assert_eq!(acceleration.engine.as_deref(), Some("cayenne"));
-        assert_eq!(acceleration.mode, Mode::File);
-        assert_eq!(acceleration.refresh_mode, Some(RefreshMode::Snapshot));
-        assert_eq!(acceleration.snapshots, SnapshotBehavior::BootstrapOnly);
-        assert_eq!(
-            acceleration.refresh_check_interval.as_deref(),
-            Some("10s"),
-            "the user's settings are kept"
-        );
-        assert!(
-            acceleration
-                .params
-                .as_ref()
-                .is_none_or(|params| params.data.is_empty()),
-            "Cayenne keeps its own layout: one catalog per process, a data directory per dataset"
-        );
-    }
-
-    #[test]
-    fn a_path_for_the_local_copy_cannot_be_set() {
-        for param in LOCAL_COPY_PARAMS {
-            let mut declared = snapshot_dataset();
-            declared.acceleration = Some(spicepod_acceleration::Acceleration {
-                params: Some(Params::from_string_map(HashMap::from([(
-                    (*param).to_string(),
-                    "/data/modules".to_string(),
-                )]))),
-                ..Default::default()
-            });
-            let message = config_error(&declared);
-            assert!(
-                message.contains(&format!("Remove `acceleration.params.{param}`")),
-                "unexpected message for {param}: {message}"
-            );
-        }
-
-        let mut tuned = snapshot_dataset();
-        tuned.acceleration = Some(spicepod_acceleration::Acceleration {
-            params: Some(Params::from_string_map(HashMap::from([(
-                "busy_timeout".to_string(),
-                "5000".to_string(),
-            )]))),
-            ..Default::default()
-        });
-        let acceleration = source(&tuned)
-            .acceleration(&TableReference::bare("modules"), Engine::Cayenne)
-            .expect("engine tuning params are kept");
-        assert_eq!(
-            acceleration
-                .params
-                .as_ref()
-                .and_then(|params| params.data.get("busy_timeout"))
-                .map(ParamValue::as_string)
-                .as_deref(),
-            Some("5000")
-        );
-    }
-
-    #[test]
-    fn cayenne_paths_for_the_local_copy_can_be_set() {
-        let mut declared = snapshot_dataset();
-        declared.acceleration = Some(spicepod_acceleration::Acceleration {
-            params: Some(Params::from_string_map(HashMap::from([
-                (
-                    "cayenne_file_path".to_string(),
-                    "/data/modules/".to_string(),
-                ),
-                (
-                    "cayenne_metadata_dir".to_string(),
-                    "/data/metadata/".to_string(),
-                ),
-            ]))),
-            ..Default::default()
-        });
-        let acceleration = source(&declared)
-            .acceleration(&TableReference::bare("modules"), Engine::Cayenne)
-            .expect("Cayenne paths are accepted");
-        let param = |name: &str| {
-            acceleration
-                .params
-                .as_ref()
-                .and_then(|params| params.data.get(name))
-                .map(ParamValue::as_string)
-        };
-        assert_eq!(
-            param("cayenne_file_path").as_deref(),
-            Some("/data/modules/")
-        );
-        assert_eq!(
-            param("cayenne_metadata_dir").as_deref(),
-            Some("/data/metadata/")
-        );
-    }
-
-    #[test]
-    fn an_engine_the_snapshots_were_not_created_with_is_rejected() {
-        let mut declared = snapshot_dataset();
-        declared.acceleration = Some(spicepod_acceleration::Acceleration {
-            engine: Some("arrow".to_string()),
-            ..Default::default()
-        });
-        let message = source(&declared)
-            .acceleration(&TableReference::bare("modules"), Engine::Cayenne)
-            .expect_err("the configured engine differs")
-            .to_string();
-        assert_eq!(
-            message,
-            format!(
-                "Invalid configuration for 'acceleration.engine': Dataset 'modules' reads snapshots from 's3://bucket-b/snapshots/' that were created with the 'cayenne' engine, but `acceleration.engine` is 'arrow'. Remove `acceleration.engine`, which a snapshot dataset takes from its snapshots. See: {SNAPSHOT_SOURCE_DOCS}"
-            )
-        );
-
-        declared.acceleration = Some(spicepod_acceleration::Acceleration {
-            engine: Some("cayenne".to_string()),
-            ..Default::default()
-        });
-        assert!(
-            source(&declared)
-                .acceleration(&TableReference::bare("modules"), Engine::Cayenne)
-                .is_ok(),
-            "the engine the snapshots were created with is accepted"
-        );
-    }
-
-    #[test]
     fn acceleration_settings_that_contradict_reading_snapshots_are_rejected() {
         let with = |acceleration: spicepod_acceleration::Acceleration| {
             let mut declared = snapshot_dataset();
@@ -944,51 +745,6 @@ mod tests {
             )]))
         );
         assert!(snapshots.enabled);
-    }
-
-    #[test]
-    fn the_registry_keys_by_dataset_and_location() {
-        let registry = Arc::new(SnapshotSourceRegistry::default());
-        let modules = TableReference::bare("modules");
-
-        assert_eq!(registry.engine(&modules, "s3://bucket/snapshots/"), None);
-        registry.record(&modules, "s3://bucket/snapshots/", Engine::Cayenne);
-        assert_eq!(
-            registry.engine(&modules, "s3://bucket/snapshots"),
-            Some(Engine::Cayenne),
-            "a trailing slash names the same location"
-        );
-        assert_eq!(
-            registry.engine(&modules, "s3://other/snapshots/"),
-            None,
-            "another location has not been resolved"
-        );
-        assert_eq!(
-            registry.engine(&TableReference::bare("orders"), "s3://bucket/snapshots/"),
-            None
-        );
-    }
-
-    #[test]
-    fn forgetting_a_dataset_drops_its_engines_and_stops_its_resolution() {
-        let registry = Arc::new(SnapshotSourceRegistry::default());
-        let modules = TableReference::bare("modules");
-        let orders = TableReference::bare("orders");
-        registry.record(&modules, "s3://bucket/a/", Engine::Cayenne);
-        registry.record(&modules, "s3://bucket/b/", Engine::Cayenne);
-        registry.record(&orders, "s3://bucket/a/", Engine::Cayenne);
-        let resolution = registry.begin_resolution(&modules);
-
-        registry.forget(&modules);
-
-        assert_eq!(registry.engine(&modules, "s3://bucket/a/"), None);
-        assert_eq!(registry.engine(&modules, "s3://bucket/b/"), None);
-        assert!(resolution.is_superseded(), "an in-flight resolution stops");
-        assert_eq!(
-            registry.engine(&orders, "s3://bucket/a/"),
-            Some(Engine::Cayenne),
-            "other datasets are kept"
-        );
     }
 
     #[test]

@@ -307,9 +307,20 @@ attempt, while a **new attempt** has a fresh id and may carry re-planned bytes.
   still land.
 - **An unresolved attempt is reported at once; it is final only past the evidence
   horizon.** While an attempt is unresolved, for example because the destination
-  did not respond, Spice logs **commit outcome unknown** and resolves it
-  again on the next commit or on restart; the source is not acknowledged
-  meanwhile. An attempt still unresolved past the evidence horizon is *final
+  did not respond, Spice logs **commit outcome unknown**, accepts no change to the
+  dataset, and resolves it in the background; the source is not acknowledged
+  meanwhile. Without a writer lease, the background resolution reads the head and never resends: its
+  caller was told the outcome is unknown and may have dropped what it wrote. An
+  attempt the head shows accepted, with the head still at this writer's commit and generation, resumes the log with nothing replayed; any
+  other finding, the head still at version V included, reopens the log, taking
+  it over at a new generation so that a copy of the attempt still in flight
+  fails its condition, and replays what committed. Under a writer lease, the log
+  follows what committed and the lease takes it over again at a new generation,
+  which settles the attempt the same way. Catalog reads on that node
+  wait for the resolution meanwhile, and the write learns its outcome from it
+  (see *Consistency* in the overview). Model:
+  `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
+  copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`. An attempt still unresolved past the evidence horizon is *final
   unresolved*: it is never retried, as a database reports a connection dropped
   during `COMMIT`. Nothing is lost: it was never acknowledged, and a CDC position
   commits with its data, so a new owner resumes from the head and the source
