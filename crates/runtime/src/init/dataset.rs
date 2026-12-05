@@ -175,6 +175,34 @@ pub(crate) fn warn_about_acceleration_block(
     }
 }
 
+/// Warn about the snapshot settings of `app` that are ignored because acceleration
+/// snapshots are disabled: the top-level `snapshots` section, and once for every
+/// dataset with an enabled acceleration that sets them. A dataset that reads only
+/// snapshots is left out: it fails to load with its own error.
+pub(crate) fn warn_about_snapshot_settings(app: &App) {
+    if app.snapshots.is_some() {
+        tracing::warn!(
+            "{}",
+            runtime_acceleration::snapshot::disabled::section_ignored_warning()
+        );
+    }
+    let datasets: Vec<&str> = app
+        .datasets
+        .iter()
+        .filter(|dataset| {
+            dataset.acceleration.as_ref().is_some_and(|acceleration| {
+                acceleration.enabled && acceleration.sets_snapshot_settings()
+            }) && crate::component::dataset::builder::snapshot_only_setting(dataset).is_none()
+        })
+        .map(|dataset| dataset.name.as_str())
+        .collect();
+    if let Some(warning) =
+        runtime_acceleration::snapshot::disabled::snapshot_settings_ignored_warning(&datasets)
+    {
+        tracing::warn!("{warning}");
+    }
+}
+
 /// Publish `dataset_acceleration_rows_superseded` at `0` for each reason a
 /// refresh of `ds` can report, so the series exist before the first one. A
 /// dataset whose refreshes report none gets no series.
@@ -300,24 +328,7 @@ impl Runtime {
             {
                 tracing::warn!("{warning}");
             }
-            if let Some(section) = app.snapshots.as_deref() {
-                tracing::warn!(
-                    "{}",
-                    runtime_acceleration::snapshot::section_deprecation::section_deprecation_warning(
-                        section,
-                        app.runtime.state.as_ref(),
-                    )
-                );
-            }
-        }
-        // A scheduler loads no accelerations, so it reads no queue whatever its datasets.
-        if self.df.snapshot_notifications().is_some() {
-            for setting in app.unread_snapshot_queues() {
-                tracing::warn!(
-                    "{}",
-                    runtime_acceleration::snapshot::notifications::unread_queue_warning(&setting)
-                );
-            }
+            warn_about_snapshot_settings(&app);
         }
 
         let init_results = self
@@ -6466,6 +6477,152 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+            data_accelerator_api::DataAccelerator::ddl_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )
+        }
+        fn dml_handler(
+            &self,
+            catalog: &'static str,
+            schema: &'static str,
+        ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+            data_accelerator_api::DataAccelerator::dml_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+                catalog,
+                schema,
+            )
+        }
+        async fn merge_input(
+            &self,
+            _session: &datafusion::execution::SessionState,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _target_table: &TableReference,
+            _source_table: &TableReference,
+            _target_qualifier: &str,
+            _source_qualifier: &str,
+            _on_keys: &[(String, String)],
+            _assignment_sql: &[(String, String)],
+        ) -> datafusion::error::Result<data_accelerator_api::LocalMergePlanInput> {
+            Err(data_accelerator_api::planning::engine_unavailable(
+                "open a catalog",
+            ))
+        }
+        fn install_logical_rules(
+            &self,
+            _rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
+            _flags: data_accelerator_api::CayenneOptimizerRules,
+            _cte: spicepod::component::runtime::CteMaterialization,
+            _is_engine_table: Arc<
+                dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
+            >,
+        ) {
+        }
+        fn install_physical_rules(
+            &self,
+            state: datafusion::execution::SessionStateBuilder,
+            _flags: data_accelerator_api::CayenneOptimizerRules,
+            _exact_join_filter_memory_limit: usize,
+        ) -> datafusion::execution::SessionStateBuilder {
+            state
+        }
+        fn extension_planners(
+            &self,
+        ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>> {
+            Vec::new()
+        }
+        fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
+            data_accelerator_api::DataAccelerator::physical_codec(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )
+        }
+        fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
+            data_accelerator_api::DataAccelerator::begin_transaction(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )
+        }
+        async fn catalog_provider(
+            &self,
+            _: data_accelerator_api::catalog::CatalogProviderRequest,
+        ) -> Result<
+            Arc<dyn data_components::RefreshableCatalogProvider>,
+            data_accelerator_api::store::BoxError,
+        > {
+            Err("test accelerator opens no catalogs".into())
+        }
+        fn distributed_ddl_handler(
+            &self,
+            registry: Arc<runtime_cluster::ExecutorRegistry>,
+        ) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+            data_accelerator_api::DataAccelerator::distributed_ddl_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+                registry,
+            )
+        }
+        fn distributed_dml_handler(
+            &self,
+            registry: Arc<runtime_cluster::ExecutorRegistry>,
+            io_runtime: Option<tokio::runtime::Handle>,
+            partition_exprs: Arc<dyn data_accelerator_api::catalog::PartitionExprResolver>,
+        ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+            data_accelerator_api::DataAccelerator::distributed_dml_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+                registry,
+                io_runtime,
+                partition_exprs,
+            )
+        }
+        async fn table_partition_expr(
+            &self,
+            _: &dyn datafusion::catalog::CatalogProvider,
+            _: &str,
+            _: &str,
+        ) -> Option<Result<Option<String>, data_accelerator_api::catalog::PartitionMetadataReadError>>
+        {
+            None
+        }
+        fn with_optimizer_config(
+            &self,
+            config: datafusion::prelude::SessionConfig,
+            _: data_accelerator_api::OptimizerConfigSettings,
+        ) -> datafusion::prelude::SessionConfig {
+            config
+        }
+
+        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
+        fn inline_buffer_defaults(&self) -> (u64, u64) {
+            (0, 0)
+        }
+        fn set_compaction_runtime(
+            &self,
+            _: tokio::runtime::Handle,
+            _: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
+        ) {
+        }
+        fn mem_tier_pool_account_bytes(&self) -> Option<usize> {
+            None
+        }
+        fn update_mem_tier_total(&self, _: u64) {}
+        fn begin_shutdown(&self) {}
+        async fn drain(&self, _: std::time::Duration) -> data_accelerator_api::DrainOutcome {
+            data_accelerator_api::DrainOutcome {
+                drained: true,
+                remaining: 0,
+            }
+        }
+        fn in_flight_tasks(&self) -> usize {
+            0
+        }
+        fn reset_shutdown(&self) {}
+        fn record_query(
+            &self,
+            _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
+            _: f64,
+        ) {
+        }
+
         async fn stored_data_is_shared(
             &self,
             _source: &dyn data_accelerator_api::AccelerationSource,
@@ -7382,8 +7539,3 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         Arc::new(builder.build())
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "snapshots")]
-#[path = "dataset_snapshot_bootstrap_tests.rs"]
-mod snapshot_bootstrap_tests;

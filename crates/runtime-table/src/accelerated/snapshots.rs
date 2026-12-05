@@ -655,14 +655,12 @@ async fn create_checkpoint_and_snapshot_once(
     let mut updated_at_before_checkpoint = None;
     if snapshot_manager.is_some()
         && let Some(table) = &cayenne_table
-        && table.is_cdc_memory_mode()
-        && !table.is_memory_resident_mode()
+        && table.snapshot_needs_in_memory_checkpoint()
     {
         updated_at_before_checkpoint = Some(load_updated_at());
         table
-            .checkpoint_mem_tier()
+            .checkpoint_in_memory_changes()
             .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
             .context(MemTierCheckpointSnafu {
                 dataset: dataset_name.clone(),
             })?;
