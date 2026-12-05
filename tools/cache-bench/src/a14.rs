@@ -756,10 +756,7 @@ async fn run(
             }
             None => None,
         };
-        let (resident, entries) = (
-            stats.map(|s| s.resident_bytes),
-            stats.map(|s| s.entries),
-        );
+        let (resident, entries) = (stats.map(|s| s.resident_bytes), stats.map(|s| s.entries));
         let fetched = stats.map_or(0, |s| s.fetched_bytes_query);
         let mut lat = o.lat_ms.clone();
         lat.sort_by(f64::total_cmp);

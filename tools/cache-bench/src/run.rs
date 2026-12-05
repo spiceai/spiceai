@@ -46,9 +46,9 @@ use vortex_datafusion::{
 use crate::arms::{self, ArmContext, CacheCounters};
 use crate::column_map::ColumnMap;
 use crate::modeled::{ModeledStore, PROFILES, Profile, Regions};
+use crate::rng::Rng;
 use crate::sources;
 use crate::store::StoreArgs;
-use crate::rng::Rng;
 use crate::workload::{self, WORKLOADS, digest, pct};
 
 /// The URL every arm's store is registered under.
