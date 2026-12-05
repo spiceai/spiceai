@@ -20,6 +20,8 @@ use anyhow::{Result, bail};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
+use crate::rng::Rng;
+
 pub const WORKLOADS: &str =
     "point-uniform | point-hot | partkey | q6 | q1 | scan-all | maint-read | idle";
 
@@ -30,30 +32,6 @@ pub const MAINT_READ: &str = "maint-read";
 /// No query: one second of sleep per sample, so any background work
 /// runs with no foreground and its requests are counted in the phase.
 pub const IDLE: &str = "idle";
-
-/// `SplitMix64` query-parameter stream.
-pub struct Rng(u64);
-
-impl Rng {
-    /// The stream of client `client` for a run seeded with `seed`. Client 0 is
-    /// the stream a single-client run uses.
-    pub fn for_client(seed: u64, client: u64) -> Self {
-        let base = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5DEE_CE66;
-        Self(base ^ client.wrapping_mul(0xD6E8_FEB8_6659_FD93))
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
 
 /// Checks a workload name.
 pub fn validate(workload: &str) -> Result<()> {

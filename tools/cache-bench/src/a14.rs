@@ -49,6 +49,7 @@ use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig};
 use serde_json::json;
 
 use crate::modeled::{ModeledStore, Profile};
+use crate::rng::Rng;
 use crate::workload::{bytes_digest, pct};
 
 const KIB: u64 = 1024;
@@ -396,24 +397,6 @@ fn budget_of(c: &Cell) -> u64 {
     }
 }
 
-/// Splitmix64 stream for Zipf draws.
-struct Draws(u64);
-
-impl Draws {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[expect(clippy::cast_precision_loss, reason = "a uniform draw in [0, 1)")]
-    fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 /// Zipf (s = 1) over `n` items by inverse CDF.
 struct Zipf(Vec<f64>);
 
@@ -432,7 +415,7 @@ impl Zipf {
         Self(cdf)
     }
 
-    fn draw(&self, d: &mut Draws) -> u64 {
+    fn draw(&self, d: &mut Rng) -> u64 {
         let u = d.unit();
         self.0.partition_point(|c| *c < u) as u64
     }
@@ -516,7 +499,7 @@ async fn paged_once(
     seed: u64,
 ) -> Result<Outcome> {
     let zipf = Zipf::new(pages.count);
-    let mut d = Draws(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5DEE_CE66);
+    let mut d = Rng::for_client(seed, 0);
     let objs: Vec<(Path, u64)> = (0..lookups)
         .map(|_| (obj(c.name, pages.prefix, zipf.draw(&mut d)), pages.size))
         .collect();

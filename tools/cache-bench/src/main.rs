@@ -32,6 +32,7 @@ mod data;
 mod modeled;
 mod page_cache;
 mod report;
+mod rng;
 mod run;
 mod sources;
 mod store;

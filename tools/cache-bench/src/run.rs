@@ -48,7 +48,8 @@ use crate::column_map::ColumnMap;
 use crate::modeled::{ModeledStore, PROFILES, Profile, Regions};
 use crate::sources;
 use crate::store::StoreArgs;
-use crate::workload::{self, Rng, WORKLOADS, digest, pct};
+use crate::rng::Rng;
+use crate::workload::{self, WORKLOADS, digest, pct};
 
 /// The URL every arm's store is registered under.
 const STORE_URL: &str = "s3://bench";
