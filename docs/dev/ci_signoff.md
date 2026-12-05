@@ -569,11 +569,11 @@ How it works:
      decides it, not which branch ran there, since a workspace package rebuilds
      in place. Boxes with no record, and ties, go in an order hashed from the
      branch and the box (rendezvous hashing).
-   - **When every box is busy,** the pool adds a box if it may grow, or the run
-     waits for the busy box warmest for the commit. The new box is a fork of the pool's
-     oldest box: Amber copies its disk in seconds, so the new box starts with a
-     warm build instead of building from cold (about 1¾ hours on 4 vCPU,
-     against about 15 minutes warm). The source is usually mid-build, so the
+   - **When every box is busy,** the pool adds a box if it may grow, or the
+     run waits for the busy box warmest for the commit. The new box is a fork
+     of the pool's oldest box: Amber copies its disk in seconds, so the new
+     box starts with a warm build instead of building from cold (about 1¾
+     hours on 4 vCPU, against about 15 minutes warm). The source is usually mid-build, so the
      copy's first run drops the cargo fingerprints that unfinished build wrote,
      and rebuilds what it touched; a run killed mid-build is handled the same
      way. Only the first box, or a fork Amber refuses, comes from the template
@@ -625,7 +625,8 @@ How it works:
    that can touch the checkout is alive, even if the run's own shell dies. A run
    that finds its box held goes to the next free box in its order. A launch
    reserves the box it chose until its run takes the lease, so two launches a
-   moment apart do not both choose the same free box. A run that
+   moment apart do not both choose the same free box. A reservation names its
+   box, so one a new box copied from its source is dropped. A run that
    waits for a box (every box busy, the pool at its limit) does so on that box's
    lease (`--no-wait` refuses instead). `status` names each box's holder. `stop`
    ends a run and everything it started, which releases the lease.

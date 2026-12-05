@@ -722,6 +722,7 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   done
   pool_setup box_a; hold box_a
   # Alice's run is slow to start, so her reservation is still up when Bob comes.
+  ls "$W"/runs/*.pid 2>/dev/null | sort >"$W/pids.before"
   got1=$(PATH="$W/alice:$PATH" SIGNOFF_AMBER_BOXES=2 STUB_DETACH_DELAY=30 launch m1)
   by1=$(cat "$W/boxes/$got1/.spiceai-signoff/reserved/by" 2>/dev/null)
   sed -i "/^$got1\$/d" "$W/boxes.list"   # bob listed the pool before alice's box appeared
@@ -736,10 +737,12 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
     "$(holds [ -n "$by1" -a "$by2" = "$by1" ])" "after alice: '$by1', after bob: '$by2'"
   check "…and says it is queueing on the box" "$(holds grep -q "box $got1 is already reserved.*queueing on it" "$W/launch.out")" "$(cat "$W/launch.out")"
   # Both runs end (each refused at the disk preflight) before the next test.
+  mine=$(ls "$W"/runs/*.pid 2>/dev/null | sort | comm -13 "$W/pids.before" -)
   for _ in $(seq 1 90); do
-    alive=0; for f in "$W"/runs/*.pid; do kill -0 "$(cat "$f")" 2>/dev/null && alive=1; done
+    alive=0; for f in $mine; do kill -0 "$(cat "$f")" 2>/dev/null && alive=1; done
     (( alive )) || break; sleep 1
   done
+  check "…and both runs end" "$(holds [ -n "$mine" -a "$alive" -eq 0 ])" "runs: $(echo $mine), alive=$alive"
   release
 
   # SIGNOFF_AMBER_BOXES=1 with three boxes: runs use the oldest box only.
@@ -759,21 +762,26 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   # Growing by forking: the new box is a copy of the pool's oldest box.
   pool_setup box_a box_b; : >"$W/forks"
   echo warm >"$W/boxes/box_a/target-marker"
+  # A reservation from a launcher before reservations named their box.
   mkdir -p "$W/boxes/box_a/.spiceai-signoff/reserved"; echo someone-else >"$W/boxes/box_a/.spiceai-signoff/reserved/by"
-  echo box_a >"$W/boxes/box_a/.spiceai-signoff/reserved/box"
   hold box_a; hold box_b
   br=""; for c in $(seq 1 40); do [ "$(rank "f$c" box_a box_b | head -1)" = box_b ] && { br="f$c"; break; }; done
   got=$(SIGNOFF_AMBER_BOXES=3 launch "$br")
   if [ "$got" = box_3 ] && grep -qx "box_a box_3" "$W/forks" && [ "$(cat "$W/boxes/box_3/target-marker" 2>/dev/null)" = warm ]; then ok=0; else ok=1; fi
   check "with every box busy, the pool grows by forking its oldest box (not the branch's first choice)" "$ok" "got $got; forks: $(cat "$W/forks"); $(tail -3 "$W/launch.out")"
-  check "…without the copied reservation" "$(holds_not grep -q someone-else "$W/boxes/box_3/.spiceai-signoff/reserved/by")" "$(cat "$W/boxes/box_3/.spiceai-signoff/reserved/by" 2>&1)"
+  check "…without the copied reservation (one naming no box)" "$(holds_not grep -q someone-else "$W/boxes/box_3/.spiceai-signoff/reserved/by")" "$(cat "$W/boxes/box_3/.spiceai-signoff/reserved/by" 2>&1)"
   check "…and says the copy stays warm" "$(holds grep -q "a copy of box_a" "$W/launch.out")" "$(cat "$W/launch.out")"
   # hold() wrote box_a's holder without a time; give it one, as a runner from
   # before the build mark writes it, and fork again.
   printf 'run old-runner: x @ 0123456789ab since 2026-01-02T03:04:05Z\n' >"$W/boxes/box_a/.spiceai-signoff/lease.holder"
   rm -f "$W/boxes/box_a/.spiceai-signoff/building-since"
+  # And a reservation naming box_a, as reservations do now.
+  rm -rf "$W/boxes/box_a/.spiceai-signoff/reserved"; mkdir -p "$W/boxes/box_a/.spiceai-signoff/reserved"
+  echo someone-else >"$W/boxes/box_a/.spiceai-signoff/reserved/by"; echo box_a >"$W/boxes/box_a/.spiceai-signoff/reserved/box"
   hold box_3
   got=$(SIGNOFF_AMBER_BOXES=4 launch "$br")
+  check "a copy drops a reservation naming the box it was copied from" \
+    "$(holds_not grep -q someone-else "$W/boxes/$got/.spiceai-signoff/reserved/by")" "got $got: $(cat "$W/boxes/$got/.spiceai-signoff/reserved/by" 2>&1); $(tail -2 "$W/launch.out")"
   check "a copy of a box whose run left no build mark is marked from its lease holder" \
     "$(holds [ "$(cat "$W/boxes/$got/.spiceai-signoff/building-since" 2>/dev/null)" = 2026-01-02T03:04:05Z ])" "got $got: $(ls -a "$W/boxes/$got/.spiceai-signoff" 2>&1 | tr '\n' ' '); forks: $(tr '\n' ' ' <"$W/forks"); holder: $(cat "$W/boxes/$got/.spiceai-signoff/lease.holder"); execs: $(grep "box exec $got" "$W/amber.log" | cut -c1-60 | tr '\n' '|')"
   release

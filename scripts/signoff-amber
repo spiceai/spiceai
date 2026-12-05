@@ -419,21 +419,35 @@ create_pool_box() {
     info "Adding sign-off box ${name}, a copy of ${source} (its build stays warm)…"
     answer=$(amber_json box fork "$source" --name "$name" --label "$BOX_LABEL" --idempotency-key "${key}-fork") || true
     if id=$(new_box_id "$name" "$listing" "$answer"); then
-      # In the copy: when the source's run did not mark its build (a runner
-      # from before building-since), mark it from the lease holder's start, so
-      # the copy's first run still drops what that build left; a holder from
-      # an earlier, finished run only makes it rebuild more, so a launch that
-      # races this one and repeats it does no harm. A reservation copied from
-      # the source names the source, and box_lease drops it.
+      # In the copy, once per box (a launch racing this one gets the same box
+      # back from the idempotency key, and comes here too, maybe after a run
+      # there has started or finished; the marker names the box, so a copy of
+      # this box is prepared in turn):
+      # - when the source's run did not mark its build (a runner from before
+      #   building-since), mark it from the lease holder's start, so the
+      #   copy's first run still drops what that build left; a holder from an
+      #   earlier, finished run only makes it rebuild more;
+      # - drop a reservation that names no box (made by a launcher from before
+      #   reservations named theirs; one naming the source, box_lease drops).
+      local err
+      err=$(mktemp) || err=/dev/null
       answer=$(amber_json box exec "$id" --timeout 120 -- bash -c '
         s="$HOME/.spiceai-signoff"
+        mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
+        [ ! -e "$s/prepared-$1" ] || exit 0
         if [ ! -e "$s/building-since" ] && [ -f "$s/lease.holder" ]; then
           since=$(sed -n "s/.* since \([0-9TZ:-]*\)$/\1/p" "$s/lease.holder")
           [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since"
-        fi' 2>/dev/null) || true
+        fi
+        [ ! -d "$s/reserved" ] || [ -s "$s/reserved/box" ] || rm -rf "$s/reserved"
+        touch "$s/prepared-$1"' _ "$id" 2>"$err") || true
       if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" || "$(jq -r '.data.exit_code' <<<"$answer" 2>/dev/null)" != "0" ]]; then
-        info "warning: could not prepare sign-off box ${id} after copying it ($(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null || echo "$answer")), so if the box it was copied from was building under an old runner, the copy's first run reuses that unfinished build as is"
+        local why
+        why=$(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null)
+        [[ -n "$why" ]] || why=$(tail -n 1 "$err" 2>/dev/null)
+        info "warning: could not prepare sign-off box ${id} after copying it (${why:-no answer}), so if the box it was copied from was building under an old runner, the copy's first run reuses that unfinished build as is"
       fi
+      [[ "$err" == /dev/null ]] || rm -f "$err"
       echo "$id"
       return 0
     fi
@@ -567,7 +581,12 @@ echo $$ >"$run_dir/pid"
 # The launch reserved this box for this run until it takes the lease; drop the
 # reservation then, or when the run ends first. Only this run's own.
 drop_reservation() {
-  [[ "$(cat "$state/reserved/by" 2>/dev/null)" != "$id" ]] || rm -rf "$state/reserved"
+  # Under the launches' lock: a reservation that lapsed and was retaken by
+  # another launch between the check and the removal is not this run's.
+  (
+    flock -w 30 7 || exit 0
+    [[ "$(cat "$state/reserved/by" 2>/dev/null)" != "$id" ]] || rm -rf "$state/reserved"
+  ) 7>>"$state/reserve.lock"
 }
 trap drop_reservation EXIT
 
