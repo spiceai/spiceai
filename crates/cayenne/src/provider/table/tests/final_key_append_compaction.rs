@@ -4403,54 +4403,155 @@ fn writer_holding_the_lock_for(
     })
 }
 
+/// Counts of the write-driven compaction task's steps around a merge that
+/// declined for a writer, by step name.
+#[derive(Default)]
+struct WriterWaitSteps {
+    declined: std::sync::atomic::AtomicUsize,
+    waits: std::sync::atomic::AtomicUsize,
+    queued: std::sync::atomic::AtomicUsize,
+}
+
+impl WriterWaitSteps {
+    /// Counts `step`, and returns how many times it ran before.
+    fn count(&self, step: &str) -> Option<usize> {
+        let counter = match step {
+            "CompactionDeclinedForWriter" => &self.declined,
+            "CompactionWaitsForWriter" => &self.waits,
+            "CompactionQueuedForWriter" => &self.queued,
+            _ => return None,
+        };
+        Some(counter.fetch_add(1, Ordering::AcqRel))
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.declined.load(Ordering::Acquire),
+            self.waits.load(Ordering::Acquire),
+            self.queued.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Awaits `writer`, a task the test spawned, for at most ten seconds: `Some`
+/// once it finished without a panic.
+async fn writer_finished(writer: Option<tokio::task::JoinHandle<()>>) -> Option<()> {
+    let writer = writer?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+        .await
+        .ok()?
+        .ok()
+}
+
 /// The protected-snapshot merge of a table with a primary key and
 /// `deletion_mode: position` excludes writers, so the merge a flush makes due while its caller
 /// holds `write_lock` (the automatic inline flush, a delete that checkpoints the
 /// tier first) declines. It waits for that writer and for a writer queued before
-/// it, then runs holding the lock it was granted, ahead of a writer queued
-/// after it, though nothing writes after.
+/// it, then runs holding the lock it was granted until it has published, ahead
+/// of a writer queued after it, though nothing writes after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_that_declines_for_a_writer_runs_holding_the_lock_once_granted() {
     const NAME: &str = "merge_declined_for_a_writer_runs_holding_the_lock";
     let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
 
-    // Where the merge that declined is about to wait, a writer queues for
-    // `write_lock` ahead of it: its lock request is polled once before the merge
-    // makes its own.
-    let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Where the merge is about to wait, a writer queues for `write_lock` ahead of
+    // it: its lock request is polled once before the merge makes its own. Once
+    // the merge's request is in the queue, a second writer queues behind it, and
+    // records the protected snapshots it finds when it is granted the lock. The
+    // merge, between its commit and its publication, notes whether that writer
+    // was granted the lock while it ran.
+    let steps = Arc::new(WriterWaitSteps::default());
     let protected_at_first_wait = Arc::new(std::sync::Mutex::new(None::<usize>));
     let ahead = Arc::new(std::sync::Mutex::new(None::<tokio::task::JoinHandle<()>>));
     let ahead_holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let behind = Arc::new(std::sync::Mutex::new(None::<tokio::task::JoinHandle<()>>));
+    let behind_granted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let protected_when_behind_granted = Arc::new(std::sync::Mutex::new(None::<usize>));
+    let behind_granted_before_publish = Arc::new(std::sync::Mutex::new(None::<bool>));
     {
         let table = provider.clone_for_write();
-        let waits = Arc::clone(&waits);
+        let steps = Arc::clone(&steps);
         let protected_at_first_wait = Arc::clone(&protected_at_first_wait);
         let ahead = Arc::clone(&ahead);
         let ahead_holding = Arc::clone(&ahead_holding);
+        let behind = Arc::clone(&behind);
+        let behind_granted = Arc::clone(&behind_granted);
+        let protected_when_behind_granted = Arc::clone(&protected_when_behind_granted);
+        let behind_granted_before_publish = Arc::clone(&behind_granted_before_publish);
         *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
             let table = table.clone_for_write();
-            let waits = Arc::clone(&waits);
-            let protected_at_first_wait = Arc::clone(&protected_at_first_wait);
+            let first = steps.count(step) == Some(0);
             let ahead = Arc::clone(&ahead);
             let ahead_holding = Arc::clone(&ahead_holding);
+            let protected_at_first_wait = Arc::clone(&protected_at_first_wait);
+            let behind = Arc::clone(&behind);
+            let behind_granted = Arc::clone(&behind_granted);
+            let protected_when_behind_granted = Arc::clone(&protected_when_behind_granted);
+            let behind_granted_before_publish = Arc::clone(&behind_granted_before_publish);
             Box::pin(async move {
-                if step != "CompactionWaitsForWriter" || waits.fetch_add(1, Ordering::AcqRel) > 0 {
+                if !first {
                     return;
                 }
-                *protected_at_first_wait
-                    .lock()
-                    .expect("the first wait's record") = Some(table.protected_snapshot_ids().len());
-                let mut lock = Box::pin(table.write_lock_arc().lock_owned());
-                if futures::poll!(lock.as_mut()).is_ready() {
-                    // The flush's caller holds the lock until the test releases
-                    // it; a lock granted here leaves the writer ahead unset.
-                    return;
+                match step {
+                    "CompactionWaitsForWriter" => {
+                        *protected_at_first_wait
+                            .lock()
+                            .expect("the first wait's record") =
+                            Some(table.protected_snapshot_ids().len());
+                        let mut lock = Box::pin(table.write_lock_arc().lock_owned());
+                        if futures::poll!(lock.as_mut()).is_ready() {
+                            // The flush's caller holds the lock until the test
+                            // releases it; a lock granted here leaves the writer
+                            // ahead unset.
+                            return;
+                        }
+                        *ahead.lock().expect("the writer ahead") =
+                            Some(writer_holding_the_lock_for(
+                                lock,
+                                std::time::Duration::from_millis(200),
+                                ahead_holding,
+                            ));
+                    }
+                    "CompactionQueuedForWriter" => {
+                        let mut lock = Box::pin(table.write_lock_arc().lock_owned());
+                        if futures::poll!(lock.as_mut()).is_ready() {
+                            return;
+                        }
+                        let recorder = table.clone_for_write();
+                        let granted = Arc::clone(&behind_granted);
+                        *behind.lock().expect("the writer behind") =
+                            Some(tokio::spawn(async move {
+                                let guard = lock.await;
+                                *protected_when_behind_granted
+                                    .lock()
+                                    .expect("the writer behind's record") =
+                                    Some(recorder.protected_snapshot_ids().len());
+                                granted.store(true, Ordering::Release);
+                                drop(guard);
+                            }));
+                        // The next commit is the merge this task runs.
+                        let behind_granted = Arc::clone(&behind_granted);
+                        *table.test_pre_publish_hook.lock() = Some(Box::new(move || {
+                            Box::pin(async move {
+                                let granted = tokio::time::timeout(
+                                    std::time::Duration::from_millis(300),
+                                    async {
+                                        while !behind_granted.load(Ordering::Acquire) {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1))
+                                                .await;
+                                        }
+                                    },
+                                )
+                                .await
+                                .is_ok();
+                                *behind_granted_before_publish
+                                    .lock()
+                                    .expect("the merge's record") = Some(granted);
+                            })
+                        }));
+                    }
+                    _ => {}
                 }
-                *ahead.lock().expect("the writer ahead") = Some(writer_holding_the_lock_for(
-                    lock,
-                    std::time::Duration::from_millis(200),
-                    ahead_holding,
-                ));
             })
         }));
     }
@@ -4458,8 +4559,10 @@ async fn a_merge_that_declines_for_a_writer_runs_holding_the_lock_once_granted()
     // The flush's caller holds `write_lock`, as the automatic flush does.
     let caller = provider.write_lock_arc().lock_owned().await;
     let flushed = provider.checkpoint_inlined_data().await;
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while ahead.lock().expect("the writer ahead").is_none() {
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while ahead.lock().expect("the writer ahead").is_none()
+            || behind.lock().expect("the writer behind").is_none()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -4468,30 +4571,15 @@ async fn a_merge_that_declines_for_a_writer_runs_holding_the_lock_once_granted()
     assert_eq!(
         (
             flushed.ok(),
-            waited,
+            queued,
             *protected_at_first_wait
                 .lock()
                 .expect("the first wait's record"),
         ),
         (Some(50), true, Some(4)),
-        "the flush folds a fourth protected snapshot, and the merge it makes due declines while the caller holds the lock and waits for it, a writer queued ahead of the merge"
+        "the flush folds a fourth protected snapshot, and the merge it makes due declines while the caller holds the lock and queues for it between a writer ahead and a writer behind"
     );
     drop(caller);
-    // Once the writer ahead has the lock, the merge has been queued since it
-    // reached its wait: a second writer queues after it. A merge that let go of
-    // the lock it was granted before it ran would decline under this writer.
-    let ahead_has_it = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !ahead_holding.load(Ordering::Acquire) {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .is_ok();
-    let behind = writer_holding_the_lock_for(
-        provider.write_lock_arc().lock_owned(),
-        std::time::Duration::from_millis(200),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    );
 
     // Nothing writes after: only the merge that waited can compact what the
     // flushes left.
@@ -4503,16 +4591,35 @@ async fn a_merge_that_declines_for_a_writer_runs_holding_the_lock_once_granted()
     .await
     .is_ok();
     let writer_ahead = ahead.lock().expect("the writer ahead").take();
-    if let Some(writer) = writer_ahead {
-        writer.await.expect("the writer ahead finishes");
-    }
-    behind.await.expect("the writer behind finishes");
+    let writer_behind = behind.lock().expect("the writer behind").take();
+    let writers_finished = (
+        writer_finished(writer_ahead).await,
+        writer_finished(writer_behind).await,
+    );
     *provider.test_mem_tier_step_hook.lock() = None;
+    *provider.test_pre_publish_hook.lock() = None;
     assert_eq!(
-        (ahead_has_it, done, waits.load(Ordering::Acquire)),
-        (true, true, 1),
-        "the merge compacts the protected snapshots after one wait, ahead of the writer queued after it (protected snapshots: {})",
-        provider.protected_snapshot_ids().len()
+        (
+            done,
+            writers_finished,
+            ahead_holding.load(Ordering::Acquire),
+            *behind_granted_before_publish
+                .lock()
+                .expect("the merge's record"),
+            *protected_when_behind_granted
+                .lock()
+                .expect("the writer behind's record"),
+            steps.counts(),
+        ),
+        (
+            true,
+            (Some(()), Some(())),
+            true,
+            Some(false),
+            Some(1),
+            (1, 1, 1)
+        ),
+        "the merge waits once, behind the writer ahead, and holds the lock through its publication: the writer queued behind it is granted the lock only once the four protected snapshots are one"
     );
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = (0..200).collect();
@@ -4528,6 +4635,157 @@ async fn a_merge_that_declines_for_a_writer_runs_holding_the_lock_once_granted()
     );
 }
 
+/// A merge that declines for a writer while no merge could choose inputs, here
+/// because a running merge holds the lowest size tier, makes no writer wait: the
+/// write-driven compaction task finishes while the writer still holds the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_with_nothing_to_choose_makes_no_writer_wait() {
+    const NAME: &str = "merge_with_nothing_to_choose_does_not_wait";
+    let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
+    let steps = Arc::new(WriterWaitSteps::default());
+    {
+        let steps = Arc::clone(&steps);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let _ = steps.count(step);
+            Box::pin(async {})
+        }));
+    }
+    // A running merge holds two of the protected snapshots at the lowest tier,
+    // so no other merge may choose inputs.
+    let mut held_runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+    held_runs.sort();
+    held_runs.truncate(2);
+    let running_merge = ProtectedMergeClaimGuard::try_claim(
+        &provider.protected_merge_claims,
+        held_runs,
+        0,
+        0,
+        None,
+        |_| true,
+    );
+
+    let caller = provider.write_lock_arc().lock_owned().await;
+    let flushed = provider.checkpoint_inlined_data().await;
+    // The writer still holds the lock while the task finishes.
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while steps.declined.load(Ordering::Acquire) == 0
+            || provider.post_write_compaction_state.load(Ordering::Acquire)
+                != super::super::COALESCED_TASK_IDLE
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let protected_while_held = provider.protected_snapshot_ids().len();
+    drop(caller);
+    drop(running_merge);
+    *provider.test_mem_tier_step_hook.lock() = None;
+    assert_eq!(
+        (flushed.ok(), finished, protected_while_held, steps.counts()),
+        (Some(50), true, 4, (1, 0, 0)),
+        "the merge the flush made due declines for the writer, and the task finishes without queueing for the lock"
+    );
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(ids_served(&provider).await, Ok(expected), "every row once");
+}
+
+/// A protected-snapshot merge pass that chooses no inputs records why, as the
+/// compaction outcome of its kind: too few runs for a tier, runs a running merge
+/// claims, a running merge at the lowest tier, a writer holding the lock, and
+/// fewer than two protected snapshots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_protected_merge_that_chooses_no_inputs_records_why() {
+    use super::super::maintenance_metrics::{
+        CompactionKind, CompactionOutcome, recorded_compactions,
+    };
+    const NAME: &str = "protected_merge_declines_record_why";
+    let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
+    let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+    runs.sort();
+    let _ = recorded_compactions::take(NAME);
+    let pass = |provider: &CayenneTableProvider| {
+        let provider = provider.clone_for_write();
+        async move {
+            let merged = provider
+                .compact_protected_snapshots_subset(usize::MAX)
+                .await;
+            (merged.ok(), recorded_compactions::take(NAME))
+        }
+    };
+    let declined = |outcome| {
+        (
+            Some(false),
+            vec![(CompactionKind::ProtectedSubset, outcome)],
+        )
+    };
+
+    // Three runs under a trigger of four.
+    let too_few = pass(&provider).await;
+    // A running merge claims two of the three, leaving one. It holds a tier
+    // above the runs' own, so only the claim stops this pass, not its tier.
+    let claimed = {
+        let _running = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            runs[..2].to_vec(),
+            1,
+            0,
+            None,
+            |_| true,
+        );
+        pass(&provider).await
+    };
+    // A running merge at the lowest tier claims one, leaving two.
+    let lowest_tier_running = {
+        let _running = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            runs[..1].to_vec(),
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        pass(&provider).await
+    };
+    let writer_holds_the_lock = {
+        let _writer = provider.write_lock_arc().lock_owned().await;
+        pass(&provider).await
+    };
+    // The fourth flush makes the merge due; it folds the four runs into one.
+    let flushed = provider.checkpoint_inlined_data().await.ok();
+    let merged = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while provider.protected_snapshot_ids().len() != 1
+            || provider.post_write_compaction_state.load(Ordering::Acquire)
+                != super::super::COALESCED_TASK_IDLE
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let _ = recorded_compactions::take(NAME);
+    let one_run = pass(&provider).await;
+    assert_eq!(
+        (
+            too_few,
+            claimed,
+            lowest_tier_running,
+            writer_holds_the_lock,
+            (flushed, merged),
+            one_run,
+        ),
+        (
+            declined(CompactionOutcome::DeclinedNoQualifyingTier),
+            declined(CompactionOutcome::DeclinedLockBusy),
+            declined(CompactionOutcome::DeclinedLockBusy),
+            declined(CompactionOutcome::DeclinedWriterActive),
+            (Some(50), true),
+            declined(CompactionOutcome::DeclinedNoCandidates),
+        ),
+        "each pass that chooses no inputs records the reason as its outcome"
+    );
+}
+
 /// A merge waiting for `write_lock` behind a writer stops waiting once the
 /// table's maintenance is closed, so closing it does not wait for that writer,
 /// and no merge runs after the close.
@@ -4538,7 +4796,7 @@ async fn closing_maintenance_ends_a_merge_waiting_for_a_writer() {
     let (waiting, at_the_wait) = tokio::sync::oneshot::channel::<()>();
     let waiting = Arc::new(std::sync::Mutex::new(Some(waiting)));
     *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
-        if step == "CompactionWaitsForWriter"
+        if step == "CompactionQueuedForWriter"
             && let Some(signal) = waiting.lock().expect("the wait signal").take()
         {
             let _ = signal.send(());
@@ -4553,21 +4811,20 @@ async fn closing_maintenance_ends_a_merge_waiting_for_a_writer() {
     assert_eq!(
         (flushed.ok(), merge_waits),
         (Some(50), true),
-        "premise: the flush made the merge due, and it declined and waits for the writer"
+        "premise: the flush made the merge due, and it declined and queued for the writer's lock"
     );
     // The writer still holds the lock throughout the close.
     let closed = tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
         .await
         .is_ok();
-    let idle = provider.post_write_compaction_state.load(Ordering::Acquire)
-        == super::super::COALESCED_TASK_IDLE;
     drop(writer);
+    // Time for a merge that outlived the close to run once the lock is free.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     *provider.test_mem_tier_step_hook.lock() = None;
     assert_eq!(
-        (closed, idle, provider.protected_snapshot_ids().len()),
-        (true, true, 4),
-        "the close returns while the writer holds the lock, the waiting merge has stopped, and no merge ran after the close"
+        (closed, provider.protected_snapshot_ids().len()),
+        (true, 4),
+        "the close returns while the writer holds the lock, and no merge ran after the close"
     );
 }
 

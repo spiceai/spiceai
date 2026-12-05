@@ -5969,6 +5969,16 @@ fn protected_snapshot_size_tier(bytes: u64, base_bytes: u64, growth: u64) -> u32
     }
 }
 
+/// The warning for a write-driven compaction pass on table `table` that failed
+/// with `error`.
+fn post_write_compaction_failed_message(table: &str, error: &dyn std::fmt::Display) -> String {
+    format!(
+        "Failed to compact table '{table}' after a write, so queries read its unmerged files \
+         until a later compaction succeeds; compaction runs again after later writes. See \
+         https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {error}"
+    )
+}
+
 /// Select which same-size protected snapshots to consolidate this pass.
 ///
 /// LSM-style leveling: assign every input to a size tier, then pick the
@@ -6094,6 +6104,55 @@ enum ProtectedMergeSelection {
     OverPassBudget {
         tier_runs: usize,
         oldest_pair_bytes: u64,
+    },
+}
+
+/// The inputs one protected-snapshot merge pass chose
+/// ([`CayenneTableProvider::plan_protected_snapshot_merge`]), with the state
+/// captured alongside them under the listing fence.
+struct ProtectedMergePlan {
+    /// The runs to merge, oldest first, each with its deletion threshold.
+    inputs: Vec<(String, i64)>,
+    /// Every sized candidate, with its threshold and bytes.
+    sized_candidates: Vec<(String, i64, u64)>,
+    fence_max_delete_seq: i64,
+    deletion_snapshot: PkDeletionSnapshot,
+    snapshot_at_capture: String,
+    in_flight: super::protected_merge_claims::ProtectedMergeClaimsView,
+    max_pass_bytes: Option<u64>,
+    min_runs: usize,
+    phase1_fence_ms: u128,
+    sizing_ms: u128,
+}
+
+/// Why a protected-snapshot merge pass chose no inputs.
+enum ProtectedMergeDecline {
+    /// Fewer than two protected snapshots.
+    NoCandidates,
+    /// Fewer than two runs that no running merge claims.
+    RunsClaimed { claimed: usize },
+    /// Fewer than two unclaimed runs at or below the delete fence.
+    AboveDeleteFence {
+        fence_max_delete_seq: i64,
+        above_fence: usize,
+    },
+    /// The running merges hold the lowest tier or the whole pass budget.
+    RunningMergesHoldTierOrBudget,
+    /// Fewer candidates than `min_runs`, before any is sized.
+    TooFewRuns,
+    /// [`ProtectedMergeSelection::OverPassBudget`].
+    OverPassBudget {
+        tier_runs: usize,
+        oldest_pair_bytes: u64,
+        max_pass_bytes: u64,
+    },
+    /// [`ProtectedMergeSelection::NoQualifyingTier`].
+    NoQualifyingTier {
+        runs_per_tier: std::collections::BTreeMap<u32, usize>,
+        min_runs: usize,
+        running_merge_min_tier: Option<u32>,
+        candidates: usize,
+        max_pass_bytes: u64,
     },
 }
 
@@ -26580,49 +26639,29 @@ impl CayenneTableProvider {
                             super::compaction::CompactionRunner::run_compaction_trigger(&table),
                         )
                         .await;
-                    match result {
-                        Ok(true) => {
-                            tracing::debug!(
-                                table = table.table_metadata.table_name.as_str(),
-                                "Post-write compaction pass completed"
-                            );
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                table = table.table_metadata.table_name.as_str(),
-                                "Post-write compaction trigger failed: {e}"
-                            );
-                        }
+                    table.log_post_write_compaction(&result);
+                    #[cfg(test)]
+                    if declined_for_a_writer {
+                        table
+                            .test_mem_tier_step("CompactionDeclinedForWriter")
+                            .await;
                     }
                     // The protected-snapshot merge of a table whose rewrites
                     // exclude writers declines while one holds `write_lock`, and
-                    // a flush made under that lock asks for no other pass. Wait
-                    // for the lock, behind any writer queued before, and run the
-                    // merge holding the lock granted, so no writer comes between
-                    // the wait and the merge. Closing maintenance ends the wait.
-                    if declined_for_a_writer {
+                    // a flush made under that lock asks for no other pass. When a
+                    // merge would choose inputs, wait for the lock, behind any
+                    // writer queued before, and run the merge holding the lock
+                    // granted, so no writer comes between the wait and the merge.
+                    // A merge with nothing to choose makes no writer wait.
+                    // Closing maintenance ends the wait.
+                    if declined_for_a_writer && table.protected_merge_would_select().await {
                         #[cfg(test)]
                         table.test_mem_tier_step("CompactionWaitsForWriter").await;
                         if let Some(write) = table.write_lock_unless_maintenance_closes().await {
-                            match table
+                            let result = table
                                 .compact_protected_snapshots_holding_write_lock(write)
-                                .await
-                            {
-                                Ok(true) => {
-                                    tracing::debug!(
-                                        table = table.table_metadata.table_name.as_str(),
-                                        "Post-write protected-snapshot compaction completed after a writer"
-                                    );
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    tracing::warn!(
-                                        table = table.table_metadata.table_name.as_str(),
-                                        "Post-write compaction trigger failed: {e}"
-                                    );
-                                }
-                            }
+                                .await;
+                            table.log_post_write_compaction(&result);
                         }
                     }
                 }
@@ -27316,8 +27355,9 @@ impl CayenneTableProvider {
     /// `compaction_lock`.
     pub async fn quiesce(&self) {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
-        // Wakes a maintenance task waiting for `write_lock` behind a writer, so the
-        // drain below does not wait for that writer.
+        // Wakes the write-driven compaction task where it waits for `write_lock`
+        // behind a writer to run a protected-snapshot merge, so the drain below
+        // does not wait for that writer there.
         self.maintenance_close.send_replace(true);
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
@@ -33396,11 +33436,41 @@ impl CayenneTableProvider {
         &self,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let mut closed = self.maintenance_close.subscribe();
+        let mut write = std::pin::pin!(self.write_lock_arc().lock_owned());
+        // A test queues a writer strictly behind this request: the first poll
+        // takes its place in the lock's first-in, first-out queue.
+        #[cfg(test)]
+        if let std::task::Poll::Ready(granted) = futures::poll!(write.as_mut()) {
+            return (!self.is_maintenance_closed()).then_some(granted);
+        }
+        #[cfg(test)]
+        self.test_mem_tier_step("CompactionQueuedForWriter").await;
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => None,
-            write = self.write_lock_arc().lock_owned() => {
+            write = write.as_mut() => {
                 (!self.is_maintenance_closed()).then_some(write)
+            }
+        }
+    }
+
+    /// Logs the outcome of a write-driven compaction pass.
+    fn log_post_write_compaction<E: std::fmt::Display>(
+        &self,
+        result: &std::result::Result<bool, E>,
+    ) {
+        let table = self.table_metadata.table_name.as_str();
+        match result {
+            Ok(true) => {
+                tracing::debug!(table, "Post-write compaction pass completed");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    table,
+                    "{}",
+                    post_write_compaction_failed_message(table, error)
+                );
             }
         }
     }
@@ -33458,6 +33528,328 @@ impl CayenneTableProvider {
         }
 
         result
+    }
+
+    /// Chooses the inputs of one protected-snapshot merge pass: the oldest runs no
+    /// running merge claims, at or below the delete fence, from the lowest size
+    /// tier with `min_runs` runs that fits the pass budget, with the deletion
+    /// state captured alongside them under the listing fence. It takes no other
+    /// lock and records nothing, so the write-driven compaction task can ask it
+    /// before it queues for `write_lock` ([`Self::protected_merge_would_select`]).
+    async fn plan_protected_snapshot_merge(
+        &self,
+        max_inputs: usize,
+    ) -> std::result::Result<ProtectedMergePlan, ProtectedMergeDecline> {
+        let phase1_start = std::time::Instant::now();
+
+        // --- Phase 1: short fence read — choose a coherent input set. ---
+        // Capture the protected set, each input's deletion threshold, the live
+        // deletion snapshot, and the current max delete sequence together under
+        // the read fence so the rewrite applies exactly the deletions visible at
+        // the fence and the merged snapshot can be tagged consistently. The
+        // current snapshot id is captured alongside: Phase 3 revalidates it so
+        // an overwrite/promotion that committed mid-pass (its clear wiped the
+        // protected map AND the catalog rows) can never be followed by this
+        // pass re-inserting the merged snapshot into the emptied map — that
+        // would resurrect the whole pre-overwrite warm row set next to its
+        // cold/new copies.
+        //
+        // Runs claimed by an in-flight merge are skipped. Admission re-checks
+        // the claims atomically once the inputs are chosen.
+        let (candidates, fence_max_delete_seq, deletion_snapshot, snapshot_at_capture, in_flight) = {
+            let _fence = self.listing_fence.read().await;
+            let snapshot_at_capture = self.get_current_snapshot_id();
+            let protected = self.protected_snapshots.load_full();
+            let in_flight = self.protected_merge_claims.lock().view();
+            if protected.len() < 2 {
+                return Err(ProtectedMergeDecline::NoCandidates);
+            }
+            let unclaimed: Vec<(&String, &i64)> = protected
+                .iter()
+                .filter(|(id, _)| !in_flight.is_claimed(id))
+                .collect();
+            if unclaimed.len() < 2 {
+                return Err(ProtectedMergeDecline::RunsClaimed {
+                    claimed: protected.len() - unclaimed.len(),
+                });
+            }
+
+            let deletion_snapshot = self.pk_deletion_snapshot();
+            // Derive the fence from the SAME loaded deletion snapshot used for
+            // the Phase 2 rewrite. A separate `get_max_delete_sequence()` load
+            // here can observe a NEWER ArcSwap version than `deletion_snapshot`:
+            // any deletion that lands between the two loads would then be tagged
+            // as already-applied (`seq <= fence`) without ever being applied
+            // during the rewrite, permanently masking it and resurrecting the
+            // rows it deletes. Both values must come from one coherent load.
+            //
+            // The durable max still over-claims a delete that is pending in the
+            // mem tier below it (cross-shard / off-fence commit reorder), so cap
+            // the fence strictly below that pending floor; the floor also gates
+            // the eligibility filter below.
+            let (fence_max_delete_seq, pending_floor) = self
+                .protected_snapshot_merge_fence_and_floor(
+                    self.protected_merge_delete_fence(&deletion_snapshot),
+                );
+
+            // While a pending mem-tier delete exists, fold only inputs with
+            // `threshold <= fence`: the output is tagged with the fence and
+            // scans re-apply every deletion above it, so folding an input
+            // tagged higher would demote rows exempt from deletions in
+            // `(fence, threshold]` and mask them — a hot upsert key loses its
+            // only live version until the next commit. Excluded inputs become
+            // eligible when the pending floor advances at the next checkpoint.
+            // With no pending floor the fence is the durable max: no deletion
+            // above it exists, and filtering would only starve compaction.
+            //
+            // Protected snapshot ids are UUIDv7, so lexical order == creation
+            // order. Consider the oldest `max_inputs` (at least 2) eligible
+            // snapshots.
+            let mut ids: Vec<String> = unclaimed
+                .iter()
+                .filter(|&&(_, &threshold)| {
+                    pending_floor.is_none() || threshold <= fence_max_delete_seq
+                })
+                .map(|&(id, _)| id.clone())
+                .collect();
+            if ids.len() < 2 {
+                return Err(ProtectedMergeDecline::AboveDeleteFence {
+                    fence_max_delete_seq,
+                    above_fence: unclaimed.len() - ids.len(),
+                });
+            }
+            ids.sort();
+            let take = ids.len().min(max_inputs.max(2));
+            ids.truncate(take);
+
+            let candidates: Vec<(String, i64)> = ids
+                .into_iter()
+                .map(|id| {
+                    let threshold = protected.get(&id).copied().unwrap_or(0);
+                    (id, threshold)
+                })
+                .collect();
+            (
+                candidates,
+                fence_max_delete_seq,
+                deletion_snapshot,
+                snapshot_at_capture,
+                in_flight,
+            )
+        };
+        let phase1_fence_ms = phase1_start.elapsed().as_millis();
+
+        // Resolved before sizing: under a finite budget an unsizeable candidate must be
+        // DROPPED, not counted as free (see the per-candidate arm below).
+        let max_pass_bytes = self.protected_merge_input_budget_bytes();
+        let selection_budget_bytes = in_flight.remaining_budget(max_pass_bytes);
+        let min_runs = self.context.compaction_trigger_protected_snapshots().max(2);
+
+        // Skip the sizing I/O when no merge could be admitted: a tier-0 merge is
+        // running, the running merges hold the whole budget, or too few runs
+        // remain to fill a tier.
+        if in_flight.min_tier() == Some(0) || selection_budget_bytes == Some(0) {
+            return Err(ProtectedMergeDecline::RunningMergesHoldTierOrBudget);
+        }
+        if candidates.len() < min_runs {
+            return Err(ProtectedMergeDecline::TooFewRuns);
+        }
+
+        // Per-input sizing: list each candidate snapshot's on-disk Vortex bytes
+        // + file count. Sizes drive the size-tier selection and reveal the size
+        // distribution (e.g. one carried-forward merged snapshot dwarfing the
+        // small new deltas). This is diagnostic I/O outside the fence.
+        let sizing_start = std::time::Instant::now();
+        let mut sized_candidates: Vec<(String, i64, u64)> = Vec::with_capacity(candidates.len());
+        for (snapshot_id, threshold) in &candidates {
+            let bytes = match self.list_snapshot_files_with_sizes(snapshot_id).await {
+                Ok(files) => files.iter().map(|(_, sz)| *sz).sum(),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        snapshot_id = snapshot_id,
+                        budgeted = max_pass_bytes.is_some(),
+                        "Failed to size protected-snapshot merge input: {e}"
+                    );
+                    if max_pass_bytes.is_some() {
+                        // The budget is a memory ceiling, so an unknown size cannot be
+                        // treated as small: counting it as 0 would let an arbitrarily
+                        // large run in for free and defeat the bound. Drop it as a
+                        // candidate instead; a later pass retries once it can be sized.
+                        continue;
+                    }
+                    // No budget to defeat, so keep the historical treat-as-tier-0
+                    // behavior: the run stays a candidate rather than being skipped
+                    // as "large".
+                    0
+                }
+            };
+            sized_candidates.push((snapshot_id.clone(), *threshold, bytes));
+        }
+        let sizing_ms = sizing_start.elapsed().as_millis();
+
+        // --- Size-tier selection (replaces the single-threshold PoC skip). ---
+        // Consolidate only the lowest size tier that has accumulated at least
+        // `min_runs` same-size runs, capped at `PROTECTED_MERGE_MAX_WIDTH`. This
+        // bounds write amplification to O(log N) per byte (a run is rewritten
+        // only when its tier fills up and it levels up) and read amplification
+        // to at most `min_runs - 1` un-merged runs per tier — instead of folding
+        // the large carried-forward blob back in on every pass.
+        // `max_pass_bytes` (resolved above) is the absolute per-pass input ceiling above
+        // the relative size tiers, so a tier of very large runs consolidates a few at a
+        // time (issue #12013). Alongside running merges, only tiers below theirs
+        // qualify, within the budget they leave.
+        let selection = select_protected_snapshot_merge_tier(
+            &sized_candidates,
+            min_runs,
+            PROTECTED_MERGE_MAX_WIDTH,
+            PROTECTED_TIER_BASE_BYTES,
+            PROTECTED_TIER_GROWTH,
+            selection_budget_bytes,
+            in_flight.min_tier(),
+        );
+
+        match selection {
+            ProtectedMergeSelection::Merge(inputs) => Ok(ProtectedMergePlan {
+                inputs,
+                sized_candidates,
+                fence_max_delete_seq,
+                deletion_snapshot,
+                snapshot_at_capture,
+                in_flight,
+                max_pass_bytes,
+                min_runs,
+                phase1_fence_ms,
+                sizing_ms,
+            }),
+            ProtectedMergeSelection::OverPassBudget {
+                tier_runs,
+                oldest_pair_bytes,
+            } => Err(ProtectedMergeDecline::OverPassBudget {
+                tier_runs,
+                oldest_pair_bytes,
+                max_pass_bytes: selection_budget_bytes.unwrap_or(u64::MAX),
+            }),
+            ProtectedMergeSelection::NoQualifyingTier { runs_per_tier } => {
+                Err(ProtectedMergeDecline::NoQualifyingTier {
+                    runs_per_tier,
+                    min_runs,
+                    running_merge_min_tier: in_flight.min_tier(),
+                    candidates: sized_candidates.len(),
+                    max_pass_bytes: selection_budget_bytes.unwrap_or(u64::MAX),
+                })
+            }
+        }
+    }
+
+    /// Whether a protected-snapshot merge pass would choose inputs now. The
+    /// write-driven compaction task asks before it queues for `write_lock`, so it
+    /// makes no writer wait for a pass with nothing to merge. The pass chooses
+    /// again under the lock and can still decline.
+    async fn protected_merge_would_select(&self) -> bool {
+        self.plan_protected_snapshot_merge(usize::MAX).await.is_ok()
+    }
+
+    /// Records a protected-snapshot merge pass that chose no inputs: its
+    /// compaction outcome, and the line that says why.
+    fn record_protected_merge_decline(&self, decline: &ProtectedMergeDecline) {
+        let table_name = self.table_metadata.table_name.as_str();
+        let outcome = match decline {
+            ProtectedMergeDecline::NoCandidates => CompactionOutcome::DeclinedNoCandidates,
+            ProtectedMergeDecline::RunsClaimed { .. }
+            | ProtectedMergeDecline::RunningMergesHoldTierOrBudget => {
+                CompactionOutcome::DeclinedLockBusy
+            }
+            ProtectedMergeDecline::AboveDeleteFence { .. } => {
+                CompactionOutcome::DeclinedAboveDeleteFence
+            }
+            ProtectedMergeDecline::TooFewRuns | ProtectedMergeDecline::NoQualifyingTier { .. } => {
+                CompactionOutcome::DeclinedNoQualifyingTier
+            }
+            ProtectedMergeDecline::OverPassBudget { .. } => {
+                CompactionOutcome::DeclinedOverPassBudget
+            }
+        };
+        maintenance_metrics::track_compaction(table_name, CompactionKind::ProtectedSubset, outcome);
+        match decline {
+            ProtectedMergeDecline::NoCandidates | ProtectedMergeDecline::TooFewRuns => {}
+            ProtectedMergeDecline::RunsClaimed { claimed } => {
+                tracing::trace!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    claimed,
+                    "Skipping protected-snapshot subset compaction: the remaining runs are being merged by another pass",
+                );
+            }
+            ProtectedMergeDecline::AboveDeleteFence {
+                fence_max_delete_seq,
+                above_fence,
+            } => {
+                tracing::trace!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    fence_max_delete_seq,
+                    above_fence,
+                    "Skipping protected-snapshot subset compaction: fewer than two inputs at or below the delete fence",
+                );
+            }
+            ProtectedMergeDecline::RunningMergesHoldTierOrBudget => {
+                tracing::trace!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    "Skipping protected-snapshot subset compaction: the running merges hold the lowest tier or the whole budget",
+                );
+            }
+            ProtectedMergeDecline::OverPassBudget {
+                tier_runs,
+                oldest_pair_bytes,
+                max_pass_bytes,
+            } => {
+                // Declining here costs less than it appears. A merge's benefit is one fewer
+                // scan branch, which is the same whether the runs are 8 MiB or 8 GiB; its
+                // cost is the bytes it rewrites. So a large-run tier is the worst-value work
+                // this pass can do, and leaving it settled is the same call the
+                // current-snapshot picker makes for files at or above the target size.
+                //
+                // The alarm for the read amplification that remains belongs to the read
+                // path, which already WARNs at `8 x compaction_trigger_protected_snapshots`
+                // protected snapshots (`scan_protected_snapshots`) — on the harm itself
+                // rather than on this proxy for it. This line is the cause, for whoever
+                // investigates that warning.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    tier_runs,
+                    oldest_pair_bytes,
+                    max_pass_bytes,
+                    "Skipping fast protected-snapshot compaction: the qualifying tier's two oldest \
+                     runs exceed the pass memory budget"
+                );
+            }
+            ProtectedMergeDecline::NoQualifyingTier {
+                runs_per_tier,
+                min_runs,
+                running_merge_min_tier,
+                candidates,
+                max_pass_bytes,
+            } => {
+                // `min_runs` is a per-tier threshold, so `runs_per_tier` is what to read it
+                // against: 4 candidates split {0: 3, 1: 1} decline under `min_runs=4` (#13622).
+                // Tiers at or above `running_merge_min_tier` are not eligible this pass.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    runs_per_tier = ?runs_per_tier,
+                    min_runs,
+                    running_merge_min_tier = ?running_merge_min_tier,
+                    candidates,
+                    tier_base_bytes = PROTECTED_TIER_BASE_BYTES,
+                    max_pass_bytes,
+                    "Skipping fast protected-snapshot compaction: no size tier has enough runs to merge"
+                );
+            }
+        }
     }
 
     async fn compact_protected_snapshots_subset_inner(
@@ -33571,269 +33963,25 @@ impl CayenneTableProvider {
         }
 
         let compaction_start = std::time::Instant::now();
-
-        // --- Phase 1: short fence read — choose a coherent input set. ---
-        // Capture the protected set, each input's deletion threshold, the live
-        // deletion snapshot, and the current max delete sequence together under
-        // the read fence so the rewrite applies exactly the deletions visible at
-        // the fence and the merged snapshot can be tagged consistently. The
-        // current snapshot id is captured alongside: Phase 3 revalidates it so
-        // an overwrite/promotion that committed mid-pass (its clear wiped the
-        // protected map AND the catalog rows) can never be followed by this
-        // pass re-inserting the merged snapshot into the emptied map — that
-        // would resurrect the whole pre-overwrite warm row set next to its
-        // cold/new copies.
-        //
-        // Runs claimed by an in-flight merge are skipped. Admission re-checks
-        // the claims atomically once the inputs are chosen.
-        let (candidates, fence_max_delete_seq, deletion_snapshot, snapshot_at_capture, in_flight) = {
-            let _fence = self.listing_fence.read().await;
-            let snapshot_at_capture = self.get_current_snapshot_id();
-            let protected = self.protected_snapshots.load_full();
-            let in_flight = self.protected_merge_claims.lock().view();
-            if protected.len() < 2 {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedNoCandidates,
-                );
+        let plan = match self.plan_protected_snapshot_merge(max_inputs).await {
+            Ok(plan) => plan,
+            Err(decline) => {
+                self.record_protected_merge_decline(&decline);
                 return Ok(false);
             }
-            let unclaimed: Vec<(&String, &i64)> = protected
-                .iter()
-                .filter(|(id, _)| !in_flight.is_claimed(id))
-                .collect();
-            if unclaimed.len() < 2 {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedLockBusy,
-                );
-                tracing::trace!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    claimed = protected.len() - unclaimed.len(),
-                    "Skipping protected-snapshot subset compaction: the remaining runs are being merged by another pass",
-                );
-                return Ok(false);
-            }
-
-            let deletion_snapshot = self.pk_deletion_snapshot();
-            // Derive the fence from the SAME loaded deletion snapshot used for
-            // the Phase 2 rewrite. A separate `get_max_delete_sequence()` load
-            // here can observe a NEWER ArcSwap version than `deletion_snapshot`:
-            // any deletion that lands between the two loads would then be tagged
-            // as already-applied (`seq <= fence`) without ever being applied
-            // during the rewrite, permanently masking it and resurrecting the
-            // rows it deletes. Both values must come from one coherent load.
-            //
-            // The durable max still over-claims a delete that is pending in the
-            // mem tier below it (cross-shard / off-fence commit reorder), so cap
-            // the fence strictly below that pending floor; the floor also gates
-            // the eligibility filter below.
-            let (fence_max_delete_seq, pending_floor) = self
-                .protected_snapshot_merge_fence_and_floor(
-                    self.protected_merge_delete_fence(&deletion_snapshot),
-                );
-
-            // While a pending mem-tier delete exists, fold only inputs with
-            // `threshold <= fence`: the output is tagged with the fence and
-            // scans re-apply every deletion above it, so folding an input
-            // tagged higher would demote rows exempt from deletions in
-            // `(fence, threshold]` and mask them — a hot upsert key loses its
-            // only live version until the next commit. Excluded inputs become
-            // eligible when the pending floor advances at the next checkpoint.
-            // With no pending floor the fence is the durable max: no deletion
-            // above it exists, and filtering would only starve compaction.
-            //
-            // Protected snapshot ids are UUIDv7, so lexical order == creation
-            // order. Consider the oldest `max_inputs` (at least 2) eligible
-            // snapshots.
-            let mut ids: Vec<String> = unclaimed
-                .iter()
-                .filter(|&&(_, &threshold)| {
-                    pending_floor.is_none() || threshold <= fence_max_delete_seq
-                })
-                .map(|&(id, _)| id.clone())
-                .collect();
-            if ids.len() < 2 {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedAboveDeleteFence,
-                );
-                tracing::trace!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    fence_max_delete_seq,
-                    above_fence = unclaimed.len() - ids.len(),
-                    "Skipping protected-snapshot subset compaction: fewer than two inputs at or below the delete fence",
-                );
-                return Ok(false);
-            }
-            ids.sort();
-            let take = ids.len().min(max_inputs.max(2));
-            ids.truncate(take);
-
-            let candidates: Vec<(String, i64)> = ids
-                .into_iter()
-                .map(|id| {
-                    let threshold = protected.get(&id).copied().unwrap_or(0);
-                    (id, threshold)
-                })
-                .collect();
-            (
-                candidates,
-                fence_max_delete_seq,
-                deletion_snapshot,
-                snapshot_at_capture,
-                in_flight,
-            )
         };
-        let phase1_fence_ms = compaction_start.elapsed().as_millis();
-
-        // Resolved before sizing: under a finite budget an unsizeable candidate must be
-        // DROPPED, not counted as free (see the per-candidate arm below).
-        let max_pass_bytes = self.protected_merge_input_budget_bytes();
-        let selection_budget_bytes = in_flight.remaining_budget(max_pass_bytes);
-        let min_runs = self.context.compaction_trigger_protected_snapshots().max(2);
-
-        // Skip the sizing I/O when no merge could be admitted: a tier-0 merge is
-        // running, the running merges hold the whole budget, or too few runs
-        // remain to fill a tier.
-        if in_flight.min_tier() == Some(0) || selection_budget_bytes == Some(0) {
-            maintenance_metrics::track_compaction(
-                table_name,
-                CompactionKind::ProtectedSubset,
-                CompactionOutcome::DeclinedLockBusy,
-            );
-            tracing::trace!(
-                target: "cayenne::compaction",
-                table = self.table_metadata.table_name.as_str(),
-                "Skipping protected-snapshot subset compaction: the running merges hold the lowest tier or the whole budget",
-            );
-            return Ok(false);
-        }
-        if candidates.len() < min_runs {
-            maintenance_metrics::track_compaction(
-                table_name,
-                CompactionKind::ProtectedSubset,
-                CompactionOutcome::DeclinedNoQualifyingTier,
-            );
-            return Ok(false);
-        }
-
-        // Per-input sizing: list each candidate snapshot's on-disk Vortex bytes
-        // + file count. Sizes drive the size-tier selection and reveal the size
-        // distribution (e.g. one carried-forward merged snapshot dwarfing the
-        // small new deltas). This is diagnostic I/O outside the fence.
-        let sizing_start = std::time::Instant::now();
-        let mut sized_candidates: Vec<(String, i64, u64)> = Vec::with_capacity(candidates.len());
-        for (snapshot_id, threshold) in &candidates {
-            let bytes = match self.list_snapshot_files_with_sizes(snapshot_id).await {
-                Ok(files) => files.iter().map(|(_, sz)| *sz).sum(),
-                Err(e) => {
-                    tracing::warn!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        snapshot_id = snapshot_id,
-                        budgeted = max_pass_bytes.is_some(),
-                        "Failed to size protected-snapshot merge input: {e}"
-                    );
-                    if max_pass_bytes.is_some() {
-                        // The budget is a memory ceiling, so an unknown size cannot be
-                        // treated as small: counting it as 0 would let an arbitrarily
-                        // large run in for free and defeat the bound. Drop it as a
-                        // candidate instead; a later pass retries once it can be sized.
-                        continue;
-                    }
-                    // No budget to defeat, so keep the historical treat-as-tier-0
-                    // behavior: the run stays a candidate rather than being skipped
-                    // as "large".
-                    0
-                }
-            };
-            sized_candidates.push((snapshot_id.clone(), *threshold, bytes));
-        }
-        let sizing_ms = sizing_start.elapsed().as_millis();
-
-        // --- Size-tier selection (replaces the single-threshold PoC skip). ---
-        // Consolidate only the lowest size tier that has accumulated at least
-        // `min_runs` same-size runs, capped at `PROTECTED_MERGE_MAX_WIDTH`. This
-        // bounds write amplification to O(log N) per byte (a run is rewritten
-        // only when its tier fills up and it levels up) and read amplification
-        // to at most `min_runs - 1` un-merged runs per tier — instead of folding
-        // the large carried-forward blob back in on every pass.
-        // `max_pass_bytes` (resolved above) is the absolute per-pass input ceiling above
-        // the relative size tiers, so a tier of very large runs consolidates a few at a
-        // time (issue #12013). Alongside running merges, only tiers below theirs
-        // qualify, within the budget they leave.
-        let selection = select_protected_snapshot_merge_tier(
-            &sized_candidates,
+        let ProtectedMergePlan {
+            inputs,
+            sized_candidates,
+            fence_max_delete_seq,
+            deletion_snapshot,
+            snapshot_at_capture,
+            in_flight,
+            max_pass_bytes,
             min_runs,
-            PROTECTED_MERGE_MAX_WIDTH,
-            PROTECTED_TIER_BASE_BYTES,
-            PROTECTED_TIER_GROWTH,
-            selection_budget_bytes,
-            in_flight.min_tier(),
-        );
-
-        let inputs = match selection {
-            ProtectedMergeSelection::Merge(inputs) => inputs,
-            ProtectedMergeSelection::OverPassBudget {
-                tier_runs,
-                oldest_pair_bytes,
-            } => {
-                // Declining here costs less than it appears. A merge's benefit is one fewer
-                // scan branch, which is the same whether the runs are 8 MiB or 8 GiB; its
-                // cost is the bytes it rewrites. So a large-run tier is the worst-value work
-                // this pass can do, and leaving it settled is the same call the
-                // current-snapshot picker makes for files at or above the target size.
-                //
-                // The alarm for the read amplification that remains belongs to the read
-                // path, which already WARNs at `8 x compaction_trigger_protected_snapshots`
-                // protected snapshots (`scan_protected_snapshots`) — on the harm itself
-                // rather than on this proxy for it. This line is the cause, for whoever
-                // investigates that warning.
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedOverPassBudget,
-                );
-                tracing::debug!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    tier_runs,
-                    oldest_pair_bytes,
-                    max_pass_bytes = selection_budget_bytes.unwrap_or(u64::MAX),
-                    "Skipping fast protected-snapshot compaction: the qualifying tier's two oldest \
-                     runs exceed the pass memory budget"
-                );
-                return Ok(false);
-            }
-            ProtectedMergeSelection::NoQualifyingTier { runs_per_tier } => {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedNoQualifyingTier,
-                );
-                // `min_runs` is a per-tier threshold, so `runs_per_tier` is what to read it
-                // against: 4 candidates split {0: 3, 1: 1} decline under `min_runs=4` (#13622).
-                // Tiers at or above `running_merge_min_tier` are not eligible this pass.
-                tracing::debug!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    runs_per_tier = ?runs_per_tier,
-                    min_runs,
-                    running_merge_min_tier = ?in_flight.min_tier(),
-                    candidates = sized_candidates.len(),
-                    tier_base_bytes = PROTECTED_TIER_BASE_BYTES,
-                    max_pass_bytes = selection_budget_bytes.unwrap_or(u64::MAX),
-                    "Skipping fast protected-snapshot compaction: no size tier has enough runs to merge"
-                );
-                return Ok(false);
-            }
-        };
+            phase1_fence_ms,
+            sizing_ms,
+        } = plan;
 
         // Diagnostics over the SELECTED (single-tier) input set.
         let selected_ids: std::collections::HashSet<&str> =
@@ -58523,6 +58671,17 @@ mod tests {
         assert_eq!(
             scanned_rows, expected_rows,
             "position-mode merge must preserve every visible row"
+        );
+    }
+
+    #[test]
+    fn the_post_write_compaction_warning_names_the_table_its_impact_and_its_cause() {
+        assert_eq!(
+            post_write_compaction_failed_message("orders", &"Object store error: timed out"),
+            "Failed to compact table 'orders' after a write, so queries read its unmerged files \
+             until a later compaction succeeds; compaction runs again after later writes. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
+             error: timed out"
         );
     }
 
