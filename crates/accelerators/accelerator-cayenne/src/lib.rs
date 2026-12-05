@@ -54,6 +54,7 @@ use runtime_table_partition::provider::PartitionTableProvider;
 use snafu::prelude::*;
 use tokio::sync::OnceCell;
 use util::concat_arrays;
+use util::spice_paths::is_local_path;
 
 use crate::s3::{S3_PARAMETERS, S3_PARAMS_LEN};
 use data_accelerator_api::FilePathError;
@@ -7988,8 +7989,6 @@ mod tests {
     /// still what `remove_dir_all` walks.
     #[tokio::test]
     async fn a_local_data_directory_whose_name_contains_a_scheme_separator_is_still_read() {
-        use util::spice_paths::is_local_path;
-
         let app = Arc::new(AppBuilder::new("test").build());
         let base = tempfile::tempdir().expect("temp dir");
 
