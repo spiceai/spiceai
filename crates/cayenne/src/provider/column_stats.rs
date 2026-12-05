@@ -794,6 +794,51 @@ impl ColumnStatsAccumulator {
     }
 }
 
+/// Folds batches into one [`ColumnStatsAccumulator`] from concurrent tasks.
+///
+/// [`ColumnStatsAccumulator::update`] holds the accumulator's lock for the whole
+/// per-batch scan, so tasks sharing one accumulator would take turns. Each
+/// [`update`](Self::update) here instead folds its batch into an accumulator no
+/// other task is using, taken from a pool that grows to the number of tasks
+/// running at once, and [`finish`](Self::finish) merges the pool into the
+/// target. Min/max/null merges are unordered and NDV sketches merge
+/// register-wise, so the target ends up as one serial pass over every batch
+/// would have left it.
+#[derive(Debug)]
+pub(crate) struct ConcurrentColumnStats {
+    target: std::sync::Arc<ColumnStatsAccumulator>,
+    idle: parking_lot::Mutex<Vec<ColumnStatsAccumulator>>,
+}
+
+impl ConcurrentColumnStats {
+    pub(crate) fn new(target: std::sync::Arc<ColumnStatsAccumulator>) -> Self {
+        Self {
+            target,
+            idle: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Fold `batch` into an accumulator no concurrent call is using.
+    pub(crate) fn update(&self, batch: &RecordBatch) {
+        let local = self
+            .idle
+            .lock()
+            .pop()
+            .unwrap_or_else(|| self.target.empty_like());
+        local.update(batch);
+        self.idle.lock().push(local);
+    }
+
+    /// Merge every batch folded so far into the target accumulator. Call once
+    /// the tasks calling [`update`](Self::update) have finished.
+    pub(crate) fn finish(&self) {
+        let folded = std::mem::take(&mut *self.idle.lock());
+        for local in &folded {
+            self.target.merge_from(local);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -859,6 +904,80 @@ mod tests {
             sketches.estimate(4),
             None,
             "float column must not get an NDV sketch"
+        );
+    }
+
+    /// A file write folds its batches from concurrent tasks. Folding them from
+    /// several threads, in an order unrelated to the input, must persist the
+    /// same statistics and NDV sketches as one pass over all the rows.
+    #[test]
+    fn concurrent_updates_match_a_single_pass_over_all_rows() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let batches: Vec<RecordBatch> = (0..64i64)
+            .map(|b| {
+                let rows = (b * 97)..(b * 97 + 97);
+                let ids: Int64Array = rows.clone().map(|i| Some(i * 7919 % 10_007)).collect();
+                let names: StringArray = rows
+                    .clone()
+                    .map(|i| (i % 11 != 0).then(|| format!("name-{}", i % 523)))
+                    .collect();
+                let dates: Date32Array = rows
+                    .clone()
+                    .map(|i| (i % 13 != 0).then(|| i32::try_from(i % 365).expect("small")))
+                    .collect();
+                let amounts: Float64Array = rows
+                    .map(|i| {
+                        (i % 17 != 0)
+                            .then_some(f64::from(i32::try_from(i).expect("small row index")) * 0.25)
+                    })
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(ids),
+                        Arc::new(names),
+                        Arc::new(dates),
+                        Arc::new(amounts),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+
+        let single_pass = ColumnStatsAccumulator::new(&schema).expect("supported schema");
+        single_pass
+            .update(&arrow::compute::concat_batches(&schema, &batches).expect("concat batches"));
+
+        let concurrent = Arc::new(ColumnStatsAccumulator::new(&schema).expect("supported schema"));
+        let folder = ConcurrentColumnStats::new(Arc::clone(&concurrent));
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let folder = &folder;
+                let batches = &batches;
+                scope.spawn(move || {
+                    for batch in batches.iter().rev().skip(worker).step_by(8) {
+                        folder.update(batch);
+                    }
+                });
+            }
+        });
+        folder.finish();
+
+        assert_eq!(concurrent.row_count(), single_pass.row_count());
+        assert_eq!(
+            concurrent.to_file_statistics_blob_with_row_count(),
+            single_pass.to_file_statistics_blob_with_row_count(),
+            "min/max/null statistics differ from a single pass"
+        );
+        assert_eq!(
+            concurrent.to_ndv_sketches(),
+            single_pass.to_ndv_sketches(),
+            "NDV sketches differ from a single pass"
         );
     }
 

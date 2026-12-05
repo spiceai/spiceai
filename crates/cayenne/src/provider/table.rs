@@ -31,7 +31,7 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
-use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
+use super::column_stats::{ColumnStatsAccumulator, ConcurrentColumnStats, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
 };
@@ -121,6 +121,7 @@ use datafusion_common::{
     ColumnStatistics, Constraint, Constraints, DFSchema, DataFusionError,
     Result as DataFusionResult, ScalarValue, Statistics, project_schema,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
@@ -161,6 +162,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
+use tracing::Instrument;
 use vortex_datafusion::FileUpload;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
@@ -14422,6 +14424,7 @@ impl CayenneTableProvider {
                 source: Box::new(e),
             })?,
         );
+        let batch_stats = Arc::new(ConcurrentColumnStats::new(Arc::clone(&stats_accumulator)));
 
         // Log when starting S3 upload process
         if is_s3_storage {
@@ -14439,12 +14442,23 @@ impl CayenneTableProvider {
             let total_bytes_written = Arc::clone(&total_bytes_written);
             let total_rows_written = Arc::clone(&total_rows_written);
             let last_progress_ms = Arc::clone(&last_progress_ms);
-            let stats_acc = Arc::clone(&stats_accumulator);
+            let stats = Arc::clone(&batch_stats);
             let table_name = self.table_metadata.table_name.clone();
             let start = start_time;
 
-            stream.map(move |batch_result| {
-                let batch = batch_result?;
+            // The writer polls this stream as a single coordinated input, so
+            // per-batch work done inline here caps the whole write at one core.
+            // Each batch's cast and column statistics instead run as their own
+            // task, as many at a time as the write has encode shards: the stage
+            // that feeds the encoders is as wide as the fan-out the
+            // process-wide encode budget allowed them, so a large write does not
+            // crowd out the CPU that concurrent writes to other tables need. A
+            // single-shard write gains nothing from a task and prepares each
+            // batch inline. `buffered` yields the batches in input order, and
+            // `ConcurrentColumnStats` folds statistics order-independently, so
+            // the written data and its statistics are the same as a serial pass.
+            let prepare_width = encode_shards.max(1);
+            let prepare_batch = Arc::new(move |batch: RecordBatch| {
                 // Internal compaction reads can come from the query scan path,
                 // whose output schema may intentionally differ from the stored
                 // write schema (for example Utf8View when
@@ -14468,13 +14482,24 @@ impl CayenneTableProvider {
 
                 total_bytes_written.fetch_add(batch.get_array_memory_size(), Ordering::Relaxed);
                 total_rows_written.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
-                stats_acc.update(&batch);
+                stats.update(&batch);
 
                 if is_s3_storage {
                     let elapsed = start.elapsed();
                     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                     let last_logged = last_progress_ms.load(Ordering::Relaxed);
-                    if elapsed_ms.saturating_sub(last_logged) >= 10_000 {
+                    // Batches are prepared concurrently: only the task that
+                    // advances the mark logs, so a report is never duplicated.
+                    if elapsed_ms.saturating_sub(last_logged) >= 10_000
+                        && last_progress_ms
+                            .compare_exchange(
+                                last_logged,
+                                elapsed_ms,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
                         let bytes_so_far = total_bytes_written.load(Ordering::Relaxed);
                         let throughput = if elapsed.as_secs_f64() > 0.0 {
                             #[expect(clippy::cast_precision_loss)]
@@ -14490,12 +14515,27 @@ impl CayenneTableProvider {
                             elapsed.as_secs_f64(),
                             throughput
                         );
-                        last_progress_ms.store(elapsed_ms, Ordering::Relaxed);
                     }
                 }
 
-                Ok(batch)
-            })
+                Ok::<_, DataFusionError>(batch)
+            });
+
+            stream
+                .map(move |batch_result| {
+                    let prepare_batch = Arc::clone(&prepare_batch);
+                    async move {
+                        let batch = batch_result?;
+                        if prepare_width == 1 {
+                            return prepare_batch(batch);
+                        }
+                        SpawnedTask::spawn(async move { prepare_batch(batch) }.in_current_span())
+                            .join_unwind()
+                            .await
+                            .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+                    }
+                })
+                .buffered(prepare_width)
         };
 
         let tracked_stream =
@@ -14549,6 +14589,7 @@ impl CayenneTableProvider {
         };
 
         collect(insert_plan, session_state.task_ctx()).await?;
+        batch_stats.finish();
 
         let total_rows = total_rows_written.load(Ordering::Relaxed);
         // Files added ≈ number of concurrent shard writers (each writes ≥1 file

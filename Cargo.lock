@@ -3634,6 +3634,7 @@ dependencies = [
  "datafusion",
  "datafusion-catalog",
  "datafusion-common",
+ "datafusion-common-runtime",
  "datafusion-datasource",
  "datafusion-ddl",
  "datafusion-dml",
