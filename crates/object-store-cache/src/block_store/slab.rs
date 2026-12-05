@@ -1095,7 +1095,6 @@ impl SlabStore {
             quarantined,
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
-            #[cfg(feature = "test-util")]
             read_slots: Arc::new(tokio::sync::Semaphore::new(READ_SLOTS)),
             #[cfg(feature = "test-util")]
             put_hook: Mutex::new(SlabPutHook::default()),
