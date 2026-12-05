@@ -102,8 +102,9 @@ steps:
       ORDER BY network, isp LIMIT 10
     contains: ['VirtualExecutionPlan name=SparkConnect']
     omits: [SortExec, GlobalLimitExec]
-  # The table's first rows by network, as the workspace's table held them on
-  # 2026-12-05 (trunk_tests run 47469947195).
+  # The table's first rows by network: the deleted Rust test's snapshot, which
+  # Spark Connect still returned on trunk_tests run 47469947195. Not yet checked
+  # against a direct Databricks query (`radoslav_ja?ar` may be a mangled `č`).
   - query: >
       SELECT * FROM db_demo.default.databricks_demo
       ORDER BY network, isp LIMIT 10
