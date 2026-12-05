@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //! Test doubles and helpers the test modules share: an object store and a
-//! block store with injectable faults, a volume with plenty of room, the
+//! block store with injectable faults, a volume of set size, the
 //! default cache config, deterministic data, polling, and reclaiming one slab
 //! at a time.
 
@@ -199,15 +199,41 @@ impl BlockStore for FaultStore {
     }
 }
 
-/// A volume with plenty of room, so the configured budget alone applies.
+/// A volume of `total` bytes with `available` free whose reads fail while
+/// `fail` is set; `calls` counts reads.
 #[derive(Debug)]
-pub(crate) struct RoomyVolume;
+pub(crate) struct TestVolume {
+    pub(crate) total: u64,
+    pub(crate) available: AtomicU64,
+    pub(crate) fail: AtomicBool,
+    pub(crate) calls: AtomicU64,
+}
 
-impl VolumeSpace for RoomyVolume {
+impl TestVolume {
+    pub(crate) fn new(total: u64, available: u64) -> Self {
+        Self {
+            total,
+            available: AtomicU64::new(available),
+            fail: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+        }
+    }
+
+    /// A volume with plenty of room, so the configured budget alone applies.
+    pub(crate) fn roomy() -> Self {
+        Self::new(1 << 40, 1 << 40)
+    }
+}
+
+impl VolumeSpace for TestVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("statvfs failed"));
+        }
         Ok(Space {
-            total: 1 << 40,
-            available: 1 << 40,
+            total: self.total,
+            available: self.available.load(Ordering::SeqCst),
         })
     }
 }
@@ -520,7 +546,7 @@ pub(crate) fn config(dir: &std::path::Path) -> NodeCacheConfig {
     NodeCacheConfig {
         dir: dir.to_path_buf(),
         budget_bytes: 1 << 30,
-        volume: Arc::new(RoomyVolume),
+        volume: Arc::new(TestVolume::roomy()),
         in_container: false,
     }
 }

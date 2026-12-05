@@ -42,8 +42,8 @@ use object_store_cache::{
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, RoomyVolume, TestStore, all_paths, assert_same, data, find_in_slabs,
-    poll_until, put,
+    FaultStore, MIB, TestStore, TestVolume, all_paths, assert_same, data, find_in_slabs,
+    ThreadGate, poll_until, put,
 };
 
 // ---------------------------------------------------------------------------
@@ -108,14 +108,14 @@ fn roomy_config(dir: &std::path::Path, budget: u64) -> NodeCacheConfig {
     NodeCacheConfig {
         dir: dir.to_path_buf(),
         budget_bytes: budget,
-        volume: Arc::new(RoomyVolume),
+        volume: Arc::new(TestVolume::roomy()),
         in_container: false,
     }
 }
 
 /// Opens a cache on a volume with plenty of room.
 async fn open(dir: &std::path::Path, budget: u64, block: u64, tuning: Tuning) -> Arc<NodeCache> {
-    open_on(dir, budget, block, Arc::new(RoomyVolume), tuning).await
+    open_on(dir, budget, block, Arc::new(TestVolume::roomy()), tuning).await
 }
 
 /// Opens a cache on `volume`. A cache dropped just before releases the
@@ -150,65 +150,31 @@ async fn open_on(
     }
 }
 
-/// A volume with plenty of room whose `space` blocks, while gated, until the
-/// gate opens. Counts the calls blocked.
+/// A volume with plenty of room whose `space` blocks, once the gate is
+/// closed, until it opens. The gate's arrivals count the calls blocked.
 #[derive(Debug, Default)]
 struct GatedVolume {
-    gated: parking_lot::Mutex<bool>,
-    opened: parking_lot::Condvar,
-    blocked: AtomicU64,
+    gated: AtomicBool,
+    gate: Arc<ThreadGate>,
 }
 
 impl GatedVolume {
     fn close_gate(&self) {
-        *self.gated.lock() = true;
+        self.gated.store(true, Ordering::SeqCst);
     }
     fn open_gate(&self) {
-        *self.gated.lock() = false;
-        self.opened.notify_all();
+        self.gate.open();
     }
 }
 
 impl VolumeSpace for GatedVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
-        let mut gated = self.gated.lock();
-        if *gated {
-            self.blocked.fetch_add(1, Ordering::SeqCst);
-            while *gated {
-                self.opened.wait(&mut gated);
-            }
-            self.blocked.fetch_sub(1, Ordering::SeqCst);
+        if self.gated.load(Ordering::SeqCst) {
+            self.gate.wait();
         }
         Ok(Space {
             total: 1 << 40,
             available: 1 << 40,
-        })
-    }
-}
-
-/// Opens the gate when dropped, so a failing test never leaves a call blocked
-/// on it: the runtime waits for blocking tasks when it shuts down.
-struct OpenOnDrop(std::sync::Weak<GatedVolume>);
-
-impl Drop for OpenOnDrop {
-    fn drop(&mut self) {
-        if let Some(v) = self.0.upgrade() {
-            v.open_gate();
-        }
-    }
-}
-
-/// A volume whose available space the test sets.
-#[derive(Debug)]
-struct SettableVolume {
-    available: AtomicU64,
-}
-
-impl VolumeSpace for SettableVolume {
-    fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
-        Ok(Space {
-            total: 1 << 40,
-            available: self.available.load(Ordering::SeqCst),
         })
     }
 }
@@ -513,9 +479,7 @@ async fn opened_cache_keeps_the_floor_free() {
             NodeCacheConfig {
                 dir: tmp.path().to_path_buf(),
                 budget_bytes: TIB,
-                volume: Arc::new(SettableVolume {
-                    available: AtomicU64::new(200 * GIB),
-                }),
+                volume: Arc::new(TestVolume::new(1 << 40, 200 * GIB)),
                 in_container,
             },
             roomy(),
@@ -1257,7 +1221,7 @@ async fn second_open_on_same_dir_fails() {
     let a_bytes = data(30, MIB);
     put(&store, a.as_ref(), &a_bytes).await;
     let volume = Arc::new(GatedVolume::default());
-    let _open = OpenOnDrop(Arc::downgrade(&volume));
+    let _open = volume.gate.open_on_drop();
     let (cache, writing) = stall_a_write(
         tmp.path(),
         &volume,
@@ -1389,14 +1353,14 @@ async fn stall_a_write(
     // watermarks are older than the check interval, the write's own check
     // blocks too: two blocked calls.
     poll_until(Duration::from_secs(5), "the budget check blocks", || {
-        volume.blocked.load(Ordering::SeqCst) >= 1
+        volume.gate.arrivals.load(Ordering::SeqCst) >= 1
     })
     .await;
     // Time is what is under test: the watermarks must be stale.
     tokio::time::sleep(Duration::from_millis(60)).await;
     read_check(&cached, path, 0..bytes.len() as u64, bytes).await;
     poll_until(Duration::from_secs(5), "the entry write blocks", || {
-        volume.blocked.load(Ordering::SeqCst) >= 2
+        volume.gate.arrivals.load(Ordering::SeqCst) >= 2
     })
     .await;
     (cache, cached)
@@ -1421,7 +1385,7 @@ async fn dropped_cache_writes_do_not_reach_a_reopened_directory() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let volume = Arc::new(GatedVolume::default());
-    let _open = OpenOnDrop(Arc::downgrade(&volume));
+    let _open = volume.gate.open_on_drop();
     let (cache, cached) = {
         let options = Tuning {
             budget_check_interval: Duration::from_millis(20),
@@ -1578,9 +1542,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     let bytes = data(50, 4 * MIB);
     put(&store, p.as_ref(), &bytes).await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let volume = Arc::new(SettableVolume {
-        available: AtomicU64::new(1 << 40),
-    });
+    let volume = Arc::new(TestVolume::new(1 << 40, 1 << 40));
     let options = Tuning {
         budget_check_interval: Duration::from_millis(20),
         ..roomy()
@@ -1893,30 +1855,7 @@ async fn cache_directories_and_files_are_owner_only() {
     );
 }
 
-/// A volume of `total` bytes with `available` free whose reads fail while
-/// `fail` is set; `calls` counts reads.
-#[derive(Debug)]
-struct FlakyVolume {
-    total: u64,
-    available: u64,
-    fail: AtomicBool,
-    calls: AtomicU64,
-}
-
-impl VolumeSpace for FlakyVolume {
-    fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("statvfs failed"));
-        }
-        Ok(Space {
-            total: self.total,
-            available: self.available,
-        })
-    }
-}
-
-async fn open_flaky(dir: &std::path::Path, volume: &Arc<FlakyVolume>) -> Arc<NodeCache> {
+async fn open_flaky(dir: &std::path::Path, volume: &Arc<TestVolume>) -> Arc<NodeCache> {
     testing::open_with(
         NodeCacheConfig {
             dir: dir.to_path_buf(),
@@ -1940,12 +1879,7 @@ async fn unreadable_volume_keeps_the_last_capacity() {
     const GIB: u64 = 1 << 30;
     let tmp = tempfile::tempdir().expect("tempdir");
     // 15 GiB is the floor of a 100 GiB volume: 32 MiB of room.
-    let volume = Arc::new(FlakyVolume {
-        total: 100 * GIB,
-        available: 15 * GIB + 32 * MIB,
-        fail: AtomicBool::new(false),
-        calls: AtomicU64::new(0),
-    });
+    let volume = Arc::new(TestVolume::new(100 * GIB, 15 * GIB + 32 * MIB));
     let cache = open_flaky(tmp.path(), &volume).await;
     assert_eq!(cache.stats().capacity_bytes, 32 * MIB);
     volume.fail.store(true, Ordering::SeqCst);
@@ -1964,11 +1898,9 @@ async fn unreadable_volume_keeps_the_last_capacity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unreadable_volume_at_open_admits_nothing() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let volume = Arc::new(FlakyVolume {
-        total: 100 << 30,
-        available: 50 << 30,
+    let volume = Arc::new(TestVolume {
         fail: AtomicBool::new(true),
-        calls: AtomicU64::new(0),
+        ..TestVolume::new(100 << 30, 50 << 30)
     });
     let cache = open_flaky(tmp.path(), &volume).await;
     assert_eq!(cache.stats().capacity_bytes, 0);
