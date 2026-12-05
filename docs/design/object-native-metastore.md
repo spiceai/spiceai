@@ -697,8 +697,9 @@ A dataset that uses a **generated** PostgreSQL logical replication slot (no
 once object-native Cayenne is in use. The SQLite copy kept for rollback used an
 instance-scoped generated slot, which nothing consumes after the upgrade. Spice
 drops it once the location-scoped slot is in place, so a busy source does not
-retain WAL for it. Rolling back rebuilds the acceleration from the source
-(`rebuild_cause=retention_lost`): it costs a first load, not data. An explicitly
+retain WAL for it. Rolling back creates the slot again, starting past the
+position the rollback copy recorded, so it rebuilds the acceleration from the
+source (`rebuild_cause=acknowledged_past`): it costs a first load, not data. An explicitly
 configured slot is shared by both copies; rolling back after the object-native
 copy has acknowledged past it forces a full re-read
 (`rebuild_cause=acknowledged_past`). Operator guidance is in

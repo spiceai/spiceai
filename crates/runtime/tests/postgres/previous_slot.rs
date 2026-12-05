@@ -76,12 +76,21 @@ fn params_for(port: u16, slot_name: &str, publication_name: &str) -> Replication
 }
 
 async fn connect(port: u16) -> Result<tokio_postgres::Client, anyhow::Error> {
+    connect_as(port, "postgres", common::PG_PASSWORD, "postgres").await
+}
+
+async fn connect_as(
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> Result<tokio_postgres::Client, anyhow::Error> {
     let mut cfg = tokio_postgres::Config::new();
     cfg.host("localhost")
         .port(port)
-        .user("postgres")
-        .password(common::PG_PASSWORD)
-        .dbname("postgres");
+        .user(user)
+        .password(password)
+        .dbname(database);
     let (client, connection) = cfg.connect(NoTls).await?;
     tokio::spawn(async move {
         let _: Result<(), tokio_postgres::Error> = connection.await;
@@ -133,6 +142,10 @@ async fn stream_with_previous_slot(
 ) -> Result<ChangesStream, anyhow::Error> {
     let mut params = params_for(port, live, publication);
     params.previous_slot = previous.map(str::to_string);
+    stream_with_params(params).await
+}
+
+async fn stream_with_params(params: ReplicationParams) -> Result<ChangesStream, anyhow::Error> {
     let mut stream = start_replication_stream(ReplicationStreamInput {
         dataset_name: "repl_users".into(),
         params,
@@ -231,6 +244,100 @@ async fn attaching_drops_the_previous_slot_once_the_location_slot_is_in_place()
     assert!(
         slot_exists(&source, LIVE).await?,
         "the location-scoped slot stays"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_leaves_slots_that_are_not_this_datasets_alone() -> Result<(), anyhow::Error> {
+    const OTHER_DATABASE: &str = "spice_itest_previous_other_db";
+    const PHYSICAL: &str = "spice_itest_previous_physical";
+    const OTHER_PLUGIN: &str = "spice_itest_previous_test_decoding";
+    let _tracing = init_tracing(Some("data_components::postgres_replication=debug,info"));
+    let container = common::start_postgres_docker_container_with_logical_wal().await?;
+    let port = container.host_port(5432)?;
+    let client = connect(port).await?;
+
+    // Slot names are unique across the server, so each of these could carry
+    // the name this dataset's previous slot is computed to have.
+    client.batch_execute("CREATE DATABASE other").await?;
+    let other = connect_as(port, "postgres", common::PG_PASSWORD, "other").await?;
+    create_logical_slot(&other, OTHER_DATABASE).await?;
+    client
+        .execute(
+            "SELECT pg_create_physical_replication_slot($1)",
+            &[&PHYSICAL],
+        )
+        .await?;
+    client
+        .execute(
+            "SELECT pg_create_logical_replication_slot($1, 'test_decoding')",
+            &[&OTHER_PLUGIN],
+        )
+        .await?;
+
+    for slot in [OTHER_DATABASE, PHYSICAL, OTHER_PLUGIN] {
+        assert_eq!(
+            drop_previous_slot(&client, slot).await,
+            PreviousSlotDrop::Absent,
+            "slot {slot} is not a pgoutput slot in this database, so it is not this dataset's"
+        );
+        assert!(
+            slot_exists(&client, slot).await?,
+            "slot {slot} must be left on the source"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_drop_leaves_the_slot_and_the_stream_still_reaches_ready()
+-> Result<(), anyhow::Error> {
+    const PREVIOUS: &str = "spice_itest_previous_undroppable";
+    const LIVE: &str = "spice_itest_previous_undroppable_live";
+    const PUBLICATION: &str = "spice_itest_previous_undroppable_pub";
+    const ROLE: &str = "spice_itest_cdc";
+    const ROLE_PASSWORD: &str = "spice_itest_cdc_password";
+    let _tracing = init_tracing(Some("data_components::postgres_replication=debug,info"));
+    let container = common::start_postgres_docker_container_with_logical_wal().await?;
+    let port = container.host_port(5432)?;
+    let source = connect(port).await?;
+    seed_repl_users(&source).await?;
+    create_logical_slot(&source, PREVIOUS).await?;
+
+    // A CDC role that can replicate and publish its own table, but cannot call
+    // `pg_drop_replication_slot`.
+    source
+        .batch_execute(&format!(
+            "CREATE ROLE {ROLE} LOGIN REPLICATION PASSWORD '{ROLE_PASSWORD}';
+             GRANT CREATE ON DATABASE postgres TO {ROLE};
+             ALTER TABLE public.repl_users OWNER TO {ROLE};
+             REVOKE EXECUTE ON FUNCTION pg_catalog.pg_drop_replication_slot(name) FROM PUBLIC;"
+        ))
+        .await?;
+
+    let cdc = connect_as(port, ROLE, ROLE_PASSWORD, "postgres").await?;
+    match drop_previous_slot(&cdc, PREVIOUS).await {
+        PreviousSlotDrop::Failed { error } => assert!(
+            error.contains("permission denied for function pg_drop_replication_slot"),
+            "{error}"
+        ),
+        other => panic!("expected the drop to fail, got {other:?}"),
+    }
+
+    let mut params = params_for(port, LIVE, PUBLICATION);
+    params.user = ROLE.into();
+    params.password = SecretString::from(ROLE_PASSWORD.to_string());
+    params.previous_slot = Some(PREVIOUS.into());
+    let _stream = stream_with_params(params).await?;
+
+    assert!(
+        slot_exists(&source, PREVIOUS).await?,
+        "a previous slot that could not be dropped stays on the source"
+    );
+    assert!(
+        slot_exists(&source, LIVE).await?,
+        "the location-scoped slot is in place"
     );
     Ok(())
 }

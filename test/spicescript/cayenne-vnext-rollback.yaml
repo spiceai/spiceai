@@ -10,9 +10,10 @@ description: >
   release's slot so the source stops retaining WAL for it; an explicit slot
   shares them. The release then starts again on that copy while the sources
   changed again, and must answer as its sources do: with its slot missing it
-  rebuilds from the source (retention_lost), and with an explicit slot the
-  upgraded copy acknowledged changes the release's copy does not hold
-  (acknowledged_past). Upgrading again
+  creates it again, starting past the position its copy recorded, and with an
+  explicit slot the upgraded copy acknowledged changes the release's copy does
+  not hold; either way it rebuilds from the source (acknowledged_past).
+  Upgrading again
   serves each dataset from its object-native copy, which catches up from its
   source in turn.
 
@@ -170,17 +171,14 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM my_a
     expect: { rows: [['0']] }
   # With an explicit slot, the release finds it acknowledged past the position
-  # its copy recorded as applied; with a default slot, it finds its slot
-  # missing, because the upgraded build dropped it. Either way it rebuilds that
-  # acceleration from the source (a full re-read, which keeps no row the source
-  # no longer has); it resumes MySQL from the GTID position its copy recorded,
-  # re-reading the binlog since.
+  # its copy recorded as applied. With a default slot, it finds its slot
+  # missing, because the upgraded build dropped it, and creates it again at the
+  # current WAL position, which is past the recorded one. Either way it
+  # rebuilds that acceleration from the source (a full re-read, which keeps no
+  # row the source no longer has); it resumes MySQL from the GTID position its
+  # copy recorded, re-reading the binlog since.
   - assert-log:
       contains: ['Dataset ''pg_a'' will have its acceleration rebuilt from the source.*rebuild_cause="acknowledged_past"']
-    when: { slot: explicit }
-  - assert-log:
-      contains: ['Dataset ''pg_a'' will have its acceleration rebuilt from the source.*rebuild_cause="retention_lost"']
-    when: { slot: default }
   - assert-log:
       count: { "resuming from persisted GTID position dataset=my_a": 1 }
 
