@@ -24,11 +24,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::FutureExt;
 use object_store_cache::testing::{
-    BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, entry_len,
+    BlockKey, BlockStore, ObjectKey, SlabPutEvent, SlabPutHook, SlabStore, StoredMeta, entry_len,
 };
+use tokio::sync::Notify;
 
-use crate::support::{dat_bytes, data, find_once, flip_byte, reclaim_one, slab_dir, slab_names};
+use crate::support::{
+    dat_bytes, data, find_once, flip_byte, reclaim_one, slab_dir, slab_files, slab_names,
+};
 
 const MIB: usize = 1 << 20;
 
@@ -1418,6 +1422,95 @@ async fn put_of_another_version_is_refused() {
         .await
         .expect("once removed, another version may be written");
     assert_eq!(store.len(), 2, "block 3 of B and the other object");
+}
+
+/// A process can stop after a different-version entry reaches the unsealed
+/// slab but before its refusal tombstone is durable. Reopening may retain one
+/// version or the other, but it must never list blocks from both as one object.
+#[tokio::test]
+async fn refused_entry_without_its_tombstone_cannot_mix_versions_after_reopen() {
+    refused_entry_crash_lists_one_version(8 * MIB as u64).await;
+}
+
+/// As above, with each entry in its own slab: the refused entry and the
+/// listed one are in different slabs, both rescanned at the reopen.
+#[tokio::test]
+async fn refused_entry_in_another_slab_cannot_mix_versions_after_reopen() {
+    refused_entry_crash_lists_one_version(entry_len(1000)).await;
+}
+
+/// Block 1 of version B is written, then block 0 of version A is put and
+/// listed, then B's entry is refused and the process stops before B's
+/// tombstone is written. Reopens `slab_bytes` slabs and checks that the
+/// object lists blocks of one version, each with its own bytes.
+async fn refused_entry_crash_lists_one_version(slab_bytes: u64) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), slab_bytes)
+        .await
+        .expect("open slab store");
+    let written_reached = Arc::new(Notify::new());
+    let release_written = Arc::new(Notify::new());
+    let refused_reached = Arc::new(Notify::new());
+    store.set_put_hook(SlabPutHook(Some(Arc::new({
+        let written_reached = Arc::clone(&written_reached);
+        let release_written = Arc::clone(&release_written);
+        let refused_reached = Arc::clone(&refused_reached);
+        move |event| {
+            let written_reached = Arc::clone(&written_reached);
+            let release_written = Arc::clone(&release_written);
+            let refused_reached = Arc::clone(&refused_reached);
+            async move {
+                match event {
+                    SlabPutEvent::Written(meta) if meta.e_tag.as_deref() == Some("B") => {
+                        written_reached.notify_one();
+                        release_written.notified().await;
+                    }
+                    SlabPutEvent::Refused => {
+                        refused_reached.notify_one();
+                        futures::future::pending::<()>().await;
+                    }
+                    SlabPutEvent::Written(_) => {}
+                }
+            }
+            .boxed()
+        }
+    }))));
+    let writing_b = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.put(&key(1), block(1, 1000), &e_tag("B")).await }
+    });
+    written_reached.notified().await;
+    store
+        .put(&key(0), block(0, 1000), &e_tag("A"))
+        .await
+        .expect("put A");
+    release_written.notify_one();
+    refused_reached.notified().await;
+    assert!(
+        slab_files(tmp.path(), "del").is_empty(),
+        "the refused entry has not reached its tombstone"
+    );
+    writing_b.abort();
+    assert!(writing_b.await.expect_err("aborted put").is_cancelled());
+    drop(store);
+
+    let reopened = SlabStore::open(tmp.path(), slab_bytes)
+        .await
+        .expect("reopen slab store");
+    let resident: Vec<u64> = (0..=1).filter(|i| reopened.contains(&key(*i))).collect();
+    assert!(
+        resident == [0] || resident == [1],
+        "one reopened object must contain blocks of only A or only B: {resident:?}"
+    );
+    for i in resident {
+        assert!(
+            same(
+                reopened.get(&key(i)).await.expect("get").as_ref(),
+                &block(i, 1000)
+            ),
+            "resident block {i} retains its own version's bytes"
+        );
+    }
 }
 
 /// Puts of two versions of one object racing each other: the blocks listed

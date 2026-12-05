@@ -61,7 +61,7 @@ pub use volume::{Space, Statvfs, VolumeSpace};
 pub mod testing {
     pub use crate::block_store::codec::{crc32c_concat, entry_len};
     #[cfg(unix)]
-    pub use crate::block_store::slab::{SLAB_DIR, SlabStore};
+    pub use crate::block_store::slab::{SLAB_DIR, SlabPutEvent, SlabPutHook, SlabStore};
     pub use crate::block_store::{
         BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError,
         Reclaimed, StoreCounters, StoredMeta,

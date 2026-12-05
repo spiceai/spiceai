@@ -81,6 +81,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(feature = "test-util")]
+use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use snafu::{OptionExt, ResultExt, ensure};
 
@@ -278,6 +280,42 @@ struct Completed {
     ready: ReadyIdx,
 }
 
+/// A put point exposed only to integration tests that reproduce a process
+/// stopping between a slab write and its bookkeeping.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlabPutEvent {
+    Written(StoredMeta),
+    Refused,
+}
+
+/// An asynchronous integration-test hook at [`SlabPutEvent`] points.
+#[cfg(feature = "test-util")]
+#[derive(Clone, Default)]
+pub struct SlabPutHook(
+    pub Option<Arc<dyn Fn(SlabPutEvent) -> BoxFuture<'static, ()> + Send + Sync>>,
+);
+
+#[cfg(feature = "test-util")]
+impl std::fmt::Debug for SlabPutHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SlabPutHook(set)"
+        } else {
+            "SlabPutHook(none)"
+        })
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl SlabPutHook {
+    async fn run(&self, event: SlabPutEvent) {
+        if let Some(hook) = &self.0 {
+            hook(event).await;
+        }
+    }
+}
+
 /// Locks are taken in the order `slabs`, `index`, `objects`: none is taken
 /// while one after it is held. `fds` and `tombstones` are taken with none of
 /// the others held.
@@ -312,6 +350,8 @@ pub struct SlabStore {
     /// Entries [`BlockStore::remove_objects`] looked at.
     #[cfg(test)]
     removal_visits: AtomicU64,
+    #[cfg(feature = "test-util")]
+    put_hook: Mutex<SlabPutHook>,
 }
 
 /// A put's reserved bytes, counted in [`SlabStore::pending_bytes`] until the
@@ -630,11 +670,11 @@ fn data_verifies(file: &File, offset: u64, h: &codec::Header) -> std::io::Result
 /// verifies as well as a real one, and would serve bytes that were never
 /// written under its key. The entries after it are dropped, so they are
 /// later misses; the file still counts its whole length on disk.
-fn scan_slab(path: &Path) -> std::io::Result<(Listed, u64)> {
+fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)> {
     let file = owner_open(OpenOptions::new().read(true).write(true), path)?;
     let len = file.metadata()?.len();
     let page_len = HEADER_LEN as u64;
-    let mut out = Vec::new();
+    let mut scanned = Vec::new();
     let mut objects: HashMap<ObjectKey, (Arc<ObjectKey>, StoredMeta)> = HashMap::new();
     let mut offset = 0u64;
     let mut page = vec![0u8; HEADER_LEN];
@@ -656,20 +696,34 @@ fn scan_slab(path: &Path) -> std::io::Result<(Listed, u64)> {
         let meta = StoredMeta::decode(codec::header_meta(&page, &h))
             .map(|(m, _)| m)
             .unwrap_or_default();
-        let slot = objects
-            .entry(object.clone())
-            .or_insert_with(|| (Arc::new(object), StoredMeta::NONE));
-        if !meta.is_empty() {
-            slot.1 = meta;
+        if !dead.contains(&offset) {
+            let slot = objects
+                .entry(object.clone())
+                .or_insert_with(|| (Arc::new(object), StoredMeta::NONE));
+            if !meta.is_empty() {
+                slot.1 = meta.clone();
+            }
+            scanned.push((
+                IdxEntry {
+                    digest: key.digest(),
+                    offset,
+                    data_len: u32::try_from(h.data_len).unwrap_or(u32::MAX),
+                    object: Arc::clone(&slot.0),
+                },
+                meta,
+            ));
         }
-        out.push(IdxEntry {
-            digest: key.digest(),
-            offset,
-            data_len: u32::try_from(h.data_len).unwrap_or(u32::MAX),
-            object: Arc::clone(&slot.0),
-        });
         offset += entry_len;
     }
+    let out = scanned
+        .into_iter()
+        .filter_map(|(entry, meta)| {
+            objects
+                .get(&*entry.object)
+                .is_some_and(|(_, chosen)| chosen.same_version(&meta))
+                .then_some(entry)
+        })
+        .collect();
     let metas = objects
         .into_values()
         .filter(|(_, m)| !m.is_empty())
@@ -699,6 +753,10 @@ fn quarantine_slab(root: &Path, id: u32) {
 fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
     let idx = idx_path(root, id);
     let dat = dat_path(root, id);
+    let dead = read_tombstones(root, id).context(IoSnafu {
+        action: "read",
+        path: del_path(root, id),
+    })?;
     let from_idx = match std::fs::read(&idx) {
         Ok(buf) => Some(
             decode_idx(&buf)
@@ -716,6 +774,7 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
             });
         }
     };
+    let indexed = from_idx.is_some();
     let ((mut entries, metas), len) = if let Some(listed) = from_idx {
         let len = std::fs::metadata(&dat)
             .context(IoSnafu {
@@ -725,7 +784,7 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
             .len();
         (listed, len)
     } else {
-        let ((entries, metas), len) = scan_slab(&dat).context(IoSnafu {
+        let ((entries, metas), len) = scan_slab(&dat, &dead).context(IoSnafu {
             action: "scan",
             path: dat,
         })?;
@@ -744,11 +803,7 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
         drop(by_object);
         ((entries, metas), len)
     };
-    let dead = read_tombstones(root, id).context(IoSnafu {
-        action: "read",
-        path: del_path(root, id),
-    })?;
-    if !dead.is_empty() {
+    if indexed && !dead.is_empty() {
         entries.retain(|entry| !dead.contains(&entry.offset));
     }
     Ok((id, entries, metas, len))
@@ -860,10 +915,26 @@ impl SlabStore {
 
         // Object metadata, the newest slab's when several slabs list it.
         let mut metas: HashMap<ObjectKey, StoredMeta> = HashMap::new();
-        for (_, _, listed, _) in &mut loaded {
-            for (key, meta) in listed.drain(..) {
-                metas.insert((*key).clone(), meta);
+        for (_, _, listed, _) in &loaded {
+            for (key, meta) in listed {
+                metas.insert((**key).clone(), meta.clone());
             }
+        }
+        // A crash can leave a refused entry in a newer unsealed slab without
+        // its tombstone. Keep only entries compatible with the newest metadata
+        // chosen for their object, so replay cannot combine object versions.
+        for (_, entries, listed, _) in &mut loaded {
+            let local: HashMap<&ObjectKey, &StoredMeta> =
+                listed.iter().map(|(key, meta)| (&**key, meta)).collect();
+            entries.retain(|entry| {
+                let entry_meta = local
+                    .get(&*entry.object)
+                    .copied()
+                    .unwrap_or(&StoredMeta::NONE);
+                metas
+                    .get(&*entry.object)
+                    .is_none_or(|chosen| chosen.same_version(entry_meta))
+            });
         }
         let listed: usize = loaded.iter().map(|(_, entries, _, _)| entries.len()).sum();
         let mut index: HashMap<Digest, Loc> = HashMap::with_capacity(listed);
@@ -977,7 +1048,15 @@ impl SlabStore {
             quarantined,
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
+            #[cfg(feature = "test-util")]
+            put_hook: Mutex::new(SlabPutHook::default()),
         }
+    }
+
+    /// Installs a fault-injection hook for put crash-window tests.
+    #[cfg(feature = "test-util")]
+    pub fn set_put_hook(&self, hook: SlabPutHook) {
+        *self.put_hook.lock() = hook;
     }
 
     /// Number of slab files.
@@ -1911,6 +1990,12 @@ impl BlockStore for SlabStore {
             Err(e) => (Err(e).context(JoinSnafu), None),
         };
 
+        #[cfg(feature = "test-util")]
+        if written.is_ok() {
+            let hook = self.put_hook.lock().clone();
+            hook.run(SlabPutEvent::Written(meta.clone())).await;
+        }
+
         let entry = written.is_ok().then(|| Written {
             key,
             meta,
@@ -1920,6 +2005,11 @@ impl BlockStore for SlabStore {
         });
         let completed = reservation.map(|r| self.complete(r, entry));
         let refused = completed.as_ref().is_some_and(|c| c.refused);
+        #[cfg(feature = "test-util")]
+        if refused {
+            let hook = self.put_hook.lock().clone();
+            hook.run(SlabPutEvent::Refused).await;
+        }
         let written = match &completed {
             Some(c) if written.is_ok() && !c.listed && !refused => {
                 Err(discarded_error(dat_path(&self.root, id)))
