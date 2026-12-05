@@ -79,7 +79,9 @@ struct DeferredState {
 }
 
 struct Deferred {
-    initialized: OnceCell<Option<Arc<NodeCache>>>,
+    /// Set once the action has run. The cache is read afresh on every call,
+    /// so a cache closed since then is never returned.
+    initialized: OnceCell<()>,
     state: Mutex<DeferredState>,
 }
 
@@ -114,11 +116,9 @@ impl Deferred {
                     Some(DeferredAction::Report(message)) => tracing::info!("{message}"),
                     None => {}
                 }
-                process_disk_cache()
             })
-            .await
-            .as_ref()
-            .map(Arc::clone)
+            .await;
+        process_disk_cache()
     }
 
     async fn close(&self) {
@@ -128,7 +128,7 @@ impl Deferred {
             state.action.take().is_none() && self.initialized.get().is_none()
         };
         if wait_for_initialization {
-            let _ = self.initialized.get_or_init(|| async { None }).await;
+            self.initialized.get_or_init(|| async {}).await;
         }
     }
 }

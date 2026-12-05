@@ -37,3 +37,38 @@ async fn close_prevents_a_pending_disk_cache_opener_from_running() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+/// After a runtime's shutdown closes the cache its opener installed, a later
+/// catalog in the same process (a runtime that registered no cache of its own)
+/// gets no cache, as `process_disk_cache` reports, never the closed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_disk_cache_is_not_returned_to_later_catalogs() {
+    crate::common::require_process_per_test("it registers the process disk cache opener");
+    let dir = tempfile::TempDir::new().expect("cache dir");
+    let cache_dir = dir.path().to_path_buf();
+    assert!(cayenne::disk_cache::register_opener(move || async move {
+        let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
+            &cache_dir,
+            32 << 20,
+        ))
+        .await
+        .expect("open cache");
+        assert!(cayenne::disk_cache::install(
+            cache,
+            cache_dir,
+            "s3://bucket/state/".to_string()
+        ));
+    }));
+    let opened = cayenne::disk_cache::process_disk_cache_or_open()
+        .await
+        .expect("the opener installs the cache");
+
+    cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
+    assert!(cayenne::disk_cache::process_disk_cache().is_none());
+    let later = cayenne::disk_cache::process_disk_cache_or_open().await;
+    assert!(
+        later.is_none(),
+        "a catalog after the close got the closed cache (same as opened: {})",
+        later.is_some_and(|cache| Arc::ptr_eq(&cache, &opened))
+    );
+}
