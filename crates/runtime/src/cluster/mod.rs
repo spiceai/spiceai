@@ -1332,13 +1332,13 @@ pub(crate) async fn initialize_cluster_scheduler_future(
     if let Some(config) = app.runtime.resolved_scheduler() {
         if rt.partition_store().is_some() {
             // Only accelerations with `partition_by` are partition-sharded across
-            // executors. Accelerations without it are served locally on the scheduler,
-            // so they are not a startup error.
-            let local = partition::locally_accelerated_components(&app);
-            if !local.is_empty() {
+            // executors. Each executor loads an acceleration without it whole, and a
+            // query reads it from one executor, so it is not a startup error.
+            let unpartitioned = partition::unpartitioned_accelerated_components(&app);
+            if !unpartitioned.is_empty() {
                 tracing::info!(
-                    components = ?local,
-                    "Accelerated components without `partition_by` are served locally on the scheduler (not distributed to executors; async queries reject them)"
+                    components = ?unpartitioned,
+                    "Accelerated components without `partition_by` are loaded whole by each executor and each query reads them from one executor (not partition-sharded; async queries reject them)"
                 );
             }
 
