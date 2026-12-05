@@ -3375,7 +3375,7 @@ dependencies = [
  "datafusion",
  "futures",
  "libc",
- "moka",
+ "object-store-cache",
  "object_store 0.13.2",
  "parking_lot",
  "serde",

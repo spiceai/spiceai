@@ -29,12 +29,10 @@ mod a14;
 mod arms;
 mod column_map;
 mod data;
-mod disk_cache;
 mod modeled;
 mod page_cache;
 mod report;
 mod run;
-mod selftest;
 mod sources;
 mod store;
 mod suite;
@@ -104,11 +102,6 @@ enum Cmd {
         #[arg(long, default_value = "lineitem")]
         table: String,
     },
-    /// Check the disk cache's correctness rules against a scratch directory.
-    Selftest {
-        #[arg(long)]
-        dir: PathBuf,
-    },
     /// Per-column bytes of a table's Vortex files (from their footers), and
     /// the bytes of `--cols` plus file metadata and footers.
     Columns {
@@ -172,7 +165,6 @@ async fn main() -> Result<()> {
             .await
         }
         Cmd::Upload { store, table } => store::upload(&store, &table).await,
-        Cmd::Selftest { dir } => selftest::selftest(dir).await,
         Cmd::Columns {
             data_dir,
             table,

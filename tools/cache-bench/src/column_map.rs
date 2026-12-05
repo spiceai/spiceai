@@ -17,7 +17,7 @@ limitations under the License.
 //! The byte ranges of each top-level column of a Vortex file, read from its
 //! footer: every segment is assigned to the struct field it sits under (its
 //! data, zone maps and dictionaries); segments under no field are `other`.
-//! Used by `cache-bench columns`, the per-region GET counters and the selftest.
+//! Used by `cache-bench columns` and the per-region GET counters.
 
 use std::collections::BTreeSet;
 use std::ops::Range;

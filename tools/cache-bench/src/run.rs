@@ -488,7 +488,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
             "remote_heads": after.2 - before.2, "remote_lists": after.3 - before.3,
             "remote_gets_footer": rd[0], "remote_gets_stats": rd[1], "remote_gets_data": rd[2],
             "remote_bytes_footer": rd[3], "remote_bytes_stats": rd[4],
-            "remote_slow_draws": rd[5], "remote_extra_attempts": rd[6], "remote_second_wins": rd[7],
+            "remote_slow_draws": rd[5],
             "reader_depth": built.reader_depth,
             "disk_hit_bytes": dd.hit_bytes, "disk_fill_served_bytes": dd.fill_served_bytes,
             "disk_fetched_bytes": dd.fetched_bytes, "disk_fallbacks": dd.fallback_reads, "disk_bypass": dd.bypass_reads,

@@ -24,22 +24,11 @@ limitations under the License.
 //!
 //! Heavy tail (profile `s3tail`): a fraction of GETs draw their first byte
 //! uniformly from a slow range (1 % at 2-10 s, the hang rate and duration
-//! `StarRocks` measured on cold scans) instead of the log-normal. A request
-//! whose first byte is unusual (a slow draw, a retried or hedged request)
-//! reserves the shared link when its first byte arrives, not when it is sent,
-//! so a stalled request does not hold the link for the requests behind it and
-//! an attempt cancelled before its first byte transfers nothing. Every other
-//! request keeps the reservation in call order, so the `s3` and `express`
-//! profiles are unchanged.
-//!
-//! Client policies for the slow tail ([`TailPolicy`], set by the arm):
-//! `Retry` gives the first attempt a first-byte timeout (200 ms, as the
-//! adaptive timeouts of `ClickHouse`) and sends a fresh attempt when it expires;
-//! later attempts wait. `Hedge` sends a second attempt once the first has
-//! waited longer than the observed P95 first byte and takes whichever first
-//! byte comes first, with at most 10 % of requests hedged. Second attempts
-//! draw from their own seeded stream, so the first attempts of two arms with
-//! the same seed draw the same latencies in request order.
+//! `StarRocks` measured on cold scans) instead of the log-normal. A slow
+//! request reserves the shared link when its first byte arrives, not when it
+//! is sent, so a stalled request does not hold the link for the requests
+//! behind it. Every other request keeps the reservation in call order, so the
+//! `s3` and `express` profiles are unchanged.
 //!
 //! GETs are also counted by the file region they touch (footer, zone maps,
 //! data), from regions the runner computes off the clock.
@@ -139,7 +128,7 @@ impl Profile {
 
 #[derive(Default, Debug)]
 pub struct Stats {
-    /// GET requests sent, every attempt counted (retries and hedges too).
+    /// GET requests sent.
     pub gets: AtomicU64,
     pub get_bytes: AtomicU64,
     pub heads: AtomicU64,
@@ -153,18 +142,14 @@ pub struct Stats {
     pub gets_data: AtomicU64,
     pub bytes_footer: AtomicU64,
     pub bytes_zonemap: AtomicU64,
-    /// First attempts that drew a first byte from the slow range.
+    /// GETs that drew a first byte from the slow range.
     pub slow_draws: AtomicU64,
-    /// Attempts beyond the first (retries after a timeout, hedges).
-    pub extra_attempts: AtomicU64,
-    /// Requests a second attempt answered first.
-    pub second_wins: AtomicU64,
 }
 
-/// Region and tail-policy counters at one moment, in the order
+/// Region and slow-tail counters at one moment, in the order
 /// `gets_footer, gets_zonemap, gets_data, bytes_footer, bytes_zonemap,
-/// slow_draws, extra_attempts, second_wins`.
-pub type RegionSnapshot = [u64; 8];
+/// slow_draws`.
+pub type RegionSnapshot = [u64; 6];
 
 impl Stats {
     pub fn regions_snapshot(&self) -> RegionSnapshot {
@@ -175,8 +160,6 @@ impl Stats {
             self.bytes_footer.load(Ordering::Relaxed),
             self.bytes_zonemap.load(Ordering::Relaxed),
             self.slow_draws.load(Ordering::Relaxed),
-            self.extra_attempts.load(Ordering::Relaxed),
-            self.second_wins.load(Ordering::Relaxed),
         ]
     }
 
@@ -216,19 +199,6 @@ impl Rng {
     }
 }
 
-/// What a client does about a slow first byte.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TailPolicy {
-    /// Wait for the first byte, however long.
-    None,
-    /// The first attempt times out after this long without a first byte and
-    /// a fresh attempt is sent; later attempts wait.
-    Retry { first_attempt: Duration },
-    /// Send a second attempt once the first has waited longer than the
-    /// observed `quantile` of first-byte latency; the first first byte wins.
-    Hedge { quantile: f64 },
-}
-
 /// The byte regions of one object.
 #[derive(Clone, Debug, Default)]
 pub struct Regions {
@@ -237,51 +207,11 @@ pub struct Regions {
     pub stats: Vec<Range<u64>>,
 }
 
-/// Running estimate of a first-byte quantile over recent requests.
-struct Quantile {
-    recent: Vec<f64>,
-    next: usize,
-    since: usize,
-    value: f64,
-}
-
-impl Quantile {
-    const WINDOW: usize = 2000;
-    const EVERY: usize = 100;
-
-    fn observe(&mut self, ms: f64, q: f64) {
-        if self.recent.len() < Self::WINDOW {
-            self.recent.push(ms);
-        } else {
-            self.recent[self.next] = ms;
-            self.next = (self.next + 1) % Self::WINDOW;
-        }
-        self.since += 1;
-        if self.since >= Self::EVERY && self.recent.len() >= Self::EVERY {
-            self.since = 0;
-            let mut v = self.recent.clone();
-            v.sort_by(f64::total_cmp);
-            #[expect(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "window index"
-            )]
-            let i = ((q * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1;
-            self.value = v[i];
-        }
-    }
-}
-
 pub struct ModeledStore {
     inner: Arc<dyn ObjectStore>,
     profile: Profile,
     rng: Mutex<Rng>,
-    /// Draws for second attempts (retries, hedges).
-    rng2: Mutex<Rng>,
     link_free_at: Mutex<Instant>,
-    policy: Mutex<TailPolicy>,
-    quantile: Mutex<Quantile>,
     regions: Mutex<HashMap<Path, Regions>>,
     pub stats: Arc<Stats>,
 }
@@ -292,33 +222,10 @@ impl ModeledStore {
             inner,
             profile,
             rng: Mutex::new(Rng(seed)),
-            rng2: Mutex::new(Rng(seed ^ 0x6A09_E667_F3BC_C909)),
             link_free_at: Mutex::new(Instant::now()),
-            policy: Mutex::new(TailPolicy::None),
-            quantile: Mutex::new(Quantile {
-                recent: Vec::new(),
-                next: 0,
-                since: 0,
-                value: 0.0,
-            }),
             regions: Mutex::new(HashMap::new()),
             stats: Arc::new(Stats::default()),
         }
-    }
-
-    /// The client policy for slow first bytes (set by the arm).
-    pub fn set_policy(&self, policy: TailPolicy) {
-        if let TailPolicy::Hedge { quantile } = policy {
-            // Until enough requests are observed, the model's own quantile.
-            let sigma = (self.profile.p99_ms / self.profile.median_ms).ln() / 2.326;
-            let z = match quantile {
-                q if q >= 0.99 => 2.326,
-                q if q >= 0.95 => 1.645,
-                _ => 1.282,
-            };
-            self.quantile.lock().value = self.profile.median_ms * (sigma * z).exp();
-        }
-        *self.policy.lock() = policy;
     }
 
     /// Byte regions of the objects, for the per-region GET counters.
@@ -353,17 +260,13 @@ impl ModeledStore {
         }
     }
 
-    /// A first-byte delay for a GET attempt: the log-normal, or with the
-    /// profile's tail probability a uniform draw from the slow range (the
-    /// second value says which). Profiles without a tail draw exactly what
+    /// A first-byte delay for a GET: the log-normal, or with the profile's
+    /// tail probability a uniform draw from the slow range (the second value
+    /// says which). Profiles without a tail draw exactly what
     /// [`ModeledStore::first_byte`] draws.
-    fn draw(&self, second: bool) -> (Duration, bool) {
+    fn draw(&self) -> (Duration, bool) {
         let sigma = (self.profile.p99_ms / self.profile.median_ms).ln() / 2.326;
-        let mut rng = if second {
-            self.rng2.lock()
-        } else {
-            self.rng.lock()
-        };
+        let mut rng = self.rng.lock();
         if self.profile.tail_prob > 0.0 && rng.unit() < self.profile.tail_prob {
             let ms = self.profile.tail_min_ms
                 + rng.unit() * (self.profile.tail_max_ms - self.profile.tail_min_ms);
@@ -395,56 +298,23 @@ impl ModeledStore {
         own.max(link_done)
     }
 
-    /// Waits as a GET of `bytes` would, under the profile and the policy.
+    /// Waits as a GET of `bytes` would under the profile.
     async fn wait_get(&self, bytes: u64) {
         if !self.profile.modeled {
             return;
         }
-        let policy = *self.policy.lock();
-        if self.profile.tail_prob == 0.0 && policy == TailPolicy::None {
+        if self.profile.tail_prob == 0.0 {
             sleep_until(self.finish_at(bytes)).await;
             return;
         }
         let sent = Instant::now();
-        let (fb, slow) = self.draw(false);
-        if slow {
-            self.stats.slow_draws.fetch_add(1, Ordering::Relaxed);
-        }
-        let first = match policy {
-            TailPolicy::Retry { first_attempt } if fb > first_attempt => {
-                self.stats.gets.fetch_add(1, Ordering::Relaxed);
-                self.stats.extra_attempts.fetch_add(1, Ordering::Relaxed);
-                self.stats.second_wins.fetch_add(1, Ordering::Relaxed);
-                first_attempt + self.draw(true).0
-            }
-            TailPolicy::None | TailPolicy::Retry { .. } => fb,
-            TailPolicy::Hedge { quantile } => {
-                let after = Duration::from_secs_f64(self.quantile.lock().value / 1000.0);
-                let gets = self.stats.gets.load(Ordering::Relaxed);
-                let budget = self.stats.extra_attempts.load(Ordering::Relaxed) < gets / 10 + 10;
-                let first = if fb > after && budget {
-                    self.stats.gets.fetch_add(1, Ordering::Relaxed);
-                    self.stats.extra_attempts.fetch_add(1, Ordering::Relaxed);
-                    let second = after + self.draw(true).0;
-                    if second < fb {
-                        self.stats.second_wins.fetch_add(1, Ordering::Relaxed);
-                    }
-                    fb.min(second)
-                } else {
-                    fb
-                };
-                self.quantile
-                    .lock()
-                    .observe(first.as_secs_f64() * 1000.0, quantile);
-                first
-            }
-        };
-        let unusual = slow || first != fb;
-        if !unusual {
-            // As without a policy: the link reserved in call order.
+        let (first, slow) = self.draw();
+        if !slow {
+            // The link reserved in call order, as without a tail.
             sleep_until(Some(self.finish_after(sent, first, bytes))).await;
             return;
         }
+        self.stats.slow_draws.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep_until((sent + first).into()).await;
         sleep_until(Some(self.finish_from_now(bytes))).await;
     }

@@ -9,17 +9,16 @@ runs several arms on several workloads, repeated with the arm order rotated,
 plus an A/A pair for the noise floor, into one results directory with the
 sources of the binary and a report.
 
-The `run` arms are `mem` and `local`. The block disk cache (`src/disk_cache.rs`,
-a model, not the workspace's `object-store-cache` crate) fills on demand
-only and is exercised by `selftest` and by the `a14` command's `disk` and
-`disk-nopc` arms.
+The `run` arms are `mem` and `local`. The `a14` command's `disk` and
+`disk-nopc` arms measure the shipped node disk cache: they wrap the store
+with `object_store_cache::NodeCache` through its public API (`open`, `wrap`,
+`note_size`), as Cayenne does, with the cache's default tuning (1 MiB
+blocks).
 
-Removed in this port: the disk-cache `run` arm and its suites, the
-segment-keyed disk tier and its arm (which needed `vortex` hooks this
-workspace lacks), and every way the disk cache fetched without a request
-asking for the bytes: background completion of touched files (including
-budget-aware and column-aware completion), fetching at open or before the
-first query, a protected class for footer and zone-map blocks, and readahead.
+There is no `selftest` command and no model disk cache: the cache's
+correctness rules are tested in `crates/object-store-cache`. Not ported: a
+disk-cache `run` arm and the segment-keyed disk tier (which needed `vortex`
+hooks this workspace lacks).
 
 ## What it models, and what it does not
 
@@ -48,18 +47,10 @@ HEAD and LIST pay the first-byte latency only. The random stream is seeded by
 connection setup, so it is kinder than real S3 at the tail. `s3tail` adds a
 heavy tail (the hang rate StarRocks measured on cold scans, 1.3 %, with the
 stall shortened from ~59 s to 2–10 s so runs finish). A GET whose first byte
-is unusual (a slow draw, or a retried or hedged request) reserves the shared
+is drawn from the slow range reserves the shared
 link when its first byte arrives rather than when it is sent, so a stalled
-request does not hold up the requests behind it and an attempt cancelled
-before its first byte transfers nothing; every other GET keeps the
-call-order reservation, so `s3` and `express` are unchanged. The model also
-has client policies for slow first bytes (checked by `selftest`; no kept
-`run` arm sets one): `retry` times the first attempt out after 200 ms without a first byte and
-sends a fresh one (ClickHouse's adaptive timeouts), later attempts wait;
-`hedge` sends a second attempt after the observed P95 first byte (a running
-estimate over the last 2,000 requests), at most 10 % of requests, and takes
-whichever first byte arrives first. Second attempts draw from their own
-seeded stream. Every attempt counts as a GET. Ranges of one
+request does not hold up the requests behind it; every other GET keeps the
+call-order reservation, so `s3` and `express` are unchanged. Ranges of one
 `get_ranges` call are fetched concurrently, one request each, with every
 backend.
 
@@ -82,7 +73,6 @@ B=target/release/cache-bench
 # l_orderkey, as Vortex files of 256 MB. Needs the DuckDB CLI on PATH.
 $B generate --sf 10 --data-dir cache-bench-data
 
-$B selftest --dir cache-bench-work/selftest      # must print ALL PASS
 $B run --arm mem --workload point-hot --phases warm --samples 1000 \
   --out cache-bench-results/mem.jsonl            # one run, one JSON line per phase
 $B report cache-bench-results/mem.jsonl          # suites write report.md themselves
@@ -94,6 +84,17 @@ $B report cache-bench-results/mem.jsonl          # suites write report.md themse
 INSTALL tpch; LOAD tpch; CALL dbgen(sf=10);
 COPY (SELECT * FROM lineitem ORDER BY l_orderkey, l_linenumber)
   TO '<data-dir>/lineitem_sf10.parquet' (FORMAT parquet, ROW_GROUP_SIZE 1000000);
+```
+
+The `a14` disk arms on one small cell (the 10 TB control: about 120 MiB of
+sparse objects, about a second per open):
+
+```bash
+W=cache-bench-work/a14
+$B a14 gen --dir $W --cell control-10tb
+$B a14 fill --dir $W --cell control-10tb --cache-dir $W/cache
+$B a14 run --dir $W --cell control-10tb --arm disk --cache-dir $W/cache \
+  --opens 3 --out cache-bench-results/a14.jsonl   # cache_hits, gets: remote GETs
 ```
 
 On macOS, wrap long runs in `caffeinate -i` so the machine does not sleep.
@@ -143,13 +144,12 @@ the model as well. The `local` arm still reads `--data-dir`.
 | `generate` | TPC-H `lineitem` via the DuckDB CLI, then `load` |
 | `load --parquet F` | writes a Parquet file as Vortex files under `<data-dir>/<table>/`; `--pad-column-bytes N` appends a column `l_pad` of N hex characters per row derived from the row key (an unread heavy column, plan A2) |
 | `upload` | puts `<data-dir>/<table>/*.vortex` into the S3 bucket |
-| `selftest --dir D` | the disk cache's correctness rules against a scratch directory |
 | `columns --table T [--cols a,b]` | per-column bytes of a table's Vortex files from their footers, the footer and zone-map bytes (and the blocks holding them), and the bytes of `--cols` plus file metadata and footers (raw and in blocks) |
 | `arms` | lists arms, workloads and profiles |
 | `run` | one arm, one workload, its phases, in this process |
 | `suite FILE` | a suite into one results directory (`--dry-run` prints the runs) |
 | `report PATH...` | Markdown report of a results directory or `.jsonl` files |
-| `a14 gen\|fill\|run\|cells` | plan Task A14 Step 2: synthetic metastore objects (checkpoint root, tail batches, pages, deletion vectors, PK-index pages) and Vortex footer regions of the counts and sizes `a14-non-vortex-reads.md` derives, as sparse files; `run` reads one cell with the cold-open request pattern (head; root and batches in parallel; pages; deletion vectors; 16 in flight) through `--arm modeled` (no cache), `disk` (a disk cache of 1 MiB blocks filled by `fill`, reopened per open), or `disk-nopc` (the same with the page cache bypassed), one JSON line per open |
+| `a14 gen\|fill\|run\|cells` | plan Task A14 Step 2: synthetic metastore objects (checkpoint root, tail batches, pages, deletion vectors, PK-index pages) and Vortex footer regions of the counts and sizes `a14-non-vortex-reads.md` derives, as sparse files; `run` reads one cell with the cold-open request pattern (head; root and batches in parallel; pages; deletion vectors; 16 in flight) through `--arm modeled` (no cache), `disk` (the node cache `fill` filled, reopened per open), or `disk-nopc` (the same with the cache's files evicted from the page cache before each open), one JSON line per open |
 
 `run` options: `--arm`, `--workload` (`point-uniform`, `point-hot`,
 `partkey`, `q6`, `q1`, `scan-all` (one aggregate over every column),
@@ -172,17 +172,16 @@ query stream; client 0's stream is the single-client stream), `--disk-mb`
 | `mem` | `reader_depth=0` | the remote under the memory caches only: Cayenne today; `reader_depth=N` sets the Vortex scan concurrency of the measured table (`ScanConcurrency::Explicit(N)`: splits in flight per opened file; 0 keeps the default `Auto`) |
 | `local` | `page_cache=on\|off` | the data directory read from local disk, under the memory caches: the reference; `page_cache=off` bypasses the OS page cache (below) |
 
-`page_cache=off` on `local`, and the `a14 disk-nopc` arm (macOS only), model a
-working set larger than RAM: the data directory (or the disk-cache entries)
-is read through `F_NOCACHE` descriptors,
+`page_cache=off` on `local` (macOS only) models a working set larger than
+RAM: the data directory is read through `F_NOCACHE` descriptors,
 and files that may already be resident are evicted first with
 `msync(MS_INVALIDATE)`, because `F_NOCACHE` alone still serves pages that are
 already in the page cache (checked with `mincore`). Reads are split at
 1 MiB-aligned offsets: a single `F_NOCACHE` read spanning more than 1 MiB of
-pages is cached anyway. For `disk-nopc`, the cache directory must have a
-path component ending in `.noindex` (the disk cache refuses otherwise): on a
-volume Spotlight indexes, Spotlight reads every new entry into the page
-cache.
+pages is cached anyway. The `a14 disk-nopc` arm (macOS only) uses only the
+eviction: the node cache reads its files through the page cache, so an
+entry comes from the device on its first read in each open and from memory
+after that.
 
 Write an arm as `name[:key=value,...]`, e.g. `--arm mem:reader_depth=32`.
 Its result lines carry the name with only the non-default parameters
@@ -279,29 +278,19 @@ Each result line also carries `arm_info` (arm-specific counters; `null` for
 line also carries `started_unix_ms`, the wall-clock start of the phase, so
 runs can be lined up with system activity.
 
-The disk cache keeps cumulative counters in `DiskCache::stats`: bytes served
-from resident blocks and from fills, bytes fetched, fallback and bypass
-reads, large reads, probation fill bytes, bytes served without admission,
-promotions, and entry writes (`fill_writes`, `fill_write_us`,
-`fill_write_max_us`: count, total and longest time in microseconds). `a14
-run` reports the fetched bytes and residency per open.
-
-Diagnostic: with `CACHE_BENCH_REFETCH_LOG=<file>` set, the disk cache appends one JSON line per block it fetches a second time in the process (file, block, the earlier and the current request range, `gap_bytes`: bytes fetched in between). Only fills through the block path are logged (not reads served without admission).
+`a14 run` reports, per open, the node cache's counters since that open
+(`NodeCacheStats`): `cache_accesses` and `cache_hits` (blocks),
+`cache_fetched_bytes`, `cache_dropped_fills`, `disk_resident_bytes` and
+`disk_entries`, beside the remote's `gets`, `get_bytes` and `heads`. `a14
+fill` reads the cell again until a pass fetches nothing (at most 4 passes),
+since the cache drops block writes when its write queue is full.
 
 GETs are also counted by the file region they touch, from the footers read
 off the clock: `remote_gets_footer` (the range overlaps the bytes after the
 last segment), `remote_gets_stats` (it overlaps a zone-map segment: a
 segment under a layout child named `zones`), `remote_gets_data` (neither),
 with `remote_bytes_footer` and `remote_bytes_stats`. With a heavy-tail
-profile or a tail policy: `remote_slow_draws` (first attempts drawn from the
-slow range), `remote_extra_attempts` (retries and hedges) and
-`remote_second_wins`.
-
-A request is served from the bytes its fill downloaded (and from resident
-entries for the rest), never by reading back entries the fill just wrote:
-under a budget smaller than one large read, W-TinyLFU can reject or evict
-those entries before the read-back, which made earlier builds fetch the same
-bytes twice (a full scan at 512 MiB fetched 3.1–3.5 GiB of a 1.79 GB table).
+profile: `remote_slow_draws` (GETs drawn from the slow range).
 
 ## Adding an arm
 
@@ -324,9 +313,7 @@ bytes twice (a full scan at 512 MiB fetched 3.1–3.5 GiB of a 1.79 GB table).
    are counted for you. `ArmStats::info` adds arm-specific counters to the
    result line as `arm_info`.
 3. Register it in `ARMS` in `src/arms/mod.rs`.
-4. Checks it must pass: `cache-bench selftest` (ALL PASS) if it reuses the
-   disk cache, or equivalent rules of its own (mutable head never cached,
-   bytes equal across block boundaries, restart, truncated entry, unwritable
-   directory, store in the key); and identical digests with `mem` and
-   `local` in a suite that runs all three on the same workloads and seeds
-   (`report` shows "0 differ").
+4. Checks it must pass: a disk-cache arm wraps the shipped
+   `object_store_cache::NodeCache` (its correctness is tested in that crate);
+   and identical digests with `mem` and `local` in a suite that runs all
+   three on the same workloads and seeds (`report` shows "0 differ").

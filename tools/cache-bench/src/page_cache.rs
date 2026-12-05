@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Reads that bypass the OS page cache, for a disk cache larger than RAM
-//! (arm parameter `page_cache=off`). macOS only.
+//! Reads that bypass the OS page cache, for a working set larger than RAM
+//! (the `local` arm's `page_cache=off`; the `a14 disk-nopc` arm uses only
+//! [`evict_tree`]). macOS only.
 //!
 //! `F_NOCACHE` on a file descriptor stops reads and writes through it from
 //! adding pages to the unified buffer cache, but a read of a page that is
@@ -29,9 +30,7 @@ limitations under the License.
 //! of pages is still cached (measured with `mincore`: an unaligned read of
 //! 1,048,575 bytes left pages resident, one of 1,032,192 bytes or an aligned
 //! 1 MiB read did not). So bypassed reads are split at 1 MiB-aligned file
-//! offsets ([`read_exact_at`]). Spotlight reads new files on an indexed
-//! volume, so a bypassed disk cache must live under a `.noindex` directory
-//! ([`ensure_not_indexed`]).
+//! offsets ([`read_exact_at`]).
 
 use std::fmt;
 use std::io;
@@ -49,14 +48,6 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
-
-/// Whether a cache's entries go through the OS page cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageCache {
-    Use,
-    /// `F_NOCACHE` descriptors, resident entries evicted at open.
-    Bypass,
-}
 
 /// Fails on a platform where the bypass is not implemented.
 pub fn ensure_supported() -> io::Result<()> {
@@ -106,35 +97,6 @@ pub fn read_exact_at(f: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Resu
         done += n;
     }
     Ok(())
-}
-
-/// Opens `path` with page caching off and reads `range` with [`read_exact_at`].
-pub fn read_range(path: &FsPath, range: Range<u64>) -> io::Result<Bytes> {
-    let f = std::fs::File::open(path)?;
-    bypass_fd(f.as_raw_fd())?;
-    read_range_from(&f, range)
-}
-
-/// Fails unless some component of `dir` ends in `.noindex`. Spotlight reads
-/// new files on an indexed volume, which puts a fresh cache entry's pages in
-/// the page cache whatever the cache does (measured: 0.5–1.5 % of entry bytes
-/// resident after a run in an indexed directory, none in a `.noindex` one).
-pub fn ensure_not_indexed(dir: &FsPath) -> io::Result<()> {
-    let ok = dir
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().ends_with(".noindex"));
-    if ok {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "page_cache=off needs a cache directory Spotlight does not index (a path component ending in \
-                 .noindex); {} is not",
-                dir.display()
-            ),
-        ))
-    }
 }
 
 fn read_range_from(f: &std::fs::File, range: Range<u64>) -> io::Result<Bytes> {

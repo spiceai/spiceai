@@ -19,22 +19,24 @@ limitations under the License.
 //! derives, read with the design's cold-open request pattern (head; then the
 //! checkpoint root and the tail batches in parallel; then pages; then deletion
 //! vectors), 16 requests in flight, from the modeled store or from a filled
-//! disk cache of 1 MiB blocks.
+//! `object_store_cache::NodeCache` (the shipped node disk cache, default
+//! tuning: 1 MiB blocks).
 //!
 //! - `gen --dir D`: writes every cell's objects under `D/bucket/<cell>/` as
 //!   sparse files (a 4 KiB header naming the object, the rest a hole), so a
 //!   read costs the model's time, not the device's.
-//! - `fill --dir D --cell C --cache-dir X`: reads every object of the cell once
-//!   through a disk cache in `X` (off the clock; for `pk-paged`, a warm-up of
-//!   Zipf lookups under the cell's budget).
+//! - `fill --dir D --cell C --cache-dir X`: reads every object of the cell
+//!   through a node cache in `X` until a pass fetches nothing (off the clock;
+//!   for `pk-paged`, one warm-up of Zipf lookups under the cell's budget).
 //! - `run --dir D --cell C --arm A --opens N --seed S --out F`: N opens, one
 //!   JSON line each. Arms: `modeled` (no cache), `disk` (the filled cache,
-//!   reopened per open; page cache on), `disk-nopc` (page cache bypassed:
-//!   entries read from the device).
+//!   reopened per open; page cache on), `disk-nopc` (the cache's files evicted
+//!   from the page cache before each open, so each open's first read of an
+//!   entry comes from the device).
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -42,20 +44,22 @@ use clap::{Args, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectStore, ObjectStoreExt};
+use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig};
 use serde_json::json;
 
-use crate::disk_cache::{Admission, CachedStore, DiskCache, DiskCacheOptions};
 use crate::modeled::{ModeledStore, Profile};
-use crate::page_cache::PageCache;
 use crate::workload::{bytes_digest, pct};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 /// Requests in flight (the design says "bounded concurrency"; A14 Step 1 assumes 16).
 const IN_FLIGHT: usize = 16;
+/// The namespace the node cache keys the bucket's blocks under.
 const STORE_ID: &str = "s3://a14";
 const HEADER: u64 = 4096;
+/// Fill passes at most; a pass refetches the blocks whose writes were dropped.
+const FILL_PASSES: u32 = 4;
 
 #[derive(Args, Debug)]
 pub struct A14Args {
@@ -72,7 +76,7 @@ enum A14Cmd {
         #[arg(long)]
         cell: Option<String>,
     },
-    /// Fill a disk cache with one cell's objects (off the clock).
+    /// Fill a node cache with one cell's objects (off the clock).
     Fill {
         #[arg(long)]
         dir: PathBuf,
@@ -385,16 +389,6 @@ fn generate(dir: &std::path::Path, only: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn disk_opts(budget: u64, reuse: bool, page_cache: PageCache) -> DiskCacheOptions {
-    DiskCacheOptions {
-        block: MIB,
-        budget_bytes: budget,
-        reuse,
-        admission: Admission::All,
-        page_cache,
-    }
-}
-
 fn budget_of(c: &Cell) -> u64 {
     match &c.pattern {
         Pattern::Paged { budget, .. } => *budget,
@@ -606,61 +600,100 @@ fn bucket_store(dir: &std::path::Path) -> Result<Arc<dyn ObjectStore>> {
     )?))
 }
 
-/// Object metadata a reader knows from the references (no HEAD request).
-fn remember_sizes(disk: &DiskCache, objs: &[(Path, u64)]) {
-    for (p, size) in objs {
-        disk.remember_meta(ObjectMeta {
-            location: p.clone(),
-            last_modified: chrono::DateTime::<chrono::Utc>::MIN_UTC,
-            size: *size,
-            e_tag: None,
-            version: None,
-        });
+/// Every object but the head, which is replaced in place (a reader never
+/// caches a mutable object).
+fn cacheable() -> Cacheable {
+    Arc::new(|p: &Path| p.filename() != Some("head"))
+}
+
+/// Opens the node cache in `dir` with its default tuning, retrying while the
+/// previous open's cache is still releasing the directory lock.
+async fn open_cache(dir: &std::path::Path, budget: u64) -> Result<Arc<NodeCache>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match NodeCache::open(NodeCacheConfig::new(dir, budget)).await {
+            Err(object_store_cache::Error::Locked { .. }) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            r => {
+                return r.with_context(|| format!("opening the node cache in {}", dir.display()));
+            }
+        }
     }
 }
 
-async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) -> Result<()> {
-    let raw = bucket_store(dir)?;
-    let disk = DiskCache::open(
-        Arc::clone(&raw),
-        STORE_ID,
-        cache_dir,
-        &disk_opts(budget_of(c), false, PageCache::Use),
-    )
-    .await?;
-    let objs = objects(c);
-    remember_sizes(&disk, &objs);
-    let store: Arc<dyn ObjectStore> = Arc::new(CachedStore(Arc::clone(&disk)));
-    let t = Instant::now();
+/// Object sizes a reader knows from the references, so a read needs no HEAD.
+fn remember_sizes(cache: &NodeCache, objs: &[(Path, u64)]) {
+    for (p, size) in objs {
+        cache.note_size(STORE_ID, p, *size);
+    }
+}
+
+/// One fill pass over every object of a non-paged cell.
+async fn fill_pass(
+    c: &Cell,
+    store: &Arc<dyn ObjectStore>,
+    objs: &[(Path, u64)],
+) -> Result<Outcome> {
     let mut out = Outcome::default();
     match &c.pattern {
-        Pattern::Paged { pages, warmup, .. } => {
-            paged_once(c, &store, pages, *warmup, seed).await?;
-        }
         Pattern::Footers(f) => {
             // The blocks a block cache holds for the footer and zone maps.
-            let tails: Vec<(Path, u64)> = objs.clone();
             let z = f.footer + f.zones;
-            futures::stream::iter(tails.into_iter().map(|(p, size)| {
-                let store = Arc::clone(&store);
+            futures::stream::iter(objs.iter().cloned().map(|(p, size)| {
+                let store = Arc::clone(store);
                 async move { store.get_range(&p, size - z..size).await }
             }))
             .buffer_unordered(IN_FLIGHT)
             .try_collect::<Vec<_>>()
             .await?;
         }
-        Pattern::Open { .. } => read_all(&store, objs, &mut out).await?,
+        Pattern::Open { .. } | Pattern::Paged { .. } => {
+            read_all(store, objs.to_vec(), &mut out).await?;
+        }
     }
+    Ok(out)
+}
+
+async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) -> Result<()> {
+    let raw = bucket_store(dir)?;
+    let cache = open_cache(&cache_dir, budget_of(c)).await?;
+    let objs = objects(c);
+    remember_sizes(&cache, &objs);
+    let store = cache.wrap(STORE_ID, raw, cacheable());
+    let t = Instant::now();
+    let mut out = Outcome::default();
+    let mut passes = 0;
+    if let Pattern::Paged { pages, warmup, .. } = &c.pattern {
+        paged_once(c, &store, pages, *warmup, seed).await?;
+        cache.wait_idle().await;
+        passes = 1;
+    } else {
+        // Writes the cache's queue drops are refetched by the next pass.
+        while passes < FILL_PASSES {
+            let before = cache.stats().fetched_bytes_query;
+            out = fill_pass(c, &store, &objs).await?;
+            cache.wait_idle().await;
+            passes += 1;
+            if cache.stats().fetched_bytes_query == before {
+                break;
+            }
+        }
+    }
+    let stats = cache.stats();
     println!(
-        "filled {}: {:.1} s, resident {} B in {} entries, fetched {} B",
+        "filled {}: {:.1} s in {passes} passes, resident {} B in {} entries, fetched {} B, dropped fills {}",
         c.name,
         t.elapsed().as_secs_f64(),
-        disk.resident_bytes().await,
-        disk.entries().await,
-        disk.stats
-            .fetched_bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
+        stats.resident_bytes,
+        stats.entries,
+        stats.fetched_bytes_query,
+        stats.dropped_fills
     );
+    cache
+        .close()
+        .await
+        .context("closing the node cache after the fill")?;
     println!(
         "filled {}: {} B read, digest {:016x}",
         c.name, out.bytes, out.digest
@@ -695,45 +728,35 @@ async fn run(
             open_seed,
         ));
         let modeled: Arc<dyn ObjectStore> = Arc::clone(&remote) as Arc<dyn ObjectStore>;
-        let (store, open_secs, disk): (Arc<dyn ObjectStore>, Option<f64>, Option<Arc<DiskCache>>) =
+        let (store, open_secs, cache): (Arc<dyn ObjectStore>, Option<f64>, Option<Arc<NodeCache>>) =
             match arm {
                 "modeled" => (Arc::clone(&modeled), None, None),
                 "disk" | "disk-nopc" => {
                     let dirc = cache_dir
                         .clone()
                         .context("--cache-dir is needed for a cache arm")?;
-                    let pc = if arm == "disk-nopc" {
-                        PageCache::Bypass
-                    } else {
-                        PageCache::Use
-                    };
-                    if pc == PageCache::Bypass {
+                    if arm == "disk-nopc" {
                         crate::page_cache::ensure_supported()?;
+                        let d = dirc.clone();
+                        tokio::task::spawn_blocking(move || crate::page_cache::evict_tree(&d))
+                            .await?
+                            .with_context(|| {
+                                format!("evicting {} from the page cache", dirc.display())
+                            })?;
                     }
                     let t = Instant::now();
-                    let disk = DiskCache::open(
-                        Arc::clone(&modeled),
-                        STORE_ID,
-                        dirc,
-                        &disk_opts(budget_of(c), true, pc),
-                    )
-                    .await?;
+                    let cache = open_cache(&dirc, budget_of(c)).await?;
                     let secs = t.elapsed().as_secs_f64();
-                    remember_sizes(&disk, &objs);
+                    remember_sizes(&cache, &objs);
                     (
-                        Arc::new(CachedStore(Arc::clone(&disk))) as Arc<dyn ObjectStore>,
+                        cache.wrap(STORE_ID, Arc::clone(&modeled), cacheable()),
                         Some(secs),
-                        Some(disk),
+                        Some(cache),
                     )
                 }
                 other => bail!("unknown arm '{other}'; expected modeled, disk, disk-nopc"),
             };
         let before = remote.stats.snapshot();
-        let fetched_before = disk.as_ref().map_or(0, |d| {
-            d.stats
-                .fetched_bytes
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
         let o = match &c.pattern {
             Pattern::Open { phases, dvs } => open_once(c, &store, phases, dvs.as_ref()).await?,
             Pattern::Paged { pages, lookups, .. } => {
@@ -742,17 +765,19 @@ async fn run(
             Pattern::Footers(f) => footers_once(c, f, &store).await?,
         };
         let after = remote.stats.snapshot();
-        let (resident, entries, fetched) = match &disk {
-            Some(d) => (
-                Some(d.resident_bytes().await),
-                Some(d.entries().await),
-                d.stats
-                    .fetched_bytes
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    - fetched_before,
-            ),
-            None => (None, None, 0),
+        // Counters since this open's cache was opened; fills settle off the clock.
+        let stats = match &cache {
+            Some(cache) => {
+                cache.wait_idle().await;
+                Some(cache.stats())
+            }
+            None => None,
         };
+        let (resident, entries) = (
+            stats.map(|s| s.resident_bytes),
+            stats.map(|s| s.entries),
+        );
+        let fetched = stats.map_or(0, |s| s.fetched_bytes_query);
         let mut lat = o.lat_ms.clone();
         lat.sort_by(f64::total_cmp);
         let line = json!({
@@ -763,9 +788,15 @@ async fn run(
             "bytes_read": o.bytes, "digest": format!("{:016x}", o.digest),
             "requests": lat.len(), "req_p50_ms": pct(&lat, 0.5), "req_p99_ms": pct(&lat, 0.99), "req_max_ms": lat.last(),
             "cache_fetched_bytes": fetched, "disk_resident_bytes": resident, "disk_entries": entries,
+            "cache_accesses": stats.map(|s| s.accesses), "cache_hits": stats.map(|s| s.hits),
+            "cache_dropped_fills": stats.map(|s| s.dropped_fills),
         });
         println!("{line}");
         std::io::Write::write_all(&mut out_file, format!("{line}\n").as_bytes())?;
+        drop(store);
+        if let Some(cache) = cache {
+            cache.close().await.context("closing the node cache")?;
+        }
     }
     Ok(())
 }

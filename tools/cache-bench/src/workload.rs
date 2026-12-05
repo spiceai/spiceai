@@ -20,8 +20,6 @@ use anyhow::{Result, bail};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
-use crate::disk_cache::fnv;
-
 pub const WORKLOADS: &str =
     "point-uniform | point-hot | partkey | q6 | q1 | scan-all | maint-read | idle";
 
@@ -141,6 +139,16 @@ pub fn bytes_digest(b: &[u8]) -> u64 {
     }
     for x in rest {
         h = h.rotate_left(5) ^ u64::from(*x);
+    }
+    h
+}
+
+/// 64-bit FNV-1a of a string.
+pub fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
