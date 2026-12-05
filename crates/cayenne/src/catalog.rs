@@ -494,25 +494,43 @@ impl DataWriteGate {
     /// reloads or the lease renews.
     #[must_use]
     pub fn refusal(&self, dataset: &str) -> String {
-        self.refusal_with(dataset, runtime_status::write_refused_off_writer_message)
+        self.refusal_with(
+            dataset,
+            runtime_status::write_refused_off_writer_message,
+            crate::metastore::object_native::not_writer_message,
+        )
     }
 
     /// The error for a write this gate stopped while it ran, to `dataset`: a
-    /// sequence reservation or a data upload refused after planning. Unlike
-    /// [`Self::refusal`] it does not say that nothing changed, because a write
+    /// check after planning, such as a sequence reservation, a data upload, or
+    /// an UPDATE's reread under the table's write lock. Unlike
+    /// [`Self::refusal`] it neither says that nothing changed nor asks for a
+    /// retry, because the write may already have changed something: a write
     /// that commits in parts (a segmented streaming insert) may have committed
-    /// some of them.
+    /// some of them, and a dual-write changes its source first.
     #[must_use]
     pub fn refusal_during_write(&self, dataset: &str) -> String {
-        self.refusal_with(dataset, runtime_status::write_stopped_off_writer_message)
+        self.refusal_with(
+            dataset,
+            runtime_status::write_stopped_off_writer_message,
+            runtime_status::write_stopped_unconfirmed_writer_message,
+        )
     }
 
-    fn refusal_with(&self, dataset: &str, off_writer: fn(&str, Option<&str>) -> String) -> String {
+    /// `off_writer` words the refusal while another instance writes `dataset`
+    /// (named when known), and `unconfirmed` while this instance is still
+    /// named its writer but may not write now.
+    fn refusal_with(
+        &self,
+        dataset: &str,
+        off_writer: fn(&str, Option<&str>) -> String,
+        unconfirmed: fn(&str) -> String,
+    ) -> String {
         use std::sync::atomic::Ordering;
         let another_writes = !self.state.allowed.load(Ordering::Acquire)
             && !self.state.suspended.load(Ordering::Acquire);
         if !another_writes {
-            return crate::metastore::object_native::not_writer_message(dataset);
+            return unconfirmed(dataset);
         }
         // A log with no lease that refuses writes is a replica.
         let Some(names) = self.state.names.get() else {
@@ -522,9 +540,7 @@ impl DataWriteGate {
         match writer {
             // This instance took the dataset over and opens its writes once
             // every log of its write unit is ready.
-            Some(writer) if writer == names.own => {
-                crate::metastore::object_native::not_writer_message(dataset)
-            }
+            Some(writer) if writer == names.own => unconfirmed(dataset),
             writer => off_writer(dataset, writer.as_deref()),
         }
     }

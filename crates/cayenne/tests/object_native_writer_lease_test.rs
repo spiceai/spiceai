@@ -666,14 +666,19 @@ fn rows(first: i64, last: i64) -> arrow::record_batch::RecordBatch {
     .expect("batch")
 }
 
-/// A streaming insert publishes its rows in segments. When another instance
-/// takes the dataset over after one segment is published, the next segment is
-/// refused, and the refusal does not claim that nothing changed: the published
-/// segment stays, and the writer serves it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_changed() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let a = Instance::start(&objects, "a", LEASE).await;
+/// A streaming insert on A, publishing in segments, whose first segment
+/// (rows 101..=110, after the stored 1..=100) is published while the stream
+/// stays open: the instance, the table's location, the sender of further
+/// batches, and the running insert.
+async fn a_stream_with_one_published_segment(
+    objects: &Arc<dyn ObjectStore>,
+) -> (
+    Instance,
+    String,
+    tokio::sync::mpsc::Sender<arrow::record_batch::RecordBatch>,
+    tokio::task::JoinHandle<datafusion::error::Result<Vec<arrow::record_batch::RecordBatch>>>,
+) {
+    let a = Instance::start(objects, "a", LEASE).await;
     let a_table = Arc::new(
         a.builder(&a.data_url)
             .create(CreateTableOptions {
@@ -702,8 +707,6 @@ async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_ch
     let data_url = a.data_url.clone();
     // A stored row, so the stream below publishes in segments.
     a.insert(1, 100).await.expect("A writes");
-    let b = Instance::start(&objects, "b", LEASE).await;
-    b.open_table(&data_url).await;
 
     let (send, batches) = tokio::sync::mpsc::channel(1);
     let feed = Arc::new(Feed {
@@ -734,16 +737,29 @@ async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_ch
     let streaming =
         tokio::spawn(async move { datafusion::physical_plan::collect(insert, task_ctx).await });
 
-    // The first segment is published while the stream stays open.
     send.send(rows(101, 110)).await.expect("send");
     let deadline = Instant::now() + Duration::from_secs(15);
-    while b.count_and_sum().await != expected(1..=110) {
+    while a.count_and_sum().await != expected(1..=110) {
         assert!(
             Instant::now() < deadline,
             "the first segment was never published"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    (a, data_url, send, streaming)
+}
+
+/// A streaming insert publishes its rows in segments. When another instance
+/// takes the dataset over after one segment is published, the next segment is
+/// refused, and the refusal does not claim that nothing changed: the published
+/// segment stays, and the writer serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_changed() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (a, data_url, send, streaming) = a_stream_with_one_published_segment(&objects).await;
+    let b = Instance::start(&objects, "b", LEASE).await;
+    b.open_table(&data_url).await;
+    assert_eq!(b.count_and_sum().await, expected(1..=110));
 
     // B takes the dataset over while A's lease requests fail, and A then
     // learns that B writes it.
@@ -782,6 +798,108 @@ async fn a_streaming_insert_taken_over_after_a_segment_does_not_claim_nothing_ch
         b.count_and_sum().await,
         expected((1..=110).chain(201..=300)),
         "the published segment stays, and nothing of the refused one"
+    );
+}
+
+/// A streaming insert whose writer cannot renew its lease after one segment is
+/// published stops at the lease's deadline, while no other instance is named
+/// the writer. The refusal says the published segment stays and does not ask
+/// for the write to be retried, which would store that segment twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streaming_insert_stopped_at_its_lease_deadline_does_not_ask_for_a_retry() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (a, _data_url, send, streaming) = a_stream_with_one_published_segment(&objects).await;
+
+    let is_lease = |path: &Path| path.as_ref().contains("/leases/");
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests.fail_while(op, is_lease);
+    }
+    tokio::time::sleep(LEASE * 2).await;
+    assert_eq!(
+        a.named_writer().as_deref(),
+        Some("a"),
+        "no other writer is named"
+    );
+
+    send.send(rows(111, 120)).await.expect("send");
+    drop(send);
+    let refused = streaming
+        .await
+        .expect("join")
+        .expect_err("past its lease's deadline, A writes no segment")
+        .to_string();
+    a.requests.clear_rules();
+    assert!(
+        !refused.contains("Retry the change") && !refused.contains("nothing was changed"),
+        "the refusal asks for a retry or claims nothing changed, but a segment was published: {refused}"
+    );
+    assert!(
+        refused.contains(&runtime_status::write_stopped_unconfirmed_writer_message(
+            TABLE
+        )),
+        "{refused}"
+    );
+    assert_eq!(
+        a.count_and_sum().await,
+        expected(1..=110),
+        "the published segment stays, and nothing of the refused one"
+    );
+}
+
+/// An UPDATE planned while A writes the dataset and run after B takes it over
+/// is refused by its reread of the rows under the table's write lock. That
+/// refusal comes while the write runs, after a dual-write has changed its
+/// source, so it does not claim nothing changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_run_after_a_takeover_does_not_claim_nothing_changed() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let data_url = a.create().await;
+    a.insert(1, 100).await.expect("A writes");
+    let b = Instance::start(&objects, "b", LEASE).await;
+    b.open_table(&data_url).await;
+
+    let table = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let update = table
+        .update(
+            &a.ctx.state(),
+            vec![("v".to_string(), datafusion::prelude::lit(0_i64))],
+            vec![datafusion::prelude::col("id").eq(datafusion::prelude::lit(1_i64))],
+        )
+        .await
+        .expect("A plans the update while it writes the dataset");
+
+    let is_lease = |path: &Path| path.as_ref().contains("/leases/");
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests.fail_while(op, is_lease);
+    }
+    b.insert_once_writer(&data_url, 201, 300).await;
+    a.requests.clear_rules();
+    let deadline = Instant::now() + LEASE * 10;
+    while a.named_writer().as_deref() != Some("b") {
+        assert!(Instant::now() < deadline, "A never learned that B writes");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let refused = datafusion::physical_plan::collect(update, a.ctx.task_ctx())
+        .await
+        .expect_err("A updates nothing once B writes the dataset")
+        .to_string();
+    assert!(
+        !refused.contains("nothing was changed"),
+        "a refusal while the write runs claims nothing changed: {refused}"
+    );
+    assert!(
+        refused.contains(&runtime_status::write_stopped_off_writer_message(
+            TABLE,
+            Some("b")
+        )),
+        "{refused}"
+    );
+    assert_eq!(
+        b.count_and_sum().await,
+        expected((1..=100).chain(201..=300)),
+        "the refused update changed nothing in the acceleration"
     );
 }
 

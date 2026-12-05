@@ -193,6 +193,19 @@ pub fn write_stopped_off_writer_message(dataset: &str, writer: Option<&str>) -> 
     )
 }
 
+/// The refusal of a write that this instance stopped while it ran, because it
+/// can no longer confirm that it writes `dataset`'s shared acceleration, while
+/// no other instance is named its writer yet: it is handing the dataset over,
+/// or could not renew its claim in time. Like
+/// [`write_stopped_off_writer_message`], it does not ask for a retry, which
+/// would repeat the parts already committed.
+#[must_use]
+pub fn write_stopped_unconfirmed_writer_message(dataset: &str) -> String {
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): this instance stopped the write because it can no longer confirm that it writes the dataset: it is handing the dataset to another Spice instance, or it could not reach the dataset's state location in time. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset before you send the write again; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 /// What [`RuntimeStatus`] records for a dataset whose acceleration is built.
 #[derive(Clone, Debug)]
 enum WriterEntry {
@@ -1220,6 +1233,14 @@ mod tests {
         assert_eq!(
             write_stopped_off_writer_message("aa1", None),
             "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on the instance that writes it before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn write_stopped_unconfirmed_writer_message_does_not_ask_for_a_retry() {
+        assert_eq!(
+            write_stopped_unconfirmed_writer_message("aa1"),
+            "Failed to write dataset 'aa1' (cayenne): this instance stopped the write because it can no longer confirm that it writes the dataset: it is handing the dataset to another Spice instance, or it could not reach the dataset's state location in time. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset before you send the write again; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

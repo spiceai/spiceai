@@ -40943,10 +40943,13 @@ impl CayenneTableProvider {
         let reload_guard = if confirm_head {
             // A write that holds this table's `write_lock` and reads the table
             // (an UPDATE rereads its rows under the lock) may not write it now:
-            // refuse the write rather than wait for the lock it holds.
+            // refuse the write rather than wait for the lock it holds. The
+            // write is already running, and a dual-write has changed its
+            // source by now, so the refusal does not say nothing changed.
             if super::write_lock_held::holds(&self.write_lock) {
                 return Err(DataFusionError::Execution(
-                    self.table_writes.refusal(&self.table_metadata.table_name),
+                    self.table_writes
+                        .refusal_during_write(&self.table_metadata.table_name),
                 ));
             }
             let guard = self.write_lock.lock().await;

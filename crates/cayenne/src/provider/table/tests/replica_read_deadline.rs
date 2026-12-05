@@ -606,8 +606,9 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
 /// An UPDATE holds its table's `write_lock` while it rereads the rows it
 /// changes. On a table that serves another instance's commits, that read
 /// confirms the head, which takes the same lock: it refuses the write instead
-/// of waiting for the lock its own statement holds. A read under another
-/// table's lock still confirms the head and answers.
+/// of waiting for the lock its own statement holds, with the refusal of a
+/// write already running. A read under another table's lock still confirms
+/// the head and answers.
 #[tokio::test]
 async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
     let (_writer, replica, table) = writer_and_replica().await;
@@ -620,7 +621,7 @@ async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
     .await
     .expect("the read returns rather than wait for the lock its task holds")
     .expect_err("the read under the table's own write lock is refused");
-    let expected = runtime_status::write_refused_off_writer_message(TABLE, None);
+    let expected = runtime_status::write_stopped_off_writer_message(TABLE, None);
     assert!(
         refused.to_string().contains(&expected),
         "expected '{expected}', got: {refused}"
