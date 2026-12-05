@@ -20,7 +20,8 @@ limitations under the License.
 //! checkpoint root and the tail batches in parallel; then pages; then deletion
 //! vectors), 16 requests in flight, from the modeled store or from a filled
 //! `object_store_cache::NodeCache` (the shipped node disk cache, default
-//! tuning: 1 MiB blocks).
+//! tuning: 1 MiB blocks, caching what `spiced` caches: data files and
+//! deletion vectors, not metastore objects).
 //!
 //! - `gen --dir D`: writes every cell's objects under `D/bucket/<cell>/` as
 //!   sparse files (a 4 KiB header naming the object, the rest a hole), so a
@@ -313,8 +314,22 @@ fn cell(name: &str) -> Result<Cell> {
         .with_context(|| format!("unknown cell '{name}'; see `cache-bench a14 cells`"))
 }
 
+/// Object `i` of a group, named where Cayenne keeps it: footer-region files
+/// as data files and deletion vectors under a dataset's data path, every
+/// metastore object under the catalog. The shipped cache admits only the
+/// first two, so the disk arms cache what `spiced` caches.
 fn obj(cell: &str, prefix: &str, i: u64) -> Path {
-    Path::from(format!("{cell}/{prefix}/{i:06}"))
+    let datasets = datasets(cell);
+    match prefix {
+        "file" => Path::from(format!("{datasets}/t/data/0/{i:06}.vortex")),
+        "dv" => Path::from(format!("{datasets}/t/data/s1/deletions/{i:06}.arrow")),
+        _ => Path::from(format!("{cell}/cayenne/v1/catalog/{prefix}/{i:06}")),
+    }
+}
+
+/// Where a cell's datasets are, as `runtime.state.location` keeps them.
+fn datasets(cell: &str) -> String {
+    format!("{cell}/cayenne/v1/datasets")
 }
 
 fn head(cell: &str) -> Path {
@@ -583,10 +598,15 @@ fn bucket_store(dir: &std::path::Path) -> Result<Arc<dyn ObjectStore>> {
     )?))
 }
 
-/// Every object but the head, which is replaced in place (a reader never
-/// caches a mutable object).
-fn cacheable() -> Cacheable {
-    Arc::new(|p: &Path| p.filename() != Some("head"))
+/// The paths `spiced` caches for a location holding `cell`'s datasets: the
+/// shipped rule, data files and deletion vectors only.
+fn cacheable(cache: &Arc<NodeCache>, cell: &str) -> Cacheable {
+    cayenne::disk_cache::DiskCacheBinding::new(
+        Arc::clone(cache),
+        STORE_ID,
+        Path::from(datasets(cell)),
+    )
+    .cacheable()
 }
 
 /// Opens the node cache in `dir` with its default tuning, retrying while the
@@ -643,7 +663,7 @@ async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) ->
     let cache = open_cache(&cache_dir, budget_of(c)).await?;
     let objs = objects(c);
     remember_sizes(&cache, &objs);
-    let store = cache.wrap(STORE_ID, raw, cacheable());
+    let store = cache.wrap(STORE_ID, raw, cacheable(&cache, c.name));
     let t = Instant::now();
     let mut out = Outcome::default();
     let mut passes = 0;
@@ -732,7 +752,7 @@ async fn run(
                     let secs = t.elapsed().as_secs_f64();
                     remember_sizes(&cache, &objs);
                     (
-                        cache.wrap(STORE_ID, Arc::clone(&modeled), cacheable()),
+                        cache.wrap(STORE_ID, Arc::clone(&modeled), cacheable(&cache, c.name)),
                         Some(secs),
                         Some(cache),
                     )
@@ -832,5 +852,44 @@ pub async fn main(args: A14Args) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The disk arms cache exactly what `spiced` caches: every cell's data
+    /// files and deletion vectors, never a metastore object or the head.
+    #[tokio::test]
+    async fn disk_arms_cache_what_ships() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig::new(dir.path(), 64 * MIB))
+            .await
+            .expect("open the cache");
+        let (mut cached, mut passed) = (0, 0);
+        for c in cells() {
+            let cacheable = cacheable(&cache, c.name);
+            assert!(!cacheable(&head(c.name)), "{}: the head", c.name);
+            // Of the model's objects, only the footer-region files (data
+            // files) and the deletion vectors are what `spiced` caches.
+            let shipped = match &c.pattern {
+                Pattern::Open { phases, dvs } => phases
+                    .iter()
+                    .flatten()
+                    .chain(dvs)
+                    .filter(|g| g.prefix == "dv")
+                    .map(|g| g.count)
+                    .sum(),
+                Pattern::Paged { .. } => 0,
+                Pattern::Footers(f) => f.count,
+            };
+            let objs = objects(&c);
+            let got = objs.iter().filter(|(p, _)| cacheable(p)).count() as u64;
+            assert_eq!(got, shipped, "{}: objects cached", c.name);
+            cached += got;
+            passed += objs.len() as u64 - got;
+        }
+        assert!(cached > 0 && passed > 0, "{cached} cached, {passed} passed");
     }
 }

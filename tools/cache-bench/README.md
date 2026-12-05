@@ -13,7 +13,9 @@ The `run` arms are `mem` and `local`. The `a14` command's `disk` and
 `disk-nopc` arms measure the shipped node disk cache: they wrap the store
 with `object_store_cache::NodeCache` through its public API (`open`, `wrap`,
 `note_size`), as Cayenne does, with the cache's default tuning (1 MiB
-blocks).
+blocks) and the rule `spiced` uses for what it caches (data files and
+deletion vectors; metastore objects pass through). Objects written by an
+earlier `a14 gen` have other names: generate them again.
 
 There is no `selftest` command and no model disk cache: the cache's
 correctness rules are tested in `crates/object-store-cache`. Not ported: a

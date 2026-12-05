@@ -15,6 +15,7 @@ workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+cayenne = { path = "../../crates/cayenne" }
 chrono = { workspace = true }
 clap = { workspace = true }
 datafusion = { workspace = true }
@@ -33,6 +34,9 @@ toml = "1"
 url = { workspace = true }
 vortex = { workspace = true, features = ["object_store", "tokio", "files"] }
 vortex-datafusion = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [build-dependencies]
 sha2 = { workspace = true }
