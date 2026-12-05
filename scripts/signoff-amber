@@ -677,12 +677,14 @@ def unit_graph(pdir):
     fp = os.path.join(pdir, ".fingerprint")
     own, needs, hashless = {}, collections.defaultdict(set), set()
     named = collections.defaultdict(set)  # unit -> its dependencies' crate names
+    pkg = {}  # unit -> its package's name
     for e in os.listdir(fp):
         m = HASH.match(e)
         d = os.path.join(fp, e)
         if not m or not os.path.isdir(d):
             continue
         hashless.add(m.group(2))
+        pkg[m.group(2)] = m.group(1)
         for f in os.listdir(d):
             p = os.path.join(d, f)
             try:
@@ -701,8 +703,7 @@ def unit_graph(pdir):
     graph = {h: {own[v] for v in vs if v in own} for h, vs in needs.items()}
     # An edge whose value no unit holds (the dependency lost its hash file in a
     # build cut short, or was rebuilt in place since): by crate name instead,
-    # to every unit of that crate. A build script's units all share one name,
-    # but each package's are also seeded by package name.
+    # to every unit of that crate.
     by_crate = collections.defaultdict(set)
     for e in os.listdir(fp):
         m = HASH.match(e)
@@ -710,8 +711,12 @@ def unit_graph(pdir):
             by_crate[m.group(1).replace("-", "_")].add(m.group(2))
     for h, deps in named.items():
         for v, crate in deps:
-            if v not in own and crate != "build_script_build":
-                graph.setdefault(h, set()).update(by_crate[crate] - {h})
+            if v in own:
+                continue
+            # A build script is a dependency of its own package's units: link
+            # to that package's other units, whose fingerprint dirs share its name.
+            peers = by_crate[pkg[h].replace("-", "_")] if crate == "build_script_build" else by_crate[crate]
+            graph.setdefault(h, set()).update(peers - {h})
     return graph, hashless
 
 
@@ -892,6 +897,19 @@ keep_target_within_disk() {
   if [[ -d target ]]; then
     local -a old=()
     [[ ! -f "$state/lock.built" ]] || old+=("$state/lock.built" "$(features_file built)")
+    # Features that cannot be compared (not resolved now, or no record from
+    # the last build): a feature change is then possible only through a
+    # manifest or the Makefile's gate features, so any such change since the
+    # commit target/ holds clears it.
+    if [[ ! -s "$state/features.now" || ! -s "$(features_file built)" ]]; then
+      local base
+      base=$(cat "$state/sha.built" 2>/dev/null || echo "$prev_head")
+      if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+        reason="the features target/ was built with are not known"
+      elif ! git diff --quiet "$base" HEAD -- Makefile ':(glob)**/Cargo.toml' 2>/dev/null; then
+        reason="the features target/ was built with are not known, and a manifest changed"
+      fi
+    fi
     if [[ -f "$state/build-inputs.built" ]] && ! cmp -s "$state/build-inputs.built" "$state/build-inputs.now"; then
       reason="the toolchain, a cargo profile or the cargo config changed"
     fi
@@ -1004,7 +1022,7 @@ run() {
   # cargo fingerprints written since that build began, so whatever it touched
   # rebuilds; what earlier runs built stays warm. building-since marks a build
   # from its start until verify returns.
-  local unfinished=0
+  local unfinished=0 prev_head=""
   if [[ -f "$state/building-since" ]]; then
     local since
     unfinished=1
@@ -1023,6 +1041,9 @@ run() {
     git clone -q --no-tags "$url" "$checkout" || return 1
   fi
   cd "$checkout" || return 1
+  # The commit the last run checked out: target/'s best description when this
+  # box ran an earlier runner, which kept no records.
+  prev_head=$(git rev-parse -q --verify HEAD 2>/dev/null || true)
   # target/ from a runner that kept no record of the lock it built against:
   # the last checkout's is the best there is.
   if [[ -d target && ! -f "$state/lock.built" ]]; then
@@ -1171,13 +1192,14 @@ run() {
     printf 'sha=%s\nverdict=%s\nelapsed=%s\ndescription=%s\nmessage=\n' \
       "$sha" "$verdict" "$elapsed" "$desc" >"$run_dir/verdict"
   fi
-  # A failure with the disk full, or with a tool that said so (the linker
-  # deletes its partial output, so free space may be back by now), is the
-  # box's, not the branch's: no verdict, so nothing is posted on the commit.
+  # A failure with the disk full, or one verify itself put down to the disk
+  # (it watches the build's output for ENOSPC; the linker deletes its partial
+  # output, so free space may be back by now), is the box's, not the
+  # branch's: no verdict, so nothing is posted on the commit.
   local left
   left=$(free_gib)
   if (( rc != 0 )) && { { [[ "$left" =~ ^[0-9]+$ ]] && (( left < 2 )); } \
-      || grep -qE 'No space left on device|errno=28' "$run_dir/log"; }; then
+      || grep -q '^description=.*Runner out of disk' "$run_dir/verdict" 2>/dev/null; }; then
     echo "✗ the box's disk filled during the run, so the checks reached no verdict and nothing will be posted. The next run clears space before it builds"
     printf 'sha=%s\nverdict=incomplete\nelapsed=%s\ndescription=\nmessage=%s\n' \
       "$sha" "$(( SECONDS - start ))" "the sign-off box's disk filled during the run — sign off again" >"$run_dir/verdict"
