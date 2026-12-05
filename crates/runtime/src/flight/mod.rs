@@ -1007,7 +1007,9 @@ pub(crate) fn transaction_error_to_status(error: query::TransactionError) -> Sta
     use query::TransactionError;
     match error {
         TransactionError::Rejected(message) => Status::invalid_argument(message),
-        TransactionError::Plan(e) | TransactionError::Stream(e) => handle_datafusion_error(&e),
+        TransactionError::Plan(e)
+        | TransactionError::Stream(e)
+        | TransactionError::ResultTooLarge(e) => handle_datafusion_error(&e),
         TransactionError::Query(e) => handle_query_error(e),
         TransactionError::Conflict { table } => Status::aborted(format!(
             "transaction write conflict on '{table}': a participant table changed since the transaction started; retry"
@@ -1261,8 +1263,9 @@ pub async fn start(
         create_logs_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
     let otel_service = create_metrics_service(query_engine, Some(Arc::downgrade(&rt)));
 
-    // Get job executor if available (cluster mode)
-    let job_executor = rt.job_executor();
+    // Shared job executor slot (cluster scheduler only). The scheduler fills it after this
+    // server starts, so the middleware resolves it per request instead of copying it here.
+    let job_executor = rt.job_executor_handle();
     let flight_write_rate_limit_enabled = rt.flight_write_rate_limit_enabled();
 
     let mut server = server

@@ -1,0 +1,89 @@
+name: databricks-sql-warehouse
+duration: 60s
+requires-env:
+  - DATABRICKS_HOST
+  - DATABRICKS_SQL_WAREHOUSE_ID
+  - DATABRICKS_OIDC_CLIENT_ID
+  - DATABRICKS_OIDC_AUDIENCE
+  - ACTIONS_ID_TOKEN_REQUEST_URL
+  - ACTIONS_ID_TOKEN_REQUEST_TOKEN
+description: >
+  Databricks datasets (mode: sql_warehouse) over each Unity Catalog table type
+  answer through a SQL warehouse, authenticating by workload identity
+  federation: MANAGED TPC-H tables with the spec's schema and rows, an
+  EXTERNAL table, a FOREIGN table (Lakehouse Federation, which skips the strict
+  permission precheck because Databricks checks access at query time) holding
+  TPC-H `region`, and a MATERIALIZED_VIEW. Needs DATABRICKS_HOST,
+  DATABRICKS_SQL_WAREHOUSE_ID, DATABRICKS_OIDC_CLIENT_ID,
+  DATABRICKS_OIDC_AUDIENCE and a GitHub Actions job with `id-token: write`.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: databricks-sql-warehouse
+  datasets:
+    - from: databricks:spiceai_ci.tpch.lineitem
+      name: lineitem
+      params: &warehouse
+        mode: sql_warehouse
+        databricks_endpoint: ${env:DATABRICKS_HOST}
+        databricks_sql_warehouse_id: ${env:DATABRICKS_SQL_WAREHOUSE_ID}
+        databricks_client_id: ${secrets:DATABRICKS_OIDC_CLIENT_ID}
+        databricks_token_audience: ${secrets:DATABRICKS_OIDC_AUDIENCE}
+        client_timeout: 120s
+    - from: databricks:spiceai_ci.tpch.nation
+      name: nation
+      params: *warehouse
+    - from: databricks:spiceai_ci.integration.external_table
+      name: external_table
+      params: *warehouse
+    - from: databricks:spice_integration_tests_lakebase.tpch.region
+      name: foreign_table
+      params: *warehouse
+    - from: databricks:spiceai_ci.integration.materialized_view_table
+      name: mv_table
+      params: *warehouse
+
+steps:
+  # A stopped warehouse starts on the first statement, which can take minutes.
+  - start: { ready-timeout: 5m }
+  - query: SELECT table_name FROM information_schema.tables WHERE table_name = 'nation'
+    expect: { rows: [[nation]] }
+  # TPC-H 1.5: NATION's four columns, and LINEITEM's sixteen.
+  - query: >
+      SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'nation' ORDER BY ordinal_position
+    expect: { rows: [[n_nationkey], [n_name], [n_regionkey], [n_comment]] }
+  - query: >
+      SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'lineitem'
+    expect: { rows: [['16']] }
+  - query: SELECT count(*) AS n FROM nation
+    expect: { rows: [['25']] }
+  # The first rows dbgen writes at scale factor 1: DuckDB's `dbgen(sf=1)` writes the same
+  # values in every column but `l_comment`, whose text its generator draws differently.
+  - query: >
+      SELECT l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount,
+        l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct,
+        l_shipmode
+      FROM lineitem ORDER BY l_orderkey, l_linenumber LIMIT 10
+    expect:
+      rows:
+        - ['1', '155190', '7706', '1', '17.00', '21168.23', '0.04', '0.02', 'N', 'O', '1996-03-13', '1996-02-12', '1996-03-22', 'DELIVER IN PERSON', 'TRUCK']
+        - ['1', '67310', '7311', '2', '36.00', '45983.16', '0.09', '0.06', 'N', 'O', '1996-04-12', '1996-02-28', '1996-04-20', 'TAKE BACK RETURN', 'MAIL']
+        - ['1', '63700', '3701', '3', '8.00', '13309.60', '0.10', '0.02', 'N', 'O', '1996-01-29', '1996-03-05', '1996-01-31', 'TAKE BACK RETURN', 'REG AIR']
+        - ['1', '2132', '4633', '4', '28.00', '28955.64', '0.09', '0.06', 'N', 'O', '1996-04-21', '1996-03-30', '1996-05-16', 'NONE', 'AIR']
+        - ['1', '24027', '1534', '5', '24.00', '22824.48', '0.10', '0.04', 'N', 'O', '1996-03-30', '1996-03-14', '1996-04-01', 'NONE', 'FOB']
+        - ['1', '15635', '638', '6', '32.00', '49620.16', '0.07', '0.02', 'N', 'O', '1996-01-30', '1996-02-07', '1996-02-03', 'DELIVER IN PERSON', 'MAIL']
+        - ['2', '106170', '1191', '1', '38.00', '44694.46', '0.00', '0.05', 'N', 'O', '1997-01-28', '1997-01-14', '1997-02-02', 'TAKE BACK RETURN', 'RAIL']
+        - ['3', '4297', '1798', '1', '45.00', '54058.05', '0.06', '0.00', 'R', 'F', '1994-02-02', '1994-01-04', '1994-02-23', 'NONE', 'AIR']
+        - ['3', '19036', '6540', '2', '49.00', '46796.47', '0.10', '0.00', 'R', 'F', '1993-11-09', '1993-12-20', '1993-11-24', 'TAKE BACK RETURN', 'RAIL']
+        - ['3', '128449', '3474', '3', '27.00', '39890.88', '0.06', '0.07', 'A', 'F', '1994-01-16', '1993-11-22', '1994-01-23', 'DELIVER IN PERSON', 'SHIP']
+  - query: SELECT r_regionkey, r_name FROM foreign_table
+    expect:
+      rows: [['0', AFRICA], ['1', AMERICA], ['2', ASIA], ['3', EUROPE], ['4', MIDDLE EAST]]
+  # TODO: expect the EXTERNAL table's and the materialized view's counts, from
+  # their definitions in the workspace; until then these record the answer.
+  - query: SELECT count(*) AS n FROM external_table
+    expect: {}
+  - query: SELECT count(*) AS n FROM mv_table
+    expect: {}

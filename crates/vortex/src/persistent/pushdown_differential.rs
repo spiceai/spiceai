@@ -19,18 +19,19 @@ use crate::common_tests::TestSessionContext;
 /// The columns both tables share.
 const COLUMNS: &str = "id INT NOT NULL, a INT, b INT NOT NULL, p DECIMAL(15, 2) NOT NULL, \
                        r DECIMAL(10, 0) NOT NULL, s VARCHAR, f DOUBLE, g DOUBLE, \
-                       w DECIMAL(40, 0)";
+                       w DECIMAL(40, 0), h REAL";
 
 /// Integer extremes, zeros to divide by, a null in each nullable column, an empty
-/// string, both signed zeros, and a `DECIMAL(40, 0)` (a `Decimal256`) past `BIGINT`'s
-/// range.
+/// string, both signed zeros, a `DECIMAL(40, 0)` (a `Decimal256`) past `BIGINT`'s
+/// range, and a `REAL` (`Float32`) holding both signed zeros and a `NaN`.
 const ROWS: &[&str] = &[
-    "0, 2147483647, 0, 1.50, 0, 'xy', -0.0, 0.0, 1000000000000000000000000000000000000000",
-    "1, -2147483648, 0, 0.00, 0, 'abc', 0.0, -0.0, 1",
-    "2, 1, 1, 1.00, 1, NULL, 1.5, 1.5, 2",
-    "3, 2, 2, 2.00, 2, 'q', -0.0, 0.0, NULL",
-    "4, NULL, 0, 0.00, 0, '', NULL, 0.0, 3",
-    "5, 4, 2, 2.00, 2, 'xyz', 0.0, 0.0, -5",
+    "0, 2147483647, 0, 1.50, 0, 'xy', -0.0, 0.0, 1000000000000000000000000000000000000000, -0.0",
+    "1, -2147483648, 0, 0.00, 0, 'abc', 0.0, -0.0, 1, 0.0",
+    "2, 1, 1, 1.00, 1, NULL, 1.5, 1.5, 2, CAST('NaN' AS REAL)",
+    "3, 2, 2, 2.00, 2, 'q', -0.0, 0.0, NULL, 1.5",
+    "4, NULL, 0, 0.00, 0, '', NULL, 0.0, 3, NULL",
+    "5, 4, 2, 2.00, 2, 'xyz', 0.0, 0.0, -5, -0.0",
+    "6, 5, 1, 1.00, 1, 'nan', CAST('NaN' AS DOUBLE), 0.0, 4, CAST('NaN' AS REAL)",
 ];
 
 /// Filters whose conversion into a Vortex predicate has to keep `DataFusion`'s answer.
@@ -69,9 +70,30 @@ const FILTERS: &[&str] = &[
     "CAST(f = g AS INT) = 1",
     // A cast from a `Decimal256` past the target's range is an error, not a row.
     "CAST(w AS BIGINT) > 0",
-    // Signed zeros compare equal.
+    // Signed zeros compare equal, and a `NaN` equals itself (vortex-data/vortex#11401:
+    // a Vortex that compared float bits dropped the `-0.0` rows of `= 0.0`).
     "f = -0.0",
     "f = 0.0",
+    "f <> 0.0",
+    "f <> -0.0",
+    "f = CAST('NaN' AS DOUBLE)",
+    "f <> CAST('NaN' AS DOUBLE)",
+    "f IN (0.0, 1.5)",
+    "f NOT IN (-0.0)",
+    "f IS NOT DISTINCT FROM -0.0",
+    "f IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)",
+    "f IS DISTINCT FROM 0.0",
+    "h = arrow_cast(0.0, 'Float32')",
+    "h = arrow_cast(-0.0, 'Float32')",
+    "h <> arrow_cast(0.0, 'Float32')",
+    "h = 0.0",
+    "h = CAST('NaN' AS REAL)",
+    "h <> CAST('NaN' AS REAL)",
+    "h IN (arrow_cast(-0.0, 'Float32'), CAST('NaN' AS REAL))",
+    "h NOT IN (arrow_cast(0.0, 'Float32'))",
+    "h IS NOT DISTINCT FROM arrow_cast(0.0, 'Float32')",
+    "h IS NOT DISTINCT FROM CAST('NaN' AS REAL)",
+    "h IS DISTINCT FROM CAST('NaN' AS REAL)",
 ];
 
 /// Projections whose conversion into a Vortex expression has to keep `DataFusion`'s answer.
@@ -217,12 +239,28 @@ async fn pushed_down_projections_return_what_datafusion_returns() -> anyhow::Res
 async fn the_differential_filters_reach_the_vortex_scan() -> anyhow::Result<()> {
     let ctx = tables().await?;
     let mut pushed = Vec::new();
+    let mut filtered_above_the_scan = Vec::new();
     for filter in FILTERS {
         let plan = physical_plan_display(&ctx.session, &format!("SELECT id FROM v WHERE {filter}"))
             .await?;
         if plan.contains("predicate:") {
             pushed.push(*filter);
         }
+        if plan.contains("FilterExec") {
+            filtered_above_the_scan.push(*filter);
+        }
+    }
+    // A float comparison the scan answers alone: no `FilterExec` above it re-checks
+    // (or could hide) the rows Vortex keeps (vortex-data/vortex#11401).
+    for filter in FILTERS
+        .iter()
+        .filter(|filter| filter.starts_with("f ") || filter.starts_with("h "))
+        .filter(|filter| pushed.contains(filter))
+    {
+        assert!(
+            !filtered_above_the_scan.contains(filter),
+            "{filter} reaches the scan, so no filter may stay above it"
+        );
     }
     for expected in [
         "a IN (1, 2, 4, 5)",
@@ -230,6 +268,15 @@ async fn the_differential_filters_reach_the_vortex_scan() -> anyhow::Result<()> 
         "s IN ('xy', 'q', 'zz', 'abc')",
         "p * p > 3",
         "f = -0.0",
+        "f = 0.0",
+        "f <> 0.0",
+        "f = CAST('NaN' AS DOUBLE)",
+        "f IN (0.0, 1.5)",
+        "h = arrow_cast(0.0, 'Float32')",
+        "h = arrow_cast(-0.0, 'Float32')",
+        "h <> arrow_cast(0.0, 'Float32')",
+        "h = CAST('NaN' AS REAL)",
+        "h IN (arrow_cast(-0.0, 'Float32'), CAST('NaN' AS REAL))",
     ] {
         assert!(
             pushed.contains(&expected),

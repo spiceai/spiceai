@@ -1,0 +1,43 @@
+name: runtime-tables-retention
+duration: 181s
+tags: [long]
+description: >
+  runtime.task_history deletes the rows older than its retention period at the
+  next check, keeping the newer ones: with a 120 s period checked every 60 s, a
+  query's row survives until a check finds it older than 120 s, and that check
+  keeps a row written 70 s later. (The system tables' surface:
+  runtime-tables.yaml.)
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: runtime-tables-retention
+  runtime:
+    task_history: { retention_period: 120s, retention_check_interval: 60s }
+
+steps:
+  - start: {}
+  - query: SELECT 1 AS th_old
+    expect: { rows: [['1']] }
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT 1 AS th_old'
+    expect: { rows: [['1']] }
+    eventually: 15s
+  # At 70 s th_old is younger than the period, so every check so far kept it.
+  - sleep: 70s
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT 1 AS th_old'
+    expect: { rows: [['1']] }
+  - query: SELECT 2 AS th_new
+    expect: { rows: [['2']] }
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT 2 AS th_new'
+    expect: { rows: [['1']] }
+    eventually: 15s
+  # The check that deletes th_old runs 120-180 s after it, when th_new is at
+  # most 110 s old, so th_new is still there once th_old is gone. The next
+  # check is 60 s later, which is the margin for the last query.
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT 1 AS th_old'
+    expect: { rows: [['0']] }
+    eventually: 240s
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT 2 AS th_new'
+    expect: { rows: [['1']] }
+
+  - assert-log: { lacks: ['(?i)task.history.*(error|fail|invalid)', '(?i)metrics.*(error|fail)'] }

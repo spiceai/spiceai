@@ -535,9 +535,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite(table_id, new_snapshot_id, inlined, delete_files, files)
+            .commit_overwrite(
+                table_id,
+                new_snapshot_id,
+                inlined,
+                delete_files,
+                files,
+                table_statistics,
+            )
             .await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {

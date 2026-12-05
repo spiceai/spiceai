@@ -1,5 +1,5 @@
 name: full-refresh-outage
-duration: 57s
+duration: 53s
 tags: [long]
 description: >
   A full refresh never serves partial or empty data when its source fails: a
