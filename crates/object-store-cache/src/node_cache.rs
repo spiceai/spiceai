@@ -842,6 +842,9 @@ struct SlotGuard {
     key: FlightKey,
     id: u64,
     tx: watch::Sender<Slot>,
+    /// Cleared once [`release_slots`] took the block out of the in-flight
+    /// map, so the drop does not lock it again.
+    listed: bool,
 }
 
 impl SlotGuard {
@@ -852,10 +855,9 @@ impl SlotGuard {
     fn resident(&self) {
         self.tx.send_replace(Slot::Resident);
     }
-}
 
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
+    /// Marks a block still pending failed: its waiters read the store.
+    fn fail_pending(&self) {
         self.tx.send_if_modified(|s| {
             let pending = matches!(s, Slot::Pending);
             if pending {
@@ -863,7 +865,11 @@ impl Drop for SlotGuard {
             }
             pending
         });
-        let mut inflight = self.core.inflight.lock();
+    }
+
+    /// Takes the block out of the in-flight map, unless another claim
+    /// replaced this one there.
+    fn unlist(&self, inflight: &mut InFlight) {
         if inflight
             .map
             .get(&self.key)
@@ -871,6 +877,32 @@ impl Drop for SlotGuard {
         {
             inflight.map.remove(&self.key);
         }
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.fail_pending();
+        if self.listed {
+            let mut inflight = self.core.inflight.lock();
+            self.unlist(&mut inflight);
+        }
+    }
+}
+
+/// Drops `guards` as their own drops would, under one lock of the in-flight
+/// map rather than one per guard.
+fn release_slots(core: &Core, mut guards: Vec<SlotGuard>) {
+    if guards.is_empty() {
+        return;
+    }
+    for guard in &guards {
+        guard.fail_pending();
+    }
+    let mut inflight = core.inflight.lock();
+    for guard in &mut guards {
+        guard.unlist(&mut inflight);
+        guard.listed = false;
     }
 }
 
@@ -1803,11 +1835,14 @@ impl NodeCache {
         // parts. Blocks the lookup did not answer may be resident: they are
         // read from the store without writing them again, and dropping their
         // claims sends waiters there too.
+        let mut found = Vec::new();
         let (mut hit, to_fetch, mut unresolved) = self
             .lookup_into(&keys, &part_of, leading, &mut blocks, |slot: SlotGuard| {
                 slot.resident();
+                found.push(slot);
             })
             .await;
+        release_slots(&self.core, found);
 
         let (fetched, shared) = futures::join!(
             self.fill(ctx, &keys, to_fetch, ticket),
@@ -1903,7 +1938,7 @@ impl NodeCache {
         part_of: &(impl Fn(usize) -> Range<u64> + Sync),
         items: Vec<(usize, T)>,
         blocks: &mut [Option<Bytes>],
-        on_hit: impl Fn(T),
+        mut on_hit: impl FnMut(T),
     ) -> (u64, Vec<(usize, T)>, Vec<usize>) {
         let reads: Vec<(BlockKey, Range<u64>)> = items
             .iter()
@@ -2262,6 +2297,7 @@ impl Core {
                     key,
                     id,
                     tx,
+                    listed: true,
                 },
             ));
         }
