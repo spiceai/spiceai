@@ -556,10 +556,15 @@ fn pick_from_bucket<P: Clone>(
 /// its input, and the next pass would pick it again.
 ///
 /// `groups` holds each key's files. Keys with the most files of `tier` go
-/// first, each its smallest files first, until the pass holds `max_files` or
-/// would pass `max_bytes` (the pass an unpartitioned table with these files
-/// would run); the first key is taken whatever its bytes. `None` when no key
-/// has two files of `tier`. Pure function — no IO.
+/// first, each its smallest files first, taking at most `max_files` files and
+/// at most `max_bytes` (the pass an unpartitioned table with these files would
+/// run). As in [`pick_candidates`], the pass's first `max_files_per_pick` files
+/// are taken whatever their bytes, so a key whose files are larger than the
+/// unpartitioned pass's (which merged files that no key holds two of) still
+/// merges; a pass never merges more than the unpartitioned picker merges at
+/// most, `max_files_per_pick` files of the tier, plus files within `max_bytes`.
+/// A key that would add fewer than two files is skipped. `None` when no key has
+/// two files of `tier`. Pure function — no IO.
 #[must_use]
 pub(crate) fn pick_keyed_candidates<P>(
     groups: impl IntoIterator<Item = Vec<FileEntry<P>>>,
@@ -584,20 +589,33 @@ pub(crate) fn pick_keyed_candidates<P>(
         .collect();
     groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
     let max_files = max_files.max(2);
+    // `max_files_per_pick` is at least two, so the first key always merges.
+    let unbounded_files = cfg.max_files_per_pick.min(max_files);
     let mut paths = Vec::new();
     let mut total_bytes = 0_u64;
     for (_, files) in groups {
-        let room = max_files.saturating_sub(paths.len());
-        if room < 2 {
+        if max_files.saturating_sub(paths.len()) < 2 {
             break;
         }
-        let picked: Vec<FileEntry<P>> = files.into_iter().take(room).collect();
-        let bytes: u64 = picked.iter().map(|entry| entry.size_bytes).sum();
-        if !paths.is_empty() && total_bytes.saturating_add(bytes) > max_bytes {
+        let mut picked = Vec::new();
+        let mut picked_bytes = 0_u64;
+        for entry in files {
+            let count = paths.len() + picked.len();
+            let bytes = total_bytes
+                .saturating_add(picked_bytes)
+                .saturating_add(entry.size_bytes);
+            if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
+                break;
+            }
+            picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
+            picked.push(entry.path);
+        }
+        // One file of a key merges with nothing: its rows come back unchanged.
+        if picked.len() < 2 {
             continue;
         }
-        total_bytes = total_bytes.saturating_add(bytes);
-        paths.extend(picked.into_iter().map(|entry| entry.path));
+        total_bytes = total_bytes.saturating_add(picked_bytes);
+        paths.extend(picked);
     }
     (!paths.is_empty()).then_some(CompactionCandidate {
         tier,
@@ -1198,13 +1216,16 @@ mod tests {
 
     /// A partitioned pass merges only keys holding two or more files of the
     /// tier, most first and each smallest first, up to the unpartitioned pass's
-    /// files and bytes; a key whose files would pass the bytes is skipped for a
-    /// smaller one, and a key's lone file, or its files of another tier, never.
+    /// files and, past the first `max_files_per_pick` files, its bytes; a key
+    /// whose files would pass the bytes is skipped for a smaller one, and a key's
+    /// lone file, or its files of another tier, never.
     #[test]
     fn a_keyed_pass_merges_keys_with_two_files_of_the_tier_most_first() {
         const MIB: u64 = 1024 * 1024;
         // Target 64 MiB: small below 16 MiB, mid below 64 MiB.
         let cfg = CompactionPickerConfig::new(8, 32, 64 * MIB);
+        // The same tiers, four files a pick: files past the fourth count bytes.
+        let pick_four = CompactionPickerConfig::new(8, 4, 64 * MIB);
         let key = |name: &'static str, sizes: &[u64]| -> Vec<FileEntry<String>> {
             sizes
                 .iter()
@@ -1263,27 +1284,80 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
         );
-        // A byte budget the heavy key would pass: it is skipped for the pair.
+        // Within a full pick, files are taken whatever their bytes.
+        assert_eq!(
+            paths(pick_keyed_candidates(groups(), Tier::Small, 32, MIB, &cfg)).2,
+            63 * MIB,
+        );
+        // Past a pick of four, a byte budget the heavy key would pass: it is
+        // skipped for the pair.
         assert_eq!(
             paths(pick_keyed_candidates(
                 groups(),
                 Tier::Small,
                 32,
                 20 * MIB,
-                &cfg
-            ))
-            .1,
-            [
-                "five4", "five3", "five2", "five1", "five0", "pair1", "pair0"
-            ]
-            .map(String::from)
-            .to_vec(),
+                &pick_four
+            )),
+            (
+                Tier::Small,
+                [
+                    "five4", "five3", "five2", "five1", "five0", "pair1", "pair0"
+                ]
+                .map(String::from)
+                .to_vec(),
+                18 * MIB,
+            ),
         );
-        // The first key is taken whatever its bytes.
+        // The first four files are taken whatever their bytes, and no more.
         assert_eq!(
-            paths(pick_keyed_candidates(groups(), Tier::Small, 32, MIB, &cfg)).2,
-            15 * MIB,
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                32,
+                MIB,
+                &pick_four
+            )),
+            (
+                Tier::Small,
+                ["five4", "five3", "five2", "five1"]
+                    .map(String::from)
+                    .to_vec(),
+                10 * MIB,
+            ),
         );
+        // Thousands of keys with one tiny file each (which the unpartitioned pass
+        // would merge, 16 MiB of them) and one key with 256 files just under the
+        // small bound: the pass merges a full pick of that key's files, not all
+        // 256 (16 GiB).
+        let wide = CompactionPickerConfig::new(8, 32, 256 * MIB);
+        let mut many: Vec<Vec<FileEntry<String>>> = (0..4096)
+            .map(|index| {
+                vec![FileEntry {
+                    path: format!("tiny{index}"),
+                    size_bytes: 4 * 1024,
+                }]
+            })
+            .collect();
+        many.push(
+            (0..256)
+                .map(|index| FileEntry {
+                    path: format!("big{index}"),
+                    size_bytes: 63 * MIB,
+                })
+                .collect(),
+        );
+        let (tier, picked, bytes) = paths(pick_keyed_candidates(
+            many,
+            Tier::Small,
+            4096,
+            16 * MIB,
+            &wide,
+        ));
+        assert_eq!(tier, Tier::Small);
+        assert_eq!(picked.len(), 32, "a full pick of the big key's files");
+        assert!(picked.iter().all(|path| path.starts_with("big")));
+        assert_eq!(bytes, 32 * 63 * MIB);
         // Mid: only the mixed key holds two mid files.
         assert_eq!(
             paths(pick_keyed_candidates(

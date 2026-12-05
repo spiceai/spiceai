@@ -236,14 +236,18 @@ pub fn dataset_constraint_columns(
     columns
 }
 
-/// The columns of `schema` a `partition_by` expression may read: each column the
-/// parsed expression names, an unquoted name ignoring ASCII case and a quoted one
-/// exactly. Function names, keywords and the fields of `EXTRACT` are not column
-/// references, so a column that shares their name is not taken.
+/// The columns of `schema` a `partition_by` expression reads: each column the
+/// parsed expression names, resolved as the runtime plans the expression
+/// (`crates/runtime-datafusion/src/session_config.rs`: the PostgreSQL dialect,
+/// with identifiers not normalized), so a name, quoted or not, is the column of
+/// exactly that name. Function names, keywords and the fields of `EXTRACT` are
+/// not column references, so a column that shares their name is not taken.
 ///
 /// Taking too many is safe, where too few is not: a column taken for one the key
-/// reads keeps its type instead of widening in place. An expression that does not
-/// parse fails its dataset where it is planned; until then it may read any column.
+/// reads keeps its type instead of widening in place. So a name that no column
+/// has exactly takes every column it matches ignoring ASCII case, and an
+/// expression that does not parse takes every column: planning fails the dataset
+/// for either, and until then it may read any of them.
 fn partition_key_columns(expression: &str, schema: &Schema) -> Vec<String> {
     use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Ident, visit_expressions};
     use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
@@ -263,28 +267,40 @@ fn partition_key_columns(expression: &str, schema: &Schema) -> Vec<String> {
     else {
         return every_column();
     };
-    let column_named = |ident: &Ident| {
-        schema
-            .fields()
-            .iter()
-            .find(|field| {
-                if ident.quote_style.is_some() {
-                    *field.name() == ident.value
-                } else {
-                    field.name().eq_ignore_ascii_case(&ident.value)
-                }
-            })
-            .map(|field| field.name().clone())
+    let columns_named = |ident: &Ident| {
+        let named = |matches: &dyn Fn(&str) -> bool| {
+            schema
+                .fields()
+                .iter()
+                .filter(|field| matches(field.name()))
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>()
+        };
+        let exact = named(&|name| name == ident.value);
+        if exact.is_empty() {
+            named(&|name| name.eq_ignore_ascii_case(&ident.value))
+        } else {
+            exact
+        }
     };
     let mut columns = Vec::new();
     let _: ControlFlow<()> = visit_expressions(&parsed, |expr| {
-        let named = match expr {
-            SqlExpr::Identifier(ident) => Some(ident),
-            // `t.col`: the column is the last part.
-            SqlExpr::CompoundIdentifier(parts) => parts.last(),
-            _ => None,
-        };
-        columns.extend(named.and_then(column_named));
+        match expr {
+            SqlExpr::Identifier(ident) => columns.extend(columns_named(ident)),
+            // `a.b`: the table's schema has no qualifier, so the planner binds the
+            // first part as the column and the rest as fields of its struct. When
+            // no column is the first part, a schema with a qualifier would bind
+            // the last part, and planning fails without one.
+            SqlExpr::CompoundIdentifier(parts) => {
+                let first = parts.first().map(columns_named).unwrap_or_default();
+                if first.is_empty() {
+                    columns.extend(parts.last().map(columns_named).unwrap_or_default());
+                } else {
+                    columns.extend(first);
+                }
+            }
+            _ => {}
+        }
         ControlFlow::Continue(())
     });
     columns
@@ -358,7 +374,7 @@ mod tests {
 
     /// A dataset's `partition_by` expressions name its key columns: each column an
     /// expression reads is one, a function that shares a column's name is not, and an
-    /// expression that does not tokenize may read any column.
+    /// expression that does not parse may read any column.
     #[test]
     fn a_dataset_constrains_the_columns_its_partition_by_reads() {
         let schema = Schema::new(vec![
@@ -403,9 +419,12 @@ mod tests {
             // `YEAR` is the field `EXTRACT` takes, not the `year` column.
             (&["CAST(EXTRACT(YEAR FROM ts) AS BIGINT)"][..], &["ts"][..]),
             (&["year + 1"][..], &["year"][..]),
+            // The first part of a compound name is the column, of a struct; no
+            // column is `ev`, so the last part is taken.
             (&["ev.ts"][..], &["ts"][..]),
-            // A quoted name is the column of exactly that name.
-            (&["\"tenant\""][..], &[][..]),
+            // No column is named exactly `tenant`, quoted or not, so planning fails
+            // the dataset; until then the column it matches ignoring case is kept.
+            (&["\"tenant\""][..], &["Tenant"][..]),
             (
                 &["'unterminated"][..],
                 &["Tenant", "bucket", "id", "note", "ts", "year"][..],
@@ -416,6 +435,103 @@ mod tests {
                 expected,
                 "partition_by {expressions:?}"
             );
+        }
+    }
+
+    /// Where two columns differ only in case, or one is named like another's struct
+    /// field, a key column is the one the runtime's planner binds, checked against
+    /// `DataFusion` itself: the expression planned with the parser settings of
+    /// `crates/runtime-datafusion/src/session_config.rs` (PostgreSQL dialect,
+    /// identifiers not normalized) over the table's unqualified schema reads the
+    /// same columns, in either field order. A name neither column has exactly
+    /// takes both.
+    #[test]
+    fn a_key_column_is_the_one_the_planner_binds_when_names_differ_in_case() {
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().sql_parser.enable_ident_normalization = false;
+        config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::PostgreSQL;
+        let ctx = datafusion::prelude::SessionContext::new_with_config(config);
+        let check = |schema: &Schema, expression: &str, expected: &[&str], plans: bool| {
+            let mut columns = partition_key_columns(expression, schema);
+            columns.sort_unstable();
+            columns.dedup();
+            let mut expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+            expected.sort_unstable();
+            assert_eq!(columns, expected, "{expression} over {schema:?}");
+            let df_schema = datafusion::common::DFSchema::try_from(schema.clone())
+                .expect("the test schema converts");
+            match ctx.parse_sql_expr(expression, &df_schema) {
+                Ok(planned) => {
+                    assert!(plans, "{expression} was expected to fail planning");
+                    let mut bound: Vec<String> = planned
+                        .column_refs()
+                        .into_iter()
+                        .map(|column| column.name.clone())
+                        .collect();
+                    bound.sort_unstable();
+                    bound.dedup();
+                    assert_eq!(
+                        columns, bound,
+                        "{expression} over {schema:?}: the planner binds other columns"
+                    );
+                }
+                Err(error) => assert!(!plans, "{expression} failed planning: {error}"),
+            }
+        };
+        let upper_first = Schema::new(vec![
+            Field::new("Tenant", DataType::Utf8, true),
+            Field::new("tenant", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, true),
+        ]);
+        let lower_first = Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, true),
+            Field::new("Tenant", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, true),
+        ]);
+        for schema in [&upper_first, &lower_first] {
+            check(schema, "tenant", &["tenant"], true);
+            check(schema, "\"tenant\"", &["tenant"], true);
+            check(schema, "Tenant", &["Tenant"], true);
+            check(schema, "\"Tenant\"", &["Tenant"], true);
+            check(
+                schema,
+                "lower(tenant) || CAST(ts AS VARCHAR)",
+                &["tenant", "ts"],
+                true,
+            );
+            check(
+                schema,
+                "concat(\"Tenant\", tenant)",
+                &["Tenant", "tenant"],
+                true,
+            );
+            check(schema, "TENANT", &["Tenant", "tenant"], false);
+        }
+        let struct_tenant = || {
+            Field::new_struct(
+                "Tenant",
+                vec![Field::new("tenant", DataType::Int32, true)],
+                true,
+            )
+        };
+        let struct_first = Schema::new(vec![
+            struct_tenant(),
+            Field::new("tenant", DataType::Int32, true),
+        ]);
+        let struct_last = Schema::new(vec![
+            Field::new("tenant", DataType::Int32, true),
+            struct_tenant(),
+        ]);
+        for schema in [&struct_first, &struct_last] {
+            // The struct's field: only the struct column is read.
+            check(schema, "Tenant.tenant", &["Tenant"], true);
+            check(
+                schema,
+                "\"Tenant\".tenant + tenant",
+                &["Tenant", "tenant"],
+                true,
+            );
+            check(schema, "tenant", &["tenant"], true);
         }
     }
 

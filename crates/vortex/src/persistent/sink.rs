@@ -732,7 +732,8 @@ struct WrittenFile {
     summary: WriteSummary,
     /// The partition key every row of the file has, in the order of the
     /// [`ShardSpec::Partitioned`] expressions; `None` for a write that is not
-    /// split by partition.
+    /// split by partition, and for a file whose key is too large to report
+    /// ([`MAX_REPORTED_PARTITION_KEY_BYTES`]).
     partition: Option<Arc<[ScalarValue]>>,
 }
 
@@ -1048,7 +1049,9 @@ struct PartitionedWrite<'a> {
 
 /// The open file of one partition key.
 struct PartitionFile {
-    key: Arc<[ScalarValue]>,
+    /// The key to report for the file; `None` when it is too large to
+    /// ([`reportable_partition_key`]).
+    key: Option<Arc<[ScalarValue]>>,
     writer: ActiveFileWriter,
     /// Rows already appended, which is the file-local position of the next row.
     rows: u64,
@@ -1060,7 +1063,7 @@ struct PartitionFile {
 /// A partition file whose input is closed, once its encoder has finished.
 struct FinishedPartitionFile {
     path: Path,
-    key: Arc<[ScalarValue]>,
+    key: Option<Arc<[ScalarValue]>>,
     uncompressed_bytes: u64,
     summary: DFResult<WriteSummary>,
 }
@@ -1449,7 +1452,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         self.open.insert(
             row,
             PartitionFile {
-                key,
+                key: reportable_partition_key(key),
                 writer,
                 rows: 0,
                 uncompressed_bytes: 0,
@@ -1545,6 +1548,25 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
     }
 }
 
+/// The most bytes the values of a file's partition key may hold besides their
+/// fixed size (the contents of its strings and binaries, [`ScalarValue::size`])
+/// for a write to report the key with the file. A file whose key is larger is
+/// reported without one, as a file that may hold rows of any key: its caller
+/// records no such key for each of its files, and the write keeps none for
+/// every file it wrote until it returns. A key computed with `bucket` or
+/// `date_trunc`, or a short column, is far smaller.
+pub const MAX_REPORTED_PARTITION_KEY_BYTES: usize = 1024;
+
+/// `key`, when its values are small enough to report with its file
+/// ([`MAX_REPORTED_PARTITION_KEY_BYTES`]).
+fn reportable_partition_key(key: Arc<[ScalarValue]>) -> Option<Arc<[ScalarValue]>> {
+    let variable_bytes = key
+        .iter()
+        .map(|value| value.size().saturating_sub(std::mem::size_of_val(value)))
+        .fold(0, usize::saturating_add);
+    (variable_bytes <= MAX_REPORTED_PARTITION_KEY_BYTES).then_some(key)
+}
+
 /// Memory a held key's identity takes besides its rows: its row encoding and
 /// its values.
 fn held_key_bytes(row: &OwnedRow, key: &[ScalarValue]) -> usize {
@@ -1578,7 +1600,7 @@ fn record_finished_partition_file(
     results.push(WrittenFile {
         path: done.path,
         summary,
-        partition: Some(done.key),
+        partition: done.key,
     });
     Ok(())
 }
@@ -6452,6 +6474,63 @@ mod tests {
         fn reserved(&self) -> usize {
             self.inner.reserved()
         }
+    }
+
+    /// A file reports its key only while the key's strings hold at most
+    /// `MAX_REPORTED_PARTITION_KEY_BYTES`: a larger key is reported as none, so
+    /// neither the write nor its caller keeps one that large per file. Every
+    /// file still holds the rows of one key.
+    #[tokio::test]
+    async fn a_file_reports_its_key_only_up_to_the_largest_reportable_key() -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringArray;
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let largest = "a".repeat(super::MAX_REPORTED_PARTITION_KEY_BYTES);
+        let over = "b".repeat(super::MAX_REPORTED_PARTITION_KEY_BYTES + 1);
+        let keys = vec![largest.clone(), over.clone(), "c".to_string(), over];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(keys)),
+                Arc::new(Int64Array::from_iter_values(0..4)),
+            ],
+        )?;
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let files = run_partitioned_write(
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), vec![batch]),
+            None,
+            vec![k],
+            4,
+            None,
+        )
+        .await?;
+        let mut reported: Vec<Option<String>> = files
+            .iter()
+            .map(|file| {
+                file.partition.as_ref().map(|key| match key.as_ref() {
+                    [ScalarValue::Utf8(Some(value))] => value.clone(),
+                    other => panic!("a key of one string, not {other:?}"),
+                })
+            })
+            .collect();
+        reported.sort();
+        assert_eq!(
+            reported,
+            vec![None, Some(largest), Some("c".to_string())],
+            "a file per key; the key over the bound is reported as none"
+        );
+        let mut rows: Vec<u64> = files.iter().map(|file| file.summary.row_count()).collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            vec![1, 1, 2],
+            "the unreported key's two rows share its file"
+        );
+        Ok(())
     }
 
     /// A held key's own values count against the write's memory pool with its

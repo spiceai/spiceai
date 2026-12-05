@@ -24882,10 +24882,20 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        let Some((picked_files, candidate)) = self
-            .small_file_merge_set(&snapshot_id, &files, &cfg)
-            .await?
-        else {
+        // Recorded rather than propagated bare, as the listing's failure is: a
+        // partitioned table's selection reads its files' keys from the catalog.
+        let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+            Ok(merge_set) => merge_set,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+        let Some((picked_files, candidate)) = merge_set else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -25111,10 +25121,12 @@ impl CayenneTableProvider {
     /// unpartitioned table with the same files would: keys that each hold fewer
     /// small files than would trigger a merge on their own still merge once the
     /// table as a whole holds enough. It merges files of the keys holding two or
-    /// more in the tier that qualified (the untagged files together count as one
-    /// key), most first, as many as the unpartitioned pass would merge (see
+    /// more in the tier that qualified, most first, no more than the
+    /// unpartitioned pass would merge (see
     /// [`super::compaction::pick_keyed_candidates`]). When no key holds two of
-    /// that tier's files, the next tier is tried.
+    /// that tier's files, the next tier is tried. A file recorded without its key
+    /// is never merged: files of different keys would be written back as many
+    /// files, so every pass would pick them again.
     async fn small_file_merge_set<'a>(
         &self,
         snapshot_id: &str,
@@ -25135,16 +25147,16 @@ impl CayenneTableProvider {
             let tier = trigger.tier;
             let unpartitioned = self.append_only_merge_set(trigger, &qualifying, cfg);
             let (max_files, max_bytes) = (unpartitioned.paths.len(), unpartitioned.total_bytes);
-            let mut groups: std::collections::BTreeMap<Option<&[String]>, Vec<FileEntry<&'a str>>> =
+            let mut groups: std::collections::BTreeMap<&[String], Vec<FileEntry<&'a str>>> =
                 std::collections::BTreeMap::new();
             for (path, size) in files {
-                groups
-                    .entry(tags.get(path).map(Vec::as_slice))
-                    .or_default()
-                    .push(FileEntry {
-                        path: path.as_str(),
-                        size_bytes: *size,
-                    });
+                let Some(tag) = tags.get(path) else {
+                    continue;
+                };
+                groups.entry(tag.as_slice()).or_default().push(FileEntry {
+                    path: path.as_str(),
+                    size_bytes: *size,
+                });
             }
             if let Some(candidate) = super::compaction::pick_keyed_candidates(
                 groups.into_values(),
@@ -28271,10 +28283,20 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        let Some((_, candidate)) = self
-            .small_file_merge_set(&snapshot_id, &files, &cfg)
-            .await?
-        else {
+        // Recorded rather than propagated bare, as the listing's failure is: a
+        // partitioned table's selection reads its files' keys from the catalog.
+        let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+            Ok(merge_set) => merge_set,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+        let Some((_, candidate)) = merge_set else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,

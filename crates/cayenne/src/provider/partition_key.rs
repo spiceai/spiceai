@@ -284,56 +284,84 @@ impl TagFilter {
     }
 }
 
+/// The documentation a refused partition field's message links.
+const PARTITIONING_DOCS: &str = "https://spiceai.org/docs/features/data-acceleration/partitioning";
+
+/// The fix for a partition field whose type a key cannot hold.
+const KEY_TYPE_FIX: &str = "Use an expression of an integer, boolean, string or timestamp type, \
+    for example `date_trunc('day', ts)` rather than `CAST(ts AS DATE)`";
+
+/// The message refusing partition `field`: `problem`, then `fix` and the
+/// partitioning documentation.
+fn refused_field(field: &PartitionKeyField, problem: &str, fix: &str) -> String {
+    format!(
+        "partition field '{}' ({}) {problem}. {fix}: {PARTITIONING_DOCS}",
+        field.name, field.expression
+    )
+}
+
 fn plan_field(
     field: &PartitionKeyField,
     schema: &Schema,
     table_schema: &DFSchema,
 ) -> Result<PlannedField, String> {
-    let name = &field.name;
     let columns = field.expr.column_refs();
     let [column] = columns.into_iter().collect::<Vec<_>>()[..] else {
-        return Err(format!(
-            "partition field '{name}' ({}) must read exactly one column",
-            field.expression
+        return Err(refused_field(
+            field,
+            "must read exactly one column",
+            "Write each `partition_by` expression over one column, for example `bucket(16, tenant)`",
         ));
     };
     if field.expr.is_volatile() {
-        return Err(format!(
-            "partition field '{name}' ({}) is volatile: a row's key must be the same every time it is computed",
-            field.expression
+        return Err(refused_field(
+            field,
+            "is volatile: a row's key must be the same every time it is computed",
+            "Remove functions whose result changes between calls, such as `random()`",
         ));
     }
     let table_field = schema
         .field_with_name(column.name())
         .map_err(|_| {
-            format!(
-                "partition field '{name}' ({}) reads column '{}', which the table does not have",
-                field.expression,
-                column.name()
+            refused_field(
+                field,
+                &format!(
+                    "reads column '{}', which the table does not have",
+                    column.name()
+                ),
+                "Name a column of the dataset",
             )
         })?
         .clone();
     let declared_type = field.expr.get_type(table_schema).map_err(|e| {
-        format!(
-            "partition field '{name}' ({}) has no type: {e}",
-            field.expression
+        refused_field(
+            field,
+            &format!("has no type: {e}"),
+            "Check the expression's functions and their arguments",
         )
     })?;
     let null = ScalarValue::try_from(&declared_type).map_err(|e| {
-        format!(
-            "partition field '{name}' ({}) has type {declared_type}, which a partition key cannot hold: {e}",
-            field.expression
+        refused_field(
+            field,
+            &format!("has type {declared_type}, which a partition key cannot hold: {e}"),
+            KEY_TYPE_FIX,
         )
     })?;
     let null_tag = encode_key(&null).map_err(|e| {
-        format!(
-            "partition field '{name}' ({}) has type {declared_type}, which a partition key cannot hold: {e}",
-            field.expression
+        refused_field(
+            field,
+            &format!("has type {declared_type}, which a partition key cannot hold: {e}"),
+            KEY_TYPE_FIX,
         )
     })?;
     let tag_prefix = null_tag
         .strip_suffix('n')
-        .ok_or_else(|| format!("partition field '{name}' encodes NULL as '{null_tag}'"))?
+        .ok_or_else(|| {
+            format!(
+                "partition field '{}' encodes NULL as '{null_tag}'",
+                field.name
+            )
+        })?
         .to_string();
     let column_schema = Arc::new(Schema::new(vec![Field::new(
         table_field.name(),
@@ -362,9 +390,10 @@ fn plan_field(
         &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(),
     )
     .map_err(|e| {
-        format!(
-            "partition field '{name}' ({}) cannot be planned: {e}",
-            field.expression
+        refused_field(
+            field,
+            &format!("cannot be planned: {e}"),
+            "Check the expression's functions and their arguments",
         )
     })?;
     Ok(PlannedField {
@@ -906,6 +935,11 @@ mod tests {
             let error = PartitionKey::try_new(std::slice::from_ref(&field), &schema)
                 .expect_err("the field is refused");
             assert!(error.contains(refused_for), "{}: {error}", field.expression);
+            assert!(
+                error.starts_with(&format!("partition field 'k' ({}) ", field.expression))
+                    && error.ends_with(&format!(": {PARTITIONING_DOCS}")),
+                "names the field and links the fix: {error}"
+            );
         }
         assert!(
             PartitionKey::try_new(&[], &schema).is_err(),

@@ -1098,5 +1098,164 @@ async fn a_keyed_table_merges_the_small_files_no_one_key_has_enough_of() -> Test
         (0..APPEND * APPENDS).collect::<Vec<_>>(),
         "every row once"
     );
+    // Each key's rows through its own filter, which skips every file recording
+    // another key: a merged file recording a key its rows do not have loses them
+    // here, though the files' keys and every row unfiltered stay the same.
+    // Expected rows come from the generated ids, never from the table.
+    for tenant in [Some("t0"), Some("t1"), Some("t2"), None] {
+        for slot in 0..4_i64 {
+            let expected: Vec<i64> = (0..APPEND * APPENDS)
+                .filter(|id| tenant_of(*id).as_deref() == tenant && id % 4 == slot)
+                .collect();
+            let filter = match tenant {
+                Some(tenant) => format!("tenant = '{tenant}' AND id % 4 = {slot}"),
+                None => format!("tenant IS NULL AND id % 4 = {slot}"),
+            };
+            let (ids, files) = ids_and_files_where_in(&ctx, SPREAD, &filter).await?;
+            assert!(
+                !expected.is_empty(),
+                "premise: key ({tenant:?}, {slot}) has rows"
+            );
+            // `IS NULL` fixes no key, so only an equality's files are counted.
+            if tenant.is_some() {
+                assert_eq!(
+                    files,
+                    files_per_key[&expected_tags(expected[0])],
+                    "WHERE {filter} reads only its key's files"
+                );
+            }
+            assert_eq!(ids, expected, "WHERE {filter}");
+        }
+    }
+    Ok(())
+}
+
+/// A key too large to record (`MAX_REPORTED_PARTITION_KEY_BYTES`) leaves its
+/// files untagged: they hold one key each, but their keys are unknown, so every
+/// scan reads them and compaction never merges them. Once each such key has one
+/// file, merging them writes them back as as many files, so a pass that picked
+/// them would pick them again forever; compaction settles instead, merging only
+/// the recorded key's files, and every filter returns exactly the rows it selects.
+#[tokio::test]
+async fn a_key_too_large_to_record_leaves_its_files_unmerged_and_every_row_readable() -> TestResult
+{
+    const DRAIN: std::time::Duration = std::time::Duration::from_mins(2);
+    const WIDE: &str = "wide_keys";
+    // Over the inline threshold, as every append of the tests above.
+    const APPEND: i64 = 1_500;
+    const APPENDS: i64 = 2;
+    // One recorded key and four too large to record.
+    const KEYS: i64 = 5;
+    let wide = |id: i64| -> String {
+        if id % KEYS == 0 {
+            "short".to_string()
+        } else {
+            format!(
+                "{}{}",
+                id % KEYS,
+                "x".repeat(vortex_datafusion::MAX_REPORTED_PARTITION_KEY_BYTES)
+            )
+        }
+    };
+    let wide_batch = |ids: std::ops::Range<i64>| -> RecordBatch {
+        let ids: Vec<i64> = ids.collect();
+        let tenants: Vec<String> = ids.iter().map(|id| wide(*id)).collect();
+        RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(tenants)),
+            ],
+        )
+        .expect("batch")
+    };
+    let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog) as _;
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create_with(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                CreateTableOptions {
+                    table_name: WIDE.to_string(),
+                    schema: schema(),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(WIDE),
+                    partition_column: None,
+                    vortex_config: config(),
+                },
+                |builder| {
+                    builder.with_partition_key(vec![PartitionKeyField {
+                        name: "tenant".to_string(),
+                        expression: "tenant".to_string(),
+                        expr: col("tenant"),
+                    }])
+                },
+            )
+            .await?,
+    );
+    ctx.register_table(WIDE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    for append in 0..APPENDS {
+        common::insert_batch(&table, wide_batch(append * APPEND..(append + 1) * APPEND)).await?;
+    }
+    let appends = usize::try_from(APPENDS).expect("small");
+    let wide_keys = usize::try_from(KEYS - 1).expect("small");
+    let short_tag = {
+        use datafusion::scalar::ScalarValue;
+        use runtime_table_partition::creator::filename::encode_key;
+        vec![encode_key(&ScalarValue::Utf8(Some("short".to_string()))).expect("tag")]
+    };
+    let written = file_tags_of(&fixture, WIDE).await?;
+    assert_eq!(
+        (
+            written.iter().filter(|tags| tags.is_none()).count(),
+            written
+                .iter()
+                .filter(|tags| tags.as_ref() == Some(&short_tag))
+                .count(),
+            written.len()
+        ),
+        (wide_keys * appends, appends, (wide_keys + 1) * appends),
+        "premise: each append wrote a file per key, the wide keys' untagged: {written:?}"
+    );
+
+    let mut settled = false;
+    for _ in 0..64 {
+        tokio::time::timeout(DRAIN, table.drain_in_flight_maintenance()).await??;
+        if !table.compact_current_snapshot_small_files().await? {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "compaction settles");
+    tokio::time::timeout(DRAIN, table.drain_in_flight_maintenance()).await??;
+    let after = file_tags_of(&fixture, WIDE).await?;
+    let untagged = after.iter().filter(|tags| tags.is_none()).count();
+    let short = after
+        .iter()
+        .filter(|tags| tags.as_ref() == Some(&short_tag))
+        .count();
+    assert_eq!(
+        (untagged, short, untagged + short),
+        (wide_keys * appends, 1, after.len()),
+        "the untagged files stay as written and the short key's files merged into one: {after:?}"
+    );
+
+    // Expected rows come from the generated ids, never from the table.
+    let loaded = 0..APPEND * APPENDS;
+    assert_eq!(
+        ids_of(&ctx, WIDE).await?,
+        loaded.clone().collect::<Vec<_>>(),
+        "every row once"
+    );
+    for residue in 0..KEYS {
+        let tenant = wide(residue);
+        let expected: Vec<i64> = loaded.clone().filter(|id| id % KEYS == residue).collect();
+        let (ids, _) = ids_and_files_where_in(&ctx, WIDE, &format!("tenant = '{tenant}'")).await?;
+        assert_eq!(ids, expected, "the rows of key {residue}");
+    }
     Ok(())
 }

@@ -345,18 +345,19 @@ impl std::fmt::Debug for UncommittedFilesObserver {
 
 impl UncommittedFilesObserver {
     /// `key`, as the write reported it for the file at `file_path`, in the
-    /// encoding the manifest records. `None` when it has no encoding: the file
-    /// is then recorded untagged, which every scan reads whatever its filter,
-    /// so its rows are never skipped.
+    /// encoding the manifest records. `None` for a table without a partition
+    /// key, and for a file of a partitioned table whose key the write did not
+    /// report (one too large to report,
+    /// [`vortex_datafusion::MAX_REPORTED_PARTITION_KEY_BYTES`]) or that has no
+    /// encoding: the file is then recorded untagged, which every scan reads
+    /// whatever its filter, so its rows are never skipped.
     fn encode_partition_values(
         &self,
         file_path: &object_store::path::Path,
-        key: &[ScalarValue],
+        key: Option<&[ScalarValue]>,
     ) -> Option<Vec<String>> {
-        let encoded = self
-            .partition_key
-            .as_ref()
-            .and_then(|partition_key| partition_key.encode(key));
+        let partition_key = self.partition_key.as_ref()?;
+        let encoded = key.and_then(|key| partition_key.encode(key));
         if encoded.is_none() {
             let earlier = self
                 .unkeyed_files
@@ -413,11 +414,13 @@ impl UncommittedFilesObserver {
 
 /// The warning for a data file of `table` recorded without its partition key.
 fn unkeyed_file_message(table: &str, file_path: &object_store::path::Path) -> String {
+    let limit = vortex_datafusion::MAX_REPORTED_PARTITION_KEY_BYTES;
     format!(
         "Cayenne table '{table}' recorded data file '{file_path}' without its partition key, because the file's \
-         key value does not convert to the type of its `partition_by` expression. Queries still return every \
-         row, but read this file whatever their partition filter. To keep pruning, make each `partition_by` \
-         expression return its declared type for every row: \
+         key value does not convert to the type of its `partition_by` expression or holds more than {limit} bytes. \
+         Queries still return every row, but read this file whatever their partition filter, and compaction does \
+         not merge it. To keep pruning, make each `partition_by` expression return its declared type, in at most \
+         {limit} bytes, for every row, for example `bucket(16, column)` over a long column: \
          https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
@@ -441,8 +444,7 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {
                 statistics: self.recorded_statistics(file_path, footer),
-                partition_values: partition
-                    .and_then(|key| self.encode_partition_values(file_path, key)),
+                partition_values: self.encode_partition_values(file_path, partition),
             };
             self.files.note(&self.snapshot_id, name, size, record);
         }
@@ -556,9 +558,11 @@ mod tests {
                 &object_store::path::Path::from("data/01b0_00000.vortex")
             ),
             "Cayenne table 'events' recorded data file 'data/01b0_00000.vortex' without its partition key, \
-             because the file's key value does not convert to the type of its `partition_by` expression. \
-             Queries still return every row, but read this file whatever their partition filter. To keep \
-             pruning, make each `partition_by` expression return its declared type for every row: \
+             because the file's key value does not convert to the type of its `partition_by` expression or \
+             holds more than 1024 bytes. Queries still return every row, but read this file whatever their \
+             partition filter, and compaction does not merge it. To keep pruning, make each `partition_by` \
+             expression return its declared type, in at most 1024 bytes, for every row, for example \
+             `bucket(16, column)` over a long column: \
              https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }

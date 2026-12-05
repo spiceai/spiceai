@@ -46,7 +46,8 @@ pub trait VortexWriteObserver: Debug + Send + Sync + 'static {
     ///
     /// `partition` is the partition key every row of the file has, one value per
     /// key expression, when the write splits its rows by partition key; `None`
-    /// otherwise, when a file may hold rows of any key.
+    /// otherwise, when a file may hold rows of any key, and for a file whose key
+    /// is too large to report ([`crate::MAX_REPORTED_PARTITION_KEY_BYTES`]).
     fn file_written(
         &self,
         file_path: &Path,

@@ -39,6 +39,7 @@ pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
+pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;
 pub use source::VortexSource;
 pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
