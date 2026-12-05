@@ -1424,6 +1424,36 @@ async fn put_of_another_version_is_refused() {
     assert_eq!(store.len(), 2, "block 3 of B and the other object");
 }
 
+/// A put that names only some of the version fields keeps the object's
+/// recorded e-tag: a later put of another e-tag is still refused.
+#[tokio::test]
+async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    store
+        .put(&key(0), block(0, 1000), &e_tag("A"))
+        .await
+        .expect("put of A");
+    store
+        .put(
+            &key(1),
+            block(1, 1000),
+            &StoredMeta {
+                e_tag: None,
+                last_modified: None,
+                version: Some("2".to_string()),
+            },
+        )
+        .await
+        .expect("a put naming only a version id");
+    let refused = store.put(&key(2), block(2, 1000), &e_tag("B")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "a put of B beside blocks of A: {refused:?}"
+    );
+    assert!(!store.contains(&key(2)), "the refused block is not listed");
+}
+
 /// A process can stop after a different-version entry reaches the unsealed
 /// slab but before its refusal tombstone is durable. Reopening may retain one
 /// version or the other, but it must never list blocks from both as one object.

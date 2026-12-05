@@ -46,8 +46,8 @@ pub(crate) struct Objects {
 
 impl Objects {
     /// Records `digests` as resident blocks of the object (a digest already
-    /// recorded counts once), records `meta` when it says anything, and
-    /// returns the object's shared key.
+    /// recorded counts once), merges the fields `meta` names into the
+    /// object's metadata, and returns the object's shared key.
     pub(crate) fn acquire(
         &mut self,
         store: &str,
@@ -72,8 +72,15 @@ impl Objects {
             .find(|r| r.key.object_size == object_size && r.key.block_size == block_size)
         {
             r.digests.extend(digests);
-            if !meta.is_empty() && *r.meta != *meta {
-                r.meta = Arc::new(meta.clone());
+            // Merged, not replaced: a field `meta` leaves out keeps the value
+            // recorded, so the version check that admitted `meta` still sees it.
+            let merged = StoredMeta {
+                e_tag: meta.e_tag.clone().or_else(|| r.meta.e_tag.clone()),
+                last_modified: meta.last_modified.or(r.meta.last_modified),
+                version: meta.version.clone().or_else(|| r.meta.version.clone()),
+            };
+            if merged != *r.meta {
+                r.meta = Arc::new(merged);
             }
             return Arc::clone(&r.key);
         }
