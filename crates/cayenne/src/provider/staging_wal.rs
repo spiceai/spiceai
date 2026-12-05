@@ -1213,6 +1213,14 @@ pub(crate) enum StagingWalTargetKind {
     ProtectedSnapshot,
 }
 
+/// One child of a local table's `_staging/`, as recovery sees it.
+#[derive(Debug)]
+struct LocalStagingEntry {
+    /// `_staging/<name>`, the id a live writer registers under.
+    staging_snapshot_id: String,
+    is_dir: bool,
+}
+
 #[derive(Debug)]
 struct LocatedStagingWal {
     staging_snapshot_id: String,
@@ -2078,23 +2086,12 @@ impl CayenneTableProvider {
     /// after a successful move fails.
     pub(crate) async fn ensure_no_incomplete_write(&self) -> Result<()> {
         self.ensure_publication_outcome_known()?;
+        let local = !self.data_in_store();
         if !self.staging_wal_present().load(Ordering::Acquire)
             && !self.staging_may_have_files().load(Ordering::Acquire)
+            && (!local || self.local_staging_entries().await?.is_empty())
         {
-            if self.data_in_store() {
-                return Ok(());
-            }
-
-            let staging_root =
-                Self::snapshot_dir_path(self.table_path(), self.table_id(), STAGING_DIR_NAME);
-            let mut entries = match tokio::fs::read_dir(&staging_root).await {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(Error::IoError { source: e }),
-            };
-            if entries.next_entry().await?.is_none() {
-                return Ok(());
-            }
+            return Ok(());
         }
 
         // Exclude the pipelined staged-commit finalize while recovering. The
@@ -2111,6 +2108,26 @@ impl CayenneTableProvider {
         // publish order `write_lock → visibility_lock`; the finalize task
         // never takes `write_lock`, so no inversion exists.
         let _visibility = self.visibility_lock_arc().lock_owned().await;
+
+        // A local table whose `_staging/` holds only the directories of live
+        // writers in this process (a staged append, an inline flush, or a delete
+        // left for its record's commit) has nothing to recover: the pass below
+        // would skip each of those WALs and remove no entry. Its flags are then
+        // corrected as the pass's tail corrects them, from one listing instead
+        // of a read of every live writer's WAL and a second listing.
+        if local {
+            let entries = self.local_staging_entries().await?;
+            if entries.iter().all(|entry| {
+                entry.is_dir && self.staging_append_is_inflight(&entry.staging_snapshot_id)
+            }) {
+                if !self.has_inflight_staging_appends() {
+                    self.staging_may_have_files()
+                        .store(!entries.is_empty(), Ordering::Release);
+                    self.staging_wal_present().store(false, Ordering::Release);
+                }
+                return Ok(());
+            }
+        }
 
         let mut located_wals = self.read_staging_wals().await?;
         // Sort by the staging snapshot id rather than `wal.created_at`. The
@@ -2710,6 +2727,41 @@ impl CayenneTableProvider {
     pub async fn recover_incomplete_writes(&self) -> Result<()> {
         let _write_guard = self.write_lock_arc().lock_owned().await;
         self.ensure_no_incomplete_write().await
+    }
+
+    /// The children of a local table's `_staging/` (none when it does not
+    /// exist), listed in one blocking call: the pre-write gate lists it on
+    /// every write, and each `tokio::fs` step is a trip of its own to the
+    /// blocking pool. An entry whose type cannot be read is listed as a file,
+    /// which sends recovery down its full pass.
+    async fn local_staging_entries(&self) -> Result<Vec<LocalStagingEntry>> {
+        let staging_root =
+            Self::snapshot_dir_path(self.table_path(), self.table_id(), STAGING_DIR_NAME);
+        tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&staging_root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok(LocalStagingEntry {
+                        staging_snapshot_id: format!(
+                            "{STAGING_DIR_NAME}/{}",
+                            entry.file_name().to_string_lossy()
+                        ),
+                        is_dir: entry.file_type().is_ok_and(|t| t.is_dir()),
+                    })
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|join_error| Error::Internal {
+            table: self.table_name().to_string(),
+            message: format!("Failed to list the table's staging directory: {join_error}"),
+        })?
+        .map_err(|source| Error::IoError { source })
     }
 
     async fn read_staging_wals(&self) -> Result<Vec<LocatedStagingWal>> {
