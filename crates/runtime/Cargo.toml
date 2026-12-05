@@ -249,6 +249,7 @@ yaml = { path = "../yaml" }
 
 [dev-dependencies]
 anyhow.workspace = true
+object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which
 # needs a source.
 runtime-acceleration = { path = "../runtime-acceleration", features = ["test-support"] }

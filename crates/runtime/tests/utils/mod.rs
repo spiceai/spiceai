@@ -496,6 +496,25 @@ pub(crate) fn init_tracing_with_task_history_plan_capture(
     (guard, provider)
 }
 
+/// Export every finished `task_history` span without blocking the test's runtime.
+///
+/// `SdkTracerProvider::force_flush` blocks its thread until the batch processor
+/// finishes exporting. Under `#[tokio::test]` that thread is the only one driving
+/// the runtime, so an export that needs the runtime to make progress stalls until
+/// the processor's 30-second timeout, which drops the batch. Flushing from a
+/// blocking-pool thread leaves the runtime free to run.
+///
+/// A flush error is printed rather than returned, so the wait that follows still
+/// decides the test, and its failure arrives beside the error that explains it.
+pub(crate) async fn flush_task_history(provider: &SdkTracerProvider) {
+    let provider = provider.clone();
+    match tokio::task::spawn_blocking(move || provider.force_flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("task_history flush failed: {e}"),
+        Err(e) => eprintln!("task_history flush task did not complete: {e}"),
+    }
+}
+
 /// Response structure for xAI models list API
 #[derive(Debug, Deserialize)]
 struct XaiModelsResponse {

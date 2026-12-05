@@ -4129,6 +4129,7 @@ impl DataAccelerator for CayenneAccelerator {
         Some(data_accelerator_api::WriterRole {
             writes: catalog.writer_watch(&name)?,
             writer: catalog.writer_identity(&name)?,
+            reopens: catalog.reopen_watch(&name)?,
         })
     }
 

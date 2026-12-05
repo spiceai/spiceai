@@ -8670,24 +8670,43 @@ async fn reload_when_shared_sink_is_recorded(
 const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 
 /// Ask for `dataset` to be reloaded once this instance starts or stops
-/// writing its acceleration: a takeover reopens it from the committed state
-/// and starts its refresh, a handover stops it. `built_as_writer` is the role
-/// the table was built for, so a change between reading the role and starting
-/// this watch reloads it too. The task belongs to the table: while the table
-/// still serves the wrong role, because a reload failed (its source could not
-/// be reached, say), it asks again, and a reload that replaces the table ends
-/// it.
+/// writing its acceleration, or the engine asks for it to be reopened: a
+/// takeover reopens it from the committed state and starts its refresh, a
+/// handover stops it, and a reopen replaces a table whose in-memory view may
+/// differ from what committed with one built from it. `built_as_writer` is the
+/// role the table was built for, and a reopen requested after the role was read
+/// counts, so a change between reading the role and starting this watch reloads
+/// it too. The task belongs to the table: while the table still serves the
+/// wrong role or still needs reopening, because a reload failed (its source
+/// could not be reached, say), it asks again, and a reload that replaces the
+/// table ends it.
 async fn watch_writer_role(
-    role: data_accelerator_api::WriterRole,
+    mut role: data_accelerator_api::WriterRole,
     built_as_writer: bool,
     dataset: TableReference,
     reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
 ) {
-    let mut role = role.writes;
+    // Stays set once requested: only the reload that replaces this table ends
+    // the need, and it ends this task with it.
+    let mut reopen = false;
     loop {
-        if *role.borrow_and_update() == built_as_writer {
-            if role.changed().await.is_err() {
-                return;
+        if role.reopens.has_changed().unwrap_or(false) {
+            role.reopens.mark_unchanged();
+            reopen = true;
+        }
+        if *role.writes.borrow_and_update() == built_as_writer && !reopen {
+            tokio::select! {
+                changed = role.writes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = role.reopens.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    reopen = true;
+                }
             }
             continue;
         }
@@ -8695,7 +8714,7 @@ async fn watch_writer_role(
             return;
         }
         tokio::select! {
-            changed = role.changed() => {
+            changed = role.writes.changed() => {
                 if changed.is_err() {
                     tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY).await;
                 }
@@ -8708,6 +8727,95 @@ async fn watch_writer_role(
 impl Drop for DataFusion {
     fn drop(&mut self) {
         tracing::debug!("DataFusion resources cleanup");
+    }
+}
+
+#[cfg(test)]
+mod writer_role_watch_tests {
+    use super::{TableReference, watch_writer_role};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, watch};
+
+    struct Watched {
+        writes: watch::Sender<bool>,
+        reopens: watch::Sender<u64>,
+        reloads: mpsc::UnboundedReceiver<TableReference>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A watch over a table built as the writer. `before_spawn` runs after the
+    /// role was read and before the watch starts, as a request made while the
+    /// table is being built would.
+    fn watched(before_spawn: impl FnOnce(&watch::Sender<bool>, &watch::Sender<u64>)) -> Watched {
+        let (writes, writes_rx) = watch::channel(true);
+        let (reopens, reopens_rx) = watch::channel(0_u64);
+        let role = data_accelerator_api::WriterRole {
+            writes: writes_rx,
+            writer: watch::channel(None).1,
+            reopens: reopens_rx,
+        };
+        before_spawn(&writes, &reopens);
+        let (sender, reloads) = mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_writer_role(
+            role,
+            true,
+            TableReference::bare("orders"),
+            sender,
+        ));
+        Watched {
+            writes,
+            reopens,
+            reloads,
+            task,
+        }
+    }
+
+    async fn next_reload(watched: &mut Watched) -> Option<TableReference> {
+        tokio::time::timeout(Duration::from_millis(500), watched.reloads.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_reopen_reloads_the_dataset_once() {
+        let mut watched = watched(|_, _| {});
+        assert_eq!(next_reload(&mut watched).await, None, "nothing asked yet");
+        watched.reopens.send_modify(|requests| *requests += 1);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a reopen asks for a reload"
+        );
+        assert_eq!(
+            next_reload(&mut watched).await,
+            None,
+            "one request asks once until the retry"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reopen_requested_while_the_table_was_built_reloads_it() {
+        let mut watched = watched(|_, reopens| reopens.send_modify(|requests| *requests += 1));
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a reopen requested after the role was read still reloads"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_change_of_writer_still_reloads() {
+        let mut watched = watched(|_, _| {});
+        watched.writes.send_replace(false);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a handover asks for a reload"
+        );
+        watched.task.abort();
     }
 }
 

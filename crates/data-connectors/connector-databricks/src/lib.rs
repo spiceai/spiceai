@@ -1094,7 +1094,7 @@ impl DataConnectorFactory for DatabricksFactory {
                 match databricks_result {
                     Ok(databricks) => {
                         if let Some(reservation) = rate_control_reservation {
-                            reservation.commit().await;
+                            reservation.commit().await?;
                         }
                         Ok(Arc::new(databricks) as Arc<dyn DataConnector>)
                     }

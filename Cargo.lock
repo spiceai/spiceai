@@ -17770,6 +17770,7 @@ dependencies = [
  "ns_lookup",
  "object_store 0.13.2",
  "object_store_occ",
+ "object_store_sim",
  "opendal",
  "opendal-http-transport-reqwest",
  "opentelemetry 0.32.0",

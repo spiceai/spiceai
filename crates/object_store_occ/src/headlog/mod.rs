@@ -260,6 +260,14 @@ impl Writer {
         &self.state
     }
 
+    /// The generation this writer took the head over at. Unlike the lease in
+    /// [`Self::state`], which records the last head read and may be a later
+    /// writer's, it never changes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Read the shared head again: `None` while it is still the head this
     /// writer last published or read, otherwise the head there now, as after a
     /// takeover. One conditional GET, which transfers no head while it is
@@ -488,6 +496,21 @@ impl Writer {
             }
         }
         Err(Error::RetryExhausted)
+    }
+
+    /// Learn `attempt`'s outcome from the head without sending it again: `Some`
+    /// once the head settles it, `None` while the head is still at the version
+    /// the attempt replaces, so it may yet land. A caller that will not resend
+    /// it (its own caller was already told the outcome is unknown) fences it
+    /// instead by taking the log over at a new generation, which moves the head
+    /// off that version.
+    /// # Errors
+    /// An unreadable head or missing referenced object returns an error; nothing is written.
+    pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
+        self.validate_attempt(attempt)?;
+        self.pending = Some(attempt.attempt_id.clone());
+        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        self.classify(attempt, state).await
     }
 
     /// Resolve from retained history; if the base version still exists, retry
