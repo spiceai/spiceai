@@ -44,6 +44,7 @@ async fn start() -> Result<(Arc<Runtime>, String), String> {
 
     let rt = Arc::new(
         Runtime::builder()
+            .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_app(AppBuilder::new("trace_id_test").build())
             .build()
             .await,
