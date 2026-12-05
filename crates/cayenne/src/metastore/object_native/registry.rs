@@ -627,21 +627,33 @@ impl ObjectNativeCatalog {
     /// its own for it ([`new_dataset_folder`]). When another instance registered the
     /// dataset between that lookup and this create, the minted folder is a proposal
     /// that lost: the folder is not part of the dataset's definition, so the dataset
-    /// opens in the folder it is stored in, as a lookup after the other create would
-    /// have found. Any other path is returned as given, so a data location the
-    /// Spicepod moved is still compared as a setting.
+    /// opens in the folder its log is in, as a lookup after the other create would
+    /// have found. That is the stored table's path, or, when its table is gone (a
+    /// drop between the two), the same data path in the log's folder, so the files
+    /// and the log still share one folder. Any other path is returned as given, so
+    /// a data location the Spicepod moved is still compared as a setting.
     async fn adopt_stored_folder(
         &self,
         name: &str,
         domain: &Domain,
         base_path: String,
     ) -> CatalogResult<String> {
-        if self.folder_named_by(name, &base_path).is_none() {
+        let Some(minted) = self.folder_named_by(name, &base_path) else {
+            return Ok(base_path);
+        };
+        if minted == domain.folder || domain.folder.is_empty() || !self.holds_data_at(&base_path) {
             return Ok(base_path);
         }
         match domain.get_table(name).await {
             Ok(stored) if self.folder_named_by(name, &stored.path).is_some() => Ok(stored.path),
-            Ok(_) | Err(CatalogError::TableNotFound { .. }) => Ok(base_path),
+            Ok(_) => Ok(base_path),
+            Err(CatalogError::TableNotFound { .. }) => Ok(base_path
+                .trim_end_matches('/')
+                .strip_suffix(&format!("{minted}/data"))
+                .map_or_else(
+                    || base_path.clone(),
+                    |prefix| format!("{prefix}{}/data", domain.folder),
+                )),
             Err(error) => Err(error),
         }
     }
