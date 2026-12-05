@@ -436,7 +436,7 @@ So when the dataset starts and its location-scoped slot is in place, Spice drops
 Dataset 'orders': dropped replication slot `spice_orders_fa4974_f65e2cb2`, the slot it used before its slot was named for its state location, so the source no longer retains WAL for it. A rollback to the previous release rebuilds this acceleration from the source. See: https://spiceai.org/docs/components/data-connectors/postgres
 ```
 
-**Rollback reloads from the source.** A rollback to the previous release finds its slot missing and rebuilds the acceleration from a fresh read of the source (`rebuild_cause=retention_lost`), even with `pg_replication_initial_snapshot: disabled`. It costs a first load, not data: PostgreSQL still has the rows.
+**Rollback reloads from the source.** A rollback to the previous release finds its slot missing and creates it again. The new slot starts past the position the previous release recorded as applied, so it rebuilds the acceleration from a fresh read of the source (`rebuild_cause=acknowledged_past`), even with `pg_replication_initial_snapshot: disabled`. It costs a first load, not data: PostgreSQL still has the rows.
 
 If a consumer still holds the previous slot (for example, an instance of the previous release that has not stopped yet), Spice leaves it in place, logs that at INFO, and drops it the next time the dataset starts while nothing uses it. If the drop fails, Spice logs a WARN with the cause and the `pg_drop_replication_slot` statement, keeps loading the dataset, and tries again at the next start. Dropping needs the `REPLICATION` attribute the CDC role already has.
 

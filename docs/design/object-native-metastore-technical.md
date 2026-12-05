@@ -844,7 +844,9 @@ copy kept for rollback used an instance-scoped name, which nothing consumes
 after the upgrade. Once the location-scoped slot is in place, the attaching
 writer drops that slot if it is inactive, so the source does not retain WAL for
 it ([#16917](https://github.com/spiceai/spiceai/pull/16917)). A rollback finds
-the slot missing and rebuilds from the source (`rebuild_cause=retention_lost`);
+the slot missing and creates it again; the new slot starts past the position
+the rollback copy recorded, so it rebuilds from the source
+(`rebuild_cause=acknowledged_past`);
 see
 [PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade).
 An explicitly configured `pg_replication_slot` is shared by both copies, so a
@@ -2188,7 +2190,9 @@ committed file sets, CDC, and the data-file lifecycle.
   the location-scoped slot is in place, the attaching writer drops that slot if
   it is inactive, so the source does not retain WAL for it
   ([#16917](https://github.com/spiceai/spiceai/pull/16917)). A rollback finds
-  the slot missing and rebuilds from the source (`rebuild_cause=retention_lost`).
+  the slot missing and creates it again; the new slot starts past the position
+  the rollback copy recorded, so it rebuilds from the source
+  (`rebuild_cause=acknowledged_past`).
   An explicitly configured slot keeps its configured name across upgrades: if
   its acknowledged position exceeds the durable position in the copy being
   opened, that copy rebuilds from the source before resuming
@@ -2196,8 +2200,9 @@ committed file sets, CDC, and the data-file lifecycle.
   The engine check is `test/spicescript/cayenne-vnext-rollback.yaml`: both slot
   policies against both release lines, with source row oracles, slot identities
   and positions; a default slot is dropped after the upgrade and a rollback
-  rebuilds with `rebuild_cause=retention_lost`, and a rebuild is also required
-  for the explicitly shared slot after the upgraded copy has acknowledged past it.
+  rebuilds with `rebuild_cause=acknowledged_past` from the slot it creates again,
+  and the explicitly shared slot requires the same rebuild after the upgraded
+  copy has acknowledged past it.
 - **Prerequisites:** data placement (step 6). Until then data files are on the
   writer's local disk, so a standby could neither read them nor take over
   (model: `standby-local-files`).

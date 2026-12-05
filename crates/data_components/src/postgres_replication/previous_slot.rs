@@ -25,8 +25,10 @@ limitations under the License.
 //!
 //! So once the location-scoped slot is in place, [`drop_previous_slot`] drops
 //! the previous one in the same setup session. A rollback to the previous
-//! release finds its slot missing and rebuilds the acceleration from the source
-//! (`rebuild_cause="retention_lost"`): it costs a first load, not data, and no
+//! release finds its slot missing and creates it again, and the new slot starts
+//! past the position its copy recorded as applied, so it rebuilds the
+//! acceleration from the source (`rebuild_cause="acknowledged_past"`): it costs
+//! a first load, not data, and no
 //! busy source accumulates WAL for a slot nobody reads.
 
 use super::config;
