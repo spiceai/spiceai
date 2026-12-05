@@ -521,7 +521,11 @@ async fn opened_cache_keeps_the_floor_free() {
         .await
         .expect("open");
         let stats = cache.stats();
-        assert_eq!(volume_floor_bytes(TIB, in_container), floor, "{in_container}");
+        assert_eq!(
+            volume_floor_bytes(TIB, in_container),
+            floor,
+            "{in_container}"
+        );
         assert_eq!(
             stats.capacity_bytes,
             200 * GIB - floor,

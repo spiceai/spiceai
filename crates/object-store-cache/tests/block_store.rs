@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use object_store_cache::testing::{BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, entry_len};
+use object_store_cache::testing::{
+    BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, entry_len,
+};
 
 use crate::support::reclaim_one;
 

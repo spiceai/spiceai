@@ -87,18 +87,18 @@ impl BlockKey {
     /// digest collision is a miss rather than another block's bytes: the
     /// store and path each as a u64 length and their bytes, then the object
     /// size, block size and index, all little-endian.
-    #[must_use]
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn encode(&self) -> &[u8] {
-        &self.enc
-    }
-
-    /// [`BlockKey::encode`], shared rather than copied.
     pub(crate) fn encoded(&self) -> &Arc<[u8]> {
         &self.enc
     }
 
-    /// Parses [`BlockKey::encode`]'s output; `None` for anything else.
+    /// A copy of the canonical encoding.
+    #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn encode(&self) -> Vec<u8> {
+        self.enc.to_vec()
+    }
+
+    /// Parses the canonical encoding; `None` for anything else.
     #[must_use]
     pub fn decode(buf: &[u8]) -> Option<Self> {
         let mut at = 0usize;
@@ -135,8 +135,8 @@ impl BlockKey {
         start.saturating_add(block).min(size) - start.min(size)
     }
 
-    /// 128-bit digest of [`BlockKey::encode`], used as the file name and the
-    /// in-memory index key.
+    /// 128-bit digest of the canonical encoding, used as the file name and
+    /// the in-memory index key.
     #[must_use]
     pub fn digest(&self) -> Digest {
         self.digest
@@ -167,7 +167,7 @@ impl Debug for BlockKey {
             .field("object_size", &self.object.object_size)
             .field("block_size", &self.object.block_size)
             .field("index", &self.index)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

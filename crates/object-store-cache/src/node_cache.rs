@@ -445,6 +445,9 @@ enum Shared {
 /// fetch's state.
 type Waiter = (usize, watch::Receiver<Slot>);
 
+/// Blocks a caller leads the fetch of, by position, with their claims.
+type Led = Vec<(usize, SlotGuard)>;
+
 /// A block's digest and the eviction generation of the read that claimed it:
 /// reads of another generation never share a fetch.
 type FlightKey = (Digest, u64);
@@ -690,7 +693,7 @@ impl Hold {
         size: u64,
         put: &PutResult,
         keys: &[BlockKey],
-    ) -> Option<(Arc<Ticket>, Vec<(usize, SlotGuard)>)> {
+    ) -> Option<(Arc<Ticket>, Led)> {
         let mut gates = self.core.gates.lock();
         let mut held = self.paths.lock();
         let (path, entry) = held.get_key_value(location.as_ref())?;
@@ -2293,7 +2296,7 @@ impl Core {
         keys: &[BlockKey],
         record: bool,
         generation: u64,
-    ) -> (Vec<(usize, SlotGuard)>, Vec<Waiter>) {
+    ) -> (Led, Vec<Waiter>) {
         let digests: Vec<Digest> = keys.iter().map(BlockKey::digest).collect();
         if record {
             self.record_reads(&digests);
@@ -3037,10 +3040,11 @@ impl Staging {
         let Some(file) = self.file.get().map(Arc::clone).filter(|_| run > 1) else {
             return VecDeque::new();
         };
-        let Some(mut permits) = u32::try_from(run)
-            .ok()
-            .and_then(|n| Arc::clone(&self.core.upload_permits).try_acquire_many_owned(n).ok())
-        else {
+        let Some(mut permits) = u32::try_from(run).ok().and_then(|n| {
+            Arc::clone(&self.core.upload_permits)
+                .try_acquire_many_owned(n)
+                .ok()
+        }) else {
             return VecDeque::new();
         };
         let b = self.core.tuning.block_bytes;
@@ -3049,7 +3053,9 @@ impl Staging {
             .map(|i| to_usize(b.min(size.saturating_sub(i.saturating_mul(b)))))
             .collect();
         let Ok(blocks) = self
-            .run_staged(StagingOp::Read, move || read_staged_run(&file, start, &lens))
+            .run_staged(StagingOp::Read, move || {
+                read_staged_run(&file, start, &lens)
+            })
             .await
         else {
             return VecDeque::new();
@@ -3344,15 +3350,14 @@ impl AdmitUpload {
             };
             // Back-pressure per block: waits for an earlier block to be
             // written rather than drop this one.
-            let permit = match permit {
-                Some(permit) => permit,
-                None => match Arc::clone(&core.upload_permits).acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        add(&core.counters.dropped_fills, 1);
-                        continue;
-                    }
-                },
+            let permit = if let Some(permit) = permit {
+                permit
+            } else {
+                let Ok(permit) = Arc::clone(&core.upload_permits).acquire_owned().await else {
+                    add(&core.counters.dropped_fills, 1);
+                    continue;
+                };
+                permit
             };
             let job = WriteJob {
                 key,

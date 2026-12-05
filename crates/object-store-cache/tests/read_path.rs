@@ -42,7 +42,9 @@ use object_store::{
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions,
 };
-use object_store_cache::testing::{self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning};
+use object_store_cache::testing::{
+    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning,
+};
 use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
