@@ -247,8 +247,9 @@ impl ObjectStore {
     /// `${sources.<name>.shared_bucket}`), from every lease object (a JSON
     /// file in a `leases/` folder, not a handoff request) except the name
     /// registry's (under `catalog/`), as [`count_lease_holders`] counts them.
-    /// Each of `groups` names, comma-separated, datasets that share one change
-    /// source's consumer: the consumer's lease is their unit.
+    /// Each of `groups` (`<consumer>=<dataset>,<dataset>...`) names a change
+    /// source's consumer and the datasets that share it: see
+    /// [`SharedConsumer`].
     /// One row per holder, the largest count first, as `writes`. Read straight
     /// from the bucket, so it shares no code with Spice.
     async fn lease_holders(
@@ -286,10 +287,10 @@ impl ObjectStore {
                 .with_context(|| format!("Lease '{key}' is not JSON"))?;
             records.push((key, record));
         }
-        let groups: Vec<Vec<&str>> = groups
+        let groups = groups
             .iter()
-            .map(|group| group.split(',').filter(|name| !name.is_empty()).collect())
-            .collect();
+            .map(|group| SharedConsumer::parse(group))
+            .collect::<Result<Vec<_>>>()?;
         let counts = count_lease_holders(&records, &groups)?;
         Ok(TextResult {
             columns: vec!["writes".into()],
@@ -371,24 +372,49 @@ impl ObjectCommand {
     }
 }
 
+/// Datasets that share one change source's consumer, as a script names
+/// them: `<consumer>=<dataset>,<dataset>...`, where `<consumer>` is the slug
+/// in the consumer's lease file name, `leases/consumer-<consumer>-<digest>.
+/// json` (`postgres-slot-<slot>` for a PostgreSQL slot, with `_` as `-`).
+#[derive(Debug)]
+struct SharedConsumer<'a> {
+    consumer: &'a str,
+    members: Vec<&'a str>,
+}
+
+impl<'a> SharedConsumer<'a> {
+    fn parse(group: &'a str) -> Result<Self> {
+        let (consumer, members) = group.split_once('=').with_context(|| {
+            format!("`{group}` names no consumer: write `<consumer>=<dataset>,<dataset>...`")
+        })?;
+        let members: Vec<&str> = members.split(',').filter(|name| !name.is_empty()).collect();
+        anyhow::ensure!(
+            !consumer.is_empty() && !members.is_empty(),
+            "`{group}` must name a consumer and its datasets: `<consumer>=<dataset>,<dataset>...`"
+        );
+        Ok(Self { consumer, members })
+    }
+}
+
 /// How many write units each instance holds among the lease objects
 /// `records` (each one's key and contents), the largest count first.
 ///
 /// Every lease is a unit, except the own leases (`<datasets>/<folder>/leases/
-/// writer.json`) of each group in `groups`: datasets that share a change
-/// source's consumer, whose lease (`leases/consumer-*.json`) is their unit.
-/// A group's own leases fold into a consumer's lease only when that
-/// consumer's holder holds every one of them, as Cayenne requires of a
-/// consumer's writer. Otherwise each counts as a unit of its own, so a
-/// consumer split between instances never counts as balanced.
+/// writer.json`) of the members of each of `groups`, which fold into their
+/// consumer's lease, the group's unit, only while the group is held whole as
+/// Cayenne requires before it writes: one held consumer lease, and one held
+/// own lease per member, each counting for the instance the consumer's
+/// does. Otherwise every one of those leases counts as a unit of its own, so
+/// a consumer split between instances, handed to different instances, or
+/// missing a member never counts as balanced.
 ///
-/// A unit counts for its `handoff-to` while a handoff is under way, or else
+/// A lease counts for its `handoff-to` while a handoff is under way, or else
 /// its `holder-identity`. A released lease (a zero `lease-duration-ms` handed
 /// to nobody) counts for no one. `holder-process` does not tell units apart:
 /// every lease one process holds names the same process.
 fn count_lease_holders(
     records: &[(String, serde_json::Value)],
-    groups: &[Vec<&str>],
+    groups: &[SharedConsumer<'_>],
 ) -> Result<Vec<usize>> {
     let mut leases = Vec::with_capacity(records.len());
     for (key, record) in records {
@@ -396,23 +422,31 @@ fn count_lease_holders(
             leases.push(lease);
         }
     }
-    let consumers: Vec<&HeldLease> = leases
-        .iter()
-        .filter(|lease| is_consumer_lease(&lease.key))
-        .collect();
     let mut folded = std::collections::BTreeSet::<&str>::new();
     for group in groups {
-        let members: Vec<&HeldLease> = leases
+        let consumers: Vec<&HeldLease> = leases
             .iter()
-            .filter(|lease| is_own_lease_of(&lease.key, group))
+            .filter(|lease| is_consumer_lease(&lease.key, group.consumer))
             .collect();
-        let held_together = consumers.iter().any(|consumer| {
-            members.iter().all(|member| {
-                member.counts_for == consumer.counts_for || member.identity == consumer.identity
-            })
+        let [consumer] = consumers.as_slice() else {
+            continue;
+        };
+        let mut members = Vec::with_capacity(group.members.len());
+        let whole = group.members.iter().all(|dataset| {
+            let own: Vec<&HeldLease> = leases
+                .iter()
+                .filter(|lease| is_own_lease_of(&lease.key, dataset))
+                .collect();
+            match own.as_slice() {
+                [lease] if lease.counts_for == consumer.counts_for => {
+                    members.push(lease.key.as_str());
+                    true
+                }
+                _ => false,
+            }
         });
-        if held_together {
-            folded.extend(members.iter().map(|member| member.key.as_str()));
+        if whole {
+            folded.extend(members);
         }
     }
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -431,7 +465,6 @@ struct HeldLease {
     key: String,
     /// `handoff-to` while a handoff is under way, or else `holder-identity`.
     counts_for: String,
-    identity: String,
 }
 
 impl HeldLease {
@@ -453,41 +486,43 @@ impl HeldLease {
         Ok(Some(Self {
             key: key.to_string(),
             counts_for: handoff_to.unwrap_or(identity).to_string(),
-            identity: identity.to_string(),
         }))
     }
 }
 
-/// Whether `key` is a consumer's lease: `leases/consumer-*.json`.
-fn is_consumer_lease(key: &str) -> bool {
+/// Whether `key` is the lease of consumer `consumer`:
+/// `leases/consumer-<consumer>-<16 hex digits>.json`.
+fn is_consumer_lease(key: &str, consumer: &str) -> bool {
     let mut parts = key.rsplit('/');
-    matches!(
-        (parts.next(), parts.next()),
-        (Some(file), Some("leases")) if file.starts_with("consumer-")
-    )
+    let (Some(file), Some("leases")) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    file.strip_prefix("consumer-")
+        .and_then(|rest| rest.strip_prefix(consumer))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|digest| digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Whether `key` is the own lease of a dataset in `group`: a `writer.json`
-/// in the `leases/` folder of the dataset's folder, which Cayenne names
+/// Whether `key` is the own lease of dataset `dataset`: a `writer.json` in
+/// the `leases/` folder of the dataset's folder, which Cayenne names
 /// `<slug>-<UUID>` (see [`folder_slug`]).
-fn is_own_lease_of(key: &str, group: &[&str]) -> bool {
+fn is_own_lease_of(key: &str, dataset: &str) -> bool {
     let mut parts = key.rsplit('/');
     let (Some("writer.json"), Some("leases"), Some(folder)) =
         (parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
-    group.iter().any(|dataset| {
-        folder
-            .strip_prefix(&folder_slug(dataset))
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|uuid| {
-                uuid.len() == 36
-                    && uuid
-                        .bytes()
-                        .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
-            })
-    })
+    folder
+        .strip_prefix(&folder_slug(dataset))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|uuid| {
+            uuid.len() == 36
+                && uuid
+                    .bytes()
+                    .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+        })
 }
 
 /// The start of the folder name Cayenne gives dataset `name` in a state
@@ -938,7 +973,7 @@ impl Source for ObjectStore {
                 self.lease_holders(bucket, prefix, groups).await
             }
             _ => bail!(
-                "an object store answers only `lease-holders <bucket> <prefix> [<dataset>,<dataset>...]...`, not `{sql}`; mirror its rows into a database"
+                "an object store answers only `lease-holders <bucket> <prefix> [<consumer>=<dataset>,<dataset>...]...`, not `{sql}`; mirror its rows into a database"
             ),
         }
     }
@@ -1068,7 +1103,7 @@ mod object_command_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_lease_holders, parse_key_sizes};
+    use super::{SharedConsumer, count_lease_holders, parse_key_sizes};
     use serde_json::json;
 
     fn lease(holder: &str, process: &str) -> serde_json::Value {
@@ -1088,8 +1123,40 @@ mod tests {
         format!("v1/datasets/{slug}-0193a1b2-c3d4-7e5f-8a9b-{n:012x}/leases/writer.json")
     }
 
-    fn groups<'a>(groups: &[&[&'a str]]) -> Vec<Vec<&'a str>> {
-        groups.iter().map(|group| group.to_vec()).collect()
+    /// Consumer `slug`'s lease.
+    fn consumer(slug: &str) -> String {
+        format!("v1/leases/consumer-{slug}-0123456789abcdef.json")
+    }
+
+    fn handed(from: &str, to: &str) -> serde_json::Value {
+        let mut record = lease(from, &format!("{from}-process"));
+        record["handoff-to"] = json!(to);
+        record
+    }
+
+    fn released(holder: &str) -> serde_json::Value {
+        let mut record = lease(holder, &format!("{holder}-process"));
+        record["lease-duration-ms"] = json!(0);
+        record
+    }
+
+    fn held(holder: &str) -> serde_json::Value {
+        lease(holder, &format!("{holder}-process"))
+    }
+
+    fn groups(groups: &[&'static str]) -> Vec<SharedConsumer<'static>> {
+        groups
+            .iter()
+            .map(|group| SharedConsumer::parse(group).expect("group"))
+            .collect()
+    }
+
+    /// Standalone units: `a` for A, then `b` for B.
+    fn standalone(a: u32, b: u32) -> Vec<(String, serde_json::Value)> {
+        (0..a)
+            .map(|i| (own(&format!("d{i}"), i), held("a")))
+            .chain((a..a + b).map(|i| (own(&format!("d{i}"), i), held("b"))))
+            .collect()
     }
 
     /// Nine held write units split five and four, every lease of an instance
@@ -1099,68 +1166,102 @@ mod tests {
     /// for nobody.
     #[test]
     fn each_unit_counts_once_for_its_holder_and_a_released_lease_for_none() {
-        let mut records = Vec::new();
-        let mut add = |key: String, record: serde_json::Value| records.push((key, record));
-        // A: four single-dataset units and one shared-slot unit with two members.
-        for i in 0..4 {
-            add(own(&format!("d{i}"), i), lease("a", "a-process"));
-        }
-        add(
-            "v1/leases/consumer-slot.json".into(),
-            lease("a", "a-process"),
-        );
-        add(own("s1", 10), lease("a", "a-process"));
-        add(own("s2", 11), lease("a", "a-process"));
-        // B: three units, and a fourth A is handing over to it.
-        for i in 4..7 {
-            add(own(&format!("d{i}"), i), lease("b", "b-process"));
-        }
-        // A shared-slot unit A is handing over to B: its members' own leases
-        // still name A.
-        let mut handed = lease("a", "a-process");
-        handed["handoff-to"] = json!("b");
-        add("v1/leases/consumer-slot2.json".into(), handed);
-        add(own("s3", 12), lease("a", "a-process"));
-        add(own("s4", 13), lease("a", "a-process"));
+        let mut records = standalone(4, 3);
+        // A: one shared-slot unit with two members.
+        records.push((consumer("postgres-slot-x"), held("a")));
+        records.push((own("s1", 10), held("a")));
+        records.push((own("s2", 11), held("a")));
+        // A shared-slot unit A is handing over to B, members and all.
+        records.push((consumer("postgres-slot-y"), handed("a", "b")));
+        records.push((own("s3", 12), handed("a", "b")));
+        records.push((own("s4", 13), handed("a", "b")));
         // A lease its holder released on shutdown, still naming it.
-        let mut released = lease("c", "c-process");
-        released["lease-duration-ms"] = json!(0);
-        add(own("d8", 8), released);
+        records.push((own("d8", 8), released("c")));
 
         assert_eq!(
-            count_lease_holders(&records, &groups(&[&["s1", "s2"], &["s3", "s4"]])).expect("count"),
+            count_lease_holders(
+                &records,
+                &groups(&["postgres-slot-x=s1,s2", "postgres-slot-y=s3,s4"])
+            )
+            .expect("count"),
             vec![5, 4]
         );
     }
 
     /// A consumer whose members' own leases two instances hold is not one
-    /// unit: each member counts for its own holder, so the split never
-    /// matches a balanced count.
+    /// unit: each of its leases counts for its own holder, so the split
+    /// never matches a balanced count.
     #[test]
-    fn a_consumer_split_between_instances_counts_each_member() {
-        let mut records = Vec::new();
-        for i in 0..4 {
-            records.push((own(&format!("d{i}"), i), lease("a", "a-process")));
-        }
-        for i in 4..8 {
-            records.push((own(&format!("d{i}"), i), lease("b", "b-process")));
-        }
-        records.push((
-            "v1/leases/consumer-slot.json".into(),
-            lease("a", "a-process"),
-        ));
-        records.push((own("s1", 10), lease("a", "a-process")));
-        records.push((own("s2", 11), lease("b", "b-process")));
-        let shared = groups(&[&["s1", "s2"]]);
+    fn a_consumer_split_between_instances_counts_each_lease() {
+        let shared = groups(&["postgres-slot-x=s1,s2"]);
+        let mut records = standalone(4, 4);
+        records.push((consumer("postgres-slot-x"), held("a")));
+        records.push((own("s1", 10), held("a")));
+        records.push((own("s2", 11), held("b")));
         assert_eq!(
             count_lease_holders(&records, &shared).expect("count"),
             vec![6, 5]
         );
         // Held together, the same nine units split five and four.
-        records.last_mut().expect("s2").1 = lease("a", "a-process");
+        records.last_mut().expect("s2").1 = held("a");
         assert_eq!(
             count_lease_holders(&records, &shared).expect("count"),
             vec![5, 4]
+        );
+    }
+
+    /// A group folds only into its own consumer's lease, never into another
+    /// consumer's that its members' holder happens to hold.
+    #[test]
+    fn a_group_folds_only_into_its_own_consumer() {
+        let mut records = standalone(3, 4);
+        // Consumer x on A, but both its members on B.
+        records.push((consumer("postgres-slot-x"), held("a")));
+        records.push((own("s1", 10), held("b")));
+        records.push((own("s2", 11), held("b")));
+        // Consumer y and its members on B.
+        records.push((consumer("postgres-slot-y"), held("b")));
+        records.push((own("s3", 12), held("b")));
+        records.push((own("s4", 13), held("b")));
+        assert_eq!(
+            count_lease_holders(
+                &records,
+                &groups(&["postgres-slot-x=s1,s2", "postgres-slot-y=s3,s4"])
+            )
+            .expect("count"),
+            vec![7, 4]
+        );
+    }
+
+    /// Members handed to an instance other than the consumer's do not fold.
+    #[test]
+    fn members_handed_elsewhere_than_the_consumer_do_not_fold() {
+        let mut records = standalone(4, 4);
+        records.push((consumer("postgres-slot-x"), handed("a", "b")));
+        records.push((own("s1", 10), handed("a", "c")));
+        records.push((own("s2", 11), held("b")));
+        assert_eq!(
+            count_lease_holders(&records, &groups(&["postgres-slot-x=s1,s2"])).expect("count"),
+            vec![6, 4, 1]
+        );
+    }
+
+    /// A consumer missing a member's own lease, released or never written, is
+    /// not a whole unit: its consumer and remaining member each count.
+    #[test]
+    fn a_consumer_missing_a_member_does_not_fold() {
+        let shared = groups(&["postgres-slot-x=s1,s2"]);
+        let mut records = standalone(4, 4);
+        records.push((consumer("postgres-slot-x"), held("a")));
+        records.push((own("s1", 10), held("a")));
+        assert_eq!(
+            count_lease_holders(&records, &shared).expect("count"),
+            vec![6, 4]
+        );
+        records.push((own("s2", 11), released("a")));
+        assert_eq!(
+            count_lease_holders(&records, &shared).expect("count"),
+            vec![6, 4]
         );
     }
 
@@ -1169,28 +1270,39 @@ mod tests {
     /// member's begins with, or a folder with no UUID, is not a member.
     #[test]
     fn only_a_named_members_own_lease_is_folded() {
-        let long = "a".repeat(45);
+        let group: &'static str = Box::leak(
+            format!("postgres-slot-x=s1,Sales.Orders,{}", "a".repeat(45)).into_boxed_str(),
+        );
         let records = vec![
-            (
-                "v1/leases/consumer-x.json".to_string(),
-                lease("a", "a-process"),
-            ),
-            (own("s1", 1), lease("a", "a-process")),
-            (own("sales-orders", 2), lease("a", "a-process")),
-            (own(&"a".repeat(40), 3), lease("a", "a-process")),
-            (own("s10", 4), lease("a", "a-process")),
-            (own("s1_x", 5), lease("a", "a-process")),
+            (consumer("postgres-slot-x"), held("a")),
+            (own("s1", 1), held("a")),
+            (own("sales-orders", 2), held("a")),
+            (own(&"a".repeat(40), 3), held("a")),
+            (own("s10", 4), held("a")),
+            (own("s1_x", 5), held("a")),
             (
                 "v1/datasets/s1-not-a-uuid/leases/writer.json".to_string(),
-                lease("a", "a-process"),
+                held("a"),
             ),
         ];
         assert_eq!(
-            count_lease_holders(&records, &groups(&[&["s1", "Sales.Orders", long.as_str()]]))
-                .expect("count"),
+            count_lease_holders(&records, &groups(&[group])).expect("count"),
             vec![4]
         );
         assert_eq!(count_lease_holders(&records, &[]).expect("count"), vec![7]);
+    }
+
+    #[test]
+    fn a_group_must_name_its_consumer_and_datasets() {
+        for group in ["s1,s2", "=s1,s2", "postgres-slot-x=", "postgres-slot-x=,"] {
+            assert!(
+                SharedConsumer::parse(group)
+                    .expect_err(group)
+                    .to_string()
+                    .contains("<consumer>=<dataset>,<dataset>..."),
+                "{group}"
+            );
+        }
     }
 
     #[test]
