@@ -3822,8 +3822,15 @@ mod tests {
             panic!("the commit of a caller that is gone must be refused: {refused:?}");
         };
         assert_eq!(error.code, rusqlite::ErrorCode::OperationAborted);
-        assert!(conn.is_autocommit(), "the refused transaction must have ended");
-        assert_eq!(count(&conn), 0, "the refused transaction must have rolled back");
+        assert!(
+            conn.is_autocommit(),
+            "the refused transaction must have ended"
+        );
+        assert_eq!(
+            count(&conn),
+            0,
+            "the refused transaction must have rolled back"
+        );
 
         let caller = Arc::new(());
         run_transaction_job(
