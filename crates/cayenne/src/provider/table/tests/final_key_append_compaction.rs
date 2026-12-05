@@ -883,17 +883,16 @@ async fn stage_streamed_append(
 /// The ids the table holds once reopened from its catalog, as after a restart.
 async fn ids_after_reopen(provider: &CayenneTableProvider, name: &str) -> Vec<i64> {
     let ctx = SessionContext::new();
-    let reopened =
-        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
-            .with_object_store(
-                provider
-                    .require_object_store()
-                    .expect("the table has a store")
-                    .clone(),
-            )
-            .open(name)
-            .await
-            .expect("reopen the table from its catalog");
+    let mut builder =
+        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env());
+    // A table with local data has no store; it reopens from its catalog alone.
+    if let Ok(store) = provider.require_object_store() {
+        builder = builder.with_object_store(store.clone());
+    }
+    let reopened = builder
+        .open(name)
+        .await
+        .expect("reopen the table from its catalog");
     scan_sorted_ids(&reopened).await
 }
 
@@ -4171,32 +4170,51 @@ async fn a_source_position_refused_at_a_seal_is_saved_by_the_periodic_tick() {
     );
 }
 
-/// Without a scheduled background pass, the flush that brings the current
-/// snapshot to its small-file trigger schedules the pass itself, so a table
-/// that receives no write after it is still compacted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_inline_flush_that_reaches_the_compaction_trigger_schedules_a_pass() {
-    const NAME: &str = "inline_flush_schedules_compaction";
-    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let (provider, _uploads) = table_in(
-        NAME,
-        vec![],
-        VortexConfig {
-            inline_max_rows: 100_000,
-            inline_max_bytes: 64 * 1024 * 1024,
-            inline_max_buffer_bytes: 64 * 1024 * 1024,
-            compaction_background_interval_ms: 3_600_000,
-            compaction_trigger_files: 4,
-            compaction_max_files_per_pick: 4,
-            ..VortexConfig::default()
-        },
-        Arc::clone(&bucket),
-        bucket,
-        NativeCatalogConfig::default(),
-    )
-    .await;
+/// What the inline flushes of
+/// [`assert_the_inline_flush_that_makes_compaction_due_schedules_it`] make due.
+#[derive(Clone, Copy)]
+enum FlushTrigger {
+    /// Each flush adds a file to the current snapshot: the small-file trigger.
+    SmallFiles,
+    /// Each flush folds the rows into a protected snapshot of their own: the
+    /// protected-snapshot trigger.
+    ProtectedSnapshots,
+}
+
+/// Without a scheduled background pass, the inline flush that makes a
+/// compaction pass due schedules it itself, so a table that receives no write
+/// after it is still compacted. `provider` keeps rows inline, and compacts at
+/// four files or four protected snapshots, whichever `trigger` names.
+async fn assert_the_inline_flush_that_makes_compaction_due_schedules_it(
+    provider: &CayenneTableProvider,
+    name: &str,
+    trigger: FlushTrigger,
+) {
+    let files = |provider: CayenneTableProvider| async move {
+        provider
+            .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+            .await
+            .map(|files| files.len())
+            .map_err(|error| error.to_string())
+    };
+    let compacted = |provider: CayenneTableProvider| async move {
+        match trigger {
+            FlushTrigger::SmallFiles => files(provider).await == Ok(1),
+            FlushTrigger::ProtectedSnapshots => provider.protected_snapshot_ids().len() < 4,
+        }
+    };
     for i in 0..4 {
-        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+        if i == 3 {
+            let made = match trigger {
+                FlushTrigger::SmallFiles => files(provider.clone_for_write()).await == Ok(3),
+                FlushTrigger::ProtectedSnapshots => provider.protected_snapshot_ids().len() == 3,
+            };
+            assert!(
+                made,
+                "premise: three flushes left three files or protected snapshots"
+            );
+        }
+        insert_batch(provider, rows(i * 50..(i + 1) * 50)).await;
         provider
             .flush_pending_maintenance()
             .await
@@ -4208,42 +4226,143 @@ async fn the_inline_flush_that_reaches_the_compaction_trigger_schedules_a_pass()
         assert_eq!(
             flushed,
             Ok(50),
-            "premise: the flush moves the rows to a file"
+            "premise: the flush moves the rows out of the inline tier"
         );
     }
     // Nothing writes after the fourth flush: only a pass that flush scheduled
-    // can rewrite its files.
-    let files = |provider: CayenneTableProvider| async move {
-        provider
-            .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
-            .await
-            .map(|files| files.len())
-            .map_err(|error| error.to_string())
-    };
-    let compacted = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while files(provider.clone_for_write()).await != Ok(1) {
+    // can compact what the flushes left.
+    let done = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !compacted(provider.clone_for_write()).await {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
     .is_ok();
     assert!(
-        compacted,
-        "a scheduled pass rewrites the four flushed files into one (files: {:?})",
-        files(provider.clone_for_write()).await
+        done,
+        "a scheduled pass compacts what the four flushes left (files: {:?}, protected snapshots: {})",
+        files(provider.clone_for_write()).await,
+        provider.protected_snapshot_ids().len()
     );
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = (0..200).collect();
     assert_eq!(
-        ids_served(&provider).await,
+        ids_served(provider).await,
         Ok(expected.clone()),
         "every row once"
     );
     assert_eq!(
-        ids_after_reopen(&provider, NAME).await,
+        ids_after_reopen(provider, name).await,
         expected,
         "every row once after a reopen"
     );
+}
+
+/// The inline configuration of the scheduling tests: rows stay inline until a
+/// flush, nothing compacts on a timer, and a pass is due at four small files or
+/// four protected snapshots.
+fn inline_config_compacting_at_four() -> VortexConfig {
+    VortexConfig {
+        inline_max_rows: 100_000,
+        inline_max_bytes: 64 * 1024 * 1024,
+        inline_max_buffer_bytes: 64 * 1024 * 1024,
+        compaction_background_interval_ms: 3_600_000,
+        compaction_trigger_files: 4,
+        compaction_max_files_per_pick: 4,
+        compaction_trigger_protected_snapshots: 4,
+        compaction_trigger_snapshot_age_ms: 0,
+        ..VortexConfig::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_inline_flush_that_reaches_the_compaction_trigger_schedules_a_pass() {
+    const NAME: &str = "inline_flush_schedules_compaction";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        inline_config_compacting_at_four(),
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    assert_the_inline_flush_that_makes_compaction_due_schedules_it(
+        &provider,
+        NAME,
+        FlushTrigger::SmallFiles,
+    )
+    .await;
+}
+
+/// On the SQLite metastore a flush of a table without a primary key writes its
+/// files into the current snapshot directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_inline_flush_that_reaches_the_compaction_trigger_on_sqlite_schedules_a_pass() {
+    const NAME: &str = "inline_flush_schedules_compaction_on_sqlite";
+    let (provider, _dir) = sqlite_table(NAME, vec![], inline_config_compacting_at_four()).await;
+    assert_the_inline_flush_that_makes_compaction_due_schedules_it(
+        &provider,
+        NAME,
+        FlushTrigger::SmallFiles,
+    )
+    .await;
+}
+
+/// A flush of a table with a primary key folds its rows into a protected
+/// snapshot of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_inline_flush_that_reaches_the_protected_snapshot_trigger_schedules_a_pass() {
+    const NAME: &str = "inline_fold_schedules_compaction";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec!["id".to_string()],
+        inline_config_compacting_at_four(),
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    assert_the_inline_flush_that_makes_compaction_due_schedules_it(
+        &provider,
+        NAME,
+        FlushTrigger::ProtectedSnapshots,
+    )
+    .await;
+}
+
+/// A table on the SQLite metastore with its data in a local directory, and the
+/// directory, which holds both until it is dropped.
+async fn sqlite_table(
+    name: &str,
+    primary_key: Vec<String>,
+    vortex_config: VortexConfig,
+) -> (CayenneTableProvider, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let root = dir.path().to_str().expect("a UTF-8 path").to_string();
+    let metadata = format!("{root}/metadata");
+    std::fs::create_dir_all(&metadata).expect("create the metadata directory");
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(
+        crate::CayenneCatalog::new(format!("sqlite://{metadata}/cayenne.db"))
+            .expect("open the SQLite catalog"),
+    );
+    catalog.init().await.expect("init the catalog");
+    let ctx = SessionContext::new();
+    let provider = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: schema(),
+            primary_key,
+            on_conflict: None,
+            base_path: format!("{root}/data"),
+            partition_column: None,
+            vortex_config,
+        })
+        .await
+        .expect("create the table");
+    (provider, dir)
 }
 
 /// The tick that records an owed source position makes no new row durable, so
@@ -4358,26 +4477,36 @@ async fn assert_a_delete_of_every_row_records_its_position_after(
     let advancer = Arc::new(PositionSavingAdvancer::new(&native, name));
     provider.install_slot_advancer(Arc::clone(&advancer) as _);
     let first = write_into_the_mem_tier(&provider, 0..100).await;
+    // Signalled at the checkpoint's publish, where `BeforeItsRecord` holds it,
+    // and as the delete, its rows discarded, is about to tell its source.
+    let (reached, reaching) = tokio::sync::oneshot::channel::<()>();
+    let reached = Arc::new(std::sync::Mutex::new(Some(reached)));
+    let (discarded, discarding) = tokio::sync::oneshot::channel::<()>();
+    let discarded = Arc::new(std::sync::Mutex::new(Some(discarded)));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let holds_publish = matches!(hold, CheckpointHold::BeforeItsRecord);
+    {
+        let release = Arc::clone(&release);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            if step == "PurgeTell"
+                && let Some(signal) = discarded.lock().expect("the discard signal").take()
+            {
+                let _ = signal.send(());
+            }
+            let at_publish = (holds_publish && step == "CkPublish")
+                .then(|| reached.lock().expect("the publish signal").take())
+                .flatten();
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if let Some(signal) = at_publish {
+                    let _ = signal.send(());
+                    release.notified().await;
+                }
+            })
+        }));
+    }
     let (reaching, release) = match hold {
-        CheckpointHold::BeforeItsRecord => {
-            let (reached, reaching) = tokio::sync::oneshot::channel::<()>();
-            let reached = Arc::new(std::sync::Mutex::new(Some(reached)));
-            let release = Arc::new(tokio::sync::Notify::new());
-            let released = Arc::clone(&release);
-            *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
-                let signal = (step == "CkPublish")
-                    .then(|| reached.lock().expect("the publish signal").take())
-                    .flatten();
-                let release = Arc::clone(&released);
-                Box::pin(async move {
-                    if let Some(signal) = signal {
-                        let _ = signal.send(());
-                        release.notified().await;
-                    }
-                })
-            }));
-            (reaching, release)
-        }
+        CheckpointHold::BeforeItsRecord => (reaching, release),
         CheckpointHold::InItsRecord => advancer.hold_next_record(),
     };
     let checkpointing = {
@@ -4421,6 +4550,13 @@ async fn assert_a_delete_of_every_row_records_its_position_after(
                 .map_err(|error| error.to_string())
         })
     };
+    let at_its_tell = tokio::time::timeout(std::time::Duration::from_secs(30), discarding)
+        .await
+        .is_ok_and(|signal| signal.is_ok());
+    assert!(
+        at_its_tell,
+        "premise: the delete discarded the later rows and is about to tell its source"
+    );
     // The delete either tells its source meanwhile or waits.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while !advancer.acknowledged().contains(&later) {

@@ -45096,17 +45096,12 @@ impl CayenneTableProvider {
     /// dropped so the caller can fold it into the delete's reported row count.
     /// The caller MUST hold `write_lock` (as the delete sinks do), so no
     /// concurrent CDC apply mutates the tier between the capture and the clear,
-    /// and must not hold `mem_checkpoint_lock`, which this takes after it.
+    /// and must not hold `mem_checkpoint_lock`, which this takes after it on a
+    /// catalog that records source positions.
     pub(crate) async fn purge_mem_tier_all(&self) -> Result<u64> {
         if self.mem_tier.is_empty() {
             return Ok(0);
         }
-        // In the `write -> mem` order a spill takes. A checkpoint or seal in
-        // flight holds `mem_checkpoint_lock` until it has told its source its
-        // position, which is earlier than the discard's: every position is told
-        // under this lock, so in epoch order, and one told out of order would
-        // replace the later position its store holds.
-        let _checkpoint = self.mem_checkpoint_lock_for_writer().lock_owned().await;
         // Count the visible rows removed BEFORE the clear empties the segments
         // (write_lock held by the caller, so no append lands in between).
         let mut removed_rows: u64 = 0;
@@ -45119,6 +45114,22 @@ impl CayenneTableProvider {
             }
         }
         if let Some(source_epoch) = self.discard_mem_tier().await? {
+            #[cfg(test)]
+            self.test_mem_tier_step("PurgeTell").await;
+            // A catalog that records source positions records each under
+            // `mem_checkpoint_lock`, in epoch order: a checkpoint or seal in
+            // flight holds it until it has told its source its earlier
+            // position, which recorded after the discard's would replace it.
+            // Taken once the rows are discarded, in the `write -> mem` order a
+            // spill takes, so a caller cancelled while it waits has applied the
+            // whole delete, and its source replays from the position it last
+            // acknowledged. On any other catalog the order of the source's
+            // acknowledgements does not matter, so the discard waits for nothing.
+            let _checkpoint = if self.catalog().commits_source_positions() {
+                Some(self.mem_checkpoint_lock_for_writer().lock_owned().await)
+            } else {
+                None
+            };
             self.fire_slot_advancer(source_epoch).await;
         }
         Ok(removed_rows)
@@ -46275,7 +46286,7 @@ impl CayenneTableProvider {
         // both cases, clearing the inline metastore rows must be indivisible
         // with making the Vortex files visible to scans, or a reader can see
         // both copies of the same rows.
-        let (stats, credited_files) = {
+        let stats = {
             let _fence = self.listing_fence.write().await;
             let current_snapshot_id = self.get_current_snapshot_id();
             // A table in the object-native location scans only its manifest, so
@@ -46344,12 +46355,6 @@ impl CayenneTableProvider {
                 .as_ref()
                 .map(|(write_key, _)| self.uncommitted_files.files(write_key))
                 .unwrap_or_default();
-            // Counted toward the compaction trigger below once the commit lands.
-            let credited_files = if inline_cleared {
-                0
-            } else {
-                flushed_into_current.len()
-            };
             let outcome = if inline_cleared {
                 self.clear_inlined_state_after_checkpoint();
                 folded
@@ -46444,13 +46449,12 @@ impl CayenneTableProvider {
             // The flush moved every inline row to a file, but the keyset still tags
             // those rows `Inlined`. Without this flip a later upsert will lead to duplicate record.
             self.flip_inlined_keyset_entries_to_file_unlocated();
-            (stats, credited_files)
+            stats
         };
-        // The files counted toward the compaction trigger above may make a
-        // pass due that no later write would schedule.
-        if credited_files > 0 {
-            self.schedule_post_write_compaction();
-        }
+        // A flush can make a pass due that no later write would schedule: its
+        // files count toward the small-file trigger, and a keyed fold adds a
+        // protected snapshot. The scheduler starts one only when it is due.
+        self.schedule_post_write_compaction();
 
         // Persist table stats from the checkpoint write (best-effort; logs on
         // error). The flushed rows were already counted on insert (inline-data
@@ -46753,10 +46757,13 @@ impl CayenneTableProvider {
     /// scans its `ListingTable`s directly rather than under `listing_fence`, so it
     /// carries no barrier of its own against a checkpoint still in flight.
     ///
-    /// There is deliberately no empty-tier fast path. A checkpoint holds
-    /// `mem_checkpoint_lock` from its capture until it has told its source, so
-    /// awaiting the lock unconditionally lets any checkpoint in flight finish,
-    /// whatever the tier reads, before the caller captures its scan sources.
+    /// There is deliberately no empty-tier fast path. An empty tier does not imply
+    /// nothing is in flight: [`Self::purge_mem_tier_all`] clears a captured but
+    /// not-yet-published prefix while holding only `write_lock`, so a checkpoint
+    /// that captured those rows and is still encoding off-lock leaves the tier
+    /// reading empty with its snapshot unpublished. Awaiting `mem_checkpoint_lock`
+    /// unconditionally is what makes that checkpoint's snapshot visible before the
+    /// caller captures its scan sources.
     ///
     /// The caller holds `write_lock`; the checkpoint takes `mem_checkpoint_lock`
     /// itself — the `write -> mem` order every other holder settles on, and the one
