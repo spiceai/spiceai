@@ -29,7 +29,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::NodeCache;
 use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 
-use crate::support::{FaultStore, MIB, TestStore, all_paths, config, data, put};
+use crate::support::{FaultStore, MIB, TestStore, all_paths, config, data, put, to_usize};
 
 const SIZE: u64 = 4 * MIB;
 
@@ -86,10 +86,6 @@ async fn take(
         let item = stream.next().await.expect("an item").expect("bytes");
         got.extend_from_slice(&item);
     }
-}
-
-fn to_usize(n: u64) -> usize {
-    usize::try_from(n).expect("usize")
 }
 
 /// True when `got` is all of `a`, all of `b`, or, for a read that ended with

@@ -47,7 +47,7 @@ use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, all_paths, assert_same, config, data, dat_bytes, find_in_slabs,
+    FaultStore, MIB, TestStore, all_paths, assert_same, config, dat_bytes, data, find_in_slabs,
     flip_byte, put,
 };
 
@@ -63,15 +63,6 @@ impl Rng {
     fn below(&mut self, n: u64) -> u64 {
         if n == 0 { 0 } else { self.next() % n }
     }
-}
-
-fn crc32c_parts(parts: &[&[u8]]) -> u32 {
-    let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
-    for part in parts {
-        digest.update(part);
-    }
-    let [b0, b1, b2, b3, ..] = digest.finalize().to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
 }
 
 /// Re-encodes the one-entry fixture as entry version 2 and slab-index
@@ -109,7 +100,7 @@ fn write_old_format(dir: &std::path::Path) {
             .to_le_bytes(),
     );
     page[table..table_end].fill(0);
-    let crc = crc32c_parts(&[&page[0..20], &page[24..table]]);
+    let crc = testing::crc32c_concat(&page[0..20], &page[24..table]);
     page[20..24].copy_from_slice(&crc.to_le_bytes());
     file.write_all_at(&page, 0).expect("write old header");
 

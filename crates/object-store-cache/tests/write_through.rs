@@ -45,7 +45,8 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, ThreadGate, assert_same, config, data, poll_until, put,
+    FaultStore, MIB, TestStore, ThreadGate, assert_same, config, data, is_not_found, poll_until,
+    put, slice, to_usize,
 };
 
 const NS: &str = "s3://bucket/";
@@ -280,14 +281,6 @@ async fn upload(cached: &Arc<dyn ObjectStore>, p: &Path, parts: &[Bytes]) -> Byt
     }
     upload.complete().await.expect("complete");
     all.freeze()
-}
-
-fn slice(b: &Bytes, r: Range<u64>) -> Bytes {
-    b.slice(usize::try_from(r.start).expect("start")..usize::try_from(r.end).expect("end"))
-}
-
-fn is_not_found(e: &object_store::Error) -> bool {
-    matches!(e, object_store::Error::NotFound { .. })
 }
 
 /// A put is served whole and in ranges without a GET, both while its entry
@@ -1708,8 +1701,4 @@ async fn upload_is_written_while_a_long_read_fills_the_queue() {
     );
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, 6, "{:?}", cache.stats());
-}
-
-fn to_usize(n: u64) -> usize {
-    usize::try_from(n).expect("fits")
 }

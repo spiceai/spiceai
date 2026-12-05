@@ -52,7 +52,7 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
 }
 
 /// CRC32C of `a` followed by `b`, without concatenating them.
-fn crc32c_concat(a: &[u8], b: &[u8]) -> u32 {
+pub fn crc32c_concat(a: &[u8], b: &[u8]) -> u32 {
     let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
     digest.update(a);
     digest.update(b);

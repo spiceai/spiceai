@@ -36,8 +36,8 @@ use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, assert_same, config, data, open_retrying, poll_until, put,
-    reclaim_one, slab_files,
+    FaultStore, MIB, TestStore, assert_same, config, data, is_not_found, open_retrying, poll_until,
+    put, reclaim_one, slab_files,
 };
 
 const NS: &str = "s3://bucket/";
@@ -66,10 +66,6 @@ async fn read_all(cached: &Arc<dyn ObjectStore>, p: &Path, want: &Bytes) {
         .await
         .expect("cached read");
     assert_same(&got, want, p.as_ref());
-}
-
-fn is_not_found(e: &object_store::Error) -> bool {
-    matches!(e, object_store::Error::NotFound { .. })
 }
 
 /// Records the cache's resident entries each time a delete reaches the store.

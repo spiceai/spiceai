@@ -696,3 +696,16 @@ pub(crate) fn flip_byte(path: &std::path::Path, offset: u64, mask: u8) {
     b[0] ^= mask;
     f.write_all_at(&b, offset).expect("write byte");
 }
+
+pub(crate) fn is_not_found(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::NotFound { .. })
+}
+
+pub(crate) fn to_usize(n: u64) -> usize {
+    usize::try_from(n).expect("usize")
+}
+
+/// The bytes of `b` in `r`.
+pub(crate) fn slice(b: &Bytes, r: Range<u64>) -> Bytes {
+    b.slice(usize::try_from(r.start).expect("start")..usize::try_from(r.end).expect("end"))
+}

@@ -42,8 +42,8 @@ use object_store_cache::{
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, TestVolume, all_paths, assert_same, data, find_in_slabs,
-    ThreadGate, dat_bytes, names_in, open_retrying, poll_until, put, slab_names,
+    FaultStore, MIB, TestStore, TestVolume, ThreadGate, all_paths, assert_same, dat_bytes, data,
+    find_in_slabs, names_in, open_retrying, poll_until, put, slab_names, slice,
 };
 
 // ---------------------------------------------------------------------------
@@ -188,10 +188,6 @@ fn wrap(cache: &Arc<NodeCache>, bucket: &str, store: &Arc<TestStore>) -> Arc<dyn
     )
 }
 
-fn usize_range(r: &Range<u64>) -> Range<usize> {
-    usize::try_from(r.start).expect("start")..usize::try_from(r.end).expect("end")
-}
-
 /// Reads `range` of `path` through `cached` and checks it against `want`.
 async fn read_check(cached: &Arc<dyn ObjectStore>, path: &Path, range: Range<u64>, want: &Bytes) {
     let got = cached
@@ -200,7 +196,7 @@ async fn read_check(cached: &Arc<dyn ObjectStore>, path: &Path, range: Range<u64
         .expect("cached read");
     assert_same(
         &got,
-        &want.slice(usize_range(&range)),
+        &slice(want, range.clone()),
         &format!("{path} {range:?}"),
     );
 }
@@ -615,7 +611,7 @@ async fn short_entry_is_refetched() {
     let a = Path::from("t/a.vortex");
     let a_bytes = data(4, 3 * MIB);
     put(&store, a.as_ref(), &a_bytes).await;
-    let block2 = a_bytes.slice(usize_range(&(2 * MIB..3 * MIB)));
+    let block2 = slice(&a_bytes, 2 * MIB..3 * MIB);
 
     // Cut short under a running cache.
     let tmp = tempfile::tempdir().expect("tempdir");
