@@ -2897,12 +2897,18 @@ impl Runtime {
         for name in datasets_to_apply
             .iter()
             .map(|ds| ds.name.clone())
-            .chain(removed_datasets)
+            .chain(removed_datasets.iter().cloned())
         {
             if self.dataset_loads.supersede(&name).await {
                 still_loading.insert(name.clone());
             }
             self.cancel_snapshot_bootstrap(&name).await;
+        }
+
+        // Before any dataset below loads, so one added in a removed dataset's
+        // place may register other rate-control settings on its origin.
+        for name in &removed_datasets {
+            self.http_rate_control_registry.release_dataset(name).await;
         }
 
         let init_results = self
