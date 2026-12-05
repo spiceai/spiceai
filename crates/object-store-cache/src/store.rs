@@ -115,7 +115,7 @@ use object_store::{
 };
 use parking_lot::Mutex;
 
-use crate::block_store::StoredMeta;
+use crate::block_store::{ObjectKey, StoredMeta};
 use crate::lru::Lru;
 use crate::node_cache::{
     Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Staging, UploadBytes,
@@ -483,13 +483,18 @@ impl CachedObjectStore {
             self.cache.chunk_bytes(),
             self.cache.block_bytes(),
         );
+        let object = self.cache.object_key(&self.ns, location, size);
         let Served {
             parts,
             fetched_meta,
             ..
         } = match self
             .cache
-            .read(&self.ctx(location, size, &pin), range.start..first, &stamp)
+            .read(
+                &self.ctx(location, size, &object, &pin),
+                range.start..first,
+                &stamp,
+            )
             .await
         {
             Ok(served) => served,
@@ -529,6 +534,7 @@ impl CachedObjectStore {
                 inner: Arc::clone(&self.inner),
                 path: location.clone(),
                 size,
+                object,
                 pin: Pin::of(&meta),
                 stamp,
             }),
@@ -562,7 +568,8 @@ impl CachedObjectStore {
         if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
             return self.pass_ranges(location, ranges).await;
         }
-        let ctx = self.ctx(location, size, &pin);
+        let object = self.cache.object_key(&self.ns, location, size);
+        let ctx = self.ctx(location, size, &object, &pin);
         let read: Result<Vec<Served>, ReadError> = stream::iter(ranges.iter().cloned())
             .map(|r| self.cache.read(&ctx, r, &stamp))
             .buffered(RANGES_IN_FLIGHT)
@@ -610,11 +617,18 @@ impl CachedObjectStore {
         self.inner.get_ranges(location, ranges).await
     }
 
-    fn ctx<'a>(&'a self, location: &'a Path, size: u64, pin: &'a Pin) -> ReadCtx<'a> {
+    fn ctx<'a>(
+        &'a self,
+        location: &'a Path,
+        size: u64,
+        object: &'a ObjectKey,
+        pin: &'a Pin,
+    ) -> ReadCtx<'a> {
         ReadCtx {
             ns: &self.ns,
             path: location,
             size,
+            object,
             inner: &self.inner,
             pin,
         }
@@ -717,6 +731,7 @@ struct StreamedRead {
     inner: Arc<dyn ObjectStore>,
     path: Path,
     size: u64,
+    object: ObjectKey,
     pin: Pin,
     stamp: ReadStamp,
 }
@@ -730,6 +745,7 @@ impl StreamedRead {
             ns: &self.ns,
             path: &self.path,
             size: self.size,
+            object: &self.object,
             inner: &self.inner,
             pin: &self.pin,
         };

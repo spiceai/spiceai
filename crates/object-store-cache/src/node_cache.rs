@@ -1106,6 +1106,9 @@ pub(crate) struct ReadCtx<'a> {
     pub ns: &'a Arc<Namespace>,
     pub path: &'a Path,
     pub size: u64,
+    /// The object's key, built once per read rather than per chunk
+    /// ([`NodeCache::object_key`]).
+    pub object: &'a ObjectKey,
     pub inner: &'a Arc<dyn ObjectStore>,
     pub pin: &'a Pin,
 }
@@ -1714,6 +1717,11 @@ impl NodeCache {
             .object_info(store, path.as_ref(), self.core.tuning.block_bytes)
     }
 
+    /// The key of object `path` of `size` bytes in `ns`.
+    pub(crate) fn object_key(&self, ns: &Namespace, path: &Path, size: u64) -> ObjectKey {
+        object_key(ns, path, size, self.core.tuning.block_bytes)
+    }
+
     fn max_blocks_per_get(&self) -> usize {
         to_usize((self.core.tuning.max_get_bytes / self.core.tuning.block_bytes).max(1))
     }
@@ -1805,8 +1813,7 @@ impl NodeCache {
         let b = self.core.tuning.block_bytes;
         let first = range.start / b;
         let last = (range.end - 1) / b;
-        let object = object_key(ctx.ns, ctx.path, ctx.size, b);
-        let keys: Vec<BlockKey> = (first..=last).map(|i| object.block(i)).collect();
+        let keys: Vec<BlockKey> = (first..=last).map(|i| ctx.object.block(i)).collect();
         add(&self.core.counters.accesses, keys.len() as u64);
 
         // Claim every block before looking it up. A block leaves the in-flight
@@ -1974,15 +1981,22 @@ impl NodeCache {
         if lead.is_empty() {
             return Ok((Vec::new(), None));
         }
-        let parts: Vec<Vec<(usize, BlockKey, SlotGuard)>> =
-            runs(lead, self.max_blocks_per_get(), |a, b| a.0 + 1 == b.0)
-                .into_iter()
-                .map(|run| {
-                    run.into_iter()
-                        .map(|(j, g)| (j, keys[j].clone(), g))
-                        .collect()
-                })
-                .collect();
+        // `lead` is in position order, so runs of adjacent positions are
+        // runs of adjacent blocks.
+        let parts = runs(
+            lead.into_iter().map(|(j, g)| (j, keys[j].clone(), g)),
+            self.max_blocks_per_get(),
+            |a, b| a.0 + 1 == b.0,
+        );
+        let shared = Arc::new(FillShared {
+            core: Arc::clone(&self.core),
+            writes: self.writes.clone(),
+            inner: Arc::clone(ctx.inner),
+            path: ctx.path.clone(),
+            size: ctx.size,
+            ticket: Arc::clone(ticket),
+            pin: ctx.pin.clone(),
+        });
         // Dropped with this read. A part whose read is gone (the query was
         // cancelled) keeps fetching for one more shared wait, as long as any
         // read already waiting on it waits, and then gives its blocks up.
@@ -1990,15 +2004,9 @@ impl NodeCache {
         let filled: Vec<(Positioned, Arc<StoredMeta>)> = stream::iter(parts)
             .map(|part| {
                 let task = FillPart {
-                    core: Arc::clone(&self.core),
-                    writes: self.writes.clone(),
-                    inner: Arc::clone(ctx.inner),
-                    path: ctx.path.clone(),
-                    size: ctx.size,
+                    shared: Arc::clone(&shared),
                     part,
                     reader: reader_alive.clone(),
-                    ticket: Arc::clone(ticket),
-                    pin: ctx.pin.clone(),
                 };
                 async move {
                     tokio::spawn(task.run())
@@ -2058,38 +2066,46 @@ impl NodeCache {
     }
 }
 
-/// One ranged GET of consecutive blocks this read leads; runs as its own task.
-struct FillPart {
+/// What every GET part of one read's fill shares.
+struct FillShared {
     core: Arc<Core>,
     writes: mpsc::Sender<WriteJob>,
     inner: Arc<dyn ObjectStore>,
     path: Path,
     size: u64,
+    ticket: Arc<Ticket>,
+    pin: Pin,
+}
+
+/// One ranged GET of consecutive blocks this read leads; runs as its own task.
+struct FillPart {
+    shared: Arc<FillShared>,
     part: Vec<(usize, BlockKey, SlotGuard)>,
     /// Closed when the read that started this part is dropped.
     reader: watch::Receiver<()>,
-    ticket: Arc<Ticket>,
-    pin: Pin,
 }
 
 impl FillPart {
     async fn run(self) -> Result<(Positioned, Arc<StoredMeta>), ReadError> {
         let FillPart {
+            shared,
+            part,
+            mut reader,
+        } = self;
+        let FillShared {
             core,
             writes,
             inner,
             path,
             size,
-            part,
-            mut reader,
             ticket,
             pin,
-        } = self;
+        } = &*shared;
         let (Some(lo), Some(hi)) = (part.first(), part.last()) else {
             return Ok((Vec::new(), Arc::new(StoredMeta::NONE)));
         };
         let blocks = lo.1.index()..hi.1.index() + 1;
-        let fetch = fetch_blocks(&inner, &path, size, core.tuning.block_bytes, blocks, &pin);
+        let fetch = fetch_blocks(inner, path, *size, core.tuning.block_bytes, blocks, pin);
         // Every read waiting on these blocks when their reader went away gives
         // up within one shared wait, so a GET that never completes holds the
         // blocks no longer than that. Dropping the guards fails the slots, and
@@ -2122,10 +2138,10 @@ impl FillPart {
                 key,
                 bytes: block.clone(),
                 meta: Arc::clone(&meta),
-                ticket: Arc::clone(&ticket),
+                ticket: Arc::clone(ticket),
                 cause: WriteCause::Fetch,
                 _slot: slot,
-                _pending: Pending::new(&core),
+                _pending: Pending::new(core),
             };
             // Never waits for room: a fill that does not fit the queue is
             // dropped (counted), so a slow cache disk never slows a read.
