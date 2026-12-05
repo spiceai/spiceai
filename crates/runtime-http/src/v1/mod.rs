@@ -102,7 +102,7 @@ use futures::{Stream, StreamExt};
 
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
-use runtime::datafusion::error::is_partitions_unavailable;
+use runtime_datafusion::error::is_partitions_unavailable;
 use runtime::datafusion::request_context_extension::DataFusionContextExtension;
 #[cfg(feature = "openapi")]
 use utoipa::{
@@ -1179,7 +1179,7 @@ mod tests {
             datafusion::error::DataFusionError::Context(
                 "partitioned_table_scan_rewrite".to_string(),
                 Box::new(datafusion::error::DataFusionError::External(
-                    runtime::datafusion::error::SpiceExternalError::partitions_unavailable(
+                    runtime_datafusion::error::SpiceExternalError::partitions_unavailable(
                         "Cannot query t: no ready executor serves 1 of its 2 partitions; retry the query"
                             .to_string(),
                     ),

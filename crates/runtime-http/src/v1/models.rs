@@ -167,7 +167,7 @@ pub(crate) async fn get(
     Query(params): Query<ModelsQueryParams>,
 ) -> Response {
     let statuses = if params.status {
-        rt.status.get_model_statuses()
+        rt.status().get_model_statuses()
     } else {
         HashMap::default()
     };
@@ -242,12 +242,13 @@ pub(crate) async fn get(
     };
 
     let worker_statuses = if params.status {
-        rt.status.get_worker_statuses()
+        rt.status().get_worker_statuses()
     } else {
         HashMap::default()
     };
     let routers: Vec<(String, Arc<dyn llms::chat::Chat>)> = {
-        let worker_registry = rt.workers.read().await;
+        let workers = rt.workers();
+        let worker_registry = workers.read().await;
         worker_registry
             .iter()
             .filter_map(|(name, worker)| Some((name.clone(), Arc::clone(worker).as_model()?)))

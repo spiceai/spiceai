@@ -167,20 +167,6 @@ pub mod udtfs;
 mod view;
 pub mod worker;
 
-/// The features `runtime-http` mirrors, as this build of `runtime` has them. `runtime-http`
-/// checks at compile time that its own features match, so a `spiced` feature that turns one
-/// on in `runtime` without forwarding it to `runtime-http` fails the build instead of
-/// silently dropping the HTTP routes it gates.
-#[doc(hidden)]
-pub mod http_features {
-    pub const DEBEZIUM: bool = cfg!(feature = "debezium");
-    pub const DEV: bool = cfg!(feature = "dev");
-    pub const MCP: bool = cfg!(feature = "mcp");
-    pub const MODELS: bool = cfg!(feature = "models");
-    pub const OPENAPI: bool = cfg!(feature = "openapi");
-    pub const SNAPSHOTS: bool = cfg!(feature = "snapshots");
-}
-
 pub type PartitionAssignments =
     HashMap<ResolvedTableReference, Vec<::datafusion::logical_expr::Expr>>;
 pub type SharedPartitionAssignments = Arc<RwLock<PartitionAssignments>>;
@@ -748,7 +734,7 @@ impl Default for InitialLoad {
 #[derive(Clone)]
 #[expect(clippy::struct_field_names)]
 pub struct Runtime {
-    pub app: Arc<RwLock<Option<Arc<App>>>>,
+    app: Arc<RwLock<Option<Arc<App>>>>,
     /// Serializes [`Runtime::apply_app`] so that concurrent callers cannot
     /// interleave their diff-and-swap. `apply_app` computes diffs under a read
     /// lock and only takes the app write lock for the final swap; that is sound
@@ -765,26 +751,26 @@ pub struct Runtime {
     /// [`Runtime::initial_load_in_flight`]. Shared, not copied, so every clone of
     /// the runtime reports the same load.
     initial_load: Arc<InitialLoad>,
-    pub df: Arc<DataFusion>,
+    df: Arc<DataFusion>,
     llm_runtime_stores: Arc<model::LlmRuntimeStores>,
     http_rate_control_registry: Arc<dataconnector::http_rate_control::HttpRateControlRegistry>,
-    pub embeds: Arc<RwLock<EmbeddingModelStore>>,
+    embeds: Arc<RwLock<EmbeddingModelStore>>,
     /// Registered reranker models (native cross-encoders, reranker-API
     /// providers). Consumed by the `rerank()` UDTF; may be empty when only
     /// LLM-as-reranker usage is needed — chat models are resolved from
     /// `completion_llms`, then evaluation models from `evaluate_models`, as fallbacks.
     rerankers: Arc<RwLock<RerankerModelStore>>,
-    pub workers: WorkerRegistry,
-    pub tools: Arc<RwLock<HashMap<String, Tooling>>>,
+    workers: WorkerRegistry,
+    tools: Arc<RwLock<HashMap<String, Tooling>>>,
     /// Sync MCP schemas + epoch. Streamable HTTP rebuilds when this bumps
     /// so rmcp cannot keep a cached `get_tool == None` after a tool appears.
     #[cfg(feature = "mcp")]
-    pub mcp_schemas: Arc<runtime_tools::mcp::server::McpSchemaSnapshot>,
+    mcp_schemas: Arc<runtime_tools::mcp::server::McpSchemaSnapshot>,
     tool_factories: Arc<Mutex<HashMap<String, ToolFactory>>>,
     pods_watcher: Arc<RwLock<Option<podswatcher::PodsWatcher>>>,
     secrets: Arc<RwLock<secrets::Secrets>>,
     datasets_health_monitor: Option<Arc<DatasetsHealthMonitor>>,
-    pub metrics_endpoint: Option<SocketAddr>,
+    metrics_endpoint: Option<SocketAddr>,
     prometheus_registry: Option<prometheus::Registry>,
     /// On-demand metrics reader for cluster observability.
     /// Used by `GetMetrics` RPC and executor control stream to collect local OTLP metrics.
@@ -796,7 +782,7 @@ pub struct Runtime {
     extensions: Arc<RwLock<HashMap<String, Arc<dyn Extension>>>>,
     spaced_tracer: Arc<util::tracers::SpacedTracer>,
 
-    pub status: Arc<status::RuntimeStatus>,
+    status: Arc<status::RuntimeStatus>,
     tasks: Arc<RwLock<HashMap<String, CancellableTaskHandle>>>,
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
     token_provider_registry: Arc<TokenProviderRegistry>,
@@ -835,7 +821,7 @@ pub struct Runtime {
     /// Names of the SQL functions registered for `as_sql` tools.
     tool_udfs: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// The installed app's `row_id` keys, read by `/v1/search` and `vector_search`.
-    pub search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys,
+    search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys,
     /// Startup view registrations still waiting, cancelled when a Spicepod change replaces or removes the view.
     view_loads: Arc<init::view_loads::ViewLoads>,
 
@@ -918,6 +904,32 @@ impl Runtime {
     #[must_use]
     pub fn embeds(&self) -> Arc<RwLock<EmbeddingModelStore>> {
         Arc::clone(&self.embeds)
+    }
+
+    #[must_use]
+    pub fn workers(&self) -> WorkerRegistry {
+        Arc::clone(&self.workers)
+    }
+
+    #[must_use]
+    pub fn tools(&self) -> Arc<RwLock<HashMap<String, Tooling>>> {
+        Arc::clone(&self.tools)
+    }
+
+    #[must_use]
+    pub fn mcp_schemas(&self) -> Arc<runtime_tools::mcp::server::McpSchemaSnapshot> {
+        Arc::clone(&self.mcp_schemas)
+    }
+
+    /// The address the metrics endpoint listens on, when one is configured.
+    #[must_use]
+    pub fn metrics_endpoint(&self) -> Option<SocketAddr> {
+        self.metrics_endpoint
+    }
+
+    #[must_use]
+    pub fn search_primary_keys(&self) -> runtime_search::search_engine::ExplicitPrimaryKeys {
+        self.search_primary_keys.clone()
     }
 
     #[must_use]

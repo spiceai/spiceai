@@ -65,6 +65,7 @@ inputs:
         - '**/layers.toml'
         - 'scripts/check_crate_layers.py'
         - 'scripts/check_table_layers.py'
+        - 'scripts/check_runtime_http_features.py'
         - 'scripts/check_rust_gate_paths.py'
         - 'scripts/test_check_rust_gate_paths.py'
         - 'scripts/check_module_reachability.py'

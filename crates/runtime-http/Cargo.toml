@@ -68,6 +68,7 @@ runtime-acceleration = { path = "../runtime-acceleration" }
 runtime-api-types = { path = "../runtime-api-types" }
 runtime-auth = { path = "../runtime-auth" }
 runtime-cluster = { path = "../runtime-cluster" }
+runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-metrics = { path = "../runtime-metrics" }
 runtime-object-store = { path = "../runtime-object-store" }
 runtime-query-engine = { path = "../runtime-query-engine" }

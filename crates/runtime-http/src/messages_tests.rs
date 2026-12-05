@@ -365,8 +365,8 @@ async fn runtime_with_options(
     Arc::clone(&rt).load_models().await;
     Arc::clone(&rt).load_workers().await;
     let search = Arc::new(runtime_search::search_engine::SearchEngine::new(
-        Arc::clone(&rt.df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
-        runtime_search::search_engine::parse_explicit_primary_keys(Arc::clone(&rt.app))
+        rt.datafusion() as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+        runtime_search::search_engine::parse_explicit_primary_keys(rt.app())
             .await
             .into(),
         runtime::search::util::RuntimeTableProviderExplorer,

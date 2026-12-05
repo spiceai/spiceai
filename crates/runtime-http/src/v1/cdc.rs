@@ -145,18 +145,48 @@ fn ingest_error_response(err: &IngestError) -> Response {
 
 #[cfg(all(test, feature = "debezium"))]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use axum::http::{HeaderValue, header};
     use http_body_util::BodyExt;
 
-    /// A body the dataset cannot decode is the client's error: `400` with the decode
-    /// error as the message.
     #[tokio::test]
-    async fn a_decode_error_is_a_bad_request_with_its_message() {
-        let err = IngestError::Decode {
-            dataset: "orders".to_string(),
-            message: "Invalid Avro schema".to_string(),
-        };
-        let response = ingest_error_response(&err);
+    async fn recursive_avro_schema_header_returns_bad_request() {
+        let dataset = "test_recursive_avro_schema";
+        let registration = runtime::dataconnector::cdc_ingest::register_test_handle(
+            dataset,
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            vec!["id".to_string()],
+        );
+
+        let schema = r#"{"type": "record", "name": "Envelope", "fields": [
+            {"name": "after", "type": ["null", {"type": "record", "name": "Node", "fields": [
+                {"name": "id", "type": "long"},
+                {"name": "next", "type": ["null", "Node"]}
+            ]}]},
+            {"name": "op", "type": "string"}
+        ]}"#
+        .replace('\n', " ");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/avro"),
+        );
+        headers.insert(
+            "x-avro-schema",
+            HeaderValue::from_str(&schema).expect("header value"),
+        );
+
+        // A one-byte body: `after` is the null branch and the datum ends there.
+        let response = post(
+            Path(dataset.to_string()),
+            headers,
+            Bytes::from_static(&[0]),
+        )
+        .await;
+        drop(registration);
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = response
@@ -167,10 +197,8 @@ mod tests {
             .to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
         assert_eq!(
-            body,
-            serde_json::json!({
-                "message": "Failed to decode CDC body for dataset 'orders': Invalid Avro schema"
-            })
+            body["message"],
+            "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
         );
     }
 }

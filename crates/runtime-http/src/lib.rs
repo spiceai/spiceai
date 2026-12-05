@@ -1,5 +1,5 @@
 /*
-Copyright 2024-2025 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,7 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#![allow(clippy::missing_errors_doc)]
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "the HTTP handlers and route builders return errors the response already describes"
+)]
 #![recursion_limit = "256"]
 
 //! The Spice HTTP API: `/health`, `/v1/*`, the OpenAI-compatible API, MCP, OTLP/HTTP and the
@@ -42,36 +45,6 @@ use runtime::http_server::{
     process_tcp_stream, serve_connection, set_tcp_nodelay,
 };
 use runtime_search::search_engine::SearchEngine;
-
-// The routes these features gate live here, but the features are usually turned on through
-// `runtime` (`runtime/distributed` implies `runtime/models`, for one). Refuse to build when the
-// two crates disagree, rather than serve a `spiced` that silently lacks those routes.
-const _: () = {
-    assert!(
-        runtime::http_features::DEBEZIUM == cfg!(feature = "debezium"),
-        "`runtime` and `runtime-http` disagree on feature `debezium`: forward `runtime-http/debezium` wherever `runtime/debezium` is enabled"
-    );
-    assert!(
-        runtime::http_features::DEV == cfg!(feature = "dev"),
-        "`runtime` and `runtime-http` disagree on feature `dev`: forward `runtime-http/dev` wherever `runtime/dev` is enabled"
-    );
-    assert!(
-        runtime::http_features::MCP == cfg!(feature = "mcp"),
-        "`runtime` and `runtime-http` disagree on feature `mcp`: forward `runtime-http/mcp` wherever `runtime/mcp` is enabled"
-    );
-    assert!(
-        runtime::http_features::MODELS == cfg!(feature = "models"),
-        "`runtime` and `runtime-http` disagree on feature `models`: forward `runtime-http/models` wherever `runtime/models` is enabled"
-    );
-    assert!(
-        runtime::http_features::OPENAPI == cfg!(feature = "openapi"),
-        "`runtime` and `runtime-http` disagree on feature `openapi`: forward `runtime-http/openapi` wherever `runtime/openapi` is enabled"
-    );
-    assert!(
-        runtime::http_features::SNAPSHOTS == cfg!(feature = "snapshots"),
-        "`runtime` and `runtime-http` disagree on feature `snapshots`: forward `runtime-http/snapshots` wherever `runtime/snapshots` is enabled"
-    );
-};
 
 #[cfg(feature = "openapi")]
 pub use routes::get_api_doc;
@@ -130,13 +103,14 @@ async fn start(rt: Arc<Runtime>, options: HttpServeOptions) -> Result<()> {
     } = options;
     let vsearch = Arc::new(
         SearchEngine::new(
-            Arc::clone(&rt.df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
-            rt.search_primary_keys.clone(),
+            rt.datafusion() as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+            rt.search_primary_keys(),
             runtime::search::util::RuntimeTableProviderExplorer,
         )
-        .with_search_cache(rt.df.search_cache_provider()),
+        .with_search_cache(rt.datafusion().search_cache_provider()),
     );
-    let app = rt.app.as_ref().read().await;
+    let app_lock = rt.app();
+    let app = app_lock.read().await;
     let cors_config: Cow<'_, CorsConfig> = match app.as_ref() {
         Some(app) => Cow::Borrowed(&app.runtime.cors),
         None => Cow::Owned(CorsConfig::default()),

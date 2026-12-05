@@ -247,18 +247,18 @@ async fn runtime_with(models: Vec<Model>) -> (Arc<Runtime>, Router) {
     }
     let rt = Arc::new(Runtime::builder().with_app(app.build()).build().await);
     // Starting the runtime registers `list_udfs`, which the NSQL context lists functions from.
-    rt.df.ctx.register_udtf(
+    rt.datafusion().ctx.register_udtf(
         runtime::udtfs::LIST_UDFS_UDTF_NAME,
         Arc::new(runtime::udtfs::ListUDFTableFunc::new(Arc::clone(
-            &rt.df.ctx,
+            &rt.datafusion().ctx,
         ))),
     );
     Arc::clone(&rt).load_models().await;
     Arc::clone(&rt).load_workers().await;
 
     let search = Arc::new(SearchEngine::new(
-        Arc::clone(&rt.df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
-        parse_explicit_primary_keys(Arc::clone(&rt.app))
+        rt.datafusion() as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+        parse_explicit_primary_keys(rt.app())
             .await
             .into(),
         runtime::search::util::RuntimeTableProviderExplorer,
@@ -551,7 +551,7 @@ async fn every_path_accepts_what_the_capabilities_say() {
         ],
     )
     .expect("docs batch");
-    rt.df
+    rt.datafusion()
         .ctx
         .register_table(
             "docs",

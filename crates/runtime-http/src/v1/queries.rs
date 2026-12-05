@@ -49,7 +49,7 @@ use runtime::jobs::{JobErrorCode, JobExecutor, JobState, JobStatus};
     reason = "Response type is needed for HTTP error responses"
 )]
 fn require_cluster_mode(rt: &Arc<Runtime>) -> Result<(), Response> {
-    if rt.df.cluster_config.effective_role() != Some(ClusterRole::Scheduler) {
+    if rt.datafusion().cluster_config.effective_role() != Some(ClusterRole::Scheduler) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -697,7 +697,7 @@ pub(crate) async fn cancel_active(
 
     let caller = runtime::jobs::current_job_owner().await;
     if rt
-        .df
+        .datafusion()
         .query_cancel_registry()
         .cancel_owned(parsed_uuid, &caller)
     {
@@ -736,7 +736,7 @@ pub(crate) async fn cancel_active(
 ))]
 pub(crate) async fn list_active(Extension(rt): Extension<Arc<Runtime>>) -> Response {
     let caller = runtime::jobs::current_job_owner().await;
-    let registry = rt.df.query_cancel_registry();
+    let registry = rt.datafusion().query_cancel_registry();
     let queries: Vec<ActiveQuerySummary> = registry
         .list_for(&caller)
         .into_iter()
@@ -1066,7 +1066,7 @@ mod tests {
         let rt = test_runtime().await;
         let query_id = Uuid::new_v4();
         let token = CancellationToken::new();
-        let registry = rt.df.query_cancel_registry();
+        let registry = rt.datafusion().query_cancel_registry();
         let _guard = registry.register(
             query_id,
             "SELECT 1",
@@ -1092,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn list_active_returns_stable_truncated_summaries() {
         let rt = test_runtime().await;
-        let registry = rt.df.query_cancel_registry();
+        let registry = rt.datafusion().query_cancel_registry();
         let long_query_id = Uuid::from_u128(2);
         let short_query_id = Uuid::from_u128(1);
         let long_sql = format!("SELECT '{}'", "x".repeat(160));
@@ -1194,7 +1194,7 @@ mod tests {
         let rt = test_runtime().await;
         let query_id = Uuid::new_v4();
         let token = CancellationToken::new();
-        let registry = rt.df.query_cancel_registry();
+        let registry = rt.datafusion().query_cancel_registry();
         let _guard = registry.register(
             query_id,
             "SELECT 1",
@@ -1216,7 +1216,7 @@ mod tests {
     #[tokio::test]
     async fn active_query_api_is_scoped_to_the_submitting_principal() {
         let rt = test_runtime().await;
-        let registry = rt.df.query_cancel_registry();
+        let registry = rt.datafusion().query_cancel_registry();
 
         let context = Arc::new(RequestContextBuilder::new(Protocol::Http).build());
         context

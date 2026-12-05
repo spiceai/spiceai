@@ -235,6 +235,44 @@ impl Drop for RegistryGuard {
     }
 }
 
+/// Registers a push target for `dataset_name` whose changes nothing applies, so a test
+/// outside this crate can drive the HTTP handler against it. Unregisters on drop.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn register_test_handle(
+    dataset_name: &str,
+    schema: SchemaRef,
+    primary_keys: Vec<String>,
+) -> TestHandle {
+    let (tx, rx) = mpsc::channel(1);
+    register_handle(
+        dataset_name,
+        CdcIngestHandle {
+            schema,
+            primary_keys,
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx: tx.clone(),
+        },
+    );
+    TestHandle {
+        _registration: RegistryGuard {
+            dataset_name: dataset_name.to_string(),
+            tx,
+        },
+        _rx: rx,
+    }
+}
+
+/// A push target from [`register_test_handle`]; unregisters on drop.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct TestHandle {
+    _registration: RegistryGuard,
+    _rx: mpsc::Receiver<IngestWork>,
+}
+
 #[cfg(test)]
 fn unregister_handle(dataset_name: &str) {
     REGISTRY.remove(dataset_name);
@@ -741,41 +779,5 @@ mod tests {
             .await
             .expect_err("should fail");
         assert!(matches!(err, Error::NotRegistered { .. }));
-    }
-
-    #[tokio::test]
-    async fn recursive_avro_schema_header_is_a_decode_error() {
-        let dataset = "test_recursive_avro_schema";
-        let (tx, _rx) = mpsc::channel::<IngestWork>(1);
-        register_handle(
-            dataset,
-            CdcIngestHandle {
-                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
-                primary_keys: vec!["id".to_string()],
-                schema_registry_url: None,
-                avro_schema_json: None,
-                tx,
-            },
-        );
-
-        let schema = r#"{"type": "record", "name": "Envelope", "fields": [
-            {"name": "after", "type": ["null", {"type": "record", "name": "Node", "fields": [
-                {"name": "id", "type": "long"},
-                {"name": "next", "type": ["null", "Node"]}
-            ]}]},
-            {"name": "op", "type": "string"}
-        ]}"#
-        .replace('\n', " ");
-
-        // A one-byte body: `after` is the null branch and the datum ends there.
-        let result = ingest_http_body(dataset, Some("application/avro"), &[0], Some(schema)).await;
-        unregister_handle(dataset);
-
-        let err = result.expect_err("a recursive Avro schema is refused");
-        assert!(matches!(err, Error::Decode { .. }), "{err:?}");
-        assert_eq!(
-            err.to_string(),
-            "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
-        );
     }
 }

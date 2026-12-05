@@ -67,9 +67,9 @@ pub(crate) async fn list(Extension(rt): Extension<Arc<Runtime>>) -> Response {
         return (StatusCode::OK, Json(Vec::<ListFunctionElement>::new())).into_response();
     }
 
-    let scalar_function_names = rt.df.ctx.udfs();
+    let scalar_function_names = rt.datafusion().ctx.udfs();
     let table_function_names = rt
-        .df
+        .datafusion()
         .ctx
         .state()
         .table_functions()

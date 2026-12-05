@@ -41,8 +41,8 @@ const REFRESH_SQL: &str = "SELECT id FROM depth_events WHERE id > 1";
 
 async fn routes(rt: &Arc<Runtime>) -> Router {
     let search = Arc::new(SearchEngine::new(
-        Arc::clone(&rt.df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
-        parse_explicit_primary_keys(Arc::clone(&rt.app))
+        rt.datafusion() as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+        parse_explicit_primary_keys(rt.app())
             .await
             .into(),
         runtime::search::util::RuntimeTableProviderExplorer,
@@ -85,7 +85,7 @@ async fn send(routes: &Router, method: Method, path: &str, body: &Value) -> (Sta
 /// load completes.
 async fn accelerated_ids(rt: &Runtime) -> datafusion::error::Result<Vec<i64>> {
     let batches = rt
-        .df
+        .datafusion()
         .ctx
         .sql(&format!("SELECT id FROM {DATASET} ORDER BY id"))
         .await?

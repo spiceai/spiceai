@@ -18393,6 +18393,7 @@ dependencies = [
  "runtime-api-types",
  "runtime-auth",
  "runtime-cluster",
+ "runtime-datafusion",
  "runtime-metrics",
  "runtime-object-store",
  "runtime-query-engine",

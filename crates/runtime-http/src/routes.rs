@@ -559,8 +559,8 @@ pub(crate) fn routes(
             .layer(Extension(rt.evaluate_models()))
             .layer(Extension(rt.model_capabilities()))
             .layer(Extension(search))
-            .layer(Extension(Arc::clone(&rt.embeds)))
-            .layer(Extension(Arc::clone(&rt.workers)))
+            .layer(Extension(rt.embeds()))
+            .layer(Extension(rt.workers()))
             .layer(Extension(v1::messages::MessagesModels {
                 messages: rt.messages_llms(),
                 chat: rt.completion_llms(),
@@ -612,8 +612,8 @@ pub(crate) fn routes(
         // name (including None); the snapshot epoch rebuilds this service so
         // a miss during startup cannot disable `Mcp-Param-*` after the tool
         // appears.
-        let schema_snapshot = Arc::clone(&runtime_arc.mcp_schemas);
-        let tools = Arc::clone(&runtime_arc.tools);
+        let schema_snapshot = runtime_arc.mcp_schemas();
+        let tools = runtime_arc.tools();
         let sessions = Arc::new(McpSessions::default());
         let rebuild = {
             let schema_snapshot = Arc::clone(&schema_snapshot);
@@ -671,7 +671,7 @@ pub(crate) fn routes(
         // Handlers that report a model's load state take the status on its own, so they can be
         // exercised without building a `Runtime`.
         .layer(Extension(rt.status()))
-        .layer(Extension(rt.metrics_endpoint))
+        .layer(Extension(rt.metrics_endpoint()))
         .layer(Extension(v1::status::MetricsTlsEnabled(metrics_tls)))
         .layer(Extension(config));
 
@@ -683,7 +683,7 @@ pub(crate) fn routes(
     // Inside authentication and the client certificate gate below, so a request
     // either of them refuses never initializes a component from its headers.
     authenticated_router = authenticated_router.route_layer(middleware::from_fn_with_state(
-        Arc::clone(&rt.df),
+        rt.datafusion(),
         load_request_extensions,
     ));
 
@@ -713,12 +713,12 @@ pub(crate) fn routes(
 
     // The executor registry only exists when the runtime is in scheduler role; it is `None`
     // otherwise. `/v1/ready`'s executor gating reads it through this layer.
-    let executor_registry: Option<Arc<ExecutorRegistry>> = rt.df.executor_registry().cloned();
+    let executor_registry: Option<Arc<ExecutorRegistry>> = rt.datafusion().executor_registry().cloned();
 
     let unauthenticated_router = Router::new()
         .route("/health", get(|| async { "ok\n" }))
         .route("/v1/ready", get(v1::ready::get))
-        .layer(Extension(Arc::clone(&rt.status)))
+        .layer(Extension(rt.status()))
         .layer(Extension(executor_registry))
         .route_layer(RequestBodyLimitLayer::new(HEALTH_REQUEST_BODY_LIMIT));
 
@@ -746,10 +746,10 @@ pub(crate) fn routes(
         // The same for the Gemini API's routes and its error body.
         .route_layer(middleware::from_fn(v1::gemini::encode_layer_errors))
         .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&rt.df),
+            rt.datafusion(),
             track_metrics,
         ))
-        .layer(Extension(Arc::clone(&rt.app)));
+        .layer(Extension(rt.app()));
 
     #[cfg(feature = "mcp")]
     let router = router.layer(middleware::from_fn_with_state(
