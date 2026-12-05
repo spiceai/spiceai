@@ -1402,6 +1402,13 @@ struct SnapshotFilesForScan {
     grouped_by_partition: bool,
 }
 
+/// An inline append's stream: still to be compressed, or already the payload
+/// to store (prepared before the serialized write, `prepared_append`).
+enum PayloadState {
+    Raw(Vec<u8>),
+    Ready(Vec<u8>),
+}
+
 /// Serialize one or more `RecordBatch`es to Arrow IPC stream bytes.
 pub(super) fn serialize_batches_to_ipc(
     batches: &[RecordBatch],
@@ -37135,20 +37142,34 @@ impl CayenneTableProvider {
         // batches -- paying one schema header and a 64-byte-padded buffer per leaf
         // once per ROW instead of once per write. The coalesced copy outlives the
         // awaits below only when the cache may take it.
-        let coalesced = if batches.len() > 1 {
-            Some(
-                arrow::compute::concat_batches(batches[0].schema_ref(), batches)
-                    .map_err(|e| Error::Arrow { source: e })?,
-            )
-        } else {
-            None
+        // An append prepared before it reached this serialized write
+        // (`prepared_append`) brings its concatenation, stream length and
+        // payload, made from exactly these batches.
+        let prepared = super::prepared_append::take(batches);
+        let (coalesced, ipc_len, ipc_bytes) = match prepared {
+            Some(prepared) => (
+                prepared.coalesced,
+                prepared.ipc_len,
+                PayloadState::Ready(prepared.payload),
+            ),
+            None => {
+                let coalesced = if batches.len() > 1 {
+                    Some(
+                        arrow::compute::concat_batches(batches[0].schema_ref(), batches)
+                            .map_err(|e| Error::Arrow { source: e })?,
+                    )
+                } else {
+                    None
+                };
+                let ipc_bytes = match &coalesced {
+                    Some(coalesced) => serialize_batches_to_ipc(std::slice::from_ref(coalesced)),
+                    None => serialize_batches_to_ipc(batches),
+                }
+                .map_err(|e| Error::Arrow { source: e })?;
+                (coalesced, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
+            }
         };
-        let ipc_bytes = match &coalesced {
-            Some(coalesced) => serialize_batches_to_ipc(std::slice::from_ref(coalesced)),
-            None => serialize_batches_to_ipc(batches),
-        }
-        .map_err(|e| Error::Arrow { source: e })?;
-        if ipc_bytes.len() > inline_max_bytes {
+        if ipc_len > inline_max_bytes {
             return Ok(None);
         }
         let stored_batches = may_extend_cache.then(|| match coalesced {
@@ -37162,7 +37183,10 @@ impl CayenneTableProvider {
         // compressed from a size floor up (`inline_payload`), since the durable
         // commit below runs inside the table's serialized write and its time
         // grows with the entry's size.
-        let ipc_bytes = self.compress_inline_payload(ipc_bytes).await?;
+        let ipc_bytes = match ipc_bytes {
+            PayloadState::Ready(payload) => payload,
+            PayloadState::Raw(ipc_bytes) => self.compress_inline_payload(ipc_bytes).await?,
+        };
 
         // The rewrite below reads the inline view readers see, so an inline
         // write whose publish still waits for its commit must publish first.

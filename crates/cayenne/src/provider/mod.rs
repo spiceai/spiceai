@@ -117,6 +117,7 @@ pub(crate) mod pk_keyset_budget;
 pub(crate) mod pk_validation;
 pub(crate) mod predicate_cache;
 pub(crate) mod predicate_stats;
+pub mod prepared_append;
 pub(crate) mod protected_merge_claims;
 pub(crate) mod query_admission;
 pub(crate) mod retention;

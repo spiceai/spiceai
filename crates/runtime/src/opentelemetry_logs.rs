@@ -479,6 +479,23 @@ pub fn export_to_batches(
     )
 }
 
+/// Encodes and compresses an export's batches as a Cayenne inline append of them would,
+/// on the rayon pool, before its write waits for the table's serialized write
+/// (`cayenne::provider::prepared_append`): the write then takes the payload instead of
+/// making it while every queued append waits. A write that is not such an append, or
+/// that rebuilds the batches, finds nothing and works as before.
+async fn prepare_inline_appends(batches: &[RecordBatch]) {
+    let batches = batches.to_vec();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rayon::spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cayenne::provider::prepared_append::prepare(&batches);
+        }));
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
+}
+
 /// The most records prepared at once ([`prepare_records`]): one batch's worth, so the prepared
 /// strings held beside the builders stay about the size of one batch.
 const PREPARE_WINDOW_RECORDS: usize = MAX_LOGS_BATCH_ROWS;
@@ -715,6 +732,7 @@ impl LogsService for LogsIngestService {
             )));
         }
         let stored = records - rejected;
+        prepare_inline_appends(&batches).await;
         for table in &tables {
             // One write per dataset holds the whole export, so a failure stores none of it and
             // the retry the exporter is asked for writes each record once.
