@@ -1784,3 +1784,101 @@ async fn cache_directories_and_files_are_owner_only() {
         "every kind of slab file was checked"
     );
 }
+
+/// A volume of `total` bytes with `available` free whose reads fail while
+/// `fail` is set; `calls` counts reads.
+#[derive(Debug)]
+struct FlakyVolume {
+    total: u64,
+    available: u64,
+    fail: AtomicBool,
+    calls: AtomicU64,
+}
+
+impl VolumeSpace for FlakyVolume {
+    fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("statvfs failed"));
+        }
+        Ok(Space {
+            total: self.total,
+            available: self.available,
+        })
+    }
+}
+
+async fn open_flaky(dir: &std::path::Path, volume: &Arc<FlakyVolume>) -> Arc<NodeCache> {
+    testing::open_with(
+        NodeCacheConfig {
+            dir: dir.to_path_buf(),
+            budget_bytes: 1 << 30,
+            volume: Arc::clone(volume) as Arc<dyn VolumeSpace>,
+            in_container: false,
+        },
+        Tuning {
+            budget_check_interval: Duration::from_millis(10),
+            ..roomy()
+        },
+    )
+    .await
+    .expect("open")
+}
+
+/// A volume that cannot be read keeps the capacity last measured: it does
+/// not grow back to the budget and eat the free space it was keeping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_volume_keeps_the_last_capacity() {
+    const GIB: u64 = 1 << 30;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 15 GiB is the floor of a 100 GiB volume: 32 MiB of room.
+    let volume = Arc::new(FlakyVolume {
+        total: 100 * GIB,
+        available: 15 * GIB + 32 * MIB,
+        fail: AtomicBool::new(false),
+        calls: AtomicU64::new(0),
+    });
+    let cache = open_flaky(tmp.path(), &volume).await;
+    assert_eq!(cache.stats().capacity_bytes, 32 * MIB);
+    volume.fail.store(true, Ordering::SeqCst);
+    let calls = volume.calls.load(Ordering::SeqCst);
+    poll_until(Duration::from_secs(5), "two failed volume reads", || {
+        volume.calls.load(Ordering::SeqCst) >= calls + 2
+    })
+    .await;
+    let stats = cache.stats();
+    assert_eq!(stats.capacity_bytes, 32 * MIB, "{stats:?}");
+    assert!(stats.fill_errors > 0, "the failure is counted: {stats:?}");
+}
+
+/// A volume that cannot be read when the cache opens admits nothing until
+/// it can be: the cache never assumes the whole budget is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_volume_at_open_admits_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let volume = Arc::new(FlakyVolume {
+        total: 100 << 30,
+        available: 50 << 30,
+        fail: AtomicBool::new(true),
+        calls: AtomicU64::new(0),
+    });
+    let cache = open_flaky(tmp.path(), &volume).await;
+    assert_eq!(cache.stats().capacity_bytes, 0);
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/a.vortex");
+    let bytes = data(51, 2 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    read_check(&cached, &p, 0..2 * MIB, &bytes).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
+    // Once the volume can be read, the cache fills again.
+    volume.fail.store(false, Ordering::SeqCst);
+    poll_until(Duration::from_secs(5), "capacity measured", || {
+        cache.stats().capacity_bytes > 0
+    })
+    .await;
+    read_check(&cached, &p, 0..2 * MIB, &bytes).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+}

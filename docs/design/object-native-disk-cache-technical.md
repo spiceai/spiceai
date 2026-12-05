@@ -602,8 +602,10 @@ not yet reclaimed. The volume is read again every second, by a background task
 and by entry writes. A write that would cross `high`, or a check that finds the
 cache above it because another writer filled the volume, reclaims down to
 `low`. Admission is checked and reserved in one step, so concurrent writes
-cannot together overshoot. A volume whose space cannot be read leaves the
-budget alone.
+cannot together overshoot. A volume whose space cannot be read keeps the
+watermarks last measured, or, before the first measurement, holds the cache
+at its current size (nothing is admitted into an empty cache); the failure
+counts as a fill error. The cache never assumes the whole budget is free.
 
 The reserve exists because the cache shares its volume: Cayenne's
 acceleration files, logs and temporary spill files use it too, and the cache

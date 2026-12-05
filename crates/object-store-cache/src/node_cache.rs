@@ -632,6 +632,9 @@ impl Drop for Hold {
 struct Limits {
     marks: Watermarks,
     at: Option<Instant>,
+    /// Set once the volume's space has been read: until then a failed read
+    /// lets the cache neither grow nor shrink.
+    measured: bool,
 }
 
 /// The directory lock the cache holds; nothing on platforms without one.
@@ -1141,6 +1144,7 @@ impl NodeCache {
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, low_permille, 0, None, reserve),
                 at: None,
+                measured: false,
             }),
             admitted: Mutex::new(0),
             reclaim: tokio::sync::Mutex::new(()),
@@ -2138,7 +2142,10 @@ impl Core {
 
     /// The watermarks, computed again from the volume's space when the last
     /// computation is older than the check interval (or always, with
-    /// `force`). A volume that cannot be read leaves the configured budget.
+    /// `force`). A volume that cannot be read keeps the watermarks last
+    /// measured, or, before any measurement, holds the cache at its current
+    /// size: it never assumes the whole budget is free. The failure is
+    /// counted as a fill error.
     async fn watermarks(&self, force: bool) -> Watermarks {
         {
             let limits = self.limits.lock();
@@ -2154,18 +2161,40 @@ impl Core {
         let dir = self.config.dir.clone();
         let space = tokio::task::spawn_blocking(move || volume.space(&dir))
             .await
-            .ok()
-            .and_then(std::result::Result::ok);
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        let own = self.store.disk_bytes();
+        let space = match space {
+            Ok(space) => space,
+            Err(e) => {
+                self.record_error(
+                    ErrorOp::Fill,
+                    format!(
+                        "failed to read the free space of the volume holding {}, so the cache does not grow until it can: {e}",
+                        self.config.dir.display()
+                    ),
+                );
+                let mut limits = self.limits.lock();
+                if !limits.measured {
+                    limits.marks = Watermarks {
+                        high: own,
+                        low: own,
+                    };
+                }
+                limits.at = Some(Instant::now());
+                return limits.marks;
+            }
+        };
         let marks = watermarks(
             self.config.budget_bytes,
             self.tuning.low_watermark_permille,
-            self.store.disk_bytes(),
-            space,
+            own,
+            Some(space),
             self.tuning.volume_reserve,
         );
         *self.limits.lock() = Limits {
             marks,
             at: Some(Instant::now()),
+            measured: true,
         };
         marks
     }
