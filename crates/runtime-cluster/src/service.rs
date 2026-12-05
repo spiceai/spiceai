@@ -91,6 +91,17 @@ pub enum Error {
     DiscoveryTimeout { table: String },
 }
 
+impl Error {
+    /// Whether discovery failed only because the dataset failed to load
+    /// ([`crate::context::DatasetNotLoaded`]): expected until it loads, so not
+    /// worth a warning each cycle.
+    #[must_use]
+    pub fn is_dataset_not_loaded(&self) -> bool {
+        matches!(self, Self::DiscoveryFailed { source, .. }
+            if source.downcast_ref::<crate::context::DatasetNotLoaded>().is_some())
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Configuration for partition assignment operations.
@@ -400,6 +411,9 @@ impl PartitionService {
         for (table, partition_by) in tables {
             match self.record_diff(&table, &partition_by, ops, &config).await {
                 Ok(_) => reconciled_tables.push(table),
+                Err(e) if e.is_dataset_not_loaded() => {
+                    tracing::debug!(table = %table, error = %e, "Per-table diff skipped");
+                }
                 Err(e) => {
                     tracing::warn!(table = %table, error = %e, "Per-table diff failed, continuing");
                 }

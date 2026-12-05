@@ -8083,7 +8083,13 @@ impl runtime_cluster::context::PartitionDiscoverer for DataFusion {
     {
         crate::cluster::partition::discovery::query_source_partitions(table, partition_by, self)
             .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .map_err(|e| match e {
+                // Passed on as itself, so the scheduler can tell it apart.
+                crate::cluster::partition::Error::DatasetNotLoaded { source } => {
+                    Box::new(source) as Box<dyn std::error::Error + Send + Sync>
+                }
+                e => Box::new(e) as Box<dyn std::error::Error + Send + Sync>,
+            })
     }
 }
 

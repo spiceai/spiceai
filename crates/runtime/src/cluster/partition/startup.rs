@@ -73,6 +73,10 @@ pub async fn initialize_partition_metadata(
             .seed_table(&table, &partitioning, df.as_ref())
             .await
         {
+            if e.is_dataset_not_loaded() {
+                tracing::debug!(table = %table, error = %e, "Partition metadata not initialized");
+                continue;
+            }
             tracing::warn!(
                 table = %table,
                 error = %e,

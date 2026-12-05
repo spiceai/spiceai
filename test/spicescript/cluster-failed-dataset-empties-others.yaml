@@ -29,3 +29,6 @@ steps:
     expect: { rows: [['10']] }
     eventually: 120s
   - query: SELECT * FROM t
+  # The dataset that failed to load is not reported each assignment cycle as
+  # one that is not accelerated.
+  - assert-log: { lacks: 'not an accelerated table|Per-table diff failed' }

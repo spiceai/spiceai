@@ -50710,8 +50710,8 @@ impl TableProvider for CayenneTableProvider {
         // Wrapped so a partitioned sink can `prepare` every partition before
         // writing any (a later partition's PK collision must change none).
         // Upsert-only: the table keeps the last version of each key and the
-        // statement moves no row to another key (partitioned tables keep the
-        // delete leg: a row can change partition), so the insert
+        // statement moves no row to another key (partition children keep the
+        // delete leg), so the insert
         // leg supersedes every matched row in the same commit that makes the
         // replacement visible (no torn "rows missing" window for readers).
         let metadata = self.metadata();

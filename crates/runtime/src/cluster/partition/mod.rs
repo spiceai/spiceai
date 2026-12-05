@@ -88,6 +88,11 @@ pub enum Error {
     #[snafu(display("Table {table} is not an accelerated table"))]
     NotAcceleratedTable { table: String },
 
+    #[snafu(transparent)]
+    DatasetNotLoaded {
+        source: runtime_cluster::context::DatasetNotLoaded,
+    },
+
     #[snafu(display(
         "Accelerated {component_type} '{name}' has no partition keys configured. Add 'partition_by' to its acceleration config to participate in cluster partition assignment."
     ))]

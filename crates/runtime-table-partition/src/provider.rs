@@ -103,6 +103,13 @@ pub struct PartitionTableProvider {
     /// order its input does, so two such writes running at once could each hold
     /// a partition the other is waiting for.
     write_coordinator: Arc<tokio::sync::Mutex<()>>,
+    /// Held exclusively by an `UPDATE` that assigns a primary-key column, from
+    /// its cross-partition key check until every partition has written, and
+    /// shared by every other `UPDATE`: an `UPDATE` that changes a column a new
+    /// key is computed from (`SET id = v` beside `SET v = 11`) cannot land
+    /// between that check and the writes it checked. Taken before
+    /// [`Self::write_coordinator`].
+    update_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl PartitionTableProvider {
@@ -225,6 +232,7 @@ impl PartitionTableProvider {
             schema,
             insert_strategy: Arc::new(DefaultInsertStrategy),
             write_coordinator: Arc::new(tokio::sync::Mutex::new(())),
+            update_lock: Arc::new(tokio::sync::RwLock::new(())),
         })
     }
 
@@ -578,6 +586,7 @@ impl TableProvider for PartitionTableProvider {
             creator: Arc::clone(&self.creator),
             schema: Arc::clone(&self.schema),
             write_coordinator: Arc::clone(&self.write_coordinator),
+            update_lock: Arc::clone(&self.update_lock),
             partitions: Arc::clone(&self.partitions),
             assignments,
             filters,
@@ -705,6 +714,9 @@ struct PartitionedUpdateSink {
     /// until every partition has written, so no other multi-partition write
     /// (one that creates a partition among them) lands in between.
     write_coordinator: Arc<tokio::sync::Mutex<()>>,
+    /// The table's update lock (see [`PartitionTableProvider`]'s), exclusive
+    /// for a statement that assigns a key and shared otherwise.
+    update_lock: Arc<tokio::sync::RwLock<()>>,
     /// The table's partitions, read when the statement runs rather than when
     /// it is planned, so a partition created in between is updated and checked.
     partitions: Arc<RwLock<HashMap<CompositePartitionKey, Partition>>>,
@@ -720,10 +732,16 @@ impl DeletionSink for PartitionedUpdateSink {
         &self,
         _context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let coordinator = if self.assigns_key {
-            Some(Arc::clone(&self.write_coordinator).lock_owned().await)
+        let (_shared, _exclusive, coordinator) = if self.assigns_key {
+            let exclusive = Arc::clone(&self.update_lock).write_owned().await;
+            let coordinator = Arc::clone(&self.write_coordinator).lock_owned().await;
+            (None, Some(exclusive), Some(coordinator))
         } else {
-            None
+            (
+                Some(Arc::clone(&self.update_lock).read_owned().await),
+                None,
+                None,
+            )
         };
         let partitions: Vec<Partition> = self.partitions.read().await.values().cloned().collect();
         // One partition's own check sees every row of the table.
@@ -779,7 +797,7 @@ impl DeletionSink for PartitionedUpdateSink {
             }
         }
 
-        // Held until every partition has written.
+        // Held, with the update lock, until every partition has written.
         drop(coordinator);
         Ok(total_updated)
     }

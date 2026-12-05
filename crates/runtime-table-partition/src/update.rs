@@ -85,8 +85,9 @@ pub(crate) fn assigns_key(primary_key: &[String], assignments: &[(String, Expr)]
 /// statement leaves in place. A NULL new key is left to each partition's own
 /// check, which refuses it.
 ///
-/// The caller holds the table's write coordinator from this check until every
-/// partition has written, so no other multi-partition write lands in between.
+/// The caller holds the table's update lock exclusively and its write
+/// coordinator from this check until every partition has written, so no other
+/// `UPDATE` and no multi-partition write lands in between.
 pub(crate) struct CrossPartitionKeyCheck<'a> {
     pub dataset: &'a str,
     pub primary_key: &'a [String],
@@ -128,10 +129,15 @@ impl CrossPartitionKeyCheck<'_> {
                 cast(value, data_type.clone()).alias(column.as_str())
             })
             .collect();
+        // The kept rows' keys, cast as the new keys are, so both sides encode
+        // alike whatever type a partition's scan returns.
         let key: Vec<Expr> = self
             .primary_key
             .iter()
-            .map(|column| col(column.as_str()))
+            .zip(&types)
+            .map(|(column, data_type)| {
+                cast(col(column.as_str()), data_type.clone()).alias(column.as_str())
+            })
             .collect();
 
         // The updated rows of every partition by new key.

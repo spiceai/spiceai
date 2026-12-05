@@ -67,8 +67,10 @@ pub(crate) async fn query_source_partitions(
     // assign its partitions either. A dataset in `Error` whose table is still
     // registered is discovered as usual.
     if super::dataset_failed_to_load(&df.runtime_status(), df, table).await {
-        return Err(Error::NotAcceleratedTable {
-            table: table_name.clone(),
+        return Err(Error::DatasetNotLoaded {
+            source: runtime_cluster::context::DatasetNotLoaded {
+                dataset: table_name.clone(),
+            },
         });
     }
 
@@ -498,7 +500,7 @@ mod tests {
             .await
             .expect_err("a dataset with no table has no partitions");
         assert!(
-            matches!(&error, Error::NotAcceleratedTable { table } if table == "refused"),
+            matches!(&error, Error::DatasetNotLoaded { source } if source.dataset == "refused"),
             "{error}"
         );
     }
