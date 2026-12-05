@@ -164,6 +164,15 @@ pub(crate) struct Known {
     meta: Option<ObjectMeta>,
 }
 
+impl Known {
+    fn full(meta: ObjectMeta) -> Self {
+        Self {
+            size: meta.size,
+            meta: Some(meta),
+        }
+    }
+}
+
 /// Known objects by path. Sizes noted for live files ([`NodeCache::note_size`])
 /// are all kept, until the path changes through the wrapper or
 /// [`NodeCache::evict_unreferenced`] drops it; other paths' sizes are kept
@@ -211,14 +220,8 @@ impl Sizes {
     /// Records what a HEAD, listing, GET or resident blocks reported, where
     /// the path's size is kept.
     fn insert_meta(&mut self, meta: ObjectMeta) {
-        let known = Known {
-            size: meta.size,
-            meta: Some(meta),
-        };
-        let location = known.meta.as_ref().map(|m| m.location.clone());
-        let Some(location) = location else {
-            return;
-        };
+        let location = meta.location.clone();
+        let known = Known::full(meta);
         match self.noted.get_mut(location.as_ref()) {
             Some(noted) => *noted = known,
             None => self.others.insert(location, known),
@@ -289,14 +292,6 @@ pub(crate) struct CachedObjectStore {
     cacheable: Cacheable,
 }
 
-/// An object's metadata for a read, as far as it is known without asking
-/// the store.
-enum MetaFor {
-    Full(ObjectMeta),
-    /// The size alone: the metadata comes from the read's GET, or a HEAD.
-    Size(u64),
-}
-
 fn object_meta(location: &Path, size: u64, stored: &StoredMeta) -> Option<ObjectMeta> {
     stored.last_modified.map(|last_modified| ObjectMeta {
         location: location.clone(),
@@ -346,30 +341,36 @@ impl CachedObjectStore {
     /// (has a modification time), or the size alone; else, for an object
     /// with resident blocks, the size their keys carry and the metadata
     /// stored with them when it is complete; else a HEAD.
-    async fn meta(&self, location: &Path) -> Result<MetaFor> {
+    async fn meta(&self, location: &Path) -> Result<Known> {
         let known = self.ns.sizes.lock().get(location);
-        if let Some(Known {
-            meta: Some(meta), ..
-        }) = known
-        {
-            return Ok(MetaFor::Full(meta));
+        if let Some(known) = known {
+            if known.meta.is_some() {
+                return Ok(known);
+            }
+            let meta = self.resident_meta(location, known.size);
+            if let Some(meta) = &meta {
+                self.ns.sizes.lock().insert_meta(meta.clone());
+            }
+            return Ok(Known {
+                size: known.size,
+                meta,
+            });
         }
         let resident = self.cache.resident_info(&self.ns.name, location);
-        if let Some(Known { size, .. }) = known {
-            if let Some(meta) = resident
-                .filter(|info| info.size == size)
-                .and_then(|info| object_meta(location, size, &info.meta))
-            {
-                self.ns.sizes.lock().insert_meta(meta.clone());
-                return Ok(MetaFor::Full(meta));
-            }
-            return Ok(MetaFor::Size(size));
-        }
         if let Some(meta) = resident.and_then(|info| object_meta(location, info.size, &info.meta)) {
             self.ns.sizes.lock().insert_meta(meta.clone());
-            return Ok(MetaFor::Full(meta));
+            return Ok(Known::full(meta));
         }
-        self.head(location).await.map(MetaFor::Full)
+        self.head(location).await.map(Known::full)
+    }
+
+    /// The complete metadata stored with the object's resident blocks, when
+    /// they are of `size`.
+    fn resident_meta(&self, location: &Path, size: u64) -> Option<ObjectMeta> {
+        self.cache
+            .resident_info(&self.ns.name, location)
+            .filter(|info| info.size == size)
+            .and_then(|info| object_meta(location, size, &info.meta))
     }
 
     /// A HEAD of the object, remembered.
@@ -441,10 +442,8 @@ impl CachedObjectStore {
         let Ok(known) = self.meta(location).await else {
             return self.pass(location, options).await;
         };
-        let (size, pin) = match &known {
-            MetaFor::Full(meta) => (meta.size, Pin::of(meta)),
-            MetaFor::Size(size) => (*size, Pin::default()),
-        };
+        let size = known.size;
+        let pin = known.meta.as_ref().map(Pin::of).unwrap_or_default();
         let range = match &options.range {
             None => 0..size,
             Some(r) => match r.as_range(size) {
@@ -477,17 +476,12 @@ impl CachedObjectStore {
                 return self.pass(location, options).await;
             }
         };
-        let meta = match known {
-            MetaFor::Full(meta) => meta,
-            MetaFor::Size(_) => {
+        let meta = match known.meta {
+            Some(meta) => meta,
+            None => {
                 let reported = fetched_meta
                     .and_then(|m| object_meta(location, size, &m))
-                    .or_else(|| {
-                        self.cache
-                            .resident_info(&self.ns.name, location)
-                            .filter(|info| info.size == size)
-                            .and_then(|info| object_meta(location, size, &info.meta))
-                    });
+                    .or_else(|| self.resident_meta(location, size));
                 match reported {
                     Some(meta) => {
                         self.ns.sizes.lock().insert_meta(meta.clone());
@@ -844,9 +838,8 @@ impl fmt::Debug for CachedObjectStore {
 struct UploadParts {
     /// Bytes of every part started: the next part's offset.
     size: u64,
-    started: usize,
-    /// Parts whose upload resolved successfully.
-    succeeded: usize,
+    /// Parts started and not yet resolved.
+    in_flight: usize,
     /// Set when a part failed or its future was dropped before it resolved
     /// (what the store holds is then unknown): the upload then admits nothing.
     failed: bool,
@@ -863,9 +856,10 @@ impl PartGuard {
     fn resolve(&mut self, ok: bool) {
         self.resolved = true;
         let mut parts = self.parts.lock();
-        if ok {
-            parts.succeeded += 1;
-        } else {
+        // Saturating: a part resolving after `complete` took the counts sees
+        // fresh ones.
+        parts.in_flight = parts.in_flight.saturating_sub(1);
+        if !ok {
             parts.failed = true;
         }
     }
@@ -889,7 +883,6 @@ impl Drop for PartGuard {
 struct HeldUpload {
     inner: Box<dyn MultipartUpload>,
     cache: Arc<NodeCache>,
-    ns: Arc<Namespace>,
     location: Path,
     hold: Option<Hold>,
     parts: Arc<Mutex<UploadParts>>,
@@ -902,7 +895,7 @@ impl MultipartUpload for HeldUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         let offset = {
             let mut parts = self.parts.lock();
-            parts.started += 1;
+            parts.in_flight += 1;
             let offset = parts.size;
             parts.size = parts.size.saturating_add(data.content_length() as u64);
             offset
@@ -931,7 +924,7 @@ impl MultipartUpload for HeldUpload {
         let staging = self.staging.take();
         if let (Ok(put), Some(hold)) = (&done, &self.hold)
             && !parts.failed
-            && parts.succeeded == parts.started
+            && parts.in_flight == 0
         {
             // Caching already given up claims no blocks, so no read waits on it.
             let bytes = match staging {
@@ -942,7 +935,7 @@ impl MultipartUpload for HeldUpload {
                 staging => staging.map(UploadBytes::Staged),
             };
             self.cache
-                .admit_upload(&self.ns, hold, &self.location, parts.size, put, bytes);
+                .admit_upload(hold, &self.location, parts.size, put, bytes);
         }
         self.hold = None;
         done
@@ -950,7 +943,6 @@ impl MultipartUpload for HeldUpload {
 
     async fn abort(&mut self) -> Result<()> {
         let aborted = self.inner.abort().await;
-        self.parts.lock().failed = true;
         self.staging = None;
         self.hold = None;
         aborted
@@ -974,8 +966,7 @@ impl ObjectStore for CachedObjectStore {
         let kept = (size > 0).then(|| UploadBytes::Payload(payload.clone()));
         let put = self.inner.put_opts(location, payload, opts).await;
         if let Ok(result) = &put {
-            self.cache
-                .admit_upload(&self.ns, &hold, location, size, result, kept);
+            self.cache.admit_upload(&hold, location, size, result, kept);
         }
         put
     }
@@ -994,7 +985,6 @@ impl ObjectStore for CachedObjectStore {
         Ok(Box::new(HeldUpload {
             inner,
             cache: Arc::clone(&self.cache),
-            ns: Arc::clone(&self.ns),
             location: location.clone(),
             hold: Some(hold),
             parts: Arc::new(Mutex::new(UploadParts::default())),

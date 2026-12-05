@@ -602,6 +602,17 @@ struct Held {
 }
 
 impl Hold {
+    /// A hold of `kind` on paths of `ns`, empty until [`Hold::evict`] adds
+    /// them.
+    fn new(core: &Arc<Core>, ns: &Arc<Namespace>, kind: HoldKind) -> Self {
+        Self {
+            core: Arc::clone(core),
+            ns: Arc::clone(ns),
+            kind,
+            paths: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Holds `paths`, waits for entry writes of them already running, then
     /// removes their blocks durably. Returns the block bytes removed. An
     /// error making the removal durable turns the cache off for the
@@ -1077,16 +1088,16 @@ fn block_span(block_bytes: u64, size: u64, index: u64) -> Range<u64> {
 
 /// Splits `items` into runs of at most `max_len`, each item `adjacent` to the
 /// one before it in its run.
-fn runs<T: Copy>(
+fn runs<T>(
     items: impl IntoIterator<Item = T>,
     max_len: usize,
-    adjacent: impl Fn(T, T) -> bool,
+    adjacent: impl Fn(&T, &T) -> bool,
 ) -> Vec<Vec<T>> {
     let mut out: Vec<Vec<T>> = Vec::new();
     for item in items {
         match out.last_mut() {
             Some(run)
-                if run.len() < max_len && run.last().is_some_and(|&last| adjacent(last, item)) =>
+                if run.len() < max_len && run.last().is_some_and(|last| adjacent(last, &item)) =>
             {
                 run.push(item);
             }
@@ -1506,11 +1517,10 @@ impl NodeCache {
             .paths_under(namespace, prefix.as_ref())
             .into_iter()
             .collect();
-        let mut uploading: HashSet<Arc<str>> = HashSet::new();
         if let Some(gates) = core.gates.lock().stores.get(namespace) {
             for (path, gate) in gates {
                 if gate.changing > 0 || gate.admitting > 0 {
-                    uploading.insert(Arc::clone(path));
+                    paths.remove(path);
                 } else {
                     paths.insert(Arc::clone(path));
                 }
@@ -1520,19 +1530,12 @@ impl NodeCache {
         let due: Vec<Arc<str>> = paths
             .into_iter()
             .filter(|p| {
-                !uploading.contains(p)
-                    && Path::parse(&**p)
-                        .is_ok_and(|path| path.prefix_matches(prefix) && !keep(&path))
+                Path::parse(&**p).is_ok_and(|path| path.prefix_matches(prefix) && !keep(&path))
             })
             .collect();
         // Files under read here did not change: their reads finish from the
         // store.
-        let hold = Hold {
-            core: Arc::clone(core),
-            ns,
-            kind: HoldKind::Reclaim,
-            paths: Mutex::new(HashMap::new()),
-        };
+        let hold = Hold::new(core, &ns, HoldKind::Reclaim);
         hold.evict(due).await.unwrap_or(0)
     }
 
@@ -1544,12 +1547,7 @@ impl NodeCache {
     /// A hold on paths of `ns` for a change of them through the wrapper,
     /// empty until [`Hold::evict`] adds them.
     pub(crate) fn hold(&self, ns: &Arc<Namespace>) -> Hold {
-        Hold {
-            core: Arc::clone(&self.core),
-            ns: Arc::clone(ns),
-            kind: HoldKind::Change,
-            paths: Mutex::new(HashMap::new()),
-        }
+        Hold::new(&self.core, ns, HoldKind::Change)
     }
 
     /// Evicts `path` of `ns` durably: the store holds another version of the
@@ -1567,10 +1565,7 @@ impl NodeCache {
 
     /// Counts the blocks of a `size`-byte upload as dropped fills.
     pub(crate) fn count_dropped_upload(&self, size: u64) {
-        add(
-            &self.core.counters.dropped_fills,
-            size.div_ceil(self.core.tuning.block_bytes),
-        );
+        self.core.count_dropped_upload(size);
     }
 
     /// The store write completes first; only then are the bytes admitted.
@@ -1586,7 +1581,6 @@ impl NodeCache {
     /// multipart upload landed, read back off the async executor, and queued.
     pub(crate) fn admit_upload(
         &self,
-        ns: &Arc<Namespace>,
         hold: &Hold,
         location: &Path,
         size: u64,
@@ -1608,12 +1602,12 @@ impl NodeCache {
                         _backlog: backlog,
                     }))
                 } else {
-                    add(&core.counters.dropped_fills, blocks);
+                    core.count_dropped_upload(size);
                     None
                 }
             }
         };
-        let object = object_key(ns, location, size, b);
+        let object = object_key(&hold.ns, location, size, b);
         let ahead = if source.is_some() {
             blocks.min(UPLOAD_CLAIM_AHEAD)
         } else {
@@ -1622,7 +1616,7 @@ impl NodeCache {
         let keys: Vec<BlockKey> = (0..ahead).map(|i| object.block(i)).collect();
         let Some((ticket, window)) = hold.convert_for_upload(location, size, put, &keys) else {
             if source.is_some() {
-                add(&core.counters.dropped_fills, blocks);
+                core.count_dropped_upload(size);
             }
             return;
         };
@@ -1632,7 +1626,6 @@ impl NodeCache {
         let task = AdmitUpload {
             core: Arc::clone(core),
             uploads: self.uploads.clone(),
-            size,
             object,
             window: window.into_iter().map(Some).collect(),
             ticket,
@@ -1642,7 +1635,6 @@ impl NodeCache {
                 version: put.version.clone(),
             }),
             source,
-            permits: Arc::clone(&core.upload_permits),
             _pending: Pending::new(core),
         };
         drop(core.runtime.spawn(task.run()));
@@ -1766,7 +1758,6 @@ impl NodeCache {
         let last = (range.end - 1) / b;
         let object = object_key(ctx.ns, ctx.path, ctx.size, b);
         let keys: Vec<BlockKey> = (first..=last).map(|i| object.block(i)).collect();
-        let span = |j: usize| block_span(b, ctx.size, first + j as u64);
         add(&self.core.counters.accesses, keys.len() as u64);
 
         // Claim every block before looking it up. A block leaves the in-flight
@@ -1775,37 +1766,31 @@ impl NodeCache {
         // disk: never a second fetch.
         let (leading, waiting) = self.core.claim(&keys, true, ticket.generation);
         let mut blocks: Vec<Option<Bytes>> = vec![None; keys.len()];
-        let mut partial = vec![false; keys.len()];
         let part_of = |j: usize| {
-            let block = span(j);
+            let block = block_span(b, ctx.size, first + j as u64);
             range.start.max(block.start) - block.start..range.end.min(block.end) - block.start
         };
-        let mut hit = 0;
-        let mut to_fetch = Vec::new();
-        let mut unresolved = Vec::new();
-        let reads: Vec<(BlockKey, Range<u64>)> = leading
-            .iter()
-            .map(|(j, _)| (keys[*j].clone(), part_of(*j)))
-            .collect();
-        match self.core.lookup_parts(&reads).await {
-            Some(found) => {
-                for ((j, slot), found) in leading.into_iter().zip(found) {
-                    match found {
-                        Some(bytes) => {
-                            // Reads waiting on this block read their own parts.
-                            slot.resident();
-                            hit += 1;
-                            blocks[j] = Some(bytes);
-                            partial[j] = true;
-                        }
-                        None => to_fetch.push((j, slot)),
-                    }
-                }
+        // A fetched block is a slice of its GET's buffer (up to 8 MiB): a small
+        // part is copied so a caller keeping it holds no more than a small hit
+        // would. A resident hit is read as its part already.
+        let part = |j: usize, block: &Bytes| {
+            let p = part_of(j);
+            let (from, to) = (to_usize(p.start), to_usize(p.end));
+            if to - from <= MIN_CHUNK_BYTES {
+                Bytes::copy_from_slice(&block[from..to])
+            } else {
+                block.slice(from..to)
             }
-            // The blocks may be resident: read from the store without
-            // writing them again. Dropping the claims sends waiters there too.
-            None => unresolved.extend(leading.into_iter().map(|(j, _)| j)),
-        }
+        };
+        // Reads waiting on a block this read finds resident read their own
+        // parts. Blocks the lookup did not answer may be resident: they are
+        // read from the store without writing them again, and dropping their
+        // claims sends waiters there too.
+        let (mut hit, to_fetch, mut unresolved) = self
+            .lookup_into(&keys, &part_of, leading, &mut blocks, |slot: SlotGuard| {
+                slot.resident();
+            })
+            .await;
 
         let (fetched, shared) = futures::join!(
             self.fill(ctx, &keys, to_fetch, ticket),
@@ -1820,7 +1805,7 @@ impl NodeCache {
             return Err(ReadError::Changed);
         }
         for (j, bytes) in fetched {
-            blocks[j] = Some(bytes);
+            blocks[j] = Some(part(j, &bytes));
         }
         let mut resident = Vec::new();
         for (j, got) in shared {
@@ -1830,33 +1815,18 @@ impl NodeCache {
                         return Err(ReadError::Changed);
                     }
                     hit += 1;
-                    blocks[j] = Some(bytes);
+                    blocks[j] = Some(part(j, &bytes));
                 }
-                Shared::Resident => resident.push(j),
+                Shared::Resident => resident.push((j, ())),
                 Shared::Missing => unresolved.push(j),
             }
         }
-        if !resident.is_empty() {
-            let reads: Vec<(BlockKey, Range<u64>)> = resident
-                .iter()
-                .map(|&j| (keys[j].clone(), part_of(j)))
-                .collect();
-            let found = self
-                .core
-                .lookup_parts(&reads)
-                .await
-                .unwrap_or_else(|| vec![None; reads.len()]);
-            for (j, found) in resident.into_iter().zip(found) {
-                match found {
-                    Some(bytes) => {
-                        hit += 1;
-                        blocks[j] = Some(bytes);
-                        partial[j] = true;
-                    }
-                    None => unresolved.push(j),
-                }
-            }
-        }
+        let (resident_hits, missed, timed_out) = self
+            .lookup_into(&keys, &part_of, resident, &mut blocks, |()| {})
+            .await;
+        hit += resident_hits;
+        unresolved.extend(missed.into_iter().map(|(j, ())| j));
+        unresolved.extend(timed_out);
         add(&self.core.counters.hits, hit);
         if !unresolved.is_empty() {
             let (direct, meta) = self.fetch_direct(ctx, first, &unresolved).await?;
@@ -1864,7 +1834,7 @@ impl NodeCache {
                 return Err(ReadError::Changed);
             }
             for (j, bytes) in direct {
-                blocks[j] = Some(bytes);
+                blocks[j] = Some(part(j, &bytes));
             }
             fetched_meta = fetched_meta.or(meta);
         }
@@ -1883,9 +1853,8 @@ impl NodeCache {
             .into_iter()
             .enumerate()
             .map(|(j, blk)| {
-                let s = span(j);
                 // Every position was filled above or the read returned an error.
-                let blk = blk.ok_or_else(|| {
+                blk.ok_or_else(|| {
                     ReadError::Store(object_store::Error::Generic {
                         store: "NodeCache",
                         source: format!(
@@ -1895,19 +1864,7 @@ impl NodeCache {
                         )
                         .into(),
                     })
-                })?;
-                if partial[j] {
-                    return Ok(blk);
-                }
-                let from = to_usize(range.start.max(s.start) - s.start);
-                let to = to_usize(range.end.min(s.end) - s.start);
-                // A fetched block is a slice of its GET's buffer (up to 8 MiB):
-                // a small part is copied so a caller keeping it holds no more
-                // than a small hit would.
-                if to - from <= MIN_CHUNK_BYTES {
-                    return Ok(Bytes::copy_from_slice(&blk[from..to]));
-                }
-                Ok(blk.slice(from..to))
+                })
             })
             .collect::<Result<Vec<Bytes>, ReadError>>()?;
         Ok(Served {
@@ -1915,6 +1872,42 @@ impl NodeCache {
             fetched_meta,
             version,
         })
+    }
+
+    /// Looks up part `part_of(j)` of the block at each position `j` of `items`
+    /// among the resident blocks, places each hit in `blocks` and calls
+    /// `on_hit` with its item. Returns the number of hits, the items whose
+    /// block is not resident, and the positions of the items whose lookup the
+    /// block store did not answer in time (every item then; their items are
+    /// dropped).
+    async fn lookup_into<T>(
+        &self,
+        keys: &[BlockKey],
+        part_of: &(impl Fn(usize) -> Range<u64> + Sync),
+        items: Vec<(usize, T)>,
+        blocks: &mut [Option<Bytes>],
+        on_hit: impl Fn(T),
+    ) -> (u64, Vec<(usize, T)>, Vec<usize>) {
+        let reads: Vec<(BlockKey, Range<u64>)> = items
+            .iter()
+            .map(|(j, _)| (keys[*j].clone(), part_of(*j)))
+            .collect();
+        let Some(found) = self.core.lookup_parts(&reads).await else {
+            return (0, Vec::new(), items.into_iter().map(|(j, _)| j).collect());
+        };
+        let mut hits = 0;
+        let mut missed = Vec::new();
+        for ((j, item), found) in items.into_iter().zip(found) {
+            match found {
+                Some(bytes) => {
+                    on_hit(item);
+                    hits += 1;
+                    blocks[j] = Some(bytes);
+                }
+                None => missed.push((j, item)),
+            }
+        }
+        (hits, missed, Vec::new())
     }
 
     /// Fetches the blocks this read leads, fills waiting readers and queues
@@ -1929,14 +1922,12 @@ impl NodeCache {
         if lead.is_empty() {
             return Ok((Vec::new(), None));
         }
-        let positions: Vec<usize> = lead.iter().map(|(j, _)| *j).collect();
-        let mut guards: HashMap<usize, SlotGuard> = lead.into_iter().collect();
         let parts: Vec<Vec<(usize, BlockKey, SlotGuard)>> =
-            runs(positions, self.max_blocks_per_get(), |a, b| a + 1 == b)
+            runs(lead, self.max_blocks_per_get(), |a, b| a.0 + 1 == b.0)
                 .into_iter()
                 .map(|run| {
                     run.into_iter()
-                        .filter_map(|j| guards.remove(&j).map(|g| (j, keys[j].clone(), g)))
+                        .map(|(j, g)| (j, keys[j].clone(), g))
                         .collect()
                 })
                 .collect();
@@ -1988,7 +1979,7 @@ impl NodeCache {
         let fetched: Vec<(Positioned, Option<StoredMeta>)> = stream::iter(runs(
             positions.iter().copied(),
             self.max_blocks_per_get(),
-            |a, b| a + 1 == b,
+            |a, b| a + 1 == *b,
         ))
         .map(|run| async move {
             let (Some(&lo), Some(&hi)) = (run.first(), run.last()) else {
@@ -2098,6 +2089,14 @@ impl FillPart {
 impl Core {
     fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
+    }
+
+    /// Counts the blocks of a `size`-byte upload as dropped fills.
+    fn count_dropped_upload(&self, size: u64) {
+        add(
+            &self.counters.dropped_fills,
+            size.div_ceil(self.tuning.block_bytes),
+        );
     }
 
     /// The namespace's state, created if this is its first use.
@@ -2724,7 +2723,6 @@ async fn run_budget(core: Weak<Core>) {
 struct AdmitUpload {
     core: Arc<Core>,
     uploads: mpsc::Sender<WriteJob>,
-    size: u64,
     object: ObjectKey,
     /// The claims of the next blocks, in order; `None` for a block a read
     /// fetches or already wrote.
@@ -2732,7 +2730,6 @@ struct AdmitUpload {
     ticket: Arc<Ticket>,
     meta: Arc<StoredMeta>,
     source: UploadSource,
-    permits: Arc<Semaphore>,
     _pending: Pending,
 }
 
@@ -3146,21 +3143,20 @@ impl AdmitUpload {
         let AdmitUpload {
             core,
             uploads,
-            size,
             object,
             mut window,
             ticket,
             meta,
             mut source,
-            permits,
             _pending,
         } = self;
         let b = core.tuning.block_bytes;
+        let size = object.object_size;
         let blocks = size.div_ceil(b);
         if let UploadSource::Staged(staging) = &source
             && !staging.finished().await
         {
-            add(&core.counters.dropped_fills, blocks);
+            core.count_dropped_upload(size);
             return;
         }
         for index in 0..blocks {
@@ -3188,7 +3184,7 @@ impl AdmitUpload {
             };
             // Back-pressure per block: waits for an earlier block to be
             // written rather than drop this one.
-            let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            let Ok(permit) = Arc::clone(&core.upload_permits).acquire_owned().await else {
                 add(&core.counters.dropped_fills, 1);
                 continue;
             };
