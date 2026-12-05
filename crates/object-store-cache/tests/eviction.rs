@@ -1507,8 +1507,8 @@ async fn entry_embedded_in_a_payload_is_never_served() {
             .await
             .expect("scratch");
         let k = BlockKey {
-            store: "s3://bucket/".to_string(),
-            path: b.as_ref().to_string(),
+            store: "s3://bucket/".into(),
+            path: b.as_ref().into(),
             object_size: b_len,
             block_size: MIB,
             index: 0,

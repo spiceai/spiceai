@@ -38,11 +38,12 @@ use crate::Result;
 
 /// The identity of one cached block: the object it belongs to, that object's
 /// size (a rewritten object of another size never matches), the block size and
-/// the block's index within the object.
+/// the block's index within the object. The store and path are shared with
+/// the [`ObjectKey`] the key came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlockKey {
-    pub store: String,
-    pub path: String,
+    pub store: Arc<str>,
+    pub path: Arc<str>,
     pub object_size: u64,
     pub block_size: u64,
     pub index: u64,
@@ -54,7 +55,7 @@ impl BlockKey {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.store.len() + self.path.len() + 40);
-        for s in [&self.store, &self.path] {
+        for s in [&*self.store, &*self.path] {
             out.extend_from_slice(&(s.len() as u64).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
         }
@@ -68,13 +69,13 @@ impl BlockKey {
     #[must_use]
     pub fn decode(buf: &[u8]) -> Option<Self> {
         let mut at = 0usize;
-        let mut string = || -> Option<String> {
+        let mut string = || -> Option<Arc<str>> {
             let len =
                 usize::try_from(u64::from_le_bytes(buf.get(at..at + 8)?.try_into().ok()?)).ok()?;
             at += 8;
             let s = std::str::from_utf8(buf.get(at..at.checked_add(len)?)?).ok()?;
             at += len;
-            Some(s.to_owned())
+            Some(Arc::from(s))
         };
         let store = string()?;
         let path = string()?;
@@ -156,8 +157,8 @@ impl ObjectKey {
     #[must_use]
     pub fn block(&self, index: u64) -> BlockKey {
         BlockKey {
-            store: self.store.to_string(),
-            path: self.path.to_string(),
+            store: Arc::clone(&self.store),
+            path: Arc::clone(&self.path),
             object_size: self.object_size,
             block_size: self.block_size,
             index,
@@ -417,4 +418,61 @@ pub trait BlockStore: Send + Sync + Debug {
     /// Flushes buffered state: seals the slab being written and writes its
     /// index once its writes finish, so a clean reopen reads indexes only.
     async fn close(&self) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The key encoding is stored in every entry and its digest names the
+    /// entry in the index, so both must stay byte for byte what they are: the
+    /// store and path each as a u64 length and their bytes, then the object
+    /// size, block size and index, all little-endian.
+    #[test]
+    fn block_key_encoding_and_digest_are_pinned() {
+        for (store, path, object_size, block_size, index, enc, digest) in [
+            (
+                "s3://bucket/",
+                "t/a.vortex",
+                3u64 << 20,
+                1u64 << 20,
+                2u64,
+                "0c0000000000000073333a2f2f6275636b65742f0a00000000000000742f612e766f72746578000030000000000000001000000000000200000000000000",
+                "83831c60271727906bf4707337a06807",
+            ),
+            (
+                "",
+                "",
+                0,
+                1,
+                0,
+                "00000000000000000000000000000000000000000000000001000000000000000000000000000000",
+                "dfd62e8a27dbdb1d65613b91094c80cb",
+            ),
+            (
+                "gs://b/p/",
+                "d/\u{e9} x.parquet",
+                u64::MAX,
+                1 << 20,
+                (1 << 44) - 1,
+                "090000000000000067733a2f2f622f702f0e00000000000000642fc3a920782e70617271756574ffffffffffffffff0000100000000000ffffffffff0f0000",
+                "a69238e320b8c3418b1c27cb6366bfe8",
+            ),
+        ] {
+            let object = ObjectKey {
+                store: Arc::from(store),
+                path: Arc::from(path),
+                object_size,
+                block_size,
+            };
+            let key = object.block(index);
+            assert_eq!(hex(&key.encode()), enc, "{store:?} {path:?}");
+            assert_eq!(key.digest().to_hex(), digest, "{store:?} {path:?}");
+            assert_eq!(BlockKey::decode(&key.encode()), Some(key), "{store:?} {path:?}");
+        }
+    }
 }

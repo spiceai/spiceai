@@ -524,8 +524,8 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
     let key = |path: &str, size: u64| BlockKey {
-        store: NS.to_string(),
-        path: path.to_string(),
+        store: NS.into(),
+        path: path.into(),
         object_size: size,
         block_size: size,
         index: 0,

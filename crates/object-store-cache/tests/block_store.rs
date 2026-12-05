@@ -43,8 +43,8 @@ fn same(got: Option<&Bytes>, want: &Bytes) -> bool {
 
 fn key(i: u64) -> BlockKey {
     BlockKey {
-        store: "s3://bucket".to_string(),
-        path: format!("data/file-{}.vortex", i / 16),
+        store: "s3://bucket".into(),
+        path: format!("data/file-{}.vortex", i / 16).into(),
         object_size: 16 * MIB as u64,
         block_size: MIB as u64,
         index: i % 16,
@@ -713,8 +713,8 @@ async fn torn_tombstone_tail_does_not_hide_later_removals() {
 
 fn object_block(path: &str, index: u64) -> BlockKey {
     BlockKey {
-        store: "s3://bucket".to_string(),
-        path: path.to_string(),
+        store: "s3://bucket".into(),
+        path: path.into(),
         object_size: 16 * MIB as u64,
         block_size: MIB as u64,
         index,

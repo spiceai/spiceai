@@ -1234,8 +1234,8 @@ async fn old_format_directory_is_quarantined_and_refilled() {
     put(&store, "d/old.vortex", &obj).await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let key = BlockKey {
-        store: "s3://bucket/".to_string(),
-        path: "d/old.vortex".to_string(),
+        store: "s3://bucket/".into(),
+        path: "d/old.vortex".into(),
         object_size: MIB,
         block_size: MIB,
         index: 0,

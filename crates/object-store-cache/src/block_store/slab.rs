@@ -649,8 +649,8 @@ fn scan_slab(path: &Path) -> std::io::Result<(Listed, u64)> {
         }
         let entry_len = entry_len(h.data_len as u64);
         let object = ObjectKey {
-            store: Arc::from(key.store.as_str()),
-            path: Arc::from(key.path.as_str()),
+            store: Arc::clone(&key.store),
+            path: Arc::clone(&key.path),
             object_size: key.object_size,
             block_size: key.block_size,
         };
@@ -2074,8 +2074,8 @@ mod tests {
 
     fn key(i: u64) -> BlockKey {
         BlockKey {
-            store: "s3://bucket/".to_string(),
-            path: "t/a.vortex".to_string(),
+            store: "s3://bucket/".into(),
+            path: "t/a.vortex".into(),
             object_size: 1 << 30,
             block_size: 1 << 20,
             index: i,
@@ -2359,7 +2359,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SlabStore::open(tmp.path(), 64 << 10).await.expect("open");
         let block = |path: &str, index| BlockKey {
-            path: path.to_string(),
+            path: path.into(),
             object_size: 64 << 10,
             block_size: 1 << 10,
             ..key(index)
