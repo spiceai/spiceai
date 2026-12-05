@@ -2132,8 +2132,9 @@ impl ObjectStore for GeneratedStore {
 /// A read of an object far larger than 64 MiB (and than an eighth of the
 /// budget) streams through the cache: when the caller holds its first chunk
 /// the store has produced at most one window, a paused caller stops further
-/// fetches, every block is admitted, and a second read is served from the
-/// cache with no store read.
+/// fetches, every block is either admitted or counted as a dropped fill (a
+/// full write queue never delays the read), and a second read fetches from the
+/// store exactly the blocks that were not admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_read_streams_through_the_cache_and_is_admitted() {
     for (size, budget) in [(256 * MIB, 512 * MIB), (200 * MIB, 2 << 30)] {
@@ -2190,7 +2191,12 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
         assert_eq!(at, size, "{size}");
         cache.wait_idle().await;
         let stats = cache.stats();
-        assert_eq!(stats.entries, size / MIB, "{size}: every block admitted: {stats:?}");
+        assert!(stats.entries > 0, "{size}: blocks are admitted: {stats:?}");
+        assert_eq!(
+            stats.entries + stats.dropped_fills,
+            size / MIB,
+            "{size}: every block is admitted or counted as dropped: {stats:?}"
+        );
 
         let before = pulled.load(Ordering::SeqCst);
         let mut stream = cached.get(&p).await.expect("get again").into_stream();
@@ -2203,9 +2209,9 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
         }
         assert_eq!(at, size);
         assert_eq!(
-            pulled.load(Ordering::SeqCst),
-            before,
-            "{size}: the second read is served from the cache"
+            pulled.load(Ordering::SeqCst) - before,
+            stats.dropped_fills * MIB,
+            "{size}: the second read fetches only the blocks the first did not admit"
         );
     }
 }
@@ -2467,4 +2473,38 @@ async fn version_survives_a_restart() {
     assert_eq!(result.meta.version, want, "after a restart");
     assert_same(&result.bytes().await.expect("bytes"), &bytes, "after a restart");
     assert_eq!(store.gets(), gets, "served from the cache");
+}
+
+/// A read miss never waits for the cache's disk: with every entry write
+/// stuck, a read of far more blocks than the write queue holds still
+/// returns all its bytes, and the fills that did not fit are dropped and
+/// counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_miss_does_not_wait_for_the_write_queue() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
+    let stuck = Arc::new(FaultStore {
+        gate_puts: AtomicBool::new(true),
+        ..FaultStore::new(slabs)
+    });
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning::default(),
+        Arc::clone(&stuck) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/big.vortex");
+    let bytes = data(52, 128 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let cached = cache.wrap("s3://bucket/", Arc::clone(&store) as Arc<dyn ObjectStore>, all_paths());
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        cached.get(&p).await.expect("get").bytes().await.expect("bytes")
+    })
+    .await
+    .expect("the read finishes while every entry write is stuck");
+    assert_same(&got, &bytes, "whole object");
+    let stats = cache.stats();
+    assert!(stats.dropped_fills > 0, "fills that did not fit are counted: {stats:?}");
+    stuck.open_gate();
 }

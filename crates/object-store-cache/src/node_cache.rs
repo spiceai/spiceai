@@ -43,9 +43,8 @@ limitations under the License.
 //!    on it.
 //! 4. **Entry writes happen after the read.** A fetched block is handed to
 //!    waiting readers and queued for writing; the read returns without waiting
-//!    for the write. When the queue is full, the read that fetched the block
-//!    waits for room, so a large read is paced by the disk rather than left
-//!    uncached; a failed write is counted and never fails the read. A block stays in the in-flight
+//!    for the write. A full queue drops the fill (counted); a failed write is
+//!    counted. Neither delays nor fails the read. A block stays in the in-flight
 //!    map, with its bytes, until its write finishes, so a read arriving in
 //!    between gets the bytes without a second fetch.
 //!
@@ -295,7 +294,7 @@ pub struct NodeCacheStats {
     /// ranges, ranges past the object's end, and reads of a namespace the
     /// cache is off for.
     pub bypass_reads: u64,
-    /// Fetched or uploaded blocks not written: the cache was dropped, the
+    /// Fetched or uploaded blocks not written: the write queue was full, the
     /// budget had no room that could be reclaimed, a staged block could not be
     /// read back, or the object was evicted
     /// or changed while the block was being fetched or uploaded.
@@ -1797,11 +1796,9 @@ impl FillPart {
                 _pending: Pending::new(&core),
                 _permit: None,
             };
-            // Waits for room rather than drop the fill: other readers of the
-            // block already have its bytes, and a read larger than the queue
-            // is paced by the disk writes instead of leaving blocks uncached.
-            // The send fails only once the cache is dropped.
-            if writes.send(job).await.is_err() {
+            // Never waits for room: a fill that does not fit the queue is
+            // dropped (counted), so a slow cache disk never slows a read.
+            if writes.try_send(job).is_err() {
                 add(&core.counters.dropped_fills, 1);
             }
             out.push((j, block));

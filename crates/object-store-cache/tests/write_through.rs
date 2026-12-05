@@ -1129,14 +1129,15 @@ async fn staging_left_by_a_crash_is_removed_at_open() {
     assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
 }
 
-/// An upload's blocks are written while a long read keeps the fill queue
-/// full: read fills do not starve uploads.
+/// An upload's block queued behind a full fill queue is among the next entry
+/// writes, not behind every queued fill: read fills do not starve uploads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upload_is_written_while_a_long_read_fills_the_queue() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
-    let slow = Arc::new(FaultStore {
+    let gated = Arc::new(FaultStore {
         put_delay: Duration::from_millis(20),
+        gate_puts: AtomicBool::new(true),
         ..FaultStore::new(slabs)
     });
     let cache = testing::with_block_store(
@@ -1149,41 +1150,37 @@ async fn upload_is_written_while_a_long_read_fills_the_queue() {
             concurrent_writes: 1,
             ..Tuning::default()
         },
-        Arc::clone(&slow) as Arc<dyn BlockStore>,
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
     )
     .expect("cache");
     let store = Arc::new(UploadStore::default());
     let big = Path::from("t/big.vortex");
     put(&store.inner, big.as_ref(), &data(48, 64 * MIB)).await;
     let cached = wrap(&cache, &store);
-    let read_done = Arc::new(AtomicBool::new(false));
-    let reader = {
-        let (cached, big, read_done) = (Arc::clone(&cached), big.clone(), Arc::clone(&read_done));
-        tokio::spawn(async move {
-            let got = get_all(&cached, &big).await;
-            read_done.store(true, Ordering::SeqCst);
-            got.len()
-        })
-    };
-    poll_until(Duration::from_secs(5), "the read is filling", || {
-        cache.stats().fill_bytes >= 4 * MIB
-    })
-    .await;
+    // With entry writes stuck, the read leaves one fill writing and the
+    // queue's four waiting; the rest are dropped.
+    assert_eq!(get_all(&cached, &big).await.len(), to_usize(64 * MIB));
+    assert_eq!(gated.puts_started.load(Ordering::SeqCst), 1, "{:?}", cache.stats());
     let small = Path::from("t/small.vortex");
     cached
         .put(&small, PutPayload::from_bytes(data(49, MIB)))
         .await
         .expect("put");
+    gated.open_gate();
     poll_until(Duration::from_secs(10), "the upload's block written", || {
         cache.stats().written_through_bytes == MIB
     })
     .await;
+    // The stuck fill, at most one queued fill, the upload's block, and the
+    // write that starts while this polls.
+    let writes = gated.puts_started.load(Ordering::SeqCst);
     assert!(
-        !read_done.load(Ordering::SeqCst),
-        "the upload waited for the whole read: {:?}",
+        writes <= 4,
+        "the upload's block waited behind the queued fills: {writes} writes started, {:?}",
         cache.stats()
     );
-    assert_eq!(reader.await.expect("join"), to_usize(64 * MIB));
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 6, "{:?}", cache.stats());
 }
 
 fn to_usize(n: u64) -> usize {

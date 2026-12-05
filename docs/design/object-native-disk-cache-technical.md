@@ -311,10 +311,9 @@ exactly as without the cache.
 
 A fetched block is handed to waiters and queued for writing; the read returns
 without waiting for the write. Writes have one queue of 64, and four run at
-once. When the queue is full, the read that fetched the block waits for room
-rather than drop the fill, so a read larger than the queue is paced by the
-disk instead of being left partly uncached. Hashing, encoding and CRC computation run on blocking
-threads with the file I/O. A block stays in the in-flight map, with its bytes,
+once. A full queue drops the fill and counts it, so a slow cache disk never
+slows a read; a later read of a dropped block fetches it again. Hashing,
+encoding and CRC computation run on blocking threads with the file I/O. A block stays in the in-flight map, with its bytes,
 until its write finishes, so a read in between gets the bytes from memory
 without a second fetch.
 
