@@ -62,7 +62,7 @@ use util::tracers::OnceTracer;
 use util::warn_once;
 
 use crate::Runtime;
-use crate::opentelemetry_store::{any_value_to_json, attributes_to_json};
+use crate::opentelemetry_store::{AnyValueJson, AttributesJson};
 
 /// Dataset param that routes OTLP logs into a dataset. The only accepted value is `all`.
 pub const OTLP_LOGS_PARAM: &str = "otlp_logs";
@@ -218,7 +218,7 @@ impl<'a> ResourceColumns<'a> {
                 },
             );
         Self {
-            attributes: attributes_to_json(attributes).to_string(),
+            attributes: AttributesJson::new(attributes).to_string(),
             service_name,
             schema_url: non_empty(schema_url),
         }
@@ -255,7 +255,7 @@ impl<'a> PreparedRecord<'a> {
             observed => Some(i64::try_from(observed).ok()?),
         };
         let body = prepared_body(record.body.as_ref());
-        let attributes = attributes_to_json(&record.attributes).to_string();
+        let attributes = AttributesJson::new(&record.attributes).to_string();
         let string_bytes = [
             non_empty(&record.severity_text).map_or(0, str::len),
             body.as_deref().map_or(0, str::len),
@@ -410,7 +410,7 @@ fn prepared_body(body: Option<&AnyValue>) -> Option<Cow<'_, str>> {
     match body.and_then(|b| b.value.as_ref()) {
         None | Some(any_value::Value::StringValueStrindex(_)) => None,
         Some(any_value::Value::StringValue(s)) => Some(Cow::Borrowed(s)),
-        Some(_) => Some(Cow::Owned(any_value_to_json(body).to_string())),
+        Some(_) => Some(Cow::Owned(AnyValueJson(body).to_string())),
     }
 }
 
@@ -566,7 +566,7 @@ fn export_to_batches_with_limits(
             let scope = ScopeColumns {
                 name: scope.and_then(|s| non_empty(&s.name)),
                 version: scope.and_then(|s| non_empty(&s.version)),
-                attributes: attributes_to_json(scope.map_or(&[][..], |s| s.attributes.as_slice()))
+                attributes: AttributesJson::new(scope.map_or(&[][..], |s| s.attributes.as_slice()))
                     .to_string(),
                 schema_url: non_empty(&scope_logs.schema_url),
             };
