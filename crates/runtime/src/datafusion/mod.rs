@@ -3488,7 +3488,7 @@ impl DataFusion {
                 rebind_guard,
             )
             .await?;
-        if written == Written::Alone {
+        if let Written::Alone(follow_up) = written {
             self.after_write(
                 table_reference,
                 &table_provider,
@@ -3497,6 +3497,7 @@ impl DataFusion {
                 update_data,
             )
             .await;
+            drop(follow_up);
         }
 
         Ok(())
@@ -3598,7 +3599,7 @@ impl DataFusion {
                 .await;
             drop(rebind_guard);
             return result
-                .map(|()| Written::Alone)
+                .map(|()| Written::Alone(None))
                 .map_err(|failure| insert_error(table_reference, failure));
         };
 
@@ -3611,10 +3612,17 @@ impl DataFusion {
                 let result = self
                     .insert_alone(table_provider, schema, data, overwrite)
                     .await;
+                // Its follow-up is queued behind the earlier writes' before the
+                // turn is handed on; the caller runs it holding this.
+                let follow_up = if result.is_ok() {
+                    Some(queue.take_follow_up().await)
+                } else {
+                    None
+                };
                 drop(turn);
                 drop(rebind_guard);
                 return result
-                    .map(|()| Written::Alone)
+                    .map(|()| Written::Alone(follow_up))
                     .map_err(|failure| insert_error(table_reference, failure));
             }
             Some(append_coalescer::FreeTurn::Behind(turn)) => Some(turn),
@@ -3689,7 +3697,10 @@ impl DataFusion {
 
     /// Write `group` as one append, on a task of its own that owns `turn` until
     /// the write returns, then run each member's [`Self::after_write`] and tell
-    /// each member the outcome.
+    /// each member the outcome. The follow-up does not hold `turn`: the task
+    /// takes the queue's follow-up before handing the turn on, so the next write
+    /// proceeds while this group's members are followed up, and is followed up
+    /// after them.
     ///
     /// The task does not depend on the appends' callers. Once a group has
     /// claimed an append's rows they are written whether or not its caller still
@@ -3698,10 +3709,10 @@ impl DataFusion {
     /// member is told the outcome, so a caller still sees it done when
     /// `write_data` returns, as for a write of its own.
     ///
-    /// The task holds `queue` until it hands the turn on. Without that, a queue
+    /// The task holds `queue` until its follow-up is done. Without that, a queue
     /// whose members have all gone could be dropped from `append_queues` while
-    /// its group still writes, and a new queue for the dataset would find its
-    /// turn free and write ahead of the group.
+    /// its group still writes or is followed up, and a new queue for the dataset
+    /// would find its turn free and write, or follow up, ahead of the group.
     fn spawn_group_insert(
         &self,
         queue: Arc<append_coalescer::AppendQueue>,
@@ -3733,6 +3744,14 @@ impl DataFusion {
             .await;
             // The rows are written, so evolution is free to swap the provider.
             drop(rebind_guards);
+            // Queued behind the earlier writes' follow-ups before the turn is
+            // handed on, so the next write runs while this one is followed up.
+            let follow_up = if result.is_ok() {
+                Some(queue.take_follow_up().await)
+            } else {
+                None
+            };
+            drop(turn);
             let appends = members.len();
             if result.is_ok()
                 && let Some(datafusion) = datafusion.as_ref().and_then(Weak::upgrade)
@@ -3757,7 +3776,7 @@ impl DataFusion {
                 "Wrote {appends} concurrent appends as one write"
             );
             completion.complete(&result);
-            drop(turn);
+            drop(follow_up);
             drop(queue);
         });
     }
@@ -3794,6 +3813,20 @@ impl DataFusion {
         let table_provider = self.get_table_provider(table_reference).await.ok()?;
         let (queue, _) = self.append_queue(table_reference, &table_provider)?;
         Some(queue.take_turn().await)
+    }
+
+    /// Take `table_reference`'s turn to follow up a committed append, as the
+    /// write before the next one would while it is followed up; `None` when its
+    /// appends are each written alone. `#[doc(hidden)]` for integration tests;
+    /// not a stable API.
+    #[doc(hidden)]
+    pub async fn hold_append_follow_up(
+        &self,
+        table_reference: &TableReference,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let table_provider = self.get_table_provider(table_reference).await.ok()?;
+        let (queue, _) = self.append_queue(table_reference, &table_provider)?;
+        Some(queue.take_follow_up().await)
     }
 
     /// Hold `table_reference`'s accelerator write lock, which every write to its
@@ -8137,10 +8170,12 @@ fn queue_key(table_reference: &TableReference) -> TableReference {
 }
 
 /// Who runs a `write_data` call's [`DataFusion::after_write`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Written {
-    /// The call wrote its rows itself and follows the write up itself.
-    Alone,
+    /// The call wrote its rows itself and follows the write up itself, holding
+    /// its dataset's follow-up when the write went through an append queue, so
+    /// it is followed up in write order.
+    Alone(Option<tokio::sync::OwnedMutexGuard<()>>),
     /// A group wrote its rows and followed the write up before telling it.
     InGroup,
 }

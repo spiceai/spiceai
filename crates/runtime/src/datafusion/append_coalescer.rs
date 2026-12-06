@@ -37,6 +37,12 @@ limitations under the License.
 //! order. Nothing about which rows are stored depends on the key being the one
 //! the accelerator resolves: a key it does not resolve only splits groups more
 //! often.
+//!
+//! The work that follows a committed write (`DataFusion::after_write`: the
+//! Drasi queue, the cache invalidation, the subscriber broadcast) does not hold
+//! the turn. A write takes the dataset's follow-up before it hands the turn on
+//! and holds it while that work runs, so the next write proceeds meanwhile and
+//! the writes through a queue are followed up in the order they were written.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -132,6 +138,10 @@ pub(crate) struct AppendQueue {
     /// Held by the append to this dataset being written through this queue,
     /// alone or as a group, until its write returns.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// Held by a write through this queue while the work that follows it runs.
+    /// Taken before the write hands the turn on, so follow-ups run in write
+    /// order while the next write proceeds.
+    follow_up: Arc<tokio::sync::Mutex<()>>,
     pending: ParkingMutex<Pending>,
     /// Groups claimed from the queue, for tests to tell a shared write ran.
     groups: AtomicU64,
@@ -252,6 +262,15 @@ impl AppendQueue {
     /// The dataset's turn to write, once the append holding it is written.
     pub(crate) async fn take_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.turn).lock_owned().await
+    }
+
+    /// The dataset's turn to follow up a committed write, once the write before
+    /// it has been followed up. Taken while holding the turn to write, and held
+    /// after handing that turn on, so the work that follows each write runs in
+    /// the order the writes committed. Its holder never waits for the turn to
+    /// write, so the two cannot deadlock.
+    pub(crate) async fn take_follow_up(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.follow_up).lock_owned().await
     }
 
     /// Queue an append's rows to be written with the appends around it. `keys`

@@ -193,25 +193,49 @@ async fn release(
     handles: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
 ) -> Vec<anyhow::Result<()>> {
     drop(turn);
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        results.push(
-            tokio::time::timeout(Duration::from_mins(1), handle)
-                .await
-                .expect("the queued append finished")
-                .expect("append task"),
-        );
-    }
-    results
+    release_finished(handles).await
 }
 
 /// Every row the dataset holds, sorted.
 async fn stored_rows(rt: &Arc<Runtime>, table: &str) -> Rows {
-    let batches = run_query(rt, &format!("SELECT id, value FROM {table}"))
-        .await
-        .expect("query the dataset");
+    query_rows(rt, &format!("SELECT id, value FROM {table}")).await
+}
+
+/// Poll until `table` holds exactly `expected`. Each poll is a distinct
+/// statement, so no answer cached by an earlier poll is replayed.
+async fn wait_for_stored(rt: &Arc<Runtime>, table: &str, expected: &Rows) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut attempt: i64 = 0;
+    loop {
+        attempt += 1;
+        let rows = query_rows(
+            rt,
+            &format!("SELECT id, value FROM {table} WHERE value > -{attempt}"),
+        )
+        .await;
+        if &rows == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {table} to hold {expected:?}, found {rows:?} after 30s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The `(id, value)` rows `sql` answers, sorted.
+async fn query_rows(rt: &Arc<Runtime>, sql: &str) -> Rows {
+    let batches = run_query(rt, sql).await.expect("query the dataset");
+    let mut rows = batch_rows(&batches);
+    rows.sort_unstable();
+    rows
+}
+
+/// The `(id, value)` rows of `batches`, in order.
+fn batch_rows(batches: &[RecordBatch]) -> Rows {
     let mut rows = Vec::new();
-    for batch in &batches {
+    for batch in batches {
         let ids = batch
             .column(0)
             .as_any()
@@ -229,7 +253,6 @@ async fn stored_rows(rt: &Arc<Runtime>, table: &str) -> Rows {
                 .zip(values.values().iter().copied()),
         );
     }
-    rows.sort_unstable();
     rows
 }
 
@@ -567,6 +590,149 @@ async fn an_append_cancelled_after_its_rows_were_claimed_is_still_broadcast() {
     assert_eq!(broadcast, sent);
 
     rt.shutdown().await;
+}
+
+/// An append is written while the write before it is still followed up, and is
+/// followed up only after it: its rows are stored at once, but it is not
+/// broadcast and its caller is not answered until the earlier follow-up is done.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn an_append_is_written_while_the_write_before_it_is_followed_up() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime(vec![make_dataset("overlap", dir.path(), true, &[])]).await;
+    let table = TableReference::bare("overlap");
+    let seed = rows_of(1000..=1001, 0);
+    append(&rt, &table, &seed).await.expect("seed");
+    let mut updates = rt
+        .datafusion()
+        .data_update_broadcaster()
+        .subscribe(&TableReference::full("spice", "public", "overlap"))
+        .await;
+
+    // Stands in for the write before it, still being followed up.
+    let earlier = rt
+        .datafusion()
+        .hold_append_follow_up(&table)
+        .await
+        .expect("appends to a file-mode Cayenne sink dataset are written together");
+    let rows = rows_of(1..=10, 1);
+    let handle = spawn_append(&rt, &table, rows.clone());
+
+    // Written meanwhile ...
+    wait_for_stored(&rt, "overlap", &last_copy_of_each_key([&seed, &rows])).await;
+    // ... but not followed up before the earlier write is.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), updates.recv())
+            .await
+            .is_err(),
+        "the append was broadcast while the write before it was still followed up"
+    );
+    assert!(
+        !handle.is_finished(),
+        "the append's caller was answered before its write was followed up"
+    );
+
+    drop(earlier);
+    let update = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        .await
+        .expect("broadcast once the earlier write is followed up")
+        .expect("broadcast channel open");
+    assert_eq!(batch_rows(&update.data), rows);
+    tokio::time::timeout(Duration::from_mins(1), handle)
+        .await
+        .expect("the append finished")
+        .expect("append task")
+        .expect("append");
+
+    rt.shutdown().await;
+}
+
+/// Appends written together are written while the write before them is still
+/// followed up, and are followed up only after it.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_shared_write_is_written_while_the_write_before_it_is_followed_up() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime(vec![make_dataset("overlap_group", dir.path(), true, &[])]).await;
+    let table = TableReference::bare("overlap_group");
+    let seed = rows_of(1000..=1001, 0);
+    append(&rt, &table, &seed).await.expect("seed");
+    let mut updates = rt
+        .datafusion()
+        .data_update_broadcaster()
+        .subscribe(&TableReference::full("spice", "public", "overlap_group"))
+        .await;
+
+    let earlier = rt
+        .datafusion()
+        .hold_append_follow_up(&table)
+        .await
+        .expect("appends to a file-mode Cayenne sink dataset are written together");
+    let first = rows_of(1..=10, 1);
+    let second = rows_of(11..=20, 2);
+    let (turn, handles) = queue_appends(&rt, &table, vec![first.clone(), second.clone()]).await;
+    drop(turn);
+
+    wait_for_stored(
+        &rt,
+        "overlap_group",
+        &last_copy_of_each_key([&seed, &first, &second]),
+    )
+    .await;
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+    assert_eq!(
+        (groups, members),
+        (1, 2),
+        "both appends were written together"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), updates.recv())
+            .await
+            .is_err(),
+        "the shared write was broadcast while the write before it was still followed up"
+    );
+    assert!(
+        handles.iter().all(|handle| !handle.is_finished()),
+        "an append's caller was answered before its write was followed up"
+    );
+
+    drop(earlier);
+    let mut broadcast: Rows = Vec::new();
+    while broadcast.len() < first.len() + second.len() {
+        let update = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("only these rows were broadcast after the shared write: {broadcast:?}")
+            })
+            .expect("broadcast channel open");
+        broadcast.extend(batch_rows(&update.data));
+    }
+    assert_eq!(broadcast, [first, second].concat());
+    for result in release_finished(handles).await {
+        result.expect("append");
+    }
+
+    rt.shutdown().await;
+}
+
+/// What each already-released append's caller is told.
+async fn release_finished(
+    handles: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
+) -> Vec<anyhow::Result<()>> {
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(
+            tokio::time::timeout(Duration::from_mins(1), handle)
+                .await
+                .expect("the queued append finished")
+                .expect("append task"),
+        );
+    }
+    results
 }
 
 /// An append whose caller goes away while it is queued is never written.
