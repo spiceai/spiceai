@@ -50,45 +50,198 @@ use datafusion_common::Statistics;
 use hash_index::XxHash3BuildHasher;
 use im::HashMap as PersistentHashMap;
 
+/// One immutable run of a [`TombstoneRuns`]: key -> max delete sequence.
+type TombstoneRun<K> = std::collections::HashMap<K, i64, XxHash3BuildHasher>;
+
+/// Runs merged inline on append stay at or below this many keys; larger runs
+/// are left as they are until a checkpoint rebuilds the tier.
+const INLINE_MERGE_MAX_KEYS: usize = 2_000_000;
+
+/// A tombstone map held as immutable runs, so a new tier version shares every
+/// run of the previous one by `Arc` and an append never copies shared state.
+///
+/// A key's delete sequence is the maximum over every run that holds it, so
+/// lookups do not depend on run order. An append pushes the segment's keys as
+/// a new run and then folds the newest runs together while the older one is at
+/// most twice the newer (size-tiered), keeping the run count logarithmic; the
+/// fold copies only those small runs. Runs are never empty.
+#[derive(Debug, Clone)]
+pub(crate) struct TombstoneRuns<K> {
+    runs: Vec<Arc<TombstoneRun<K>>>,
+}
+
+impl<K> Default for TombstoneRuns<K> {
+    fn default() -> Self {
+        Self { runs: Vec::new() }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> TombstoneRuns<K> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// The key's delete sequence: the maximum over the runs that hold it.
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&i64>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let mut best: Option<&i64> = None;
+        for run in &self.runs {
+            if let Some(sequence) = run.get(key)
+                && best.is_none_or(|current| sequence > current)
+            {
+                best = Some(sequence);
+            }
+        }
+        best
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.runs.iter().any(|run| run.contains_key(key))
+    }
+
+    /// Every key of every run; a key held by several runs repeats.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> + '_ {
+        self.runs.iter().flat_map(|run| run.keys())
+    }
+
+    /// Every entry of every run; a key held by several runs repeats, each with
+    /// its run's sequence. For consumers that fold with a per-key maximum.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&K, i64)> + '_ {
+        self.runs
+            .iter()
+            .flat_map(|run| run.iter().map(|(key, &sequence)| (key, sequence)))
+    }
+
+    /// Every entry's sequence, including entries a newer run raised. A minimum
+    /// over these is at or below the minimum over the per-key maxima.
+    pub(crate) fn all_sequences(&self) -> impl Iterator<Item = i64> + '_ {
+        self.runs.iter().flat_map(|run| run.values().copied())
+    }
+
+    /// Each key once with its delete sequence. Builds a fused copy when the
+    /// map has more than one run.
+    pub(crate) fn fused(&self) -> Vec<(&K, i64)> {
+        if let [run] = self.runs.as_slice() {
+            return run.iter().map(|(key, &sequence)| (key, sequence)).collect();
+        }
+        let mut fused: std::collections::HashMap<&K, i64, XxHash3BuildHasher> =
+            std::collections::HashMap::with_hasher(XxHash3BuildHasher);
+        for run in &self.runs {
+            for (key, &sequence) in run.iter() {
+                let entry = fused.entry(key).or_insert(sequence);
+                if sequence > *entry {
+                    *entry = sequence;
+                }
+            }
+        }
+        fused.into_iter().collect()
+    }
+
+    /// The number of distinct keys.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        match self.runs.as_slice() {
+            [] => 0,
+            [run] => run.len(),
+            _ => self.fused().len(),
+        }
+    }
+
+    /// Raise `key` to at least `sequence`. Writes the newest run in place when
+    /// this map owns it alone, as a map being built does; otherwise pushes a
+    /// one-key run through the size-tiered fold, so the run count stays
+    /// logarithmic even when every insert lands on a shared map.
+    pub(crate) fn insert_max(&mut self, key: K, sequence: i64) {
+        if let Some(run) = self.runs.last_mut().and_then(Arc::get_mut) {
+            let entry = run.entry(key).or_insert(sequence);
+            if sequence > *entry {
+                *entry = sequence;
+            }
+            return;
+        }
+        let mut run = TombstoneRun::with_hasher(XxHash3BuildHasher);
+        run.insert(key, sequence);
+        self.push_run(run);
+    }
+
+    fn push_run(&mut self, run: TombstoneRun<K>) {
+        if run.is_empty() {
+            return;
+        }
+        let mut newest = run;
+        while let Some(previous) = self.runs.last() {
+            if previous.len() > newest.len().saturating_mul(2)
+                || previous.len().saturating_add(newest.len()) > INLINE_MERGE_MAX_KEYS
+            {
+                break;
+            }
+            let Some(previous) = self.runs.pop() else {
+                break;
+            };
+            newest = Self::merge_runs(previous, newest);
+        }
+        self.runs.push(Arc::new(newest));
+    }
+
+    fn merge_runs(previous: Arc<TombstoneRun<K>>, newest: TombstoneRun<K>) -> TombstoneRun<K> {
+        let mut merged = Arc::try_unwrap(previous).unwrap_or_else(|shared| (*shared).clone());
+        merged.reserve(newest.len());
+        for (key, sequence) in newest {
+            let entry = merged.entry(key).or_insert(sequence);
+            if sequence > *entry {
+                *entry = sequence;
+            }
+        }
+        merged
+    }
+
+    fn append_runs(&mut self, other: &Self) {
+        self.runs.extend(other.runs.iter().cloned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_runs_with(&self, other: &Self) -> bool {
+        self.runs
+            .iter()
+            .any(|run| other.runs.iter().any(|theirs| Arc::ptr_eq(run, theirs)))
+    }
+}
+
 /// In-RAM tombstones for one mem tier, mirroring the strategy split that
 /// `load_inlined_deletion_maps` produces for the durable inline path. Each map
 /// records the highest delete sequence seen per key (the same merge-on-read
 /// semantics: a scanned data row at `data_sequence` is hidden iff some tombstone
 /// for its key has `delete_sequence >= data_sequence`).
 ///
-/// The maps are persistent ([`im::HashMap`], a HAMT) keyed with
-/// [`XxHash3BuildHasher`] — the same structure and hasher
-/// `provider::deletion_index` uses for its durable delta. The HAMT gives an
-/// O(1) structural clone (an `Arc` bump of the root) so [`MemTier::append_segment`]
-/// no longer deep-copies the accumulated corpus on every CDC append; `insert`
-/// touches only the small incoming set against a structurally-shared base. The
-/// XXH3 hasher (not the `im` default `SipHash`) keeps per-key hashing off the
-/// `im::nodes::hamt::hash_key` hot path that profiles flagged for the deletion
-/// index.
+/// Both maps are [`TombstoneRuns`]: immutable runs shared by `Arc`, so cloning
+/// the aggregate for a new tier version or a scan view copies only the run list,
+/// an append adds a run instead of copying shared nodes, and dropping an old
+/// version frees only the runs no newer version kept.
 ///
 /// The authoritative `superseded` row-delta count is carried separately on the
 /// tier (NOT recomputed from these maps): the i64 and byte-key encodings of the
 /// same `Int64Pk` deletion would double-count, and position deletes are not
 /// represented here (memory mode runs only for the key-based merge-on-read
 /// shape; partitioned/position tables stay on the durable path).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct InMemTombstones {
     /// `Int64Pk` strategy: PK value -> max delete sequence.
-    pub(crate) int64_pk: PersistentHashMap<i64, i64, XxHash3BuildHasher>,
+    pub(crate) int64_pk: TombstoneRuns<i64>,
     /// `RowConverterBased` strategy: committed row-key bytes -> max delete sequence.
-    pub(crate) row_keys: PersistentHashMap<Box<[u8]>, i64, XxHash3BuildHasher>,
-}
-
-impl Default for InMemTombstones {
-    fn default() -> Self {
-        // `im::HashMap` needs an explicit hasher (it cannot derive `Default` with a
-        // non-`Default`-constructed `RandomState`); build both maps with the XXH3
-        // hasher so they share the deletion-index's hashing characteristics.
-        Self {
-            int64_pk: PersistentHashMap::with_hasher(XxHash3BuildHasher),
-            row_keys: PersistentHashMap::with_hasher(XxHash3BuildHasher),
-        }
-    }
+    pub(crate) row_keys: TombstoneRuns<Box<[u8]>>,
 }
 
 impl InMemTombstones {
@@ -109,7 +262,7 @@ impl InMemTombstones {
         Some((lo, hi))
     }
 
-    /// The SMALLEST delete sequence among all still-pending (un-checkpointed)
+    /// The SMALLEST delete sequence among the still-pending (un-checkpointed)
     /// tombstones in this tier aggregate, across both strategies, or `None` when
     /// there are none.
     ///
@@ -121,58 +274,43 @@ impl InMemTombstones {
     /// into a merged snapshot's files. Fencing at/above such a pending delete tags
     /// the merged snapshot as having applied it, so the scan skips it forever
     /// (`delete_seq <= threshold`) and resurrects the deleted row — a durable
-    /// over-count. Values are per-key MAX delete sequences (the fold keeps max),
-    /// which is exactly the key's current pending state.
+    /// over-count. Read over every run's entries, so a sequence a newer run raised
+    /// still counts: the result is at or below the smallest per-key maximum,
+    /// which only holds the fence lower.
     pub(crate) fn min_delete_sequence(&self) -> Option<i64> {
         self.int64_pk
-            .values()
-            .chain(self.row_keys.values())
-            .copied()
+            .all_sequences()
+            .chain(self.row_keys.all_sequences())
             .min()
     }
 
     /// Merge `other`'s tombstones into `self`, keeping the max delete sequence
-    /// per key (monotone — a later epoch can only raise a key's delete sequence).
-    ///
-    /// Each `insert` is O(log n) on the persistent map and only structurally
-    /// re-writes the path to the touched leaf, so this is O(incoming · log tier),
-    /// NOT O(tier): the untouched nodes stay shared with `self`'s prior root.
-    ///
-    /// The live fold path uses [`Self::merge_segment`] (a segment's key set at one
-    /// uniform sequence); this per-key-map variant is retained as the reference
-    /// the equivalence test checks `merge_segment` against. It is ALSO the
-    /// cross-shard union step (`ShardedMemTier::union_tombstones`): each shard
-    /// owns a disjoint key set, so the per-key `max` here only ever takes the
-    /// single present value (no real cross-shard collision can occur), yielding
-    /// the exact whole-tier tombstone map the single-tier path produced.
+    /// per key: `other`'s runs are shared, not copied, and a lookup takes the
+    /// maximum over all runs. It is the cross-shard union step
+    /// (`ShardedMemTier::union_tombstones`), where each shard owns a disjoint
+    /// key set.
     pub(crate) fn merge_from(&mut self, other: &InMemTombstones) {
-        for (&pk, &seq) in &other.int64_pk {
-            let next = self.int64_pk.get(&pk).map_or(seq, |&cur| cur.max(seq));
-            self.int64_pk.insert(pk, next);
-        }
-        for (key, &seq) in &other.row_keys {
-            let next = self.row_keys.get(key).map_or(seq, |&cur| cur.max(seq));
-            self.row_keys.insert(key.clone(), next);
-        }
+        self.int64_pk.append_runs(&other.int64_pk);
+        self.row_keys.append_runs(&other.row_keys);
     }
 
     /// Fold one segment's tombstones into `self`, keeping the per-key max delete
     /// sequence. Every key in `seg` was deleted at the SAME `seg.delete_sequence`
-    /// (a segment is one CDC apply, which reserved one delete sequence), so this
-    /// applies that single scalar to all of `seg`'s keys instead of carrying a
-    /// redundant per-key value map — the equivalence to a per-key map folded by
-    /// [`Self::merge_from`] is exact. O(seg-keys · log self), structurally
-    /// sharing `self`'s untouched nodes (the same persistent-map cost
-    /// `merge_from` has).
+    /// (a segment is one CDC apply, which reserved one delete sequence), so the
+    /// segment becomes one run at that sequence.
     pub(crate) fn merge_segment(&mut self, seg: &SegmentTombstones) {
         let seq = seg.delete_sequence;
-        for &pk in seg.int64_pk.keys() {
-            let next = self.int64_pk.get(&pk).map_or(seq, |&cur| cur.max(seq));
-            self.int64_pk.insert(pk, next);
+        if !seg.int64_pk.is_empty() {
+            let mut run =
+                TombstoneRun::with_capacity_and_hasher(seg.int64_pk.len(), XxHash3BuildHasher);
+            run.extend(seg.int64_pk.keys().map(|&pk| (pk, seq)));
+            self.int64_pk.push_run(run);
         }
-        for key in seg.row_keys.keys() {
-            let next = self.row_keys.get(key).map_or(seq, |&cur| cur.max(seq));
-            self.row_keys.insert(key.clone(), next);
+        if !seg.row_keys.is_empty() {
+            let mut run =
+                TombstoneRun::with_capacity_and_hasher(seg.row_keys.len(), XxHash3BuildHasher);
+            run.extend(seg.row_keys.keys().map(|key| (key.clone(), seq)));
+            self.row_keys.push_run(run);
         }
     }
 
@@ -1233,8 +1371,8 @@ mod tests {
         // no deep copy) — this is the property `append_segment` relies on.
         let base_clone = base.tombstones.int64_pk.clone();
         assert!(
-            base.tombstones.int64_pk.ptr_eq(&base_clone),
-            "cloning the persistent tombstone map shares the HAMT root (O(1), no deep copy)"
+            base.tombstones.int64_pk.shares_runs_with(&base_clone),
+            "cloning the tombstone map shares its runs (no deep copy)"
         );
 
         // Append one new tombstone key. The NEW tier reflects it; the prior tier
@@ -1258,8 +1396,9 @@ mod tests {
             "the prior tier is immutable — the append did not mutate it in place"
         );
         assert!(
-            base.tombstones.int64_pk.ptr_eq(&base_clone),
-            "the prior tier still shares its original root (the append built a new structurally-shared map, not a deep copy)"
+            base.tombstones.int64_pk.shares_runs_with(&base_clone)
+                && base.tombstones.int64_pk.len() == 1_000,
+            "the prior tier still holds its original runs, unchanged"
         );
     }
 
@@ -1306,8 +1445,16 @@ mod tests {
             // The prior tier's root is immutable — the append never deep-copied or
             // mutated it (the O(1)-share invariant that avoids the O(N²) blow-up).
             assert!(
-                tier.tombstones.int64_pk.ptr_eq(&prior_root),
-                "append {i}: the prior tier still owns its original HAMT root (no in-place mutation / deep copy)"
+                (i == 0 || tier.tombstones.int64_pk.shares_runs_with(&prior_root))
+                    && tier.tombstones.int64_pk.len() == prior_len,
+                "append {i}: the prior tier still holds its original runs, unchanged"
+            );
+            // Size-tiered folding keeps the run count logarithmic in the key count.
+            let bound = 2 * (i + 1).bit_width() as usize + 2;
+            assert!(
+                next.tombstones.int64_pk.run_count() <= bound,
+                "append {i}: {} runs exceeds the logarithmic bound {bound}",
+                next.tombstones.int64_pk.run_count()
             );
 
             tier = next;
@@ -1357,11 +1504,11 @@ mod tests {
     #[test]
     fn tombstone_merge_keeps_max_sequence_and_range() {
         let mut a = InMemTombstones::default();
-        a.int64_pk.insert(10, 5);
-        a.int64_pk.insert(20, 7);
+        a.int64_pk.insert_max(10, 5);
+        a.int64_pk.insert_max(20, 7);
         let mut b = InMemTombstones::default();
-        b.int64_pk.insert(20, 9); // higher seq for 20
-        b.int64_pk.insert(30, 4);
+        b.int64_pk.insert_max(20, 9); // higher seq for 20
+        b.int64_pk.insert_max(30, 4);
         a.merge_from(&b);
         assert_eq!(a.int64_pk.get(&20), Some(&9));
         assert_eq!(a.int64_deleted_key_range(), Some((10, 30)));
@@ -1400,17 +1547,17 @@ mod tests {
         let mut via_map = InMemTombstones::default();
         let mut m1 = InMemTombstones::default();
         for pk in [1, 2, 3] {
-            m1.int64_pk.insert(pk, 5);
+            m1.int64_pk.insert_max(pk, 5);
         }
         for b in [1u8, 2, 3] {
-            m1.row_keys.insert(key(b), 5);
+            m1.row_keys.insert_max(key(b), 5);
         }
         let mut m2 = InMemTombstones::default();
         for pk in [3, 4] {
-            m2.int64_pk.insert(pk, 9);
+            m2.int64_pk.insert_max(pk, 9);
         }
         for b in [3u8, 4] {
-            m2.row_keys.insert(key(b), 9);
+            m2.row_keys.insert_max(key(b), 9);
         }
         via_map.merge_from(&m1);
         via_map.merge_from(&m2);
@@ -1425,17 +1572,17 @@ mod tests {
         assert_eq!(via_segment.int64_pk.get(&4), Some(&9));
         assert_eq!(via_segment.int64_pk.len(), via_map.int64_pk.len());
         assert_eq!(via_segment.row_keys.len(), via_map.row_keys.len());
-        for (k, v) in &via_map.int64_pk {
+        for (k, v) in via_map.int64_pk.fused() {
             assert_eq!(
                 via_segment.int64_pk.get(k),
-                Some(v),
+                Some(&v),
                 "int64 key {k} matches map fold"
             );
         }
-        for (k, v) in &via_map.row_keys {
+        for (k, v) in via_map.row_keys.fused() {
             assert_eq!(
                 via_segment.row_keys.get(k),
-                Some(v),
+                Some(&v),
                 "row key {k:?} matches map fold"
             );
         }
@@ -1601,8 +1748,9 @@ mod tests {
     fn deleted(tier: &MemTier) -> std::collections::BTreeMap<i64, i64> {
         tier.tombstones
             .int64_pk
-            .iter()
-            .map(|(&key, &sequence)| (key, sequence))
+            .fused()
+            .into_iter()
+            .map(|(&key, sequence)| (key, sequence))
             .collect()
     }
 
@@ -1801,5 +1949,223 @@ mod tests {
             !view.tombstones.int64_pk.contains_key(&100),
             "sealed tombstone excluded from the delta view"
         );
+    }
+
+    /// `SplitMix64`: replayable from its seed, no external dependency.
+    fn split_mix(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(state: &mut u64, bound: u64) -> u64 {
+        split_mix(state) % bound
+    }
+
+    fn row_key(pk: i64) -> Box<[u8]> {
+        Box::from(pk.to_be_bytes())
+    }
+
+    /// The oracle: one plain map per strategy holding each key's maximum delete
+    /// sequence, folded key by key. It shares nothing with `TombstoneRuns`.
+    #[derive(Clone, Default)]
+    struct MaxFold {
+        int64_pk: std::collections::BTreeMap<i64, i64>,
+        row_keys: std::collections::BTreeMap<Box<[u8]>, i64>,
+        sequences: Vec<i64>,
+    }
+
+    impl MaxFold {
+        fn raise(&mut self, pk: i64, sequence: i64, row_key_side: bool) {
+            if row_key_side {
+                let entry = self.row_keys.entry(row_key(pk)).or_insert(sequence);
+                *entry = (*entry).max(sequence);
+            } else {
+                let entry = self.int64_pk.entry(pk).or_insert(sequence);
+                *entry = (*entry).max(sequence);
+            }
+            self.sequences.push(sequence);
+        }
+    }
+
+    const KEY_DOMAIN: u64 = 256;
+
+    /// Every read `InMemTombstones` serves, checked against the oracle over the
+    /// whole key domain.
+    fn assert_matches(tombstones: &InMemTombstones, oracle: &MaxFold, context: &str) {
+        for raw in 0..KEY_DOMAIN {
+            let pk = i64::try_from(raw).expect("domain fits i64");
+            assert_eq!(
+                tombstones.int64_pk.get(&pk).copied(),
+                oracle.int64_pk.get(&pk).copied(),
+                "{context}: int64 get({pk})"
+            );
+            assert_eq!(
+                tombstones.row_keys.get(row_key(pk).as_ref()).copied(),
+                oracle.row_keys.get(&row_key(pk)).copied(),
+                "{context}: row-key get({pk})"
+            );
+        }
+
+        let mut fused: Vec<(i64, i64)> = tombstones
+            .int64_pk
+            .fused()
+            .into_iter()
+            .map(|(&pk, sequence)| (pk, sequence))
+            .collect();
+        fused.sort_unstable();
+        let expected: Vec<(i64, i64)> = oracle.int64_pk.iter().map(|(&k, &s)| (k, s)).collect();
+        assert_eq!(
+            fused, expected,
+            "{context}: int64 fused() yields each key once at its max"
+        );
+
+        let mut fused_rows: Vec<(Box<[u8]>, i64)> = tombstones
+            .row_keys
+            .fused()
+            .into_iter()
+            .map(|(key, sequence)| (key.clone(), sequence))
+            .collect();
+        fused_rows.sort_unstable();
+        let expected_rows: Vec<(Box<[u8]>, i64)> = oracle
+            .row_keys
+            .iter()
+            .map(|(key, &sequence)| (key.clone(), sequence))
+            .collect();
+        assert_eq!(fused_rows, expected_rows, "{context}: row-key fused()");
+
+        // `entries()` may repeat a key; folded with a per-key max it is the oracle.
+        let mut folded = std::collections::BTreeMap::new();
+        for (&pk, sequence) in tombstones.int64_pk.entries() {
+            let entry = folded.entry(pk).or_insert(sequence);
+            *entry = (*entry).max(sequence);
+        }
+        assert_eq!(folded, oracle.int64_pk, "{context}: entries() max-folded");
+
+        let mut keys: Vec<i64> = tombstones.int64_pk.keys().copied().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let expected_keys: Vec<i64> = oracle.int64_pk.keys().copied().collect();
+        assert_eq!(keys, expected_keys, "{context}: keys() as a set");
+
+        assert_eq!(
+            tombstones.is_empty(),
+            oracle.int64_pk.is_empty() && oracle.row_keys.is_empty(),
+            "{context}: is_empty"
+        );
+        assert_eq!(
+            tombstones.int64_deleted_key_range(),
+            oracle
+                .int64_pk
+                .keys()
+                .next()
+                .copied()
+                .zip(oracle.int64_pk.keys().next_back().copied()),
+            "{context}: int64_deleted_key_range"
+        );
+
+        // The fence floor may sit below the smallest per-key maximum (a run can
+        // still hold a sequence a newer run raised), never above it, and never
+        // below a sequence that was actually recorded.
+        let smallest_max = oracle
+            .int64_pk
+            .values()
+            .chain(oracle.row_keys.values())
+            .copied()
+            .min();
+        let floor = tombstones.min_delete_sequence();
+        assert_eq!(
+            floor.is_some(),
+            smallest_max.is_some(),
+            "{context}: floor presence"
+        );
+        if let (Some(floor), Some(smallest_max)) = (floor, smallest_max) {
+            assert!(
+                floor <= smallest_max,
+                "{context}: floor {floor} above {smallest_max}"
+            );
+            let smallest_recorded = oracle.sequences.iter().copied().min().expect("recorded");
+            assert!(
+                floor >= smallest_recorded,
+                "{context}: floor {floor} below every recorded sequence"
+            );
+        }
+    }
+
+    /// Differential: tombstones built through any mix of segment appends,
+    /// cross-shard unions and point inserts answer every read like a per-key
+    /// maximum fold, and a clone taken before a write keeps answering for the
+    /// state it was taken at (scan views and older tier versions hold clones).
+    #[test]
+    fn tombstone_runs_match_a_per_key_max_fold() {
+        for seed in 0..48_u64 {
+            let mut rng = seed;
+            let mut tombstones = InMemTombstones::default();
+            let mut oracle = MaxFold::default();
+            for step in 0..160 {
+                let context = format!("seed {seed} step {step}");
+                let before = tombstones.clone();
+                let before_oracle = oracle.clone();
+                // Sequences are drawn out of order so a newer write can carry a
+                // lower sequence than an older one: the max must still win.
+                let sequence = i64::try_from(1 + below(&mut rng, 1_000)).expect("fits i64");
+                match below(&mut rng, 4) {
+                    0 | 1 => {
+                        let row_key_side = below(&mut rng, 2) == 1;
+                        let count = below(&mut rng, 96);
+                        let keys: Vec<i64> = (0..count)
+                            .map(|_| i64::try_from(below(&mut rng, KEY_DOMAIN)).expect("fits"))
+                            .collect();
+                        let mut segment = if row_key_side {
+                            SegmentTombstones::from_row_keys(keys.iter().map(|&pk| row_key(pk)))
+                        } else {
+                            SegmentTombstones::from_int64_keys(keys.iter().copied())
+                        };
+                        segment.stamp(sequence);
+                        tombstones.merge_segment(&segment);
+                        for &pk in &keys {
+                            oracle.raise(pk, sequence, row_key_side);
+                        }
+                    }
+                    2 => {
+                        // Another shard's aggregate, unioned in.
+                        let mut shard = InMemTombstones::default();
+                        for _ in 0..=below(&mut rng, 3) {
+                            let shard_sequence =
+                                i64::try_from(1 + below(&mut rng, 1_000)).expect("fits i64");
+                            let keys: Vec<i64> = (0..below(&mut rng, 32))
+                                .map(|_| i64::try_from(below(&mut rng, KEY_DOMAIN)).expect("fits"))
+                                .collect();
+                            let mut segment =
+                                SegmentTombstones::from_int64_keys(keys.iter().copied());
+                            segment.stamp(shard_sequence);
+                            shard.merge_segment(&segment);
+                            for &pk in &keys {
+                                oracle.raise(pk, shard_sequence, false);
+                            }
+                        }
+                        tombstones.merge_from(&shard);
+                    }
+                    _ => {
+                        let pk = i64::try_from(below(&mut rng, KEY_DOMAIN)).expect("fits");
+                        if below(&mut rng, 2) == 1 {
+                            tombstones.row_keys.insert_max(row_key(pk), sequence);
+                            oracle.raise(pk, sequence, true);
+                        } else {
+                            tombstones.int64_pk.insert_max(pk, sequence);
+                            oracle.raise(pk, sequence, false);
+                        }
+                    }
+                }
+                assert_matches(&tombstones, &oracle, &context);
+                assert_matches(
+                    &before,
+                    &before_oracle,
+                    &format!("{context} (earlier clone)"),
+                );
+            }
+        }
     }
 }
