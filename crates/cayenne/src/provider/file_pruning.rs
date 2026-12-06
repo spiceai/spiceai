@@ -78,6 +78,9 @@ pub fn build_listing_pruning_predicate(
 }
 
 /// Returns `true` when the file's statistics prove the predicate cannot match any row.
+///
+/// The statistics are the file's Vortex footer bounds, so an `Inexact` min/max
+/// prunes too (see [`vortex_datafusion::file_with_footer_bounds_for_pruning`]).
 pub(crate) fn should_prune_partitioned_file(
     file: &PartitionedFile,
     schema: &SchemaRef,
@@ -87,9 +90,12 @@ pub(crate) fn should_prune_partitioned_file(
         return Ok(false);
     }
 
-    let Some(mut pruner) =
-        FilePruner::try_new(Arc::clone(predicate), schema, file, Count::default())
-    else {
+    let Some(mut pruner) = FilePruner::try_new(
+        Arc::clone(predicate),
+        schema,
+        &vortex_datafusion::file_with_footer_bounds_for_pruning(file),
+        Count::default(),
+    ) else {
         return Ok(false);
     };
 
@@ -551,6 +557,83 @@ mod tests {
         assert!(
             pruned > 0,
             "the predicates must prune some containers, or nothing was compared"
+        );
+    }
+
+    fn string_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]))
+    }
+
+    /// Statistics as a Vortex footer reports a string column: both bounds `Inexact`.
+    fn inexact_string_stats(min: &str, max: &str) -> Arc<Statistics> {
+        let bound = |v: &str| {
+            datafusion_common::stats::Precision::Inexact(ScalarValue::Utf8(Some(v.to_string())))
+        };
+        Arc::new(Statistics {
+            num_rows: datafusion_common::stats::Precision::Exact(10),
+            total_byte_size: datafusion_common::stats::Precision::Absent,
+            column_statistics: vec![datafusion_common::ColumnStatistics {
+                null_count: datafusion_common::stats::Precision::Exact(0),
+                min_value: bound(min),
+                max_value: bound(max),
+                sum_value: datafusion_common::stats::Precision::Absent,
+                distinct_count: datafusion_common::stats::Precision::Absent,
+                byte_size: datafusion_common::stats::Precision::Absent,
+            }],
+        })
+    }
+
+    fn string_eq(schema: &SchemaRef, value: &str) -> Arc<dyn PhysicalExpr> {
+        build_listing_pruning_predicate(schema, &[col("s").eq(lit(value))])
+            .expect("predicate")
+            .expect("some")
+    }
+
+    #[test]
+    fn prunes_file_with_inexact_string_bounds_disjoint_from_predicate() {
+        let schema = string_schema();
+        let file = PartitionedFile::new("f.vortex", 100)
+            .with_statistics(inexact_string_stats("apple", "banana"));
+
+        assert!(
+            should_prune_partitioned_file(&file, &schema, &string_eq(&schema, "zebra"))
+                .expect("prune"),
+            "file ['apple', 'banana'] must be pruned for s = 'zebra'"
+        );
+        assert!(
+            !should_prune_partitioned_file(&file, &schema, &string_eq(&schema, "apple"))
+                .expect("prune"),
+            "file ['apple', 'banana'] must be kept for s = 'apple'"
+        );
+    }
+
+    /// A truncated string max is rounded up past the true max, so a value
+    /// between the two is kept: the bound reads extra files, never too few.
+    #[test]
+    fn keeps_file_inside_rounded_up_inexact_string_max() {
+        let schema = string_schema();
+        let file = PartitionedFile::new("f.vortex", 100)
+            .with_statistics(inexact_string_stats("apple", "bb"));
+
+        for value in ["apple", "banana", "bat", "bb"] {
+            assert!(
+                !should_prune_partitioned_file(&file, &schema, &string_eq(&schema, value))
+                    .expect("prune"),
+                "file ['apple', 'bb'] must be kept for s = '{value}'"
+            );
+        }
+    }
+
+    /// In-memory segment statistics come from record batches, not Vortex footers,
+    /// so segments keep `DataFusion`'s contract and do not read `Inexact` bounds.
+    #[test]
+    fn segments_do_not_prune_on_inexact_bounds() {
+        let schema = string_schema();
+        let stats = inexact_string_stats("apple", "banana");
+
+        assert_eq!(
+            statistics_may_match(&[&stats], &schema, &string_eq(&schema, "zebra")),
+            vec![true]
         );
     }
 
