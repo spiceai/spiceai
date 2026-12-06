@@ -363,11 +363,13 @@ fn close_timeout_warning(dir: &str, waited: Duration) -> String {
 }
 
 /// Until `installed` is closed: one WARN, once, as soon as it turns itself
-/// off, and every minute one WARN when it had errors since the last one.
+/// off, and every minute one WARN when it had errors or block reads that
+/// timed out since the last one.
 async fn report_errors(installed: Arc<Installed>) {
     // Errors counted at open were logged by `install`.
     let at_open = installed.cache.stats();
     let mut reported = at_open.read_errors + at_open.fill_errors + at_open.evict_errors;
+    let mut reported_timeouts = at_open.lookup_timeouts;
     let mut reported_off = false;
     let dir = installed.dir.display().to_string();
     let mut every_period = tokio::time::interval_at(
@@ -388,17 +390,16 @@ async fn report_errors(installed: Arc<Installed>) {
         }
         let stats = installed.cache.stats();
         let errors = stats.read_errors + stats.fill_errors + stats.evict_errors;
-        if errors > reported {
-            tracing::warn!(
-                "{}",
-                errors_warning(
-                    &dir,
-                    errors - reported,
-                    installed.cache.last_error().as_deref(),
-                )
-            );
-            reported = errors;
+        if let Some(message) = minute_warning(
+            &dir,
+            errors.saturating_sub(reported),
+            stats.lookup_timeouts.saturating_sub(reported_timeouts),
+            installed.cache.last_error().as_deref(),
+        ) {
+            tracing::warn!("{message}");
         }
+        reported = errors;
+        reported_timeouts = stats.lookup_timeouts;
     }
 }
 
@@ -411,6 +412,30 @@ fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
     format!(
         "The Cayenne disk cache at '{dir}' had {count} {errors} in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
     )
+}
+
+/// The once-a-minute WARN for `errors` cache errors and `timeouts` block
+/// reads the disk did not return in time in the last minute, or `None` when
+/// there were neither. `cause` is the last error's, shown when there were
+/// errors.
+fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) -> Option<String> {
+    if timeouts == 0 {
+        return (errors > 0).then(|| errors_warning(dir, errors, cause));
+    }
+    let plural = |n: u64, one: &str, many: &str| if n == 1 { one } else { many }.to_string();
+    let errors_word = plural(errors, "error", "errors");
+    let reads_word = plural(timeouts, "block read", "block reads");
+    let cause = if errors > 0 {
+        format!(
+            " Last cause: {}.",
+            cause.unwrap_or("a cached byte range did not verify")
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "The Cayenne disk cache at '{dir}' had {errors} {errors_word} (read, fill or evict) and {timeouts} {reads_word} that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
+    ))
 }
 
 /// The WARN, once, for a cache that turned itself off for `location` because
@@ -821,6 +846,30 @@ mod tests {
         assert_eq!(
             errors_warning("/data/cache/objects", 1, None),
             "The Cayenne disk cache at '/data/cache/objects' had 1 error in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: a cached byte range did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    /// Reads that timed out on a stalled disk are not errors, but they are
+    /// still reported: alone, or with the errors, in one line.
+    #[test]
+    fn minute_warning_reports_timeouts_with_or_without_errors() {
+        let dir = "/data/cache/objects";
+        assert_eq!(minute_warning(dir, 0, 0, Some("x")), None);
+        assert_eq!(
+            minute_warning(dir, 3, 0, Some("Failed to read cache file x")),
+            Some(errors_warning(dir, 3, Some("Failed to read cache file x")))
+        );
+        assert_eq!(
+            minute_warning(dir, 0, 5, None).as_deref(),
+            Some(
+                "The Cayenne disk cache at '/data/cache/objects' had 0 errors (read, fill or evict) and 5 block reads that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        assert_eq!(
+            minute_warning(dir, 1, 1, Some("Failed to read cache file x")).as_deref(),
+            Some(
+                "The Cayenne disk cache at '/data/cache/objects' had 1 error (read, fill or evict) and 1 block read that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: Failed to read cache file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
         );
     }
 
