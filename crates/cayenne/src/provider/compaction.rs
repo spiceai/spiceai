@@ -139,31 +139,57 @@ pub(crate) async fn run_holding_compaction_permit<F: Future>(pass: F) -> F::Outp
         .await
 }
 
-tokio::task_local! {
-    /// Set inside [`run_noting_declines_for_a_writer`] by a protected-snapshot
-    /// subset pass that declined because a writer held `write_lock`
-    /// ([`note_declined_for_a_writer`]). Scoped to one trigger run, so a decline
-    /// by another pass of the same table (the periodic compactor's) is not read
-    /// as this run's.
-    static DECLINED_FOR_A_WRITER: std::cell::Cell<bool>;
+/// Why a protected-snapshot subset pass inside one trigger run declined, as
+/// [`run_noting_declines`] reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PassDeclines {
+    /// A writer held `write_lock` ([`note_declined_for_a_writer`]).
+    pub(crate) for_a_writer: bool,
+    /// Another pass held `compaction_lock` ([`note_declined_for_the_compaction_lock`]).
+    pub(crate) for_the_compaction_lock: bool,
 }
 
-/// Run `pass`, returning its output and whether a protected-snapshot subset pass
-/// inside it declined because a writer held `write_lock`.
-pub(crate) async fn run_noting_declines_for_a_writer<F: Future>(pass: F) -> (F::Output, bool) {
-    DECLINED_FOR_A_WRITER
-        .scope(std::cell::Cell::new(false), async move {
+tokio::task_local! {
+    /// Set inside [`run_noting_declines`] by a protected-snapshot subset pass that
+    /// declined for a lock another task held. Scoped to one trigger run, so a
+    /// decline by another pass of the same table (the periodic compactor's) is not
+    /// read as this run's.
+    static DECLINES: std::cell::Cell<PassDeclines>;
+}
+
+/// Run `pass`, returning its output and why a protected-snapshot subset pass
+/// inside it declined.
+pub(crate) async fn run_noting_declines<F: Future>(pass: F) -> (F::Output, PassDeclines) {
+    DECLINES
+        .scope(std::cell::Cell::new(PassDeclines::default()), async move {
             let output = pass.await;
-            (output, DECLINED_FOR_A_WRITER.with(std::cell::Cell::get))
+            (output, DECLINES.with(std::cell::Cell::get))
         })
         .await
 }
 
-/// Record, for an enclosing [`run_noting_declines_for_a_writer`], that a
-/// protected-snapshot subset pass declined because a writer held `write_lock`.
-/// Outside one it records nothing.
+/// Record, for an enclosing [`run_noting_declines`], that a protected-snapshot
+/// subset pass declined because a writer held `write_lock`. Outside one it
+/// records nothing.
 pub(crate) fn note_declined_for_a_writer() {
-    let _ = DECLINED_FOR_A_WRITER.try_with(|declined| declined.set(true));
+    let _ = DECLINES.try_with(|declines| {
+        declines.set(PassDeclines {
+            for_a_writer: true,
+            ..declines.get()
+        });
+    });
+}
+
+/// Record, for an enclosing [`run_noting_declines`], that a protected-snapshot
+/// subset pass declined because another pass held `compaction_lock`. Outside one
+/// it records nothing.
+pub(crate) fn note_declined_for_the_compaction_lock() {
+    let _ = DECLINES.try_with(|declines| {
+        declines.set(PassDeclines {
+            for_the_compaction_lock: true,
+            ..declines.get()
+        });
+    });
 }
 
 /// Whether the running pass is a background compaction pass holding a compaction

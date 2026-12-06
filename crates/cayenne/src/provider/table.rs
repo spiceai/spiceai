@@ -3985,8 +3985,8 @@ pub struct CayenneTableProvider {
     /// it has asked for its dataset to be reopened. Shared by every clone.
     reopen_requested: Arc<AtomicBool>,
     /// Set when a protected-snapshot merge or bake left a snapshot out because a
-    /// delete still in the mem tier capped its fence, and cleared when a pass is
-    /// asked for after a clear of the tier. See
+    /// delete still in the mem tier capped its fence, and cleared when a
+    /// protected-snapshot merge plans with nothing held back. See
     /// [`CayenneTableProvider::note_merge_held_back_by_pending_delete`].
     merge_held_back_by_pending_delete: Arc<AtomicBool>,
     /// How many clears of the mem tier have run, so a merge that read the
@@ -5984,24 +5984,34 @@ fn protected_snapshot_size_tier(bytes: u64, base_bytes: u64, growth: u64) -> u32
 }
 
 /// The warning for a write-driven compaction pass on table `table` that failed
-/// with `error`. `refuses_writes` when the table refuses writes until it is
-/// reloaded because a commit's outcome is unknown: `error` then says what it
-/// refuses and how it reloads, and queries may be refused too.
+/// with `error`. `refusal` is what the table refuses and how it reloads
+/// ([`refused_until_reload`]) when a commit's outcome is unknown; the warning
+/// names it unless `error`, the failed commit's own error, already does.
 fn post_write_compaction_failed_message(
     table: &str,
     error: &dyn std::fmt::Display,
-    refuses_writes: bool,
+    refusal: Option<&str>,
 ) -> String {
-    if refuses_writes {
-        format!(
-            "Failed to compact table '{table}' after a write, and it refuses writes until it is \
-             reloaded. Cause: {error}"
-        )
+    let cause = error.to_string();
+    if let Some(refusal) = refusal {
+        if cause.contains(refusal) {
+            format!(
+                "Failed to compact table '{table}' after a write, and it refuses writes until it \
+                 is reloaded. See https://spiceai.org/docs/components/data-accelerators/cayenne. \
+                 Cause: {cause}"
+            )
+        } else {
+            format!(
+                "Failed to compact table '{table}' after a write, and the outcome of an earlier \
+                 change is unknown, so {refusal}. See \
+                 https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
+            )
+        }
     } else {
         format!(
             "Failed to compact table '{table}' after a write, so queries read its unmerged files \
              until a later compaction succeeds; compaction runs again after later writes. See \
-             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {error}"
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
         )
     }
 }
@@ -26669,12 +26679,12 @@ impl CayenneTableProvider {
             let mut due = true;
             loop {
                 if due {
-                    let (result, declined_for_a_writer) =
-                        super::compaction::run_noting_declines_for_a_writer(
-                            super::compaction::CompactionRunner::run_compaction_trigger(&table),
-                        )
-                        .await;
+                    let (result, declines) = super::compaction::run_noting_declines(
+                        super::compaction::CompactionRunner::run_compaction_trigger(&table),
+                    )
+                    .await;
                     table.log_post_write_compaction(&result);
+                    let declined_for_a_writer = declines.for_a_writer;
                     #[cfg(test)]
                     if declined_for_a_writer {
                         table
@@ -26698,6 +26708,22 @@ impl CayenneTableProvider {
                                 .await;
                             table.log_post_write_compaction(&result);
                         }
+                    }
+                    // A merge that a pending mem-tier delete held back is owed a
+                    // pass, and another pass (the periodic compactor's, a bake, a
+                    // cold promotion) held `compaction_lock`, so none planned.
+                    // Wait for that pass to release the lock and run again, so
+                    // the request is not lost; the merge's plan retires the note.
+                    // Closing maintenance ends the wait.
+                    if declines.for_the_compaction_lock
+                        && table
+                            .merge_held_back_by_pending_delete
+                            .load(Ordering::SeqCst)
+                        && table
+                            .compaction_lock_released_unless_maintenance_closes()
+                            .await
+                    {
+                        continue;
                     }
                 }
                 if episode.try_finish() {
@@ -33489,6 +33515,25 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Whether `compaction_lock` was free, after waiting for the pass that holds
+    /// it to release it; `false` once [`Self::quiesce`] closes maintenance first.
+    /// Takes the read side only to learn the holder has gone, and releases it at
+    /// once.
+    async fn compaction_lock_released_unless_maintenance_closes(&self) -> bool {
+        if self.is_maintenance_closed() {
+            return false;
+        }
+        let mut closed = self.maintenance_close.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => false,
+            released = self.compaction_lock.read() => {
+                drop(released);
+                !self.is_maintenance_closed()
+            }
+        }
+    }
+
     /// Logs the outcome of a write-driven compaction pass.
     fn log_post_write_compaction<E: std::fmt::Display>(
         &self,
@@ -33501,11 +33546,14 @@ impl CayenneTableProvider {
             }
             Ok(false) => {}
             Err(error) => {
-                let refuses_writes = self.publication_outcome_unknown.load(Ordering::Acquire);
+                let refusal = self
+                    .publication_outcome_unknown
+                    .load(Ordering::Acquire)
+                    .then(|| refused_until_reload(self.data_in_object_native_location()));
                 tracing::warn!(
                     table,
                     "{}",
-                    post_write_compaction_failed_message(table, error, refuses_writes)
+                    post_write_compaction_failed_message(table, error, refusal)
                 );
             }
         }
@@ -33657,6 +33705,10 @@ impl CayenneTableProvider {
                 #[cfg(test)]
                 self.run_test_merge_floor_read_hook().await;
                 self.note_merge_held_back_by_pending_delete(clears_before_floor);
+            } else {
+                // Nothing is held back, so no pass is owed for it.
+                self.merge_held_back_by_pending_delete
+                    .store(false, Ordering::SeqCst);
             }
             if ids.len() < 2 {
                 return Err(ProtectedMergeDecline::AboveDeleteFence {
@@ -33795,8 +33847,9 @@ impl CayenneTableProvider {
     /// write-driven compaction task asks before it queues for `write_lock`, so it
     /// makes no writer wait for a pass with nothing to merge. The pass chooses
     /// again under the lock and can still decline. `false` once [`Self::quiesce`]
-    /// closes maintenance first: the planner only reads, so dropping it mid-sizing
-    /// leaves nothing behind, and the close does not wait for its storage reads.
+    /// closes maintenance first: the planner writes only the held-back note and
+    /// may ask for a coalesced pass, so dropping it mid-sizing leaves nothing
+    /// half-done, and the close does not wait for its storage reads.
     async fn protected_merge_would_select(&self) -> bool {
         // The merge under the lock declines at these gates, so its check reads
         // nothing past them.
@@ -34018,6 +34071,7 @@ impl CayenneTableProvider {
                 table = self.table_metadata.table_name.as_str(),
                 "Skipping protected-snapshot subset compaction: another pass already running",
             );
+            super::compaction::note_declined_for_the_compaction_lock();
             return Ok(false);
         };
         if !self.maintenance_still_admitted() {
@@ -37199,16 +37253,16 @@ impl CayenneTableProvider {
     }
 
     /// Ask for the compaction a merge noted it held back for a delete still in the
-    /// mem tier, once a pass is due. The note stays until a pass is asked for, so a
-    /// clear that finds none due leaves it for the next one.
+    /// mem tier, once a pass is due. The note stays until a protected-snapshot
+    /// merge plans with nothing held back, so a pass turned away (none due, or
+    /// another pass holding `compaction_lock`) leaves it for the next clear and
+    /// for the write-driven task, which waits for that lock.
     fn schedule_merge_held_back_by_pending_delete(&self) {
         if self
             .merge_held_back_by_pending_delete
             .load(Ordering::SeqCst)
             && self.post_write_compaction_due()
         {
-            self.merge_held_back_by_pending_delete
-                .store(false, Ordering::SeqCst);
             self.schedule_post_write_compaction();
         }
     }
@@ -58798,28 +58852,53 @@ mod tests {
     #[test]
     fn the_post_write_compaction_warning_names_the_table_its_impact_and_its_cause() {
         assert_eq!(
-            post_write_compaction_failed_message("orders", &"Object store error: timed out", false),
+            post_write_compaction_failed_message("orders", &"Object store error: timed out", None),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
              until a later compaction succeeds; compaction runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
              error: timed out"
         );
-        // A commit whose outcome is unknown: the cause says what the table refuses
-        // and how it reloads, so the warning promises no reads.
-        let unresolved = unresolved_commit_error(
-            "orders".to_string(),
-            "a compaction",
-            &"connection reset",
-            &"timed out",
-            true,
-        );
-        assert_eq!(
-            post_write_compaction_failed_message("orders", &unresolved, true),
-            format!(
-                "Failed to compact table 'orders' after a write, and it refuses writes until it is \
-                 reloaded. Cause: {unresolved}"
-            )
-        );
+        // An earlier change's outcome is unknown and the cause is another failure:
+        // the warning names what the table refuses and how it reloads.
+        for refuses_queries in [false, true] {
+            let refusal = refused_until_reload(refuses_queries);
+            assert_eq!(
+                post_write_compaction_failed_message(
+                    "orders",
+                    &"Object store error: timed out",
+                    Some(refusal)
+                ),
+                format!(
+                    "Failed to compact table 'orders' after a write, and the outcome of an \
+                     earlier change is unknown, so {refusal}. See \
+                     https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object \
+                     store error: timed out"
+                )
+            );
+            // The compaction's own commit is the unknown one: its error already
+            // names the refusal, so the warning does not repeat it.
+            let unresolved = unresolved_commit_error(
+                "orders".to_string(),
+                "a compaction",
+                &"connection reset",
+                &"timed out",
+                refuses_queries,
+            );
+            let warning =
+                post_write_compaction_failed_message("orders", &unresolved, Some(refusal));
+            assert_eq!(
+                (warning.clone(), warning.matches(refusal).count()),
+                (
+                    format!(
+                        "Failed to compact table 'orders' after a write, and it refuses writes \
+                         until it is reloaded. See \
+                         https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: \
+                         {unresolved}"
+                    ),
+                    1
+                )
+            );
+        }
     }
 
     #[test]
@@ -74359,17 +74438,36 @@ mod tests {
         );
     }
 
-    /// A protected-snapshot merge held back by a delete still in the mem tier runs
-    /// once a checkpoint makes that delete durable, with no write after it: the
-    /// merge notes the runs it left, and the checkpoint's clear of the tier, which
-    /// lifts the fence's cap, asks for the pass.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_checkpoint_that_lifts_the_delete_fence_runs_the_merge_it_held_back() {
+    /// What [`held_back_merge_fixture`] observed while it arranged its state.
+    type HeldBackSetup = (
+        usize,
+        (bool, usize),
+        Option<bool>,
+        Option<bool>,
+        (bool, usize, bool),
+    );
+
+    /// The setup [`held_back_merge_fixture`] arranges, as it observes it.
+    const HELD_BACK_SETUP: HeldBackSetup = (3, (true, 3), Some(true), Some(false), (true, 2, true));
+
+    /// A key-mode CDC upsert table whose protected-snapshot merge a delete still in
+    /// the mem tier holds back: three upserts of key 1, each its own protected
+    /// snapshot; a pending delete at the durable max caps the fence below the
+    /// newest snapshot's threshold, so the two older runs merge and the merged run
+    /// and the newest are then held back, with the merge's note set.
+    async fn held_back_merge_fixture(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        HeldBackSetup,
+    ) {
         use arrow::datatypes::{DataType, Field, Schema};
 
-        let ctx = SessionContext::new();
-        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
-            "checkpoint_lifts_the_delete_fence",
+        let (provider, catalog, tmp) = create_cdc_upsert_table_with_vortex_config(
+            name,
             ctx.runtime_env(),
             VortexConfig {
                 inline_max_rows: 0,
@@ -74407,33 +74505,9 @@ mod tests {
         let durable_max = provider
             .deletion_index_max_sequence()
             .expect("the supersede deletes are durable");
-        // The table's write-driven maintenance has nothing running or queued.
-        let settled = |provider: &CayenneTableProvider| {
-            let provider = provider.clone_for_write();
-            async move {
-                tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                    while provider
-                        .post_write_maintenance
-                        .scheduled
-                        .load(Ordering::Acquire)
-                        || !provider.post_write_maintenance.state.lock().is_empty()
-                        || provider.post_write_compaction_state.load(Ordering::Acquire)
-                            != COALESCED_TASK_IDLE
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .is_ok()
-            }
-        };
-        // The writes' own maintenance finishes first.
-        let settled_after_writes = settled(&provider).await;
+        let settled_after_writes = write_driven_maintenance_settles(&provider).await;
         let protected_after_writes = provider.protected_snapshots.load_full().len();
 
-        // A delete still in the mem tier caps the fence below the newest snapshot's
-        // threshold: the two older runs merge, and the merged run and the newest
-        // are then held back.
         let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
         seg.stamp(durable_max);
         let cur = provider.mem_tier.shard(0).load();
@@ -74448,9 +74522,35 @@ mod tests {
             .await
             .ok();
         // Nothing asks for a pass while the delete stays in the tier.
-        let settled_held_back = settled(&provider).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let settled_held_back = write_driven_maintenance_settles(&provider).await;
         let protected_held_back = provider.protected_snapshots.load_full().len();
+        let noted = provider
+            .merge_held_back_by_pending_delete
+            .load(Ordering::SeqCst);
+        (
+            provider,
+            catalog,
+            tmp,
+            (
+                protected_count,
+                (settled_after_writes, protected_after_writes),
+                first,
+                held_back,
+                (settled_held_back, protected_held_back, noted),
+            ),
+        )
+    }
+
+    /// A protected-snapshot merge held back by a delete still in the mem tier runs
+    /// once a checkpoint makes that delete durable, with no write after it: the
+    /// merge notes the runs it left, the checkpoint's clear of the tier, which
+    /// lifts the fence's cap, asks for the pass, and the pass's plan, holding
+    /// nothing back, retires the note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkpoint_that_lifts_the_delete_fence_runs_the_merge_it_held_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, setup) =
+            held_back_merge_fixture("checkpoint_lifts_the_delete_fence", &ctx).await;
 
         // The checkpoint makes the delete durable; nothing writes after it.
         let checkpointed = provider.checkpoint_mem_tier().await.ok();
@@ -74461,30 +74561,67 @@ mod tests {
         })
         .await
         .is_ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let noted_after = provider
+            .merge_held_back_by_pending_delete
+            .load(Ordering::SeqCst);
         let pairs =
             collect_id_value_pairs(&ctx, &provider, "checkpoint_lifts_the_delete_fence").await;
         assert_eq!(
+            (setup, checkpointed, merged, (settled, noted_after), pairs),
+            (HELD_BACK_SETUP, Some(0), true, (true, false), vec![(1, 30)]),
+            "the merge the pending delete held back runs after the checkpoint without another write, retires the note, and the live row stays"
+        );
+    }
+
+    /// The pass a clear asks for, for a merge a pending delete held back, waits
+    /// for another pass holding `compaction_lock` instead of giving up: the runs
+    /// merge once that pass releases the lock, with no write after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_merge_waits_for_a_pass_holding_the_compaction_lock() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, setup) =
+            held_back_merge_fixture("held_back_merge_waits_for_the_lock", &ctx).await;
+
+        // Another pass holds the compaction lock while the checkpoint lifts the
+        // cap, so the pass the clear asks for finds the lock taken.
+        let other_pass = provider.compaction_lock.write().await;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let waiting = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.post_write_compaction_state.load(Ordering::Acquire)
+                == COALESCED_TASK_IDLE
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let while_held = (
+            provider.protected_snapshots.load_full().len(),
+            provider.post_write_compaction_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE,
+        );
+        drop(other_pass);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "held_back_merge_waits_for_the_lock").await;
+        assert_eq!(
+            (setup, checkpointed, waiting, while_held, merged, pairs),
             (
-                protected_count,
-                (settled_after_writes, protected_after_writes),
-                first,
-                held_back,
-                (settled_held_back, protected_held_back),
-                checkpointed,
-                merged,
-                pairs
-            ),
-            (
-                3,
-                (true, 3),
-                Some(true),
-                Some(false),
-                (true, 2),
+                HELD_BACK_SETUP,
                 Some(0),
+                true,
+                (2, true),
                 true,
                 vec![(1, 30)]
             ),
-            "the merge the pending delete held back runs after the checkpoint without another write, and the live row stays"
+            "the held-back merge's pass waits for the pass holding the compaction lock, then merges without another write"
         );
     }
 
