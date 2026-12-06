@@ -50,7 +50,9 @@ everywhere in one change.**
 Each layer is sealed with its own recipient's suite, named by the key: the
 announcement carries the KEM id for a per-connection key, and the SPKI
 algorithm identifier carries it for an enrolled key. The two layers of one
-payload may use different suites.
+payload may use different suites. `RecipientKey::from_announcement` reads the
+first and `RecipientKey::from_spki_pem` the second; `from_public_key` takes a
+raw key and assumes X25519.
 
 ### The X-Wing suite
 
@@ -92,9 +94,20 @@ cannot load an X-Wing private key. So the order is:
 
 Each step can be rolled back by going back to announcing or enrolling X25519
 keys, which every build still accepts. Downgrading a component to a build
-without the X-Wing suite is a different matter after step 3: a recipient holding
-an X-Wing enrolled key cannot load it on such a build, so move it back to an
-X25519 key first.
+without the X-Wing suite is a different matter after step 3, because such a
+build cannot load an X-Wing private key. Before downgrading a recipient that
+has enrolled one:
+
+1. Move it back to an X25519 key at a renewal. Its keyring keeps the X-Wing key
+   as the previous key.
+2. Wait for that previous key to be retired. The runtime retires it once a
+   payload sealed to the new X25519 key opens, which the app's next deployment
+   produces.
+3. Downgrade.
+
+A recipient downgraded before step 2 finishes logs that its previous key could
+not be parsed and continues without it. A payload sealed to the X-Wing key
+before the rotation then fails to open until the app is deployed again.
 
 Trimming means Rust's `str::trim` — leading and trailing characters with the
 Unicode `White_Space` property. That is not what every language's `trim` does:
@@ -156,6 +169,33 @@ announced key is validated by `RecipientKey::from_announcement`, which takes the
 announcement's fields rather than a generated proto type — adapt at the
 boundary.
 
+### Private keys in memory
+
+No heap buffer is freed while it holds a private key.
+`EncryptionKeypair::from_pkcs8_pem` stages the key's base64 in a zeroizing
+buffer that never grows, and decodes it with `base64ct`, in constant time,
+into another; `to_pkcs8_pem` encodes into one. `tests/heap_residue.rs` checks
+this: its allocator scans every block freed during an import, an export or a
+rejected import for any run carrying 48 bits of the key, as raw bytes or as the
+document's base64, joined or as the document lays it out across line endings.
+Imports and rejections are checked with the key file as written, with CRLF or
+CR line endings or spaces in their place, wrapped at 60 or at 2, and on one
+line. It cannot see fewer bits than that in one block, the key in an encoding
+the crate never handles (hex), secrets derived from the key such as X-Wing's
+expanded ML-KEM and X25519 keys, or copies on the stack.
+
+The loader reads exactly the documents the `pem` crate read when it loaded
+keys: the first PEM document in the input, with any text around it, any line
+endings and wrapping, whitespace anywhere in the body, and headers. A key file
+moved, edited or rewrapped since it was written therefore still loads after an
+upgrade. A test checks this against `pem` itself over thousands of
+reformattings of each suite's key, both ways.
+
+Copies on the stack are best-effort. `hpke` and `x-wing` return keys by value,
+`x-wing` expands the seed into stack arrays it does not wipe, on every X-Wing
+open, and `base64ct` decodes the last partial group of base64 through a small
+stack buffer. Those need fixing upstream.
+
 ## For an implementation that is not Rust
 
 `testdata/conformance_vectors.json` is a language-neutral artifact — both
@@ -174,6 +214,12 @@ list and added `key_encodings`. The X25519 values are unchanged.
 (Appendix C) and example keys (Appendix D), copied from the draft. An
 implementation should hold its X-Wing KEM to those too: this crate's artifact
 pins what is Spice's, and the draft pins X-Wing.
+
+`testdata/hpke_pq_xwing_vector.json` is draft-ietf-hpke-pq's reference vector
+for HPKE with exactly the X-Wing suite (X-Wing, HKDF-SHA256, ChaCha20-Poly1305)
+under its own `info`. It pins the HPKE layer over the KEM: how the shared
+secret enters the key schedule. An implementation should open its first
+ciphertext.
 
 Vectors worth reading before writing the code: `bom_is_not_whitespace`,
 `verbatim_components_keep_their_padding`, `empty_command_id`, and the

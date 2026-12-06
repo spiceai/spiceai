@@ -425,7 +425,7 @@ impl Identity {
                     &self.enc_private_key_pem,
                 ) else {
                     return Some(
-                        "the secret-delivery private key is not valid X25519 key material",
+                        "the secret-delivery private key is not a valid encryption private key",
                     );
                 };
                 let Ok(public_key) = pem::parse(&self.enc_public_key_pem) else {
@@ -1807,7 +1807,7 @@ impl EnrollmentMaterial {
         let Ok(enc_keypair) =
             cloud_connect_crypto::EncryptionKeypair::from_pkcs8_pem(&self.enc_private_key_pem)
         else {
-            return Some("the secret-delivery private key is not valid X25519 key material");
+            return Some("the secret-delivery private key is not a valid encryption private key");
         };
         let Ok(enc_public_key) = pem::parse(&self.enc_public_key_pem) else {
             return Some("the secret-delivery public key is not valid PEM");

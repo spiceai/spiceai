@@ -605,11 +605,14 @@ impl ClientDriver {
         // and lose every other command with it.
         let session_key = match cloud_connect_crypto::EncryptionKeypair::generate() {
             Ok(keypair) => {
+                // The ids come from the key, so an announcement can never name
+                // a suite other than the one its key belongs to.
+                let suite = keypair.suite();
                 let announcement = proto::SecretsKey {
                     key_id: keypair.key_id().to_string(),
-                    kem_id: cloud_connect_crypto::KEM_ID,
-                    kdf_id: cloud_connect_crypto::KDF_ID,
-                    aead_id: cloud_connect_crypto::AEAD_ID,
+                    kem_id: suite.kem_id(),
+                    kdf_id: suite.kdf_id(),
+                    aead_id: suite.aead_id(),
                     public_key: keypair.public_key().to_vec(),
                 };
                 if tx

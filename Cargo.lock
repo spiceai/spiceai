@@ -4142,9 +4142,11 @@ name = "cloud-connect-crypto"
 version = "2.5.0-unstable"
 dependencies = [
  "base64 0.22.1",
+ "base64ct",
  "getrandom 0.3.4",
  "hex",
  "hpke",
+ "libc",
  "pem",
  "rcgen",
  "serde",

@@ -19,4 +19,5 @@ limitations under the License.
 //! The crate's one integration-test binary (`docs/dev/integration_test_layout.md`).
 
 mod conformance_vectors;
+mod heap_residue;
 mod xwing_draft_vectors;

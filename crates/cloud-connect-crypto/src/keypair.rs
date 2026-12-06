@@ -36,8 +36,8 @@ use snafu::{OptionExt as _, ResultExt as _, ensure};
 use zeroize::Zeroizing;
 
 use crate::encoding::{
-    PRIVATE_KEY_PEM_TAG, PUBLIC_KEY_PEM_TAG, encode_pem, pem_len, pkcs8_prefix, spki_der,
-    split_pkcs8, write_pem,
+    PRIVATE_KEY_PEM_TAG, PUBLIC_KEY_PEM_TAG, decode_pem, encode_pem, pem_len, pkcs8_prefix,
+    spki_der, split_pkcs8, write_pem,
 };
 use crate::error::{InvalidPrivateKeySnafu, RandomnessSnafu, Result, SealedPayloadTooLargeSnafu};
 use crate::key_id::derive_key_id;
@@ -163,10 +163,19 @@ impl EncryptionKeypair {
 
     /// Restore a keypair from a PKCS#8 PEM private key.
     ///
-    /// The decoded DER is moved into a zeroizing buffer rather than copied, but
-    /// note the asymmetry with [`Self::to_pkcs8_pem`]: whatever the PEM parser
-    /// allocates internally is outside this crate's reach, so this direction is
-    /// best-effort where the emitting direction is exact.
+    /// The document is read exactly as `pem::parse` read keys before this
+    /// crate decoded them itself, so every key that loaded then loads now: the
+    /// first PEM document in the input, with any text around it, any line
+    /// endings and wrapping, whitespace anywhere in the body, and headers.
+    /// `from_pkcs8_pem_reads_exactly_what_pem_parse_read` checks that against
+    /// `pem` itself. [`Self::to_pkcs8_pem`] writes the RFC 7468 form.
+    ///
+    /// No heap buffer holding the key is freed without being wiped: the base64
+    /// is staged in a zeroizing buffer that never grows, and `base64ct` decodes
+    /// it, in constant time, into a zeroizing buffer of exactly the DER's
+    /// length. The label is checked, and the decoded length checked against the
+    /// two encodings, before anything is decoded: a document of another kind
+    /// is never decoded at all.
     ///
     /// The suite is read from the key's algorithm identifier, so this restores
     /// either kind. Only the exact encoding [`Self::to_pkcs8_pem`] writes is
@@ -180,12 +189,12 @@ impl EncryptionKeypair {
     /// RFC 8410 X25519 nor an X-Wing (draft-connolly-cfrg-xwing-kem section
     /// 5.8.2) PKCS#8 private key. The message never echoes the input.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
-        let parsed = pem::parse(pem).ok().context(InvalidPrivateKeySnafu)?;
-        // Take the decoded bytes into the zeroizing buffer before any check
-        // can return, so a rejected document is wiped too.
-        let is_private_key = parsed.tag() == PRIVATE_KEY_PEM_TAG;
-        let der = Zeroizing::new(parsed.into_contents());
-        ensure!(is_private_key, InvalidPrivateKeySnafu);
+        let der = decode_pem(pem, PRIVATE_KEY_PEM_TAG, |len| {
+            Suite::ALL
+                .into_iter()
+                .any(|suite| len == pkcs8_prefix(suite).len() + suite.private_key_len())
+        })
+        .context(InvalidPrivateKeySnafu)?;
         let (suite, raw) = split_pkcs8(&der).context(InvalidPrivateKeySnafu)?;
         Self::from_private_key_bytes_for(suite, raw)
     }
@@ -814,6 +823,116 @@ mod tests {
                 "{suite:?}: a key with attributes must be refused"
             );
         }
+    }
+
+    /// Every document `pem::parse` read as a key, back when it loaded keys,
+    /// still loads as that key, and every one it refused is still refused:
+    /// thousands of reformattings of each suite's key file, checked against
+    /// `pem` 3.0.6 itself. A key file moved, edited or rewrapped since it was
+    /// written cannot stop an upgraded instance from reconnecting.
+    #[test]
+    fn from_pkcs8_pem_reads_exactly_what_pem_parse_read() {
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let der = Zeroizing::new(
+                pem::parse(keypair.to_pkcs8_pem().as_str())
+                    .expect("pem")
+                    .into_contents(),
+            );
+            let corpus = crate::encoding::reformattings(PRIVATE_KEY_PEM_TAG, &der);
+            let mut loads = Vec::new();
+            for (form, document) in &corpus {
+                let previously = pem::parse(document.as_str()).is_ok_and(|parsed| {
+                    parsed.tag() == PRIVATE_KEY_PEM_TAG && parsed.contents() == der.as_slice()
+                });
+                let now = EncryptionKeypair::from_pkcs8_pem(document)
+                    .ok()
+                    .map(|loaded| loaded.key_id() == keypair.key_id());
+                assert_eq!(now, previously.then_some(true), "{suite:?}: {form}");
+                if previously {
+                    loads.push(form.as_str());
+                }
+            }
+            // Neither reader takes everything, or nothing; and the forms a
+            // strict RFC 7468 reader refuses are among those that load.
+            assert!(
+                loads.len() > corpus.len() / 2 && loads.len() < corpus.len(),
+                "{suite:?}: {} of {} load",
+                loads.len(),
+                corpus.len()
+            );
+            for form in [
+                "LF at width 60, nothing before, nothing after",
+                "LF at width 2, nothing before, nothing after",
+                "CR at width 64, text and CR before, nothing after",
+                "a space at width 64, nothing before, nothing after",
+                "LF at width 64, text before on its line, a second document after",
+                "a header block",
+                "a no-break space inside the body",
+            ] {
+                assert!(loads.contains(&form), "{suite:?}: {form} loads");
+            }
+        }
+    }
+
+    /// The X-Wing suite against a known answer from outside this crate and
+    /// outside the `x-wing` crate: draft-ietf-hpke-pq's reference vector for
+    /// exactly this suite, X-Wing with HKDF-SHA256 and ChaCha20-Poly1305
+    /// (`testdata/hpke_pq_xwing_vector.json` says where it comes from). The
+    /// draft-vector tests drive `x-wing` directly; this one goes through the
+    /// crate's own key loader and its own `open_with`, so it also pins how
+    /// `hpke` feeds X-Wing's shared secret into the key schedule. The vector's
+    /// `info` stands in for the crate's, which only this crate uses.
+    #[test]
+    fn the_xwing_suite_opens_the_hpke_pq_reference_vector() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/hpke_pq_xwing_vector.json"))
+                .expect("vector json");
+        let vector = &file["vector"];
+        let hex_field =
+            |name: &str| hex::decode(vector[name].as_str().expect("hex field")).expect("hex");
+        let suite = Suite::XWing;
+        assert_eq!(vector["mode"], 0, "base mode");
+        assert_eq!(vector["kem_id"], suite.kem_id());
+        assert_eq!(vector["kdf_id"], suite.kdf_id());
+        assert_eq!(vector["aead_id"], suite.aead_id());
+
+        let keypair = EncryptionKeypair::from_private_key_bytes_for(suite, &hex_field("skRm"))
+            .expect("skRm is an X-Wing seed");
+        assert_eq!(keypair.public_key(), hex_field("pkRm").as_slice());
+        let PrivateKey::XWing(private_key) = &keypair.private_key else {
+            panic!("an X-Wing keypair holds an X-Wing key");
+        };
+
+        // A single-shot open is sequence number 0: the vector's first encryption.
+        let first = &vector["encryptions"][0];
+        let field = |name: &str| hex::decode(first[name].as_str().expect("hex")).expect("hex");
+        assert_eq!(
+            field("nonce"),
+            hex_field("base_nonce"),
+            "the first encryption"
+        );
+        let opened = open_with::<XWingKem>(
+            private_key,
+            &hex_field("info"),
+            &hex_field("enc"),
+            &field("ct"),
+            &field("aad"),
+        )
+        .expect("the reference ciphertext opens");
+        assert_eq!(opened.as_slice(), field("pt").as_slice());
+
+        // And a wrong `info` does not: the label is bound into the key schedule.
+        assert!(matches!(
+            open_with::<XWingKem>(
+                private_key,
+                suite.info(),
+                &hex_field("enc"),
+                &field("ct"),
+                &field("aad"),
+            ),
+            Err(Error::Open)
+        ));
     }
 
     #[test]

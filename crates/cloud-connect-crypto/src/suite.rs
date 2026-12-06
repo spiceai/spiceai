@@ -112,7 +112,11 @@ pub const MAX_SEALED_SECRETS_SIZE: usize = MAX_SECRET_PLAINTEXT_SIZE + SEALED_OV
 pub const X25519_KEY_LEN: usize = 32;
 
 /// A sealed-secret HPKE suite. Each recipient key belongs to one.
+///
+/// Non-exhaustive so that a later suite is not a breaking change: a match
+/// outside this crate needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Suite {
     /// `DHKEM(X25519, HKDF-SHA256)` / HKDF-SHA256 / ChaCha20-Poly1305, `info`
     /// [`HPKE_INFO_LABEL`].

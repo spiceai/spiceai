@@ -10,6 +10,9 @@ autotests = false
 
 [dependencies]
 base64 = { workspace = true }
+# Constant-time base64 decoding into a buffer the caller provides, so a private
+# key is decoded straight into a zeroizing buffer (see `encoding::decode_pem`).
+base64ct = "1.8"
 # `std` is what implements `std::error::Error` on its error type, so a failed
 # draw can be the `source` of a typed error rather than a stringified one.
 getrandom = { version = "0.3", features = ["std"] }
@@ -24,10 +27,6 @@ hpke = { version = "0.14.1", default-features = false, features = [
     "mlkem",
     "x25519",
 ] }
-# PEM *parsing* only — tolerating whatever a peer wrote is the hard part.
-# Emitting is done in-crate so key material never lands in a buffer the caller
-# cannot zeroize (see `encoding::write_pem`).
-pem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -39,6 +38,10 @@ zeroize = "1.8"
 # so what the integration tests need is repeated here.
 base64 = { workspace = true }
 hex = { workspace = true }
+# `memmem`, which `tests/heap_residue.rs` searches freed memory with.
+libc = "0.2"
+# An independent PEM parser, to read back what the crate emits.
+pem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

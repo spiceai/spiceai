@@ -59,8 +59,10 @@ pub enum Error {
     UnsupportedSuite { kem: u32, kdf: u32, aead: u32 },
 
     #[snafu(display(
-        "Failed to accept a Cloud Connect encryption key: the announced public key is not a \
-         valid public key for the suite it names (32 bytes for X25519, 1216 for X-Wing)."
+        "Failed to accept a Cloud Connect encryption key: the public key is not a valid key of \
+         its suite (32 bytes for X25519; 1216 for X-Wing, whose ML-KEM-768 half must pass the \
+         FIPS 203 encapsulation key check), or its SubjectPublicKeyInfo is not one this build \
+         writes."
     ))]
     InvalidPublicKey,
 
@@ -105,4 +107,34 @@ pub enum Error {
          source is unavailable: {source}"
     ))]
     Randomness { source: getrandom::Error },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suite::Suite;
+
+    /// The unsupported-suite message spells out the suites this build accepts.
+    /// It is written by hand, so this keeps it from drifting from the suites.
+    #[test]
+    fn the_unsupported_suite_message_names_every_suite_this_build_accepts() {
+        let message = Error::UnsupportedSuite {
+            kem: 0x9999,
+            kdf: 0x9999,
+            aead: 0x9999,
+        }
+        .to_string();
+        for suite in Suite::ALL {
+            for (field, id) in [
+                ("kem", suite.kem_id()),
+                ("kdf", suite.kdf_id()),
+                ("aead", suite.aead_id()),
+            ] {
+                assert!(
+                    message.contains(&format!("{field}={id:#06x}")),
+                    "{suite:?}: {field}={id:#06x} is missing from: {message}"
+                );
+            }
+        }
+    }
 }

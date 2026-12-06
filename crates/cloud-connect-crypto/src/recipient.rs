@@ -19,6 +19,8 @@ limitations under the License.
 use hpke::{Deserializable, Kem as KemTrait, OpModeS, Serializable};
 use snafu::{OptionExt as _, ensure};
 
+use crate::encoding::{PUBLIC_KEY_PEM_TAG, decode_pem, spki_prefix, split_spki};
+
 use crate::error::{
     InvalidPublicKeySnafu, KeyIdMismatchSnafu, MissingPublicKeySnafu, PayloadTooLargeSnafu, Result,
     UnsupportedSuiteSnafu,
@@ -89,8 +91,10 @@ pub struct RecipientKey {
 impl RecipientKey {
     /// Accept an X25519 public key on its own, deriving the `key_id` from it.
     ///
-    /// Use this where the key did not arrive with an announcement — the
-    /// enrolled encryption key read back from storage, say.
+    /// Use this for a raw X25519 key that did not arrive with an announcement.
+    /// The enrolled encryption key is stored as `SubjectPublicKeyInfo`, which
+    /// names its suite: read it back with [`Self::from_spki_pem`], which takes
+    /// the suite from the key rather than assuming X25519.
     ///
     /// # Errors
     /// Returns [`crate::Error::MissingPublicKey`] for an empty key and
@@ -121,6 +125,43 @@ impl RecipientKey {
             key_id: derive_key_id(public_key),
             public_key: public_key.to_vec(),
         })
+    }
+
+    /// Accept a public key in the `SubjectPublicKeyInfo` PEM form that
+    /// [`crate::EncryptionKeypair::public_key_spki_pem`] writes: the enrolled
+    /// key as the control plane stores it. The suite comes from the key's
+    /// algorithm identifier.
+    ///
+    /// Only the exact encodings this crate writes are accepted: RFC 8410 for
+    /// X25519 and draft-connolly-cfrg-xwing-kem section 5.8.1 for X-Wing, each
+    /// with no algorithm parameters. The key inside is then checked as
+    /// [`Self::from_public_key_for`] checks it. The PEM is read as
+    /// [`crate::EncryptionKeypair::from_pkcs8_pem`] reads it: exactly as
+    /// `pem::parse` reads it.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::InvalidPublicKey`] when `pem` is not such a
+    /// document, or the key in it is not valid for its suite.
+    pub fn from_spki_pem(pem: &str) -> Result<Self> {
+        let der = decode_pem(pem, PUBLIC_KEY_PEM_TAG, |len| {
+            Suite::ALL
+                .into_iter()
+                .any(|suite| len == spki_prefix(suite).len() + suite.public_key_len())
+        })
+        .context(InvalidPublicKeySnafu)?;
+        Self::from_spki_der(&der)
+    }
+
+    /// Accept a public key in `SubjectPublicKeyInfo` DER form. See
+    /// [`Self::from_spki_pem`], which this is without the PEM.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::InvalidPublicKey`] when `der` is neither suite's
+    /// exact `SubjectPublicKeyInfo` encoding, or the key in it is not valid for
+    /// its suite.
+    pub fn from_spki_der(der: &[u8]) -> Result<Self> {
+        let (suite, public_key) = split_spki(der).context(InvalidPublicKeySnafu)?;
+        Self::from_public_key_for(suite, public_key)
     }
 
     /// Accept a key a peer announced, validating the suite it names and the
@@ -248,6 +289,97 @@ mod tests {
     fn xwing_keypair(seed_byte: u8) -> EncryptionKeypair {
         EncryptionKeypair::from_private_key_bytes_for(Suite::XWing, &[seed_byte; 32])
             .expect("any 32 bytes are an X-Wing private key")
+    }
+
+    #[test]
+    fn from_spki_pem_reads_back_an_enrolled_key_of_either_suite() {
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let read = RecipientKey::from_spki_pem(&keypair.public_key_spki_pem())
+                .unwrap_or_else(|err| panic!("{suite:?}: {err}"));
+            assert_eq!(read.suite(), suite);
+            assert_eq!(read.public_key(), keypair.public_key());
+            assert_eq!(read.key_id(), keypair.key_id());
+            // What it reads back is a key the keypair opens for.
+            let sealed = read
+                .seal(SealLayer::Inner, b"secret", b"aad")
+                .expect("seal");
+            let opened = keypair
+                .open(&sealed.enc, &sealed.ciphertext, b"aad")
+                .expect("open");
+            assert_eq!(opened.as_slice(), b"secret");
+        }
+    }
+
+    /// An enrolled key is read exactly as `pem::parse` reads it: the same
+    /// corpus of reformattings as the private key, checked against `pem`.
+    #[test]
+    fn from_spki_pem_reads_exactly_what_pem_parse_reads() {
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let der = pem::parse(keypair.public_key_spki_pem())
+                .expect("pem")
+                .into_contents();
+            let corpus = crate::encoding::reformattings(PUBLIC_KEY_PEM_TAG, &der);
+            let mut reads = 0;
+            for (form, document) in &corpus {
+                let by_pem = pem::parse(document.as_str()).is_ok_and(|parsed| {
+                    parsed.tag() == PUBLIC_KEY_PEM_TAG && parsed.contents() == der.as_slice()
+                });
+                let read = RecipientKey::from_spki_pem(document)
+                    .ok()
+                    .map(|read| read.key_id() == keypair.key_id());
+                assert_eq!(read, by_pem.then_some(true), "{suite:?}: {form}");
+                reads += usize::from(by_pem);
+            }
+            assert!(
+                reads > corpus.len() / 2 && reads < corpus.len(),
+                "{suite:?}: {reads} of {} read",
+                corpus.len()
+            );
+        }
+    }
+
+    #[test]
+    fn from_spki_pem_refuses_anything_but_a_valid_key_in_the_encoding_it_writes() {
+        let keypair = xwing_keypair(3);
+        let der = pem::parse(keypair.public_key_spki_pem())
+            .expect("spki pem")
+            .into_contents();
+        let key_at = crate::encoding::XWING_SPKI_PREFIX.len();
+        // An ML-KEM-768 half with a coefficient at or above the modulus.
+        let mut unreduced = der.clone();
+        unreduced[key_at] = 0xff;
+        unreduced[key_at + 1] |= 0x0f;
+        let p256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256");
+        let encode = |der: &[u8]| crate::encoding::encode_pem(PUBLIC_KEY_PEM_TAG, der);
+        for (form, document) in [
+            ("a private key", keypair.to_pkcs8_pem().to_string()),
+            (
+                "the key under another label",
+                keypair
+                    .public_key_spki_pem()
+                    .replace("PUBLIC KEY", "CERTIFICATE"),
+            ),
+            ("a P-256 key", p256.public_key_pem()),
+            ("an unreduced ML-KEM-768 half", encode(&unreduced)),
+            ("a trailing byte", encode(&[der.as_slice(), &[0]].concat())),
+            ("a missing byte", encode(&der[..der.len() - 1])),
+            ("empty", String::new()),
+        ] {
+            assert!(
+                matches!(
+                    RecipientKey::from_spki_pem(&document),
+                    Err(Error::InvalidPublicKey)
+                ),
+                "{form} must be refused"
+            );
+        }
+        assert!(matches!(
+            RecipientKey::from_spki_der(&unreduced),
+            Err(Error::InvalidPublicKey)
+        ));
+        RecipientKey::from_spki_der(&der).expect("the DER itself is accepted");
     }
 
     fn fixture_public_key() -> Vec<u8> {
