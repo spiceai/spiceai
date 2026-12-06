@@ -1,5 +1,5 @@
 name: object-native-disk-cache
-duration: 12s
+duration: 21s
 description: >
   spiced turns on the Cayenne node disk cache for data in an S3 state
   location, and its shutdown closes the cache: after a clean restart the cache
@@ -8,8 +8,8 @@ description: >
   rather than loading the source again, so on a new disk its first query
   reads them through the cache. The cache is off unless
   `cayenne_vnext_disk_cache` is enabled: unset, or disabled with its size and
-  path set, spiced creates no cache directory, publishes no cache metric and
-  logs nothing about it. Enabled with `cayenne_disk_cache_mb` set but
+  path set, valid or not, spiced creates no cache directory, publishes no
+  cache metric and logs nothing about it, at any start or shutdown. Enabled with `cayenne_disk_cache_mb` set but
   `cayenne_vnext` off, spiced warns at startup that the cache is off and why.
   Every answer is checked against the rows written.
 
@@ -48,6 +48,17 @@ variants:
           cayenne_vnext_disk_cache: disabled
           cayenne_disk_cache_mb: '512'
           cayenne_disk_cache_path: cache-dir
+        state: *lake
+    env: { SPICED_LOG: 'debug' }
+  # Settings that would be refused were the cache enabled are not read.
+  disabled-invalid-settings:
+    spicepod:
+      runtime:
+        params:
+          cayenne_vnext: enabled
+          cayenne_vnext_disk_cache: disabled
+          cayenne_disk_cache_mb: 'abc'
+          cayenne_disk_cache_path: ''
         state: *lake
     env: { SPICED_LOG: 'debug' }
 
@@ -90,15 +101,20 @@ steps:
   - assert-files:
       contains: ['.spice/data/cache/objects/lock']
     only: disk-cache
-  # Not enabled: no cache, no line at any level, no series, no directory.
-  - assert-log:
-      lacks: ['(?i)disk cache']
-    only: [default-off, disabled-with-settings]
-  - wait-metric: { name: cayenne_disk_cache_used_bytes, absent: true, timeout: 5s }
-    only: [default-off, disabled-with-settings]
-  - assert-files:
+  # Not enabled: no cache, no line at any level (nor one naming a cache
+  # setting, metric or module; the work directory is named for the script),
+  # no series, no directory.
+  - &off-log
+    assert-log:
+      lacks: ['(?i)disk cache|cayenne_(vnext_)?disk_cache|::disk_cache']
+    only: &off [default-off, disabled-with-settings, disabled-invalid-settings]
+  - &off-metric
+    wait-metric: { name: cayenne_disk_cache_used_bytes, absent: true, timeout: 5s }
+    only: *off
+  - &off-dirs
+    assert-files:
       lacks-dirs: ['.spice/data/cache/', 'cache-dir/']
-    only: [default-off, disabled-with-settings]
+    only: *off
   - assert-log:
       contains:
         - 'WARN .*The Cayenne disk cache is off: `runtime\.params\.cayenne_disk_cache_mb` is set, but the cache serves only data Cayenne keeps in `runtime\.state\.location`, which needs `runtime\.params\.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files\. Enable `cayenne_vnext`, or remove `cayenne_disk_cache_mb`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
@@ -133,3 +149,9 @@ steps:
         "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
         "The Cayenne disk cache at '[^']+' rescanned [1-9][0-9]* slabs? that had no index": 1
     only: disk-cache
+
+  # Still none after the restart, the new disk and the kill: the log holds
+  # every start and shutdown.
+  - *off-log
+  - *off-metric
+  - *off-dirs
