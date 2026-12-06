@@ -5036,6 +5036,12 @@ pub(crate) struct CompactionLock {
     /// before it releases it. Consumed on first fire.
     #[cfg(test)]
     barrier_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam a compaction trigger's retire of the bake note runs
+    /// between its read of the mem tier and its read of the deletion index
+    /// ([`CayenneTableProvider::bake_note_answered_with_no_bake_owed`]).
+    /// Consumed on first fire.
+    #[cfg(test)]
+    bake_retire_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The guards holding a [`CompactionLock`], and whether it turned a pass away
@@ -5274,9 +5280,10 @@ impl Drop for CompactionLockWait<'_> {
 /// The bake note. A bake notes a held-back snapshot from the protected set, the
 /// snapshots' thresholds and the pending-delete floor it reads together under
 /// the compaction lock, even when its prefix then stops at a run it cannot size
-/// or at the pass budget after two or more runs, but not when the budget stops
-/// it before two runs, which no lifted delete can change
-/// ([`bake_notes_held_back`]). A compaction trigger retires the bake note it
+/// or at the pass budget: a size-tier merge can fold the runs that filled the
+/// budget. A note asks only for a pass that is due, which a write or tick would
+/// run anyway, so a note no bake can act on costs no pass that would not run.
+/// A compaction trigger retires the bake note it
 /// found as it began once its bake has read them, since that bake noted again
 /// whatever a delete still holds back, or when the table keeps no key deletion
 /// index. When the deletion index is below the bake's trigger, it retires the
@@ -5565,20 +5572,6 @@ const COLD_TIER_BASE_BYTES: u64 = 4 * 1024 * 1024;
 /// GC (see [`Self::manifest_file_relative_path`]). That is the change that would
 /// make this path fast rather than merely bounded; it is out of scope here.
 const PROTECTED_MERGE_INPUT_BYTES_PER_POOL_BYTE: u64 = 4;
-
-/// Whether a seq-prefix bake notes that a delete still in the mem tier holds
-/// back a snapshot it could take (`held_back`, read from the thresholds and the
-/// floor it captured together), given where its prefix stopped and how many
-/// runs it selected. A prefix that stops at a run it cannot size, or at the
-/// pass budget after two or more runs (a bake that commits and leaves the rest
-/// for its next pass), still leaves the held-back snapshot for the clear that
-/// lifts the delete to ask for. A prefix that the pass budget stops before it
-/// holds two runs can never form: the prefix starts at the oldest run and the
-/// budget does not change, so lifting the delete cannot let a bake run, and
-/// noting would only ask the clear for a pass that bakes nothing.
-fn bake_notes_held_back(held_back: bool, stopped_early: Option<&str>, selected: usize) -> bool {
-    held_back && !(stopped_early == Some("over_budget") && selected < 2)
-}
 
 /// Per-pass merge-input budget for a pool of `pool_limit` (extracted for unit
 /// testing).
@@ -35339,8 +35332,8 @@ impl CayenneTableProvider {
     /// It sets `read_held_back` once the bake has read, under the compaction
     /// lock, whether a delete still in the mem tier holds back a snapshot it
     /// could take, from the protected set, the snapshots' thresholds and the
-    /// pending-delete floor it captures together, and noted it as
-    /// [`bake_notes_held_back`] decides. A bake turned away by the lock or the
+    /// pending-delete floor it captures together, and noted any it does, whether
+    /// or not its prefix then stops short. A bake turned away by the lock or the
     /// bake slot leaves it unset.
     pub(crate) async fn bake_seq_prefix_protected_snapshots_on_trigger(
         &self,
@@ -35581,7 +35574,12 @@ impl CayenneTableProvider {
         let candidate_ids = &ordered_ids[..split];
         // Whether a delete still in the mem tier holds back a snapshot the bake
         // could take, read from the thresholds captured with the floor rather than
-        // from how far the prefix below gets (see `bake_notes_held_back`).
+        // from how far the prefix below gets: a prefix that stops at a run it
+        // cannot size, or at the pass budget, before that snapshot still leaves it
+        // for the clear that lifts the delete to ask for. A budget stop is not
+        // final: a size-tier merge can fold the runs that filled the budget, and
+        // its output sorts after the rest. The clear asks only for a pass that is
+        // due, which a write or tick would run anyway.
         let held_back = pending_floor.is_some()
             && candidate_ids
                 .iter()
@@ -35676,7 +35674,7 @@ impl CayenneTableProvider {
         // allows: a clear that ran since the floor was read makes the note ask for
         // the pass itself. A bake that finds nothing held back answers the note it
         // found, even when its prefix stops short.
-        if bake_notes_held_back(held_back, stopped_early, selected.len()) {
+        if held_back {
             self.note_bake_held_back_by_pending_delete(clears_before_floor);
         }
         *read_held_back = true;
@@ -37968,15 +37966,36 @@ impl CayenneTableProvider {
     ) {
         let answered = read_held_back
             || !key_mode
-            || (!bake_owed
-                && (!self.bake_held_back_by_pending_delete.is_set()
-                    || (!self.mem_tier_holds_a_delete()
-                        && self.pk_deletion_snapshot().delete_len() < bake_trigger
-                        && !self.deletion_index_over_memory_ceiling())));
+            || (!bake_owed && self.bake_note_answered_with_no_bake_owed(bake_trigger));
         if answered {
             self.bake_held_back_by_pending_delete
                 .retire_if_unchanged(observed);
         }
+    }
+
+    /// For [`Self::retire_bake_note_if_answered`], with no bake owed as the
+    /// trigger read the index: whether the bake note is answered. It is if it is
+    /// not set, or if no delete is in the mem tier and then the deletion index is
+    /// still below `bake_trigger` and the memory ceiling. The tier is read first:
+    /// a delete's checkpoint publishes its tombstones before it empties the tier,
+    /// so an index read after the tier is seen empty counts them, while one read
+    /// before could miss a checkpoint that then empties the tier.
+    fn bake_note_answered_with_no_bake_owed(&self, bake_trigger: usize) -> bool {
+        if !self.bake_held_back_by_pending_delete.is_set() {
+            return true;
+        }
+        if self.mem_tier_holds_a_delete() {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            let hook = self.compaction_lock.bake_retire_hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.pk_deletion_snapshot().delete_len() < bake_trigger
+            && !self.deletion_index_over_memory_ceiling()
     }
 
     /// Whether a merge or a bake noted that a delete still in the mem tier held a
@@ -77875,39 +77894,6 @@ mod tests {
         );
     }
 
-    /// The bake notes a held-back snapshot unless the pass budget stopped its
-    /// prefix before two runs: at one run short of a bake, a lifted delete cannot
-    /// help; at two, the bake commits and its next pass goes on.
-    #[test]
-    fn a_bake_notes_a_held_back_snapshot_unless_the_budget_stops_it_before_two_runs() {
-        let cases: Vec<(bool, Option<&str>, usize)> = vec![
-            (false, None, 4),
-            (false, Some("over_budget"), 3),
-            (true, None, 4),
-            (true, Some("above_fence"), 0),
-            (true, Some("above_fence"), 1),
-            (true, Some("sizing_failed"), 0),
-            (true, Some("sizing_failed"), 1),
-            (true, Some("over_budget"), 0),
-            (true, Some("over_budget"), 1),
-            (true, Some("over_budget"), 2),
-            (true, Some("over_budget"), 3),
-        ];
-        let noted: Vec<bool> = cases
-            .iter()
-            .map(|&(held_back, stopped_early, selected)| {
-                bake_notes_held_back(held_back, stopped_early, selected)
-            })
-            .collect();
-        assert_eq!(
-            noted,
-            vec![
-                false, false, true, true, true, true, true, false, false, true, true
-            ],
-            "a bake notes a held-back snapshot unless the budget stops it before two runs"
-        );
-    }
-
     /// A trigger that read the deletion index below the bake's trigger keeps
     /// the bake note when a delete's checkpoint, between that read and the
     /// retire, made a bake owed: it re-reads the index once it sees the tier
@@ -77953,6 +77939,8 @@ mod tests {
         let after = (
             provider.mem_tier_holds_a_delete(),
             provider.pk_deletion_snapshot().delete_len() >= TRIGGER,
+            provider.post_write_compaction_state.load(Ordering::Acquire)
+                == COALESCED_TASK_RUNNING_DIRTY,
         );
         provider.retire_bake_note_if_answered(
             observed,
@@ -77974,8 +77962,88 @@ mod tests {
                 after,
                 kept
             ),
-            (true, true, false, Some(0), (false, true), true),
+            (true, true, false, Some(0), (false, true, true), true),
             "a retire after a checkpoint made a bake owed keeps the bake note"
+        );
+    }
+
+    /// The retire reads the mem tier before the deletion index: a delete's
+    /// checkpoint that publishes its tombstones and empties the tier between the
+    /// two reads is seen in the tier, and the note stays. Read the other way
+    /// round, the index would be read before the checkpoint and the tier after
+    /// it, and a bake the checkpoint made owed would lose its note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkpoint_between_the_retires_two_reads_keeps_the_bake_note() {
+        const NAME: &str = "checkpoint_between_the_retires_two_reads";
+        const TRIGGER: usize = 5;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let floor = provider
+            .min_pending_mem_tier_delete_sequence()
+            .expect("the fixture's pending delete");
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-3_i64, -4]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        let observed = provider.bake_held_back_by_pending_delete.observe();
+        let before = provider.pk_deletion_snapshot().delete_len();
+        // A pass the clear asks for coalesces into one marked running, so only
+        // the retire reads the note.
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_RUNNING, Ordering::Release);
+        // The checkpoint runs between the retire's two reads, if the retire gets
+        // past its first.
+        let checkpointed = Arc::new(parking_lot::Mutex::new(None));
+        let table = provider.clone_for_write();
+        let result = Arc::clone(&checkpointed);
+        let runtime = tokio::runtime::Handle::current();
+        *provider.compaction_lock.bake_retire_hook.lock() = Some(Box::new(move || {
+            let outcome = tokio::task::block_in_place(|| {
+                runtime.block_on(async { table.checkpoint_mem_tier().await.ok() })
+            });
+            *result.lock() = Some(outcome);
+        }));
+        provider.retire_bake_note_if_answered(
+            observed,
+            false,
+            true,
+            false,
+            provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let kept = provider.bake_held_back_by_pending_delete.is_set();
+        let hook_ran = checkpointed.lock().is_some();
+        provider.compaction_lock.bake_retire_hook.lock().take();
+        let after_checkpoint = if hook_ran {
+            checkpointed.lock().take().flatten()
+        } else {
+            provider.checkpoint_mem_tier().await.ok()
+        };
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_IDLE, Ordering::Release);
+        assert_eq!(
+            (
+                settled,
+                before < TRIGGER,
+                kept,
+                hook_ran,
+                after_checkpoint,
+                provider.pk_deletion_snapshot().delete_len() >= TRIGGER
+            ),
+            (true, true, true, false, Some(0), true),
+            "the retire sees a delete in the tier before it reads the index, and keeps the note"
         );
     }
 
@@ -78573,12 +78641,11 @@ mod tests {
     }
 
     /// A compaction trigger whose bake the pass budget stops before it holds two
-    /// runs retires the bake note it found, though a delete still in the mem tier
-    /// holds back a later snapshot: the prefix starts at the oldest run under a
-    /// budget that does not change, so no lifted delete lets a bake run, and a
-    /// note would only ask the delete's clear for a pass that bakes nothing.
+    /// runs keeps the bake's note while a delete still in the mem tier holds back
+    /// a later snapshot: a size-tier merge can fold the runs that filled the
+    /// budget, after which a bake can reach that snapshot once the delete clears.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_bake_the_pass_budget_stops_short_of_two_runs_retires_the_bake_note() {
+    async fn a_bake_the_pass_budget_stops_short_of_two_runs_keeps_the_bake_note() {
         use datafusion::execution::memory_pool::GreedyMemoryPool;
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
@@ -78658,12 +78725,12 @@ mod tests {
                 Some(false),
                 (
                     snapshots,
-                    false,
+                    true,
                     vec![CompactionOutcome::DeclinedOverPassBudget]
                 ),
                 vec![(1, 20), (2, 300), (10, 111)]
             ),
-            "a bake the pass budget stops short of two runs retires the bake note"
+            "a bake the pass budget stops short of two runs keeps the bake note while a delete holds a snapshot back"
         );
     }
 
