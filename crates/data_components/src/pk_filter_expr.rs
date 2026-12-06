@@ -125,8 +125,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Extract the scalar value of a primary key column at a given row.
 ///
-/// Returns the `lit(value)` expression for the cell. Supports Int32, Int64,
-/// and Utf8 column types.
+/// Returns the `lit(value)` expression for the cell across exact, non-floating
+/// scalar primary-key types (integers, dates, times, timestamps, decimals,
+/// strings, and binary). Floating-point and nested types remain rejected
+/// because equality predicates on signed zeros / NaNs are not injective.
 pub fn pk_value_at_row(data: &RecordBatch, row: usize, key: &str) -> Result<Expr> {
     let data_schema = data.schema();
     let (primary_key_idx, field) =
@@ -138,60 +140,43 @@ pub fn pk_value_at_row(data: &RecordBatch, row: usize, key: &str) -> Result<Expr
             })?;
 
     let key_col = data.column(primary_key_idx);
+    ensure!(
+        !key_col.is_null(row),
+        PrimaryKeyNullValueSnafu {
+            field_name: key.to_string(),
+            row
+        }
+    );
+
     match field.data_type() {
-        DataType::Int32 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::Int32Array>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "Int32",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => {
+            let scalar = ScalarValue::try_from_array(key_col, row).map_err(|_| {
+                Error::PrimaryKeyTypeNotYetSupported {
+                    data_type: field.data_type().to_string(),
                 }
-            );
-            Ok(lit(typed.value(row)))
-        }
-        DataType::Int64 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "Int64",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
-        }
-        DataType::Utf8 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "String",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
+            })?;
+            Ok(lit(scalar))
         }
         other => Err(Error::PrimaryKeyTypeNotYetSupported {
             data_type: other.to_string(),
@@ -316,5 +301,67 @@ mod tests {
         for expr in &exprs {
             assert!(matches!(expr, Expr::BinaryExpr(_)));
         }
+    }
+
+    #[test]
+    fn test_pk_value_and_composite_delete_with_date32_and_temporal_keys() {
+        use arrow::array::{Date32Array, TimestampMicrosecondArray, UInt64Array};
+        use arrow::datatypes::TimeUnit;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("at", DataType::Date32, false),
+            Field::new("seq", DataType::UInt64, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2_i64])),
+                Arc::new(Date32Array::from(vec![20_454_i32, 20_455_i32])),
+                Arc::new(UInt64Array::from(vec![10_u64, 20_u64])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        1_700_000_000_000_000_i64,
+                        1_700_000_001_000_000_i64,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ],
+        )
+        .expect("temporal batch");
+
+        let single = build_pk_in_list_from_batch(&[0, 1], "at", &batch).expect("date32 in-list");
+        assert_eq!(
+            single,
+            col("at").in_list(
+                vec![
+                    lit(ScalarValue::Date32(Some(20_454))),
+                    lit(ScalarValue::Date32(Some(20_455))),
+                ],
+                false,
+            )
+        );
+
+        let composite = get_delete_where_expr_from_batch(
+            &batch,
+            0,
+            vec![
+                "id".to_string(),
+                "at".to_string(),
+                "seq".to_string(),
+                "ts".to_string(),
+            ],
+        )
+        .expect("composite temporal pk");
+        assert_eq!(composite.len(), 4);
+        assert_eq!(
+            composite[1],
+            col("at").eq(lit(ScalarValue::Date32(Some(20_454))))
+        );
     }
 }
