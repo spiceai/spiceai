@@ -55,7 +55,7 @@ impl StagingBudget {
     /// exceed it.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 held.checked_add(bytes)
                     .filter(|total| *total <= MAX_STAGED_BUFFER_BYTES)
             })
