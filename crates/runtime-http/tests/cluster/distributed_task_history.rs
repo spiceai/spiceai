@@ -81,7 +81,7 @@ use crate::{configure_test_datafusion, utils::test_request_context};
 
 use super::harness::ClusterHarness;
 
-const NAMES_CSV: &str = include_str!("../acceleration/data/names.csv");
+const NAMES_CSV: &str = include_str!("../../../runtime/tests/acceleration/data/names.csv");
 
 /// Swappable target for the `OTel` `task_history` exporter.
 ///

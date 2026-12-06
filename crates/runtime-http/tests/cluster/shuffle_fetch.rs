@@ -49,7 +49,7 @@ use crate::{configure_test_datafusion, init_tracing, utils::test_request_context
 use super::harness::ClusterHarness;
 use super::peer_identity::connect_verifying;
 
-const NAMES_CSV: &str = include_str!("../acceleration/data/names.csv");
+const NAMES_CSV: &str = include_str!("../../../runtime/tests/acceleration/data/names.csv");
 
 /// Which file beside a fetch's `path` the executor opens.
 #[derive(Clone, Copy)]

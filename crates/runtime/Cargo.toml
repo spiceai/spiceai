@@ -248,9 +248,6 @@ yaml = { path = "../yaml" }
 
 [dev-dependencies]
 cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
-# The HTTP API, for the integration tests that serve it through `start_servers`.
-# Each feature it shares with `runtime` is turned on below with `runtime`'s.
-runtime-http = { path = "../runtime-http" }
 anyhow.workspace = true
 object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which
@@ -348,9 +345,9 @@ bedrock = []
 cosmosdb = []
 cuda = ["llms/cuda"]
 databricks = ["data_components/databricks", "dep:duration-parse"]
-debezium = ["kafka", "data_components/debezium", "runtime-table/debezium", "runtime-http/debezium"]
+debezium = ["kafka", "data_components/debezium", "runtime-table/debezium"]
 delta_lake = ["data_components/delta_lake"]
-dev = ["openapi", "otel-arrow/dev", "mcp", "runtime-http/dev"]
+dev = ["openapi", "otel-arrow/dev", "mcp"]
 dremio = []
 elasticsearch = [
     "data_components/elasticsearch",
@@ -375,7 +372,7 @@ iceberg-write = []
 imap = []
 kafka = ["data_components/kafka", "runtime-table/kafka"]
 keyring-secret-store = ["runtime-secrets/keyring-secret-store"]
-mcp = ["dep:rmcp", "runtime-tools/mcp", "tools/mcp", "runtime-http/mcp"]
+mcp = ["dep:rmcp", "runtime-tools/mcp", "tools/mcp"]
 metal = ["llms/metal"]
 distributed = ["llms/distributed", "models"]
 models = [
@@ -385,7 +382,6 @@ models = [
     "search/llms",
     "llms/local_llm",
     "llms/local_embed",
-    "runtime-http/models",
 ]
 mongodb = [] # marker: gates the driver-free spice_sys/mongodb resume-token checkpoint; connector lives in connector-mongodb
 mssql = ["dep:tiberius", "data_components/mssql"]
@@ -403,7 +399,6 @@ openapi = [
     "runtime-api-types/openapi",
     "runtime-search/openapi",
     "runtime-tools/openapi",
-    "runtime-http/openapi",
 ]
 oracle = ["data_components/oracle"]
 pingora = ["cache/pingora"]
@@ -471,11 +466,6 @@ required-features = ["rate-control"]
 
 # Runs in `make nextest`, which must not load `integration` (see `rate_control`).
 [[test]]
-name = "metrics"
-path = "tests/metrics.rs"
-
-# Runs in `make nextest`, which must not load `integration` (see `rate_control`).
-[[test]]
 name = "cayenne_runtime_tuning"
 path = "tests/cayenne_runtime_tuning.rs"
 
@@ -484,12 +474,6 @@ path = "tests/cayenne_runtime_tuning.rs"
 [[test]]
 name = "results_cache_growth"
 path = "tests/results_cache_growth.rs"
-
-# Runs in `make nextest`, which must not load `integration` (see `rate_control`).
-[[test]]
-name = "chat_tool_use"
-path = "tests/chat_tool_use.rs"
-required-features = ["models"]
 
 # Runs as its own step in `integration.yml`, with a retry budget sized to fit it.
 [[test]]
@@ -500,8 +484,3 @@ path = "tests/retention_oom.rs"
 [[test]]
 name = "integration_aws_sdk"
 path = "tests/integration_aws_sdk.rs"
-
-# Built with the `models` feature set by `integration_models.yml`.
-[[test]]
-name = "integration_models"
-path = "tests/integration_models.rs"

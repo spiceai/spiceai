@@ -305,13 +305,11 @@ async fn test_distributed_pinned_iceberg_dataset_scan() -> Result<(), anyhow::Er
             configure_test_datafusion();
 
             let warehouse = tempfile::tempdir()?;
-            let table_root = crate::iceberg::metadata_file::write_table(
-                warehouse.path(),
-                &[&[1], &[2, 3], &[4]],
-            )
-            .await?;
-            let files = crate::iceberg::metadata_file::metadata_file_names(&table_root)?;
-            let dataset = crate::iceberg::metadata_file::pinned_dataset(
+            let table_root =
+                crate::iceberg_fixtures::write_table(warehouse.path(), &[&[1], &[2, 3], &[4]])
+                    .await?;
+            let files = crate::iceberg_fixtures::metadata_file_names(&table_root)?;
+            let dataset = crate::iceberg_fixtures::pinned_dataset(
                 &table_root,
                 "pinned",
                 "iceberg_metadata_path",
@@ -372,10 +370,9 @@ async fn test_distributed_pinned_glue_iceberg_dataset_scan() -> Result<(), anyho
             configure_test_datafusion();
 
             let location =
-                crate::iceberg::metadata_file::glue_metadata_location("tpch_sf1", "customer")
-                    .await?;
+                crate::iceberg_fixtures::glue_metadata_location("tpch_sf1", "customer").await?;
             let dataset =
-                crate::iceberg::metadata_file::pinned_glue_dataset(&location, "customer_pinned")?;
+                crate::iceberg_fixtures::pinned_glue_dataset(&location, "customer_pinned")?;
 
             let harness = ClusterHarness::builder()
                 .scheduler(

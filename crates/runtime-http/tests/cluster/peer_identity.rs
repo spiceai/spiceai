@@ -61,7 +61,7 @@ use crate::{configure_test_datafusion, init_tracing, utils::test_request_context
 
 use super::harness::ClusterHarness;
 
-const NAMES_CSV: &str = include_str!("../acceleration/data/names.csv");
+const NAMES_CSV: &str = include_str!("../../../runtime/tests/acceleration/data/names.csv");
 
 /// An address no harness certificate names: the harness issues every node a
 /// certificate naming `localhost` and `127.0.0.1` only.

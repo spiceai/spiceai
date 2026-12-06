@@ -249,9 +249,7 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
             // compared here, against a real runtime, on every status this test
             // drives the dataset through.
             assert_eq!(
-                serde_json::to_value(
-                    runtime_http::v1::datasets::dataset_infos_with_status(&rt).await
-                )?,
+                serde_json::to_value(runtime::dataset_info::dataset_infos_with_status(&rt).await)?,
                 datasets_json,
                 "GetDatasets must answer the /v1/datasets?status=true document (Ready)"
             );
@@ -287,9 +285,7 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
 
             let datasets_json: Value = response.json().await?;
             assert_eq!(
-                serde_json::to_value(
-                    runtime_http::v1::datasets::dataset_infos_with_status(&rt).await
-                )?,
+                serde_json::to_value(runtime::dataset_info::dataset_infos_with_status(&rt).await)?,
                 datasets_json,
                 "GetDatasets must answer the /v1/datasets?status=true document (Error)"
             );

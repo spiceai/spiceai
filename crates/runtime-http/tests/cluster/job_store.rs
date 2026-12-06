@@ -41,7 +41,7 @@ use crate::{
     utils::{runtime_ready_check, test_request_context},
 };
 
-const NAMES_CSV: &str = include_str!("../acceleration/data/names.csv");
+const NAMES_CSV: &str = include_str!("../../../runtime/tests/acceleration/data/names.csv");
 
 fn make_request(sql: impl Into<String>) -> SubmitQueryRequest {
     SubmitQueryRequest {

@@ -44,7 +44,6 @@ use std::{borrow::Borrow, sync::Arc};
 pub(crate) use runtime::http_server::layer_error_text;
 
 use runtime::{
-    component::dataset::Dataset,
     datafusion::{
         DataFusion,
         query::{
@@ -54,7 +53,6 @@ use runtime::{
         },
     },
     egress::{CollectError, EgressAccount, collect_reserved},
-    status::ComponentStatus,
 };
 
 use crate::server_timing::ServerTiming;
@@ -243,22 +241,6 @@ fn convert_entry_to_csv<T: Serialize>(entries: &[T]) -> Result<String, Box<dyn s
 }
 
 pub(crate) use redact::{redact_message_credentials, redact_source_credentials};
-
-fn dataset_status(df: &DataFusion, ds: &Dataset) -> ComponentStatus {
-    // First check the runtime status which tracks the actual component state
-    // (Initializing, Refreshing, Ready, Error, etc.)
-    let dataset_statuses = df.runtime_status().get_dataset_statuses();
-    if let Some(status) = dataset_statuses.get(&ds.name) {
-        return status.clone();
-    }
-
-    // Fallback: if not in runtime status, check if table exists
-    if df.table_exists(&ds.name) {
-        ComponentStatus::Ready
-    } else {
-        ComponentStatus::error()
-    }
-}
 
 // Runs a query and converts the results to an HTTP response.
 //

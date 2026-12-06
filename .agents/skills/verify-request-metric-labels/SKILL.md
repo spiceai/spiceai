@@ -6,7 +6,7 @@ description: Live-check that HTTP request metrics (http_requests, http_requests_
 # Verify request metric labels against a live runtime
 
 The in-process regression tests are `request_header_values_do_not_add_metric_series` and
-`unauthenticated_requests_carry_no_client_dimension` in `crates/runtime/tests/metrics.rs`.
+`unauthenticated_requests_carry_no_client_dimension` in `crates/runtime-http/tests/metrics.rs`.
 This skill checks the same properties end to end against a built `spiced`.
 
 ## Setup

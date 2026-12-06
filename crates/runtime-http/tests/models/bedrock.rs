@@ -345,7 +345,7 @@ pub(crate) mod embeddings {
 
     /// Test for handling various input types and edge cases
     #[tokio::test]
-    // thread 'models::bedrock::embeddings::test_bedrock_edge_cases' panicked at crates/runtime/tests/models/bedrock.rs:362:14:
+    // thread 'models::bedrock::embeddings::test_bedrock_edge_cases' panicked at crates/runtime-http/tests/models/bedrock.rs:362:14:
     // Bedrock edge case tests should pass: HTTP status server error (500 Internal Server Error) for url (http://127.0.0.1:50488/v1/embeddings)
     // note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
     // https://github.com/spiceai/spiceai/issues/6479

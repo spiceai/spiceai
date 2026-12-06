@@ -1032,7 +1032,7 @@ impl Default for ModelVerificationBuilder {
 /// #[tokio::test]
 /// async fn test_duckdb_connector() {
 ///     register_test_connectors().await;
-///     let rt = Runtime::builder().with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi)).build().await;
+///     let rt = Runtime::builder().build().await;
 ///     // Now duckdb connector is available
 /// }
 /// ```
@@ -1186,4 +1186,20 @@ pub fn require_process_per_test(why: &str) {
          `cargo nextest run -p runtime --test integration <test name>`: plain \
          `cargo test` runs every test in the binary on threads of one process"
     );
+}
+
+/// Whether any `.vortex` file exists under `dir` — the gate a Cayenne test uses to
+/// prove its rows reached a file rather than staying in the metastore's inline tier.
+pub(crate) fn has_vortex_file(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            has_vortex_file(&path)
+        } else {
+            path.extension().is_some_and(|ext| ext == "vortex")
+        }
+    })
 }

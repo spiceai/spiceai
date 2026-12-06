@@ -38,7 +38,7 @@ use crate::{
     utils::{runtime_ready_check, test_request_context},
 };
 
-const NAMES_CSV: &str = include_str!("../acceleration/data/names.csv");
+const NAMES_CSV: &str = include_str!("../../../runtime/tests/acceleration/data/names.csv");
 
 /// A local cluster without certificates or executor API keys must register its
 /// executors and fetch shuffle results through their Flight servers.

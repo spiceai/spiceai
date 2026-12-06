@@ -7,6 +7,8 @@ name = "runtime-http"
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
+# The test binaries are listed below; a top-level file under `tests/` is a module of one of them.
+autotests = false
 
 [dependencies]
 runtime = { path = "../runtime" }
@@ -117,6 +119,89 @@ runtime = { path = "../runtime", features = ["test-support"] }
 insta = { workspace = true, features = ["json", "redactions"] }
 tempfile.workspace = true
 twox-hash.workspace = true
+# The integration tests below include `runtime`'s shared test helpers (`tests/utils`,
+# `tests/docker`, `tests/kafka`) by path, so they need the crates those helpers use.
+anyhow.workspace = true
+arrow-ipc.workspace = true
+arrow-schema = { workspace = true, features = ["serde"] }
+aws-config.workspace = true
+aws-credential-types = { workspace = true, features = [
+    "hardcoded-credentials",
+] }
+aws-sdk-credential-bridge = { path = "../aws-sdk-credential-bridge" }
+aws-sdk-glue.workspace = true
+ballista-core.workspace = true
+ballista-executor = { workspace = true }
+ballista-scheduler = { workspace = true }
+base64.workspace = true
+bollard = "0.18.1"
+cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
+connector-abfs = { path = "../data-connectors/connector-abfs" }
+connector-adbc = { path = "../data-connectors/connector-adbc" }
+connector-clickhouse = { path = "../data-connectors/connector-clickhouse" }
+connector-cosmosdb = { path = "../data-connectors/connector-cosmosdb" }
+connector-delta-lake = { path = "../data-connectors/connector-delta-lake" }
+connector-dremio = { path = "../data-connectors/connector-dremio" }
+connector-duckdb = { path = "../data-connectors/connector-duckdb" }
+connector-ducklake = { path = "../data-connectors/connector-ducklake" }
+connector-dynamodb = { path = "../data-connectors/connector-dynamodb" }
+connector-flightsql = { path = "../data-connectors/connector-flightsql" }
+connector-ftp = { path = "../data-connectors/connector-ftp" }
+connector-gcs = { path = "../data-connectors/connector-gcs" }
+connector-git = { path = "../data-connectors/connector-git" }
+connector-github = { path = "../data-connectors/connector-github" }
+connector-graphql = { path = "../data-connectors/connector-graphql" }
+connector-imap = { path = "../data-connectors/connector-imap" }
+connector-kafka = { path = "../data-connectors/connector-kafka" }
+connector-mongodb = { path = "../data-connectors/connector-mongodb" }
+connector-mssql = { path = "../data-connectors/connector-mssql" }
+connector-mysql = { path = "../data-connectors/connector-mysql" }
+connector-oracle = { path = "../data-connectors/connector-oracle" }
+connector-postgres = { path = "../data-connectors/connector-postgres" }
+connector-scylladb = { path = "../data-connectors/connector-scylladb" }
+connector-sftp = { path = "../data-connectors/connector-sftp" }
+connector-sharepoint = { path = "../data-connectors/connector-sharepoint" }
+connector-smb = { path = "../data-connectors/connector-smb" }
+connector-snowflake = { path = "../data-connectors/connector-snowflake" }
+connector-spark = { path = "../data-connectors/connector-spark" }
+cpu-budget = { path = "../cpu-budget" }
+data-connector-api = { path = "../data-connector-api" }
+datafusion-substrait = { workspace = true }
+datafusion-table-providers = { workspace = true }
+duckdb-oracle = { path = "../duckdb-oracle" }
+elasticsearch = { path = "../elasticsearch" }
+governor.workspace = true
+hyper = "1.7.0"
+hyper-util = { version = "0.1.20", features = ["service"] }
+jsonpath-rust = "0.7.3"
+opentelemetry-prometheus.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["rt-tokio-current-thread"] }
+pem.workspace = true
+podswatcher = { path = "../podswatcher" }
+postcard.workspace = true
+prometheus.workspace = true
+prost.workspace = true
+rand.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+rdkafka = { workspace = true, features = ["ssl-vendored"] }
+repl = { path = "../repl" }
+rstest = "0.26.1"
+runtime-parameters = { path = "../runtime-parameters" }
+runtime-proto = { path = "../runtime-proto" }
+runtime-table-partition = { path = "../runtime-table-partition" }
+runtime-udfs-api = { path = "../runtime-udfs-api" }
+rusqlite = { workspace = true }
+s3_vectors = { path = "../s3_vectors" }
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = { workspace = true }
+spiceai.workspace = true
+test-framework = { path = "../test-framework" }
+token_provider = { path = "../token_provider" }
+tokio = { workspace = true, features = ["time", "test-util"] }
+tokio-postgres = { workspace = true }
+tracing-opentelemetry.workspace = true
+url.workspace = true
+yaml = { path = "../yaml" }
 
 # The HTTP code keeps the `runtime` feature gates it had inside `runtime`; each one
 # turns on the `runtime` feature of the same name.
@@ -126,6 +211,40 @@ dev = ["runtime/dev", "openapi", "mcp"]
 mcp = ["runtime/mcp", "dep:rmcp"]
 models = ["runtime/models", "mcp"]
 openapi = ["runtime/openapi", "dep:utoipa", "dep:utoipa-swagger-ui", "mcp"]
+# Gate integration tests only: each turns on the `runtime` feature of the same name,
+# which the gated tests exercise. Not forwarded by `spiced`; nothing in `src/` reads them.
+adbc = ["runtime/adbc"]
+bedrock = ["runtime/bedrock"]
+elasticsearch = ["runtime/elasticsearch"]
+extended_tests = ["runtime/extended_tests"]
+flightsql = ["runtime/flightsql"]
+iceberg-write = ["runtime/iceberg-write"]
+kafka = ["runtime/kafka"]
+postgres = ["runtime/postgres"]
+s3_vectors = ["runtime/s3_vectors"]
+spicebench = ["runtime/spicebench"]
+
+# Each `[[test]]` that serves the HTTP API. `runtime`'s own integration tests stay in `runtime`.
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+# Runs in `make nextest`, which must not load `integration`: on macOS that binary is
+# too large for dyld to map the shared cache beside it.
+[[test]]
+name = "metrics"
+path = "tests/metrics.rs"
+
+# Runs in `make nextest`, which must not load `integration` (see `metrics`).
+[[test]]
+name = "chat_tool_use"
+path = "tests/chat_tool_use.rs"
+required-features = ["models"]
+
+# Built with the `models` feature set by `integration_models.yml`.
+[[test]]
+name = "integration_models"
+path = "tests/integration_models.rs"
 
 [lints]
 workspace = true

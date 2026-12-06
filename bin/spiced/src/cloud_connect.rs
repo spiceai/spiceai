@@ -1751,7 +1751,7 @@ impl RuntimeHandle for SpicedRuntimeHandle {
     /// serves: the same rows the local HTTP endpoint answers, so `spice cloud
     /// datasets` shows a self-hosted instance the way it shows a managed one.
     async fn datasets_json(&self) -> Result<serde_json::Value, CommandError> {
-        let infos = runtime_http::v1::datasets::dataset_infos_with_status(&self.runtime).await;
+        let infos = runtime::dataset_info::dataset_infos_with_status(&self.runtime).await;
         serde_json::to_value(infos).map_err(|source| {
             CommandError::internal(format!("Failed to encode the dataset list: {source}"))
         })

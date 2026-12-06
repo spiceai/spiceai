@@ -55,7 +55,7 @@ If any model verification fails, the test will fail immediately with a descripti
 From the repository root:
 
 ```bash
-cargo test -p runtime --test integration_models ai_udf --features models
+cargo test -p runtime-http --test integration_models ai_udf --features models
 ```
 
 Or from the `crates/runtime` directory:
@@ -70,25 +70,25 @@ cargo test --test integration_models ai_udf --features models
 **Basic AI UDF test** (OpenAI + Anthropic):
 
 ```bash
-cargo test -p runtime --test integration_models test_ai_udf_basic --features models
+cargo test -p runtime-http --test integration_models test_ai_udf_basic --features models
 ```
 
 **AI UDF with dataset** (OpenAI + xAI + Anthropic):
 
 ```bash
-cargo test -p runtime --test integration_models test_ai_udf_with_dataset --features models
+cargo test -p runtime-http --test integration_models test_ai_udf_with_dataset --features models
 ```
 
 **LEFT truncation test** (OpenAI + xAI + Anthropic):
 
 ```bash
-cargo test -p runtime --test integration_models test_ai_udf_left_truncate --features models
+cargo test -p runtime-http --test integration_models test_ai_udf_left_truncate --features models
 ```
 
 **Local model test** (Llama 3):
 
 ```bash
-cargo test -p runtime --test integration_models test_ai_udf_with_local_model --features models
+cargo test -p runtime-http --test integration_models test_ai_udf_with_local_model --features models
 ```
 
 > **Note**: The local model test downloads the model on first run and may take several minutes.
@@ -169,10 +169,10 @@ export SPICE_XAI_API_KEY="xai-..."
 export SPICE_HUGGINGFACE_API_KEY="hf_..."
 
 # Run all AI UDF tests (from repo root)
-cargo test -p runtime --test integration_models ai_udf --features models
+cargo test -p runtime-http --test integration_models ai_udf --features models
 
 # Or run just the basic test
-cargo test -p runtime --test integration_models test_ai_udf_basic --features models
+cargo test -p runtime-http --test integration_models test_ai_udf_basic --features models
 ```
 
 ## Additional Options
@@ -180,11 +180,11 @@ cargo test -p runtime --test integration_models test_ai_udf_basic --features mod
 ### Run with output logs
 
 ```bash
-cargo test -p runtime --test integration_models ai_udf --features models -- --nocapture
+cargo test -p runtime-http --test integration_models ai_udf --features models -- --nocapture
 ```
 
 ### Run with specific log level
 
 ```bash
-RUST_LOG=info cargo test -p runtime --test integration_models ai_udf --features models
+RUST_LOG=info cargo test -p runtime-http --test integration_models ai_udf --features models
 ```

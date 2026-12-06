@@ -20,25 +20,33 @@ limitations under the License.
     reason = "set-up and helpers outside `#[test]` functions fail fast with `expect`"
 )]
 
+#[cfg(any(feature = "models", feature = "kafka"))]
 use runtime::datafusion::builder::DEFAULT_DATAFUSION_CONFIG;
+#[cfg(any(feature = "models", feature = "kafka"))]
 use tracing::subscriber::DefaultGuard;
+#[cfg(any(feature = "models", feature = "kafka"))]
 use tracing_subscriber::EnvFilter;
 
+#[path = "../../runtime/tests/docker/mod.rs"]
 mod docker;
 #[cfg(feature = "kafka")]
+#[path = "../../runtime/tests/kafka/mod.rs"]
 mod kafka;
 #[cfg(feature = "models")]
 mod models;
 #[cfg(feature = "models")]
 mod search;
+#[path = "../../runtime/tests/utils/mod.rs"]
 mod utils;
 #[cfg(feature = "models")]
 mod workers;
 
+#[cfg(any(feature = "models", feature = "kafka"))]
 pub(crate) const DEFAULT_TRACING_MODELS: Option<&str> = Some(
     "integration_models=debug,runtime=TRACE,search=TRACE,llms=TRACE,task_history=WARN,runtime::embeddings=INFO,INFO",
 );
 
+#[cfg(any(feature = "models", feature = "kafka"))]
 /// The CPU entitlement every test in this binary is pinned to.
 ///
 /// Sizing derived from the CPU budget — `target_partitions` above all, but also
@@ -46,6 +54,7 @@ pub(crate) const DEFAULT_TRACING_MODELS: Option<&str> = Some(
 /// make explain-plan snapshots machine-dependent.
 const TEST_CPU_CORES: usize = 3;
 
+#[cfg(any(feature = "models", feature = "kafka"))]
 /// Modifies the `DataFusion` configuration to make test results reproducible across all machines.
 ///
 /// 1) Pins the CPU budget, and with it `target_partitions`, to [`TEST_CPU_CORES`].
@@ -63,6 +72,7 @@ fn configure_test_datafusion() {
     }
 }
 
+#[cfg(any(feature = "models", feature = "kafka"))]
 /// Pin the process-wide CPU budget to [`TEST_CPU_CORES`].
 ///
 /// Every session sizes `target_partitions` from the CPU budget, so pinning the
@@ -79,6 +89,7 @@ fn pin_test_cpu_budget() {
     }
 }
 
+#[cfg(any(feature = "models", feature = "kafka"))]
 fn init_tracing(default_level: Option<&str>) -> DefaultGuard {
     let filter = match (default_level, std::env::var("SPICED_LOG").ok()) {
         (_, Some(log)) => EnvFilter::new(log),

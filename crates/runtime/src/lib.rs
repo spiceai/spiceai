@@ -105,6 +105,7 @@ pub mod config;
 pub mod dataaccelerator;
 pub mod dataconnector;
 pub mod datafusion;
+pub mod dataset_info;
 pub mod datasets_health_monitor;
 pub(crate) mod drasi;
 pub use runtime_acceleration::dataupdate;

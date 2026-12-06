@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use super::fixtures::glue_s3_params;
 use crate::{
     acceleration::get_params,
     configure_test_datafusion, init_tracing,
-    utils::{aws_session_token_param, runtime_ready_check, test_request_context},
+    utils::{runtime_ready_check, test_request_context},
 };
 use anyhow::Context;
 use app::AppBuilder;
@@ -30,7 +31,6 @@ use spicepod::{
     component::dataset::Dataset,
     param::Params as DatasetParams,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 mod audit_log;
@@ -198,28 +198,4 @@ pub(crate) fn make_iceberg_dataset(
     let mut dataset = Dataset::new(from, name);
     dataset.params = Some(DatasetParams::from_string_map(glue_s3_params()));
     Ok(dataset)
-}
-
-/// The S3 parameters that read the shared Glue fixture's data, from the
-/// `AWS_ICEBERG_*` environment.
-pub(crate) fn glue_s3_params() -> HashMap<String, String> {
-    let mut params = HashMap::from([
-        (
-            "iceberg_s3_region".to_string(),
-            "${ env:AWS_ICEBERG_REGION }".to_string(),
-        ),
-        (
-            "iceberg_s3_access_key_id".to_string(),
-            "${ env:AWS_ICEBERG_ACCESS_KEY_ID }".to_string(),
-        ),
-        (
-            "iceberg_s3_secret_access_key".to_string(),
-            "${ env:AWS_ICEBERG_SECRET_ACCESS_KEY }".to_string(),
-        ),
-    ]);
-    params.extend(aws_session_token_param(
-        "iceberg_s3_session_token",
-        "AWS_ICEBERG_SESSION_TOKEN",
-    ));
-    params
 }
