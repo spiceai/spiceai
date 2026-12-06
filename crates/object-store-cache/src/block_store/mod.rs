@@ -394,6 +394,9 @@ pub struct StoreCounters {
     /// Slabs dropped at open because one of their files did not verify or
     /// could not be read.
     pub quarantined_slabs: u64,
+    /// Slabs loaded at open by scanning their data, having no index: the slab
+    /// being written when the process last stopped without closing the store.
+    pub rescanned_slabs: u64,
 }
 
 /// A place to keep immutable blocks on local disk.

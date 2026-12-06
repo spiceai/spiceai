@@ -534,6 +534,25 @@ fn disk_cache_opened_message(
     }
 }
 
+/// The DEBUG line saying how the disk cache in `dir` rebuilt its index: from
+/// the slab indexes alone, which a clean shutdown leaves, or by also scanning
+/// the slabs that have none, as after a crash.
+fn disk_cache_reopen_message(
+    dir: &std::path::Path,
+    stats: &object_store_cache::NodeCacheStats,
+) -> String {
+    let dir = dir.display();
+    let entries = stats.entries;
+    match stats.rescanned_slabs {
+        0 => format!(
+            "The Cayenne disk cache at '{dir}' opened from its slab indexes alone, with {entries} blocks"
+        ),
+        rescanned => format!(
+            "The Cayenne disk cache at '{dir}' rescanned {rescanned} slabs that had no index, as after a stop that did not close it, and opened with {entries} blocks"
+        ),
+    }
+}
+
 /// The line for a disk cache in `dir` that is off because of its volume.
 fn disk_cache_volume_refused_message(
     location: &str,
@@ -719,12 +738,14 @@ async fn open_disk_cache(
             return;
         }
     };
+    let stats = cache.stats();
+    tracing::debug!(target: "runtime::builder", "{}", disk_cache_reopen_message(&dir, &stats));
     // The space the cache measured when it set its capacity, so the line's
     // figures agree.
     let space = cache.volume_space();
     let reserve =
         space.map(|space| object_store_cache::volume_floor_bytes(space.total, in_container));
-    let capacity = cache.stats().capacity_bytes;
+    let capacity = stats.capacity_bytes;
     if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone(), location.clone()) {
         let message = disk_cache_opened_message(
             &location,

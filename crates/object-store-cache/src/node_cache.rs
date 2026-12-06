@@ -376,6 +376,9 @@ pub struct NodeCacheStats {
     /// Slabs dropped when the cache was opened because one of their files did
     /// not verify or could not be read; their blocks are read from the store.
     pub quarantined_slabs: u64,
+    /// Slabs scanned when the cache was opened because they had no index, as
+    /// the slab being written has after a stop that did not close the cache.
+    pub rescanned_slabs: u64,
     /// Bytes on disk the cache's files take, headers, padding and removed
     /// entries not yet reclaimed included.
     pub used_bytes: u64,
@@ -1449,6 +1452,7 @@ impl NodeCache {
             dropped_fills: load(&c.dropped_fills),
             shared_wait_timeouts: load(&c.shared_wait_timeouts),
             quarantined_slabs: store_counters.quarantined_slabs,
+            rescanned_slabs: store_counters.rescanned_slabs,
             used_bytes: store.disk_bytes(),
             capacity_bytes: marks.high,
             low_watermark_bytes: marks.low,

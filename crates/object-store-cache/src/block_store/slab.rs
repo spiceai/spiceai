@@ -309,6 +309,8 @@ pub struct SlabStore {
     /// Slabs dropped at open because a file of theirs did not verify or could
     /// not be read.
     quarantined: u64,
+    /// Slabs loaded at open by scanning their `.dat`, having no `.idx`.
+    rescanned: u64,
     /// Entries [`BlockStore::remove_objects`] looked at.
     #[cfg(test)]
     removal_visits: AtomicU64,
@@ -693,10 +695,10 @@ fn quarantine_slab(root: &Path, id: u32) {
 }
 
 /// One slab's entries, tombstoned ones dropped, the metadata of their
-/// objects, and the length of its `.dat`. An `.idx` or `.del` that does not
-/// verify, or a file that cannot be read, is an error: the caller
-/// quarantines the slab.
-fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
+/// objects, and the length of its `.dat`, and whether it was scanned for want
+/// of an `.idx`. An `.idx` or `.del` that does not verify, or a file that
+/// cannot be read, is an error: the caller quarantines the slab.
+fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool)> {
     let idx = idx_path(root, id);
     let dat = dat_path(root, id);
     let from_idx = match std::fs::read(&idx) {
@@ -716,6 +718,7 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
             });
         }
     };
+    let scanned = from_idx.is_none();
     let ((mut entries, metas), len) = if let Some(listed) = from_idx {
         let len = std::fs::metadata(&dat)
             .context(IoSnafu {
@@ -751,19 +754,24 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
     if !dead.is_empty() {
         entries.retain(|entry| !dead.contains(&entry.offset));
     }
-    Ok((id, entries, metas, len))
+    Ok(((id, entries, metas, len), scanned))
 }
 
-/// The slabs of `ids` that load; the others are quarantined.
-fn load_slabs(root: &Path, ids: &[u32]) -> Vec<Loaded> {
+/// The slabs of `ids` that load, and how many of them were scanned; the
+/// others are quarantined.
+fn load_slabs(root: &Path, ids: &[u32]) -> (Vec<Loaded>, u64) {
     let mut out = Vec::with_capacity(ids.len());
+    let mut scanned = 0;
     for &id in ids {
         match load_slab(root, id) {
-            Ok(loaded) => out.push(loaded),
+            Ok((loaded, was_scanned)) => {
+                scanned += u64::from(was_scanned);
+                out.push(loaded);
+            }
             Err(_) => quarantine_slab(root, id),
         }
     }
-    out
+    (out, scanned)
 }
 
 impl SlabStore {
@@ -834,13 +842,16 @@ impl SlabStore {
             tasks.push(tokio::task::spawn_blocking(move || load_slabs(&r, &group)));
         }
         let mut loaded = Vec::with_capacity(ids.len());
+        let mut rescanned = 0;
         for t in tasks {
-            loaded.extend(t.await.context(JoinSnafu)?);
+            let (slabs, scanned) = t.await.context(JoinSnafu)?;
+            loaded.extend(slabs);
+            rescanned += scanned;
         }
         // Building the maps of a full cache of small entries takes seconds of
         // CPU, so it runs on a blocking thread like the loads.
         tokio::task::spawn_blocking(move || {
-            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded))
+            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded, rescanned))
         })
         .await
         .context(JoinSnafu)
@@ -848,7 +859,13 @@ impl SlabStore {
 
     /// The store [`Self::open`] builds from the slabs `loaded` of the slab
     /// numbers `ids`: the entry index, the object table and the slab table.
-    fn assemble(root: PathBuf, slab_bytes: u64, ids: &[u32], mut loaded: Vec<Loaded>) -> Self {
+    fn assemble(
+        root: PathBuf,
+        slab_bytes: u64,
+        ids: &[u32],
+        mut loaded: Vec<Loaded>,
+        rescanned: u64,
+    ) -> Self {
         loaded.sort_unstable_by_key(|(id, _, _, _)| *id);
         let mut quarantined = (ids.len() - loaded.len()) as u64;
         // Past every slab found, quarantined ones included: a slab whose
@@ -975,6 +992,7 @@ impl SlabStore {
             corrupt: AtomicU64::new(0),
             corrupt_bytes: AtomicU64::new(0),
             quarantined,
+            rescanned,
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
         }
@@ -2077,6 +2095,7 @@ impl BlockStore for SlabStore {
             corrupt_reads: self.corrupt.load(Ordering::Relaxed),
             corrupt_bytes: self.corrupt_bytes.load(Ordering::Relaxed),
             quarantined_slabs: self.quarantined,
+            rescanned_slabs: self.rescanned,
         }
     }
 
