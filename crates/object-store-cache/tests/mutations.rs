@@ -506,7 +506,6 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
             ObjectKey {
                 store: NS.into(),
                 path: path.into(),
-                object_size: size,
                 block_size: size,
             },
             0,

@@ -625,13 +625,6 @@ async fn open_cache(dir: &std::path::Path, budget: u64) -> Result<Arc<NodeCache>
     }
 }
 
-/// Object sizes a reader knows from the references, so a read needs no HEAD.
-fn remember_sizes(cache: &NodeCache, objs: &[(Path, u64)]) {
-    for (p, size) in objs {
-        cache.note_size(STORE_ID, p, *size);
-    }
-}
-
 /// One fill pass over every object of a non-paged cell.
 async fn fill_pass(
     c: &Cell,
@@ -662,7 +655,6 @@ async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) ->
     let raw = bucket_store(dir)?;
     let cache = open_cache(&cache_dir, budget_of(c)).await?;
     let objs = objects(c);
-    remember_sizes(&cache, &objs);
     let store = cache.wrap(STORE_ID, raw, cacheable(&cache, c.name));
     let t = Instant::now();
     let mut out = Outcome::default();
@@ -718,7 +710,6 @@ async fn run(
 ) -> Result<()> {
     let raw = bucket_store(dir)?;
     let profile = Profile::by_name("s3").context("profile s3")?;
-    let objs = objects(c);
     let mut out_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -750,7 +741,6 @@ async fn run(
                     let t = Instant::now();
                     let cache = open_cache(&dirc, budget_of(c)).await?;
                     let secs = t.elapsed().as_secs_f64();
-                    remember_sizes(&cache, &objs);
                     (
                         cache.wrap(STORE_ID, Arc::clone(&modeled), cacheable(&cache, c.name)),
                         Some(secs),

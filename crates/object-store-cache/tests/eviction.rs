@@ -352,19 +352,19 @@ async fn restart_keeps_entries() {
         u16::from_le_bytes([b[4], b[5]])
     };
     // Round 0: the slab active when the cache was dropped has no index and is
-    // rescanned (and its index written). Round 1: that index (version 4)
+    // rescanned (and its index written). Round 1: that index (version 5)
     // alone.
     for round in 0..2 {
         if round == 0 {
             assert!(!idx.exists(), "no index before the first restart");
         } else {
-            assert_eq!(idx_version(&idx), 4);
+            assert_eq!(idx_version(&idx), 5);
         }
         let (gets, heads) = (store.gets(), store.heads.load(Ordering::SeqCst));
         let cache = open(tmp.path(), 1 << 30, MIB, roomy()).await;
         let cached = wrap(&cache, "s3://bucket/", &store);
         assert_eq!(cache.stats().entries, 5, "round {round}");
-        assert_eq!(idx_version(&idx), 4, "round {round}");
+        assert_eq!(idx_version(&idx), 5, "round {round}");
         let whole = cached.get(&a).await.expect("get");
         assert_eq!(whole.meta.size, 3 * MIB, "round {round}");
         assert_same(
@@ -1523,7 +1523,6 @@ async fn entry_embedded_in_a_payload_is_never_served() {
             ObjectKey {
                 store: "s3://bucket/".into(),
                 path: b.as_ref().into(),
-                object_size: b_len,
                 block_size: MIB,
             },
             0,

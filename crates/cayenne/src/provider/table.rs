@@ -10922,10 +10922,6 @@ impl CayenneTableProvider {
         let evicted = cache
             .evict_unreferenced(namespace, storage.prefix(), |path| keep.contains(path))
             .await;
-
-        for file in files.data.iter().chain(&files.deletions) {
-            cache.note_size(namespace, &location(&file.key), file.size);
-        }
         tracing::debug!(
             table = table_name,
             evicted_bytes = evicted,

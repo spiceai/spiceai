@@ -22,6 +22,7 @@ limitations under the License.
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -52,7 +53,6 @@ fn key(i: u64) -> BlockKey {
         ObjectKey {
             store: "s3://bucket".into(),
             path: format!("data/file-{}.vortex", i / 16).into(),
-            object_size: 16 * MIB as u64,
             block_size: MIB as u64,
         },
         i % 16,
@@ -667,7 +667,6 @@ fn object_block(path: &str, index: u64) -> BlockKey {
         ObjectKey {
             store: "s3://bucket".into(),
             path: path.into(),
-            object_size: 16 * MIB as u64,
             block_size: MIB as u64,
         },
         index,
@@ -714,7 +713,6 @@ async fn tombstone_racing_reclaim_leaves_no_sidecar() {
             let x = object_store_cache::testing::ObjectKey {
                 store: Arc::from("s3://bucket"),
                 path: Arc::from("x"),
-                object_size: 16 * MIB as u64,
                 block_size: MIB as u64,
             };
             store.remove_objects(&[x]).await
@@ -1363,8 +1361,7 @@ async fn failed_superseded_copy_tombstone_never_brings_the_copy_back() {
 fn e_tag(e_tag: &str) -> StoredMeta {
     StoredMeta {
         e_tag: Some(e_tag.to_string()),
-        last_modified: None,
-        version: None,
+        ..StoredMeta::NONE
     }
 }
 
@@ -1441,9 +1438,8 @@ async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
             &key(1),
             block(1, 1000),
             &StoredMeta {
-                e_tag: None,
-                last_modified: None,
                 version: Some("2".to_string()),
+                ..StoredMeta::NONE
             },
         )
         .await
@@ -1461,21 +1457,36 @@ async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
 /// version or the other, but it must never list blocks from both as one object.
 #[tokio::test]
 async fn refused_entry_without_its_tombstone_cannot_mix_versions_after_reopen() {
-    refused_entry_crash_lists_one_version(8 * MIB as u64).await;
+    refused_entry_crash_lists_one_version(8 * MIB as u64, &e_tag("A"), &e_tag("B")).await;
 }
 
 /// As above, with each entry in its own slab: the refused entry and the
 /// listed one are in different slabs, both rescanned at the reopen.
 #[tokio::test]
 async fn refused_entry_in_another_slab_cannot_mix_versions_after_reopen() {
-    refused_entry_crash_lists_one_version(entry_len(1000)).await;
+    refused_entry_crash_lists_one_version(entry_len(1000), &e_tag("A"), &e_tag("B")).await;
 }
 
-/// Block 1 of version B is written, then block 0 of version A is put and
-/// listed, then B's entry is refused and the process stops before B's
+/// The same for two versions that differ only in size: the size is part of
+/// the version, so an object lists blocks of one size, in one slab and in
+/// two.
+#[tokio::test]
+async fn different_size_versions_on_disk_list_one() {
+    let sized = |size: u64| StoredMeta {
+        size: Some(size),
+        ..StoredMeta::NONE
+    };
+    for slab_bytes in [8 * MIB as u64, entry_len(1000)] {
+        refused_entry_crash_lists_one_version(slab_bytes, &sized(16 * MIB as u64), &sized(17))
+            .await;
+    }
+}
+
+/// Block 1 of version `b` is written, then block 0 of version `a` is put and
+/// listed, then `b`'s entry is refused and the process stops before its
 /// tombstone is written. Reopens `slab_bytes` slabs and checks that the
 /// object lists blocks of one version, each with its own bytes.
-async fn refused_entry_crash_lists_one_version(slab_bytes: u64) {
+async fn refused_entry_crash_lists_one_version(slab_bytes: u64, a: &StoredMeta, b: &StoredMeta) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = SlabStore::open(tmp.path(), slab_bytes)
         .await
@@ -1487,13 +1498,15 @@ async fn refused_entry_crash_lists_one_version(slab_bytes: u64) {
         let written_reached = Arc::clone(&written_reached);
         let release_written = Arc::clone(&release_written);
         let refused_reached = Arc::clone(&refused_reached);
+        let b = b.clone();
         move |event| {
             let written_reached = Arc::clone(&written_reached);
             let release_written = Arc::clone(&release_written);
             let refused_reached = Arc::clone(&refused_reached);
+            let b = b.clone();
             async move {
                 match event {
-                    SlabPutEvent::Written(meta) if meta.e_tag.as_deref() == Some("B") => {
+                    SlabPutEvent::Written(meta) if meta == b => {
                         written_reached.notify_one();
                         release_written.notified().await;
                     }
@@ -1509,15 +1522,18 @@ async fn refused_entry_crash_lists_one_version(slab_bytes: u64) {
     }))));
     let writing_b = tokio::spawn({
         let store = Arc::clone(&store);
-        async move { store.put(&key(1), block(1, 1000), &e_tag("B")).await }
+        let b = b.clone();
+        async move { store.put(&key(1), block(1, 1000), &b).await }
     });
     written_reached.notified().await;
-    store
-        .put(&key(0), block(0, 1000), &e_tag("A"))
-        .await
-        .expect("put A");
+    store.put(&key(0), block(0, 1000), a).await.expect("put A");
     release_written.notify_one();
-    refused_reached.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        refused_reached.notified(),
+    )
+    .await
+    .expect("B's entry was refused");
     assert!(
         slab_files(tmp.path(), "del").is_empty(),
         "the refused entry has not reached its tombstone"
@@ -1632,4 +1648,113 @@ async fn reclaim_counts_bytes_freed_before_the_files_go() {
         own <= on_disk,
         "use counted {own} bytes while the slab files held {on_disk}: the reclaimed slab is counted twice"
     );
+}
+
+/// The parts `reads` find among the blocks of an object of `size` bytes.
+async fn found(
+    store: &dyn BlockStore,
+    size: u64,
+    reads: &[(BlockKey, std::ops::Range<u64>)],
+) -> Vec<Option<Bytes>> {
+    store
+        .get_parts(size, reads, &AtomicUsize::new(0))
+        .await
+        .found
+}
+
+/// Blocks of an object whose metadata holds no size (an upload's, before it
+/// completes) are never served, nor are blocks asked for as an object of
+/// another size. Once the object's size is noted they are, each at the
+/// length that size gives it.
+#[tokio::test]
+async fn blocks_are_served_only_for_the_size_their_object_holds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let size = 2 * MIB as u64 + 10;
+    let blocks = [block(0, MIB), block(1, MIB), block(2, 10)];
+    for (i, bytes) in blocks.iter().enumerate() {
+        store
+            .put(&key(i as u64), bytes.clone(), &StoredMeta::NONE)
+            .await
+            .expect("put");
+    }
+    let reads: Vec<_> = blocks
+        .iter()
+        .zip(0..)
+        .map(|(bytes, i)| (key(i), 0..bytes.len() as u64))
+        .collect();
+    assert_eq!(
+        found(&*store, size, &reads).await,
+        vec![None, None, None],
+        "served with no size known"
+    );
+    store.note_meta(
+        key(0).object(),
+        &StoredMeta {
+            size: Some(size),
+            ..StoredMeta::NONE
+        },
+    );
+    let got = found(&*store, size, &reads).await;
+    for (i, bytes) in blocks.iter().enumerate() {
+        assert!(same(got[i].as_ref(), bytes), "block {i} once sized");
+    }
+    assert_eq!(
+        found(&*store, size + 1, &reads).await,
+        vec![None, None, None],
+        "served as an object of another size"
+    );
+    assert_eq!(store.counters().corrupt_reads, 0);
+}
+
+/// A slab whose entries of an object were all removed still names the
+/// object in its index; that names neither the object's size nor its version
+/// at the next open. Blocks written after the removal without a size stay
+/// unservable.
+#[tokio::test]
+async fn removed_entries_lend_no_metadata_at_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Two entries per slab.
+    let slab_bytes = 2 * entry_len(1000);
+    let store = SlabStore::open(tmp.path(), slab_bytes).await.expect("open");
+    let (p, q, r) = (key(0), key(16), key(32));
+    let old = StoredMeta {
+        e_tag: Some("A".to_string()),
+        size: Some(1000),
+        ..StoredMeta::NONE
+    };
+    store.put(&p, block(0, 1000), &old).await.expect("put p");
+    // Another object keeps the first slab live once p's entry is removed.
+    store.put(&r, block(3, 1000), &old).await.expect("put r");
+    // Seals the first slab: its index names p with size and e-tag.
+    store.put(&q, block(1, 1000), &old).await.expect("put q");
+    assert_eq!(
+        slab_files(tmp.path(), "idx").len(),
+        1,
+        "the first slab is indexed"
+    );
+    store
+        .remove_objects(std::slice::from_ref(p.object()))
+        .await
+        .expect("remove p");
+    store
+        .put(&p, block(2, 1000), &StoredMeta::NONE)
+        .await
+        .expect("put p without a size");
+    store.close().await.expect("close");
+    drop(store);
+
+    let reopened = SlabStore::open(tmp.path(), slab_bytes)
+        .await
+        .expect("reopen");
+    assert!(reopened.contains(&p), "the block written after the removal");
+    let info = reopened
+        .object_info(&p.object().store, &p.object().path, p.object().block_size)
+        .expect("p holds a block");
+    assert_eq!(
+        *info.meta,
+        StoredMeta::NONE,
+        "p's metadata after the reopen"
+    );
+    assert_eq!(found(&*reopened, 1000, &[(p, 0..1000)]).await, vec![None]);
 }

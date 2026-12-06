@@ -18,8 +18,11 @@ limitations under the License.
 //! store it wraps.
 //!
 //! A read of a cacheable object is served in fixed-size blocks keyed by the
-//! store's namespace, the path, the object size, the block size and the
-//! block index:
+//! store's namespace, the path, the block size and the block index. The
+//! object's size is part of its metadata, which every entry carries; blocks
+//! of an object whose size the block store does not hold are never served.
+//! A read of an object with no blocks of known size learns the size from the
+//! first GET it sends anyway (see [`crate::store`]):
 //!
 //! 1. **Every block is claimed** in the in-flight map first, under the
 //!    object's eviction generation. A block another read of the same
@@ -134,7 +137,7 @@ use crate::block_store::{
 };
 use crate::error::{InvalidConfigSnafu, IoSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
-use crate::store::{Cacheable, CachedObjectStore, Sizes};
+use crate::store::{Cacheable, CachedObjectStore};
 use crate::util::{not_found_ok, sync_dir, to_usize};
 use crate::volume::{Reserve, Space, Statvfs, VolumeSpace, Watermarks, watermarks};
 
@@ -542,6 +545,10 @@ struct Gate {
     changes: u64,
     /// Of `tickets`, those of upload admissions still writing blocks.
     admitting: u64,
+    /// Metadata a read learned (a HEAD's) while none of the object's entries
+    /// had landed, with the generation it is of: merged into the object's
+    /// record by the first entry write of that generation that lands.
+    noted: Option<(u64, StoredMeta)>,
 }
 
 /// Namespace → path → gate, for objects with reads in progress.
@@ -572,12 +579,11 @@ impl Gates {
     }
 }
 
-/// What the cache keeps per namespace: the object sizes known, and whether
-/// the cache is off for it.
+/// What the cache keeps per namespace: its name, and whether the cache is
+/// off for it.
 #[derive(Debug)]
 pub(crate) struct Namespace {
     pub(crate) name: Arc<str>,
-    pub(crate) sizes: Mutex<Sizes>,
     /// The message of the error that turned the namespace off, set when an
     /// eviction could not be made durable: the namespace's reads go to the
     /// store and nothing of it is written, until the cache is opened again.
@@ -588,7 +594,6 @@ impl Namespace {
     fn new(name: Arc<str>) -> Self {
         Self {
             name,
-            sizes: Mutex::new(Sizes::default()),
             disabled: OnceLock::new(),
         }
     }
@@ -691,19 +696,13 @@ impl Hold {
     }
 
     /// Releases this hold's only hold of `location`, taken for an upload
-    /// that succeeded, as the upload admission's ticket; records the object's
-    /// size; and claims `keys`, the upload's first
+    /// that succeeded, as the upload admission's ticket, and claims `keys`, the upload's first
     /// blocks: all in one step under the gates lock, so no read or change of
     /// the path comes between. `None`, leaving the hold to be released as
     /// usual, when another change of the path is held, started or ended since
     /// this hold evicted it, or the namespace is off: the store's final state
     /// is then unknown.
-    fn convert_for_upload(
-        &self,
-        location: &Path,
-        size: u64,
-        keys: &[BlockKey],
-    ) -> Option<(Arc<Ticket>, Led)> {
+    fn convert_for_upload(&self, location: &Path, keys: &[BlockKey]) -> Option<(Arc<Ticket>, Led)> {
         let mut gates = self.core.gates.lock();
         let mut held = self.paths.lock();
         let (path, entry) = held.get_key_value(location.as_ref())?;
@@ -726,7 +725,6 @@ impl Hold {
         gate.admitting += 1;
         let generation = gate.generation;
         let changes = gate.changes;
-        self.ns.sizes.lock().insert_size(location, size);
         let ticket = Arc::new(Ticket {
             core: Arc::clone(&self.core),
             ns: Arc::clone(&self.ns),
@@ -1049,11 +1047,12 @@ pub(crate) enum ReadError {
 
 /// The version of an object a read is pinned to: every GET it sends asks
 /// for exactly this version (`If-Match`, `version`) where known, and its
-/// answer is checked against it.
+/// answer is checked against it, size included.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Pin {
     pub e_tag: Option<String>,
     pub version: Option<String>,
+    pub size: Option<u64>,
 }
 
 impl Pin {
@@ -1061,32 +1060,51 @@ impl Pin {
         Self {
             e_tag: meta.e_tag.clone(),
             version: meta.version.clone(),
+            size: Some(meta.size),
         }
     }
 
-    /// False when `e_tag` or `version`, as a store reported them, name
-    /// another version than the pinned one.
-    pub(crate) fn admits(&self, e_tag: Option<&str>, version: Option<&str>) -> bool {
+    /// The version stored metadata names, as far as it does.
+    pub(crate) fn of_stored(meta: &StoredMeta) -> Self {
+        Self {
+            e_tag: meta.e_tag.clone(),
+            version: meta.version.clone(),
+            size: meta.size,
+        }
+    }
+
+    /// False when `e_tag`, `version` or `size`, as a store reported them,
+    /// name another version than the pinned one.
+    pub(crate) fn admits(
+        &self,
+        e_tag: Option<&str>,
+        version: Option<&str>,
+        size: Option<u64>,
+    ) -> bool {
         let same = |pinned: &Option<String>, got: Option<&str>| match (pinned, got) {
             (Some(p), Some(g)) => p == g,
             _ => true,
         };
-        same(&self.e_tag, e_tag) && same(&self.version, version)
+        let same_size = match (self.size, size) {
+            (Some(p), Some(g)) => p == g,
+            _ => true,
+        };
+        same_size && same(&self.e_tag, e_tag) && same(&self.version, version)
     }
 
     /// True when `meta` names the pinned version, which then also pins what
-    /// `meta` adds (an e-tag or version the pin did not know).
+    /// `meta` adds (a size, e-tag or version the pin did not know).
     pub(crate) fn narrow(&mut self, meta: &StoredMeta) -> bool {
-        self.narrow_to(meta.e_tag.as_deref(), meta.version.as_deref())
+        self.narrow_to(meta.e_tag.as_deref(), meta.version.as_deref(), meta.size)
     }
 
     /// [`Pin::narrow`] to another pin's version.
     pub(crate) fn narrow_pin(&mut self, other: &Pin) -> bool {
-        self.narrow_to(other.e_tag.as_deref(), other.version.as_deref())
+        self.narrow_to(other.e_tag.as_deref(), other.version.as_deref(), other.size)
     }
 
-    fn narrow_to(&mut self, e_tag: Option<&str>, version: Option<&str>) -> bool {
-        if !self.admits(e_tag, version) {
+    fn narrow_to(&mut self, e_tag: Option<&str>, version: Option<&str>, size: Option<u64>) -> bool {
+        if !self.admits(e_tag, version, size) {
             return false;
         }
         if self.e_tag.is_none() {
@@ -1095,11 +1113,14 @@ impl Pin {
         if self.version.is_none() {
             self.version = version.map(str::to_string);
         }
+        if self.size.is_none() {
+            self.size = size;
+        }
         true
     }
 
     fn is_empty(&self) -> bool {
-        self.e_tag.is_none() && self.version.is_none()
+        self.e_tag.is_none() && self.version.is_none() && self.size.is_none()
     }
 }
 
@@ -1111,8 +1132,8 @@ impl Pin {
 pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
-/// touched, the object's metadata as reported by a GET the read made
-/// (`None` when every block was resident or fetched by another read), and
+/// touched, the object's metadata as reported by a GET the read made or
+/// awaited (`None` when every block was resident), and
 /// the version every block was checked to be of, as far as it is known.
 pub(crate) struct Served {
     pub parts: Vec<Bytes>,
@@ -1131,7 +1152,9 @@ type Fetched = (Positioned, Vec<Arc<StoredMeta>>);
 pub(crate) struct ReadCtx<'a> {
     pub ns: &'a Arc<Namespace>,
     pub path: &'a Path,
-    pub size: u64,
+    /// `None` until the read learned the object's size: its blocks are then
+    /// probed ([`NodeCache::read`]).
+    pub size: Option<u64>,
     /// The object's key, built once per read rather than per chunk
     /// ([`NodeCache::object_key`]).
     pub object: &'a ObjectKey,
@@ -1139,13 +1162,11 @@ pub(crate) struct ReadCtx<'a> {
     pub pin: &'a Pin,
 }
 
-/// The key of object `path` of `size` bytes in `ns`, cached in blocks of
-/// `block_bytes`.
-fn object_key(ns: &Namespace, path: &Path, size: u64, block_bytes: u64) -> ObjectKey {
+/// The key of object `path` in `ns`, cached in blocks of `block_bytes`.
+fn object_key(ns: &Namespace, path: &Path, block_bytes: u64) -> ObjectKey {
     ObjectKey {
         store: Arc::clone(&ns.name),
         path: Arc::from(path.as_ref()),
-        object_size: size,
         block_size: block_bytes,
     }
 }
@@ -1215,6 +1236,16 @@ async fn wait_until<T>(notify: &Notify, mut ready: impl FnMut() -> Option<T>) ->
     }
 }
 
+/// The error of a read that starts at or past the end of its object, as
+/// the object's size turned out: the caller sends the read to the store,
+/// which returns its own answer.
+fn past_the_end(path: &Path) -> ReadError {
+    ReadError::Store(object_store::Error::Generic {
+        store: "NodeCache",
+        source: format!("the read of '{path}' starts past the end of the object").into(),
+    })
+}
+
 pub(crate) fn join_error(e: &tokio::task::JoinError) -> object_store::Error {
     object_store::Error::Generic {
         store: "NodeCache",
@@ -1224,11 +1255,12 @@ pub(crate) fn join_error(e: &tokio::task::JoinError) -> object_store::Error {
 
 /// One ranged GET covering `blocks` (block indexes) of an object, returned
 /// as one `Bytes` per block (slices of the response, no copies), with the
-/// object's metadata as the store reported it.
+/// object's metadata as the store reported it. With the size not pinned, the
+/// GET's end may lie past the object, which the store clamps to it: only the
+/// blocks within the object are returned.
 async fn fetch_blocks(
     inner: &Arc<dyn ObjectStore>,
     path: &Path,
-    size: u64,
     block_bytes: u64,
     blocks: Range<u64>,
     pin: &Pin,
@@ -1236,9 +1268,12 @@ async fn fetch_blocks(
     let start = blocks.start.saturating_mul(block_bytes);
     // Saturates before the cap: `blocks.end` is one past the object's last
     // block, so the product can exceed `u64::MAX` for the largest objects.
-    let end = blocks.end.saturating_mul(block_bytes).min(size);
-    let (bytes, meta) = get_pinned(inner, path, size, start..end, pin).await?;
+    let end = blocks.end.saturating_mul(block_bytes);
+    let end = pin.size.map_or(end, |size| end.min(size));
+    let (bytes, meta) = get_pinned(inner, path, start..end, pin).await?;
+    let size = meta.size.unwrap_or(end);
     let blocks = blocks
+        .take_while(|i| i.saturating_mul(block_bytes) < size)
         .map(|i| {
             let span = block_span(block_bytes, size, i);
             bytes.slice(to_usize(span.start - start)..to_usize(span.end - start))
@@ -1247,16 +1282,16 @@ async fn fetch_blocks(
     Ok((blocks, meta))
 }
 
-/// One ranged GET of `range` of an object of `size` bytes, pinned to `pin`,
-/// with the object's metadata as the store reported it.
+/// One ranged GET of `range` of an object, pinned to `pin`, with the
+/// object's metadata as the store reported it. With the size not pinned,
+/// `range` may end past the object; the bytes returned then end with it.
 async fn get_pinned(
     inner: &Arc<dyn ObjectStore>,
     path: &Path,
-    size: u64,
     range: Range<u64>,
     pin: &Pin,
 ) -> Result<(Bytes, StoredMeta), ReadError> {
-    let len = range.end - range.start;
+    let requested = range.clone();
     let mut options = GetOptions::new().with_range(Some(range));
     // If-Match pins the version with permission to read the current object
     // only; a version id needs `s3:GetObjectVersion` on a versioned bucket,
@@ -1271,19 +1306,27 @@ async fn get_pinned(
         Err(object_store::Error::Precondition { .. }) => return Err(ReadError::Changed),
         Err(e) => return Err(ReadError::Store(e)),
     };
-    if result.meta.size != size {
+    if !pin.admits(
+        result.meta.e_tag.as_deref(),
+        result.meta.version.as_deref(),
+        Some(result.meta.size),
+    ) {
         return Err(ReadError::Changed);
     }
-    if !pin.admits(result.meta.e_tag.as_deref(), result.meta.version.as_deref()) {
-        return Err(ReadError::Changed);
+    let size = result.meta.size;
+    // A store answers a range starting at or past the end with an error of
+    // its own; one that does not is not trusted either.
+    if requested.start >= size {
+        return Err(past_the_end(path));
     }
     let meta = StoredMeta {
         e_tag: result.meta.e_tag.clone(),
         last_modified: Some(result.meta.last_modified),
         version: result.meta.version.clone(),
+        size: Some(size),
     };
     let bytes = result.bytes().await.map_err(ReadError::Store)?;
-    if bytes.len() as u64 != len {
+    if bytes.len() as u64 != requested.end.min(size) - requested.start {
         return Err(ReadError::Changed);
     }
     Ok((bytes, meta))
@@ -1574,17 +1617,6 @@ impl NodeCache {
         self.core.limits.lock().space
     }
 
-    /// Records that the object `path` in `namespace` is `size` bytes, so a
-    /// read of it needs no HEAD to find its blocks: a caller that knows the
-    /// sizes of the objects it reads (from a manifest) notes them, after a
-    /// restart in particular. A size that is wrong only sends reads of the
-    /// object to the store: every fill checks the size the store reports.
-    /// Every noted size is kept until the path changes through the wrapper or
-    /// [`Self::evict_unreferenced`] drops it, so note only live files.
-    pub fn note_size(&self, namespace: &str, path: &Path, size: u64) {
-        self.core.namespace(namespace).sizes.lock().note(path, size);
-    }
-
     /// Returns once no entry write is queued or running, and no dropped
     /// upload's staging file is still being removed.
     pub async fn wait_idle(&self) {
@@ -1639,8 +1671,6 @@ impl NodeCache {
         // Created if missing: blocks from before a restart belong to a
         // namespace no call may have named yet.
         let ns = core.namespace(namespace);
-        // Noted sizes of files no longer kept go too, resident or not.
-        ns.sizes.lock().retain_noted(prefix, &keep);
         let mut paths: HashSet<Arc<str>> = core
             .store
             .paths_under(namespace, prefix.as_ref())
@@ -1666,11 +1696,6 @@ impl NodeCache {
         // store.
         let hold = Hold::new(core, &ns, HoldKind::Reclaim);
         hold.evict(due).await.unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn namespace_for_test(&self, name: &str) -> Arc<Namespace> {
-        self.core.namespace(name)
     }
 
     /// A hold on paths of `ns` for a change of them through the wrapper,
@@ -1736,14 +1761,14 @@ impl NodeCache {
                 }
             }
         };
-        let object = object_key(&hold.ns, location, size, b);
+        let object = object_key(&hold.ns, location, b);
         let ahead = if source.is_some() {
             blocks.min(UPLOAD_CLAIM_AHEAD)
         } else {
             0
         };
         let keys: Vec<BlockKey> = (0..ahead).map(|i| object.block(i)).collect();
-        let Some((ticket, lead)) = hold.convert_for_upload(location, size, &keys) else {
+        let Some((ticket, lead)) = hold.convert_for_upload(location, &keys) else {
             if source.is_some() {
                 core.count_dropped(DroppedReason::Changed, size);
             }
@@ -1764,10 +1789,12 @@ impl NodeCache {
             object,
             window,
             ticket,
+            size,
             meta: Arc::new(StoredMeta {
                 e_tag: put.e_tag.clone(),
                 last_modified: None,
                 version: put.version.clone(),
+                size: Some(size),
             }),
             source,
             _pending: Pending::new(core),
@@ -1802,17 +1829,49 @@ impl NodeCache {
             .object_info(store, path.as_ref(), self.core.tuning.block_bytes)
     }
 
-    /// The key of object `path` of `size` bytes in `ns`.
-    pub(crate) fn object_key(&self, ns: &Namespace, path: &Path, size: u64) -> ObjectKey {
-        object_key(ns, path, size, self.core.tuning.block_bytes)
+    /// The key of object `path` in `ns`.
+    pub(crate) fn object_key(&self, ns: &Namespace, path: &Path) -> ObjectKey {
+        object_key(ns, path, self.core.tuning.block_bytes)
+    }
+
+    /// Merges `meta` into the metadata of `object`'s resident blocks (see
+    /// [`BlockStore::note_meta`]) while `stamp` is current, checked under the
+    /// gates lock, so metadata of a version a change through the wrapper
+    /// replaced never reaches the next version's blocks. With no block of the
+    /// object resident yet (the read was served blocks still being written),
+    /// the first of them to land takes it, if no eviction came between.
+    pub(crate) fn note_meta(&self, stamp: &ReadStamp, object: &ObjectKey, meta: &StoredMeta) {
+        let t = &stamp.0;
+        let mut gates = self.core.gates.lock();
+        let current = gates
+            .get_mut(&t.ns.name, &t.path)
+            .is_some_and(|g| g.generation == t.generation && g.held == 0)
+            && !t.ns.is_disabled();
+        if !current {
+            return;
+        }
+        let store = &self.core.store;
+        if store
+            .object_info(&object.store, &object.path, object.block_size)
+            .is_some()
+        {
+            store.note_meta(object, meta);
+        } else if let Some(gate) = gates.get_mut(&t.ns.name, &t.path) {
+            // The blocks the read was served are still being written.
+            gate.noted = Some((t.generation, meta.clone()));
+        }
     }
 
     fn max_blocks_per_get(&self) -> usize {
         to_usize((self.core.tuning.max_get_bytes / self.core.tuning.block_bytes).max(1))
     }
 
-    /// The bytes of `range` (non-empty, within the object) of `ctx`'s object,
-    /// as one `Bytes` per block touched, in order.
+    /// The bytes of `range` (non-empty) of `ctx`'s object, as one `Bytes` per
+    /// block touched, in order. With the object's size known, `range` lies
+    /// within the object. With it not known, no block is looked up (see
+    /// [`NodeCache::probe_blocks`]), `range` may end past the object and the
+    /// parts returned end with it, and the size learned is in the returned
+    /// version.
     ///
     /// Boxed so callers inside `async_trait` methods see a `Send` future at a
     /// concrete lifetime (the streams of borrowing closures inside defeat the
@@ -1865,7 +1924,7 @@ impl NodeCache {
         range: Range<u64>,
     ) -> Result<Served, ReadError> {
         self.count_bypass();
-        let (bytes, meta) = get_pinned(ctx.inner, ctx.path, ctx.size, range, ctx.pin).await?;
+        let (bytes, meta) = get_pinned(ctx.inner, ctx.path, range, ctx.pin).await?;
         let mut version = ctx.pin.clone();
         narrow(&mut version, &meta)?;
         Ok(Served {
@@ -1895,6 +1954,9 @@ impl NodeCache {
         range: Range<u64>,
         ticket: &Arc<Ticket>,
     ) -> Result<Served, ReadError> {
+        let Some(size) = ctx.size else {
+            return self.probe_blocks(ctx, range, ticket).await;
+        };
         let b = self.core.tuning.block_bytes;
         let first = range.start / b;
         let last = (range.end - 1) / b;
@@ -1908,7 +1970,7 @@ impl NodeCache {
         let (leading, waiting) = self.core.claim(&keys, true, ticket.generation);
         let mut blocks: Vec<Option<Bytes>> = vec![None; keys.len()];
         let part_of = |j: usize| {
-            let block = block_span(b, ctx.size, first + j as u64);
+            let block = block_span(b, size, first + j as u64);
             range.start.max(block.start) - block.start..range.end.min(block.end) - block.start
         };
         // A fetched block is a slice of its GET's buffer (up to 8 MiB): a small
@@ -1929,10 +1991,17 @@ impl NodeCache {
         // claims sends waiters there too.
         let mut found = Vec::new();
         let (mut hit, to_fetch, mut unresolved) = self
-            .lookup_into(&keys, &part_of, leading, &mut blocks, |slot: SlotGuard| {
-                slot.resident();
-                found.push(slot);
-            })
+            .lookup_into(
+                size,
+                &keys,
+                &part_of,
+                leading,
+                &mut blocks,
+                |slot: SlotGuard| {
+                    slot.resident();
+                    found.push(slot);
+                },
+            )
             .await;
         release_slots(&self.core, found);
 
@@ -1960,13 +2029,14 @@ impl NodeCache {
                     narrow(&mut version, &meta)?;
                     hit += 1;
                     blocks[j] = Some(part(j, &bytes));
+                    fetched_meta.get_or_insert(meta);
                 }
                 Shared::Resident => resident.push((j, ())),
                 Shared::Missing => unresolved.push(j),
             }
         }
         let (resident_hits, missed, timed_out) = self
-            .lookup_into(&keys, &part_of, resident, &mut blocks, |()| {})
+            .lookup_into(size, &keys, &part_of, resident, &mut blocks, |()| {})
             .await;
         hit += resident_hits;
         unresolved.extend(missed.into_iter().map(|(j, ())| j));
@@ -1982,15 +2052,7 @@ impl NodeCache {
             }
             fetched_meta = fetched_meta.or_else(|| metas.into_iter().next());
         }
-        // The object's resident blocks are all of the version their stored
-        // metadata names (the block store refuses another version): one that
-        // is not this read's version means the object changed.
-        if !version.is_empty()
-            && let Some(info) = self.resident_info(&ctx.ns.name, ctx.path)
-            && info.size == ctx.size
-        {
-            narrow(&mut version, &info.meta)?;
-        }
+        self.check_resident(ctx, &mut version)?;
 
         let parts = blocks
             .into_iter()
@@ -2017,6 +2079,131 @@ impl NodeCache {
         })
     }
 
+    /// The object's resident blocks are all of the version their stored
+    /// metadata names (the block store refuses another version): one that is
+    /// not this read's version means the object changed.
+    fn check_resident(&self, ctx: &ReadCtx<'_>, version: &mut Pin) -> Result<(), ReadError> {
+        if !version.is_empty()
+            && let Some(info) = self.resident_info(&ctx.ns.name, ctx.path)
+        {
+            narrow(version, &info.meta)?;
+        }
+        Ok(())
+    }
+
+    /// [`NodeCache::read_blocks`] of an object whose size is not known: its
+    /// resident blocks are never served, so none is looked up. Blocks other
+    /// reads are fetching are awaited first, since they name the size; the
+    /// rest are fetched, those past the end left out once the size is known,
+    /// with GETs whose end may lie past the object (the store clamps it), and
+    /// the first answer names the size. `range` may end past the object: the
+    /// parts cover what of it lies within. A range that starts at or past
+    /// the end is an error, so the read goes to the store.
+    async fn probe_blocks(
+        &self,
+        ctx: &ReadCtx<'_>,
+        range: Range<u64>,
+        ticket: &Arc<Ticket>,
+    ) -> Result<Served, ReadError> {
+        let b = self.core.tuning.block_bytes;
+        let first = range.start / b;
+        let last = (range.end - 1) / b;
+        let keys: Vec<BlockKey> = (first..=last).map(|i| ctx.object.block(i)).collect();
+        // Counted, and recorded in the sketch, once the blocks within the
+        // object are known.
+        let (leading, waiting) = self.core.claim(&keys, false, ticket.generation);
+        let mut full: Vec<Option<Bytes>> = vec![None; keys.len()];
+        let mut version = ctx.pin.clone();
+        let mut hit = 0;
+        let mut unresolved = Vec::new();
+        let mut shared_meta = None;
+        for (j, got) in self.core.await_shared(waiting).await {
+            match got {
+                Shared::Bytes(bytes, meta) => {
+                    narrow(&mut version, &meta)?;
+                    hit += 1;
+                    full[j] = Some(bytes);
+                    shared_meta.get_or_insert(meta);
+                }
+                Shared::Resident | Shared::Missing => unresolved.push(j),
+            }
+        }
+        let within = |j: usize, size: Option<u64>| {
+            size.is_none_or(|size| (first + j as u64).saturating_mul(b) < size)
+        };
+        let (lead, past): (Led, Led) = leading
+            .into_iter()
+            .partition(|(j, _)| within(*j, version.size));
+        release_slots(&self.core, past.into_iter().map(|(_, slot)| slot).collect());
+        let pin = version.clone();
+        let fill_ctx = ReadCtx {
+            size: pin.size,
+            pin: &pin,
+            ..*ctx
+        };
+        let (fetched, metas) = self.fill(&fill_ctx, &keys, lead, ticket).await?;
+        for meta in &metas {
+            narrow(&mut version, meta)?;
+        }
+        let mut fetched_meta = metas.into_iter().next().or(shared_meta);
+        for (j, bytes) in fetched {
+            full[j] = Some(bytes);
+        }
+        unresolved.retain(|j| within(*j, version.size));
+        if !unresolved.is_empty() {
+            let pin = version.clone();
+            let direct_ctx = ReadCtx {
+                size: pin.size,
+                pin: &pin,
+                ..*ctx
+            };
+            let (direct, metas) = self.fetch_direct(&direct_ctx, first, &unresolved).await?;
+            for meta in &metas {
+                narrow(&mut version, meta)?;
+            }
+            for (j, bytes) in direct {
+                full[j] = Some(bytes);
+            }
+            fetched_meta = fetched_meta.or_else(|| metas.into_iter().next());
+        }
+        let Some(size) = version.size else {
+            return Err(past_the_end(ctx.path));
+        };
+        if range.start >= size {
+            return Err(past_the_end(ctx.path));
+        }
+        let end = range.end.min(size);
+        let count = to_usize((end - 1) / b - first + 1);
+        self.core.record_reads(
+            &keys[..count]
+                .iter()
+                .map(BlockKey::digest)
+                .collect::<Vec<_>>(),
+        );
+        add(&self.core.counters.accesses, count as u64);
+        add(&self.core.counters.hits, hit);
+        let mut parts = Vec::with_capacity(count);
+        for (j, block) in full.into_iter().take(count).enumerate() {
+            let span = block_span(b, size, first + j as u64);
+            let Some(block) = block.filter(|got| got.len() as u64 == span.end - span.start) else {
+                return Err(ReadError::Changed);
+            };
+            let p = range.start.max(span.start) - span.start..end.min(span.end) - span.start;
+            let (from, to) = (to_usize(p.start), to_usize(p.end));
+            parts.push(if to - from <= SMALL_PART_BYTES {
+                Bytes::copy_from_slice(&block[from..to])
+            } else {
+                block.slice(from..to)
+            });
+        }
+        self.check_resident(ctx, &mut version)?;
+        Ok(Served {
+            parts,
+            fetched_meta,
+            version,
+        })
+    }
+
     /// Looks up part `part_of(j)` of the block at each position `j` of `items`
     /// among the resident blocks, places each hit in `blocks` and calls
     /// `on_hit` with its item. Returns the number of hits, the items whose
@@ -2025,6 +2212,7 @@ impl NodeCache {
     /// dropped).
     async fn lookup_into<T>(
         &self,
+        size: u64,
         keys: &[BlockKey],
         part_of: &(impl Fn(usize) -> Range<u64> + Sync),
         items: Vec<(usize, T)>,
@@ -2035,7 +2223,7 @@ impl NodeCache {
             .iter()
             .map(|(j, _)| (keys[*j].clone(), part_of(*j)))
             .collect();
-        let Some(found) = self.core.lookup_parts(&reads).await else {
+        let Some(found) = self.core.lookup_parts(size, &reads).await else {
             return (0, Vec::new(), items.into_iter().map(|(j, _)| j).collect());
         };
         let mut hits = 0;
@@ -2077,7 +2265,6 @@ impl NodeCache {
             writes: self.writes.clone(),
             inner: Arc::clone(ctx.inner),
             path: ctx.path.clone(),
-            size: ctx.size,
             ticket: Arc::clone(ticket),
             pin: ctx.pin.clone(),
         });
@@ -2123,8 +2310,7 @@ impl NodeCache {
                 return Ok((Vec::new(), Arc::new(StoredMeta::NONE)));
             };
             let blocks = first + lo as u64..first + hi as u64 + 1;
-            let (bytes, meta) =
-                fetch_blocks(ctx.inner, ctx.path, ctx.size, b, blocks, ctx.pin).await?;
+            let (bytes, meta) = fetch_blocks(ctx.inner, ctx.path, b, blocks, ctx.pin).await?;
             Ok::<_, ReadError>((run.into_iter().zip(bytes).collect(), Arc::new(meta)))
         })
         .buffered(self.core.tuning.gets_in_flight)
@@ -2140,7 +2326,6 @@ struct FillShared {
     writes: mpsc::Sender<WriteJob>,
     inner: Arc<dyn ObjectStore>,
     path: Path,
-    size: u64,
     ticket: Arc<Ticket>,
     pin: Pin,
 }
@@ -2165,7 +2350,6 @@ impl FillPart {
             writes,
             inner,
             path,
-            size,
             ticket,
             pin,
         } = &*shared;
@@ -2173,7 +2357,7 @@ impl FillPart {
             return Ok((Vec::new(), Arc::new(StoredMeta::NONE)));
         };
         let blocks = lo.1.index()..hi.1.index() + 1;
-        let fetch = fetch_blocks(inner, path, *size, core.tuning.block_bytes, blocks, pin);
+        let fetch = fetch_blocks(inner, path, core.tuning.block_bytes, blocks, pin);
         // Every read waiting on these blocks when their reader went away gives
         // up within one shared wait, so a GET that never completes holds the
         // blocks no longer than that. Dropping the guards fails the slots, and
@@ -2277,13 +2461,18 @@ impl Core {
     /// (a stalled disk, including the wait for a free read slot): the read
     /// goes to the object store instead of waiting on the disk, and each
     /// block the index listed counts as a lookup timeout, not an error.
-    async fn lookup_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Option<Vec<Option<Bytes>>> {
+    async fn lookup_parts(
+        &self,
+        size: u64,
+        reads: &[(BlockKey, Range<u64>)],
+    ) -> Option<Vec<Option<Bytes>>> {
         if reads.is_empty() {
             return Some(Vec::new());
         }
         let wait = self.tuning.lookup_deadline;
         let located = AtomicUsize::new(0);
-        let Ok(parts) = tokio::time::timeout(wait, self.store.get_parts(reads, &located)).await
+        let Ok(parts) =
+            tokio::time::timeout(wait, self.store.get_parts(size, reads, &located)).await
         else {
             add(
                 &self.counters.lookup_timeouts,
@@ -2441,7 +2630,17 @@ impl Core {
             return Ok(false);
         };
         match self.store.put(key, bytes, meta).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let mut gates = self.gates.lock();
+                if let Some(gate) = gates.get_mut(&ticket.ns.name, &ticket.path)
+                    && let Some((generation, noted)) = gate.noted.take()
+                    && generation == ticket.generation
+                    && generation == gate.generation
+                {
+                    self.store.note_meta(key.object(), &noted);
+                }
+                Ok(true)
+            }
             Err(crate::Error::OtherVersion { .. }) => Ok(false),
             Err(e) => Err(e),
         }
@@ -2463,17 +2662,10 @@ impl Core {
         gates.prune(store, path);
     }
 
-    /// Removes every resident block of `paths` of `ns`, durably, and forgets
-    /// their sizes. Returns the block bytes
-    /// removed. A removal that is not durable turns the cache off for the
+    /// Removes every resident block of `paths` of `ns`, durably. Returns the
+    /// block bytes removed. A removal that is not durable turns the cache off for the
     /// namespace: its blocks could be listed again after a restart.
     async fn remove_paths(&self, ns: &Namespace, paths: &[Arc<str>]) -> Result<u64> {
-        {
-            let mut sizes = ns.sizes.lock();
-            for path in paths {
-                sizes.remove_str(path);
-            }
-        }
         let objects = self.store.object_keys(&ns.name, paths);
         match self.store.remove_objects(&objects).await {
             Ok(bytes) => {
@@ -2960,6 +3152,8 @@ struct AdmitUpload {
     /// block a read fetches or already wrote.
     window: VecDeque<(BlockKey, Option<SlotGuard>)>,
     ticket: Arc<Ticket>,
+    /// The object's size.
+    size: u64,
     meta: Arc<StoredMeta>,
     source: UploadSource,
     _pending: Pending,
@@ -3546,12 +3740,12 @@ impl AdmitUpload {
             object,
             mut window,
             ticket,
+            size,
             meta,
             mut source,
             _pending,
         } = self;
         let b = core.tuning.block_bytes;
-        let size = object.object_size;
         let blocks = size.div_ceil(b);
         if let UploadSource::Staged(staging) = &source
             && !staging.finished().await
@@ -3697,8 +3891,7 @@ mod tests {
     fn meta(e_tag: &str) -> StoredMeta {
         StoredMeta {
             e_tag: Some(e_tag.to_string()),
-            last_modified: None,
-            version: None,
+            ..StoredMeta::NONE
         }
     }
 
@@ -3721,11 +3914,10 @@ mod tests {
         let core = &cache.core;
         let ns = core.namespace("s3://bucket/");
         let b = core.tuning.block_bytes;
-        let size = 4 * b;
 
         // Resident blocks of version A.
         let resident = Path::from("t/resident.vortex");
-        let object = object_key(&ns, &resident, size, b);
+        let object = object_key(&ns, &resident, b);
         core.store
             .put(
                 &object.block(0),
@@ -3752,7 +3944,7 @@ mod tests {
 
         // No resident blocks: the first version written wins.
         let fresh = Path::from("t/fresh.vortex");
-        let object = object_key(&ns, &fresh, size, b);
+        let object = object_key(&ns, &fresh, b);
         let ticket = core.enter(&ns, fresh.as_ref());
         assert!(
             put(Arc::clone(&ticket), object.block(0), meta("A")).await,
@@ -3854,7 +4046,7 @@ mod tests {
                         let ns = core.namespace("s3://bucket/");
                         let path = Path::from(format!("t/refill-{round}.vortex"));
                         let n = freed / entry_len(b);
-                        let object = object_key(&ns, &path, n * b, b);
+                        let object = object_key(&ns, &path, b);
                         let ticket = core.enter(&ns, path.as_ref());
                         for i in 0..n {
                             let bytes = Bytes::from(vec![3u8; to_usize(b)]);
@@ -3895,7 +4087,7 @@ mod tests {
         let ns = core.namespace("s3://bucket/");
         let b = core.tuning.block_bytes;
         let path = Path::from("t/resident.vortex");
-        let object = object_key(&ns, &path, 30 * b, b);
+        let object = object_key(&ns, &path, b);
         let ticket = core.enter(&ns, path.as_ref());
         for i in 0..30 {
             let bytes = Bytes::from(vec![1u8; to_usize(b)]);

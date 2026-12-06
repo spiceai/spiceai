@@ -490,8 +490,8 @@ async fn detected_same_size_rewrite_evicts_resident_blocks() {
     );
 }
 
-/// The same when the rewrite changed the object's size: blocks keyed by the
-/// old size are evicted, so the old size is not taken from them again.
+/// The same when the rewrite changed the object's size: the resident blocks
+/// hold the old size, so they are evicted and never served for the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detected_size_change_evicts_resident_blocks() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -501,7 +501,6 @@ async fn detected_size_change_evicts_resident_blocks() {
     put(&store, p.as_ref(), &a).await;
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
-    cache.note_size("s3://bucket/", &p, SIZE);
     assert_eq!(
         one_range(&cached, &p, 0..MIB).await.expect("block 0"),
         vec![mib(&a, 0, 1)]
@@ -525,12 +524,11 @@ async fn detected_size_change_evicts_resident_blocks() {
     );
 }
 
-/// An object sized by `note_size` (no HEAD, so no e-tag to pin to) read by
-/// one `get_ranges` range of several GETs, rewritten behind the wrapper's
-/// back between them: the range is one version, and nothing of version A
-/// stays resident.
+/// A cold object (no HEAD, so no e-tag to pin to) read by one `get_ranges`
+/// range of several GETs, rewritten behind the wrapper's back between them:
+/// the range is one version, and nothing of version A stays resident.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn noted_size_range_of_several_gets_never_mixes_versions() {
+async fn cold_range_of_several_gets_never_mixes_versions() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(TestStore::default());
     let p = Path::from("t/a.vortex");
@@ -538,7 +536,6 @@ async fn noted_size_range_of_several_gets_never_mixes_versions() {
     put(&store, p.as_ref(), &a).await;
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
-    cache.note_size("s3://bucket/", &p, SIZE);
     // One block per GET: the range takes four GETs; the second finds B.
     *store.swap_before_get.lock() = Some((2, p.clone(), b.clone()));
     let got = one_range(&cached, &p, 0..SIZE).await;
@@ -560,7 +557,7 @@ async fn noted_size_range_of_several_gets_never_mixes_versions() {
 /// The same split by a resident block: the range needs two GETs either side
 /// of it, and the second finds B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn noted_size_range_split_by_a_resident_block_never_mixes_versions() {
+async fn cold_range_split_by_a_resident_block_never_mixes_versions() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(TestStore::default());
     let p = Path::from("t/a.vortex");
@@ -568,7 +565,6 @@ async fn noted_size_range_split_by_a_resident_block_never_mixes_versions() {
     put(&store, p.as_ref(), &a).await;
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
-    cache.note_size("s3://bucket/", &p, SIZE);
     assert_eq!(
         one_range(&cached, &p, MIB..2 * MIB).await.expect("block 1"),
         vec![mib(&a, 1, 2)]
@@ -592,11 +588,11 @@ async fn noted_size_range_split_by_a_resident_block_never_mixes_versions() {
     );
 }
 
-/// After one read of an object sized by `note_size`, later reads are pinned
+/// After one read of a cold object, later reads are pinned
 /// to the version it fetched: a rewrite behind the wrapper's back is
 /// detected, never mixed with resident blocks of version A.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn noted_size_read_pins_later_reads() {
+async fn cold_read_pins_later_reads() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(TestStore::default());
     let p = Path::from("t/a.vortex");
@@ -604,7 +600,6 @@ async fn noted_size_read_pins_later_reads() {
     put(&store, p.as_ref(), &a).await;
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
-    cache.note_size("s3://bucket/", &p, SIZE);
     assert_eq!(
         one_range(&cached, &p, 0..MIB).await.expect("block 0"),
         vec![mib(&a, 0, 1)]

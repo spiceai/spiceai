@@ -49,30 +49,29 @@ limitations under the License.
 //! `NotFound`, or with another size or version than the one the read is
 //! pinned to, evicts the path: its size and blocks are forgotten.
 //!
-//! Blocks are keyed by object size, so the wrapper needs each object's size
-//! before it can look a block up. Sizes come from [`NodeCache::note_size`],
-//! from uploads, and from listings; for an object
-//! with resident blocks, from their keys (so a restarted cache serves it
-//! without asking the store); otherwise from a HEAD on the first read of the
-//! object in this process. They are kept per namespace, shared by every
-//! wrapper of it, and dropped when the wrapper writes, deletes, copies onto
-//! or renames the path. Noted sizes of live files are all kept until a
-//! reconcile ([`NodeCache::evict_unreferenced`]) drops the file; at most
-//! [`MAX_SIZES`] other objects' sizes are kept per namespace, the least
-//! recently used dropped first. A read whose HEAD fails
-//! goes to the wrapped store. Every fill checks the size the store reports,
-//! so a size that is no longer right only sends the read to the store.
+//! Blocks are keyed by path, and each object's size is part of the
+//! metadata its blocks carry, which the block store keeps per object (the
+//! object's record). A read of an object whose record holds a size uses it
+//! and looks its blocks up. A read of an object with no such record (no
+//! resident blocks, or only blocks of an upload that has not completed)
+//! looks nothing up: its first GET, which it sends anyway, is block-aligned
+//! and may end past the object, which the store clamps to it, and the size
+//! the store reports is the read's. Blocks whose object has no size are
+//! never served. A read whose first GET fails goes to the wrapped store,
+//! which returns its own answer. A `get_ranges` call learns the size from its
+//! first range, and goes to the store when any range ends past the object.
+//! Every fill checks the size the store reports, so a size that is no longer
+//! right only sends the read to the store.
 //!
-//! Reads served from the cache return the object's metadata as of the HEAD
-//! or listing that sized it, or as the GET that fetched its blocks reported
-//! it, and no attributes. An object sized from its resident blocks reports
-//! the e-tag and modification time stored with them (no version). Stored
-//! metadata without a modification time is not complete (an entry whose
-//! metadata did not fit beside its key has none): a read that returns
-//! metadata (`get_opts`) whose blocks were all resident then asks the store
-//! with a HEAD, and still serves the bytes from the cache; `get_ranges`,
-//! which returns bytes only, needs only the size. A modification time is
-//! never made up.
+//! Reads served from the cache return the object's metadata as its record
+//! holds it, or as the GET that fetched its blocks reported it, and no
+//! attributes. A record without a modification time is not complete (an
+//! upload reports none, and an entry whose metadata did not fit beside its
+//! key has none): a read that returns metadata (`get_opts`) whose blocks were
+//! all resident then asks the store with a HEAD, at most once per object
+//! per process since the answer is merged into the record, and still serves
+//! the bytes from the cache; `get_ranges`, which returns bytes only, needs
+//! only the size. A modification time is never made up.
 //!
 //! A `get_opts` read of any size streams in chunks of one GET
 //! ([`NodeCache::chunk_bytes`]), from disk or from the store. It reads the
@@ -80,9 +79,8 @@ limitations under the License.
 //! flight ahead of the caller and hands each out in order as it lands, so its
 //! memory is bounded whatever its size and a slow consumer stops further
 //! fetches. Every read is pinned to one version of
-//! the object: its GETs ask for the e-tag and version it started on (from a
-//! HEAD, a listing or an earlier GET; for `get_opts` also its resident
-//! blocks), its GETs, the blocks other reads fetched for it and the object's
+//! the object: its GETs ask for the size, e-tag and version it started on
+//! (from the object's record, or its first GET), its GETs, the blocks other reads fetched for it and the object's
 //! resident blocks must all name one version, and before each chunk is
 //! handed out the read checks that no change of the path through the
 //! wrapper started. A check that fails before any byte was
@@ -93,8 +91,6 @@ limitations under the License.
 //! admits none of them. `get_ranges` reads its ranges a few at a time, and
 //! sends the call to the store when they are of different versions.
 
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -105,18 +101,16 @@ use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    Result, UploadPart,
+    Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result, UploadPart,
 };
 use parking_lot::Mutex;
 
 use crate::block_store::{ObjectKey, StoredMeta};
-use crate::lru::Lru;
 use crate::node_cache::{
     Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Staging, UploadBytes,
 };
-use crate::util::visit_under;
 
 /// Decides which paths of a wrapped store hold immutable objects the cache
 /// may keep.
@@ -142,165 +136,11 @@ use crate::util::visit_under;
 /// [`NodeCache::evict_unreferenced`]: crate::NodeCache::evict_unreferenced
 pub type Cacheable = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
-/// Objects whose sizes one namespace keeps beyond those noted for live
-/// files; a forgotten size costs one HEAD on the object's next read.
-pub(crate) const MAX_SIZES: usize = 65_536;
-
 /// Paths one delete evicts at once: one durable removal per batch.
 const DELETE_BATCH: usize = 1024;
 
 /// Ranges of one `get_ranges` call read at once.
 const RANGES_IN_FLIGHT: usize = 4;
-
-/// What is known of an object: its size, and its full metadata when a HEAD,
-/// a listing, a GET or its resident blocks reported it.
-#[derive(Debug, Clone)]
-pub(crate) struct Known {
-    size: u64,
-    meta: Option<ObjectMeta>,
-}
-
-impl Known {
-    fn full(meta: ObjectMeta) -> Self {
-        Self {
-            size: meta.size,
-            meta: Some(meta),
-        }
-    }
-}
-
-/// Known objects by path. Sizes noted for live files ([`NodeCache::note_size`])
-/// are all kept, until the path changes through the wrapper or
-/// [`NodeCache::evict_unreferenced`] drops it; other paths' sizes are kept
-/// for at most [`MAX_SIZES`] objects, least recently used dropped first.
-#[derive(Debug)]
-pub(crate) struct Sizes {
-    /// In path order, so a reconcile of one prefix visits only its paths.
-    noted: BTreeMap<PathKey, Known>,
-    others: Lru<PathKey, Known>,
-}
-
-/// A path, looked up by its string: [`Path`] compares and orders by its
-/// string, and is hashed here as that string, so borrowing it as `str` keeps
-/// the maps' order and lookups, allows string ranges, and needs no parse.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PathKey(Path);
-
-impl Borrow<str> for PathKey {
-    fn borrow(&self) -> &str {
-        self.0.as_ref()
-    }
-}
-
-impl std::hash::Hash for PathKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        <str as std::hash::Hash>::hash(self.0.as_ref(), state);
-    }
-}
-
-impl Default for Sizes {
-    fn default() -> Self {
-        Self {
-            noted: BTreeMap::new(),
-            others: Lru::new(MAX_SIZES),
-        }
-    }
-}
-
-impl Sizes {
-    /// What is known of the object, marked as used.
-    fn known(&mut self, location: &Path) -> Option<&Known> {
-        match self.noted.get(location.as_ref()) {
-            Some(known) => Some(known),
-            None => self.others.get(location.as_ref()),
-        }
-    }
-
-    fn get(&mut self, location: &Path) -> Option<Known> {
-        self.known(location).cloned()
-    }
-
-    /// The object's size, without its metadata.
-    #[cfg(test)]
-    fn size_of(&mut self, location: &Path) -> Option<u64> {
-        self.known(location).map(|known| known.size)
-    }
-
-    /// The object's size, and the version its known metadata pins (none
-    /// without metadata), copying no metadata.
-    fn size_and_pin(&mut self, location: &Path) -> Option<(u64, Pin)> {
-        let known = self.known(location)?;
-        let pin = match &known.meta {
-            Some(meta) if meta.size == known.size => Pin::of(meta),
-            _ => Pin::default(),
-        };
-        Some((known.size, pin))
-    }
-
-    /// Records what a HEAD, listing, GET or resident blocks reported, where
-    /// the path's size is kept.
-    fn insert_meta(&mut self, meta: ObjectMeta) {
-        let location = meta.location.clone();
-        let known = Known::full(meta);
-        match self.noted.get_mut(location.as_ref()) {
-            Some(noted) => *noted = known,
-            None => self.others.insert(PathKey(location), known),
-        }
-    }
-
-    /// Records the size, keeping the metadata already known for that size.
-    pub(crate) fn insert_size(&mut self, location: &Path, size: u64) {
-        let known = |meta: Option<&ObjectMeta>| Known {
-            size,
-            meta: meta.filter(|m| m.size == size).cloned(),
-        };
-        if let Some(noted) = self.noted.get_mut(location.as_ref()) {
-            *noted = known(noted.meta.as_ref());
-        } else {
-            let next = known(
-                self.others
-                    .peek(location.as_ref())
-                    .and_then(|k| k.meta.as_ref()),
-            );
-            self.others.insert(PathKey(location.clone()), next);
-        }
-    }
-
-    /// Records the size of a live file, kept until the path changes through
-    /// the wrapper or a reconcile drops it.
-    pub(crate) fn note(&mut self, location: &Path, size: u64) {
-        let meta = self
-            .noted
-            .get(location.as_ref())
-            .or_else(|| self.others.peek(location.as_ref()))
-            .and_then(|k| k.meta.clone().filter(|m| m.size == size));
-        self.others.remove(location.as_ref());
-        self.noted
-            .insert(PathKey(location.clone()), Known { size, meta });
-    }
-
-    /// Drops noted sizes under `prefix` for which `keep` returns false.
-    /// Visits only the entries under `prefix`, and returns how many.
-    pub(crate) fn retain_noted(&mut self, prefix: &Path, keep: impl Fn(&Path) -> bool) -> usize {
-        let mut visited = 0;
-        let mut gone = Vec::new();
-        visit_under(&self.noted, prefix.as_ref(), |key, _| {
-            visited += 1;
-            if !keep(&key.0) {
-                gone.push(key.clone());
-            }
-        });
-        for key in gone {
-            self.noted.remove(key.0.as_ref());
-        }
-        visited
-    }
-
-    pub(crate) fn remove_str(&mut self, location: &str) {
-        self.noted.remove(location);
-        self.others.remove(location);
-    }
-}
 
 pub(crate) struct CachedObjectStore {
     cache: Arc<NodeCache>,
@@ -341,66 +181,19 @@ impl CachedObjectStore {
         !self.ns.is_disabled() && (self.cacheable)(location)
     }
 
-    /// The object's size: noted, listed or from an earlier HEAD; else, for an
-    /// object with resident blocks (after a restart), the size their keys
-    /// carry; else a HEAD. With it, the version the metadata known with that
-    /// size pins: none for resident blocks, the HEAD's for a HEAD.
-    async fn size_and_pin(&self, location: &Path) -> Result<(u64, Pin)> {
-        if let Some(found) = self.ns.sizes.lock().size_and_pin(location) {
-            return Ok(found);
-        }
-        if let Some(info) = self.cache.resident_info(&self.ns.name, location) {
-            return Ok((info.size, Pin::default()));
-        }
-        let meta = self.head(location).await?;
-        Ok((meta.size, Pin::of(&meta)))
-    }
-
-    /// The object's metadata: listed or from an earlier HEAD; else its noted
-    /// size with the metadata its resident blocks carry when it is complete
-    /// (has a modification time), or the size alone; else, for an object
-    /// with resident blocks, the size their keys carry and the metadata
-    /// stored with them when it is complete; else a HEAD.
-    async fn meta(&self, location: &Path) -> Result<Known> {
-        let known = self.ns.sizes.lock().get(location);
-        if let Some(known) = known {
-            if known.meta.is_some() {
-                return Ok(known);
-            }
-            let meta = self.resident_meta(location, known.size);
-            if let Some(meta) = &meta {
-                self.ns.sizes.lock().insert_meta(meta.clone());
-            }
-            return Ok(Known {
-                size: known.size,
-                meta,
-            });
-        }
-        let resident = self.cache.resident_info(&self.ns.name, location);
-        if let Some(meta) = resident.and_then(|info| object_meta(location, info.size, &info.meta)) {
-            self.ns.sizes.lock().insert_meta(meta.clone());
-            return Ok(Known::full(meta));
-        }
-        self.head(location).await.map(Known::full)
-    }
-
-    /// The complete metadata stored with the object's resident blocks, when
-    /// they are of `size`.
-    fn resident_meta(&self, location: &Path, size: u64) -> Option<ObjectMeta> {
+    /// The metadata of the object's resident blocks: its record.
+    fn record(&self, location: &Path) -> Option<Arc<StoredMeta>> {
         self.cache
             .resident_info(&self.ns.name, location)
-            .filter(|info| info.size == size)
-            .and_then(|info| object_meta(location, size, &info.meta))
+            .map(|info| info.meta)
     }
 
-    /// A HEAD of the object, remembered.
+    /// A HEAD of the object, passed to the store and not counted.
     async fn head(&self, location: &Path) -> Result<ObjectMeta> {
-        let meta = self
+        Ok(self
             .head_opts(location, GetOptions::new().with_head(true), false)
             .await?
-            .meta;
-        self.ns.sizes.lock().insert_meta(meta.clone());
-        Ok(meta)
+            .meta)
     }
 
     /// A HEAD request, passed to the store; counted as a bypass when `count`.
@@ -434,53 +227,102 @@ impl CachedObjectStore {
         // the wrapper (an upload's admission among them) that starts after it
         // fails every later check.
         let stamp = self.cache.stamp(&self.ns, location);
-        // Without the object's size no block can be found: the store serves
-        // the read, or returns its own error.
-        let Ok(known) = self.meta(location).await else {
-            return self.pass(location, options).await;
+        let record = self.record(location);
+        let pin = record.as_deref().map(Pin::of_stored).unwrap_or_default();
+        let mut read = self.pinned(location, pin, stamp);
+        let (size, range, first, served) = if let Some(size) = read.size {
+            let range = match &options.range {
+                None => 0..size,
+                Some(r) => match r.as_range(size) {
+                    Ok(r) => r,
+                    Err(_) => return self.pass(location, options).await,
+                },
+            };
+            if range.is_empty() {
+                return self.pass(location, options).await;
+            }
+            let first = window_end(
+                range.start,
+                range.end,
+                self.cache.chunk_bytes(),
+                self.cache.block_bytes(),
+            );
+            match read.read_cached(range.start..first).await {
+                Ok(served) => (size, range, first, served),
+                Err(ReadError::Store(e)) => return Err(e),
+                // The read forgot the object.
+                Err(ReadError::Changed) => return self.pass(location, options).await,
+            }
+        } else {
+            // No size known: the first chunk's GET tells it. A suffix needs
+            // the size first, so it goes to the store.
+            let (start, end) = match &options.range {
+                None => (0, u64::MAX),
+                Some(GetRange::Offset(o)) => (*o, u64::MAX),
+                Some(GetRange::Bounded(r)) => (r.start, r.end),
+                Some(GetRange::Suffix(_)) => return self.pass(location, options).await,
+            };
+            if start >= end {
+                return self.pass(location, options).await;
+            }
+            let probed = window_end(
+                start,
+                end,
+                self.cache.chunk_bytes(),
+                self.cache.block_bytes(),
+            );
+            // Any error, a range past the end included, is the store's to
+            // answer.
+            let Ok(served) = read.read_cached(start..probed).await else {
+                return self.pass(location, options).await;
+            };
+            let Some(size) = served.version.size else {
+                return self.pass(location, options).await;
+            };
+            let range = match &options.range {
+                None => 0..size,
+                Some(r) => match r.as_range(size) {
+                    Ok(r) => r,
+                    Err(_) => return self.pass(location, options).await,
+                },
+            };
+            if range.is_empty() {
+                return self.pass(location, options).await;
+            }
+            // The parts cover `start` up to the chunk's end or the object's.
+            let first = probed.min(range.end);
+            read.size = Some(size);
+            (size, range, first, served)
         };
-        let size = known.size;
-        let pin = known.meta.as_ref().map(Pin::of).unwrap_or_default();
-        let range = match &options.range {
-            None => 0..size,
-            Some(r) => match r.as_range(size) {
-                Ok(r) => r,
-                Err(_) => return self.pass(location, options).await,
-            },
-        };
-        if range.is_empty() {
-            return self.pass(location, options).await;
-        }
-        let first = window_end(
-            range.start,
-            range.end,
-            self.cache.chunk_bytes(),
-            self.cache.block_bytes(),
-        );
-        let mut read = self.pinned(location, size, pin, stamp);
         let Served {
             parts,
             fetched_meta,
             ..
-        } = match read.read_cached(range.start..first).await {
-            Ok(served) => served,
-            Err(ReadError::Store(e)) => return Err(e),
-            // The read forgot the object.
-            Err(ReadError::Changed) => return self.pass(location, options).await,
-        };
-        let meta = if let Some(meta) = known.meta {
+        } = served;
+        let stored = record.filter(|r| r.size == Some(size));
+        let known = stored
+            .as_deref()
+            .and_then(|r| object_meta(location, size, r))
+            .or_else(|| fetched_meta.and_then(|m| object_meta(location, size, &m)));
+        let meta = if let Some(meta) = known {
             meta
         } else {
-            let reported = fetched_meta
-                .and_then(|m| object_meta(location, size, &m))
-                .or_else(|| self.resident_meta(location, size));
-            match reported {
-                Some(meta) => {
-                    self.ns.sizes.lock().insert_meta(meta.clone());
-                    meta
-                }
-                None => self.head(location).await?,
+            let meta = self.head(location).await?;
+            // Kept with the blocks, so the next read needs no HEAD. With no
+            // size: a HEAD never makes blocks servable.
+            if meta.size == size {
+                self.cache.note_meta(
+                    &read.stamp,
+                    &read.object,
+                    &StoredMeta {
+                        e_tag: meta.e_tag.clone(),
+                        last_modified: Some(meta.last_modified),
+                        version: meta.version.clone(),
+                        size: None,
+                    },
+                );
             }
+            meta
         };
         // Nothing has been handed out yet: any sign of another version sends
         // the whole read to the store. The rest of the read is pinned to the
@@ -517,7 +359,26 @@ impl CachedObjectStore {
             return self.pass_ranges(location, ranges).await;
         }
         let stamp = self.cache.stamp(&self.ns, location);
-        let Ok((size, pin)) = self.size_and_pin(location).await else {
+        let pin = self
+            .record(location)
+            .as_deref()
+            .map(Pin::of_stored)
+            .unwrap_or_default();
+        let mut read = self.pinned(location, pin, stamp);
+        // No size known: the first range's GET tells it.
+        let mut probed = None;
+        if read.size.is_none() {
+            let first = ranges[0].clone();
+            if first.start >= first.end {
+                return self.pass_ranges(location, ranges).await;
+            }
+            let Ok(served) = read.read_cached(first).await else {
+                return self.pass_ranges(location, ranges).await;
+            };
+            read.size = served.version.size;
+            probed = Some(served);
+        }
+        let Some(size) = read.size else {
             return self.pass_ranges(location, ranges).await;
         };
         // A range that ends past the object goes to the store unchanged: some
@@ -525,31 +386,22 @@ impl CachedObjectStore {
         if ranges.iter().any(|r| r.start >= r.end || r.end > size) {
             return self.pass_ranges(location, ranges).await;
         }
-        let read = self.pinned(location, size, pin, stamp);
+        let rest = &ranges[usize::from(probed.is_some())..];
         // Ranges fetched by separate GETs agree on one version, or the read
         // forgets the object.
-        let served: Result<Vec<Served>, ReadError> = stream::iter(ranges.iter().cloned())
+        let served: Result<Vec<Served>, ReadError> = stream::iter(rest.iter().cloned())
             .map(|r| read.read_cached(r))
             .buffered(RANGES_IN_FLIGHT)
             .try_collect()
             .await;
         let served = match served {
-            Ok(served) => served,
+            Ok(served) => probed.into_iter().chain(served).collect::<Vec<_>>(),
             Err(ReadError::Store(e)) => return Err(e),
             Err(ReadError::Changed) => return self.pass_ranges(location, ranges).await,
         };
         // No change of the path started meanwhile.
         if !self.cache.is_current(&read.stamp) {
             return self.pass_ranges(location, ranges).await;
-        }
-        // Later reads are pinned to the version this one fetched.
-        if read.pin == Pin::default()
-            && let Some(meta) = served
-                .iter()
-                .find_map(|s| s.fetched_meta.as_ref())
-                .and_then(|m| object_meta(location, size, m))
-        {
-            self.ns.sizes.lock().insert_meta(meta);
         }
         Ok(served.into_iter().map(|s| concat(s.parts)).collect())
     }
@@ -567,36 +419,20 @@ impl CachedObjectStore {
         self.inner.get_ranges(location, ranges).await
     }
 
-    /// A read of `location`, of `size` bytes, pinned to `pin`, under `stamp`.
-    fn pinned(&self, location: &Path, size: u64, pin: Pin, stamp: ReadStamp) -> PinnedRead {
+    /// A read of `location` pinned to `pin`, of the size it names (none
+    /// known: the read's first GET tells it), under `stamp`.
+    fn pinned(&self, location: &Path, pin: Pin, stamp: ReadStamp) -> PinnedRead {
         PinnedRead {
             cache: Arc::clone(&self.cache),
             ns: Arc::clone(&self.ns),
             inner: Arc::clone(&self.inner),
             path: location.clone(),
-            size,
-            object: self.cache.object_key(&self.ns, location, size),
+            size: pin.size,
+            object: self.cache.object_key(&self.ns, location),
             agreed: Mutex::new(pin.clone()),
             pin,
             stamp,
         }
-    }
-
-    /// `listed`, with the size and metadata of each cacheable object it lists
-    /// remembered.
-    fn remembering(
-        &self,
-        listed: BoxStream<'static, Result<ObjectMeta>>,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let ns = Arc::clone(&self.ns);
-        let cacheable = Arc::clone(&self.cacheable);
-        listed
-            .inspect(move |m| {
-                if let Ok(m) = m {
-                    remember(&ns, &cacheable, m);
-                }
-            })
-            .boxed()
     }
 
     /// Holds the cacheable paths of `paths` and evicts them durably. A
@@ -611,12 +447,6 @@ impl CachedObjectStore {
             .collect();
         let _evicted = hold.evict(cacheable).await;
         hold
-    }
-}
-
-fn remember(ns: &Namespace, cacheable: &Cacheable, meta: &ObjectMeta) {
-    if cacheable(&meta.location) {
-        ns.sizes.lock().insert_meta(meta.clone());
     }
 }
 
@@ -665,7 +495,8 @@ struct PinnedRead {
     ns: Arc<Namespace>,
     inner: Arc<dyn ObjectStore>,
     path: Path,
-    size: u64,
+    /// `None` until the read learned the object's size.
+    size: Option<u64>,
     object: ObjectKey,
     /// The version each GET asks for.
     pin: Pin,
@@ -1048,7 +879,7 @@ impl ObjectStore for CachedObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.remembering(self.inner.list(prefix))
+        self.inner.list(prefix)
     }
 
     fn list_with_offset(
@@ -1056,15 +887,11 @@ impl ObjectStore for CachedObjectStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.remembering(self.inner.list_with_offset(prefix, offset))
+        self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        let listed = self.inner.list_with_delimiter(prefix).await?;
-        for m in &listed.objects {
-            remember(&self.ns, &self.cacheable, m);
-        }
-        Ok(listed)
+        self.inner.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
@@ -1075,98 +902,5 @@ impl ObjectStore for CachedObjectStore {
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
         let _hold = self.hold(&[from, to]).await;
         self.inner.rename_opts(from, to, options).await
-    }
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-mod tests {
-    use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
-    use object_store::memory::InMemory;
-
-    use super::*;
-    use crate::NodeCacheConfig;
-
-    #[test]
-    fn reconciling_one_table_visits_only_its_noted_sizes() {
-        // Table names that share a string prefix ("t1", "t10") must not be
-        // visited for each other.
-        let (tables, files) = (40, 25);
-        let path = |t: usize, f: usize| Path::from(format!("tables/t{t}/f-{f}.vortex"));
-        let mut sizes = Sizes::default();
-        for t in 0..tables {
-            for f in 0..files {
-                sizes.note(&path(t, f), 100);
-            }
-        }
-        let visited = sizes.retain_noted(&Path::from("tables/t1"), |p| p == &path(1, 0));
-        assert_eq!(visited, files, "entries visited");
-        assert_eq!(sizes.size_of(&path(1, 0)), Some(100));
-        for f in 1..files {
-            assert_eq!(sizes.size_of(&path(1, f)), None, "t1 f-{f} kept");
-        }
-        for t in (0..tables).filter(|t| *t != 1) {
-            for f in 0..files {
-                assert_eq!(sizes.size_of(&path(t, f)), Some(100), "t{t} f-{f} dropped");
-            }
-        }
-        // The empty prefix reconciles the whole namespace.
-        let visited = sizes.retain_noted(&Path::from(""), |p| p.as_ref().starts_with("tables/t2/"));
-        assert_eq!(visited, (tables - 1) * files + 1, "entries visited");
-        assert_eq!(sizes.noted.len(), files);
-        assert_eq!(sizes.size_of(&path(2, 3)), Some(100));
-        assert_eq!(sizes.size_of(&path(3, 3)), None);
-    }
-
-    #[tokio::test]
-    async fn remembered_sizes_are_bounded() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        // A fixed volume, so the capacity does not depend on the machine.
-        let cache = NodeCache::open(NodeCacheConfig {
-            volume: Arc::new(crate::Space {
-                total: 1 << 40,
-                available: 1 << 40,
-            }),
-            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
-        })
-        .await
-        .expect("open");
-        let inner = Arc::new(InMemory::new());
-        let bound = 65_536;
-        let n = bound + 4_464;
-        for i in 0..n {
-            inner
-                .put(
-                    &Path::from(format!("t/obj-{i:06}")),
-                    PutPayload::from_static(b"x"),
-                )
-                .await
-                .expect("put");
-        }
-        let store = cache.wrap("s3://bucket/", inner, Arc::new(|_| true));
-        let listed = store
-            .list(None)
-            .try_collect::<Vec<_>>()
-            .await
-            .expect("list");
-        assert_eq!(listed.len(), n);
-        let ns = cache.namespace_for_test("s3://bucket/");
-        let mut metas = ns.sizes.lock();
-        assert_eq!(bound, MAX_SIZES);
-        // Exactly the bound is kept: the `bound` most recently listed objects
-        // (the in-memory store lists in path order), none listed before them.
-        assert_eq!(metas.others.len(), bound, "sizes remembered");
-        let name = |i: usize| Path::from(format!("t/obj-{i:06}"));
-        for i in [n - bound - 1, n - bound - 2, 0] {
-            assert!(metas.get(&name(i)).is_none(), "obj-{i:06} kept");
-        }
-        for i in [n - bound, n - bound + 1, n - bound / 2, n - 1] {
-            assert_eq!(
-                metas.get(&name(i)).map(|m| m.size),
-                Some(1),
-                "obj-{i:06} dropped"
-            );
-        }
     }
 }

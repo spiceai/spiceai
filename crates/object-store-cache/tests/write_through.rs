@@ -29,9 +29,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -314,9 +314,6 @@ async fn put_is_served_without_a_get() {
         cache.wait_idle().await;
     }
     assert_eq!(gets(&store), 0, "GETs");
-    // The upload reports no modification time, so the first read that
-    // returns metadata asks the store for it, once.
-    assert_eq!(heads(&store), 1, "HEADs");
     let stats = cache.stats();
     assert_eq!(stats.entries, 3, "{stats:?}");
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
@@ -727,6 +724,109 @@ async fn not_found_from_the_store_forgets_the_object() {
     assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
 }
 
+/// An upload reports no modification time, so the first read of its
+/// resident blocks that returns metadata asks the store for it, once: the
+/// answer is kept with the blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_opts_of_an_uploaded_object_heads_once() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/put.vortex");
+    let bytes = data(2, 2 * MIB + 117);
+    cached
+        .put(&p, PutPayload::from_bytes(bytes.clone()))
+        .await
+        .expect("put");
+    cache.wait_idle().await;
+    let want = store.inner.inner.head(&p).await.expect("store head");
+    let h = heads(&store);
+    for n in 0..2 {
+        let result = cached.get(&p).await.expect("get");
+        assert_eq!(result.meta, want, "get {n}: metadata");
+        assert_same(&result.bytes().await.expect("bytes"), &bytes, "get");
+        let got = cached.get_range(&p, MIB..MIB + 5).await.expect("range");
+        assert_same(&got, &slice(&bytes, MIB..MIB + 5), "range");
+    }
+    assert_eq!(heads(&store) - h, 1, "HEADs");
+    assert_eq!(gets(&store), 0, "GETs");
+}
+
+/// The metadata a HEAD added to an uploaded object's blocks is kept on disk:
+/// after a restart, reads of the object need neither a HEAD nor a GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploaded_object_metadata_survives_a_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let p = Path::from("t/put.vortex");
+    let bytes = data(3, MIB + 117);
+    let want = {
+        let cache = open(tmp.path()).await;
+        let cached = wrap(&cache, &store);
+        cached
+            .put(&p, PutPayload::from_bytes(bytes.clone()))
+            .await
+            .expect("put");
+        cache.wait_idle().await;
+        let meta = cached.get(&p).await.expect("get").meta;
+        assert_eq!(heads(&store), 1, "HEADs before the restart");
+        cache.close().await.expect("close");
+        meta
+    };
+    let cache = open_retrying(config(tmp.path()), Tuning::default()).await;
+    let cached = wrap(&cache, &store);
+    store.inner.fail_heads.store(true, Ordering::SeqCst);
+    let result = cached.get(&p).await.expect("get after the restart");
+    assert_eq!(result.meta, want, "metadata after the restart");
+    assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
+    assert_eq!((heads(&store), gets(&store)), (1, 0), "(HEADs, GETs)");
+}
+
+/// Metadata a read learns by HEAD while the upload's entries are still being
+/// written is kept with them once they land: later reads, after a restart
+/// too, need neither a HEAD nor a GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_learned_before_the_entries_land_is_kept() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let p = Path::from("t/put.vortex");
+    let bytes = data(4, MIB + 117);
+    let want = {
+        let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+        let gated = Arc::new(FaultStore::new(slabs));
+        gated.gate_puts.store(true, Ordering::SeqCst);
+        let cache = testing::with_block_store(
+            config(tmp.path()),
+            Tuning::default(),
+            Arc::clone(&gated) as Arc<dyn BlockStore>,
+        )
+        .expect("cache");
+        let cached = wrap(&cache, &store);
+        cached
+            .put(&p, PutPayload::from_bytes(bytes.clone()))
+            .await
+            .expect("put");
+        let result = cached.get(&p).await.expect("get while the entries wait");
+        let meta = result.meta.clone();
+        assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
+        assert_eq!(cache.stats().entries, 0, "an entry passed the gate");
+        assert_eq!(heads(&store), 1, "HEADs");
+        gated.open_gate();
+        cache.wait_idle().await;
+        cache.close().await.expect("close");
+        meta
+    };
+    let cache = open_retrying(config(tmp.path()), Tuning::default()).await;
+    assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+    let cached = wrap(&cache, &store);
+    store.inner.fail_heads.store(true, Ordering::SeqCst);
+    let result = cached.get(&p).await.expect("get after the restart");
+    assert_eq!(result.meta, want, "metadata after the restart");
+    assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
+    assert_eq!((heads(&store), gets(&store)), (1, 0), "(HEADs, GETs)");
+}
+
 /// A delete of the path while a multipart upload of it is in progress
 /// leaves the upload unadmitted, and so does one during a put: which change
 /// the store applied last is unknown to the cache, so not even the size is
@@ -772,11 +872,11 @@ async fn change_during_an_upload_admits_nothing() {
     assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
     assert_eq!(stats.entries, 0, "{stats:?}");
     // The store holds both uploads (each completed after its delete); each
-    // read asks the store for the size and the bytes.
+    // read learns the size and the bytes from one GET, with no HEAD.
     for (p, want) in [(&multi, &bytes), (&single, &single_bytes)] {
         let (h, g) = (heads(&store), gets(&store));
         assert_same(&get_all(&cached, p).await, want, "read from the store");
-        assert_eq!((heads(&store) - h, gets(&store) - g), (1, 1), "{p}");
+        assert_eq!((heads(&store) - h, gets(&store) - g), (0, 1), "{p}");
     }
 }
 

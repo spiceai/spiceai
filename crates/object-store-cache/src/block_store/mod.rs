@@ -37,9 +37,9 @@ use chrono::{DateTime, Utc};
 
 use crate::Result;
 
-/// The identity of one cached block: the object it belongs to (whose size
-/// keeps a rewritten object of another size from matching) and the block's
-/// index within it. Its encoding and digest are computed once, when the key
+/// The identity of one cached block: the object it belongs to and the
+/// block's index within it. The object's size is not part of it: it is in the
+/// object's metadata ([`StoredMeta::size`]), which every entry carries. Its encoding and digest are computed once, when the key
 /// is built, and shared by every clone.
 #[derive(Clone)]
 pub struct BlockKey {
@@ -53,12 +53,11 @@ impl BlockKey {
     /// The key of block `index` of `object`.
     #[must_use]
     pub fn new(object: ObjectKey, index: u64) -> Self {
-        let mut enc = Vec::with_capacity(object.store.len() + object.path.len() + 40);
+        let mut enc = Vec::with_capacity(object.store.len() + object.path.len() + 32);
         for s in [&*object.store, &*object.path] {
             enc.extend_from_slice(&(s.len() as u64).to_le_bytes());
             enc.extend_from_slice(s.as_bytes());
         }
-        enc.extend_from_slice(&object.object_size.to_le_bytes());
         enc.extend_from_slice(&object.block_size.to_le_bytes());
         enc.extend_from_slice(&index.to_le_bytes());
         let hash = blake3::hash(&enc);
@@ -86,8 +85,8 @@ impl BlockKey {
 
     /// Canonical byte encoding, stored in each entry and compared on read so a
     /// digest collision is a miss rather than another block's bytes: the
-    /// store and path each as a u64 length and their bytes, then the object
-    /// size, block size and index, all little-endian.
+    /// store and path each as a u64 length and their bytes, then the block
+    /// size and index, all little-endian.
     pub(crate) fn encoded(&self) -> &Arc<[u8]> {
         &self.enc
     }
@@ -114,26 +113,16 @@ impl BlockKey {
         let store = string()?;
         let path = string()?;
         let rest = buf.get(at..)?;
-        if rest.len() != 24 {
+        if rest.len() != 16 {
             return None;
         }
         let u = |i: usize| u64::from_le_bytes(rest[i..i + 8].try_into().unwrap_or_default());
         let object = ObjectKey {
             store,
             path,
-            object_size: u(0),
-            block_size: u(8),
+            block_size: u(0),
         };
-        Some(Self::new(object, u(16)))
-    }
-
-    /// The block's length in bytes: the block size, less for the object's
-    /// last block.
-    #[must_use]
-    pub fn block_len(&self) -> u64 {
-        let (size, block) = (self.object.object_size, self.object.block_size);
-        let start = self.index.saturating_mul(block);
-        start.saturating_add(block).min(size) - start.min(size)
+        Some(Self::new(object, u(8)))
     }
 
     /// 128-bit digest of the canonical encoding, used as the file name and
@@ -165,7 +154,6 @@ impl Debug for BlockKey {
         f.debug_struct("BlockKey")
             .field("store", &self.object.store)
             .field("path", &self.object.path)
-            .field("object_size", &self.object.object_size)
             .field("block_size", &self.object.block_size)
             .field("index", &self.index)
             .finish_non_exhaustive()
@@ -208,7 +196,6 @@ impl Digest {
 pub struct ObjectKey {
     pub store: Arc<str>,
     pub path: Arc<str>,
-    pub object_size: u64,
     pub block_size: u64,
 }
 
@@ -218,38 +205,34 @@ impl ObjectKey {
     pub fn block(&self, index: u64) -> BlockKey {
         BlockKey::new(self.clone(), index)
     }
-
-    /// Number of blocks the object has.
-    #[must_use]
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn blocks(&self) -> u64 {
-        self.object_size.div_ceil(self.block_size.max(1))
-    }
 }
 
 /// The object metadata kept with every cached object, so a restarted cache
-/// serves an object's metadata without asking the store: its e-tag, its
-/// modification time and its version, each `None` when the store did not
-/// report it.
+/// serves an object without asking the store: its size, e-tag, modification
+/// time and version, each `None` when it is not known. A block store serves
+/// an object's blocks only while its metadata holds a size.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct StoredMeta {
     pub e_tag: Option<String>,
     pub last_modified: Option<DateTime<Utc>>,
     pub version: Option<String>,
+    pub size: Option<u64>,
 }
 
 impl StoredMeta {
-    /// No e-tag and no modification time.
+    /// Nothing known.
     pub const NONE: StoredMeta = StoredMeta {
         e_tag: None,
         last_modified: None,
         version: None,
+        size: None,
     };
 
     /// Appends the encoding: a flags byte (bit 0 an e-tag, bit 1 a
-    /// modification time, bit 2 a version), then the time as seconds (i64)
-    /// and nanoseconds (u32), then the e-tag and then the version, each as a
-    /// u16 length and its bytes, little-endian. With an e-tag or version
+    /// modification time, bit 2 a version, bit 3 a size), then the time as
+    /// seconds (i64) and nanoseconds (u32), then the size (u64), then the
+    /// e-tag and then the version, each as a u16 length and its bytes,
+    /// little-endian. With an e-tag or version
     /// longer than `u16::MAX` bytes nothing is kept (flags 0): the metadata
     /// reads back as unknown, never as an object without one.
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
@@ -273,10 +256,16 @@ impl StoredMeta {
         if version.is_some() {
             flags |= 4;
         }
+        if self.size.is_some() {
+            flags |= 8;
+        }
         out.push(flags);
         if let Some(t) = self.last_modified {
             out.extend_from_slice(&t.timestamp().to_le_bytes());
             out.extend_from_slice(&t.timestamp_subsec_nanos().to_le_bytes());
+        }
+        if let Some(size) = self.size {
+            out.extend_from_slice(&size.to_le_bytes());
         }
         for (len, t) in [e_tag, version].into_iter().flatten() {
             out.extend_from_slice(&len.to_le_bytes());
@@ -284,15 +273,31 @@ impl StoredMeta {
         }
     }
 
-    /// False when `other` reports an e-tag or a version that differs from
-    /// one this metadata reports: the two name different versions.
+    /// False when `other` reports a size, an e-tag or a version that
+    /// differs from one this metadata reports: the two name different
+    /// versions.
     #[must_use]
     pub fn same_version(&self, other: &StoredMeta) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(a), Some(b)) => a == b,
             _ => true,
         };
-        same(&self.e_tag, &other.e_tag) && same(&self.version, &other.version)
+        let same_size = match (self.size, other.size) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        same_size && same(&self.e_tag, &other.e_tag) && same(&self.version, &other.version)
+    }
+
+    /// This metadata with every field `other` names and this one does not.
+    #[must_use]
+    pub fn merged(&self, other: &StoredMeta) -> StoredMeta {
+        StoredMeta {
+            e_tag: self.e_tag.clone().or_else(|| other.e_tag.clone()),
+            last_modified: self.last_modified.or(other.last_modified),
+            version: self.version.clone().or_else(|| other.version.clone()),
+            size: self.size.or(other.size),
+        }
     }
 
     /// The encoding alone.
@@ -306,7 +311,7 @@ impl StoredMeta {
     /// of bytes it took, or `None` for anything else.
     pub(crate) fn decode(buf: &[u8]) -> Option<(Self, usize)> {
         let flags = *buf.first()?;
-        if flags & !7 != 0 {
+        if flags & !15 != 0 {
             return None;
         }
         let mut at = 1usize;
@@ -316,6 +321,10 @@ impl StoredMeta {
             let nanos = u32::from_le_bytes(buf.get(at + 8..at + 12)?.try_into().ok()?);
             meta.last_modified = Some(DateTime::<Utc>::from_timestamp(secs, nanos)?);
             at += 12;
+        }
+        if flags & 8 != 0 {
+            meta.size = Some(u64::from_le_bytes(buf.get(at..at + 8)?.try_into().ok()?));
+            at += 8;
         }
         let text = |at: &mut usize| -> Option<String> {
             let len = usize::from(u16::from_le_bytes(buf.get(*at..*at + 2)?.try_into().ok()?));
@@ -333,18 +342,21 @@ impl StoredMeta {
         Some((meta, at))
     }
 
-    /// True when none of the e-tag, the modification time and the version
-    /// is known.
+    /// True when none of the size, the e-tag, the modification time and the
+    /// version is known.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.e_tag.is_none() && self.last_modified.is_none() && self.version.is_none()
+        self.e_tag.is_none()
+            && self.last_modified.is_none()
+            && self.version.is_none()
+            && self.size.is_none()
     }
 }
 
-/// What a store knows about an object it holds blocks of.
+/// What a store knows about an object it holds blocks of: its metadata,
+/// merged from every entry and index that named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectInfo {
-    pub size: u64,
     pub meta: Arc<StoredMeta>,
 }
 
@@ -429,19 +441,26 @@ pub trait BlockStore: Send + Sync + Debug {
     async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()>;
 
     /// The block's bytes, verified, or `None`. The entry is returned at the
-    /// length it was stored with; [`BlockStore::get_parts`] also checks that
-    /// length against the key.
+    /// length it was stored with, whatever its object's metadata holds.
     #[cfg(any(test, feature = "test-util"))]
     async fn get(&self, key: &BlockKey) -> Result<Option<Bytes>>;
 
-    /// For each `(key, part)`, the bytes of `part` of the block, verified
-    /// chunk by chunk, in input order. An entry whose length is not the
-    /// key's block length is corrupt and dropped. A failed read leaves only
-    /// its own parts unread; parts that verified are still returned.
+    /// For each `(key, part)`, the bytes of `part` of the block of an object
+    /// of `size` bytes, verified chunk by chunk, in input order. A block is
+    /// served only while its object's metadata holds exactly that size; any
+    /// other block is a miss, a block of an object whose size is not known
+    /// among them. An entry whose length is not the block's length in an
+    /// object of `size` bytes is corrupt and dropped. A failed read leaves
+    /// only its own parts unread; parts that verified are still returned.
     /// `located` is set to how many of `reads` the index lists before any
     /// disk read starts, so a caller that stops waiting knows how many
     /// resident blocks it gave up on.
-    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)], located: &AtomicUsize) -> Parts;
+    async fn get_parts(
+        &self,
+        size: u64,
+        reads: &[(BlockKey, Range<u64>)],
+        located: &AtomicUsize,
+    ) -> Parts;
 
     /// True when the index lists the block. Reads nothing from disk, so the
     /// block may still fail verification on `get`.
@@ -491,13 +510,20 @@ pub trait BlockStore: Send + Sync + Debug {
     /// block of.
     fn paths_under(&self, store: &str, prefix: &str) -> Vec<Arc<str>>;
     /// The objects at `paths` of namespace `store` the store holds at least
-    /// one block of: one per object size held at a path (normally one).
+    /// one block of: one per block size held at a path (normally one).
     fn object_keys(&self, store: &str, paths: &[Arc<str>]) -> Vec<ObjectKey>;
 
-    /// The size and metadata of object `path` of namespace `store` whose
-    /// blocks of `block_size` bytes the store holds, when it holds blocks of
-    /// exactly one size of that object.
+    /// The metadata of object `path` of namespace `store` whose blocks of
+    /// `block_size` bytes the store holds.
     fn object_info(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo>;
+
+    /// Merges the fields of `meta` the object's metadata does not hold into
+    /// it, in memory, when the store holds blocks of the object and `meta`
+    /// names the same version ([`StoredMeta::same_version`]); the next index
+    /// written for the object's blocks persists it. The caller vouches that
+    /// `meta` describes the object's resident blocks: a size given here makes
+    /// blocks written without one servable.
+    fn note_meta(&self, object: &ObjectKey, meta: &StoredMeta);
 
     fn counters(&self) -> StoreCounters;
 
@@ -520,43 +546,41 @@ mod tests {
 
     /// The key encoding is stored in every entry and its digest names the
     /// entry in the index, so both must stay byte for byte what they are: the
-    /// store and path each as a u64 length and their bytes, then the object
-    /// size, block size and index, all little-endian.
+    /// store and path each as a u64 length and their bytes, then the block
+    /// size and index, all little-endian. The encodings are written from that
+    /// layout and the digests computed with an independent BLAKE3
+    /// implementation (Python `blake3`), first 16 bytes.
     #[test]
     fn block_key_encoding_and_digest_are_pinned() {
-        for (store, path, object_size, block_size, index, enc, digest) in [
+        for (store, path, block_size, index, enc, digest) in [
             (
                 "s3://bucket/",
                 "t/a.vortex",
-                3u64 << 20,
                 1u64 << 20,
                 2u64,
-                "0c0000000000000073333a2f2f6275636b65742f0a00000000000000742f612e766f72746578000030000000000000001000000000000200000000000000",
-                "83831c60271727906bf4707337a06807",
+                "0c0000000000000073333a2f2f6275636b65742f0a00000000000000742f612e766f7274657800001000000000000200000000000000",
+                "621422f64b5b54bc3031e5f8498fc395",
             ),
             (
                 "",
                 "",
-                0,
                 1,
                 0,
-                "00000000000000000000000000000000000000000000000001000000000000000000000000000000",
-                "dfd62e8a27dbdb1d65613b91094c80cb",
+                "0000000000000000000000000000000001000000000000000000000000000000",
+                "41a958f52de61aa7fb082b3f240f529a",
             ),
             (
                 "gs://b/p/",
                 "d/\u{e9} x.parquet",
-                u64::MAX,
                 1 << 20,
                 (1 << 44) - 1,
-                "090000000000000067733a2f2f622f702f0e00000000000000642fc3a920782e70617271756574ffffffffffffffff0000100000000000ffffffffff0f0000",
-                "a69238e320b8c3418b1c27cb6366bfe8",
+                "090000000000000067733a2f2f622f702f0e00000000000000642fc3a920782e706172717565740000100000000000ffffffffff0f0000",
+                "20d5af7ed10552b0f816eeb2b3b7249c",
             ),
         ] {
             let object = ObjectKey {
                 store: Arc::from(store),
                 path: Arc::from(path),
-                object_size,
                 block_size,
             };
             let key = object.block(index);

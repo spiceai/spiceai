@@ -135,7 +135,12 @@ impl BlockStore for FaultStore {
         }
         self.inner.get(key).await
     }
-    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)], located: &AtomicUsize) -> Parts {
+    async fn get_parts(
+        &self,
+        size: u64,
+        reads: &[(BlockKey, Range<u64>)],
+        located: &AtomicUsize,
+    ) -> Parts {
         if self.slow_gets.load(Ordering::SeqCst) {
             // A stalled disk: the index answers, the read does not.
             let listed = reads.iter().filter(|(key, _)| self.inner.contains(key));
@@ -151,7 +156,7 @@ impl BlockStore for FaultStore {
                 }],
             };
         }
-        self.inner.get_parts(reads, located).await
+        self.inner.get_parts(size, reads, located).await
     }
     fn contains(&self, key: &BlockKey) -> bool {
         self.inner.contains(key)
@@ -194,6 +199,9 @@ impl BlockStore for FaultStore {
     }
     fn object_info(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo> {
         self.inner.object_info(store, path, block_size)
+    }
+    fn note_meta(&self, object: &ObjectKey, meta: &StoredMeta) {
+        self.inner.note_meta(object, meta);
     }
     fn counters(&self) -> StoreCounters {
         self.inner.counters()

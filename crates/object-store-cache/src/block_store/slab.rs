@@ -71,10 +71,17 @@ limitations under the License.
 //! - **CPU work runs off the async threads.** Encoding an entry and checking
 //!   its CRC32C run in the same blocking task as the file I/O.
 //! - **Objects.** The store keeps the digests of each object's resident
-//!   blocks (namespace, path, size, block size), rebuilt at open from the
-//!   `.idx` object tables, so the node cache finds an object's size after a
-//!   restart without asking the object store, and removing an object looks
-//!   at its own entries only.
+//!   blocks (namespace, path, block size) and the object's metadata, size
+//!   included, rebuilt at open from the `.idx` object tables, so the node
+//!   cache finds an object's size after a restart without asking the object
+//!   store, and removing an object looks at its own entries only. An object
+//!   table's metadata counts only for objects with a live entry in that slab,
+//!   so a slab whose entries of an object were all removed never lends the
+//!   object an old size or version.
+//! - **Format versions.** A slab written by another entry or index version
+//!   is quarantined at open: an `.idx` of another version does not verify,
+//!   and a slab without one whose first entry does not decode is dropped
+//!   rather than left on disk unlisted.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -111,7 +118,7 @@ const OPEN_CONCURRENCY: usize = 8;
 /// Open slab descriptors kept.
 const FD_CACHE: usize = 512;
 const IDX_MAGIC: [u8; 4] = *b"OSCI";
-const IDX_VERSION: u16 = 4;
+const IDX_VERSION: u16 = 5;
 /// Most blocking tasks one `get_parts` call spreads its independent reads
 /// over.
 const READ_TASKS: usize = 16;
@@ -584,7 +591,7 @@ fn open_slab(
 ///
 /// ```text
 /// magic "OSCI", version u16, reserved u16, entry count u32, object count u32
-/// objects: store length u32, store, path length u32, path, object size u64, block size u64,
+/// objects: store length u32, store, path length u32, path, block size u64,
 ///          metadata (StoredMeta::encode)
 /// entries: digest [16], offset u64, data length u32, object ordinal u32
 /// CRC32C u32 of everything before it
@@ -610,7 +617,6 @@ fn encode_idx(entries: &[IdxEntry], meta_of: impl Fn(&ObjectKey) -> StoredMeta) 
             out.extend_from_slice(&u32_len(s.len()));
             out.extend_from_slice(s.as_bytes());
         }
-        out.extend_from_slice(&o.object_size.to_le_bytes());
         out.extend_from_slice(&o.block_size.to_le_bytes());
         meta_of(o).encode_into(&mut out);
     }
@@ -671,7 +677,6 @@ fn decode_idx(buf: &[u8]) -> Option<Listed> {
         let key = Arc::new(ObjectKey {
             store,
             path,
-            object_size: r.u64()?,
             block_size: r.u64()?,
         });
         let (meta, used) = StoredMeta::decode(r.buf.get(r.at..)?)?;
@@ -752,6 +757,11 @@ fn data_verifies(file: &File, offset: u64, h: &codec::Header) -> std::io::Result
 /// verifies as well as a real one, and would serve bytes that were never
 /// written under its key. The entries after it are dropped, so they are
 /// later misses; the file still counts its whole length on disk.
+///
+/// A slab whose first entry does not verify is an
+/// [`std::io::ErrorKind::InvalidData`] error, and is quarantined: it was
+/// written by another format version (or its first write was torn), and
+/// nothing in it would be listed.
 fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)> {
     let file = owner_open(OpenOptions::new().read(true).write(true), path)?;
     let len = file.metadata()?.len();
@@ -796,6 +806,9 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
             ));
         }
         offset += entry_len;
+    }
+    if offset == 0 && len >= page_len {
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     let out = scanned
         .into_iter()
@@ -1039,11 +1052,18 @@ impl SlabStore {
             ..Slabs::default()
         };
 
-        // Object metadata, the newest slab's when several slabs list it.
+        // Object metadata, the newest slab's when several slabs list it. A
+        // slab's object table counts only for objects it still holds an
+        // entry of: one whose entries of the object were all removed (an
+        // overwrite's eviction) would otherwise lend the object the size and
+        // version of what it was.
         let mut metas: HashMap<ObjectKey, StoredMeta> = HashMap::new();
-        for (_, _, listed, _) in &loaded {
+        for (_, entries, listed, _) in &loaded {
+            let live: HashSet<&ObjectKey> = entries.iter().map(|e| &*e.object).collect();
             for (key, meta) in listed {
-                metas.insert((**key).clone(), meta.clone());
+                if live.contains(&**key) {
+                    metas.insert((**key).clone(), meta.clone());
+                }
             }
         }
         // A crash can leave a refused entry in a newer unsealed slab without
@@ -1122,14 +1142,7 @@ impl SlabStore {
             .into_iter()
             .map(|(ptr, (o, digests))| {
                 let meta = metas.get(&*o).unwrap_or(&StoredMeta::NONE);
-                let key = objects.acquire(
-                    &o.store,
-                    &o.path,
-                    o.object_size,
-                    o.block_size,
-                    digests,
-                    meta,
-                );
+                let key = objects.acquire(&o.store, &o.path, o.block_size, digests, meta);
                 (ptr, key)
             })
             .collect();
@@ -1687,14 +1700,7 @@ impl SlabStore {
                     self.unlisted(&mut objects, Some(&mut *slabs), &w.digest, &old);
                     out.superseded = Some((old.slab, old.offset));
                 }
-                let object = objects.acquire(
-                    &k.store,
-                    &k.path,
-                    k.object_size,
-                    k.block_size,
-                    [w.digest],
-                    w.meta,
-                );
+                let object = objects.acquire(&k.store, &k.path, k.block_size, [w.digest], w.meta);
                 index.insert(
                     w.digest,
                     Loc {
@@ -2257,16 +2263,24 @@ impl BlockStore for SlabStore {
 
     async fn get_parts(
         &self,
+        size: u64,
         reads: &[(BlockKey, Range<u64>)],
         located_out: &AtomicUsize,
     ) -> Parts {
         let located: Vec<Option<(Digest, Loc)>> = {
             let index = self.index.read();
+            let objects = self.objects.lock();
             reads
                 .iter()
                 .map(|(key, part)| {
                     // An empty part is a caller error, never a reason to read.
                     if part.start >= part.end {
+                        return None;
+                    }
+                    // Blocks of an object whose size is not known (an upload
+                    // that has not completed, or was cut short) or is another
+                    // one are never served.
+                    if objects.size_of(key.object()) != Some(size) {
                         return None;
                     }
                     let digest = key.digest();
@@ -2282,7 +2296,12 @@ impl BlockStore for SlabStore {
             .filter_map(|(pos, ((key, part), located))| {
                 let (digest, loc) = located?;
                 let part = usize::try_from(part.start).ok()?..usize::try_from(part.end).ok()?;
-                Some(plan(pos, key, digest, loc, part, key.block_len()))
+                let start = key.index().saturating_mul(key.object().block_size);
+                let expected = start
+                    .saturating_add(key.object().block_size)
+                    .min(size)
+                    .saturating_sub(start);
+                Some(plan(pos, key, digest, loc, part, expected))
             })
             .collect();
         self.read_planned(reads.len(), planned).await
@@ -2360,6 +2379,10 @@ impl BlockStore for SlabStore {
         self.objects.lock().info_of(store, path, block_size)
     }
 
+    fn note_meta(&self, object: &ObjectKey, meta: &StoredMeta) {
+        self.objects.lock().note_meta(object, meta);
+    }
+
     fn counters(&self) -> StoreCounters {
         StoreCounters {
             corrupt_reads: self.corrupt.load(Ordering::Relaxed),
@@ -2397,17 +2420,27 @@ mod tests {
         found.iter().map(|b| b.as_ref().map(Bytes::len)).collect()
     }
 
-    fn object(path: &str, object_size: u64, block_size: u64) -> ObjectKey {
+    fn object(path: &str, block_size: u64) -> ObjectKey {
         ObjectKey {
             store: "s3://bucket/".into(),
             path: path.into(),
-            object_size,
             block_size,
         }
     }
 
+    /// Block `i` of a 1 GiB object of 1 MiB blocks.
     fn key(i: u64) -> BlockKey {
-        object("t/a.vortex", 1 << 30, 1 << 20).block(i)
+        object("t/a.vortex", 1 << 20).block(i)
+    }
+
+    const KEY_OBJECT_SIZE: u64 = 1 << 30;
+
+    /// Metadata naming only the object's size.
+    fn sized(size: u64) -> StoredMeta {
+        StoredMeta {
+            size: Some(size),
+            ..StoredMeta::NONE
+        }
     }
 
     /// Block 0 of a 2 MiB object stored at 512 KiB instead of 1 MiB, then a
@@ -2417,23 +2450,20 @@ mod tests {
     async fn wrong_length_entry_does_not_poison_an_adjacent_entry() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SlabStore::open(tmp.path(), 8 << 20).await.expect("open");
-        let block = |index| object("t/a.vortex", 2 << 20, 1 << 20).block(index);
+        let block = |index| object("t/a.vortex", 1 << 20).block(index);
         let (first, second) = (block(0), block(1));
+        let meta = sized(2 << 20);
         let valid = Bytes::from(
             (0..1 << 20)
                 .map(|i| u8::try_from(i % 241).expect("byte"))
                 .collect::<Vec<_>>(),
         );
         store
-            .put(
-                &first,
-                Bytes::from(vec![0x51; 512 << 10]),
-                &StoredMeta::NONE,
-            )
+            .put(&first, Bytes::from(vec![0x51; 512 << 10]), &meta)
             .await
             .expect("put short entry");
         store
-            .put(&second, valid.clone(), &StoredMeta::NONE)
+            .put(&second, valid.clone(), &meta)
             .await
             .expect("put valid entry");
         let (a, b) = {
@@ -2451,6 +2481,7 @@ mod tests {
 
         let parts = store
             .get_parts(
+                2 << 20,
                 &[(first.clone(), 0..1 << 20), (second.clone(), 0..1 << 20)],
                 &AtomicUsize::new(0),
             )
@@ -2477,7 +2508,7 @@ mod tests {
         let reopened = SlabStore::open(tmp.path(), 8 << 20).await.expect("reopen");
         assert!(!reopened.contains(&first), "the short entry came back");
         let found = reopened
-            .get_parts(&[(second, 0..1 << 20)], &AtomicUsize::new(0))
+            .get_parts(2 << 20, &[(second, 0..1 << 20)], &AtomicUsize::new(0))
             .await
             .found;
         assert!(found == vec![Some(valid)], "block 1 after reopen");
@@ -2501,7 +2532,7 @@ mod tests {
         let (bad, good) = (key(0), key(1));
         for k in [&bad, &good] {
             store
-                .put(k, bytes.clone(), &StoredMeta::NONE)
+                .put(k, bytes.clone(), &sized(KEY_OBJECT_SIZE))
                 .await
                 .expect("put");
         }
@@ -2517,6 +2548,7 @@ mod tests {
 
         let parts = store
             .get_parts(
+                KEY_OBJECT_SIZE,
                 &[(bad.clone(), 0..4096), (good.clone(), 4096..8192)],
                 &AtomicUsize::new(0),
             )
@@ -2556,13 +2588,14 @@ mod tests {
         let keys = [key(0), key(1), key(2)];
         for k in &keys {
             store
-                .put(k, bytes.clone(), &StoredMeta::NONE)
+                .put(k, bytes.clone(), &sized(KEY_OBJECT_SIZE))
                 .await
                 .expect("put");
         }
 
         let parts = store
             .get_parts(
+                KEY_OBJECT_SIZE,
                 &[
                     (keys[0].clone(), 17..17),
                     (keys[1].clone(), 23..11),
@@ -2575,6 +2608,7 @@ mod tests {
         assert_eq!(lens(&parts.found), vec![None, None, None]);
         let parts = store
             .get_parts(
+                KEY_OBJECT_SIZE,
                 &[(keys[0].clone(), 5..5), (keys[1].clone(), 100..200)],
                 &AtomicUsize::new(0),
             )
@@ -2605,11 +2639,15 @@ mod tests {
         );
         let key = key(0);
         store
-            .put(&key, bytes.clone(), &StoredMeta::NONE)
+            .put(&key, bytes.clone(), &sized(KEY_OBJECT_SIZE))
             .await
             .expect("put");
         let mut got = store
-            .get_parts(&[(key.clone(), 70_000..71_024)], &AtomicUsize::new(0))
+            .get_parts(
+                KEY_OBJECT_SIZE,
+                &[(key.clone(), 70_000..71_024)],
+                &AtomicUsize::new(0),
+            )
             .await
             .found;
         let got = got.pop().flatten().expect("resident part");
@@ -2705,7 +2743,7 @@ mod tests {
     async fn removing_an_object_visits_only_its_entries() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SlabStore::open(tmp.path(), 64 << 10).await.expect("open");
-        let block = |path: &str, index| object(path, 64 << 10, 1 << 10).block(index);
+        let block = |path: &str, index| object(path, 1 << 10).block(index);
         let others = 2_000u64;
         for i in 0..others {
             store
@@ -2737,7 +2775,7 @@ mod tests {
         assert_eq!(store.len(), others + 5);
         let object = |path: &str| {
             let keys = store.object_keys("s3://bucket/", &[path.into()]);
-            assert_eq!(keys.len(), 1, "one size of {path}");
+            assert_eq!(keys.len(), 1, "one object at {path}");
             keys
         };
 

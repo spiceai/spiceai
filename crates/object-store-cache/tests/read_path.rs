@@ -25,7 +25,7 @@ limitations under the License.
 
 use std::fmt;
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -40,15 +40,13 @@ use object_store::{
     CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
-use object_store_cache::testing::{
-    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning,
-};
+use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use tokio::sync::Notify;
 
 use crate::support::{
     FaultStore, MIB, TestStore, ThreadGate, all_paths, assert_same, config, dat_bytes, data,
-    find_in_slabs, flip_byte, put, slice,
+    find_in_slabs, flip_byte, put, slab_names, slice,
 };
 
 struct Rng(u64);
@@ -65,52 +63,21 @@ impl Rng {
     }
 }
 
-/// Re-encodes the one-entry fixture as entry version 2 and slab-index
-/// version 3, including their checksums.
-fn write_old_format(dir: &std::path::Path) {
-    const HEADER: usize = 4096;
-    let mut dat = None;
-    let mut idx = None;
-    for entry in std::fs::read_dir(dir.join("slabs")).expect("list slabs") {
+/// Copies the slab files of `tests/fixtures/previous-format`, written by the
+/// previous entry (3) and index (4) formats, into `dir/slabs`: one sealed,
+/// indexed slab holding block 0 of `d/old-indexed.vortex` (4096 bytes of
+/// 0xA1) and one slab without an index, as a crash leaves it, holding block
+/// 0 of `d/old-unindexed.vortex` (4096 bytes of 0xB2); 4096-byte blocks,
+/// both objects 4096 bytes.
+fn copy_previous_format(dir: &std::path::Path) {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/previous-format/slabs");
+    let to = dir.join("slabs");
+    std::fs::create_dir_all(&to).expect("slab dir");
+    for entry in std::fs::read_dir(&from).expect("list fixture") {
         let path = entry.expect("entry").path();
-        match path.extension().and_then(|extension| extension.to_str()) {
-            Some("dat") => dat = Some(path),
-            Some("idx") => idx = Some(path),
-            _ => {}
-        }
+        std::fs::copy(&path, to.join(path.file_name().expect("name"))).expect("copy fixture");
     }
-    let dat = dat.expect("slab data");
-    let mut page = vec![0u8; HEADER];
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&dat)
-        .expect("open slab data");
-    file.read_exact_at(&mut page, 0).expect("read header");
-    let meta_len = usize::from(u16::from_le_bytes([page[6], page[7]]));
-    let key_len = usize::from(u16::from_le_bytes([page[8], page[9]]));
-    let chunk_len = 1usize << page[10];
-    let data_len = u32::from_le_bytes(page[12..16].try_into().expect("data length")) as usize;
-    let table = 24 + key_len + meta_len;
-    let table_end = table + data_len.div_ceil(chunk_len) * 4;
-    page[4..6].copy_from_slice(&2u16.to_le_bytes());
-    page[8..12].copy_from_slice(
-        &u32::try_from(key_len)
-            .expect("old key length")
-            .to_le_bytes(),
-    );
-    page[table..table_end].fill(0);
-    let crc = testing::crc32c_concat(&page[0..20], &page[24..table]);
-    page[20..24].copy_from_slice(&crc.to_le_bytes());
-    file.write_all_at(&page, 0).expect("write old header");
-
-    let idx = idx.expect("slab index");
-    let mut index = std::fs::read(&idx).expect("read index");
-    let crc_at = index.len() - 4;
-    index[4..6].copy_from_slice(&3u16.to_le_bytes());
-    let crc = crc_fast::crc32_iscsi(&index[..crc_at]);
-    index[crc_at..].copy_from_slice(&crc.to_le_bytes());
-    std::fs::write(idx, index).expect("write old index");
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +163,25 @@ fn random_op(rng: &mut Rng, size: u64) -> Op {
     }
 }
 
+/// The store reads `op` costs once every block it reads is resident, given
+/// the store's answer `want` for an object of `size` bytes. A read with no
+/// bytes to serve, and `get_ranges` with a range past the end, reach the
+/// store. An empty object never has a resident block, so its size is never
+/// known: a read that needs the size first sends a GET to learn it, finds
+/// nothing to serve, and then reaches the store.
+fn store_reads(op: &Op, size: u64, want: &Outcome) -> u64 {
+    let past_end = matches!(op, Op::Ranges(rs) if rs.iter().any(|r| r.end > size));
+    let passed = u64::from(want.served_bytes() == 0 || past_end);
+    let probed = size == 0
+        && match op {
+            Op::Range(r) | Op::Opts(Some(GetRange::Bounded(r))) => r.start < r.end,
+            Op::Ranges(rs) => rs.first().is_some_and(|r| r.start < r.end),
+            Op::Opts(Some(GetRange::Suffix(_))) => false,
+            Op::Opts(Some(GetRange::Offset(_)) | None) => true,
+        };
+    passed + u64::from(probed)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ranges_match_inner_store() {
     let seed: u64 = std::env::var("OSC_SEED")
@@ -275,10 +261,7 @@ async fn ranges_match_inner_store() {
                 summarize(&want)
             );
             if pass == 0 {
-                // `get_ranges` with a range past the end reaches the store.
-                let past_end =
-                    matches!(op, Op::Ranges(rs) if rs.iter().any(|r| r.end > objects[*o].1));
-                store_reads_per_pass += u64::from(want.served_bytes() == 0 || past_end);
+                store_reads_per_pass += store_reads(op, objects[*o].1, &want);
             }
         }
         cache.wait_idle().await;
@@ -328,6 +311,63 @@ async fn ranges_match_inner_store() {
         before = stats;
     }
     assert!(before.hits > 0);
+}
+
+/// Every read of a cold object (no size known, so the read learns it from
+/// its first GET, which may end past the object) answers as the store does,
+/// and so does the same read once its blocks are resident: a fresh object
+/// per op, sizes at and around block boundaries, ranges that end past the
+/// object or start at its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_reads_match_inner_store() {
+    let seed: u64 = std::env::var("OSC_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x0C01_D5EE);
+    eprintln!("cold_reads_match_inner_store seed={seed} (rerun with OSC_SEED={seed})");
+    let mut rng = Rng((seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1);
+    let store = Arc::new(TestStore::default());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let sizes = [0, 1, MIB - 1, MIB, MIB + 1, 2 * MIB, 3 * MIB - 1];
+    let mut served = 0;
+    for n in 0..400u64 {
+        let size = match rng.below(2) {
+            0 => sizes[usize::try_from(rng.below(sizes.len() as u64)).expect("index")],
+            _ => rng.below(5 * MIB),
+        };
+        let path = Path::from(format!("d/cold-{n}.vortex"));
+        put(&store, path.as_ref(), &data(seed ^ n, size)).await;
+        let op = random_op(&mut rng, size);
+        let want = run_op(&store.inner, &path, &op).await;
+        for read in ["cold", "resident"] {
+            let got = run_op(cached.as_ref(), &path, &op).await;
+            assert!(
+                got == want,
+                "seed {seed} op {n} ({read}): {path} (size {size}) {op:?}: cached {} vs store {}",
+                summarize(&got),
+                summarize(&want)
+            );
+            cache.wait_idle().await;
+        }
+        served += want.served_bytes();
+    }
+    let stats = cache.stats();
+    eprintln!("{stats:?}");
+    assert!(
+        served > 0 && stats.hits > 0,
+        "seed {seed}: nothing served: {stats:?}"
+    );
+    assert_eq!(
+        (stats.read_errors, stats.fill_errors, stats.evict_errors),
+        (0, 0, 0),
+        "seed {seed}: cache errors"
+    );
 }
 
 fn summarize(o: &Outcome) -> String {
@@ -890,57 +930,59 @@ async fn corrupt_requested_chunk_is_dropped_and_refetched() {
 
 #[tokio::test]
 async fn old_format_directory_is_quarantined_and_refilled() {
+    // The store holds other bytes under the fixture's paths, so a block of
+    // the previous format that was served would show.
     let store = Arc::new(TestStore::default());
-    let obj = data(0x0D1D_F04D, MIB);
-    put(&store, "d/old.vortex", &obj).await;
+    let paths = ["d/old-indexed.vortex", "d/old-unindexed.vortex"];
+    let objects: Vec<Bytes> = (0..2).map(|i| data(0x0D1D_F04D + i, 4096)).collect();
+    for (p, obj) in paths.iter().zip(&objects) {
+        put(&store, p, obj).await;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let key = BlockKey::new(
-        ObjectKey {
-            store: "s3://bucket/".into(),
-            path: "d/old.vortex".into(),
-            object_size: MIB,
-            block_size: MIB,
-        },
-        0,
-    );
-    let slabs = SlabStore::open(tmp.path(), 8 * MIB)
-        .await
-        .expect("open slabs");
-    slabs
-        .put(&key, obj.clone(), &StoredMeta::NONE)
-        .await
-        .expect("put old entry");
-    slabs.close().await.expect("close slabs");
-    drop(slabs);
-    write_old_format(tmp.path());
+    copy_previous_format(tmp.path());
 
-    let cache = NodeCache::open(config(tmp.path()))
+    let tuning = Tuning {
+        block_bytes: 4096,
+        ..Tuning::default()
+    };
+    let cache = testing::open_with(config(tmp.path()), tuning)
         .await
         .expect("open cache");
     let stats = cache.stats();
-    assert_eq!(stats.quarantined_slabs, 1, "{stats:?}");
-    assert_eq!(stats.entries, 0, "old entry was listed: {stats:?}");
+    assert_eq!(stats.slabs_at_open, 2, "{stats:?}");
+    assert_eq!(stats.quarantined_slabs, 2, "{stats:?}");
+    assert_eq!(stats.entries, 0, "old entries were listed: {stats:?}");
+    assert_eq!(
+        slab_names(tmp.path()),
+        Vec::<String>::new(),
+        "the old slabs' files"
+    );
     let cached = cache.wrap(
         "s3://bucket/",
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let path = Path::from("d/old.vortex");
-    let range = 77..77 + 32_000;
-    let first = cached
-        .get_range(&path, range.clone())
-        .await
-        .expect("refill");
-    let expected = usize::try_from(range.start).expect("range start")
-        ..usize::try_from(range.end).expect("range end");
-    assert_same(&first, &obj.slice(expected.clone()), "refilled bytes");
-    assert_eq!(store.gets(), 1, "old entry was served");
+    for (i, (p, obj)) in paths.iter().zip(&objects).enumerate() {
+        let path = Path::from(*p);
+        let got = cached.get_range(&path, 7..4000).await.expect("refill");
+        assert_same(&got, &obj.slice(7..4000), "refilled bytes");
+        assert_eq!(store.gets(), i as u64 + 1, "{p}: an old entry was served");
+    }
     cache.wait_idle().await;
     let hits = cache.stats().hits;
-    let second = cached.get_range(&path, range.clone()).await.expect("hit");
-    assert_same(&second, &obj.slice(expected), "bytes after refill");
-    assert_eq!(store.gets(), 1, "refilled entry missed");
-    assert_eq!(cache.stats().hits - hits, 1, "refilled entry was not hit");
+    for (p, obj) in paths.iter().zip(&objects) {
+        let got = cached
+            .get_range(&Path::from(*p), 7..4000)
+            .await
+            .expect("hit");
+        assert_same(&got, &obj.slice(7..4000), "bytes after refill");
+    }
+    assert_eq!(store.gets(), 2, "a refilled entry missed");
+    assert_eq!(
+        cache.stats().hits - hits,
+        2,
+        "refilled entries were not hit"
+    );
 }
 
 #[tokio::test]
@@ -1546,8 +1588,6 @@ async fn failed_shared_fetch_wakes_waiters() {
     put(&store, "d/a.vortex", &obj).await;
     let gate = Arc::new(Notify::new());
     let p = Path::from("d/a.vortex");
-    *store.stall.lock() = Some((p.clone(), Arc::clone(&gate)));
-    store.fail_stalled.store(true, Ordering::SeqCst);
     let tmp = tempfile::tempdir().expect("tempdir");
     // A wait long enough that only the leader's failure can end it in time.
     let options = Tuning {
@@ -1562,6 +1602,12 @@ async fn failed_shared_fetch_wakes_waiters() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
+    // Block 1 resident, so the object's size is known and the leader's
+    // failed fetch is the read's answer.
+    cached.get_range(&p, MIB..MIB + 10).await.expect("block 1");
+    cache.wait_idle().await;
+    *store.stall.lock() = Some((p.clone(), Arc::clone(&gate)));
+    store.fail_stalled.store(true, Ordering::SeqCst);
 
     let started = store.get_started.notified();
     let leader = {
@@ -1600,10 +1646,10 @@ async fn failed_shared_fetch_wakes_waiters() {
     );
     let stats = cache.stats();
     assert_eq!(stats.shared_wait_timeouts, 0, "{stats:?}");
-    assert_eq!(store.gets(), 2);
-    // The follower read the store directly: nothing was written.
+    assert_eq!(store.gets(), 3);
+    // The follower read the store directly: nothing more was written.
     cache.wait_idle().await;
-    assert_eq!(cache.stats().entries, 0);
+    assert_eq!(cache.stats().entries, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1675,8 +1721,10 @@ async fn abandoned_stalled_fill_is_released() {
     assert_eq!(cache.stats().entries, 0);
 }
 
+/// A cold read sends no HEAD: with every HEAD refused, `get`, `get_range`
+/// and `get_ranges` are still served through the cache, and fill it.
 #[tokio::test]
-async fn failed_head_reads_from_store() {
+async fn cold_read_needs_no_head() {
     let store = Arc::new(TestStore::default());
     let obj = data(17, 3 * MIB);
     put(&store, "d/a.vortex", &obj).await;
@@ -1715,22 +1763,52 @@ async fn failed_head_reads_from_store() {
     );
     cache.wait_idle().await;
     let stats = cache.stats();
-    assert_eq!(stats.bypass_reads, 3, "{stats:?}");
-    assert_eq!(stats.entries, 0, "{stats:?}");
-    assert_eq!(store.heads.load(Ordering::SeqCst), 3);
+    assert_eq!(stats.bypass_reads, 0, "{stats:?}");
+    assert_eq!(stats.entries, 3, "{stats:?}");
+    assert_eq!(store.heads.load(Ordering::SeqCst), 0, "HEADs sent");
+}
 
-    // With HEAD answered again, the object is cached.
-    store.fail_heads.store(false, Ordering::SeqCst);
+/// The first read of each object, by `get`, `get_range` or `get_ranges`,
+/// sends one GET and no HEAD, and `get` returns the store's metadata.
+#[tokio::test]
+async fn cold_read_sends_no_head() {
+    let store = Arc::new(TestStore::default());
+    let paths = ["d/get.vortex", "d/range.vortex", "d/ranges.vortex"];
+    let objects: Vec<Bytes> = (0..3).map(|i| data(60 + i, 2 * MIB + 17)).collect();
+    for (p, obj) in paths.iter().zip(&objects) {
+        put(&store, p, obj).await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let [get, range, ranges] = paths.map(Path::from);
+
+    let result = cached.get(&get).await.expect("get");
+    let want = store.inner.head(&get).await.expect("store head");
+    assert_eq!(result.meta, want, "metadata");
+    assert_eq!(result.range, 0..2 * MIB + 17);
+    assert_same(&result.bytes().await.expect("bytes"), &objects[0], "get");
     let got = cached
-        .get(&p)
+        .get_range(&range, MIB..2 * MIB + 3)
         .await
-        .expect("get")
-        .bytes()
+        .expect("range");
+    assert_same(
+        &got,
+        &objects[1].slice((1 << 20)..(2 << 20) + 3),
+        "get_range",
+    );
+    let got = cached
+        .get_ranges(&ranges, &[0..10, 20..30])
         .await
-        .expect("bytes");
-    assert_same(&got, &obj, "get after HEAD recovers");
-    cache.wait_idle().await;
-    assert_eq!(cache.stats().entries, 3);
+        .expect("ranges");
+    assert_same(&got[0], &objects[2].slice(0..10), "get_ranges[0]");
+    assert_same(&got[1], &objects[2].slice(20..30), "get_ranges[1]");
+    assert_eq!(store.heads.load(Ordering::SeqCst), 0, "HEADs");
+    assert_eq!(store.gets(), 3, "GETs: one per object");
 }
 
 #[tokio::test]
@@ -2375,55 +2453,12 @@ async fn first_bytes_are_handed_out_before_later_gets_finish() {
     assert_eq!(at, size);
 }
 
-/// Sizes noted for live files are all kept, however many there are, until
-/// a reconcile drops the file: past 65,536 noted files a read still needs no
-/// HEAD, and a dropped file's next read asks the store for its size again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_noted_size_is_kept_until_reconciled_away() {
-    let store = Arc::new(TestStore::default());
-    let first = Path::from("d/f-000000.vortex");
-    let bytes = data(43, MIB + 5);
-    put(&store, first.as_ref(), &bytes).await;
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
-    let cached = cache.wrap(
-        "s3://bucket/",
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-        all_paths(),
-    );
-    let files = 70_000;
-    for i in 0..files {
-        let size = if i == 0 { MIB + 5 } else { 1 };
-        cache.note_size(
-            "s3://bucket/",
-            &Path::from(format!("d/f-{i:06}.vortex")),
-            size,
-        );
-    }
-    let heads = || store.heads.load(Ordering::SeqCst);
-    let got = cached.get_range(&first, 0..MIB + 5).await.expect("read");
-    assert_same(&got, &bytes, "first noted file");
-    assert_eq!(heads(), 0, "the first of {files} noted sizes was kept");
-
-    cache
-        .evict_unreferenced("s3://bucket/", &Path::from("d"), |p| *p != first)
-        .await;
-    cache.wait_idle().await;
-    let got = cached
-        .get_range(&first, 0..MIB + 5)
-        .await
-        .expect("read again");
-    assert_same(&got, &bytes, "after the reconcile dropped it");
-    assert_eq!(
-        heads(),
-        1,
-        "a file the reconcile dropped is sized by the store again"
-    );
-}
-
+/// After a restart, an object with resident blocks is served from them
+/// with no request, and objects without are read with one GET each and no
+/// HEAD: the size comes from the blocks' metadata or from the GET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[expect(clippy::single_range_in_vec_init, reason = "lists of one byte range")]
-async fn noted_size_needs_no_head_after_a_restart() {
+async fn resident_object_after_a_restart_needs_no_head_or_get() {
     let store = Arc::new(TestStore::default());
     let a = Path::from("d/a.vortex");
     let b = Path::from("d/b.vortex");
@@ -2461,9 +2496,6 @@ async fn noted_size_needs_no_head_after_a_restart() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    for (p, size) in [(&a, 3 * MIB), (&b, 2 * MIB), (&c, MIB)] {
-        cache.note_size("s3://bucket/", p, size);
-    }
     let calls = || {
         (
             store.heads.load(Ordering::SeqCst),
@@ -2472,7 +2504,7 @@ async fn noted_size_needs_no_head_after_a_restart() {
     };
     let usize_of = |n: u64| usize::try_from(n).expect("usize");
 
-    // Resident blocks of a sized object: no request at all.
+    // Resident blocks: no request at all.
     let before = calls();
     let got = cached
         .get_ranges(&a, &[0..10, MIB..2 * MIB + 7])
@@ -2488,8 +2520,8 @@ async fn noted_size_needs_no_head_after_a_restart() {
     assert_same(&got, &a_bytes.slice(5..usize_of(MIB)), "a 5..MiB");
     assert_eq!(calls(), before, "(HEADs, GETs) for resident blocks");
 
-    // Missing blocks of a sized object: one GET each, no HEAD, by
-    // `get_ranges` and by `get_opts` (whose metadata comes from the GET).
+    // No resident blocks: one GET each, no HEAD, by `get_ranges` and by
+    // `get_opts` (whose metadata comes from the GET).
     let got = cached.get_ranges(&b, &[0..2 * MIB]).await.expect("b");
     assert_same(&got[0], &b_bytes, "b");
     assert_eq!(calls(), (before.0, before.1 + 1), "(HEADs, GETs) for b");

@@ -657,11 +657,14 @@ async fn delete_evicts_before_store_delete() {
         .bytes()
         .await
         .expect("bytes");
-    // Cache the whole file, then retire it.
+    // Cache the whole file, then retire it. The probe answers from landed
+    // entries: one served while still being written needs the location for
+    // the file's modification time, which an upload does not report.
     node.data_store
         .get_range(&old_path, 0..old_size)
         .await
         .expect("read");
+    cache.wait_idle().await;
     assert!(resident(&node, &old_path, 0..old_size).await);
     write(&table, rows(1_000, 1_049), InsertOp::Overwrite).await;
 
