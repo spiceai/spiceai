@@ -4998,7 +4998,7 @@ async fn a_merge_turned_away_by_a_pass_sharing_the_compaction_lock_runs_at_its_r
     let flushed = provider.checkpoint_inlined_data().await;
     // The pass the flush asks for finds the lock shared, and the lock records it.
     let turned_away = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !*provider.compaction_lock.turned_away.lock() {
+        while !provider.compaction_lock.record.lock().turned_away {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })

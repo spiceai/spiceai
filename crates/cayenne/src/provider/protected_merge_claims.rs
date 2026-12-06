@@ -25,6 +25,11 @@ limitations under the License.
 //! protected run, so it claims no run and no tier, but it reserves its input
 //! bytes here, so the table's concurrent merges together stay within one pass
 //! budget.
+//!
+//! A merge drops its claim or reservation before its compaction-lock guard, so
+//! the guard's release sees it gone: a merge plan that declined while claims
+//! were held waits here for them to clear, and the release of the last
+//! claimant's guard asks for the pass.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,6 +42,8 @@ use parking_lot::Mutex;
 pub(crate) struct ProtectedMergeClaims {
     next_claim_id: u64,
     claims: Vec<ProtectedMergeClaim>,
+    /// A merge plan that saw claims declined, and waits for every claim to clear.
+    waiter: bool,
 }
 
 #[derive(Debug)]
@@ -64,7 +71,29 @@ impl ProtectedMergeClaims {
                 .iter()
                 .filter(|claim| claim.tier.is_some())
                 .count(),
+            held: self.claims.len(),
         }
+    }
+
+    /// Records that a merge plan that saw claims declined and waits for them to
+    /// clear. `false`, recording nothing, when none remain.
+    pub(crate) fn wait_until_cleared(&mut self) -> bool {
+        let held = !self.claims.is_empty();
+        self.waiter |= held;
+        held
+    }
+
+    /// Whether a merge plan waits for the claims to clear.
+    #[cfg(test)]
+    pub(crate) fn is_waited_on(&self) -> bool {
+        self.waiter
+    }
+
+    /// Takes the waiting plan once no claim remains: whether one waited.
+    pub(crate) fn take_waiter_once_cleared(&mut self) -> bool {
+        let cleared = self.waiter && self.claims.is_empty();
+        self.waiter &= !cleared;
+        cleared
     }
 
     fn claimed_bytes(&self) -> u64 {
@@ -151,11 +180,18 @@ pub(crate) struct ProtectedMergeClaimsView {
     bytes: u64,
     min_tier: Option<u32>,
     merges: usize,
+    /// Claims and reservations, of subset and datalake merges alike.
+    held: usize,
 }
 
 impl ProtectedMergeClaimsView {
     pub(crate) fn len(&self) -> usize {
         self.merges
+    }
+
+    /// Whether no running merge held a claim or a reservation.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.held == 0
     }
 
     pub(crate) fn is_claimed(&self, snapshot_id: &str) -> bool {
