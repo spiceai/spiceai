@@ -1181,6 +1181,11 @@ async fn stalled_resident_lookup_reads_from_the_store() {
     }
     let stats = cache.stats();
     assert_eq!(stats.shared_wait_timeouts, 0, "{stats:?}");
+    // Every block of both reads is resident: 3 blocks, then 2. A timeout is
+    // neither a hit nor a read error.
+    assert_eq!(stats.lookup_timeouts, 3 + 2, "{stats:?}");
+    assert_eq!(stats.hits, 0, "{stats:?}");
+    assert_eq!(stats.read_errors, 0, "{stats:?}");
     // Blocks already resident are not written again.
     cache.wait_idle().await;
     assert_eq!(cache.stats().fill_bytes, 3 * MIB, "{:?}", cache.stats());
@@ -1338,15 +1343,75 @@ async fn stalled_disk_holds_a_bounded_number_of_blocking_reads() {
     );
     let stats = cache.stats();
     assert_eq!(
-        stats.read_errors - before.read_errors,
+        stats.lookup_timeouts - before.lookup_timeouts,
         WAVE + LATER,
-        "lookups that timed out: {stats:?}"
+        "lookups that timed out, one resident block each: {stats:?}"
+    );
+    assert_eq!(
+        stats.read_errors - before.read_errors,
+        0,
+        "a timeout is not a read error: {stats:?}"
     );
     assert_eq!(
         stats.bypass_reads - before.bypass_reads,
         0,
         "no lookup gave up before its deadline: {stats:?}"
     );
+}
+
+/// A lookup that times out counts only the blocks the index lists: a read of
+/// five blocks, three resident and two not, on a stuck cache disk counts
+/// three timeouts, no hit and no read error, and returns the right bytes from
+/// the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_timeouts_count_only_resident_blocks() {
+    let store = Arc::new(TestStore::default());
+    let obj = data(23, 5 * MIB);
+    put(&store, "d/a.vortex", &obj).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slab");
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            lookup_deadline: Duration::from_millis(200),
+            ..Tuning::default()
+        },
+        Arc::clone(&slab) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let p = Path::from("d/a.vortex");
+    let filled = cached.get_range(&p, 0..3 * MIB).await.expect("fill");
+    assert_same(&filled, &slice(&obj, 0..3 * MIB), "fill");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 3);
+
+    let gate = ThreadGate::new();
+    let _open = gate.open_on_drop();
+    slab.set_read_hook(Some(testing::ReadHook(Arc::new({
+        let gate = Arc::clone(&gate);
+        move || gate.wait()
+    }))));
+    let before = cache.stats();
+    let got = cached.get_range(&p, 0..5 * MIB).await.expect("read");
+    assert_same(&got, &obj, "read with a stuck cache disk");
+    assert!(
+        gate.arrivals.load(Ordering::SeqCst) > 0,
+        "the resident blocks' disk read started"
+    );
+    let stats = cache.stats();
+    assert_eq!(stats.accesses - before.accesses, 5, "{stats:?}");
+    assert_eq!(
+        stats.lookup_timeouts - before.lookup_timeouts,
+        3,
+        "{stats:?}"
+    );
+    assert_eq!(stats.hits - before.hits, 0, "{stats:?}");
+    assert_eq!(stats.read_errors - before.read_errors, 0, "{stats:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

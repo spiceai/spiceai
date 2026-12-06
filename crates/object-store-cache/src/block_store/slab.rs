@@ -81,7 +81,7 @@ use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -403,6 +403,8 @@ pub struct SlabStore {
     /// Slabs dropped at open because a file of theirs did not verify or could
     /// not be read.
     quarantined: u64,
+    /// Slabs found at open, quarantined ones included.
+    slabs_at_open: u64,
     /// Entries [`BlockStore::remove_objects`] looked at.
     #[cfg(test)]
     removal_visits: AtomicU64,
@@ -1142,6 +1144,7 @@ impl SlabStore {
             corrupt: AtomicU64::new(0),
             corrupt_bytes: AtomicU64::new(0),
             quarantined,
+            slabs_at_open: ids.len() as u64,
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
             read_slots: Arc::new(tokio::sync::Semaphore::new(READ_SLOTS)),
@@ -2218,7 +2221,11 @@ impl BlockStore for SlabStore {
         self.get_copy(key, &d, loc, stored).await
     }
 
-    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts {
+    async fn get_parts(
+        &self,
+        reads: &[(BlockKey, Range<u64>)],
+        located_out: &AtomicUsize,
+    ) -> Parts {
         let located: Vec<Option<(Digest, Loc)>> = {
             let index = self.index.read();
             reads
@@ -2233,6 +2240,7 @@ impl BlockStore for SlabStore {
                 })
                 .collect()
         };
+        located_out.store(located.iter().flatten().count(), Ordering::Relaxed);
         let planned = reads
             .iter()
             .zip(located)
@@ -2323,6 +2331,7 @@ impl BlockStore for SlabStore {
             corrupt_reads: self.corrupt.load(Ordering::Relaxed),
             corrupt_bytes: self.corrupt_bytes.load(Ordering::Relaxed),
             quarantined_slabs: self.quarantined,
+            slabs_at_open: self.slabs_at_open,
             freed_bytes: self.disk.freed.load(Ordering::SeqCst),
             freeing_bytes: self.disk.freeing.load(Ordering::SeqCst),
         }
@@ -2406,7 +2415,10 @@ mod tests {
         );
 
         let parts = store
-            .get_parts(&[(first.clone(), 0..1 << 20), (second.clone(), 0..1 << 20)])
+            .get_parts(
+                &[(first.clone(), 0..1 << 20), (second.clone(), 0..1 << 20)],
+                &AtomicUsize::new(0),
+            )
             .await;
 
         assert!(parts.errors.is_empty(), "{:?}", parts.errors);
@@ -2429,7 +2441,10 @@ mod tests {
         drop(store);
         let reopened = SlabStore::open(tmp.path(), 8 << 20).await.expect("reopen");
         assert!(!reopened.contains(&first), "the short entry came back");
-        let found = reopened.get_parts(&[(second, 0..1 << 20)]).await.found;
+        let found = reopened
+            .get_parts(&[(second, 0..1 << 20)], &AtomicUsize::new(0))
+            .await
+            .found;
         assert!(found == vec![Some(valid)], "block 1 after reopen");
     }
 
@@ -2466,7 +2481,10 @@ mod tests {
         std::fs::create_dir(&bad_path).expect("dir in place of slab");
 
         let parts = store
-            .get_parts(&[(bad.clone(), 0..4096), (good.clone(), 4096..8192)])
+            .get_parts(
+                &[(bad.clone(), 0..4096), (good.clone(), 4096..8192)],
+                &AtomicUsize::new(0),
+            )
             .await;
 
         assert_eq!(lens(&parts.found), vec![None, Some(4096)]);
@@ -2509,16 +2527,22 @@ mod tests {
         }
 
         let parts = store
-            .get_parts(&[
-                (keys[0].clone(), 17..17),
-                (keys[1].clone(), 23..11),
-                (keys[2].clone(), 0..(1 << 20) + 1),
-            ])
+            .get_parts(
+                &[
+                    (keys[0].clone(), 17..17),
+                    (keys[1].clone(), 23..11),
+                    (keys[2].clone(), 0..(1 << 20) + 1),
+                ],
+                &AtomicUsize::new(0),
+            )
             .await;
         assert!(parts.errors.is_empty(), "{:?}", parts.errors);
         assert_eq!(lens(&parts.found), vec![None, None, None]);
         let parts = store
-            .get_parts(&[(keys[0].clone(), 5..5), (keys[1].clone(), 100..200)])
+            .get_parts(
+                &[(keys[0].clone(), 5..5), (keys[1].clone(), 100..200)],
+                &AtomicUsize::new(0),
+            )
             .await;
         assert_eq!(lens(&parts.found), vec![None, Some(100)]);
         assert!(parts.found[1] == Some(bytes.slice(100..200)), "valid part");
@@ -2550,7 +2574,7 @@ mod tests {
             .await
             .expect("put");
         let mut got = store
-            .get_parts(&[(key.clone(), 70_000..71_024)])
+            .get_parts(&[(key.clone(), 70_000..71_024)], &AtomicUsize::new(0))
             .await
             .found;
         let got = got.pop().flatten().expect("resident part");

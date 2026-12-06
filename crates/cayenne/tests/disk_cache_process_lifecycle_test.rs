@@ -287,3 +287,105 @@ async fn a_refused_cache_is_closed() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// A cache file that fails its checks when the cache opens is dropped, and
+/// installing that cache logs one WARN counting it among the files found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_warns_about_cache_files_dropped_at_open() {
+    use object_store::{ObjectStore, ObjectStoreExt};
+    #[derive(Clone)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    crate::common::require_process_per_test("it installs the process disk cache");
+    let dir = tempfile::TempDir::new().expect("cache dir");
+    // The previous run's cache lets go of the directory lock with its last
+    // reference, which its background tasks drop shortly after the close.
+    let open = || async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let opened = object_store_cache::NodeCache::open(
+                object_store_cache::NodeCacheConfig::new(dir.path(), 32 << 20),
+            )
+            .await;
+            match opened {
+                Err(object_store_cache::Error::Locked { .. })
+                    if std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                opened => return opened,
+            }
+        }
+    };
+    // Two runs, each sealing the file it wrote when it closes.
+    for name in ["t/a.vortex", "t/b.vortex"] {
+        let cache = open().await.expect("open the cache");
+        let store = cache.wrap(
+            "s3://bucket/",
+            Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>,
+            Arc::new(|_: &object_store::path::Path| true),
+        );
+        store
+            .put(
+                &object_store::path::Path::from(name),
+                object_store::PutPayload::from(vec![7u8; 1 << 20]),
+            )
+            .await
+            .expect("put through the cache");
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().written_through_bytes, 1 << 20, "{name}");
+        drop(store);
+        cache.close().await.expect("close the cache");
+    }
+    std::fs::write(
+        dir.path().join("slabs").join("slab-00000000.idx"),
+        b"not a slab index",
+    )
+    .expect("corrupt the first file's index");
+
+    let cache = open().await.expect("reopen the cache");
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.quarantined_slabs, stats.slabs_at_open),
+        (1, 2),
+        "{stats:?}"
+    );
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&captured));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    // Registers a second dispatcher, so the WARN's callsite interest is not
+    // cached from a thread without this subscriber.
+    let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let installed = tracing::subscriber::with_default(subscriber, || {
+        cayenne::disk_cache::install(
+            cache,
+            dir.path().to_path_buf(),
+            "s3://bucket/state/".to_string(),
+        )
+    });
+    assert!(installed, "the cache was installed");
+    let output =
+        String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
+    let expected = format!(
+        "WARN cayenne::disk_cache: The Cayenne disk cache dropped 1 of 2 cache files in '{}' at startup because they failed their checks, so their data will be read from the object store again.",
+        dir.path().display()
+    );
+    assert_eq!(output.matches(&expected).count(), 1, "{output}");
+    cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
+}

@@ -34,8 +34,9 @@ limitations under the License.
 //!    entry's key, length and CRC32C. An entry that does not verify, and any
 //!    block-store error, is counted and treated as a miss. A hit is handed to
 //!    reads waiting on the block. A lookup the block store does not answer
-//!    within [`LOOKUP_DEADLINE`] is counted as a read error, and its
-//!    blocks are read from the store and not written again.
+//!    within [`LOOKUP_DEADLINE`] is not an error: the blocks of it the index
+//!    lists are counted as lookup timeouts, and all of its blocks are read
+//!    from the store and not written again.
 //! 3. **Claimed blocks that missed are fetched**: consecutive ones go out as
 //!    one ranged GET, split into parts of at most [`MAX_GET_BYTES`], with
 //!    [`GETS_IN_FLIGHT`] parts of one read in flight. Each part runs as its
@@ -383,9 +384,15 @@ pub struct NodeCacheStats {
     pub dropped_bytes_changed: u64,
     /// Waits on another read's fetch that timed out and read the store.
     pub shared_wait_timeouts: u64,
+    /// Resident blocks whose read from the cache's disk (the wait for a read
+    /// slot included) did not finish within the lookup deadline, so they were
+    /// read from the object store instead. Neither a read error nor a hit.
+    pub lookup_timeouts: u64,
     /// Slabs dropped when the cache was opened because one of their files did
     /// not verify; their blocks are read from the store.
     pub quarantined_slabs: u64,
+    /// Slabs found when the cache was opened, quarantined ones included.
+    pub slabs_at_open: u64,
     /// Bytes on disk the cache's files take, headers, padding and removed
     /// entries not yet reclaimed included.
     pub used_bytes: u64,
@@ -472,6 +479,7 @@ struct Counters {
     dropped_no_room: AtomicU64,
     dropped_changed: AtomicU64,
     shared_wait_timeouts: AtomicU64,
+    lookup_timeouts: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, n: u64) {
@@ -1533,7 +1541,9 @@ impl NodeCache {
             dropped_bytes_no_room: load(&c.dropped_no_room),
             dropped_bytes_changed: load(&c.dropped_changed),
             shared_wait_timeouts: load(&c.shared_wait_timeouts),
+            lookup_timeouts: load(&c.lookup_timeouts),
             quarantined_slabs: store_counters.quarantined_slabs,
+            slabs_at_open: store_counters.slabs_at_open,
             used_bytes: store
                 .disk_bytes()
                 .saturating_add(self.core.staged_bytes.load(Ordering::Acquire)),
@@ -2288,22 +2298,20 @@ impl Core {
     /// The requested parts of resident blocks, `None` for each part not
     /// read. Every part a store error left unread counts as one read error.
     /// `None` when the block store did not answer within the lookup deadline
-    /// (a stalled disk, including the wait for a free read slot), each part
-    /// counted as a read error: the read goes to the object store instead of
-    /// waiting on the disk.
+    /// (a stalled disk, including the wait for a free read slot): the read
+    /// goes to the object store instead of waiting on the disk, and each
+    /// block the index listed counts as a lookup timeout, not an error.
     async fn lookup_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Option<Vec<Option<Bytes>>> {
         if reads.is_empty() {
             return Some(Vec::new());
         }
         let wait = self.tuning.lookup_deadline;
-        let Ok(parts) = tokio::time::timeout(wait, self.store.get_parts(reads)).await else {
-            self.record_errors(
-                ErrorOp::Read,
-                reads.len(),
-                format!(
-                    "The node cache's disk did not return {} blocks within {wait:?}, so they were read from the object store",
-                    reads.len()
-                ),
+        let located = AtomicUsize::new(0);
+        let Ok(parts) = tokio::time::timeout(wait, self.store.get_parts(reads, &located)).await
+        else {
+            add(
+                &self.counters.lookup_timeouts,
+                located.load(Ordering::Relaxed) as u64,
             );
             return None;
         };

@@ -204,8 +204,17 @@ pub fn register_deferred_info(message: String) -> bool {
 /// `cache` instead, when an open cache is installed already (a second runtime
 /// in one process keeps the first one's) or the runtime that registered the
 /// open has shut down (an open that outlived the shutdown's wait). A closed
-/// cache is replaced.
+/// cache is replaced. Warns when the open dropped cache files that failed
+/// their checks.
 pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
+    let stats = cache.stats();
+    if let Some(message) = quarantine_warning(
+        &dir.display().to_string(),
+        stats.quarantined_slabs,
+        stats.slabs_at_open,
+    ) {
+        tracing::warn!("{message}");
+    }
     let installed = Arc::new(Installed {
         cache,
         dir,
@@ -306,6 +315,16 @@ pub async fn close_process_disk_cache(within: Duration) {
         Ok(Err(error)) => tracing::warn!("{}", close_failure_warning(&dir, &error.to_string())),
         Err(_) => tracing::warn!("{}", close_timeout_warning(&dir, within)),
     }
+}
+
+/// The WARN for an open that dropped `dropped` of the `total` cache files it
+/// found in `dir`, or `None` when it dropped none.
+fn quarantine_warning(dir: &str, dropped: u64, total: u64) -> Option<String> {
+    (dropped > 0).then(|| {
+        format!(
+            "The Cayenne disk cache dropped {dropped} of {total} cache files in '{dir}' at startup because they failed their checks, so their data will be read from the object store again."
+        )
+    })
 }
 
 /// The WARN for a close that failed with `cause`.
@@ -705,6 +724,17 @@ mod tests {
             close_timeout_warning("/data/cache/objects", Duration::from_millis(1500)),
             "The Cayenne disk cache at '/data/cache/objects' failed to close within 1.5 s of shutdown, so the next start rescans its last file and takes longer; no data is lost. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
+    }
+
+    #[test]
+    fn quarantine_warning_counts_the_dropped_files_only_when_there_are_some() {
+        assert_eq!(
+            quarantine_warning("/data/cache/objects", 2, 7).as_deref(),
+            Some(
+                "The Cayenne disk cache dropped 2 of 7 cache files in '/data/cache/objects' at startup because they failed their checks, so their data will be read from the object store again."
+            )
+        );
+        assert_eq!(quarantine_warning("/data/cache/objects", 0, 7), None);
     }
 
     #[test]

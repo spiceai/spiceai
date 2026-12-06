@@ -433,9 +433,10 @@ admitted: it is not in the caller's snapshot until the upload commits, and a
 later reconcile removes it if it is still not kept.
 
 A lookup of resident blocks that the block store does not answer within the
-lookup deadline (1 s; a stalled cache disk) is counted as a read error, and
-those blocks are read from the store without being written again, so a hung
-disk delays a read by at most that deadline.
+lookup deadline (1 s; a stalled cache disk) is counted as a timeout, not a
+read error, for each block the index lists, and those blocks are read from the
+store without being written again, so a hung disk delays a read by at most
+that deadline.
 
 The upload reports a size, an e-tag and a version, but no modification time,
 so a HEAD of an uploaded object asks the store once; when the answer matches
@@ -767,9 +768,9 @@ progress or finds the entry written.
 | Volume filled by another writer | The next check (within 1 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
 | Disk full on an entry write | The write fails and is counted; the read already returned its bytes. | Crate |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched from the store. | Crate |
-| Corrupt `.idx` or `.del` at open | That slab is quarantined; the others open. | Crate |
+| Corrupt `.idx` or `.del` at open | That slab is quarantined; the others open, and one WARN counts the quarantined files. | Crate + Cayenne |
 | Unreadable slab at open (I/O error, permission) | The open fails and keeps every file: the cache is off for the run, and the next start opens it again. | Crate |
-| Slow disk | Entry writes stay off the query path. A slow read of a resident block is not timed out. | Crate |
+| Slow disk | Entry writes stay off the query path. A read of resident blocks the disk does not return within 1 s goes to the store and counts in `cayenne_disk_cache_timeouts`. | Crate |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store itself. | Crate |
 | Store returns another size | The read goes to the store; the remembered size is dropped. | Crate |
 | Store outage | Resident blocks are served with their size and metadata from disk, with no HEAD; misses fail with the store's error. Writer only in v1 (see [Limitations](#limitations)). | Crate; through `spiced`, step 4 of `object-native-read-cache.yaml`: every lookup served, no store read ([Results](#results)) |
@@ -851,6 +852,7 @@ and counters are published at 0, with every label value, from the cache's open.
 | `cayenne_disk_cache_evicted_bytes` | counter | `By` | `reason="size"\|"unreferenced"\|"corrupt"` |
 | `cayenne_disk_cache_dropped_bytes` | counter | `By` | `reason="queue_full"\|"no_room"\|"changed"` |
 | `cayenne_disk_cache_errors` | counter | `{error}` | `operation="read"\|"fill"\|"evict"` |
+| `cayenne_disk_cache_timeouts` | counter | `{block}` | none |
 | `cayenne_disk_cache_used_bytes` | gauge | `By` | none |
 | `cayenne_disk_cache_capacity_bytes` | gauge | `By` | none |
 | `cayenne_disk_cache_entries` | gauge | `{entry}` | none |
@@ -868,6 +870,10 @@ write-through staging backlog, and those blocks are fetched from the object
 store again on their next read; `no_room` covers admission with no reclaimable
 room or upload staging beyond the cache's capacity; `changed` covers a file
 deleted, overwritten or evicted while its block was fetched or uploaded.
+Timeouts count resident blocks a read gave up reading from the cache's disk
+after 1 s (a slow or stuck disk, including the wait for a read slot) and read
+from the object store instead; the read still succeeds, and such a block is
+neither a hit nor a read error.
 
 Store requests stay in `state_store_request_duration_ms{feature="cayenne_data"}`,
 which with the cache on counts misses only, so it no longer tracks query
@@ -886,6 +892,7 @@ or snapshot asserts:
 - WARN, once, when the cache turns itself off because an eviction could not be made durable: `The Cayenne disk cache for data in '<location>' is off until restart because an eviction could not be saved, so reads of that location go to the object store. Restart Spice to turn it back on, and check the disk that holds '<dir>'. Cause: <error>. See: <docs>`
 - WARN, at most once a minute per dataset, when a reconciliation round fails, naming the dataset and what the user observes.
 - WARN when the close at shutdown fails or times out: the next start rescans the last slab; no data is lost.
+- WARN when the open quarantined slabs: `The Cayenne disk cache dropped 1 of 12 cache files in '<dir>' at startup because they failed their checks, so their data will be read from the object store again.`
 
 ## Performance characteristics
 

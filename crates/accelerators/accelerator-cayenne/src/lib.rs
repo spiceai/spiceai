@@ -714,6 +714,13 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         ],
     },
     DiskCacheInstrument {
+        name: "cayenne_disk_cache_timeouts",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative cache blocks the Cayenne disk cache held but did not read from its own disk within 1 s, so the read went to the object store instead and still succeeded. A rise means the cache disk is slow or stuck: each such read waited up to 1 s first.",
+        unit: Some("{block}"),
+        series: &[(|stats| stats.lookup_timeouts, None)],
+    },
+    DiskCacheInstrument {
         name: "cayenne_disk_cache_used_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
         description: "Bytes on disk the Cayenne disk cache's files take.",
@@ -853,9 +860,28 @@ mod disk_cache_metrics_tests {
                 "cayenne_disk_cache_hits{} 0",
                 "cayenne_disk_cache_inserted_bytes{cause=read} 0",
                 "cayenne_disk_cache_inserted_bytes{cause=write} 0",
+                "cayenne_disk_cache_timeouts{} 0",
                 "cayenne_disk_cache_used_bytes{} 0",
             ]
         );
+    }
+
+    /// `timeouts` publishes the cache's lookup timeouts, not its shared-fetch
+    /// wait timeouts.
+    #[test]
+    fn timeouts_are_the_lookup_timeouts() {
+        let series = scrape(|| {
+            Some(object_store_cache::NodeCacheStats {
+                lookup_timeouts: 3,
+                shared_wait_timeouts: 5,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        let timeouts: Vec<&String> = series
+            .iter()
+            .filter(|s| s.starts_with("cayenne_disk_cache_timeouts"))
+            .collect();
+        assert_eq!(timeouts, ["cayenne_disk_cache_timeouts{} 3"]);
     }
 
     /// `inserted_bytes{cause="read"}` is the bytes reads added to the cache:

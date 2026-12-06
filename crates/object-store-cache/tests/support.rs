@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -135,8 +135,11 @@ impl BlockStore for FaultStore {
         }
         self.inner.get(key).await
     }
-    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts {
+    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)], located: &AtomicUsize) -> Parts {
         if self.slow_gets.load(Ordering::SeqCst) {
+            // A stalled disk: the index answers, the read does not.
+            let listed = reads.iter().filter(|(key, _)| self.inner.contains(key));
+            located.store(listed.count(), Ordering::SeqCst);
             tokio::time::sleep(self.get_delay).await;
         }
         if self.fail_gets.load(Ordering::SeqCst) {
@@ -148,7 +151,7 @@ impl BlockStore for FaultStore {
                 }],
             };
         }
-        self.inner.get_parts(reads).await
+        self.inner.get_parts(reads, located).await
     }
     fn contains(&self, key: &BlockKey) -> bool {
         self.inner.contains(key)

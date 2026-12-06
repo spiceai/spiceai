@@ -29,6 +29,7 @@ pub(crate) mod slab;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -398,6 +399,8 @@ pub struct StoreCounters {
     /// Slabs dropped at open because one of their files did not verify. A
     /// slab whose files could not be read fails the open instead.
     pub quarantined_slabs: u64,
+    /// Slabs found at open, quarantined ones included.
+    pub slabs_at_open: u64,
     /// Bytes of [`BlockStore::disk_bytes`] given back since the open; never
     /// decreases. Counted before the files holding them are removed.
     pub freed_bytes: u64,
@@ -432,7 +435,10 @@ pub trait BlockStore: Send + Sync + Debug {
     /// chunk by chunk, in input order. An entry whose length is not the
     /// key's block length is corrupt and dropped. A failed read leaves only
     /// its own parts unread; parts that verified are still returned.
-    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts;
+    /// `located` is set to how many of `reads` the index lists before any
+    /// disk read starts, so a caller that stops waiting knows how many
+    /// resident blocks it gave up on.
+    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)], located: &AtomicUsize) -> Parts;
 
     /// True when the index lists the block. Reads nothing from disk, so the
     /// block may still fail verification on `get`.
