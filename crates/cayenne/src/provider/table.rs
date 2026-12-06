@@ -4174,13 +4174,15 @@ pub struct CayenneTableProvider {
     /// multi-thread runtime ([`super::compaction::try_spawn_compaction`]).
     maintenance_runtime: Option<tokio::runtime::Handle>,
     /// Set to `true` by [`Self::quiesce`] once it has closed maintenance, so a
-    /// maintenance wait that `quiesce` would otherwise wait for ends: the
-    /// write-driven task's merge-selection read
-    /// ([`Self::protected_merge_would_select`]) and its wait for `write_lock`
-    /// ([`Self::write_lock_unless_maintenance_closes`]), a bake's wait for the
-    /// bake slot, a position-delete merge's wait for the visibility lock, and the
-    /// deletion-vector count's catalog read. `maintenance_closed` stays the flag
-    /// every path checks; this only wakes a waiter.
+    /// maintenance wait that `quiesce` would otherwise wait for ends: a bake's
+    /// wait for the bake slot, a whole-table reclaim's wait for its permit
+    /// ([`Self::whole_table_reclaim_permit`]), a position-delete merge's wait for
+    /// the visibility lock, the deletion-vector count's catalog read
+    /// ([`Self::refresh_key_deletion_vector_count`]), and the write-driven task's
+    /// merge-selection read ([`Self::protected_merge_would_select`]) and its wait
+    /// for `write_lock` ([`Self::write_lock_unless_maintenance_closes`]).
+    /// `maintenance_closed` stays the flag every path checks; this only wakes a
+    /// waiter.
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
     /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
     /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
@@ -5105,6 +5107,16 @@ pub(crate) struct CompactionLock {
     /// wait for the visibility lock is pending. Consumed on first fire.
     #[cfg(test)]
     position_visibility_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only seam a whole-table reclaim runs once its wait for a reclaim
+    /// permit is pending ([`CayenneTableProvider::whole_table_reclaim_permit`]).
+    /// Consumed on first fire.
+    #[cfg(test)]
+    reclaim_permit_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only interval at which that wait re-checks the deletion index
+    /// against the memory ceiling, used in place of
+    /// [`RECLAIM_PERMIT_CEILING_RECHECK`] when set.
+    #[cfg(test)]
+    reclaim_recheck_override: ParkingMutex<Option<Duration>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
     /// before it reads whether a request was raised while the pass ran
     /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
@@ -28134,25 +28146,28 @@ impl CayenneTableProvider {
     /// of this instance is running or will start: every scheduler and periodic
     /// tick checks the flag set here, and the drain below waits out a pass that
     /// was already running, including one holding `compaction_lock` and a
-    /// compaction trigger a periodic tick runs. Such a trigger returns promptly:
-    /// its waits outside `compaction_lock` (for the bake slot, for a
-    /// position-delete merge's visibility lock, and for the deletion-vector
-    /// count's catalog read) end once maintenance closes, and its wait for a
-    /// whole-table reclaim permit ends within [`RECLAIM_PERMIT_CEILING_RECHECK`].
-    /// The write-driven task's merge-selection read and its wait for
-    /// `write_lock` also end once maintenance closes. A step holding
-    /// `compaction_lock`, which the drain's barrier already waits for, runs to
-    /// its end, a position-delete rewrite's waits for writers and publishes
-    /// included.
+    /// compaction trigger a periodic tick runs.
+    ///
+    /// Closing maintenance ends these waits at once: a bake's wait for the bake
+    /// slot, a whole-table reclaim's wait for its permit, a position-delete
+    /// merge's wait for the visibility lock, the deletion-vector count's catalog
+    /// read, and the write-driven task's merge-selection read and its wait for
+    /// `write_lock`. Every other step runs to its end, and this waits for it,
+    /// even one that waits for a writer, a publish or a catalog read: a step
+    /// holding `compaction_lock` (a position-delete rewrite's waits for writers
+    /// and publishes included), a scheduled inline checkpoint, which takes
+    /// `write_lock`, an orphaned-DV or snapshot-directory sweep, queued
+    /// retention, statistics and listing-refresh passes, and pending file
+    /// deletions.
     ///
     /// Reads and writes through this instance keep working; only maintenance
     /// stops. Idempotent. Callers must not hold `write_lock` or
     /// `compaction_lock`.
     pub async fn quiesce(&self) {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
-        // Wakes every maintenance wait that subscribes to `maintenance_close`
+        // Ends the maintenance waits that subscribe to `maintenance_close`
         // (listed on the field), so neither the drain nor the trigger wait below
-        // waits out a writer, a publish, the bake slot or a catalog read.
+        // waits those out. The drain still waits for every other step to end.
         self.maintenance_close.send_replace(true);
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
@@ -31304,10 +31319,10 @@ impl CayenneTableProvider {
     /// tables' background compaction needs. Any other pass waits for one, before
     /// it takes the table's `compaction_lock`, and re-checks the table every
     /// [`RECLAIM_PERMIT_CEILING_RECHECK`] while it waits: a table that crosses its
-    /// memory ceiling meanwhile reclaims without a permit, and one whose
-    /// maintenance [`Self::quiesce`] has closed stops waiting. The runtime quiesces
-    /// a table before it reloads or removes its dataset, and waits for this pass
-    /// to finish; nothing has started, so nothing is lost.
+    /// memory ceiling meanwhile reclaims without a permit. A pass whose
+    /// maintenance [`Self::quiesce`] closes stops waiting at once. The runtime
+    /// quiesces a table before it reloads or removes its dataset, and waits for
+    /// this pass to finish; nothing has started, so nothing is lost.
     ///
     /// `Err(Some(outcome))` declines the reclaim and counts `outcome`; `Err(None)`
     /// stops it and counts nothing, as a pass that finds its maintenance closed
@@ -31343,14 +31358,24 @@ impl CayenneTableProvider {
         // One acquisition for the whole wait, so the pass keeps its place in the
         // queue across the re-checks.
         let acquire = budget.acquire_owned();
+        #[cfg(test)]
+        let acquire = fire_once_pending(
+            acquire,
+            self.compaction_lock.reclaim_permit_hook.lock().take(),
+        );
         tokio::pin!(acquire);
+        #[cfg(test)]
+        let recheck = (*self.compaction_lock.reclaim_recheck_override.lock())
+            .unwrap_or(RECLAIM_PERMIT_CEILING_RECHECK);
+        #[cfg(not(test))]
+        let recheck = RECLAIM_PERMIT_CEILING_RECHECK;
+        let mut closed = self.maintenance_close.subscribe();
         loop {
             tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Err(None),
                 permit = &mut acquire => return Ok(permit.ok()),
-                () = tokio::time::sleep(RECLAIM_PERMIT_CEILING_RECHECK) => {
-                    if self.is_maintenance_closed() {
-                        return Err(None);
-                    }
+                () = tokio::time::sleep(recheck) => {
                     if self.deletion_index_over_memory_ceiling() {
                         return Ok(None);
                     }
@@ -54393,8 +54418,7 @@ fn auto_switched_to_key_deletes_message(dataset: &str, max_position_bytes: u64) 
 
 /// How often a pass waiting for a whole-table reclaim permit re-checks its
 /// table's deletion index against the memory ceiling: over it, the reclaim is the
-/// OOM guard and runs without a permit. The same re-check ends the wait of a pass
-/// whose table [`CayenneTableProvider::quiesce`] has closed.
+/// OOM guard and runs without a permit.
 const RECLAIM_PERMIT_CEILING_RECHECK: Duration = Duration::from_secs(1);
 
 /// The line a table logs when `deletion_mode: auto` cannot size it as it loads,

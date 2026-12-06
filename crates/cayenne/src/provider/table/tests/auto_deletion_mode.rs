@@ -1353,11 +1353,13 @@ async fn a_reclaim_waiting_for_a_permit_holds_back_no_reclaim_over_the_memory_ce
     assert_eq!(rows, expected, "every key shows its row, once");
 }
 
-/// Quiescing a table ends its post-write pass's wait for a reclaim permit. The
-/// runtime quiesces a table before it reloads or removes its dataset, and
-/// `quiesce` waits for the post-write pass to finish; a pass still waiting for a
-/// permit would hold the reload until other tables' reclaims freed one. It stops
-/// at its next re-check instead, having rewritten nothing.
+/// Quiescing a table ends its post-write pass's wait for a reclaim permit at
+/// once. The runtime quiesces a table before it reloads or removes its dataset,
+/// and `quiesce` waits for the post-write pass to finish; a pass still waiting
+/// for a permit would hold the reload until other tables' reclaims freed one, or
+/// until its next re-check of the memory ceiling. That re-check is moved past the
+/// test's bound here, so only the close can end the wait. The pass stops having
+/// rewritten nothing.
 #[tokio::test]
 async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     let name = "auto_quiesce_waiting_reclaim";
@@ -1381,6 +1383,13 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         "premise: the index is under its memory ceiling"
     );
 
+    // The wait's re-check of the memory ceiling does not come round during the
+    // test, so only the close can end it.
+    *provider.compaction_lock.reclaim_recheck_override.lock() = Some(Duration::from_secs(3600));
+    let (waiting, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.compaction_lock.reclaim_permit_hook.lock() = Some(Box::new(move || {
+        let _ = waiting.send(());
+    }));
     let held = hold_every_reclaim_permit().await;
     // Stand in for the appends that make a post-write pass due; the pass then
     // waits for a permit to reclaim the index.
@@ -1393,9 +1402,10 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         "premise: a post-write pass is due"
     );
     provider.schedule_post_write_compaction();
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), waiting_rx)
+        .await
+        .expect("premise: the post-write pass waits for a reclaim permit")
+        .expect("premise: the wait's seam fired");
     assert_ne!(
         provider
             .post_write_compaction_state
