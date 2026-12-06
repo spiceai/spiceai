@@ -38,13 +38,14 @@ limitations under the License.
 //!
 //! Write-through caching (cache on write): the store write completes first;
 //! only then are the bytes admitted. A successful put or completed multipart
-//! upload of a cacheable path records the object's size and the e-tag and
-//! version the store reported, and admits the uploaded bytes as its blocks,
+//! upload of a cacheable path serves the blocks written from its bytes,
+//! with the object's size and the e-tag and version the store reported,
 //! unless another change of the path overlapped the upload. A multipart
-//! upload is admitted only when every part it started resolved successfully.
-//! Neither an upload nor a read waits on the cache's disk: a multipart
-//! upload's parts are staged in the background, a put's blocks are copied
-//! from its payload, and a lookup of resident blocks the disk does not
+//! upload's blocks are written as its parts arrive, and are removed unless
+//! every part it started resolved successfully and it completed; a put's
+//! blocks are written once the store holds it. Neither an upload nor a read
+//! waits on the cache's disk: an upload's bytes beyond the write-through
+//! backlog are dropped, and a lookup of resident blocks the disk does not
 //! answer in time reads the store instead. A read the store answers with
 //! `NotFound`, or with another size or version than the one the read is
 //! pinned to, evicts the path: its size and blocks are forgotten.
@@ -109,7 +110,7 @@ use parking_lot::Mutex;
 
 use crate::block_store::{ObjectKey, StoredMeta};
 use crate::node_cache::{
-    Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Staging, UploadBytes,
+    Hold, Namespace, NodeCache, Pin, ReadCtx, ReadError, ReadStamp, Served, Upload,
 };
 
 /// Decides which paths of a wrapped store hold immutable objects the cache
@@ -700,36 +701,30 @@ impl Drop for PartGuard {
 }
 
 /// A multipart upload through the wrapper: its path stays held until the
-/// upload completes, is aborted or is dropped. Each part is staged on disk
-/// in the background as its upload runs, and its payload released once
-/// staged; a completed upload whose every part resolved successfully is
-/// admitted from the staged bytes ([`NodeCache::admit_upload`]) once every
-/// staging write landed, and admits no bytes if one was skipped or failed.
+/// upload completes, is aborted or is dropped, and each part is written to
+/// the cache as blocks while it uploads ([`Upload`]). A completed upload
+/// whose every part resolved successfully serves those blocks at once; any
+/// other end removes them.
 #[derive(Debug)]
 struct HeldUpload {
     inner: Box<dyn MultipartUpload>,
-    cache: Arc<NodeCache>,
-    location: Path,
-    hold: Option<Hold>,
+    /// Taken by `complete` or `abort`; dropped with the upload otherwise.
+    upload: Option<Upload>,
     parts: Arc<Mutex<UploadParts>>,
-    /// Taken by `complete` or `abort`.
-    staging: Option<Arc<Staging>>,
 }
 
 #[async_trait]
 impl MultipartUpload for HeldUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        let offset = {
+        {
             let mut parts = self.parts.lock();
             parts.in_flight += 1;
-            let offset = parts.size;
             parts.size = parts.size.saturating_add(data.content_length() as u64);
-            offset
-        };
-        // A refcounted clone, held until it is staged. The part never waits
-        // for it; the staging backlog bounds what is held after the part.
-        if let Some(staging) = &self.staging {
-            staging.start_write(offset, data.clone());
+        }
+        // A refcounted clone, released once its blocks are queued. The part
+        // never waits for it; the write-through backlog bounds what is held.
+        if let Some(upload) = &mut self.upload {
+            upload.feed(data.clone());
         }
         let part = self.inner.put_part(data);
         let mut guard = PartGuard {
@@ -747,32 +742,20 @@ impl MultipartUpload for HeldUpload {
     async fn complete(&mut self) -> Result<PutResult> {
         let done = self.inner.complete().await;
         let parts = std::mem::take(&mut *self.parts.lock());
-        let staging = self.staging.take();
-        if let (Ok(put), Some(hold)) = (&done, &self.hold)
-            && !parts.failed
-            && parts.in_flight == 0
-        {
-            // Caching already given up claims no blocks, so no read waits on it.
-            let bytes = match staging {
-                Some(staging) if staging.is_abandoned() => {
-                    if let Some(reason) = staging.dropped_reason() {
-                        self.cache.count_dropped_upload(reason, parts.size);
-                    }
-                    None
-                }
-                staging => staging.map(UploadBytes::Staged),
-            };
-            self.cache
-                .admit_upload(hold, &self.location, parts.size, put, bytes);
+        if let Some(upload) = self.upload.take() {
+            match &done {
+                Ok(put) if !parts.failed && parts.in_flight == 0 => upload.complete(put).await,
+                _ => upload.fail().await,
+            }
         }
-        self.hold = None;
         done
     }
 
     async fn abort(&mut self) -> Result<()> {
         let aborted = self.inner.abort().await;
-        self.staging = None;
-        self.hold = None;
+        if let Some(upload) = self.upload.take() {
+            upload.fail().await;
+        }
         aborted
     }
 }
@@ -788,13 +771,17 @@ impl ObjectStore for CachedObjectStore {
         if !(self.cacheable)(location) {
             return self.inner.put_opts(location, payload, opts).await;
         }
-        let hold = self.hold(&[location]).await;
-        let size = payload.content_length() as u64;
-        // A refcounted clone of the caller's payload, not a copy.
-        let kept = (size > 0).then(|| UploadBytes::Payload(payload.clone()));
+        let mut upload = self.cache.begin_upload(&self.ns, location).await;
+        // A refcounted clone of the caller's payload, not a copy, fed to the
+        // cache only once the store holds it.
+        let kept = payload.clone();
         let put = self.inner.put_opts(location, payload, opts).await;
-        if let Ok(result) = &put {
-            self.cache.admit_upload(&hold, location, size, result, kept);
+        match &put {
+            Ok(result) => {
+                upload.feed(kept);
+                upload.complete(result).await;
+            }
+            Err(_) => upload.fail().await,
         }
         put
     }
@@ -807,16 +794,18 @@ impl ObjectStore for CachedObjectStore {
         if !(self.cacheable)(location) {
             return self.inner.put_multipart_opts(location, opts).await;
         }
-        let hold = self.hold(&[location]).await;
-        let inner = self.inner.put_multipart_opts(location, opts).await?;
-        let staging = Some(self.cache.begin_staging());
+        let upload = self.cache.begin_upload(&self.ns, location).await;
+        let inner = match self.inner.put_multipart_opts(location, opts).await {
+            Ok(inner) => inner,
+            Err(e) => {
+                upload.fail().await;
+                return Err(e);
+            }
+        };
         Ok(Box::new(HeldUpload {
             inner,
-            cache: Arc::clone(&self.cache),
-            location: location.clone(),
-            hold: Some(hold),
+            upload: Some(upload),
             parts: Arc::new(Mutex::new(UploadParts::default())),
-            staging,
         }))
     }
 

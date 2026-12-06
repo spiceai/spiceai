@@ -1758,3 +1758,43 @@ async fn removed_entries_lend_no_metadata_at_open() {
     );
     assert_eq!(found(&*reopened, 1000, &[(p, 0..1000)]).await, vec![None]);
 }
+
+/// A block written again (a read's fill and an upload's copy of one version)
+/// keeps the metadata recorded for its object, though the older copy was
+/// the object's only block: in memory and after a reopen.
+#[tokio::test]
+async fn rewritten_only_block_keeps_the_object_metadata() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let k = key(0);
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("time");
+    let full = StoredMeta {
+        e_tag: Some("e1".to_string()),
+        last_modified: Some(at),
+        version: None,
+        size: Some(1000),
+    };
+    let upload = StoredMeta {
+        last_modified: None,
+        ..full.clone()
+    };
+    let bytes = block(5, 1000);
+    {
+        let store = open(tmp.path()).await;
+        store.put(&k, bytes.clone(), &full).await.expect("fill");
+        store
+            .put(&k, bytes.clone(), &upload)
+            .await
+            .expect("upload copy");
+        let info = store
+            .object_info(&k.object().store, &k.object().path, k.object().block_size)
+            .expect("the object holds a block");
+        assert_eq!(*info.meta, full, "metadata after the rewrite");
+        store.close().await.expect("close");
+    }
+    let store = open(tmp.path()).await;
+    let info = store
+        .object_info(&k.object().store, &k.object().path, k.object().block_size)
+        .expect("the object holds a block after the reopen");
+    assert_eq!(*info.meta, full, "metadata after the reopen");
+    assert!(same(store.get(&k).await.expect("get").as_ref(), &bytes));
+}

@@ -1695,12 +1695,18 @@ impl SlabStore {
                     break 'listed None;
                 }
                 // The older copy is unlisted before the new one is recorded:
-                // both carry the same digest.
+                // both carry the same digest. Unlisting it may drop the
+                // object's record, so the metadata recorded is carried over.
+                let mut kept = None;
                 if let Some(old) = index.remove(&w.digest) {
+                    kept = objects.meta_of(k);
                     self.unlisted(&mut objects, Some(&mut *slabs), &w.digest, &old);
                     out.superseded = Some((old.slab, old.offset));
                 }
                 let object = objects.acquire(&k.store, &k.path, k.block_size, [w.digest], w.meta);
+                if let Some(kept) = kept {
+                    objects.note_meta(k, &kept);
+                }
                 index.insert(
                     w.digest,
                     Loc {
