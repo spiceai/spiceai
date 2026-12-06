@@ -196,17 +196,14 @@ impl ObjectStore {
                     })
             }
             Latency::S3Standard => {
-                wait_for_envoy(
-                    self.container.host_port(PROXY_LISTEN)?,
-                    &proxy.container,
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to put S3 Standard latency in front of '{}'",
-                        proxy.source
-                    )
-                })
+                wait_for_envoy(self.container.host_port(PROXY_LISTEN)?, &proxy.container)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to put S3 Standard latency in front of '{}'",
+                            proxy.source
+                        )
+                    })
             }
         }
     }
