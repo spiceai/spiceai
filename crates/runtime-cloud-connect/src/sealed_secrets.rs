@@ -402,6 +402,45 @@ mod tests {
         }
     }
 
+    /// The inner size check comes before any decryption: an inner ciphertext
+    /// one byte over its limit, which could not authenticate anyway, is refused
+    /// as too large rather than as a failed open.
+    #[test]
+    fn refuses_an_oversized_inner_ciphertext_before_opening_it() {
+        let limit =
+            cloud_connect_crypto::MAX_SECRET_PLAINTEXT_SIZE + cloud_connect_crypto::AEAD_TAG_LEN;
+        for enrolled_suite in Suite::ALL {
+            let enrolled = EncryptionKeypair::generate_for(enrolled_suite).expect("enrolled key");
+            let session = EncryptionKeypair::generate_for(Suite::X25519).expect("session key");
+            let inner = proto::SealedSecretPayload {
+                key_id: enrolled.key_id().to_string(),
+                enc: vec![0; enrolled_suite.enc_len()],
+                ciphertext: vec![0; limit + 1],
+            };
+            let outer_aad = SecretAddress::standalone(EXTERNAL_ID, session.key_id())
+                .expect("outer address")
+                .outer_aad(COMMAND_ID)
+                .expect("outer aad");
+            let outer = session
+                .recipient()
+                .seal(SealLayer::Outer, &inner.encode_to_vec(), &outer_aad)
+                .expect("outer seal");
+            let sealed = proto::SealedSecretPayload {
+                key_id: session.key_id().to_string(),
+                enc: outer.enc,
+                ciphertext: outer.ciphertext,
+            };
+
+            let keyring = EncryptionKeyring::new(enrolled, None);
+            let error = open_delivered(&sealed, EXTERNAL_ID, COMMAND_ID, Some(&session), &keyring)
+                .expect_err("an oversized inner ciphertext must be refused");
+            assert!(
+                matches!(error, Error::TooLarge { size, limit: refused_at } if size == limit + 1 && refused_at == limit),
+                "{enrolled_suite:?}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn opens_a_double_sealed_payload() {
         let enrolled = keypair(1);

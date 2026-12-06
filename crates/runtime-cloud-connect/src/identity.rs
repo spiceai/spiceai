@@ -551,17 +551,26 @@ impl Identity {
         ))
     }
 
-    /// The suite of the current encryption key, read from its public half.
-    /// A renewal generates the replacement in this suite.
+    /// The suite of the current encryption key. A renewal generates the
+    /// replacement in this suite.
     ///
-    /// X25519 for an identity with no encryption key yet, which is what a
-    /// fresh enrollment would give it, and for one whose public key cannot be
-    /// read, which the reconnectability check refuses before a renewal could
-    /// run.
+    /// Read from the private key, which is the key this identity holds and
+    /// opens payloads with, so a public key that does not match it cannot
+    /// choose the suite. An identity can reach a renewal without the check that
+    /// binds the two: one adopted from disk because another process published a
+    /// newer generation is not re-validated. Only when the private key is
+    /// missing or unreadable does the public key decide, and only when neither
+    /// can be read is the suite X25519, which is what a fresh enrollment gives
+    /// an identity that has no encryption key yet.
     #[must_use]
     pub fn encryption_suite(&self) -> cloud_connect_crypto::Suite {
-        cloud_connect_crypto::RecipientKey::from_spki_pem(&self.enc_public_key_pem)
-            .map_or(cloud_connect_crypto::Suite::X25519, |key| key.suite())
+        cloud_connect_crypto::EncryptionKeypair::from_pkcs8_pem(&self.enc_private_key_pem)
+            .map(|key| key.suite())
+            .or_else(|_| {
+                cloud_connect_crypto::RecipientKey::from_spki_pem(&self.enc_public_key_pem)
+                    .map(|key| key.suite())
+            })
+            .unwrap_or(cloud_connect_crypto::Suite::X25519)
     }
 
     /// Rotate the encryption key: `next` becomes current and the outgoing
@@ -4059,6 +4068,40 @@ mod tests {
             assert_eq!(keypair.suite(), suite);
             assert_eq!(keypair.public_key_spki_pem(), material.enc_public_key_pem);
         }
+    }
+
+    /// The suite follows the private key, the key the identity holds, even when
+    /// the public key beside it disagrees; the public key decides only when the
+    /// private key cannot be read, and X25519 only when neither can.
+    #[test]
+    fn the_encryption_suite_follows_the_private_key() {
+        use cloud_connect_crypto::{EncryptionKeypair, Suite};
+
+        let x25519 = EncryptionKeypair::generate_for(Suite::X25519).expect("X25519 key");
+        let xwing = EncryptionKeypair::generate_for(Suite::XWing).expect("X-Wing key");
+        let with_keys = |private_pem: &str, public_pem: &str| {
+            let mut identity = sample_identity();
+            identity.enc_private_key_pem = private_pem.to_string();
+            identity.enc_public_key_pem = public_pem.to_string();
+            identity.encryption_suite()
+        };
+        let x25519_private = x25519.to_pkcs8_pem().to_string();
+        let xwing_private = xwing.to_pkcs8_pem().to_string();
+
+        assert_eq!(
+            with_keys(&xwing_private, &x25519.public_key_spki_pem()),
+            Suite::XWing
+        );
+        assert_eq!(
+            with_keys(&x25519_private, &xwing.public_key_spki_pem()),
+            Suite::X25519
+        );
+        assert_eq!(
+            with_keys("not a key", &xwing.public_key_spki_pem()),
+            Suite::XWing
+        );
+        assert_eq!(with_keys("", ""), Suite::X25519);
+        assert_eq!(with_keys("not a key", "not a key"), Suite::X25519);
     }
 
     /// An identity whose encryption key is X-Wing passes the reconnectability
