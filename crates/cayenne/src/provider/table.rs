@@ -3236,7 +3236,7 @@ pub struct CayenneTableProvider {
     #[cfg(test)]
     test_merge_floor_read_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
     /// Test-only seam fired before a protected-snapshot merge whose plan held
-    /// nothing back retires the held-back note it observed: once it publishes,
+    /// nothing back retires the merge's held-back note it observed: once it publishes,
     /// or as its plan declines for the runs themselves. Consumed on first fire.
     #[cfg(test)]
     test_merge_retire_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
@@ -3989,12 +3989,16 @@ pub struct CayenneTableProvider {
     /// For a table in the object-native location whose outcome is unknown:
     /// it has asked for its dataset to be reopened. Shared by every clone.
     reopen_requested: Arc<AtomicBool>,
-    /// Set when a protected-snapshot merge or bake left a snapshot out because a
-    /// delete still in the mem tier capped its fence, and retired when a
-    /// protected-snapshot merge plans with nothing held back and no note was
-    /// made since it looked. See
-    /// [`CayenneTableProvider::note_merge_held_back_by_pending_delete`].
-    merge_held_back_by_pending_delete: Arc<HeldBackMergeNote>,
+    /// Set when a protected-snapshot merge left a snapshot out because a delete
+    /// still in the mem tier capped its fence, and retired only by merges and by
+    /// a compaction trigger that finds too few runs for one ([`HeldBackNote`]).
+    /// See [`CayenneTableProvider::note_merge_held_back_by_pending_delete`].
+    merge_held_back_by_pending_delete: Arc<HeldBackNote>,
+    /// Set when a seq-prefix bake stopped short at a snapshot that a delete still
+    /// in the mem tier held above its fence, and retired only by a compaction
+    /// trigger whose bake had its turn or was owed none ([`HeldBackNote`]). See
+    /// [`CayenneTableProvider::note_bake_held_back_by_pending_delete`].
+    bake_held_back_by_pending_delete: Arc<HeldBackNote>,
     /// How many clears of the mem tier have run, so a merge that read the
     /// pending-delete floor before a clear learns that the clear may have missed
     /// its note.
@@ -4983,9 +4987,9 @@ const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::f
 ///
 /// A pass that finds the lock held gives up rather than queue behind the pass
 /// holding it. The lock records that, and the release that leaves the lock free
-/// asks for the merge a delete still in the mem tier held back, when one is
-/// owed ([`CayenneTableProvider::schedule_merge_held_back_by_pending_delete`]),
-/// so that merge needs no further write or clear. A release that leaves another
+/// asks for the merge or bake a delete still in the mem tier held back, when one
+/// is owed ([`CayenneTableProvider::schedule_pass_held_back_by_pending_delete`]),
+/// so that pass needs no further write or clear. A release that leaves another
 /// guard holding the lock asks for nothing: the pass it would ask for could
 /// find the lock still unavailable, and, if that pass shares the lock and
 /// releases it, ask for itself again without end. A refusal stays recorded
@@ -5235,36 +5239,53 @@ impl Drop for CompactionLockWait<'_> {
         if let Some(table) = self.table.take() {
             let _asking = table.compaction_lock.begin_asking();
             table.compaction_lock.end_wait(None);
-            table.ask_for_held_back_merge_if_owed();
+            table.ask_for_held_back_pass_if_owed();
         }
     }
 }
 
-/// Whether a protected-snapshot merge or seq-prefix bake left a snapshot out
-/// because a delete still in the mem tier capped its fence, with no merge since
-/// that planned holding nothing back and then published leaving fewer protected
-/// snapshots than a merge takes, or declined for the runs themselves.
+/// Whether a pass of one kind, a protected-snapshot merge or a seq-prefix bake,
+/// left a snapshot out because a delete still in the mem tier capped its fence,
+/// with no pass since showing that none is owed for it. A table keeps one note
+/// for merges and one for bakes, and only rules about the note's own kind retire
+/// it: the two passes need different numbers of runs, so a merge that leaves too
+/// few runs for another merge may leave enough for a bake.
 ///
-/// Bit 0 is the note; the bits above it count the notes made. Merges plan
-/// concurrently (key-delete merges share `compaction_lock`, and the write-driven
-/// task's check takes none), so a merge retires the note only if it is the value
-/// the merge observed before it read anything it chooses from (the protected
-/// set, the running merges' claims, the pending-delete floor): a note made since,
-/// by a merge, check or bake that read newer state, changes the count and
-/// survives. A merge also leaves the note while a running merge holds a claim
-/// or a reservation: a claimed snapshot may be one the floor held back, and that
-/// merge may fail and publish nothing, and a reservation may leave too little of
-/// the pass budget for the runs. And a merge retires the note only once it
-/// publishes leaving fewer protected snapshots than a merge takes, or once its
-/// plan declines for the runs themselves, so one that fails, or that another
-/// merge claims out at admission, leaves it. A merge merges one size tier, so
-/// one that publishes leaving enough runs for another merge asks for that pass
-/// and leaves the note to its plan, which merges the next tier the delete held
-/// back or declines.
+/// Bit 0 is the note; the bits above it count the notes made. A note is retired
+/// only if it is the value observed before the retiring pass read anything it
+/// chooses from (the protected set, the running merges' claims, the
+/// pending-delete floor): a note made since, by a pass that read newer state,
+/// changes the count and survives.
+///
+/// The merge note. Merges plan concurrently (key-delete merges share
+/// `compaction_lock`, and the write-driven task's check takes none). A merge
+/// leaves the note while a running merge holds a claim or a reservation: a
+/// claimed snapshot may be one the floor held back, and that merge may fail and
+/// publish nothing, and a reservation may leave too little of the pass budget for
+/// the runs. A merge retires the note only once it publishes leaving fewer
+/// protected snapshots than a merge takes, or once its plan declines for the runs
+/// themselves, so one that fails, or that another merge claims out at admission,
+/// leaves it. A merge merges one size tier, so one that publishes leaving enough
+/// runs for another merge asks for that pass and leaves the note to its plan,
+/// which merges the next tier the delete held back or declines. A compaction
+/// trigger that finds fewer runs than a merge takes retires the merge note it
+/// found as it began.
+///
+/// The bake note. A compaction trigger retires the bake note it found as it
+/// began once its bake has read the protected set under the compaction lock (a
+/// bake that a delete still holds back notes again), or when no bake is owed:
+/// the table keeps no key deletion index, or the index is below the bake's
+/// trigger. A bake that does not get its turn leaves the note. One the
+/// compaction lock turned away is asked for again by the release that leaves
+/// the lock free. One that the process-wide bake slot turned away, or that the
+/// apply's back-pressure deferred, is tried again by the next clear of the mem
+/// tier with a pass due, write, release of the lock with a pass turned away, or
+/// periodic tick: the slot skips rather than park a pass while another table
+/// bakes, and asks for nothing when it frees.
 #[derive(Debug, Default)]
-pub(crate) struct HeldBackMergeNote(AtomicU64);
+pub(crate) struct HeldBackNote(AtomicU64);
 
-impl HeldBackMergeNote {
+impl HeldBackNote {
     /// The note as a merge observes it before it reads what it chooses from, for
     /// [`Self::retire_if_unchanged`].
     fn observe(&self) -> u64 {
@@ -5303,13 +5324,14 @@ impl HeldBackMergeNote {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MergePlanPurpose {
     /// The merge runs on this plan. A plan that holds nothing back while no
-    /// running merge holds a claim or a reservation retires the held-back note
-    /// it observed once the merge publishes, or once the plan declines for the
-    /// runs themselves (no size tier fills, the pass budget): with nothing held
-    /// back and nothing claimed, no pass is owed for the note.
+    /// running merge holds a claim or a reservation retires the merge's held-back
+    /// note it observed once the merge publishes leaving fewer runs than a merge
+    /// takes, or once the plan declines for the runs themselves (no size tier
+    /// fills, the pass budget): with nothing held back and nothing claimed, no
+    /// merge is owed for the note.
     Merge,
     /// The write-driven task's check before it waits for `write_lock`. The merge
-    /// it then runs plans again, so only that plan may retire the note.
+    /// it then runs plans again, so only that plan may retire the merge note.
     Check,
 }
 
@@ -6513,9 +6535,9 @@ struct ProtectedMergePlan {
     min_runs: usize,
     phase1_fence_ms: u128,
     sizing_ms: u128,
-    /// The held-back note the plan observed, for the merge to retire once it
-    /// publishes leaving fewer runs than a merge takes, when the plan held nothing back and
-    /// saw no running merge's claim or reservation
+    /// The merge's held-back note as the plan observed it, for the merge to
+    /// retire once it publishes leaving fewer runs than a merge takes, when the
+    /// plan held nothing back and saw no running merge's claim or reservation
     /// ([`MergePlanSight::note_to_retire`]).
     note_to_retire: Option<u64>,
     /// Whether the plan saw running merges' claims or reservations, which may
@@ -6530,8 +6552,8 @@ struct MergePlanSight {
     /// Whether it chose among two or more runs while a running merge held a
     /// claim or a reservation.
     saw_claims: bool,
-    /// The held-back note as the plan observed it, when the plan was for a
-    /// merge, held nothing back, saw no running merge's claim or reservation,
+    /// The merge's held-back note as the plan observed it, when the plan was for
+    /// a merge, held nothing back, saw no running merge's claim or reservation,
     /// chose from every run it could, and sized every candidate it chose from, so
     /// only the runs themselves can make it decline.
     note_to_retire: Option<u64>,
@@ -14272,7 +14294,8 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
             reopen_requested: Arc::new(AtomicBool::new(false)),
-            merge_held_back_by_pending_delete: Arc::new(HeldBackMergeNote::default()),
+            merge_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
+            bake_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
             mem_tier_clears: Arc::new(AtomicU64::new(0)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
@@ -16923,6 +16946,7 @@ impl CayenneTableProvider {
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
             reopen_requested: Arc::clone(&self.reopen_requested),
             merge_held_back_by_pending_delete: Arc::clone(&self.merge_held_back_by_pending_delete),
+            bake_held_back_by_pending_delete: Arc::clone(&self.bake_held_back_by_pending_delete),
             mem_tier_clears: Arc::clone(&self.mem_tier_clears),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
@@ -25332,26 +25356,30 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Release a guard's hold on the compaction lock, then ask for the merge a
-    /// pending delete held back if it is owed now
-    /// ([`Self::ask_for_held_back_merge_if_owed`]). A merge drops its claim or
+    /// Release a guard's hold on the compaction lock, then ask for the merge or
+    /// bake a pending delete held back if it is owed now
+    /// ([`Self::ask_for_held_back_pass_if_owed`]). A merge drops its claim or
     /// reservation before its guard, so the release of the last claimant's guard
     /// sees every claim gone.
     fn compaction_lock_released(&self, held: HeldCompactionLock<'_>) {
         let _asking = self.compaction_lock.begin_asking();
         self.compaction_lock.release(held);
-        self.ask_for_held_back_merge_if_owed();
+        self.ask_for_held_back_pass_if_owed();
     }
 
     /// After a guard released the compaction lock, or a pass stopped waiting for
-    /// it: when the merge a pending delete held back is noted and a pass is due,
-    /// both read only now, ask for that merge if the lock turned a pass away and
+    /// it: when a merge or bake a pending delete held back is noted and a pass is
+    /// due, both read only now, ask for that pass if the lock turned a pass away and
     /// no guard holds or waits for the lock, or if no claim remains of those a
     /// merge plan waited on ([`Self::wait_for_protected_merge_claims`]). A
-    /// refusal or a wait this does not take stays recorded for a later release.
-    fn ask_for_held_back_merge_if_owed(&self) {
-        let owed =
-            self.merge_held_back_by_pending_delete.is_set() && self.post_write_compaction_due();
+    /// refusal or a wait this does not take stays recorded for a later release,
+    /// as does one released where no runtime could run the pass
+    /// ([`super::compaction::try_spawn_compaction`]).
+    fn ask_for_held_back_pass_if_owed(&self) {
+        let owed = self.pass_held_back_by_pending_delete()
+            && self.post_write_compaction_due()
+            && super::compaction::compaction_spawn_runtime(self.maintenance_runtime.as_ref())
+                .is_some();
         let claims_cleared = owed
             && self
                 .protected_merge_claims
@@ -25366,7 +25394,7 @@ impl CayenneTableProvider {
             }
         }
         if claims_cleared || lock_freed {
-            self.schedule_merge_held_back_by_pending_delete();
+            self.schedule_pass_held_back_by_pending_delete();
         }
     }
 
@@ -25375,13 +25403,13 @@ impl CayenneTableProvider {
     /// found one in its way. Records that it waits for them to clear, so the
     /// release of the last claimant's guard asks for the merge a pending delete
     /// held back, if that merge is owed then
-    /// ([`Self::ask_for_held_back_merge_if_owed`]); when they cleared before this
+    /// ([`Self::ask_for_held_back_pass_if_owed`]); when they cleared before this
     /// records it, that release may have read the record already, so this asks
     /// itself. A merge that no pending delete held back is tried again by the
     /// next write, clear or periodic tick.
     fn wait_for_protected_merge_claims(&self) {
         if !self.protected_merge_claims.lock().wait_until_cleared() {
-            self.schedule_merge_held_back_by_pending_delete();
+            self.schedule_pass_held_back_by_pending_delete();
         }
     }
 
@@ -34148,15 +34176,16 @@ impl CayenneTableProvider {
         {
             #[cfg(test)]
             self.run_test_merge_retire_hook().await;
-            self.retire_held_back_note(observed);
+            self.retire_held_back_merge_note(observed);
         }
         plan
     }
 
-    /// Retires the held-back note when it is still the one a merge plan that
-    /// held nothing back observed (see [`HeldBackMergeNote`]). Callers run
+    /// Retires the merge's held-back note when it is still the one `observed`
+    /// ([`HeldBackNote`]). It leaves the bake's note, which only a bake's turn
+    /// retires. Callers that retire for a merge plan run
     /// [`Self::run_test_merge_retire_hook`] first in tests.
-    fn retire_held_back_note(&self, observed: u64) {
+    fn retire_held_back_merge_note(&self, observed: u64) {
         self.merge_held_back_by_pending_delete
             .retire_if_unchanged(observed);
     }
@@ -35027,12 +35056,13 @@ impl CayenneTableProvider {
         }
         // Published, from a plan that held nothing back beside no claim or
         // reservation. A merge merges one size tier, so another tier the delete
-        // held back may still qualify: while the note is set and enough runs
+        // held back may still qualify: while the merge note is set and enough runs
         // remain for a merge, ask for that pass and leave the note to its plan,
         // which merges that tier or declines for the runs and retires it. With
         // fewer runs than a merge takes, the pass would skip the merge before it
         // plans, whatever else keeps a pass due (a run's age, small files), so no
-        // pass is owed for the note this plan observed, and it is retired here.
+        // merge is owed for the note this plan observed, and it is retired here.
+        // A bake's note stays: a bake can need fewer runs than a merge.
         if let Some(observed) = note_to_retire {
             if self.merge_held_back_by_pending_delete.is_set()
                 && self.protected_snapshots.load().len() >= self.protected_merge_min_inputs()
@@ -35041,7 +35071,7 @@ impl CayenneTableProvider {
             } else {
                 #[cfg(test)]
                 self.run_test_merge_retire_hook().await;
-                self.retire_held_back_note(observed);
+                self.retire_held_back_merge_note(observed);
             }
         }
         // The merge left its superseded rows out but kept their tombstones, which
@@ -35267,7 +35297,7 @@ impl CayenneTableProvider {
     /// one of them seeing `Ok(false)`.
     #[doc(hidden)]
     pub async fn bake_seq_prefix_protected_snapshots(&self) -> Result<bool> {
-        self.bake_seq_prefix_protected_snapshots_accounted(BakeSlotWait::Wait)
+        self.bake_seq_prefix_protected_snapshots_accounted(BakeSlotWait::Wait, &mut false)
             .await
     }
 
@@ -35285,7 +35315,14 @@ impl CayenneTableProvider {
     /// only after repeated skips keeps the common case — the slot free, or one
     /// other bake briefly in the way — from parking a background pass, and with
     /// it the compaction permit it holds, for a whole bake.
-    pub(crate) async fn bake_seq_prefix_protected_snapshots_on_trigger(&self) -> Result<bool> {
+    ///
+    /// It sets `took_turn` once the bake reads the protected set under the
+    /// compaction lock; a bake turned away by the lock or by the bake slot leaves
+    /// it unset.
+    pub(crate) async fn bake_seq_prefix_protected_snapshots_on_trigger(
+        &self,
+        took_turn: &mut bool,
+    ) -> Result<bool> {
         let wait = if self.deletion_index_over_memory_ceiling()
             || self.bake_slot_skips.load(Ordering::Relaxed) >= BAKE_SLOT_SKIPS_BEFORE_WAIT
         {
@@ -35293,16 +35330,19 @@ impl CayenneTableProvider {
         } else {
             BakeSlotWait::Skip
         };
-        self.bake_seq_prefix_protected_snapshots_accounted(wait)
+        self.bake_seq_prefix_protected_snapshots_accounted(wait, took_turn)
             .await
     }
 
     async fn bake_seq_prefix_protected_snapshots_accounted(
         &self,
         slot: BakeSlotWait,
+        took_turn: &mut bool,
     ) -> Result<bool> {
         let pass_start = std::time::Instant::now();
-        let result = self.bake_seq_prefix_protected_snapshots_tracked(slot).await;
+        let result = self
+            .bake_seq_prefix_protected_snapshots_tracked(slot, took_turn)
+            .await;
 
         // Same accounting the size-tier merge does: count only passes that did
         // real work or attempted one and failed, so the pass count matches the
@@ -35351,6 +35391,7 @@ impl CayenneTableProvider {
     async fn bake_seq_prefix_protected_snapshots_tracked(
         &self,
         slot: BakeSlotWait,
+        took_turn: &mut bool,
     ) -> Result<bool> {
         // One bake at a time in the process (see `compaction::bake_budget`).
         let budget = super::compaction::bake_budget();
@@ -35379,7 +35420,7 @@ impl CayenneTableProvider {
         // put a `#[tokio::test(flavor = "multi_thread")]` worker over the default 2 MiB
         // stack; issue #12436 records the same budget for neighbouring tests in this
         // family. One allocation per pass on a background path.
-        Box::pin(self.bake_seq_prefix_protected_snapshots_inner()).await
+        Box::pin(self.bake_seq_prefix_protected_snapshots_inner(took_turn)).await
     }
 
     /// How many of the newest protected snapshots the seq-prefix bake leaves
@@ -35406,7 +35447,10 @@ impl CayenneTableProvider {
         )
     }
 
-    async fn bake_seq_prefix_protected_snapshots_inner(&self) -> Result<bool> {
+    async fn bake_seq_prefix_protected_snapshots_inner(
+        &self,
+        took_turn: &mut bool,
+    ) -> Result<bool> {
         // GATE: key-delete tables only. Position deletes are file-scoped (the
         // prune is a no-op for them) and their subset compaction must serialize
         // against writers — neither is the seq-prefix bake's domain.
@@ -35444,6 +35488,9 @@ impl CayenneTableProvider {
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
+        // From here the bake reads the protected set and the pending-delete floor
+        // under the exclusive lock, and notes any snapshot the floor holds back.
+        *took_turn = true;
 
         let compaction_start = std::time::Instant::now();
         let keep_recent = self.bake_keep_recent_snapshots();
@@ -35547,7 +35594,7 @@ impl CayenneTableProvider {
             // the cap, and that clear asks for the pass.
             if pending_floor.is_some() && threshold > fence_max_delete_seq {
                 stopped_early = Some("above_fence");
-                self.note_merge_held_back_by_pending_delete(clears_before_floor);
+                self.note_bake_held_back_by_pending_delete(clears_before_floor);
                 break;
             }
             // On-disk bytes, sized as the size-tier path sizes its candidates.
@@ -37821,33 +37868,58 @@ impl CayenneTableProvider {
 
     /// Note that a merge left a protected snapshot out because a delete still in
     /// the mem tier capped its fence; `clears_before_floor` is
-    /// [`Self::mem_tier_clear_count`] as the merge read it before the floor.
-    ///
-    /// The snapshot can merge once a clear of the tier lifts the cap, and no write
-    /// may follow to ask for that pass, so the clear asks
-    /// ([`Self::schedule_merge_held_back_by_pending_delete`]). A clear that ran
-    /// after the merge read the floor may have looked before this note, so the
-    /// merge then asks itself. The count and the note are sequentially consistent:
-    /// either the clear sees the note, or this sees the clear's count.
+    /// [`Self::mem_tier_clear_count`] as the merge read it before the floor. See
+    /// [`Self::note_held_back_by_pending_delete`].
     fn note_merge_held_back_by_pending_delete(&self, clears_before_floor: u64) {
-        self.merge_held_back_by_pending_delete.note();
+        self.note_held_back_by_pending_delete(
+            &self.merge_held_back_by_pending_delete,
+            clears_before_floor,
+        );
+    }
+
+    /// Note that a seq-prefix bake stopped short at a protected snapshot that a
+    /// delete still in the mem tier held above its fence; `clears_before_floor`
+    /// is [`Self::mem_tier_clear_count`] as the bake read it before the floor. See
+    /// [`Self::note_held_back_by_pending_delete`].
+    fn note_bake_held_back_by_pending_delete(&self, clears_before_floor: u64) {
+        self.note_held_back_by_pending_delete(
+            &self.bake_held_back_by_pending_delete,
+            clears_before_floor,
+        );
+    }
+
+    /// Set `note`, one of the table's held-back notes ([`HeldBackNote`]).
+    ///
+    /// The snapshot left out can be merged once a clear of the tier lifts the
+    /// cap, and no write may follow to ask for that pass, so the clear asks
+    /// ([`Self::schedule_pass_held_back_by_pending_delete`]). A clear that ran
+    /// after the pass read the floor may have looked before this note, so the
+    /// pass then asks itself. The count and the note are sequentially consistent:
+    /// either the clear sees the note, or this sees the clear's count.
+    fn note_held_back_by_pending_delete(&self, note: &HeldBackNote, clears_before_floor: u64) {
+        note.note();
         if self.mem_tier_clears.load(Ordering::SeqCst) != clears_before_floor {
-            self.schedule_merge_held_back_by_pending_delete();
+            self.schedule_pass_held_back_by_pending_delete();
         }
     }
 
-    /// Ask for the compaction a merge noted it held back for a delete still in the
-    /// mem tier, once a pass is due. The note stays until a protected-snapshot
-    /// merge that planned with nothing held back publishes leaving fewer runs
-    /// than a merge takes, or declines for the runs themselves
-    /// ([`HeldBackMergeNote`]), so a
-    /// clear with no pass due leaves it for the next clear. While the note is
-    /// set, a pass another pass turns away by holding `compaction_lock` is asked
-    /// for again when the lock is left free ([`CompactionLock`]), and a merge
-    /// that planned beside running merges' claims or reservations when the last
-    /// one clears ([`Self::wait_for_protected_merge_claims`]).
-    fn schedule_merge_held_back_by_pending_delete(&self) {
-        if self.merge_held_back_by_pending_delete.is_set() && self.post_write_compaction_due() {
+    /// Whether a merge or a bake noted that a delete still in the mem tier held a
+    /// protected snapshot back ([`HeldBackNote`]).
+    fn pass_held_back_by_pending_delete(&self) -> bool {
+        self.merge_held_back_by_pending_delete.is_set()
+            || self.bake_held_back_by_pending_delete.is_set()
+    }
+
+    /// Ask for the compaction a merge or bake noted it held back for a delete
+    /// still in the mem tier, once a pass is due. Each note stays until a pass of
+    /// its own kind shows none is owed ([`HeldBackNote`]), so a clear with no pass
+    /// due leaves it for the next clear. While either note is set, a pass
+    /// another pass turns away by holding `compaction_lock` is asked for again
+    /// when the lock is left free ([`CompactionLock`]), and a merge that planned
+    /// beside running merges' claims or reservations when the last one clears
+    /// ([`Self::wait_for_protected_merge_claims`]).
+    fn schedule_pass_held_back_by_pending_delete(&self) {
+        if self.pass_held_back_by_pending_delete() && self.post_write_compaction_due() {
             self.schedule_post_write_compaction();
         }
     }
@@ -38771,7 +38843,7 @@ impl CayenneTableProvider {
     }
 
     /// Fire (and consume) the test-only hook before a protected-snapshot merge
-    /// whose plan held nothing back retires the held-back note. See
+    /// whose plan held nothing back retires the merge's held-back note. See
     /// [`Self::test_merge_retire_hook`].
     #[cfg(test)]
     async fn run_test_merge_retire_hook(&self) {
@@ -46090,7 +46162,7 @@ impl CayenneTableProvider {
         }
         // The clear may have lifted the cap a pending delete put on a merge's fence.
         self.mem_tier_clears.fetch_add(1, Ordering::SeqCst);
-        self.schedule_merge_held_back_by_pending_delete();
+        self.schedule_pass_held_back_by_pending_delete();
         // Release the flushed bytes of every shard back to the process-global budget
         // once; survivor bytes stay resident. Bump the structural epoch once.
         crate::provider::mem_tier_budget::release_bytes(released_total);
@@ -53916,6 +53988,11 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         let Some(_pass) = super::compaction::try_track_compaction_pass() else {
             return Ok(false);
         };
+        // The held-back notes as this pass found them, before any step below
+        // reads what it chooses from. A bake or merge below that holds a snapshot
+        // back makes a new note, which a retire of the one found here leaves.
+        let merge_note_at_start = self.merge_held_back_by_pending_delete.observe();
+        let bake_note_at_start = self.bake_held_back_by_pending_delete.observe();
         // A switch to key deletes that an `auto` table requested where it could not
         // take `compaction_lock` happens here, before any pass below reads the
         // mode. A busy lock leaves the request pending for the next trigger.
@@ -53969,6 +54046,9 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // rather than returning early. Track it so the final result still reports
         // work done even when the size-tier pass finds nothing more to do.
         let mut baked = false;
+        // Whether the bake read the protected set under the compaction lock this
+        // trigger, and so noted again any snapshot a delete still holds back.
+        let mut bake_took_its_turn = false;
         // Two separate questions decide whether the bake can run, and conflating
         // them mis-gates this pass in both directions:
         //   1. Does this table keep a KEY deletion index for the bake to prune?
@@ -54011,10 +54091,10 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                 CompactionOutcome::DeclinedBelowTrigger,
             );
         }
-        if key_mode
+        let bake_owed = key_mode
             && (deletion_index_len >= self.context.effective_bake_deletion_index_trigger()
-                || over_mem_ceiling)
-        {
+                || over_mem_ceiling);
+        if bake_owed {
             maintenance_metrics::track_trigger(
                 bake_table_name,
                 CompactionKind::Bake,
@@ -54057,7 +54137,10 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                         "Forcing seq-prefix bake: deletion index over memory ceiling (OOM backstop, overriding apply back-pressure)",
                     );
                 }
-                match self.bake_seq_prefix_protected_snapshots_on_trigger().await {
+                match self
+                    .bake_seq_prefix_protected_snapshots_on_trigger(&mut bake_took_its_turn)
+                    .await
+                {
                     // Fall through to the size-tier subset pass below (same tick —
                     // both serialize on `compaction_lock`) so the consolidated output
                     // is leveled and superseded predecessors are reclaimed. Without
@@ -54075,6 +54158,14 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     Err(e) => return Err(e.to_string()),
                 }
             }
+        }
+        // A bake that had its turn noted again whatever a delete still holds back,
+        // and with no bake owed none is: either way the bake note this trigger
+        // found is answered. A bake that did not get its turn leaves it for the
+        // release, or the clear, that asks for the pass again.
+        if bake_took_its_turn || !bake_owed {
+            self.bake_held_back_by_pending_delete
+                .retire_if_unchanged(bake_note_at_start);
         }
         // The whole-table reclaim below reads how many key deletion vectors the
         // table holds; count them once a trigger.
@@ -54128,6 +54219,11 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                 min_inputs,
                 "Skipping fast protected-snapshot compaction: protected set below trigger floor",
             );
+            // With fewer runs than a merge takes, no merge can be planned for the
+            // merge note this pass found: a merge that published beside another,
+            // or a full rewrite that folded every run, may have left the note
+            // with no merge to plan and retire it.
+            self.retire_held_back_merge_note(merge_note_at_start);
             return Ok(baked);
         }
 
@@ -77050,6 +77146,7 @@ mod tests {
             && provider.post_write_compaction_due();
         let dropped = std::thread::scope(|scope| scope.spawn(move || drop(wait)).join().is_ok());
         let task_after_drop = provider.post_write_compaction_state.load(Ordering::Acquire);
+        let refusal_kept = provider.compaction_lock.record.lock().turned_away;
 
         let elsewhere = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -77067,7 +77164,7 @@ mod tests {
                 settled,
                 (refused, waiting, owed),
                 dropped,
-                task_after_drop,
+                (task_after_drop, refusal_kept),
                 quiesced,
                 provider.protected_snapshots.load_full().len()
             ),
@@ -77076,11 +77173,11 @@ mod tests {
                 true,
                 (true, true, true),
                 true,
-                COALESCED_TASK_IDLE,
+                (COALESCED_TASK_IDLE, true),
                 true,
                 3
             ),
-            "the wait dropped outside any runtime skips the pass rather than spawn it on the idle current-thread runtime, and the table quiesces"
+            "the wait dropped outside any runtime skips the pass rather than spawn it on the idle current-thread runtime, keeps the refusal for a later release, and the table quiesces"
         );
     }
 
@@ -77390,6 +77487,393 @@ mod tests {
         );
     }
 
+    /// A table with one large protected run and three small ones, the small runs
+    /// in the lowest size tier, a merge taking three runs, and every run due by
+    /// age a millisecond after it is written. Returns the large run's values.
+    async fn one_large_and_three_small_runs(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        Vec<i64>,
+        usize,
+    ) {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const LARGE_ROWS: i64 = 40_000;
+        let (provider, catalog, tmp) = create_cdc_upsert_table_with_vortex_config(
+            name,
+            ctx.runtime_env(),
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 3,
+                compaction_trigger_snapshot_age_ms: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Fixed-seed xorshift values, so the large run does not compress into the
+        // lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let ids: Vec<i64> = (1..=LARGE_ROWS).collect();
+        let large: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let setup_guard = provider.compaction_lock.write().await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &large)).await;
+        for (id, value) in [(1_i64, 10_i64), (2, 20), (3, 30)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        (provider, catalog, tmp, large, protected)
+    }
+
+    /// A merge that publishes leaving fewer runs than a merge takes, but as many as
+    /// a bake takes, leaves the bake that a delete held back owed its turn. The
+    /// pass the clear asked for found the compaction lock shared and its bake was
+    /// turned away; the merge beside the lock publishes and leaves five runs; the
+    /// release that leaves the lock free asks for the pass again, and the bake
+    /// runs with no write after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_that_leaves_too_few_runs_for_another_still_runs_the_bake_held_back() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "merge_leaves_the_held_back_bake_owed";
+        const LARGE_ROWS: i64 = 40_000;
+        let ctx = SessionContext::new();
+        // A merge takes six runs, and a bake five: the newest three it keeps,
+        // and two to merge. Every run is due by age a millisecond after it is
+        // written, and any key tombstone makes a bake owed.
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 6,
+                compaction_trigger_snapshot_age_ms: 1,
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Fixed-seed xorshift values, so the large runs do not compress into the
+        // lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let mut expected = std::collections::BTreeMap::<i64, i64>::new();
+        let setup_guard = provider.compaction_lock.write().await;
+        // Four large runs above the lowest size tier. Each writes key 1, so each
+        // after the first supersedes it and has a higher deletion threshold than
+        // the run before.
+        for run in 0..4_i64 {
+            let ids: Vec<i64> = std::iter::once(1)
+                .chain(run * LARGE_ROWS + 2..=(run + 1) * LARGE_ROWS)
+                .collect();
+            let values: Vec<i64> = ids.iter().map(|_| next()).collect();
+            expected.extend(ids.iter().copied().zip(values.iter().copied()));
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &ids, &values),
+            )
+            .await;
+        }
+        // Six one-row runs in the lowest size tier, each superseding key 2.
+        for value in 1..=6_i64 {
+            expected.insert(2, value);
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[2], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 10 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // A delete still in the mem tier, of a key no run holds, caps the fence
+        // at the oldest run's threshold, so a bake takes the oldest run, stops at
+        // the second, and notes the run it held back.
+        let mut thresholds: Vec<i64> = provider
+            .protected_snapshots
+            .load_full()
+            .values()
+            .copied()
+            .collect();
+        thresholds.sort_unstable();
+        let pending_floor = thresholds[0] + 1;
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-1_i64]);
+        seg.stamp(pending_floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next_shard = cur.append_segment(Arc::new(vec![]), pending_floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next_shard));
+        let held_back = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let after_held_back_bake = provider.protected_snapshots.load_full().len();
+
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // Another pass shares the compaction lock. A checkpoint makes the
+        // pending delete durable, writing no row, and its clear lifts the cap and
+        // asks for the pass, whose bake the shared lock turns away.
+        let sharer = provider.compaction_lock_shared().await;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        // A merge beside the sharer merges the six small runs into one, if the
+        // pass the clear asked for has not, and leaves five.
+        let merged = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .is_ok();
+        let after_merge = (
+            provider.protected_snapshots.load_full().len(),
+            provider.compaction_lock.record.lock().turned_away,
+            provider.post_write_compaction_due(),
+        );
+
+        // The bake turned away by the lock took the slot first, which resets the
+        // skips; the pass the release asks for waits for the slot too.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The sharer leaves the lock free; nothing writes.
+        drop(sharer);
+        let baked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let expected: Vec<(i64, i64)> = expected.into_iter().collect();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                (held_back, after_held_back_bake),
+                (checkpointed, settled_after_checkpoint, merged),
+                after_merge,
+                (baked, settled_after),
+                provider.protected_snapshots.load_full().len(),
+                pairs.len(),
+                pairs == expected
+            ),
+            (
+                (10, true),
+                (Some(false), 10),
+                (Some(0), true, true),
+                (5, true, true),
+                (true, true),
+                4,
+                expected.len(),
+                true
+            ),
+            "the merge that leaves five runs leaves the bake owed, and the sharer's release asks for the pass that bakes the two oldest runs, with every row kept"
+        );
+    }
+
+    /// A compaction trigger owed no bake, its deletion index below the bake's
+    /// trigger, retires the bake's held-back note it found: no bake can be owed
+    /// for it until the index grows, and a bake then reads the floor again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_owed_no_bake_retires_the_bake_note() {
+        const NAME: &str = "trigger_owed_no_bake_retires_the_bake_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, large, protected) =
+            one_large_and_three_small_runs(NAME, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        let before = (
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.pk_deletion_snapshot().delete_len()
+                < provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .is_ok();
+        let mut expected: Vec<(i64, i64)> = (1..).zip(large.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        expected[2].1 = 30;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                before,
+                ran,
+                provider.bake_held_back_by_pending_delete.is_set(),
+                pairs == expected
+            ),
+            ((4, true), (true, true), true, false, true),
+            "a trigger whose deletion index is below the bake's trigger retires the bake note"
+        );
+    }
+
+    /// A compaction trigger whose bake reads the protected set under the
+    /// compaction lock retires the bake's held-back note it found: a bake that a
+    /// delete still held back would have noted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_whose_bake_has_its_turn_retires_the_bake_note() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "trigger_whose_bake_has_its_turn_retires_the_bake_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The two supersede deletes put the index at the bake's trigger, so the
+        // trigger owes a bake and runs it.
+        let before = (
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.pk_deletion_snapshot().delete_len()
+                >= provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .is_ok();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                before,
+                ran,
+                provider.bake_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            ((3, true), (true, true), true, false, vec![(1, 30)]),
+            "a trigger whose bake has its turn retires the bake note it found"
+        );
+    }
+
+    /// A pass that finds fewer runs than a merge takes retires the held-back note
+    /// it found, though a run's age keeps a pass due: no merge can be planned for
+    /// it, and a merge that published beside another, or a full rewrite that
+    /// folded every run, may have left it with no merge to plan and retire it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_below_the_run_minimum_retires_the_held_back_note() {
+        const NAME: &str = "pass_below_the_run_minimum_retires_the_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, large, protected) =
+            one_large_and_three_small_runs(NAME, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        // The three small runs merge into one, leaving two runs.
+        let merged = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .ok();
+        // Then a note is left, as by a merge that published beside this one.
+        provider.merge_held_back_by_pending_delete.note();
+        let before = (
+            provider.protected_snapshots.load_full().len(),
+            provider.merge_held_back_by_pending_delete.is_set(),
+            provider.post_write_compaction_due(),
+        );
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .ok();
+        let mut expected: Vec<(i64, i64)> = (1..).zip(large.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        expected[2].1 = 30;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                merged,
+                before,
+                ran,
+                provider.protected_snapshots.load_full().len(),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs == expected
+            ),
+            (
+                (4, true),
+                Some(true),
+                (2, true, true),
+                Some(false),
+                2,
+                false,
+                true
+            ),
+            "the pass below the run minimum retires the note though a pass stays due"
+        );
+    }
+
     /// A key-mode CDC upsert table whose seq-prefix bake stops short at an
     /// above-fence input: an untouched key (10) in the oldest protected snapshot,
     /// key 1 superseded once so its live version sits in the prefix's newest
@@ -77532,7 +78016,7 @@ mod tests {
             (
                 write_driven_maintenance_settles(&provider).await,
                 provider.protected_snapshots.load_full().len(),
-                provider.merge_held_back_by_pending_delete.is_set(),
+                provider.bake_held_back_by_pending_delete.is_set(),
             )
         };
 

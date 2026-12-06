@@ -340,7 +340,13 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let handle = COMPACTION_RUNTIME
+    Some(compaction_spawn_runtime(fallback)?.spawn(future))
+}
+
+/// The runtime [`try_spawn_compaction`] spawns on with this `fallback`, or
+/// `None` when it would skip the pass.
+pub(crate) fn compaction_spawn_runtime(fallback: Option<&Handle>) -> Option<Handle> {
+    COMPACTION_RUNTIME
         .read()
         .clone()
         .or_else(|| Handle::try_current().ok())
@@ -353,8 +359,7 @@ where
                     )
                 })
                 .cloned()
-        })?;
-    Some(handle.spawn(future))
+        })
 }
 
 /// Wait for active Vortex-producing Cayenne maintenance passes to finish.
