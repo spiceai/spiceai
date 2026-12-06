@@ -3688,4 +3688,181 @@ mod tests {
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// An in-memory store that counts GETs (not HEADs) and the bytes they
+    /// return.
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        inner: object_store::memory::InMemory,
+        gets: AtomicU64,
+        bytes: AtomicU64,
+    }
+
+    impl fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("CountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let head = options.head;
+            let got = self.inner.get_opts(location, options).await?;
+            if !head {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.bytes
+                    .fetch_add(got.range.end - got.range.start, Ordering::SeqCst);
+            }
+            Ok(got)
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            let got = self.inner.get_ranges(location, ranges).await?;
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.bytes.fetch_add(
+                got.iter().map(|b| b.len() as u64).sum::<u64>(),
+                Ordering::SeqCst,
+            );
+            Ok(got)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A read that started without the object's size, but whose blocks were
+    /// written by another read before it claimed them, is served from those
+    /// blocks: the object's record names the size once they are claimed, so
+    /// no block is fetched twice. Calls `read` with no size while the record
+    /// is there, which is where a read lands when another read's fill writes
+    /// the blocks between the wrapper's record check and the claim.
+    #[tokio::test]
+    async fn read_without_size_serves_blocks_written_before_its_claim() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(crate::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+        })
+        .await
+        .expect("open");
+        let ns = cache.core.namespace("s3://bucket/");
+        let b = cache.core.tuning.block_bytes;
+        let path = Path::from("t/probed.vortex");
+        // Two whole blocks and a part of a third.
+        let len = 2 * b + b / 2;
+        let body: Bytes = (0..len).map(|i| (i % 251) as u8).collect();
+        let store = Arc::new(CountingStore::default());
+        store
+            .inner
+            .put_opts(
+                &path,
+                PutPayload::from_bytes(body.clone()),
+                object_store::PutOptions::default(),
+            )
+            .await
+            .expect("put object");
+        let inner: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let object = cache.object_key(&ns, &path);
+        let pin = Pin::default();
+        let read = |size: Option<u64>| {
+            let cache = &cache;
+            let (ns, path, object, inner, pin) = (&ns, &path, &object, &inner, &pin);
+            async move {
+                let ctx = ReadCtx {
+                    ns,
+                    path,
+                    size,
+                    object,
+                    inner,
+                    pin,
+                };
+                let stamp = cache.stamp(ns, path);
+                let served = cache.read(&ctx, 0..len, &stamp).await.expect("read");
+                served.parts.concat()
+            }
+        };
+
+        // The first read knows the size, fetches every block once and writes
+        // them; the record then names the size.
+        assert_eq!(read(Some(len)).await, body.as_ref(), "first read");
+        cache.wait_idle().await;
+        let fetched = (
+            store.gets.load(Ordering::SeqCst),
+            store.bytes.load(Ordering::SeqCst),
+        );
+        assert_eq!(fetched.1, len, "the first read fetched each byte once");
+        assert_eq!(
+            cache
+                .resident_info(&ns.name, &path)
+                .and_then(|i| i.meta.size),
+            Some(len),
+            "the record names the size"
+        );
+
+        assert_eq!(read(None).await, body.as_ref(), "read without the size");
+        assert_eq!(
+            (
+                store.gets.load(Ordering::SeqCst),
+                store.bytes.load(Ordering::SeqCst)
+            ),
+            fetched,
+            "GETs and bytes fetched: the read without the size fetched no block"
+        );
+    }
 }
