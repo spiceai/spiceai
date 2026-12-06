@@ -35548,9 +35548,10 @@ impl CayenneTableProvider {
         let _bake_permit = if slot == BakeSlotWait::Wait {
             // A wait for another table's bake ends when this instance's
             // maintenance closes, so a reload or removal does not wait for that
-            // bake. The bake is left to the replacement instance's own triggers
-            // (its periodic tick, or a write with a pass due); a removal leaves
-            // no table to bake.
+            // bake. The bake is left to the replacement instance's own triggers,
+            // as a bake owed with no note is: its periodic tick, or a write or
+            // clear with a pass due. With neither, it waits for them; a removal
+            // leaves no table to bake.
             let mut closed = self.maintenance_close.subscribe();
             tokio::select! {
                 biased;
@@ -54481,11 +54482,13 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             bake_owed,
             bake_trigger,
         );
-        // Once this instance's maintenance has closed (a reload or removal, which
-        // also ends a bake's wait for the bake slot), the pass stops here:
-        // `quiesce` waits for it, and the deletion-vector count below reads the
-        // catalog with no admission check of its own.
-        if self.is_maintenance_closed() {
+        // A close of this instance's maintenance (a reload or removal, which also
+        // ends a bake's wait for the bake slot) made before this point stops the
+        // pass here, since `quiesce` waits for it and the deletion-vector count
+        // below reads the catalog with no admission check of its own. A pass past
+        // this point when the close lands runs on: each later step re-checks
+        // admission once it takes the compaction lock.
+        if !self.maintenance_still_admitted() {
             return Ok(baked);
         }
         // The whole-table reclaim below reads how many key deletion vectors the
@@ -78790,6 +78793,20 @@ mod tests {
             bake_outcomes(NAME),
         );
         drop(held);
+        // With the slot free, the same bake runs its body, which declines for its
+        // inputs: the bake folded the prefix, leaving fewer than the
+        // `keep_recent + 2` runs a bake needs.
+        let choice = next_bake_slot_choice(&provider);
+        let free_slot = provider
+            .bake_seq_prefix_protected_snapshots_on_trigger(&mut false)
+            .await
+            .ok();
+        let free_slot = (
+            bake_slot_choice_within_10s(choice).await,
+            free_slot,
+            provider.bake_slot_skips.load(Ordering::Relaxed),
+            bake_outcomes(NAME),
+        );
         drop(permit);
         let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
         assert_eq!(
@@ -78800,6 +78817,7 @@ mod tests {
                 (waited, skips_while_held, baked, settled_after_stop),
                 after_stop,
                 without_note,
+                free_slot,
                 pairs
             ),
             (
@@ -78815,11 +78833,18 @@ mod tests {
                 (Some(true), 0, true, true),
                 (vec![CompactionOutcome::Committed], false, true, 0),
                 (false, Some(false), Some(Some(false)), 1, Vec::new()),
+                (
+                    Some(false),
+                    Some(false),
+                    0,
+                    vec![CompactionOutcome::DeclinedNoCandidates]
+                ),
                 vec![(1, 20), (2, 300), (10, 111)]
             ),
             "a compactor that stops hands its table the bake a held-back note leaves \
              owed, which waits for a busy bake slot while the note is set, a bake \
-             with no note skips it, and every live row stays"
+             with no note skips a busy slot and runs on a free one, and every live \
+             row stays"
         );
     }
 
