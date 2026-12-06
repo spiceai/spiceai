@@ -88,6 +88,13 @@ impl ContainerSignal {
     fn in_container(self) -> bool {
         self != Self::Absent
     }
+
+    /// True when the free-space reserve has no maximum: only a container
+    /// runtime's own mark says the volume may be a node disk shared with
+    /// other pods. A memory limit alone keeps the host's reserve.
+    fn uncapped_reserve(self) -> bool {
+        self == Self::Runtime
+    }
 }
 
 /// What says this process runs in a container (Kubernetes, Docker, Podman, or
@@ -742,7 +749,7 @@ async fn open_disk_cache(
     container: ContainerSignal,
     total_memory: u64,
 ) {
-    let in_container = container.in_container();
+    let in_container = container.uncapped_reserve();
     if cayenne::disk_cache::process_disk_cache().is_some() {
         // A second runtime in one process keeps the first one's open cache.
         tracing::debug!(target: "runtime::builder", "The Cayenne disk cache is already installed; keeping it");
@@ -871,6 +878,24 @@ mod test {
     const HOST: ContainerSignal = ContainerSignal::Absent;
     const RUNTIME: ContainerSignal = ContainerSignal::Runtime;
     const MEMORY_LIMIT: ContainerSignal = ContainerSignal::MemoryLimit;
+
+    /// The reserve the cache keeps free by signal, on a 4 TiB volume: 64 GiB
+    /// (the host maximum) without a runtime mark, 15 % = 614.4 GiB with one.
+    #[test]
+    fn reserve_has_no_maximum_only_with_a_runtime_mark() {
+        const TIB: u64 = 1 << 40;
+        for (signal, expected) in [
+            (HOST, 64 * GIB),
+            (MEMORY_LIMIT, 64 * GIB),
+            (RUNTIME, TIB * 4 * 150 / 1000),
+        ] {
+            assert_eq!(
+                object_store_cache::volume_floor_bytes(4 * TIB, signal.uncapped_reserve()),
+                expected,
+                "{signal:?}"
+            );
+        }
+    }
 
     fn params(entries: &[(&str, &str)]) -> HashMap<String, String> {
         entries

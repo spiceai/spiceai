@@ -630,8 +630,10 @@ a miss each time.
 The budget is continuous (`watermarks` in
 `crates/object-store-cache/src/volume.rs`):
 
-- `reserve = max(4 GiB, min(15 % of the volume, 64 GiB))`; in a container,
-  `max(4 GiB, 15 % of the volume)`
+- `reserve = max(4 GiB, min(15 % of the volume, 64 GiB))`; when a container
+  runtime's own mark is present (`KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
+  `/run/.containerenv`), `max(4 GiB, 15 % of the volume)`. A cgroup memory
+  limit alone keeps the 64 GiB maximum.
 - `high = min(budget, cache bytes on disk + volume free bytes − reserve)`
 - `low = 90 % × high`; while the volume's free space is below the reserve,
   `low` is the smaller of that and `cache bytes on disk + volume free bytes −
