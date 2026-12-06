@@ -17,10 +17,9 @@ limitations under the License.
 //! Write-through caching: a successful upload through the wrapper is served
 //! without the store's GETs; nothing is admitted when the upload or one of
 //! its parts failed, was dropped or aborted, or another change of the path
-//! overlapped it; a change of the path afterwards leaves nothing stale; a
-//! HEAD is answered locally only for an object a fenced upload admitted and
-//! the store has confirmed, and never with a precondition or range; and a
-//! read the store answers with `NotFound` forgets the object.
+//! overlapped it; a change of the path afterwards leaves nothing stale;
+//! every HEAD is the store's; and a read the store answers with `NotFound`
+//! forgets the object.
 
 use std::fmt;
 use std::ops::Range;
@@ -30,23 +29,23 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::{FutureExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UpdateVersion, UploadPart,
 };
-use object_store_cache::testing::{self, BlockStore, SlabStore, StagingHook, StagingOp, Tuning};
-use object_store_cache::{Cacheable, NodeCache};
+use object_store_cache::testing::{self, BlockStore, Reserve, SlabStore, Tuning, entry_len};
+use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, ThreadGate, assert_same, config, data, is_not_found, poll_until,
-    put, slice, to_usize,
+    AllocatedVolume, FaultStore, MIB, TestStore, allocated_under, assert_same, config, data,
+    is_not_found, names_in, open_retrying, poll_until, put, slice, to_usize,
 };
 
 const NS: &str = "s3://bucket/";
@@ -283,8 +282,9 @@ async fn upload(cached: &Arc<dyn ObjectStore>, p: &Path, parts: &[Bytes]) -> Byt
     all.freeze()
 }
 
-/// A put is served whole and in ranges without a GET, both while its entry
-/// writes may still be queued and once they are on disk.
+/// A put is served whole and in ranges: correctly while its entry writes
+/// may still be queued (a read then may fetch from the store), and without a
+/// GET once they are on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn put_is_served_without_a_get() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -298,7 +298,11 @@ async fn put_is_served_without_a_get() {
         .await
         .expect("put");
 
+    let mut gets_after_writes = 0;
     for round in ["right after the put", "after the entry writes"] {
+        if round == "after the entry writes" {
+            gets_after_writes = gets(&store);
+        }
         assert_same(&get_all(&cached, &p).await, &bytes, round);
         for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
             let got = cached.get_range(&p, r.clone()).await.expect("range");
@@ -312,18 +316,19 @@ async fn put_is_served_without_a_get() {
         assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), round);
         cache.wait_idle().await;
     }
-    assert_eq!(gets(&store), 0, "GETs");
-    // The upload reports no modification time, so the first read that
-    // returns metadata asks the store for it, once.
-    assert_eq!(heads(&store), 1, "HEADs");
+    assert_eq!(
+        gets(&store),
+        gets_after_writes,
+        "GETs once the blocks landed"
+    );
     let stats = cache.stats();
     assert_eq!(stats.entries, 3, "{stats:?}");
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 }
 
 /// A multipart upload with parts that do not line up with blocks is served
-/// without a GET.
+/// correctly at once, and without a GET once its blocks landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multipart_is_served_without_a_get() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -345,16 +350,16 @@ async fn multipart_is_served_without_a_get() {
         "across the first part's end",
     );
     cache.wait_idle().await;
+    let before = gets(&store);
     assert_same(&get_all(&cached, &p).await, &all, "from disk");
-    assert_eq!(gets(&store), 0, "GETs");
+    assert_eq!(gets(&store), before, "GETs once the blocks landed");
     assert_eq!(cache.stats().written_through_bytes, all.len() as u64);
 }
 
-/// A HEAD after an upload asks the store once; once the store's answer
-/// matched what the upload reported, later HEADs are answered with exactly
-/// that answer, modification time included, without the store.
+/// Every HEAD of an uploaded object is answered by the store, with the
+/// store's own answer: the cache keeps no HEAD answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
+async fn head_after_an_upload_asks_the_store_each_time() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     let cache = open(tmp.path()).await;
@@ -376,16 +381,10 @@ async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
     for (p, size) in [(&single, 6), (&multi, 10)] {
         let truth = store.inner.inner.head(p).await.expect("store head");
         let before = heads(&store);
-        let first = cached.head(p).await.expect("head");
-        assert_eq!(
-            heads(&store),
-            before + 1,
-            "{p}: the first HEAD asks the store"
-        );
-        let second = cached.head(p).await.expect("head");
-        assert_eq!(heads(&store), before + 1, "{p}: the second HEAD is local");
-        for got in [&first, &second] {
-            assert_eq!(got, &truth, "{p}");
+        for i in 1..=3 {
+            let got = cached.head(p).await.expect("head");
+            assert_eq!(heads(&store), before + i, "{p}: HEAD {i} asks the store");
+            assert_eq!(got, truth, "{p}");
             assert_eq!(got.size, size, "{p}");
         }
     }
@@ -396,35 +395,7 @@ async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
     );
 }
 
-/// Metadata the wrapper learned without a fenced upload (a listing, a noted
-/// size, a read) never answers a HEAD.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn head_is_never_answered_from_unfenced_metadata() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path()).await;
-    let cached = wrap(&cache, &store);
-    let p = Path::from("t/listed.vortex");
-    let bytes = data(5, MIB + 3);
-    store
-        .inner
-        .inner
-        .put(&p, PutPayload::from_bytes(bytes.clone()))
-        .await
-        .expect("put");
-    let listed: Vec<ObjectMeta> = cached.list(None).try_collect().await.expect("list");
-    assert_eq!(listed.len(), 1);
-    cache.note_size(NS, &p, bytes.len() as u64);
-    assert_same(&get_all(&cached, &p).await, &bytes, "read through");
-    let before = heads(&store);
-    for i in 1..=3 {
-        cached.head(&p).await.expect("head");
-        assert_eq!(heads(&store), before + i, "HEAD {i} asks the store");
-    }
-}
-
-/// A HEAD with a precondition, a range or an extension asks the store, even
-/// for an object whose plain HEAD is answered locally.
+/// A HEAD with a precondition, a range or an extension asks the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn head_with_a_precondition_or_range_asks_the_store() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -498,11 +469,7 @@ async fn failed_part_admits_nothing() {
     up.complete().await.expect("complete");
     cache.wait_idle().await;
     let stats = cache.stats();
-    assert_eq!(
-        (stats.written_through_bytes, stats.entries),
-        (0, 0),
-        "{stats:?}"
-    );
+    assert_eq!(stats.entries, 0, "{stats:?}");
     // The store holds parts 0 and 2 only; a read gets exactly that.
     let want = store
         .inner
@@ -541,11 +508,7 @@ async fn dropped_part_future_admits_nothing() {
     up.complete().await.expect("complete");
     cache.wait_idle().await;
     let stats = cache.stats();
-    assert_eq!(
-        (stats.written_through_bytes, stats.entries),
-        (0, 0),
-        "{stats:?}"
-    );
+    assert_eq!(stats.entries, 0, "{stats:?}");
     assert_same(&get_all(&cached, &p).await, &first, "only part 0 is stored");
 }
 
@@ -563,7 +526,8 @@ async fn aborted_upload_admits_nothing() {
         .expect("part");
     up.abort().await.expect("abort");
     cache.wait_idle().await;
-    assert_eq!(cache.stats().written_through_bytes, 0);
+    assert_eq!(cache.stats().entries, 0);
+    let written = cache.stats().written_through_bytes;
     let e = cached.get(&p).await.expect_err("nothing stored");
     assert!(is_not_found(&e), "{e}");
 
@@ -573,7 +537,7 @@ async fn aborted_upload_admits_nothing() {
         .await
         .expect("put");
     cache.wait_idle().await;
-    assert_eq!(cache.stats().written_through_bytes, 100);
+    assert_eq!(cache.stats().written_through_bytes, written + 100);
     assert_same(&get_all(&cached, &p).await, &bytes, "the later put");
 }
 
@@ -665,7 +629,7 @@ async fn change_after_an_upload_serves_nothing_stale() {
             .put(p, PutPayload::from_bytes(bytes.clone()))
             .await
             .expect("put");
-        // Learn the HEAD, so a stale one would be answered locally.
+        // HEADs after the upload, as a reader would send them.
         cached.head(p).await.expect("head");
         cached.head(p).await.expect("head");
     }
@@ -723,7 +687,7 @@ async fn not_found_from_the_store_forgets_the_object() {
         .expect("put");
     cached.get_range(&read, 0..10).await.expect("fill block 0");
     cache.wait_idle().await;
-    // Uploaded: every block resident, its HEAD local.
+    // Uploaded: every block resident.
     let up = Path::from("t/uploaded.vortex");
     cached
         .put(&up, PutPayload::from_bytes(data(19, 2 * MIB)))
@@ -759,6 +723,111 @@ async fn not_found_from_the_store_forgets_the_object() {
         assert!(is_not_found(&e), "{p}: {e}");
     }
     assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
+}
+
+/// An upload reports no modification time, so the first read of its
+/// resident blocks that returns metadata asks the store for it, once: the
+/// answer is kept with the blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_opts_of_an_uploaded_object_heads_once() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/put.vortex");
+    let bytes = data(2, 2 * MIB + 117);
+    cached
+        .put(&p, PutPayload::from_bytes(bytes.clone()))
+        .await
+        .expect("put");
+    cache.wait_idle().await;
+    let want = store.inner.inner.head(&p).await.expect("store head");
+    let h = heads(&store);
+    for n in 0..2 {
+        let result = cached.get(&p).await.expect("get");
+        assert_eq!(result.meta, want, "get {n}: metadata");
+        assert_same(&result.bytes().await.expect("bytes"), &bytes, "get");
+        let got = cached.get_range(&p, MIB..MIB + 5).await.expect("range");
+        assert_same(&got, &slice(&bytes, MIB..MIB + 5), "range");
+    }
+    assert_eq!(heads(&store) - h, 1, "HEADs");
+    assert_eq!(gets(&store), 0, "GETs");
+}
+
+/// The metadata a HEAD added to an uploaded object's blocks is kept on disk:
+/// after a restart, reads of the object need neither a HEAD nor a GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploaded_object_metadata_survives_a_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let p = Path::from("t/put.vortex");
+    let bytes = data(3, MIB + 117);
+    let want = {
+        let cache = open(tmp.path()).await;
+        let cached = wrap(&cache, &store);
+        cached
+            .put(&p, PutPayload::from_bytes(bytes.clone()))
+            .await
+            .expect("put");
+        cache.wait_idle().await;
+        let meta = cached.get(&p).await.expect("get").meta;
+        assert_eq!(heads(&store), 1, "HEADs before the restart");
+        cache.close().await.expect("close");
+        meta
+    };
+    let cache = open_retrying(config(tmp.path()), Tuning::default()).await;
+    let cached = wrap(&cache, &store);
+    store.inner.fail_heads.store(true, Ordering::SeqCst);
+    let result = cached.get(&p).await.expect("get after the restart");
+    assert_eq!(result.meta, want, "metadata after the restart");
+    assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
+    assert_eq!((heads(&store), gets(&store)), (1, 0), "(HEADs, GETs)");
+}
+
+/// Metadata a read learns while the upload's entries are still being written
+/// is kept with them once they land: later reads, after a restart too, need
+/// neither a HEAD nor a GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_learned_before_the_entries_land_is_kept() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let p = Path::from("t/put.vortex");
+    let bytes = data(4, MIB + 117);
+    let want = {
+        let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+        let gated = Arc::new(FaultStore::new(slabs));
+        gated.gate_puts.store(true, Ordering::SeqCst);
+        let cache = testing::with_block_store(
+            config(tmp.path()),
+            Tuning::default(),
+            Arc::clone(&gated) as Arc<dyn BlockStore>,
+        )
+        .expect("cache");
+        let cached = wrap(&cache, &store);
+        cached
+            .put(&p, PutPayload::from_bytes(bytes.clone()))
+            .await
+            .expect("put");
+        let result = cached.get(&p).await.expect("get while the entries wait");
+        let meta = result.meta.clone();
+        assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
+        assert_eq!(cache.stats().entries, 0, "an entry passed the gate");
+        // No block has landed, so the read probes the store with one GET.
+        assert_eq!((heads(&store), gets(&store)), (0, 1), "(HEADs, GETs)");
+        gated.open_gate();
+        cache.wait_idle().await;
+        cache.close().await.expect("close");
+        meta
+    };
+    let cache = open_retrying(config(tmp.path()), Tuning::default()).await;
+    assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+    let cached = wrap(&cache, &store);
+    store.inner.fail_heads.store(true, Ordering::SeqCst);
+    let result = cached.get(&p).await.expect("get after the restart");
+    assert_eq!(result.meta, want, "metadata after the restart");
+    assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
+    // Only the probe before the restart reached the store.
+    assert_eq!((heads(&store), gets(&store)), (0, 1), "(HEADs, GETs)");
 }
 
 /// A delete of the path while a multipart upload of it is in progress
@@ -803,14 +872,13 @@ async fn change_during_an_upload_admits_nothing() {
     cache.wait_idle().await;
 
     let stats = cache.stats();
-    assert_eq!(stats.written_through_bytes, 0, "{stats:?}");
     assert_eq!(stats.entries, 0, "{stats:?}");
     // The store holds both uploads (each completed after its delete); each
-    // read asks the store for the size and the bytes.
+    // read learns the size and the bytes from one GET, with no HEAD.
     for (p, want) in [(&multi, &bytes), (&single, &single_bytes)] {
         let (h, g) = (heads(&store), gets(&store));
         assert_same(&get_all(&cached, p).await, want, "read from the store");
-        assert_eq!((heads(&store) - h, gets(&store) - g), (1, 1), "{p}");
+        assert_eq!((heads(&store) - h, gets(&store) - g), (0, 1), "{p}");
     }
 }
 
@@ -842,7 +910,7 @@ async fn large_puts_and_multipart_uploads_are_admitted() {
         (bytes.len() + all.len()) as u64,
         "{stats:?}"
     );
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     // 80 MiB + 1 byte is 81 blocks; the parts, 90 MiB + 4 bytes, are 91.
     assert_eq!(stats.entries, 81 + 91, "{stats:?}");
     for (p, want) in [(&single, &bytes), (&multi, &all)] {
@@ -876,7 +944,9 @@ async fn same_size_overwrite_serves_the_new_bytes() {
         assert_same(&get_all(&cached, &p).await, &new, round);
         cache.wait_idle().await;
     }
-    assert_eq!(gets(&store), 0, "GETs");
+    let before = gets(&store);
+    assert_same(&get_all(&cached, &p).await, &new, "from disk");
+    assert_eq!(gets(&store), before, "GETs once the blocks landed");
     assert_eq!(cache.stats().entries, 2, "only the new object's blocks");
 }
 
@@ -904,13 +974,13 @@ async fn concurrent_largest_uploads_are_admitted_or_counted() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, 16 * MIB, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 
     futures::future::join_all((2..22).map(put)).await;
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, 22 * 8 * MIB, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 }
 
 /// Every version the concurrent test writes to path `c-{index}`, as
@@ -1055,132 +1125,191 @@ async fn part_payload_is_released_once_the_part_succeeds() {
     assert_eq!(cache.stats().written_through_bytes, all.len() as u64);
     assert_same(&get_all(&cached, &p).await, &all, "whole object");
     assert_eq!(gets(&store), 0, "served from the cache");
-    poll_until(Duration::from_secs(5), "staging removed", || {
-        staging_files(tmp.path()).is_empty()
-    })
-    .await;
 }
 
-/// A staging hook that blocks every `stalled` operation at `gate`.
-fn stall(gate: &Arc<ThreadGate>, stalled: &[StagingOp]) -> StagingHook {
-    let gate = Arc::clone(gate);
-    let stalled = stalled.to_vec();
-    StagingHook(Some(Arc::new(move |op| {
-        if stalled.contains(&op) {
-            gate.wait();
-        }
-    })))
-}
-
-/// An upload never waits on the cache's disk. With the staging file's create
-/// or its writes stuck and the staging backlog full, the upload starts,
-/// uploads its parts and completes at once, caches nothing, counts its
-/// blocks, and a read right after it goes to the store at once rather than
-/// wait on blocks that will never be written.
+/// Staging makes room the way entry writes do: on a cache filled with other
+/// objects, a multipart upload that fits evicts older entries and is
+/// written through whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multipart_upload_does_not_wait_for_staging() {
-    for stalled in [StagingOp::Create, StagingOp::Write] {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(UploadStore::default());
-        let gate = ThreadGate::new();
-        let _open = gate.open_on_drop();
-        let cache = testing::open_with(
-            config(tmp.path()),
-            Tuning {
-                // The backlog holds the first part only.
-                stage_backlog_bytes: 6 * MIB,
-                staging_hook: stall(&gate, &[stalled]),
-                ..Tuning::default()
-            },
-        )
+async fn multipart_upload_to_a_full_cache_is_written_through() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 16 * MIB;
+    let cache = testing::open_with(cache_config, Tuning::default())
         .await
         .expect("cache");
-        let cached = wrap(&cache, &store);
-        let p = Path::from("t/unstaged.vortex");
-        let parts = [data(60, 5 * MIB + 3), data(61, 2 * MIB)];
-        let all: Bytes = parts.concat().into();
-        let started = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut upload = cached.put_multipart(&p).await.expect("multipart");
-            upload
-                .put_part(PutPayload::from_bytes(parts[0].clone()))
-                .await
-                .expect("part");
-            // The first part's staging is stuck on the disk before the
-            // second part arrives.
-            poll_until(
-                Duration::from_secs(5),
-                &format!("{stalled:?} stalled: the staging disk reached"),
-                || gate.arrivals.load(Ordering::SeqCst) > 0,
-            )
-            .await;
-            upload
-                .put_part(PutPayload::from_bytes(parts[1].clone()))
-                .await
-                .expect("part");
-            upload.complete().await.expect("complete");
-        })
-        .await
-        .expect("the upload finishes although its parts cannot be staged");
-        let upload_took = started.elapsed();
-        assert!(
-            upload_took < Duration::from_secs(1),
-            "{stalled:?} stalled: the upload waited {upload_took:?}"
-        );
-        let started = std::time::Instant::now();
-        let got = get_all(&cached, &p).await;
-        let took = started.elapsed();
-        assert_same(&got, &all, "whole object, from the store");
-        let stats = cache.stats();
-        assert_eq!(stats.shared_wait_timeouts, 0, "{stalled:?}: {stats:?}");
-        assert!(
-            took < Duration::from_millis(500),
-            "{stalled:?} stalled: the read waited {took:?}"
-        );
-        assert_eq!(stats.written_through_bytes, 0, "{stalled:?}: {stats:?}");
-        assert!(gets(&store) > 0, "served by the store");
+    let cached = wrap(&cache, &store);
+    for i in 0..7 {
+        let p = Path::from(format!("t/resident-{i}.vortex"));
+        cached
+            .put(&p, PutPayload::from_bytes(data(70 + i, 2 * MIB)))
+            .await
+            .expect("put");
         cache.wait_idle().await;
-        let stats = cache.stats();
-        // The read's own fills are admitted; the upload's blocks are all counted.
-        assert_eq!(stats.written_through_bytes, 0, "{stalled:?}: {stats:?}");
-        assert_eq!(
-            stats.dropped_fills,
-            (all.len() as u64).div_ceil(MIB),
-            "{stalled:?} stalled: every block of the upload is counted: {stats:?}"
-        );
-        gate.open();
-        poll_until(
-            Duration::from_secs(5),
-            &format!("{stalled:?} stalled: staging removed"),
-            || staging_files(tmp.path()).is_empty(),
-        )
-        .await;
     }
+    let before = cache.stats();
+    assert_eq!(before.written_through_bytes, 14 * MIB, "{before:?}");
+    assert!(
+        before.used_bytes + 2 * MIB > before.capacity_bytes,
+        "the upload does not fit without evicting: {before:?}"
+    );
+
+    let p = Path::from("t/after-full.vortex");
+    let all = upload(&cached, &p, &[data(80, MIB), data(81, MIB)]).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        stats.written_through_bytes - before.written_through_bytes,
+        all.len() as u64,
+        "{stats:?}"
+    );
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
+    let gets_before = gets(&store);
+    assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
+    assert_eq!(gets(&store), gets_before, "no GET for the uploaded object");
 }
 
-/// A put never waits on the cache's disk and is admitted without staging:
-/// with every staging file operation stuck, the put returns at once, its
-/// payload is released, and its blocks are written and served.
+/// A multipart upload needs about its own size in capacity: an upload of
+/// most of an empty cache is written through whole. Small blocks make the
+/// upload span more blocks than are queued at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn put_is_admitted_while_the_staging_disk_stalls() {
+async fn multipart_upload_of_most_of_the_cache_is_written_through() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let gate = ThreadGate::new();
-    let _open = gate.open_on_drop();
+    let store = Arc::new(UploadStore::default());
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 16 * MIB;
+    let block = 64 * 1024;
     let cache = testing::open_with(
-        config(tmp.path()),
+        cache_config,
         Tuning {
-            staging_hook: stall(
-                &gate,
-                &[StagingOp::Create, StagingOp::Write, StagingOp::Read],
-            ),
+            block_bytes: block,
+            max_get_bytes: 8 * block,
             ..Tuning::default()
         },
     )
     .await
     .expect("cache");
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/most-of-the-cache.vortex");
+    let parts: Vec<Bytes> = (0..10).map(|i| data(90 + i, MIB)).collect();
+    let all = upload(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.written_through_bytes, 10 * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
+    assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
+    assert_eq!(gets(&store), 0, "no GET for the uploaded object");
+}
+
+/// A multipart upload on a cache bounded by its volume needs one copy of
+/// its bytes: an upload that fits once in the room over the warm entries,
+/// though not twice, evicts none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_upload_on_a_volume_bound_cache_evicts_only_what_it_needs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let block = 64 * 1024;
+    let (total, reserve) = (48 * MIB, 20 * MIB);
+    let cache_config = NodeCacheConfig {
+        dir: tmp.path().to_path_buf(),
+        budget_bytes: 1 << 30,
+        volume: Arc::new(AllocatedVolume {
+            root: tmp.path().to_path_buf(),
+            capacity: total,
+        }),
+        in_container: false,
+    };
+    let tuning = Tuning {
+        block_bytes: block,
+        max_get_bytes: 8 * block,
+        // Every admission reads the volume afresh.
+        budget_check_interval: Duration::from_millis(1),
+        volume_reserve: Some(Reserve {
+            permille: 0,
+            min_bytes: reserve,
+            max_bytes: u64::MAX,
+            refill_permille: 0,
+        }),
+        ..Tuning::default()
+    };
+    let store = Arc::new(UploadStore::default());
+    let warm = Path::from("t/warm.vortex");
+    let warm_bytes = data(1, 8 * MIB);
+    put(&store.inner, warm.as_ref(), &warm_bytes).await;
+    {
+        // Closed, so the warm entries are in a sealed slab a reclaim can take.
+        let cache = open_retrying(cache_config.clone(), tuning.clone()).await;
+        let cached = wrap(&cache, &store);
+        // A MiB at a time, so no fill finds the write queue full.
+        for i in 0..8 {
+            let range = i * MIB..(i + 1) * MIB;
+            let got = cached
+                .get_range(&warm, range.clone())
+                .await
+                .expect("warm read");
+            assert_same(&got, &slice(&warm_bytes, range), "warm read");
+            cache.wait_idle().await;
+        }
+        cache.close().await.expect("close");
+    }
+    let cache = open_retrying(cache_config, tuning).await;
+    let (warm_blocks, upload_blocks) = (8 * MIB / block, 16 * MIB / block);
+    assert_eq!(cache.stats().entries, warm_blocks);
+    // The room over the warm entries, from the files on disk: one copy of
+    // the upload fits, two do not.
+    let room = total - allocated_under(tmp.path()) - reserve;
+    let entries = upload_blocks * entry_len(block);
+    assert!(
+        entries < room && entries + 16 * MIB > room,
+        "room {room}, entries {entries}"
+    );
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/upload.vortex");
+    let parts: Vec<Bytes> = (0..16).map(|i| data(10 + i, MIB)).collect();
+    let all = upload(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.written_through_bytes, 16 * MIB, "{stats:?}");
+    assert_eq!(
+        (
+            stats.dropped_bytes_queue_full,
+            stats.dropped_bytes_no_room,
+            stats.dropped_bytes_changed
+        ),
+        (0, 0, 0),
+        "{stats:?}"
+    );
+    assert_eq!(
+        stats.evicted_bytes_size, 0,
+        "no warm entry evicted: {stats:?}"
+    );
+    assert_eq!(stats.entries, warm_blocks + upload_blocks, "{stats:?}");
+    let gets_before = gets(&store);
+    assert_same(&get_all(&cached, &warm).await, &warm_bytes, "warm, cached");
+    assert_same(&get_all(&cached, &p).await, &all, "upload, cached");
+    assert_eq!(gets(&store), gets_before, "both served from the cache");
+}
+
+/// A put never waits on the cache's disk: with every entry write stuck, the
+/// put returns at once and its payload is released once its blocks are
+/// queued; when the writes resume, its blocks are written and served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_returns_while_the_cache_disk_stalls() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 256 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore {
+        gate_puts: AtomicBool::new(true),
+        ..FaultStore::new(slabs)
+    });
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning::default(),
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
     let store = Arc::new(UploadStore::default());
     let cached = wrap(&cache, &store);
-    let p = Path::from("t/put-unstaged.vortex");
+    let p = Path::from("t/put-stalled.vortex");
     let bytes = data(63, 5 * MIB + 3);
     let dropped = Arc::new(AtomicBool::new(false));
     let started = std::time::Instant::now();
@@ -1201,14 +1330,16 @@ async fn put_is_admitted_while_the_staging_disk_stalls() {
     assert!(took < Duration::from_secs(1), "the put waited {took:?}");
     poll_until(
         Duration::from_secs(5),
-        "the put's payload released while the staging disk is stuck",
+        "the put's payload released while the cache disk is stuck",
         || dropped.load(Ordering::SeqCst),
     )
     .await;
+    assert_eq!(cache.stats().entries, 0, "no entry write finished yet");
+    gated.open_gate();
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
     assert_eq!(gets(&store), 0, "served from the cache");
 }
@@ -1226,15 +1357,12 @@ async fn put_payloads_beyond_the_backlog_are_not_held() {
         gate_puts: AtomicBool::new(true),
         ..FaultStore::new(slabs)
     });
-    let gate = ThreadGate::new();
-    let _open = gate.open_on_drop();
     let cache = testing::with_block_store(
         config(tmp.path()),
         Tuning {
             block_bytes: block,
             max_get_bytes: 8 * block,
-            stage_backlog_bytes: 8 * MIB,
-            staging_hook: stall(&gate, &[StagingOp::Create]),
+            write_through_backlog_bytes: 8 * MIB,
             ..Tuning::default()
         },
         Arc::clone(&gated) as Arc<dyn BlockStore>,
@@ -1242,8 +1370,8 @@ async fn put_payloads_beyond_the_backlog_are_not_held() {
     .expect("cache");
     let store = Arc::new(UploadStore::default());
     let cached = wrap(&cache, &store);
-    // 96 blocks each: more than the 64 upload permits, so the first put's
-    // admission waits on a stuck entry write with its payload.
+    // 96 blocks each: more than the upload lane holds, so the first put's
+    // blocks wait on a stuck entry write with its payload.
     let (a, b) = (Path::from("t/held-a.vortex"), Path::from("t/held-b.vortex"));
     let (a_bytes, b_bytes) = (data(64, 6 * MIB), data(65, 6 * MIB));
     let a_dropped = Arc::new(AtomicBool::new(false));
@@ -1271,9 +1399,9 @@ async fn put_payloads_beyond_the_backlog_are_not_held() {
         "the first put's payload is still admitting"
     );
     assert_eq!(
-        cache.stats().dropped_fills,
-        96,
-        "the second put's blocks are counted: {:?}",
+        cache.stats().dropped_bytes_queue_full,
+        b_bytes.len() as u64,
+        "the second put's bytes are counted: {:?}",
         cache.stats()
     );
     gated.open_gate();
@@ -1292,12 +1420,11 @@ async fn put_payloads_beyond_the_backlog_are_not_held() {
     assert!(gets(&store) > 0, "the second put is read from the store");
 }
 
-/// A read of a block far past an upload's admission frontier does not wait
-/// on it: the upload claims only a window of 16 blocks ahead of admission,
-/// so the read fetches the block itself at once, the upload does not write
-/// it again, and the object ends up cached whole.
+/// A read of a block an upload has not written yet does not wait on it: the
+/// upload claims no blocks, so the read fetches the block itself at once,
+/// and the object ends up cached whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn read_during_upload_admission_does_not_wait() {
+async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_whole() {
     let block = 64 * 1024;
     let blocks = 256;
     for multipart in [false, true] {
@@ -1352,28 +1479,14 @@ async fn read_during_upload_admission_does_not_wait() {
             took < Duration::from_millis(500),
             "multipart {multipart}: the read waited {took:?}"
         );
-        let mut most_pending = 0;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while cache.stats().written_through_bytes + 2 * block < bytes.len() as u64 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "multipart {multipart}: admission did not finish: {:?}",
-                cache.stats()
-            );
-            most_pending = most_pending.max(testing::pending_claims(&cache));
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert!(
-            most_pending <= 16,
-            "multipart {multipart}: {most_pending} blocks claimed ahead of admission"
-        );
         cache.wait_idle().await;
         let stats = cache.stats();
         assert_eq!(stats.entries, blocks, "multipart {multipart}: {stats:?}");
+        // The read's fills are written again over the upload's copies.
         assert_eq!(
             stats.fill_bytes,
-            bytes.len() as u64,
-            "multipart {multipart}: no block written twice: {stats:?}"
+            bytes.len() as u64 + stats.read_fill_bytes,
+            "multipart {multipart}: {stats:?}"
         );
         let read_gets = gets(&store);
         assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
@@ -1439,7 +1552,7 @@ async fn reconcile_during_an_upload_keeps_its_blocks() {
             (
                 stats.entries,
                 stats.written_through_bytes,
-                stats.dropped_fills
+                stats.dropped_bytes_total()
             ),
             (6, all.len() as u64, 0),
             "admission {during_admission}: {stats:?}"
@@ -1494,7 +1607,7 @@ async fn concurrent_large_uploads_are_both_cached() {
     let b_all: Bytes = b_parts.concat().into();
     cache.wait_idle().await;
     let stats = cache.stats();
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     assert_eq!(
         stats.written_through_bytes,
         (a_all.len() + b_all.len()) as u64,
@@ -1593,8 +1706,7 @@ async fn parts_resolved_out_of_order_are_admitted_in_order() {
     assert_eq!(gets(&store), 0, "served from the cache");
 }
 
-/// A failed `complete()` or a dropped upload admits nothing and leaves no
-/// staged bytes behind.
+/// A failed `complete()` or a dropped upload leaves no blocks behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_complete_or_dropped_upload_admits_nothing() {
     for drop_it in [false, true] {
@@ -1618,17 +1730,7 @@ async fn failed_complete_or_dropped_upload_admits_nothing() {
         }
         cache.wait_idle().await;
         let stats = cache.stats();
-        assert_eq!(
-            (stats.written_through_bytes, stats.entries),
-            (0, 0),
-            "dropped: {drop_it}: {stats:?}"
-        );
-        poll_until(
-            Duration::from_secs(5),
-            &format!("staging removed, dropped: {drop_it}"),
-            || staging_files(tmp.path()).is_empty(),
-        )
-        .await;
+        assert_eq!(stats.entries, 0, "dropped: {drop_it}: {stats:?}");
     }
 }
 
@@ -1701,4 +1803,410 @@ async fn upload_is_written_while_a_long_read_fills_the_queue() {
     );
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, 6, "{:?}", cache.stats());
+}
+
+// ---------------------------------------------------------------------------
+// Uploads written as their bytes arrive
+// ---------------------------------------------------------------------------
+
+/// The entries of the cache directory other than its slabs and its lock.
+fn files_outside_slabs(dir: &std::path::Path) -> Vec<String> {
+    names_in(dir)
+        .into_iter()
+        .filter(|n| n != testing::SLAB_DIR && n != "lock")
+        .collect()
+}
+
+/// Copies the slab files of the cache in `from` into `to`: what a crash at
+/// this moment leaves on disk, with no destructor run.
+fn snapshot_slabs(from: &std::path::Path, to: &std::path::Path) {
+    let (src, dst) = (from.join(testing::SLAB_DIR), to.join(testing::SLAB_DIR));
+    std::fs::create_dir_all(&dst).expect("slab dir");
+    for name in names_in(&src) {
+        std::fs::copy(src.join(&name), dst.join(&name)).expect("copy slab file");
+    }
+}
+
+/// Starts a multipart upload of `p` and uploads `parts`, without completing it.
+async fn upload_parts(
+    cached: &Arc<dyn ObjectStore>,
+    p: &Path,
+    parts: &[Bytes],
+) -> Box<dyn MultipartUpload> {
+    let mut up = cached.put_multipart(p).await.expect("multipart");
+    for part in parts {
+        up.put_part(PutPayload::from_bytes(part.clone()))
+            .await
+            .expect("part");
+    }
+    up
+}
+
+/// A multipart upload's blocks are written as its parts arrive, all but the
+/// last before `complete`, and nowhere but the slabs; once complete, the
+/// object is served whole with no GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_blocks_are_written_before_complete() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/early.vortex");
+    // 6 MiB and 100 bytes: blocks 0 to 5 are whole, block 6 is the last.
+    let parts: Vec<Bytes> = (0..3).map(|i| data(30 + i, 2 * MIB)).collect();
+    let tail = data(33, 100);
+    let mut up = upload_parts(&cached, &p, &parts).await;
+    up.put_part(PutPayload::from_bytes(tail.clone()))
+        .await
+        .expect("tail");
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.written_through_bytes, stats.entries),
+        (6 * MIB, 6),
+        "before complete: {stats:?}"
+    );
+    assert_eq!(files_outside_slabs(tmp.path()), Vec::<String>::new());
+    up.complete().await.expect("complete");
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.written_through_bytes, stats.entries),
+        (6 * MIB + 100, 7),
+        "after complete: {stats:?}"
+    );
+    let mut all = BytesMut::new();
+    for part in parts.iter().chain(std::iter::once(&tail)) {
+        all.extend_from_slice(part);
+    }
+    assert_same(&get_all(&cached, &p).await, &all.freeze(), "uploaded bytes");
+    assert_eq!(gets(&store), 0, "GETs");
+}
+
+/// A crash during an upload that never committed leaves its blocks on disk;
+/// the reconcile at the next open removes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crashed_upload_blocks_are_removed_by_reconcile() {
+    let (tmp, crashed) = (
+        tempfile::tempdir().expect("tempdir"),
+        tempfile::tempdir().expect("tempdir"),
+    );
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/crashed.vortex");
+    let parts: Vec<Bytes> = (0..3).map(|i| data(40 + i, MIB)).collect();
+    let _up = upload_parts(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    snapshot_slabs(tmp.path(), crashed.path());
+
+    let reopened = open(crashed.path()).await;
+    assert_eq!(reopened.stats().entries, 2, "{:?}", reopened.stats());
+    reopened
+        .evict_unreferenced(NS, &Path::from(""), |_| false)
+        .await;
+    assert_eq!(reopened.stats().entries, 0, "{:?}", reopened.stats());
+}
+
+/// A crash after the store committed an upload and before its last block
+/// landed: the blocks on disk hold no size, so the first read asks the
+/// store; its fills give the object its size, and the next read is served
+/// with no GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_crashed_after_commit_is_served_once_read() {
+    let (tmp, crashed) = (
+        tempfile::tempdir().expect("tempdir"),
+        tempfile::tempdir().expect("tempdir"),
+    );
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/committed.vortex");
+    let parts: Vec<Bytes> = (0..3).map(|i| data(50 + i, MIB)).collect();
+    let mut up = upload_parts(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    snapshot_slabs(tmp.path(), crashed.path());
+    up.complete().await.expect("complete");
+    let mut all = BytesMut::new();
+    for part in &parts {
+        all.extend_from_slice(part);
+    }
+    let all = all.freeze();
+
+    let reopened = open(crashed.path()).await;
+    assert_eq!(reopened.stats().entries, 2, "{:?}", reopened.stats());
+    let again = wrap(&reopened, &store);
+    let before = gets(&store);
+    assert_same(&get_all(&again, &p).await, &all, "first read");
+    assert!(
+        gets(&store) > before,
+        "the first read is served without the store"
+    );
+    reopened.wait_idle().await;
+    let before = gets(&store);
+    assert_same(&get_all(&again, &p).await, &all, "second read");
+    assert_eq!(gets(&store), before, "the second read asks the store");
+}
+
+/// How an upload ends without its bytes being admitted.
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    Abort,
+    Dropped,
+    FailedComplete,
+    FailedPart,
+    DroppedPart,
+    DeletedMeanwhile,
+}
+
+/// An upload that ends without being admitted had blocks written before it
+/// ended, and leaves none once it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_or_aborted_upload_leaves_no_blocks() {
+    for outcome in [
+        Outcome::Abort,
+        Outcome::Dropped,
+        Outcome::FailedComplete,
+        Outcome::FailedPart,
+        Outcome::DroppedPart,
+        Outcome::DeletedMeanwhile,
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(UploadStore::default());
+        match outcome {
+            Outcome::FailedComplete => *store.fail_complete.lock() = true,
+            Outcome::FailedPart => *store.fail_part.lock() = Some(3),
+            Outcome::DroppedPart => *store.stall_part.lock() = Some(3),
+            _ => {}
+        }
+        let cache = open(tmp.path()).await;
+        let cached = wrap(&cache, &store);
+        let p = Path::from("t/ended.vortex");
+        let parts: Vec<Bytes> = (0..3).map(|i| data(60 + i, MIB)).collect();
+        let mut up = upload_parts(&cached, &p, &parts).await;
+        cache.wait_idle().await;
+        let stats = cache.stats();
+        assert!(
+            stats.written_through_bytes >= 2 * MIB && stats.entries >= 2,
+            "{outcome:?}: no block was written before the upload ended: {stats:?}"
+        );
+        match outcome {
+            Outcome::Abort => up.abort().await.expect("abort"),
+            Outcome::Dropped => drop(up),
+            Outcome::FailedComplete => {
+                up.complete().await.expect_err("complete fails");
+            }
+            Outcome::FailedPart => {
+                up.put_part(PutPayload::from_bytes(data(63, MIB)))
+                    .await
+                    .expect_err("part 3 fails");
+                up.complete().await.expect("complete");
+            }
+            Outcome::DroppedPart => {
+                let stalled = up.put_part(PutPayload::from_bytes(data(63, MIB)));
+                tokio::time::timeout(Duration::from_millis(20), stalled)
+                    .await
+                    .expect_err("the stalled part does not resolve");
+                up.complete().await.expect("complete");
+            }
+            Outcome::DeletedMeanwhile => {
+                cached.delete(&p).await.expect("delete");
+                up.complete().await.expect("complete");
+            }
+        }
+        cache.wait_idle().await;
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 0, "{outcome:?}: {stats:?}");
+    }
+}
+
+/// With the write-through backlog full, the payloads that do not fit are not
+/// cached and counted as dropped, and every other block of the upload is
+/// cached: the upload's bytes are each either written or counted dropped,
+/// and a read returns them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_backlog_drops_only_the_blocks_that_do_not_fit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let block = 64 * 1024;
+    let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore::new(slabs));
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            block_bytes: block,
+            max_get_bytes: 8 * block,
+            write_through_backlog_bytes: 2 * block,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/backlog.vortex");
+    // With entry writes stalled, the upload can hand over only so many
+    // blocks; parts beyond that find the backlog full.
+    let parts: Vec<Bytes> = (0..64).map(|i| data(70 + i, 2 * block)).collect();
+    let mut up = upload_parts(&cached, &p, &parts).await;
+    up.complete().await.expect("complete");
+    gated.open_gate();
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    let total = 128 * block;
+    assert!(
+        stats.dropped_bytes_queue_full > 0 && stats.written_through_bytes > 0,
+        "{stats:?}"
+    );
+    assert_eq!(
+        stats.written_through_bytes + stats.dropped_bytes_queue_full,
+        total,
+        "{stats:?}"
+    );
+    assert_eq!(
+        (stats.dropped_bytes_no_room, stats.dropped_bytes_changed),
+        (0, 0),
+        "{stats:?}"
+    );
+    let mut all = BytesMut::new();
+    for part in &parts {
+        all.extend_from_slice(part);
+    }
+    assert_same(&get_all(&cached, &p).await, &all.freeze(), "uploaded bytes");
+}
+
+/// A part the backlog has no room for drops only the blocks it overlaps:
+/// the whole block before it and the last block after it are still written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn part_beyond_the_backlog_keeps_the_whole_blocks_around_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let block = 64 * 1024;
+    let cache = testing::open_with(
+        config(tmp.path()),
+        Tuning {
+            block_bytes: block,
+            max_get_bytes: 8 * block,
+            // Holds the two one-block parts together, never the middle one.
+            write_through_backlog_bytes: 5 * block / 2,
+            ..Tuning::default()
+        },
+    )
+    .await
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/gap.vortex");
+    let parts = [data(90, block), data(91, 3 * block), data(92, block)];
+    let all = upload(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        (
+            stats.written_through_bytes,
+            stats.dropped_bytes_queue_full,
+            stats.entries
+        ),
+        (2 * block, 3 * block, 2),
+        "{stats:?}"
+    );
+    assert_same(&get_all(&cached, &p).await, &all, "uploaded bytes");
+}
+
+/// Once an upload completes, reads are served from the blocks it already
+/// wrote, with no GET, while its last block is still waiting to be written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_after_complete_use_the_blocks_already_written() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore::new(slabs));
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning::default(),
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/complete.vortex");
+    let parts: Vec<Bytes> = (0..3).map(|i| data(80 + i, MIB)).collect();
+    let mut up = upload_parts(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    up.complete().await.expect("complete");
+    let mut first = BytesMut::new();
+    first.extend_from_slice(&parts[0]);
+    first.extend_from_slice(&parts[1]);
+    let got = cached.get_range(&p, 10..2 * MIB).await.expect("read");
+    assert_same(&got, &slice(&first.freeze(), 10..2 * MIB), "blocks 0 and 1");
+    assert_eq!(gets(&store), 0, "GETs for blocks already written");
+    gated.open_gate();
+    cache.wait_idle().await;
+}
+
+/// Blocks an aborted upload had queued are refused before they make room: on
+/// a full cache they evict none of the other objects' entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_upload_on_a_full_cache_evicts_nothing_else() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore::new(slabs));
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 16 * MIB;
+    let cache = testing::with_block_store(
+        cache_config,
+        Tuning {
+            concurrent_writes: 1,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    for i in 0..7 {
+        let p = Path::from(format!("t/resident-{i}.vortex"));
+        cached
+            .put(&p, PutPayload::from_bytes(data(100 + i, 2 * MIB)))
+            .await
+            .expect("put");
+        cache.wait_idle().await;
+    }
+    let resident = cache.stats().entries;
+    assert_eq!(resident, 14);
+
+    // The first block's write waits at the gate; the others queue behind it.
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let p = Path::from("t/aborted-on-full.vortex");
+    let mut up = cached.put_multipart(&p).await.expect("multipart");
+    for seed in 0..4 {
+        up.put_part(PutPayload::from_bytes(data(110 + seed, MIB)))
+            .await
+            .expect("part");
+    }
+    poll_until(
+        Duration::from_secs(5),
+        "the first block at the gate",
+        || gated.gated_puts.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+    // The abort's eviction advances the path's generation before it waits for
+    // the write at the gate, so the gate opens only after that.
+    let before = testing::path_generation(&cache, NS, p.as_ref());
+    let aborted = tokio::spawn(async move { up.abort().await });
+    poll_until(
+        Duration::from_secs(5),
+        "the abort's eviction advanced the generation",
+        || testing::path_generation(&cache, NS, p.as_ref()) > before,
+    )
+    .await;
+    gated.open_gate();
+    aborted.await.expect("abort task").expect("abort");
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.evicted_bytes_size, stats.entries),
+        (0, resident),
+        "{stats:?}"
+    );
 }

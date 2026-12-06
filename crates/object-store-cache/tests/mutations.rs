@@ -506,7 +506,6 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
             ObjectKey {
                 store: NS.into(),
                 path: path.into(),
-                object_size: size,
                 block_size: size,
             },
             0,
@@ -731,10 +730,13 @@ async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
         "the namespace is off: read from the store"
     );
     assert_eq!(cache.disabled().len(), 1, "the namespace is off");
+    // The put's eviction fails and its discard record cannot be written: two
+    // errors. The namespace is then off, so the upload writes no block and
+    // its end evicts nothing again.
     assert_eq!(
         cache.stats().evict_errors - errors,
         2,
-        "the failed eviction and the unwritten record are both counted"
+        "the failed eviction and the unwritten record are counted once"
     );
     let last = cache.last_error().expect("an error is recorded");
     assert!(

@@ -96,9 +96,16 @@ fn register_test_opener(cache_dir: &std::path::Path, calls: Arc<AtomicUsize>) {
     let cache_dir = cache_dir.to_path_buf();
     assert!(cayenne::disk_cache::register_opener(move || async move {
         calls.fetch_add(1, Ordering::SeqCst);
-        let cache = NodeCache::open(NodeCacheConfig::new(&cache_dir, 32 << 20))
-            .await
-            .expect("open cache");
+        // A fixed volume, so the capacity does not depend on the machine.
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(&cache_dir, 32 << 20)
+        })
+        .await
+        .expect("open cache");
         assert!(cayenne::disk_cache::install(
             cache,
             cache_dir,

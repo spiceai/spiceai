@@ -57,21 +57,13 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// The value of `key`, without marking it used.
+    #[cfg(test)]
     pub(crate) fn peek<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         self.map.get(key).map(|(value, _)| value)
-    }
-
-    /// The value of `key`, to change, without marking it used.
-    pub(crate) fn peek_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.get_mut(key).map(|(value, _)| value)
     }
 
     /// Inserts or replaces the value of `key`, marked as used now, then

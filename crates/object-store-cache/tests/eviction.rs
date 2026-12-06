@@ -261,7 +261,7 @@ async fn budget_is_respected() {
             stats.used_bytes,
             "object {n}: {stats:?}"
         );
-        assert_eq!(stats.dropped_fills, 0, "object {n}: {stats:?}");
+        assert_eq!(stats.dropped_bytes_total(), 0, "object {n}: {stats:?}");
         // One `.dat` per resident entry, an `.idx` for every slab but the
         // active one, and nothing else: no tombstones, no temporaries.
         let names = slab_names(tmp.path());
@@ -280,7 +280,7 @@ async fn budget_is_respected() {
     assert_eq!(stats.fill_bytes, 64 * MIB, "{stats:?}");
     assert_eq!(
         stats.evicted_bytes_size,
-        (64 - stats.entries) * entry,
+        (64 - stats.entries) * MIB,
         "{stats:?}"
     );
     assert_eq!(stats.capacity_bytes, budget);
@@ -323,7 +323,9 @@ async fn concurrent_writes_stay_within_budget() {
     // The fourth write found no room (the first three were still running, so
     // nothing could be reclaimed) and was dropped.
     assert_eq!(stats.entries, 3, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 1, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_changed, 0, "{stats:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -350,19 +352,19 @@ async fn restart_keeps_entries() {
         u16::from_le_bytes([b[4], b[5]])
     };
     // Round 0: the slab active when the cache was dropped has no index and is
-    // rescanned (and its index written). Round 1: that index (version 4)
+    // rescanned (and its index written). Round 1: that index (version 5)
     // alone.
     for round in 0..2 {
         if round == 0 {
             assert!(!idx.exists(), "no index before the first restart");
         } else {
-            assert_eq!(idx_version(&idx), 4);
+            assert_eq!(idx_version(&idx), 5);
         }
         let (gets, heads) = (store.gets(), store.heads.load(Ordering::SeqCst));
         let cache = open(tmp.path(), 1 << 30, MIB, roomy()).await;
         let cached = wrap(&cache, "s3://bucket/", &store);
         assert_eq!(cache.stats().entries, 5, "round {round}");
-        assert_eq!(idx_version(&idx), 4, "round {round}");
+        assert_eq!(idx_version(&idx), 5, "round {round}");
         let whole = cached.get(&a).await.expect("get");
         assert_eq!(whole.meta.size, 3 * MIB, "round {round}");
         assert_same(
@@ -394,6 +396,66 @@ async fn restart_keeps_entries() {
             (0, 0, 0),
             "round {round}: {stats:?}"
         );
+    }
+}
+
+/// A slab rescanned at open whose index cannot be written (a full disk, a
+/// read-only remount, a permission) is served from the rescan: the cache
+/// opens, its reads hit, the failed write counts as one fill error, and the
+/// next open rescans the slab again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unwritable_index_at_open_keeps_the_cache_on() {
+    let store = Arc::new(TestStore::default());
+    let a = Path::from("t/a.vortex");
+    let b = Path::from("t/b.vortex");
+    let a_bytes = data(1, 3 * MIB);
+    let b_bytes = data(2, 3 * MIB / 2);
+    put(&store, a.as_ref(), &a_bytes).await;
+    put(&store, b.as_ref(), &b_bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    {
+        // Dropped without a close, so the slab it wrote has no index.
+        let cache = open(tmp.path(), 1 << 30, MIB, roomy()).await;
+        let cached = wrap(&cache, "s3://bucket/", &store);
+        read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
+        read_check(&cached, &b, 0..3 * MIB / 2, &b_bytes).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 5);
+    }
+    let slabs = tmp.path().join("slabs");
+    let idx = slabs.join("slab-00000000.idx");
+    assert!(!idx.exists(), "no index before the restart");
+    // A directory where the index's temporary file goes fails its write.
+    std::fs::create_dir(slabs.join("slab-00000000.idx.tmp")).expect("block the index write");
+    for round in 0..2 {
+        let gets = store.gets();
+        let cache = open(tmp.path(), 1 << 30, MIB, roomy()).await;
+        let cached = wrap(&cache, "s3://bucket/", &store);
+        read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
+        read_check(&cached, &b, 0..3 * MIB / 2, &b_bytes).await;
+        let stats = cache.stats();
+        assert_eq!(store.gets() - gets, 0, "round {round}: {stats:?}");
+        assert_eq!(
+            (stats.entries, stats.accesses, stats.hits),
+            (5, 5, 5),
+            "round {round}: every block read is a hit: {stats:?}"
+        );
+        assert_eq!(
+            (stats.read_errors, stats.fill_errors, stats.evict_errors),
+            (0, 1, 0),
+            "round {round}: the index write is one fill error: {stats:?}"
+        );
+        assert_eq!(
+            (stats.unindexed_slabs, stats.quarantined_slabs),
+            (1, 0),
+            "round {round}: {stats:?}"
+        );
+        let cause = cache.last_error().expect("the index write's cause");
+        assert!(
+            cause.contains("slab-00000000.idx"),
+            "round {round}: {cause}"
+        );
+        assert!(!idx.exists(), "round {round}: still no index");
     }
 }
 
@@ -925,7 +987,7 @@ async fn hot_blocks_survive_slab_eviction() {
         cache.wait_idle().await;
     }
     let stats = cache.stats();
-    assert_eq!(stats.evicted_bytes_size, 3 * entry_len(BLOCK), "{stats:?}");
+    assert_eq!(stats.evicted_bytes_size, 3 * BLOCK, "{stats:?}");
     // The hot block's slab stayed; the next slab, as cold as the others and
     // the oldest of them, was reclaimed.
     for (i, fetched) in [(0, 0), (1, 0), (2, 0), (3, 1), (6, 0)] {
@@ -973,7 +1035,7 @@ async fn reclaim_weighs_value_per_byte_of_unequal_slabs() {
         cache.wait_idle().await;
     }
     let stats = cache.stats();
-    assert_eq!(stats.evicted_bytes_size, 3 * entry, "{stats:?}");
+    assert_eq!(stats.evicted_bytes_size, 3 * BLOCK, "{stats:?}");
     // Hits first: the refetches after them write, and may reclaim again.
     for (i, fetched) in [(3, 0), (4, 0), (0, 1), (1, 1), (2, 1)] {
         let gets = store.gets();
@@ -1071,26 +1133,35 @@ async fn evict_unreferenced_is_scoped_to_its_prefix() {
     assert_eq!(gets_for(&in_a, 0).await, 0, "a is still cached");
 }
 
-/// A volume of `total` bytes whose free space is `free` less what the cache
-/// counts as its own use.
+/// A volume of `total` bytes whose free space is `free` less the lengths of
+/// the slab data files under `root`, read from the file system: the cache's
+/// use comes from its files on disk, never from its own counters.
 #[derive(Debug)]
 struct ReservedVolume {
-    cache: parking_lot::Mutex<std::sync::Weak<NodeCache>>,
+    root: PathBuf,
     total: u64,
     free: AtomicU64,
+    /// Reads finished.
+    reads: AtomicU64,
 }
 
 impl VolumeSpace for ReservedVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
-        let used = self
-            .cache
-            .lock()
-            .upgrade()
-            .map_or(0, |c| c.stats().used_bytes);
-        Ok(Space {
+        // A reclaim may remove a file between the listing and its stat.
+        let used: u64 = std::fs::read_dir(self.root.join(testing::SLAB_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "dat"))
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        let space = Space {
             total: self.total,
             available: self.free.load(Ordering::SeqCst).saturating_sub(used),
-        })
+        };
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(space)
     }
 }
 
@@ -1100,9 +1171,10 @@ async fn capacity_keeps_the_volume_reserve() {
     const GIB: u64 = 1 << 30;
     let tmp = tempfile::tempdir().expect("tempdir");
     let volume = Arc::new(ReservedVolume {
-        cache: parking_lot::Mutex::new(std::sync::Weak::new()),
+        root: tmp.path().to_path_buf(),
         total: 100 * GIB,
         free: AtomicU64::new(15 * GIB + 6 * MIB),
+        reads: AtomicU64::new(0),
     });
     let budget = 64 * MIB;
     let tuning = Tuning {
@@ -1122,7 +1194,6 @@ async fn capacity_keeps_the_volume_reserve() {
         tuning,
     )
     .await;
-    *volume.cache.lock() = Arc::downgrade(&cache);
     let cached = wrap(&cache, "s3://bucket/", &store);
     // 6 MiB above the reserve: that, not the 64 MiB budget, is the capacity.
     let s = wait_for(
@@ -1137,6 +1208,13 @@ async fn capacity_keeps_the_volume_reserve() {
         read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
         cache.wait_idle().await;
     }
+    // Two volume reads started after the last write: the capacity comes
+    // from a read of the files at rest.
+    let reads = volume.reads.load(Ordering::SeqCst);
+    poll_until(Duration::from_secs(5), "a volume read at rest", || {
+        volume.reads.load(Ordering::SeqCst) >= reads + 2
+    })
+    .await;
     let s = cache.stats();
     assert_eq!(s.capacity_bytes, 6 * MIB, "{s:?}");
     assert!(s.used_bytes <= 6 * MIB, "{s:?}");
@@ -1445,7 +1523,6 @@ async fn entry_embedded_in_a_payload_is_never_served() {
             ObjectKey {
                 store: "s3://bucket/".into(),
                 path: b.as_ref().into(),
-                object_size: b_len,
                 block_size: MIB,
             },
             0,
@@ -1529,7 +1606,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     )
     .await;
     assert_eq!(stats.entries, 0, "{stats:?}");
-    assert_eq!(stats.evicted_bytes_size, 4 * entry, "{stats:?}");
+    assert_eq!(stats.evicted_bytes_size, 4 * MIB, "{stats:?}");
     assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
     // The cache still works: the next read fetches and serves the bytes.
     read_check(&cached, &p, 0..MIB, &bytes).await;
@@ -1571,7 +1648,9 @@ async fn eviction_waits_for_inflight_fill() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.entries, 0, "the fetched block was written: {stats:?}");
-    assert_eq!(stats.dropped_fills, 1, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_changed, MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     let gets = store.gets();
     read_check(&cached, &x, MIB..2 * MIB, &x_bytes).await;
     assert_eq!(store.gets() - gets, 1);

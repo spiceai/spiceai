@@ -661,15 +661,15 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_disk_cache_accesses",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative byte-range lookups made by reads through the Cayenne disk cache.",
-        unit: Some("{lookup}"),
+        description: "Cumulative cache blocks (1 MiB) looked up by reads through the Cayenne disk cache.",
+        unit: Some("{block}"),
         series: &[(|stats| stats.accesses, None)],
     },
     DiskCacheInstrument {
         name: "cayenne_disk_cache_hits",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative byte-range lookups the Cayenne disk cache served without a read of the object store.",
-        unit: Some("{lookup}"),
+        description: "Cumulative cache blocks (1 MiB) served without an object-store read, including blocks served from another read's in-flight fetch.",
+        unit: Some("{block}"),
         series: &[(|stats| stats.hits, None)],
     },
     DiskCacheInstrument {
@@ -678,7 +678,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         description: "Cumulative bytes added to the Cayenne disk cache, by cause: a read that fetched them from the object store, or a write of the file through Spice.",
         unit: Some("By"),
         series: &[
-            (|stats| stats.fetched_bytes_query, Some(("cause", "read"))),
+            (|stats| stats.read_fill_bytes, Some(("cause", "read"))),
             (
                 |stats| stats.written_through_bytes,
                 Some(("cause", "write")),
@@ -688,7 +688,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_disk_cache_evicted_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes the Cayenne disk cache evicted, by reason: to stay within its capacity, because no table references the file any more, or because an entry did not verify.",
+        description: "Cumulative block payload bytes the Cayenne disk cache evicted, by reason: to stay within its capacity, because no table references the file any more, or because an entry did not verify.",
         unit: Some("By"),
         series: &[
             (|stats| stats.evicted_bytes_size, Some(("reason", "size"))),
@@ -703,6 +703,29 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         ],
     },
     DiskCacheInstrument {
+        name: "cayenne_disk_cache_dropped_bytes",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative bytes a read fetched or an upload wrote that the Cayenne disk cache did not keep, by reason: the disk-write queue or write-through backlog was full, admission found no room, or the file changed while a block was fetched or uploaded. The read or upload is unaffected. A queue-full block is fetched from the object store again on its next read.",
+        unit: Some("By"),
+        series: &[
+            (
+                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::QueueFull),
+                Some((
+                    "reason",
+                    object_store_cache::DroppedReason::QueueFull.label(),
+                )),
+            ),
+            (
+                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::NoRoom),
+                Some(("reason", object_store_cache::DroppedReason::NoRoom.label())),
+            ),
+            (
+                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::Changed),
+                Some(("reason", object_store_cache::DroppedReason::Changed.label())),
+            ),
+        ],
+    },
+    DiskCacheInstrument {
         name: "cayenne_disk_cache_errors",
         kind: DiskCacheInstrumentKind::Counter,
         description: "Cumulative Cayenne disk cache errors, by operation: reading cached byte ranges, filling the cache, or evicting from it. A read that hits one is served from the object store.",
@@ -712,6 +735,13 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
             (|stats| stats.fill_errors, Some(("operation", "fill"))),
             (|stats| stats.evict_errors, Some(("operation", "evict"))),
         ],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_timeouts",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative cache blocks the Cayenne disk cache held but did not read from its own disk within 1 s, so the read went to the object store instead and still succeeded. A rise means the cache disk is slow or stuck: each such read waited up to 1 s first.",
+        unit: Some("{block}"),
+        series: &[(|stats| stats.lookup_timeouts, None)],
     },
     DiskCacheInstrument {
         name: "cayenne_disk_cache_used_bytes",
@@ -728,7 +758,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         series: &[(|stats| stats.capacity_bytes, None)],
     },
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_entries_count",
+        name: "cayenne_disk_cache_entries",
         kind: DiskCacheInstrumentKind::Gauge,
         description: "Entries resident in the Cayenne disk cache.",
         unit: Some("{entry}"),
@@ -840,7 +870,10 @@ mod disk_cache_metrics_tests {
             [
                 "cayenne_disk_cache_accesses{} 0",
                 "cayenne_disk_cache_capacity_bytes{} 0",
-                "cayenne_disk_cache_entries_count{} 0",
+                "cayenne_disk_cache_dropped_bytes{reason=changed} 0",
+                "cayenne_disk_cache_dropped_bytes{reason=no_room} 0",
+                "cayenne_disk_cache_dropped_bytes{reason=queue_full} 0",
+                "cayenne_disk_cache_entries{} 0",
                 "cayenne_disk_cache_errors{operation=evict} 0",
                 "cayenne_disk_cache_errors{operation=fill} 0",
                 "cayenne_disk_cache_errors{operation=read} 0",
@@ -850,7 +883,57 @@ mod disk_cache_metrics_tests {
                 "cayenne_disk_cache_hits{} 0",
                 "cayenne_disk_cache_inserted_bytes{cause=read} 0",
                 "cayenne_disk_cache_inserted_bytes{cause=write} 0",
+                "cayenne_disk_cache_timeouts{} 0",
                 "cayenne_disk_cache_used_bytes{} 0",
+            ]
+        );
+    }
+
+    /// `timeouts` publishes the cache's lookup timeouts, not its shared-fetch
+    /// wait timeouts.
+    #[test]
+    fn timeouts_are_the_lookup_timeouts() {
+        let series = scrape(|| {
+            Some(object_store_cache::NodeCacheStats {
+                lookup_timeouts: 3,
+                shared_wait_timeouts: 5,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        let timeouts: Vec<&String> = series
+            .iter()
+            .filter(|s| s.starts_with("cayenne_disk_cache_timeouts"))
+            .collect();
+        assert_eq!(timeouts, ["cayenne_disk_cache_timeouts{} 3"]);
+    }
+
+    /// `inserted_bytes{cause="read"}` is the bytes reads added to the cache:
+    /// fetched blocks that were dropped instead of written are not in it.
+    #[test]
+    fn read_inserted_bytes_exclude_dropped_bytes() {
+        const MIB: u64 = 1 << 20;
+        let series = scrape(|| {
+            Some(object_store_cache::NodeCacheStats {
+                fetched_bytes_query: 8 * MIB,
+                fill_bytes: 3 * MIB,
+                written_through_bytes: MIB,
+                read_fill_bytes: 2 * MIB,
+                dropped_bytes_queue_full: 6 * MIB,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        let inserted: Vec<&String> = series
+            .iter()
+            .filter(|s| s.starts_with("cayenne_disk_cache_inserted_bytes"))
+            .collect();
+        assert_eq!(
+            inserted,
+            [
+                &format!(
+                    "cayenne_disk_cache_inserted_bytes{{cause=read}} {}",
+                    2 * MIB
+                ),
+                &format!("cayenne_disk_cache_inserted_bytes{{cause=write}} {MIB}"),
             ]
         );
     }

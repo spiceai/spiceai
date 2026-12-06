@@ -70,12 +70,12 @@ and empty after every restart. Each Spice instance with
 location's immutable data objects and opens it when its first object-native
 catalog is created, unless
 `runtime.params.cayenne_disk_cache_mb` is `0`. Reads fill it with aligned byte ranges of each file (1 MiB entries). Each table's committed
-state decides what it keeps: files a table no longer references, or retired
-longer than the retention, are evicted.
+state decides what it keeps: files its current snapshot does not name,
+retired files included, are evicted.
 
 | Component | Why it is needed |
 |---|---|
-| **1 MiB byte blocks of immutable objects**, keyed by backend namespace, path, object size, block size and index | Format-independent and below the Vortex reader, so adjacent misses merge into one GET. 1 MiB had the best first-lookup P99 of the sizes measured. Objects in the allowlist are written once under unique names, so a block never needs revalidation. |
+| **1 MiB byte blocks of immutable objects**, keyed by backend namespace, path, block size and index, with the object's size in its metadata | Format-independent and below the Vortex reader, so adjacent misses merge into one GET. 1 MiB had the best first-lookup P99 of the sizes measured. Objects in the allowlist are written once under unique names, so a block never needs revalidation. |
 | **An allowlist**: `.vortex` data files outside staging, and deletion vectors | Only kinds that are created once and never rewritten in place. Heads, manifests, logs and lookup-index runs never enter the cache. |
 | **Single flight per block, with a bounded wait** | Two queries reading one block cost one GET. A waiter gives up after 1 s and reads the store itself. |
 | **Entry writes after the read returns** | A slow disk write never delays or fails a query. On the harness, one slow entry write was inside 52 of 54 slow first queries. |
@@ -83,7 +83,7 @@ longer than the retention, are evicted.
 | **CRC32C per 64 KiB chunk, verified on every read** | A hit reads and verifies only the chunks it needs, so a small read costs a small read. A same-length corruption in a chunk that is read reads as a miss and is refetched, never served. |
 | **Durable tombstones that fail closed** | A removed block never returns after a restart. An unreadable tombstone file discards its whole slab. |
 | **A budget that follows free space**, reclaimed by whole slab weighed by a read-frequency sketch | The cache yields when another writer fills the volume, and keeps the slabs whose blocks are read most per byte. |
-| **Reconciliation with committed state** | Retired and dropped files leave the cache, and every live file's size is known without a HEAD. |
+| **Reconciliation with committed state** | Retired and dropped files leave the cache. |
 | **Evict before delete** | A crash between the two can only cost a refetch. A deleted object is never served after a restart. |
 
 ## Goals and non-goals
@@ -130,7 +130,7 @@ Non-goals for v1:
   the store again.
 - **Committed state as the only record of files.** A scan reads its file set
   from manifests and never lists. The same state gives reconciliation the
-  live set, the retired set and each file's size, with no HEAD.
+  live set and the retired set.
 - **`DatasetStorage` and `DatasetScopedStore`.** Every data read, put and
   delete of a dataset goes through its scoped store, which refuses paths
   outside the dataset's prefix. `DataFileKind::of` classifies a path as a
@@ -206,19 +206,21 @@ endpoint is a new namespace, so a bucket of the same name on another backend
 never reuses old blocks. Only `s3://` locations get a namespace in v1; others
 get no cache.
 
-**Key.** A block's key is `(namespace, path, object size, block size, block
-index)`. Its canonical encoding is length-prefixed strings followed by three
-little-endian `u64`s. The index in memory and the reclaim sketch use a 128-bit
+**Key.** A block's key is `(namespace, path, block size, block index)`. Its
+canonical encoding is length-prefixed strings followed by two little-endian
+`u64`s. The index in memory and the reclaim sketch use a 128-bit
 digest of that encoding (the first 16 bytes of its BLAKE3 hash). The full
 encoding is stored in the entry's header and compared on every read, so a
 digest collision is a miss, never another block's bytes.
 
-**What the size protects, and what it does not.** A rewrite of a path at
-another size never matches old blocks. A rewrite at the same size would. The
-e-tag is not part of the key; the cache keeps the e-tag, modification time and
-version as metadata, to answer `get_opts` after a restart without a HEAD and to
-check versions. A read's GETs are pinned to the version it knows (from a HEAD,
-a listing, an earlier GET, or for `get_opts` the resident blocks); its GETs,
+**Size and version are metadata.** Each object's record keeps its size,
+e-tag, modification time and version, stored with every entry and in every
+slab index, to answer `get_opts` after a restart without a HEAD and to check
+versions. A block is served only when the record holds a size, and only for
+that size; the check is inside the block store, so every read path gets it. A
+rewrite of a path at another size never matches old blocks. A rewrite at the
+same size would. A read's GETs are pinned to the version it knows (from the
+object's record, or the read's first GET); its GETs,
 blocks another read fetched for it and the object's resident blocks must all
 name one version, and the block store refuses an entry of another version
 than the object's resident ones. A read that sees another size or version evicts the path, so the
@@ -255,22 +257,24 @@ cache. Everything below is in the crate.
 
 ### Sizing the object
 
-A block key needs the object's size before any lookup. The wrapper takes it,
-in order, from: a size it remembers, shared by every wrapper of the
-namespace (every size reconciliation notes for a live file, with the size
-the manifest records, kept until a reconcile drops the file; and from a put,
-a listing or an earlier HEAD, at most 65,536 other objects per namespace,
-least recently used dropped first); the resident blocks' keys, which survive
-a restart; and a HEAD on the first read in this process. A
-failed HEAD sends the read to the store, which returns its own error.
-`get_opts` also needs a modification time; one stored with the blocks is used,
-and an entry whose metadata did not fit beside its key falls back to a HEAD
-while the bytes still come from the cache. A modification time is never made
-up.
+A read takes the object's size from its record, which survives a restart.
+With no size on record (no block resident, or only blocks of an upload that
+has not completed), the read looks nothing up: it sends the block-aligned
+GETs it would send for the misses anyway, the store clamps them to the
+object, and the first answer's size becomes the read's size. The fills carry
+the full metadata, so the record learns the size when the first one lands. A
+request that starts past the object, a GET the store refuses (416) and a
+suffix range with no size known go to the store, which returns its own
+answer; a probe that fails sends the read to the store. A cold read sends no
+HEAD.
 
-Because reconciliation notes the size of every live file from the manifest,
-a restarted node serves a live file without a HEAD even before any block is
-resident.
+`get_opts` also needs a modification time, which an upload does not report.
+A read served wholly from resident blocks whose record has none sends one
+HEAD and merges the answer into the record (in memory, while the read's
+stamp is current; the next index write persists it), or, if no block of the
+object has landed yet, keeps it on the path until the first one does. An
+entry whose metadata did not fit beside its key falls back the same way. A
+modification time is never made up. A plain HEAD always goes to the store.
 
 ### Block math
 
@@ -320,9 +324,17 @@ exactly as without the cache.
 ### Entry writes off the query path
 
 A fetched block is handed to waiters and queued for writing; the read returns
-without waiting for the write. Writes have one queue of 64, and four run at
-once. A full queue drops the fill and counts it, so a slow cache disk never
-slows a read; a later read of a dropped block fetches it again. Hashing,
+without waiting for the write. Writes have one queue of 256 blocks, and
+four run at once. The queue is twice what one read fetches at once (16 GETs
+of 8 blocks), so a cold scan's burst fits whole; with 64 a single cold scan
+dropped 18–54 % of its own fills. A queued block is a slice of its GET's
+buffer and keeps all of it alive, so a GET's blocks are queued all or none,
+next to each other: a GET the queue has no room for is dropped whole and
+counted, so a slow cache disk never slows a read, and a later read fetches
+those blocks again. Blocks are written in queue order, so the queue and the
+four writers hold at most the queued blocks' own bytes, the one buffer the
+write order is partway through, and one buffer per running write:
+256 × 1 MiB + 5 × 8 MiB = 296 MiB. Hashing,
 encoding and CRC computation run on blocking threads with the file I/O. A block stays in the in-flight map, with its bytes,
 until its write finishes, so a read in between gets the bytes from memory
 without a second fetch.
@@ -358,8 +370,7 @@ read.
 ## The write path and deletes
 
 The writer's puts and deletes go through the same scoped store, so the wrapper
-sees them (`crates/object-store-cache/src/store.rs`). Each change also drops
-the wrapper's remembered size for the paths it changes.
+sees them (`crates/object-store-cache/src/store.rs`).
 
 - **Evict before delete.** For each batch of a `delete_stream` (at most 1,024
   paths), the cacheable paths are evicted durably (removed from the index,
@@ -372,7 +383,7 @@ the wrapper's remembered size for the paths it changes.
 - **Eviction failure does not block reclamation.** If durable eviction fails,
   the cache turns itself off for that namespace (stops serving and filling it),
   writes and syncs `<cache dir>/DISCARD`, and forwards the delete. The next
-  open finds the marker, removes every slab and staged part, then the marker,
+  open finds the marker, removes every slab, then the marker,
   and starts empty, so entries that should have been removed are never served
   after a restart. If the marker cannot be written either (the disk accepts no
   writes), the failure is counted and recorded and the change still goes
@@ -390,53 +401,70 @@ the wrapper's remembered size for the paths it changes.
 
 ### Write-through caching (cache on write)
 
-The store write completes first; only then are the bytes admitted. Neither
-an upload nor a read waits on the cache's disk. A multipart upload's parts go
-through `<cache dir>/staging/<n>.part`: each part is written there at its
-offset while it uploads (parts may finish in any order), and the file itself
-is created by the first part's background write, so starting the upload and
-its parts never touch the disk. A put's payload is not staged: once the
-store's call returned, its blocks are copied out of it in the background, and
-the payload is released once the last one is copied. Bytes held for
-write-through (parts not yet staged, payloads not yet copied) count against a
-256 MiB backlog across the cache; staging writes go in chunks of 4 blocks,
-each waiting for its share of 64 write permits while the disk is busy, so
-concurrent uploads take turns rather than give up. Only when the backlog has
-no room (the disk is behind the store) or the staging file's create or a
-write fails is that upload's caching abandoned and its blocks counted as
-dropped fills; an upload abandoned before it completes claims no blocks, so
-no read waits on it. On success the
-wrapper admits the object through the same hold that evicted the path
-(`Hold::convert_for_upload`), only if no other change of the path started or
-ended meanwhile and, for a multipart upload, every part uploaded. A failed put
-(`PutMode::Create`, `Update`), a failed or dropped part, a failed `complete`,
-an abort, a dropped upload, or an overlapping delete, rename or copy admits
-nothing, and the staged file is removed; the cache's open removes files a
-crash left in `staging/`. Staged bytes are never read by queries, and they
-count against the volume's free-space floor, not the budget. Admission takes
-the blocks in order (a multipart upload's once every staging write landed,
-read back one block at a time off the async executor); each block takes one
-of 64 permits before it is queued on the upload lane, and waits for one in
-the background rather than being dropped. Admission claims only the 16 blocks
-ahead of the one it is taking, so its memory and in-flight claims do not grow
-with the object: a read of one of those blocks waits for it, and a read of a
-later block fetches it from the store at once and fills it like any read, and
-admission then skips it. The writer asks the read-fill lane and the upload
-lane first in turn, so neither starves the other. A reconcile
-(`evict_unreferenced`) leaves alone a path being uploaded or still being
-admitted: it is not in the caller's snapshot until the upload commits, and a
-later reconcile removes it if it is still not kept.
+An upload writes its bytes to the cache as blocks while it runs, and they are
+served only once the store holds the upload. Neither an upload nor a read
+waits on the cache's disk.
+
+- **Begin.** The path is evicted durably and held, as for any change, and the
+  upload takes a ticket that owns that hold: its own entry writes are
+  admitted while the path is held, every other fill is refused, and reads go
+  to the store.
+- **Feed.** A multipart upload feeds each part as `put_part` is called (parts
+  are numbered in call order, whatever order they finish in); a put feeds its
+  payload once the store's call returned `Ok`. Each payload reserves its
+  length in a 256 MiB write-through backlog across the cache and is handed,
+  as a refcounted clone, to the upload's own task; the caller never waits.
+  The task copies the bytes into blocks, keeping at most one block between
+  payloads, and queues each block, with no size, on the upload lane once the
+  bytes after it arrive (the lane holds 64 blocks; the task waits for room,
+  which is the back-pressure). A payload is released once its blocks are
+  queued. A payload the backlog has no room for (the disk is behind the
+  store) is not kept: its bytes and the partial blocks around it are counted
+  as dropped with `reason="queue_full"`, and the whole blocks before and
+  after it are still written. Each block is admitted like a read's fill,
+  reclaiming older entries when the cache is full, or counted with
+  `reason="no_room"`.
+- **Complete.** When the store reports the upload done (for a multipart
+  upload, with every part it started resolved `Ok`), one step under the gates
+  lock releases the hold, moves the ticket to the next generation and gives
+  the object's record the size, e-tag and version the store reported. Reads
+  then use the blocks already written at once. The last block is queued
+  after that, carrying the same metadata, so a restart that finds it knows
+  the size too. This happens only when no other change of the path started
+  or ended while it was held and the namespace is on; otherwise the upload
+  fails.
+- **Fail.** A refused put (`PutMode::Create`, `Update`), a failed or dropped
+  part, a failed `complete`, an abort, a dropped upload, or an overlapping
+  delete, rename or copy evicts the path again under the same hold, which
+  refuses the blocks still queued and removes those written, then releases
+  it. `wait_idle` covers that removal.
+- **Crash.** Blocks written before a crash have no size on record, so they
+  are never served; a read learns the size from the store, and the next
+  reconcile removes blocks of a path the table does not keep. The one case
+  this does not cover is an overwrite of the path followed by a crash
+  mid-upload: once a read learns the size of the object the store then
+  holds, whatever that size, every crashed-upload block that is a full block
+  of that object is served as its bytes (`Cacheable` in
+  `crates/object-store-cache/src/store.rs`). Cayenne's write-once names
+  exclude it.
+
+Uploads claim no blocks, so no read waits on one: a read while the upload's
+blocks are still queued fetches from the store, and its fill may be written
+again over the upload's copy (the later copy wins and keeps the object's
+metadata). The writer asks the read-fill lane and the upload lane first in
+turn, so neither starves the other. A reconcile (`evict_unreferenced`)
+leaves alone a path being uploaded or still being written: it is not in the
+caller's snapshot until the upload commits, and a later reconcile removes it
+if it is still not kept. Opening the cache removes a `staging/` directory an
+earlier version left.
 
 A lookup of resident blocks that the block store does not answer within the
-lookup deadline (1 s; a stalled cache disk) is counted as a read error, and
-those blocks are read from the store without being written again, so a hung
-disk delays a read by at most that deadline.
+lookup deadline (1 s; a stalled cache disk) is counted as a timeout, not a
+read error, for each block the index lists, and those blocks are read from the
+store without being written again, so a hung disk delays a read by at most
+that deadline.
 
-The upload reports a size, an e-tag and a version, but no modification time,
-so a HEAD of an uploaded object asks the store once; when the answer matches
-what the upload reported, later plain HEADs are answered locally. A HEAD with
-a precondition, a range, a version or an extension always goes to the store,
-and nothing about uploads is persisted. A read the store answers with
+A HEAD always goes to the store. A read the store answers with
 `NotFound` (a delete around the wrapper) forgets the object's metadata, size
 and blocks. A whole-object read whose metadata came from the store checks
 that it describes the bytes served; if an upload of the path landed during
@@ -449,12 +477,11 @@ files at all.
 
 Each table reconciles the cache with its committed state
 (`CayenneTableProvider::reconcile_disk_cache` in
-`crates/cayenne/src/provider/table.rs`, with `kept_keys` and
-`reconcile_rounds` in `crates/cayenne/src/disk_cache.rs`). The crate provides
-`evict_unreferenced` and `note_size`. The table reads its files from the
-object-native catalog (`cacheable_files`): the live data files and deletion
-vectors with the sizes their commits recorded, and the retired keys. Each
-round evicts what the table no longer keeps and notes the live files' sizes.
+`crates/cayenne/src/provider/table.rs`, with `reconcile_rounds` in
+`crates/cayenne/src/disk_cache.rs`). The crate provides
+`evict_unreferenced`. The table reads its files from the object-native
+catalog (`cacheable_files`): the live data files and deletion vectors, and
+the retired keys. Each round evicts what the table no longer keeps.
 
 ### When it runs
 
@@ -473,21 +500,22 @@ once a minute per dataset, and at DEBUG otherwise.
 
 ### What it evicts
 
-The keep set is the table's live files plus its retired files whose retention
-timer (the table's own, the one the retirement sweep uses, both through
-`metastore_layout::retention_left`) has run less than `DATA_FILE_RETENTION`.
-A round starts the timer of a retired file it sees for the first time, so a
-retired file is kept for the full retention from then. Everything else in the
-cache under the table's dataset prefix is evicted durably; objects of other
+The keep set is the current snapshot's data files and deletion vectors. A
+retired file is evicted at the first round after it retires: its retention
+keeps it in the store for scans on an older snapshot, and such a scan's miss
+reads it from there and caches it again until the next round; a round that
+runs during that read finishes it with a second GET. Everything
+else in the cache under the table's dataset prefix is evicted durably; objects of other
 datasets are left alone. The crate's `evict_unreferenced` takes the
 namespace, the dataset prefix and that keep predicate, walks only the objects
-and noted sizes under the prefix (resident objects and those with reads in
-progress), and evicts at once whatever the predicate rejects. The cache keeps no retention clock of
-its own, so it never disagrees with the table's.
+under the prefix (resident objects and those with reads in progress), and evicts at once whatever the predicate rejects. The cache keeps no retention clock.
 
-Retirement timers are in memory. After a restart they restart from the
-retired set, so retired files can hold budget for up to an hour after a
-restart.
+Removals made while the cache is off for a run (a slab it could not read, the
+directory locked, or the cache turned off in the configuration) are not lost:
+the round each table runs when it opens with the cache again evicts every
+cached file its committed state no longer keeps, and a data file's name is
+written once and never reused, so no other bytes can appear under a cached
+name in the meantime.
 
 ## On-disk format
 
@@ -518,7 +546,7 @@ entry.
 | Bytes | Field |
 |---|---|
 | 0..4 | Magic `OSCB` |
-| 4..6 | Version (3) |
+| 4..6 | Version (4) |
 | 6..8 | Metadata length |
 | 8..10 | Key length |
 | 10 | Log2 of the chunk size: 16 (64 KiB) for blocks up to 4 MiB, larger so the table holds at most 64 chunks |
@@ -526,14 +554,14 @@ entry.
 | 12..16 | Data length |
 | 16..20 | CRC32C of the data |
 | 20..24 | CRC32C of bytes 0..20, the key, the metadata and the chunk table |
-| 24.. | Canonical key, the object's metadata (e-tag, modification time, version), one CRC32C per data chunk, zero padding to 4096 |
+| 24.. | Canonical key, the object's metadata (e-tag, modification time, version, size), one CRC32C per data chunk, zero padding to 4096 |
 | 4096.. | Data, zero padding to a 4 KiB boundary |
 
 A hit verifies only the chunks it reads, so corruption in a chunk that no
 read covers stays undetected and is never served. The whole-data CRC32C is
 what the rescan after a crash verifies. A directory written in an earlier
-entry or index version is not served: its indexes are quarantined and its
-unindexed entries fail to decode.
+entry or index version is not served: its indexes are quarantined, and so
+is an unindexed slab whose first header carries another version.
 
 Metadata that does not fit beside the key and the chunk table is left out, and
 the object then reads back without a modification time. An e-tag or version longer than 65,535 bytes is
@@ -546,8 +574,8 @@ A sealed slab's `.idx` is written once its last reserved write completes: to a
 temporary name, then renamed into place.
 
 ```text
-magic "OSCI", version u16 (4), reserved u16, entry count u32, object count u32
-objects: namespace, path, object size u64, block size u64, metadata
+magic "OSCI", version u16 (5), reserved u16, entry count u32, object count u32
+objects: namespace, path, block size u64, metadata (with the size)
 entries: digest [16], offset u64, data length u32, object ordinal u32
 CRC32C of everything before it
 ```
@@ -587,15 +615,23 @@ Opening the cache rebuilds the index in memory from the slabs:
    lies inside the file. The scan stops at the first entry that does not
    verify, because past a torn write entry boundaries cannot be trusted: a
    complete entry inside another entry's data would verify as well as a real
-   one. The slab is then sealed and given an `.idx`.
+   one. A slab whose first entry was torn (a crash during the first write of
+   a new slab) lists nothing and is not quarantined. The slab is then sealed
+   and given an `.idx`. If the `.idx` cannot be
+   written (a full or read-only disk), the slab is served from the scan, the
+   failure counts as a fill error and is logged at open, and the next open
+   scans it again.
 4. **Apply tombstones.** Every record of the `.del` must be whole and verify.
    One that does not discards the **whole slab**: skipping a bad record could
    bring a removed block back (fail closed).
-5. **Quarantine.** A slab whose `.idx` does not verify, whose `.del` does not,
-   or whose files cannot be read is deleted, `.dat` first, and the other slabs
-   open normally. If the `.dat` cannot be deleted, its `.idx` and `.del` stay,
-   so the next open quarantines it again rather than loading it without its
-   tombstones.
+5. **Quarantine.** A slab whose `.idx` does not verify, or whose `.del` does
+   not, is deleted, `.dat` first, and the other slabs open normally. If the
+   `.dat` cannot be deleted, its `.idx` and `.del` stay, so the next open
+   quarantines it again rather than loading it without its tombstones. A
+   slab whose `.dat`, `.idx` or `.del` cannot be read fails the open and
+   keeps every file: the cache is off for the run, so no removal made
+   meanwhile can miss it, and the warning names the fix (check the disk, or
+   delete the directory to start empty).
 6. **Resolve duplicates.** A block listed in two slabs keeps its newest copy;
    the older copies are tombstoned, so removing the block later removes every
    copy. A slab whose old copy cannot be tombstoned is quarantined.
@@ -642,7 +678,7 @@ The budget is continuous (`watermarks` in
   a small cache on a large volume.
 
 "Bytes on disk" counts whole slab files: headers, padding and removed entries
-not yet reclaimed. The volume is read again every second, by a background task
+not yet reclaimed. The volume is read again every 5 seconds, by a background task
 and by entry writes, with the cache's bytes on disk read at the same instant: a
 volume read during which the cache's use changed is made again. A write that
 would cross `high`, or a check that finds the cache above it because another
@@ -771,13 +807,14 @@ progress or finds the entry written.
 | Cache directory unwritable at open | Open fails; the runtime logs a warning with the cause and runs without the cache. Reads go to the store. | Crate (open error); Cayenne accelerator (`install_disk_cache`) |
 | Cache directory made unwritable while running | Entry writes fail and are counted; reads are served from the store and nothing is cached. | Crate |
 | Cache directory deleted while running | Reads are served from the store; failures are counted. | Crate |
-| Volume filled by another writer | The next check (within 1 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
+| Volume filled by another writer | The next check (within 5 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
 | Disk full on an entry write | The write fails and is counted; the read already returned its bytes. | Crate |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched from the store. | Crate |
-| Corrupt `.idx`, `.del`, or unreadable slab at open | That slab is quarantined; the others open. | Crate |
-| Slow disk | Entry writes stay off the query path. A slow read of a resident block is not timed out. | Crate |
+| Corrupt `.idx` or `.del` at open | That slab is quarantined; the others open, and one WARN counts the quarantined files. | Crate + Cayenne |
+| Unreadable slab at open (I/O error, permission) | The open fails and keeps every file: the cache is off for the run, and the next start opens it again. | Crate |
+| Slow disk | Entry writes stay off the query path. A read of resident blocks the disk does not return within 1 s goes to the store and counts in `cayenne_disk_cache_timeouts`. | Crate |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store itself. | Crate |
-| Store returns another size | The read goes to the store; the remembered size is dropped. | Crate |
+| Store returns another size | The read goes to the store; the object's blocks and metadata are evicted. | Crate |
 | Store outage | Resident blocks are served with their size and metadata from disk, with no HEAD; misses fail with the store's error. Writer only in v1 (see [Limitations](#limitations)). | Crate; through `spiced`, step 4 of `object-native-read-cache.yaml`: every lookup served, no store read ([Results](#results)) |
 | Live file deleted from the store out of band | A resident copy is still served; reconciliation evicts it once the metastore drops the file. A node without it resident fails with the existing missing-file error. | Cayenne reconciler |
 | Second process on the same directory | Open fails with "locked"; the runtime warns that another process uses the directory and runs without the cache. | Crate; Cayenne accelerator (`install_disk_cache`) |
@@ -859,24 +896,43 @@ and counters are published at 0, with every label value, from the cache's open.
 
 | Metric | Type | Unit | Labels |
 |---|---|---|---|
-| `cayenne_disk_cache_accesses` | counter | `{lookup}` | none |
-| `cayenne_disk_cache_hits` | counter | `{lookup}` | none |
+| `cayenne_disk_cache_accesses` | counter | `{block}` | none |
+| `cayenne_disk_cache_hits` | counter | `{block}` | none |
 | `cayenne_disk_cache_inserted_bytes` | counter | `By` | `cause="read"\|"write"` |
 | `cayenne_disk_cache_evicted_bytes` | counter | `By` | `reason="size"\|"unreferenced"\|"corrupt"` |
+| `cayenne_disk_cache_dropped_bytes` | counter | `By` | `reason="queue_full"\|"no_room"\|"changed"` |
 | `cayenne_disk_cache_errors` | counter | `{error}` | `operation="read"\|"fill"\|"evict"` |
+| `cayenne_disk_cache_timeouts` | counter | `{block}` | none |
 | `cayenne_disk_cache_used_bytes` | gauge | `By` | none |
 | `cayenne_disk_cache_capacity_bytes` | gauge | `By` | none |
-| `cayenne_disk_cache_entries_count` | gauge | `{entry}` | none |
+| `cayenne_disk_cache_entries` | gauge | `{entry}` | none |
 
 `operation="read"` counts failed lookups and reads of resident byte ranges,
 including entries that did not verify; `fill` a failed entry write, from a
 read or an upload; `evict` a failed reclaim or eviction. Every label value is
-published at 0 when the cache opens.
+published at 0 when the cache opens. Accesses and hits count 1 MiB cache
+blocks; hits include a block served from another read's in-flight fetch.
+Evicted bytes are block payload bytes for every reason, excluding slab
+headers, padding and dead space. Dropped bytes are bytes a read fetched or an
+upload wrote that the cache did not keep; the read or upload still succeeds.
+`queue_full` covers the 256-block disk-write queue and the 256 MiB
+write-through backlog (the bytes of an upload not fed to the cache), and
+those blocks are fetched from the object store again on their next read;
+`no_room` covers admission with no reclaimable room, per block, for reads and
+uploads alike; `changed` covers a block refused at write because its file was
+deleted, overwritten or evicted while it was fetched or uploaded. Blocks of an
+upload that later fails are written first, so they count as
+`inserted_bytes{cause="write"}` and then as
+`evicted_bytes{reason="unreferenced"}`.
+Timeouts count resident blocks a read gave up reading from the cache's disk
+after 1 s (a slow or stuck disk, including the wait for a read slot) and read
+from the object store instead; the read still succeeds, and such a block is
+neither a hit nor a read error.
 
 Store requests stay in `state_store_request_duration_ms{feature="cayenne_data"}`,
 which with the cache on counts misses only, so it no longer tracks query
-load. The crate's statistics also count bypassed reads, dropped fills,
-shared-wait timeouts, quarantined slabs and the watermarks; these are not published as metrics.
+load. The crate's statistics also count bypassed reads, shared-wait timeouts,
+quarantined slabs and the watermarks; these are not published as metrics.
 
 Log lines (**for review**), each built in a function whose text a unit test
 or snapshot asserts:
@@ -885,12 +941,14 @@ or snapshot asserts:
 - INFO when the first object-native catalog uses a non-`s3://` location with no configured budget: ``The Cayenne disk cache is off: it caches only `s3://` locations, so every read of Cayenne data in '<location>' goes to the object store. See: <docs>``.
 - WARN (INFO when neither setting is given): `The Cayenne disk cache is off: '<dir>' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in '<location>' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: <docs>`, and the same for a network or remote filesystem.
 - INFO in a container when neither setting is given and the cache directory is on the node's disk: ``The Cayenne disk cache is off: '<dir>' is on the container's root filesystem (overlay), whose free space is the node's disk, not this container's storage limit, so every read of Cayenne data in '<location>' goes to the object store. To turn it on, mount a volume and set `runtime.params.cayenne_disk_cache_path` to a folder on it, or set `runtime.params.cayenne_disk_cache_mb` to the most MiB the cache may use here. See: <docs>``; for an `emptyDir`, `is on a Kubernetes emptyDir volume`.
-- WARN when the cache cannot be opened, or its volume's filesystem type cannot be found: `The Cayenne disk cache is off: failed to open it at '<dir>', so every read of Cayenne data in '<location>' goes to the object store. Cause: <error>. See: <docs>`.
+- WARN when the cache cannot be opened, or its volume's filesystem type cannot be found: `The Cayenne disk cache is off: failed to open it at '<dir>', so every read of Cayenne data in '<location>' goes to the object store. Cause: <error>. See: <docs>`. When its files cannot be read: `The Cayenne disk cache is off for this run: failed to open its files at '<dir>', so every read of Cayenne data in '<location>' goes to the object store. Check the disk that holds '<dir>', or delete '<dir>' to start the cache empty. Cause: <error>. See: <docs>`.
 - WARN when the size is set but the cache cannot apply (no `cayenne_vnext`, a cluster role, no or a non-`s3://` location, a value that is not a number), naming the reason and the fix.
-- WARN, at most once a minute: `The Cayenne disk cache at '<dir>' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '<dir>'. Last cause: <error>. See: <docs>`
+- WARN, at most once a minute: `The Cayenne disk cache at '<dir>' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '<dir>'. Last cause: <error>. See: <docs>`. When block reads timed out on the disk, the line names both counts: `… had 0 errors (read, fill or evict) and 5 block reads that timed out in the last minute, so …`, with the last cause only when there were errors.
 - WARN, once, when the cache turns itself off because an eviction could not be made durable: `The Cayenne disk cache for data in '<location>' is off until restart because an eviction could not be saved, so reads of that location go to the object store. Restart Spice to turn it back on, and check the disk that holds '<dir>'. Cause: <error>. See: <docs>`
 - WARN, at most once a minute per dataset, when a reconciliation round fails, naming the dataset and what the user observes.
 - WARN when the close at shutdown fails or times out: the next start rescans the last slab; no data is lost.
+- WARN when the open quarantined slabs: `The Cayenne disk cache dropped 1 of 12 cache files in '<dir>' at startup because they failed their checks, so their data will be read from the object store again.`
+- WARN when the open could not rewrite the index of rescanned slabs: `The Cayenne disk cache failed to write the index of 1 cache file in '<dir>' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '<dir>'. Cause: <error>. See: <docs>`
 
 ## Performance characteristics
 
@@ -1045,15 +1103,13 @@ rather than a `cayenne_` one. That scope is part of the same review.
   is resident.
 - **Nodes can differ for a file deleted out of band**: one with it resident
   answers, one without fails, until reconciliation.
-- **Retired files hold budget** for up to an hour after a restart, because
-  retention timers are in memory.
 - **Blocks enter the cache only when a read fetches them.** A node's first
   read of each block, after it starts on an empty disk or for a file it did
   not write, goes to the store.
 - **Compaction reads fill the writer's cache.** Compaction reads data files
   through the same store as queries, so its reads
   are admitted and counted like a query's, and its inputs, once retired, hold
-  budget until their retention passes. The trade-off keeps one data store and
+  budget until the next reconciliation round. The trade-off keeps one data store and
   one read path per dataset.
 - **The reader role is not reachable from a Spicepod.** The writer lease
   cannot be configured, so a node that serves files it did not write is
@@ -1097,7 +1153,6 @@ rather than a `cayenne_` one. That scope is part of the same review.
 | Tail policy: a first-attempt timeout with one retry, or a hedge after the observed P95 first byte | Real S3 in-region, with at least 10,000 samples |
 | Real S3 measurement | Required before `cayenne_vnext` is on by default |
 | Prefetch is not implemented: fetching live files' footer ranges, deletion vectors and whole files into free room when a table opens, on nodes that did not write them | On the harness, footer-range prefetch at open took the first point lookup's median from 318 to 237 ms (hot keys) and 298 to 218 ms (uniform); fetching only the columns queries read cut fetched bytes by 85.5 % on a table whose unread column was 54 % of its bytes. Needs its own measurement through `spiced` |
-| A durable retirement time | Shared with the retirement sweep, which has the same restart gap |
 | A compact index if 10.5 M entries fails its open-time or RSS gate | That measurement |
 
 ## Appendix: invariants
@@ -1106,8 +1161,9 @@ Each invariant names what keeps it.
 
 1. **Never serve bytes for a path whose content differs from the store's.**
    Only allowlisted, create-once kinds are cached; the key carries the backend
-   namespace and the object size; the full key is compared on read; a fill
-   checks the size the store reports.
+   namespace; a block is served only for the size its object's record holds;
+   the full key is compared on read; a fill checks the size the store
+   reports.
 2. **Never serve unverified bytes.** Every hit verifies its header, key,
    length and the CRC32C of every chunk it returns; a rescan lists only
    entries that verify in full.

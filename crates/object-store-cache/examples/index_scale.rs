@@ -113,7 +113,6 @@ fn block_key(n: u64) -> (BlockKey, StoredMeta) {
                 object % 500
             )
             .into(),
-            object_size: BLOCKS_PER_OBJECT * DATA_BYTES,
             block_size: DATA_BYTES,
         },
         n % BLOCKS_PER_OBJECT,
@@ -125,6 +124,7 @@ fn block_key(n: u64) -> (BlockKey, StoredMeta) {
             0,
         ),
         version: None,
+        size: Some(BLOCKS_PER_OBJECT * DATA_BYTES),
     };
     (key, meta)
 }

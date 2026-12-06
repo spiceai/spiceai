@@ -15,11 +15,12 @@ limitations under the License.
 */
 
 //! The objects a store holds blocks of, with the digests of their resident
-//! blocks and the object's metadata (e-tag, modification time) per object. Built from
-//! the slab indexes (or entry headers) at open and kept up to date as entries
-//! come and go, so the node cache can find an object's size and metadata
-//! after a restart, list a store's objects for eviction by reference, and
-//! remove one object by looking at its own entries only.
+//! blocks and the object's metadata (size, e-tag, modification time,
+//! version) per object. Built from the slab indexes (or entry headers) at
+//! open and kept up to date as entries come and go, so the node cache can
+//! find an object's size and metadata after a restart, list a store's
+//! objects for eviction by reference, and remove one object by looking at its
+//! own entries only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,8 +38,9 @@ struct Resident {
     meta: Arc<StoredMeta>,
 }
 
-/// Store URL → path → the sizes held (normally one). Paths are ordered, so
-/// the objects under a prefix are found without walking the store's others.
+/// Store URL → path → the block sizes held (normally one). Paths are
+/// ordered, so the objects under a prefix are found without walking the
+/// store's others.
 #[derive(Debug, Default)]
 pub(crate) struct Objects {
     stores: HashMap<Arc<str>, BTreeMap<Arc<str>, Vec<Resident>>>,
@@ -46,13 +48,12 @@ pub(crate) struct Objects {
 
 impl Objects {
     /// Records `digests` as resident blocks of the object (a digest already
-    /// recorded counts once), records `meta` when it says anything, and
-    /// returns the object's shared key.
+    /// recorded counts once), merges the fields `meta` names into the
+    /// object's metadata, and returns the object's shared key.
     pub(crate) fn acquire(
         &mut self,
         store: &str,
         path: &str,
-        object_size: u64,
         block_size: u64,
         digests: impl IntoIterator<Item = Digest>,
         meta: &StoredMeta,
@@ -66,24 +67,23 @@ impl Objects {
             Some((k, _)) => Arc::clone(k),
             None => Arc::from(path),
         };
-        let sizes = paths.entry(Arc::clone(&path_key)).or_default();
-        if let Some(r) = sizes
-            .iter_mut()
-            .find(|r| r.key.object_size == object_size && r.key.block_size == block_size)
-        {
+        let held = paths.entry(Arc::clone(&path_key)).or_default();
+        if let Some(r) = held.iter_mut().find(|r| r.key.block_size == block_size) {
             r.digests.extend(digests);
-            if !meta.is_empty() && *r.meta != *meta {
-                r.meta = Arc::new(meta.clone());
+            // Merged, not replaced: a field `meta` leaves out keeps the value
+            // recorded, so the version check that admitted `meta` still sees it.
+            let merged = meta.merged(&r.meta);
+            if merged != *r.meta {
+                r.meta = Arc::new(merged);
             }
             return Arc::clone(&r.key);
         }
         let key = Arc::new(ObjectKey {
             store: store_key,
             path: path_key,
-            object_size,
             block_size,
         });
-        sizes.push(Resident {
+        held.push(Resident {
             key: Arc::clone(&key),
             digests: digests.into_iter().collect(),
             meta: Arc::new(meta.clone()),
@@ -96,18 +96,16 @@ impl Objects {
         let Some(paths) = self.stores.get_mut(&*key.store) else {
             return;
         };
-        let Some(sizes) = paths.get_mut(&*key.path) else {
+        let Some(held) = paths.get_mut(&*key.path) else {
             return;
         };
-        if let Some(pos) = sizes.iter().position(|r| {
-            r.key.object_size == key.object_size && r.key.block_size == key.block_size
-        }) {
-            sizes[pos].digests.remove(digest);
-            if sizes[pos].digests.is_empty() {
-                sizes.swap_remove(pos);
+        if let Some(pos) = held.iter().position(|r| r.key.block_size == key.block_size) {
+            held[pos].digests.remove(digest);
+            if held[pos].digests.is_empty() {
+                held.swap_remove(pos);
             }
         }
-        if sizes.is_empty() {
+        if held.is_empty() {
             paths.remove(&*key.path);
         }
         if paths.is_empty() {
@@ -142,7 +140,7 @@ impl Objects {
         self.stores
             .get(store)
             .and_then(|paths| paths.get(path))
-            .map(|sizes| sizes.iter().map(|r| (*r.key).clone()).collect())
+            .map(|held| held.iter().map(|r| (*r.key).clone()).collect())
             .unwrap_or_default()
     }
 
@@ -151,7 +149,34 @@ impl Objects {
             .get(&*key.store)?
             .get(&*key.path)?
             .iter()
-            .find(|r| r.key.object_size == key.object_size && r.key.block_size == key.block_size)
+            .find(|r| r.key.block_size == key.block_size)
+    }
+
+    fn find_mut(&mut self, key: &ObjectKey) -> Option<&mut Resident> {
+        self.stores
+            .get_mut(&*key.store)?
+            .get_mut(&*key.path)?
+            .iter_mut()
+            .find(|r| r.key.block_size == key.block_size)
+    }
+
+    /// The object's size as its metadata records it: `None` when it holds
+    /// no blocks or its size is not known.
+    pub(crate) fn size_of(&self, key: &ObjectKey) -> Option<u64> {
+        self.find(key).and_then(|r| r.meta.size)
+    }
+
+    /// Merges `meta` into the metadata of the object, when it holds blocks
+    /// and `meta` names the same version.
+    pub(crate) fn note_meta(&mut self, key: &ObjectKey, meta: &StoredMeta) {
+        if let Some(r) = self.find_mut(key)
+            && r.meta.same_version(meta)
+        {
+            let merged = r.meta.merged(meta);
+            if merged != *r.meta {
+                r.meta = Arc::new(merged);
+            }
+        }
     }
 
     /// The metadata recorded for the object, or `None` when it holds no
@@ -167,15 +192,14 @@ impl Objects {
     }
 
     pub(crate) fn info_of(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo> {
-        let sizes = self.stores.get(store)?.get(path)?;
-        let mut held = sizes.iter().filter(|r| r.key.block_size == block_size);
-        let first = held.next()?;
-        // Two sizes of one path: the object was rewritten, which the
-        // `Cacheable` contract excludes. Report none, so the caller asks the
-        // store.
-        held.next().is_none().then(|| ObjectInfo {
-            size: first.key.object_size,
-            meta: Arc::clone(&first.meta),
+        let r = self
+            .stores
+            .get(store)?
+            .get(path)?
+            .iter()
+            .find(|r| r.key.block_size == block_size)?;
+        Some(ObjectInfo {
+            meta: Arc::clone(&r.meta),
         })
     }
 }

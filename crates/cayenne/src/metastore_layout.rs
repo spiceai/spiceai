@@ -57,20 +57,6 @@ pub use util::spice_paths::fs_probe_path;
 /// folder, and the folder `file_create` replaces, stay as long.
 pub const DATA_FILE_RETENTION: std::time::Duration = std::time::Duration::from_hours(1);
 
-/// What is left of `retention` at `now` for a file first observed retired at
-/// `observed`; `None` once it has passed. The node disk cache stops keeping the
-/// retired file at that point.
-#[must_use]
-pub(crate) fn retention_left(
-    observed: std::time::Instant,
-    now: std::time::Instant,
-    retention: std::time::Duration,
-) -> Option<std::time::Duration> {
-    retention
-        .checked_sub(now.saturating_duration_since(observed))
-        .filter(|left| !left.is_zero())
-}
-
 /// Replaces [`DATA_FILE_RETENTION`], in seconds, for end-to-end tests that must
 /// see a scan outlive it within a test's run time. Every instance on one
 /// location must use the same value. Not a setting: the retention is fixed.

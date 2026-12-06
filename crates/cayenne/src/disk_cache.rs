@@ -23,7 +23,6 @@ limitations under the License.
 //! what the cache holds of it in step with its committed state (see
 //! `CayenneTableProvider::reconcile_disk_cache`).
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -31,6 +30,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use object_store_cache::{Cacheable, NodeCache};
@@ -61,8 +62,8 @@ struct Installed {
     closed: CancellationToken,
 }
 
-/// The process's disk cache. A cache closed by a runtime's shutdown is
-/// replaced by the next runtime that installs one.
+/// The process's disk cache. A runtime's shutdown closes it and takes it out,
+/// and the next runtime that installs one replaces it.
 static PROCESS_DISK_CACHE: RwLock<Option<Arc<Installed>>> = RwLock::new(None);
 
 type OpenFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -75,6 +76,9 @@ enum DeferredAction {
 
 struct DeferredState {
     action: Option<DeferredAction>,
+    /// The open, once started: a task of its own, so a caller that stops
+    /// waiting cannot cancel it, and every caller waits for that one.
+    opening: Option<Shared<BoxFuture<'static, ()>>>,
     closed: bool,
 }
 
@@ -91,6 +95,7 @@ impl Deferred {
             initialized: OnceCell::new(),
             state: Mutex::new(DeferredState {
                 action: Some(action),
+                opening: None,
                 closed: false,
             }),
         }
@@ -103,32 +108,53 @@ impl Deferred {
     async fn initialize(&self) -> Option<Arc<NodeCache>> {
         self.initialized
             .get_or_init(|| async {
-                let action = {
+                let (report, opening) = {
                     let mut state = self.state.lock();
-                    if state.closed {
+                    let action = if state.closed {
                         None
                     } else {
                         state.action.take()
-                    }
+                    };
+                    let report = match action {
+                        Some(DeferredAction::Open(opener)) => {
+                            let task = tokio::spawn(opener());
+                            state.opening = Some(
+                                async move {
+                                    // A failed open leaves the cache off, as
+                                    // `process_disk_cache` then reports.
+                                    let _ = task.await;
+                                }
+                                .boxed()
+                                .shared(),
+                            );
+                            None
+                        }
+                        Some(DeferredAction::Report(message)) => Some(message),
+                        None => None,
+                    };
+                    (report, state.opening.clone())
                 };
-                match action {
-                    Some(DeferredAction::Open(opener)) => opener().await,
-                    Some(DeferredAction::Report(message)) => tracing::info!("{message}"),
-                    None => {}
+                if let Some(message) = report {
+                    tracing::info!("{message}");
+                }
+                if let Some(opening) = opening {
+                    opening.await;
                 }
             })
             .await;
         process_disk_cache()
     }
 
+    /// Stops an open that has not started, or waits for the one running.
     async fn close(&self) {
-        let wait_for_initialization = {
+        let opening = {
             let mut state = self.state.lock();
             state.closed = true;
-            state.action.take().is_none() && self.initialized.get().is_none()
+            state.action = None;
+            state.opening.clone()
         };
-        if wait_for_initialization {
-            self.initialized.get_or_init(|| async {}).await;
+        if let Some(opening) = opening {
+            opening.await;
         }
     }
 }
@@ -173,10 +199,24 @@ pub fn register_deferred_info(message: String) -> bool {
 }
 
 /// Make `cache`, opened in `dir` for the data in `location`, the process's
-/// disk cache, and start reporting its errors. Returns false, and changes
-/// nothing, when an open cache is installed already: a second runtime in one
-/// process keeps the first one's. A closed one is replaced.
+/// disk cache, and start reporting its errors. Returns false, and closes
+/// `cache` instead, when an open cache is installed already (a second runtime
+/// in one process keeps the first one's) or the runtime that registered the
+/// open has shut down (an open that outlived the shutdown's wait). A closed
+/// cache is replaced. Warns when the open dropped cache files that failed
+/// their checks, or could not write the index of cache files it kept.
 pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
+    let stats = cache.stats();
+    let shown = dir.display().to_string();
+    if let Some(message) = quarantine_warning(&shown, stats.quarantined_slabs, stats.slabs_at_open)
+    {
+        tracing::warn!("{message}");
+    }
+    if let Some(message) =
+        unindexed_warning(&shown, stats.unindexed_slabs, cache.last_error().as_deref())
+    {
+        tracing::warn!("{message}");
+    }
     let installed = Arc::new(Installed {
         cache,
         dir,
@@ -185,10 +225,20 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     });
     {
         let mut current = PROCESS_DISK_CACHE.write();
-        if current
+        // Read under the write lock: a shutdown marks the registration closed
+        // before it takes the installed cache out, so a cache installed here
+        // is either refused now or closed by that shutdown.
+        let shut_down = DEFERRED_PROCESS_DISK_CACHE
+            .read()
             .as_ref()
-            .is_some_and(|open| !open.closed.is_cancelled())
+            .is_some_and(|deferred| deferred.is_closed());
+        if shut_down
+            || current
+                .as_ref()
+                .is_some_and(|open| !open.closed.is_cancelled())
         {
+            drop(current);
+            close_refused(Arc::clone(&installed.cache));
             return false;
         }
         *current = Some(Arc::clone(&installed));
@@ -197,6 +247,16 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
         runtime.spawn(report_errors(installed));
     }
     true
+}
+
+/// Closes a cache `install` refused, in the background, so the slab it was
+/// writing is sealed and the directory lock goes with its last reference.
+fn close_refused(cache: Arc<NodeCache>) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            let _ = cache.close().await;
+        });
+    }
 }
 
 /// The process's disk cache, when an open one is installed.
@@ -226,30 +286,64 @@ pub async fn process_disk_cache_or_open() -> Option<Arc<NodeCache>> {
 /// Close the process's disk cache, once, giving it `within` (at least
 /// [`CLOSE_FLOOR`]): running entry writes finish, and the slab
 /// being written is sealed so the next start does not rescan it. Reads keep
-/// working afterwards, without filling the cache.
+/// working afterwards, without filling the cache. An open still running gets
+/// the same `within`; one that has not finished by then is left unclosed, and
+/// the next start rescans its last file.
 pub async fn close_process_disk_cache(within: Duration) {
+    let deadline = tokio::time::Instant::now() + within;
     let deferred = DEFERRED_PROCESS_DISK_CACHE.read().as_ref().map(Arc::clone);
     if let Some(deferred) = deferred {
-        deferred.close().await;
+        let _ = tokio::time::timeout_at(deadline, deferred.close()).await;
     }
+    // Taken out of the process, so the directory lock goes with the last
+    // reference and a later runtime can open the same directory again.
     let installed = {
-        let current = PROCESS_DISK_CACHE.write();
-        let Some(installed) = current.as_ref() else {
+        let mut current = PROCESS_DISK_CACHE.write();
+        let Some(installed) = current.take() else {
             return;
         };
         if installed.closed.is_cancelled() {
             return;
         }
         installed.closed.cancel();
-        Arc::clone(installed)
+        installed
     };
-    let within = within.max(CLOSE_FLOOR);
+    let within = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(CLOSE_FLOOR);
     let dir = installed.dir.display().to_string();
     match tokio::time::timeout(within, installed.cache.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!("{}", close_failure_warning(&dir, &error.to_string())),
         Err(_) => tracing::warn!("{}", close_timeout_warning(&dir, within)),
     }
+}
+
+/// The WARN for an open that dropped `dropped` of the `total` cache files it
+/// found in `dir`, or `None` when it dropped none.
+fn quarantine_warning(dir: &str, dropped: u64, total: u64) -> Option<String> {
+    (dropped > 0).then(|| {
+        format!(
+            "The Cayenne disk cache dropped {dropped} of {total} cache files in '{dir}' at startup because they failed their checks, so their data will be read from the object store again."
+        )
+    })
+}
+
+/// The WARN for an open that could not write the index of `count` cache
+/// files it kept in `dir`, or `None` when it wrote every one.
+fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<String> {
+    (count > 0).then(|| {
+        let cause = cause.unwrap_or("unknown");
+        let (files, them, it) = if count == 1 {
+            ("cache file", "that file", "it")
+        } else {
+            ("cache files", "those files", "them")
+        };
+        format!(
+            "The Cayenne disk cache failed to write the index of {count} {files} in '{dir}' at startup, so it serves {them} from a scan of {its} contents, and every start scans {it} again, which takes longer. Check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}",
+            its = if count == 1 { "its" } else { "their" },
+        )
+    })
 }
 
 /// The WARN for a close that failed with `cause`.
@@ -268,9 +362,13 @@ fn close_timeout_warning(dir: &str, waited: Duration) -> String {
 }
 
 /// Until `installed` is closed: one WARN, once, as soon as it turns itself
-/// off, and every minute one WARN when it had errors since the last one.
+/// off, and every minute one WARN when it had errors or block reads that
+/// timed out since the last one.
 async fn report_errors(installed: Arc<Installed>) {
-    let mut reported = 0_u64;
+    // Errors counted at open were logged by `install`.
+    let at_open = installed.cache.stats();
+    let mut reported = at_open.read_errors + at_open.fill_errors + at_open.evict_errors;
+    let mut reported_timeouts = at_open.lookup_timeouts;
     let mut reported_off = false;
     let dir = installed.dir.display().to_string();
     let mut every_period = tokio::time::interval_at(
@@ -291,17 +389,16 @@ async fn report_errors(installed: Arc<Installed>) {
         }
         let stats = installed.cache.stats();
         let errors = stats.read_errors + stats.fill_errors + stats.evict_errors;
-        if errors > reported {
-            tracing::warn!(
-                "{}",
-                errors_warning(
-                    &dir,
-                    errors - reported,
-                    installed.cache.last_error().as_deref(),
-                )
-            );
-            reported = errors;
+        if let Some(message) = minute_warning(
+            &dir,
+            errors.saturating_sub(reported),
+            stats.lookup_timeouts.saturating_sub(reported_timeouts),
+            installed.cache.last_error().as_deref(),
+        ) {
+            tracing::warn!("{message}");
         }
+        reported = errors;
+        reported_timeouts = stats.lookup_timeouts;
     }
 }
 
@@ -314,6 +411,30 @@ fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
     format!(
         "The Cayenne disk cache at '{dir}' had {count} {errors} in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
     )
+}
+
+/// The once-a-minute WARN for `errors` cache errors and `timeouts` block
+/// reads the disk did not return in time in the last minute, or `None` when
+/// there were neither. `cause` is the last error's, shown when there were
+/// errors.
+fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) -> Option<String> {
+    if timeouts == 0 {
+        return (errors > 0).then(|| errors_warning(dir, errors, cause));
+    }
+    let plural = |n: u64, one: &str, many: &str| if n == 1 { one } else { many }.to_string();
+    let errors_word = plural(errors, "error", "errors");
+    let reads_word = plural(timeouts, "block read", "block reads");
+    let cause = if errors > 0 {
+        format!(
+            " Last cause: {}.",
+            cause.unwrap_or("a cached byte range did not verify")
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "The Cayenne disk cache at '{dir}' had {errors} {errors_word} (read, fill or evict) and {timeouts} {reads_word} that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
+    ))
 }
 
 /// The WARN, once, for a cache that turned itself off for `location` because
@@ -476,30 +597,6 @@ fn reconcile_warning(dataset: &str, cause: &str) -> String {
     )
 }
 
-/// The keys of a table's files the cache keeps: every live one, and every
-/// retired one whose retention, timed from `timers` (when this process first
-/// saw it retired), has not passed. A retired key with no timer is kept.
-pub(crate) fn kept_keys<'a>(
-    live: impl IntoIterator<Item = &'a str>,
-    retired: &[String],
-    timers: &HashMap<String, Instant>,
-    now: Instant,
-    retention: Duration,
-) -> HashSet<String> {
-    let mut keep: HashSet<String> = live.into_iter().map(str::to_string).collect();
-    keep.extend(
-        retired
-            .iter()
-            .filter(|key| {
-                timers.get(key.as_str()).is_none_or(|&observed| {
-                    crate::metastore_layout::retention_left(observed, now, retention).is_some()
-                })
-            })
-            .cloned(),
-    );
-    keep
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,10 +672,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn error_reporter_exits_when_the_cache_closes() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let cache = NodeCache::open(object_store_cache::NodeCacheConfig::new(
-            dir.path(),
-            64 << 20,
-        ))
+        // A fixed volume, so the capacity does not depend on the machine.
+        let cache = NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..object_store_cache::NodeCacheConfig::new(dir.path(), 64 << 20)
+        })
         .await
         .expect("open the cache");
         let installed = Arc::new(Installed {
@@ -652,32 +753,42 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_warning_counts_the_dropped_files_only_when_there_are_some() {
+        assert_eq!(
+            quarantine_warning("/data/cache/objects", 2, 7).as_deref(),
+            Some(
+                "The Cayenne disk cache dropped 2 of 7 cache files in '/data/cache/objects' at startup because they failed their checks, so their data will be read from the object store again."
+            )
+        );
+        assert_eq!(quarantine_warning("/data/cache/objects", 0, 7), None);
+    }
+
+    #[test]
+    fn unindexed_warning_names_the_count_the_cause_and_the_fix() {
+        assert_eq!(
+            unindexed_warning("/data/cache/objects", 1, Some("disk full")).as_deref(),
+            Some(
+                "The Cayenne disk cache failed to write the index of 1 cache file in '/data/cache/objects' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '/data/cache/objects'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        assert_eq!(
+            unindexed_warning("/data/cache/objects", 3, Some("disk full")).as_deref(),
+            Some(
+                "The Cayenne disk cache failed to write the index of 3 cache files in '/data/cache/objects' at startup, so it serves those files from a scan of their contents, and every start scans them again, which takes longer. Check the disk that holds '/data/cache/objects'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        assert_eq!(
+            unindexed_warning("/data/cache/objects", 0, Some("disk full")),
+            None
+        );
+    }
+
+    #[test]
     fn close_failure_warning_names_the_dir_the_cause_and_the_docs() {
         assert_eq!(
             close_failure_warning("/data/cache/objects", "disk full"),
             "The Cayenne disk cache at '/data/cache/objects' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
-    }
-
-    #[test]
-    fn kept_keys_hold_live_files_and_retired_files_within_retention() {
-        let now = Instant::now();
-        let retention = Duration::from_secs(3600);
-        let old = now.checked_sub(retention * 2).expect("instant in the past");
-        let timers = HashMap::from([
-            ("fresh.vortex".to_string(), now),
-            ("expired.vortex".to_string(), old),
-        ]);
-        let retired = [
-            "fresh.vortex".to_string(),
-            "expired.vortex".to_string(),
-            "untimed.vortex".to_string(),
-        ];
-        let mut kept: Vec<String> = kept_keys(["live.vortex"], &retired, &timers, now, retention)
-            .into_iter()
-            .collect();
-        kept.sort();
-        assert_eq!(kept, ["fresh.vortex", "live.vortex", "untimed.vortex"]);
     }
 
     #[test]
@@ -693,6 +804,30 @@ mod tests {
         assert_eq!(
             errors_warning("/data/cache/objects", 1, None),
             "The Cayenne disk cache at '/data/cache/objects' had 1 error in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: a cached byte range did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    /// Reads that timed out on a stalled disk are not errors, but they are
+    /// still reported: alone, or with the errors, in one line.
+    #[test]
+    fn minute_warning_reports_timeouts_with_or_without_errors() {
+        let dir = "/data/cache/objects";
+        assert_eq!(minute_warning(dir, 0, 0, Some("x")), None);
+        assert_eq!(
+            minute_warning(dir, 3, 0, Some("Failed to read cache file x")),
+            Some(errors_warning(dir, 3, Some("Failed to read cache file x")))
+        );
+        assert_eq!(
+            minute_warning(dir, 0, 5, None).as_deref(),
+            Some(
+                "The Cayenne disk cache at '/data/cache/objects' had 0 errors (read, fill or evict) and 5 block reads that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        assert_eq!(
+            minute_warning(dir, 1, 1, Some("Failed to read cache file x")).as_deref(),
+            Some(
+                "The Cayenne disk cache at '/data/cache/objects' had 1 error (read, fill or evict) and 1 block read that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/cache/objects'. Last cause: Failed to read cache file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
         );
     }
 

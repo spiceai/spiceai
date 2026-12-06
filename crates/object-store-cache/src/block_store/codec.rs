@@ -19,7 +19,7 @@ limitations under the License.
 //!
 //! ```text
 //! 0..4    magic "OSCB"
-//! 4..6    version (3)
+//! 4..6    version (4)
 //! 6..8    metadata length
 //! 8..10   key length
 //! 10      log2 of the chunk size (16 for blocks up to 4 MiB)
@@ -35,7 +35,7 @@ limitations under the License.
 //! ```
 //!
 //! The metadata lets a rescan (the slab active at a crash has no index)
-//! restore an object's e-tag and modification time. Metadata that does not
+//! restore an object's size, e-tag and modification time. Metadata that does not
 //! fit beside the key and mandatory chunk table is left out. The whole-data
 //! CRC lets a rescan verify a complete entry; the chunk table lets a cache
 //! hit read and verify only the chunks that cover its requested range.
@@ -66,7 +66,7 @@ pub(crate) const HEADER_LEN: usize = 4096;
 const MIN_CHUNK_LOG2: u8 = 16;
 const MAX_CHUNKS: usize = 64;
 const MAGIC: [u8; 4] = *b"OSCB";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const FIXED: usize = 24;
 pub(crate) const MAX_KEY: usize = HEADER_LEN - FIXED;
 
@@ -206,6 +206,14 @@ fn u32_at(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b)
 }
 
+/// True when `page` starts like a header of another format version: written
+/// by another release, not torn.
+pub(crate) fn other_version(page: &[u8]) -> bool {
+    page.len() >= HEADER_LEN
+        && page[0..4] == MAGIC
+        && u16::from_le_bytes([page[4], page[5]]) != VERSION
+}
+
 /// Parses and checks a header page (magic, version, chunk size, header CRC).
 /// Says nothing about the data, which [`verify_part`] checks.
 pub(crate) fn decode_header(page: &[u8]) -> Option<Header> {
@@ -321,6 +329,7 @@ mod tests {
             e_tag: Some("\"0a1b2c\"".to_string()),
             last_modified: chrono::DateTime::from_timestamp(1_761_955_200, 123_456_789),
             version: Some("3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY".to_string()),
+            size: Some(0x0123_4567_89AB_CDEF),
         };
         let meta_bytes = meta.encode();
         let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
@@ -359,13 +368,14 @@ mod tests {
     #[test]
     fn metadata_with_an_unstorable_e_tag_reads_back_as_unknown() {
         use crate::block_store::StoredMeta;
-        // An e-tag too long to store drops the modification time with it, so
-        // the metadata reads back as unknown (the store is asked), never as
-        // a known time with no e-tag.
+        // An e-tag too long to store drops the modification time and size
+        // with it, so the metadata reads back as unknown (the store is asked),
+        // never as a known time or size with no e-tag.
         let meta = StoredMeta {
             e_tag: Some("e".repeat(70_000)),
             last_modified: chrono::DateTime::from_timestamp(1_761_955_200, 0),
             version: None,
+            size: Some(10),
         };
         let bytes = meta.encode();
         assert_eq!(StoredMeta::decode(&bytes), Some((StoredMeta::NONE, 1)));
@@ -374,6 +384,7 @@ mod tests {
             e_tag: Some("e".to_string()),
             last_modified: meta.last_modified,
             version: Some("v".repeat(70_000)),
+            size: Some(10),
         };
         let bytes = long_version.encode();
         assert_eq!(StoredMeta::decode(&bytes), Some((StoredMeta::NONE, 1)));

@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -135,8 +135,16 @@ impl BlockStore for FaultStore {
         }
         self.inner.get(key).await
     }
-    async fn get_parts(&self, reads: &[(BlockKey, Range<u64>)]) -> Parts {
+    async fn get_parts(
+        &self,
+        size: u64,
+        reads: &[(BlockKey, Range<u64>)],
+        located: &AtomicUsize,
+    ) -> Parts {
         if self.slow_gets.load(Ordering::SeqCst) {
+            // A stalled disk: the index answers, the read does not.
+            let listed = reads.iter().filter(|(key, _)| self.inner.contains(key));
+            located.store(listed.count(), Ordering::SeqCst);
             tokio::time::sleep(self.get_delay).await;
         }
         if self.fail_gets.load(Ordering::SeqCst) {
@@ -148,7 +156,7 @@ impl BlockStore for FaultStore {
                 }],
             };
         }
-        self.inner.get_parts(reads).await
+        self.inner.get_parts(size, reads, located).await
     }
     fn contains(&self, key: &BlockKey) -> bool {
         self.inner.contains(key)
@@ -191,6 +199,9 @@ impl BlockStore for FaultStore {
     }
     fn object_info(&self, store: &str, path: &str, block_size: u64) -> Option<ObjectInfo> {
         self.inner.object_info(store, path, block_size)
+    }
+    fn note_meta(&self, object: &ObjectKey, meta: &StoredMeta) {
+        self.inner.note_meta(object, meta);
     }
     fn counters(&self) -> StoreCounters {
         self.inner.counters()
@@ -235,6 +246,44 @@ impl VolumeSpace for TestVolume {
         Ok(Space {
             total: self.total,
             available: self.available.load(Ordering::SeqCst),
+        })
+    }
+}
+
+/// Bytes the files under `dir` hold on disk: their allocated blocks, as a
+/// volume's free space counts them, so a sparse file counts what was written.
+pub(crate) fn allocated_under(dir: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => total += m.blocks() * 512,
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// A volume of `capacity` bytes whose used space is what the files under
+/// `root` hold on disk ([`allocated_under`]).
+#[derive(Debug)]
+pub(crate) struct AllocatedVolume {
+    pub(crate) root: PathBuf,
+    pub(crate) capacity: u64,
+}
+
+impl VolumeSpace for AllocatedVolume {
+    fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
+        Ok(Space {
+            total: self.capacity,
+            available: self.capacity.saturating_sub(allocated_under(&self.root)),
         })
     }
 }
@@ -355,6 +404,43 @@ pub(crate) struct TestStore {
     /// versioned bucket does, and serves a GET pinned to another version as
     /// a precondition failure.
     pub(crate) versioned: AtomicBool,
+    /// Refuses a GET that names a version, as S3 does for a role without
+    /// `s3:GetObjectVersion`.
+    pub(crate) deny_version_gets: AtomicBool,
+    /// GETs that named a version.
+    pub(crate) version_gets: AtomicU64,
+    /// When set, each GET's body is served as one buffer of its own whose
+    /// bytes this counts while any slice of the buffer is alive.
+    pub(crate) live_get_bytes: Mutex<Option<Arc<AtomicU64>>>,
+}
+
+/// A GET body's buffer that counts its bytes in `live` until dropped.
+struct TrackedBuffer {
+    bytes: Vec<u8>,
+    live: Arc<AtomicU64>,
+}
+
+impl TrackedBuffer {
+    fn new_bytes(bytes: &[u8], live: Arc<AtomicU64>) -> Bytes {
+        live.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Bytes::from_owner(Self {
+            bytes: bytes.to_vec(),
+            live,
+        })
+    }
+}
+
+impl AsRef<[u8]> for TrackedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for TrackedBuffer {
+    fn drop(&mut self) {
+        self.live
+            .fetch_sub(self.bytes.len() as u64, Ordering::SeqCst);
+    }
 }
 
 impl TestStore {
@@ -448,6 +534,15 @@ impl ObjectStore for TestStore {
                 self.stall_point(location).await?;
             }
         } else {
+            if options.version.is_some() {
+                self.version_gets.fetch_add(1, Ordering::SeqCst);
+                if self.deny_version_gets.load(Ordering::SeqCst) {
+                    return Err(object_store::Error::PermissionDenied {
+                        path: location.to_string(),
+                        source: "AccessDenied: s3:GetObjectVersion".into(),
+                    });
+                }
+            }
             let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
             let swap = {
                 let mut swap = self.swap_before_get.lock();
@@ -465,6 +560,24 @@ impl ObjectStore for TestStore {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+        }
+        let tracked = self.live_get_bytes.lock().clone();
+        if let Some(live) = tracked.filter(|_| !options.head) {
+            let result = self.inner.get_opts(location, options).await?;
+            let (meta, range, attributes) = (
+                result.meta.clone(),
+                result.range.clone(),
+                result.attributes.clone(),
+            );
+            let body = TrackedBuffer::new_bytes(&result.bytes().await?, live);
+            return Ok(GetResult {
+                payload: object_store::GetResultPayload::Stream(
+                    futures::stream::once(async move { Ok(body) }).boxed(),
+                ),
+                meta,
+                range,
+                attributes,
+            });
         }
         if !self.versioned.load(Ordering::SeqCst) {
             return self.inner.get_opts(location, options).await;
