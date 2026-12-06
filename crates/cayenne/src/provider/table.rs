@@ -4175,7 +4175,8 @@ pub struct CayenneTableProvider {
     maintenance_runtime: Option<tokio::runtime::Handle>,
     /// Set to `true` by [`Self::quiesce`] once it has closed maintenance, so a
     /// maintenance wait that `quiesce` would otherwise wait for ends: the
-    /// write-driven task's wait for `write_lock`
+    /// write-driven task's merge-selection read
+    /// ([`Self::protected_merge_would_select`]) and its wait for `write_lock`
     /// ([`Self::write_lock_unless_maintenance_closes`]), a bake's wait for the
     /// bake slot, a position-delete merge's wait for the visibility lock, and the
     /// deletion-vector count's catalog read. `maintenance_closed` stays the flag
@@ -28136,9 +28137,10 @@ impl CayenneTableProvider {
     /// compaction trigger a periodic tick runs. Such a trigger returns promptly:
     /// its waits outside `compaction_lock` (for the bake slot, for a
     /// position-delete merge's visibility lock, and for the deletion-vector
-    /// count's catalog read) end once maintenance closes, as does the write-driven
-    /// task's wait for `write_lock`, and its wait for a whole-table reclaim
-    /// permit within [`RECLAIM_PERMIT_CEILING_RECHECK`]. A step holding
+    /// count's catalog read) end once maintenance closes, and its wait for a
+    /// whole-table reclaim permit ends within [`RECLAIM_PERMIT_CEILING_RECHECK`].
+    /// The write-driven task's merge-selection read and its wait for
+    /// `write_lock` also end once maintenance closes. A step holding
     /// `compaction_lock`, which the drain's barrier already waits for, runs to
     /// its end, a position-delete rewrite's waits for writers and publishes
     /// included.
@@ -28148,9 +28150,9 @@ impl CayenneTableProvider {
     /// `compaction_lock`.
     pub async fn quiesce(&self) {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
-        // Wakes the write-driven compaction task where it waits for `write_lock`
-        // behind a writer to run a protected-snapshot merge, so the drain below
-        // does not wait for that writer there.
+        // Wakes every maintenance wait that subscribes to `maintenance_close`
+        // (listed on the field), so neither the drain nor the trigger wait below
+        // waits out a writer, a publish, the bake slot or a catalog read.
         self.maintenance_close.send_replace(true);
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
