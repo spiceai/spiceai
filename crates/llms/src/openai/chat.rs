@@ -17,7 +17,7 @@ limitations under the License.
 
 use crate::chat::nsql::structured_output::StructuredOutputSqlGeneration;
 use crate::chat::nsql::{SqlGeneration, json::JsonSchemaSqlGeneration};
-use crate::chat::{Chat, TokenLimits, drop_earlier_reasoning};
+use crate::chat::{Chat, TokenLimits};
 use async_openai::config::Config;
 use async_openai::error::OpenAIError;
 use async_openai::types::chat::{
@@ -59,7 +59,6 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
         let outer_model = req.model.clone();
         let mut inner_req = req.clone();
         inner_req.model.clone_from(&self.model);
-        drop_earlier_reasoning(&mut inner_req.messages);
 
         let permit = self
             .rate_controller
@@ -127,7 +126,6 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
         let outer_model = req.model.clone();
         let mut inner_req = req.clone();
         inner_req.model.clone_from(&self.model);
-        drop_earlier_reasoning(&mut inner_req.messages);
 
         let permit = self
             .rate_controller
