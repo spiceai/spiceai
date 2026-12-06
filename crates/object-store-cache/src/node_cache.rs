@@ -3062,6 +3062,7 @@ async fn run_budget(core: Weak<Core>) {
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            biased;
             () = closed.cancelled() => return,
             _ = ticks.tick() => {}
         }
