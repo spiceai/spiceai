@@ -48,7 +48,7 @@ pub(crate) fn install(
         std::path::Path::new(&data_accelerator_api::spice_data_base_path()),
         &std::env::current_dir().unwrap_or_default(),
         runtime_resources::get_total_memory(),
-        in_container(),
+        container_signal(),
     ));
 }
 
@@ -69,28 +69,61 @@ fn disk_cache_default_budget_bytes(total_memory: u64) -> u64 {
     memory_share_bytes(total_memory, 8, 2 * 1024, 16 * 1024)
 }
 
-/// True when this process runs in a container (Kubernetes, Docker, Podman, or
-/// any cgroup with a memory limit), where the volume it sees can be larger
-/// than its storage limit.
-fn in_container() -> bool {
-    in_container_from(
+/// What says this process runs in a container, where the volume it sees can
+/// be larger than its storage limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerSignal {
+    /// Nothing: a process on a host.
+    Absent,
+    /// Only a cgroup memory limit, which a container runtime sets but so do
+    /// systemd `MemoryMax=` and a capped slice on a host.
+    MemoryLimit,
+    /// A container runtime's own mark: the Kubernetes service env var or a
+    /// file the runtime leaves.
+    Runtime,
+}
+
+impl ContainerSignal {
+    /// True for any signal: sizes are then taken from memory, not the volume.
+    fn in_container(self) -> bool {
+        self != Self::Absent
+    }
+}
+
+/// What says this process runs in a container (Kubernetes, Docker, Podman, or
+/// any cgroup with a memory limit).
+fn container_signal() -> ContainerSignal {
+    container_signal_from(
         std::env::var_os("KUBERNETES_SERVICE_HOST").is_some(),
         std::path::Path::exists,
         telemetry::hardware::cgroup_memory_limit().is_some(),
     )
 }
 
-/// [`in_container`] from its signals: the Kubernetes service env var, a file
+/// [`container_signal`] from its signals: the Kubernetes service env var, a file
 /// the container runtime leaves (`exists`), or a cgroup memory limit.
-fn in_container_from(
+fn container_signal_from(
     kubernetes_env: bool,
     exists: impl Fn(&std::path::Path) -> bool,
     cgroup_memory_limit: bool,
-) -> bool {
-    kubernetes_env
+) -> ContainerSignal {
+    if kubernetes_env
         || exists(std::path::Path::new("/.dockerenv"))
         || exists(std::path::Path::new("/run/.containerenv"))
-        || cgroup_memory_limit
+    {
+        ContainerSignal::Runtime
+    } else if cgroup_memory_limit {
+        ContainerSignal::MemoryLimit
+    } else {
+        ContainerSignal::Absent
+    }
+}
+
+/// A filesystem a container runtime builds a container's root from (as
+/// `/proc/self/mountinfo` names it): `overlay`, `aufs`, or `fuse-overlayfs`,
+/// which FUSE reports as `fuse.fuse-overlayfs`.
+fn is_container_image_fstype(fstype: &str) -> bool {
+    matches!(fstype, "overlay" | "aufs" | "fuse.fuse-overlayfs")
 }
 
 /// How the disk cache's budget is chosen.
@@ -189,20 +222,24 @@ fn disk_cache_budget_bytes(
 /// container's root filesystem and a Kubernetes `emptyDir` report the node's
 /// disk, not the container's storage limit, so the default stays off there
 /// and a path without a size gets the memory share rather than most of the
-/// node's disk. A mount that is unknown (not Linux) or of its own keeps the
-/// budget.
+/// node's disk. The mount at `/` is the container's root only when it is an
+/// image filesystem or a container runtime left its mark: under a memory
+/// limit alone it is a host's or VM's own disk. A mount that is unknown (not
+/// Linux) or of its own keeps the budget.
 fn budget_for_mount(
     budget: DiskCacheBudget,
-    in_container: bool,
+    container: ContainerSignal,
     mount: Option<&DiskCacheMount>,
     total_memory: u64,
 ) -> Result<DiskCacheBudget, String> {
     let volume = match mount {
-        _ if !in_container => return Ok(budget),
-        None | Some(DiskCacheMount::Mounted) => return Ok(budget),
-        Some(DiskCacheMount::ContainerRoot { fstype }) => {
+        _ if !container.in_container() => return Ok(budget),
+        Some(DiskCacheMount::Root { fstype })
+            if container == ContainerSignal::Runtime || is_container_image_fstype(fstype) =>
+        {
             format!("on the container's root filesystem ({fstype})")
         }
+        None | Some(DiskCacheMount::Mounted | DiskCacheMount::Root { .. }) => return Ok(budget),
         Some(DiskCacheMount::EmptyDir) => "on a Kubernetes emptyDir volume".to_string(),
     };
     match budget {
@@ -233,7 +270,7 @@ enum DiskCacheDecision {
         dir: std::path::PathBuf,
         dir_configured: bool,
         budget: DiskCacheBudget,
-        in_container: bool,
+        container: ContainerSignal,
         total_memory: u64,
     },
 }
@@ -275,7 +312,7 @@ fn disk_cache_decision(
     data_dir: &std::path::Path,
     working_dir: &std::path::Path,
     total_memory: u64,
-    in_container: bool,
+    container: ContainerSignal,
 ) -> DiskCacheDecision {
     const MIB: u64 = 1 << 20;
     let configured_dir = match params.get(CAYENNE_DISK_CACHE_PATH_PARAM) {
@@ -353,7 +390,7 @@ fn disk_cache_decision(
     let budget = match configured_mb {
         Some(mb) => DiskCacheBudget::Configured(mb.saturating_mul(MIB)),
         None if dir_configured => DiskCacheBudget::MostOfVolume,
-        None if in_container => {
+        None if container.in_container() => {
             DiskCacheBudget::EighthOfMemory(disk_cache_default_budget_bytes(total_memory))
         }
         None => DiskCacheBudget::HalfOfVolume,
@@ -364,7 +401,7 @@ fn disk_cache_decision(
         dir,
         dir_configured,
         budget,
-        in_container,
+        container,
         total_memory,
     }
 }
@@ -626,7 +663,7 @@ fn install_disk_cache(decision: DiskCacheDecision) {
             dir,
             dir_configured,
             budget,
-            in_container,
+            container,
             total_memory,
         } => {
             if !cayenne::disk_cache::register_opener(move || {
@@ -635,7 +672,7 @@ fn install_disk_cache(decision: DiskCacheDecision) {
                     dir,
                     dir_configured,
                     budget,
-                    in_container,
+                    container,
                     total_memory,
                 )
             }) {
@@ -655,9 +692,10 @@ async fn open_disk_cache(
     dir: std::path::PathBuf,
     dir_configured: bool,
     budget: DiskCacheBudget,
-    in_container: bool,
+    container: ContainerSignal,
     total_memory: u64,
 ) {
+    let in_container = container.in_container();
     if cayenne::disk_cache::process_disk_cache().is_some() {
         // A second runtime in one process keeps the first one's open cache.
         tracing::debug!(target: "runtime::builder", "The Cayenne disk cache is already installed; keeping it");
@@ -701,7 +739,7 @@ async fn open_disk_cache(
         }
         return;
     }
-    let budget = match budget_for_mount(budget, in_container, mount.as_ref(), total_memory) {
+    let budget = match budget_for_mount(budget, container, mount.as_ref(), total_memory) {
         Ok(budget) => budget,
         Err(volume) => {
             tracing::info!(target: "runtime::builder",
@@ -770,12 +808,13 @@ async fn open_disk_cache(
 mod test {
     use super::{
         CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
-        ClusterRole, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, DiskCacheMount,
-        budget_for_mount, create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
-        disk_cache_default_budget_bytes, disk_cache_locked_message, disk_cache_node_disk_message,
-        disk_cache_non_s3_message, disk_cache_open_failed_message, disk_cache_opened_message,
+        ClusterRole, ContainerSignal, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision,
+        DiskCacheMount, budget_for_mount, container_signal_from, create_disk_cache_dir,
+        disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
+        disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_non_s3_message,
+        disk_cache_open_failed_message, disk_cache_opened_message,
         disk_cache_unusable_path_message, disk_cache_volume_refused_message,
-        disk_cache_volume_verdict, format_bytes, in_container_from,
+        disk_cache_volume_verdict, format_bytes,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
@@ -787,6 +826,9 @@ mod test {
     /// The total memory the decisions below are made on: its default
     /// budget is 8 GiB.
     const MEMORY: u64 = 64 * GIB;
+    const HOST: ContainerSignal = ContainerSignal::Absent;
+    const RUNTIME: ContainerSignal = ContainerSignal::Runtime;
+    const MEMORY_LIMIT: ContainerSignal = ContainerSignal::MemoryLimit;
 
     fn params(entries: &[(&str, &str)]) -> HashMap<String, String> {
         entries
@@ -807,14 +849,14 @@ mod test {
         state: Option<&RuntimeState>,
         role: Option<&ClusterRole>,
     ) -> DiskCacheDecision {
-        decide_in(entries, state, role, false)
+        decide_in(entries, state, role, HOST)
     }
 
     fn decide_in(
         entries: &[(&str, &str)],
         state: Option<&RuntimeState>,
         role: Option<&ClusterRole>,
-        in_container: bool,
+        container: ContainerSignal,
     ) -> DiskCacheDecision {
         disk_cache_decision(
             &params(entries),
@@ -823,26 +865,26 @@ mod test {
             Path::new("/d"),
             Path::new("/work"),
             MEMORY,
-            in_container,
+            container,
         )
     }
 
     fn open(dir: &str, dir_configured: bool, budget: DiskCacheBudget) -> DiskCacheDecision {
-        open_in(dir, dir_configured, budget, false)
+        open_in(dir, dir_configured, budget, HOST)
     }
 
     fn open_in(
         dir: &str,
         dir_configured: bool,
         budget: DiskCacheBudget,
-        in_container: bool,
+        container: ContainerSignal,
     ) -> DiskCacheDecision {
         DiskCacheDecision::Open {
             location: "s3://bucket/state/".to_string(),
             dir: PathBuf::from(dir),
             dir_configured,
             budget,
-            in_container,
+            container,
             total_memory: MEMORY,
         }
     }
@@ -852,24 +894,19 @@ mod test {
     /// `mount` (`None`: no mountinfo, as on macOS).
     fn decide_on(
         entries: &[(&str, &str)],
-        in_container: bool,
+        container: ContainerSignal,
         mount: Option<&DiskCacheMount>,
     ) -> Result<DiskCacheBudget, String> {
-        match decide_in(
-            entries,
-            Some(&state("s3://bucket/state/")),
-            None,
-            in_container,
-        ) {
+        match decide_in(entries, Some(&state("s3://bucket/state/")), None, container) {
             DiskCacheDecision::Open { budget, .. } => {
-                budget_for_mount(budget, in_container, mount, MEMORY)
+                budget_for_mount(budget, container, mount, MEMORY)
             }
             other => panic!("expected the cache to open, got {other:?}"),
         }
     }
 
     fn overlay_root() -> DiskCacheMount {
-        DiskCacheMount::ContainerRoot {
+        DiskCacheMount::Root {
             fstype: "overlay".to_string(),
         }
     }
@@ -917,7 +954,7 @@ mod test {
                 Path::new("/srv/.spice/data"),
                 Path::new("/work"),
                 MEMORY,
-                false,
+                HOST,
             ),
             open(
                 "/srv/.spice/data/cache/objects",
@@ -951,47 +988,47 @@ mod test {
         for (entries, container, expected) in [
             (
                 &[vnext][..],
-                false,
+                HOST,
                 open("/d/cache/objects", false, DiskCacheBudget::HalfOfVolume),
             ),
             (
                 &[vnext][..],
-                true,
+                RUNTIME,
                 open_in(
                     "/d/cache/objects",
                     false,
                     DiskCacheBudget::EighthOfMemory(8 * GIB),
-                    true,
+                    RUNTIME,
                 ),
             ),
             (
                 &[vnext, path][..],
-                false,
+                HOST,
                 open("/mnt/nvme/spice-cache", true, DiskCacheBudget::MostOfVolume),
             ),
             (
                 &[vnext, path][..],
-                true,
+                RUNTIME,
                 open_in(
                     "/mnt/nvme/spice-cache",
                     true,
                     DiskCacheBudget::MostOfVolume,
-                    true,
+                    RUNTIME,
                 ),
             ),
             (
                 &[vnext, mb, path][..],
-                true,
+                RUNTIME,
                 open_in(
                     "/mnt/nvme/spice-cache",
                     true,
                     DiskCacheBudget::Configured(512 * MIB),
-                    true,
+                    RUNTIME,
                 ),
             ),
             (
                 &[vnext, mb][..],
-                false,
+                HOST,
                 open(
                     "/d/cache/objects",
                     false,
@@ -1002,7 +1039,7 @@ mod test {
             assert_eq!(
                 decide_in(entries, Some(&s3), None, container),
                 expected,
-                "{entries:?} in a container: {container}"
+                "{entries:?} {container:?}"
             );
         }
     }
@@ -1059,17 +1096,17 @@ mod test {
     fn outside_a_container_the_mount_changes_nothing() {
         let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
         let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/mnt/nvme/spice-cache");
-        let root = DiskCacheMount::ContainerRoot {
+        let root = DiskCacheMount::Root {
             fstype: "ext4".to_string(),
         };
         for mount in [None, Some(&root), Some(&DiskCacheMount::Mounted)] {
             assert_eq!(
-                decide_on(&[vnext], false, mount),
+                decide_on(&[vnext], HOST, mount),
                 Ok(DiskCacheBudget::HalfOfVolume),
                 "{mount:?}"
             );
             assert_eq!(
-                decide_on(&[vnext, path], false, mount),
+                decide_on(&[vnext, path], HOST, mount),
                 Ok(DiskCacheBudget::MostOfVolume),
                 "{mount:?}"
             );
@@ -1084,11 +1121,11 @@ mod test {
         let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
         let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/cache/spice");
         assert_eq!(
-            decide_on(&[vnext], true, Some(&DiskCacheMount::Mounted)),
+            decide_on(&[vnext], RUNTIME, Some(&DiskCacheMount::Mounted)),
             Ok(DiskCacheBudget::EighthOfMemory(8 * GIB))
         );
         assert_eq!(
-            decide_on(&[vnext, path], true, Some(&DiskCacheMount::Mounted)),
+            decide_on(&[vnext, path], RUNTIME, Some(&DiskCacheMount::Mounted)),
             Ok(DiskCacheBudget::MostOfVolume)
         );
     }
@@ -1099,13 +1136,70 @@ mod test {
     fn in_a_container_the_default_is_off_on_the_node_disk() {
         let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
         assert_eq!(
-            decide_on(&[vnext], true, Some(&overlay_root())),
+            decide_on(&[vnext], RUNTIME, Some(&overlay_root())),
             Err("on the container's root filesystem (overlay)".to_string())
         );
         assert_eq!(
-            decide_on(&[vnext], true, Some(&DiskCacheMount::EmptyDir)),
+            decide_on(&[vnext], RUNTIME, Some(&DiskCacheMount::EmptyDir)),
             Err("on a Kubernetes emptyDir volume".to_string())
         );
+    }
+
+    /// The mount at `/` is the container's root only for an image
+    /// filesystem or with a container runtime's mark. A host service under a
+    /// cgroup memory limit alone (systemd `MemoryMax=`, a capped slice) with
+    /// its data on an ext4 or xfs root keeps the default cache.
+    #[test]
+    fn the_root_is_the_containers_for_an_image_filesystem_or_a_runtime_mark() {
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/srv/spice-cache");
+        let eighth = Ok(DiskCacheBudget::EighthOfMemory(8 * GIB));
+        let off = |fstype: &str| Err(format!("on the container's root filesystem ({fstype})"));
+        for (container, fstype, default, path_only) in [
+            (
+                MEMORY_LIMIT,
+                "ext4",
+                eighth.clone(),
+                Ok(DiskCacheBudget::MostOfVolume),
+            ),
+            (
+                MEMORY_LIMIT,
+                "xfs",
+                eighth.clone(),
+                Ok(DiskCacheBudget::MostOfVolume),
+            ),
+            (MEMORY_LIMIT, "overlay", off("overlay"), eighth.clone()),
+            (MEMORY_LIMIT, "aufs", off("aufs"), eighth.clone()),
+            (
+                MEMORY_LIMIT,
+                "fuse.fuse-overlayfs",
+                off("fuse.fuse-overlayfs"),
+                eighth.clone(),
+            ),
+            // Docker on a btrfs, zfs or devicemapper storage driver.
+            (RUNTIME, "ext4", off("ext4"), eighth.clone()),
+            (RUNTIME, "overlay", off("overlay"), eighth),
+            (
+                HOST,
+                "overlay",
+                Ok(DiskCacheBudget::HalfOfVolume),
+                Ok(DiskCacheBudget::MostOfVolume),
+            ),
+        ] {
+            let root = DiskCacheMount::Root {
+                fstype: fstype.to_string(),
+            };
+            assert_eq!(
+                decide_on(&[vnext], container, Some(&root)),
+                default,
+                "{container:?} {fstype}"
+            );
+            assert_eq!(
+                decide_on(&[vnext, path], container, Some(&root)),
+                path_only,
+                "{container:?} {fstype} with the path set"
+            );
+        }
     }
 
     /// In a container, a path on the container's root filesystem or an
@@ -1117,7 +1211,7 @@ mod test {
         let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/scratch/spice-cache");
         for mount in [overlay_root(), DiskCacheMount::EmptyDir] {
             assert_eq!(
-                decide_on(&[vnext, path], true, Some(&mount)),
+                decide_on(&[vnext, path], RUNTIME, Some(&mount)),
                 Ok(DiskCacheBudget::EighthOfMemory(8 * GIB)),
                 "{mount:?}"
             );
@@ -1138,18 +1232,18 @@ mod test {
             Some(&DiskCacheMount::EmptyDir),
             Some(&DiskCacheMount::Mounted),
         ] {
-            for container in [false, true] {
+            for container in [HOST, MEMORY_LIMIT, RUNTIME] {
                 for entries in [&[vnext, mb][..], &[vnext, mb, path][..]] {
                     assert_eq!(
                         decide_on(entries, container, mount),
                         Ok(DiskCacheBudget::Configured(512 * MIB)),
-                        "{entries:?} {mount:?} in a container: {container}"
+                        "{entries:?} {mount:?} {container:?}"
                     );
                 }
             }
         }
         assert_eq!(
-            decide_on(&[vnext], true, None),
+            decide_on(&[vnext], RUNTIME, None),
             Ok(DiskCacheBudget::EighthOfMemory(8 * GIB))
         );
     }
@@ -1166,24 +1260,26 @@ mod test {
         );
     }
 
-    /// Any one signal means a container; none means the host.
+    /// A container runtime's mark wins over a memory limit, which alone is
+    /// its own signal; none means the host.
     #[test]
     fn container_detection_uses_each_signal() {
         let none = |_: &Path| false;
-        assert!(!in_container_from(false, none, false));
-        assert!(in_container_from(true, none, false));
-        assert!(in_container_from(false, none, true));
+        assert_eq!(container_signal_from(false, none, false), HOST);
+        assert_eq!(container_signal_from(true, none, false), RUNTIME);
+        assert_eq!(container_signal_from(true, none, true), RUNTIME);
+        assert_eq!(container_signal_from(false, none, true), MEMORY_LIMIT);
         for file in ["/.dockerenv", "/run/.containerenv"] {
-            assert!(
-                in_container_from(false, |p: &Path| p == Path::new(file), false),
+            assert_eq!(
+                container_signal_from(false, |p: &Path| p == Path::new(file), true),
+                RUNTIME,
                 "{file}"
             );
         }
-        assert!(!in_container_from(
-            false,
-            |p: &Path| p == Path::new("/etc/hosts"),
-            false
-        ));
+        assert_eq!(
+            container_signal_from(false, |p: &Path| p == Path::new("/etc/hosts"), false),
+            HOST
+        );
     }
 
     /// `0` turns the cache off, and with the param unset the cache is off

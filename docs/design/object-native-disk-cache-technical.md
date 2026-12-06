@@ -710,8 +710,9 @@ object-native catalog is created under `cayenne_vnext: enabled` and an
 `s3://` state location. This includes a dataset added after startup by DDL or
 a Spicepod reload. In a container, the default is on only when the cache
 directory is on a mount of its own (a persistent volume, host path or Docker
-volume): on the container's root filesystem (the mount at `/`, usually
-`overlay`) or a Kubernetes `emptyDir` (a mount whose mountinfo root contains
+volume): on the container's root filesystem (the mount at `/` when it is
+`overlay`, `aufs` or `fuse-overlayfs`, or any filesystem when a container
+runtime's mark is present) or a Kubernetes `emptyDir` (a mount whose mountinfo root contains
 `/volumes/kubernetes.io~empty-dir/`), it stays off with one INFO line, since
 both are the node's disk. `cayenne_disk_cache_path` without a size there gets
 the eighth of memory below, not most of the volume, and `cayenne_disk_cache_mb`
@@ -806,7 +807,9 @@ the volume, or in a container (`KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 2–16 GiB, because a container sees the node's disk, not its own disk limit.
 In a container, a cache directory on the root filesystem or an `emptyDir`
 leaves the default off, and gets the eighth of memory when only
-`cayenne_disk_cache_path` is set.
+`cayenne_disk_cache_path` is set. Under a memory limit alone (systemd
+`MemoryMax=` on a host), the mount at `/` is the container's root only when it
+is an image filesystem, so an ext4 or xfs root keeps the default.
 A volume whose size cannot be read gets the eighth of memory. The runtime makes and registers
 the decision at startup; the first object-native catalog runs it
 (`disk_cache_decision` and `install_disk_cache` in

@@ -186,10 +186,10 @@ pub enum DiskCacheVolumeError {
 /// default size in a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiskCacheMount {
-    /// The container's root filesystem (the mount at `/`, usually
+    /// The mount at `/`: in a container, its root filesystem (usually
     /// `overlay`), whose free space is the node's disk, not the container's
-    /// storage limit.
-    ContainerRoot { fstype: String },
+    /// storage limit; on a host or VM, its root disk.
+    Root { fstype: String },
     /// A Kubernetes `emptyDir` volume: a folder on the node's disk, whose
     /// free space is the node's, not the pod's ephemeral-storage limit.
     EmptyDir,
@@ -216,7 +216,7 @@ const EMPTY_DIR_ROOT_MARKER: &str = "/volumes/kubernetes.io~empty-dir/";
 #[cfg(any(target_os = "linux", test))]
 fn disk_cache_volume_of_mount(mount: &MountInfo) -> DiskCacheVolume {
     let placement = if mount.mount_point == Path::new("/") {
-        DiskCacheMount::ContainerRoot {
+        DiskCacheMount::Root {
             fstype: mount.fstype.clone(),
         }
     } else if mount.root.contains(EMPTY_DIR_ROOT_MARKER) {
@@ -779,7 +779,7 @@ mod tests {
     #[test]
     fn classifies_mounts_in_a_docker_container() {
         let mountinfo = include_str!("../tests/fixtures/mountinfo/docker-named-volume.txt");
-        let overlay = mounted_at(DiskCacheMount::ContainerRoot {
+        let overlay = mounted_at(DiskCacheMount::Root {
             fstype: "overlay".to_string(),
         });
         for path in ["/", "/srv/.spice/data/cache/objects", "/app"] {
@@ -802,7 +802,7 @@ mod tests {
         let mountinfo = include_str!("../tests/fixtures/mountinfo/kubernetes-pod.txt");
         assert_eq!(
             volume_in(mountinfo, "/app/.spice/data/cache/objects"),
-            mounted_at(DiskCacheMount::ContainerRoot {
+            mounted_at(DiskCacheMount::Root {
                 fstype: "overlay".to_string()
             })
         );
