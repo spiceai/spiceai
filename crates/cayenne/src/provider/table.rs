@@ -5281,20 +5281,27 @@ impl Drop for CompactionLockWait<'_> {
 /// snapshots' thresholds and the pending-delete floor it reads together under
 /// the compaction lock, even when its prefix then stops at a run it cannot size
 /// or at the pass budget: a size-tier merge can fold the runs that filled the
-/// budget. A note asks only for a pass that is due, which a write or tick would
-/// run anyway, so a note no bake can act on costs no pass that would not run.
-/// A compaction trigger retires the bake note it
-/// found as it began once its bake has read them, since that bake noted again
-/// whatever a delete still holds back, or when the table keeps no key deletion
-/// index. When the deletion index is below the bake's trigger, it retires the
-/// note only if no delete is in the mem tier and the index, read again after
-/// the tier, is still below it ([`CayenneTableProvider::retire_bake_note_if_answered`]).
-/// A bake that does not get its turn leaves the note. One the compaction lock turned away is asked for again by the
-/// release that leaves the lock free. One that the process-wide bake slot turned
-/// away, or that the apply's back-pressure deferred, is tried again by the next
-/// clear of the mem tier with a pass due, write, release of the lock with a pass
-/// turned away, or periodic tick: the slot skips rather than park a pass while
-/// another table bakes, and asks for nothing when it frees.
+/// budget. A note asks for a pass only at a clear of the mem tier, or once the
+/// lock or a merge's claim that turned a pass away is gone, and only while a
+/// pass is due; asks made while a pass runs fold into it. The periodic compactor
+/// runs the trigger, and so the bake, every tick whether or not a pass is due.
+/// With it disabled, a bake the pass budget stops is tried again at each such
+/// clear or release while a delete stays pending and a pass stays due, and fits
+/// only once a merge folds the runs that filled the budget.
+///
+/// A compaction trigger retires the bake note it found as it began once its
+/// bake has read them, since that bake noted again whatever a delete still holds
+/// back, or when the table keeps no key deletion index. When the deletion index
+/// is below the bake's trigger, it retires the note only if no delete is in the
+/// mem tier and the index, read again after the tier, is still below it
+/// ([`CayenneTableProvider::retire_bake_note_if_answered`]). A bake that does
+/// not get its turn leaves the note. One the compaction lock turned away is
+/// asked for again by the release that leaves the lock free. One that the
+/// process-wide bake slot turned away, or that the apply's back-pressure
+/// deferred, is tried again by the next clear of the mem tier with a pass due,
+/// write, release of the lock with a pass turned away, or periodic tick: the
+/// slot skips rather than park a pass while another table bakes, and asks for
+/// nothing when it frees.
 #[derive(Debug, Default)]
 pub(crate) struct HeldBackNote(AtomicU64);
 
@@ -35578,8 +35585,8 @@ impl CayenneTableProvider {
         // cannot size, or at the pass budget, before that snapshot still leaves it
         // for the clear that lifts the delete to ask for. A budget stop is not
         // final: a size-tier merge can fold the runs that filled the budget, and
-        // its output sorts after the rest. The clear asks only for a pass that is
-        // due, which a write or tick would run anyway.
+        // its output sorts after the rest. The clear asks only while a pass is due
+        // ([`HeldBackNote`]).
         let held_back = pending_floor.is_some()
             && candidate_ids
                 .iter()
@@ -78044,6 +78051,94 @@ mod tests {
             ),
             (true, true, true, false, Some(0), true),
             "the retire sees a delete in the tier before it reads the index, and keeps the note"
+        );
+    }
+
+    /// The retire reads the deletion index only after it finds no delete in the
+    /// mem tier: a delete that arrives after that read and whose checkpoint
+    /// crosses the bake's trigger before the index read is seen in the index, and
+    /// the note stays. An index read taken before the tier read, wherever the
+    /// seam sits after it, misses that checkpoint and retires the note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_checkpointed_after_the_retire_finds_the_tier_empty_keeps_the_bake_note() {
+        const NAME: &str = "delete_checkpointed_after_the_retire_finds_the_tier_empty";
+        const TRIGGER: usize = 5;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // The fixture's pending delete made durable, so the retire finds the tier
+        // empty.
+        let emptied = provider.checkpoint_mem_tier().await.ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let tier_empty = !provider.mem_tier_holds_a_delete();
+        let before = provider.pk_deletion_snapshot().delete_len();
+        let sequence = provider
+            .protected_snapshots
+            .load_full()
+            .values()
+            .copied()
+            .chain(provider.pk_deletion_snapshot().max_sequence_number())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        provider.bake_held_back_by_pending_delete.note();
+        let observed = provider.bake_held_back_by_pending_delete.observe();
+        // A pass the clear asks for coalesces into one marked running, so only
+        // the retire reads the note.
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_RUNNING, Ordering::Release);
+        // Between the retire's two reads: a delete of two keys arrives and its
+        // checkpoint makes it durable.
+        let checkpointed = Arc::new(parking_lot::Mutex::new(None));
+        let table = provider.clone_for_write();
+        let result = Arc::clone(&checkpointed);
+        let runtime = tokio::runtime::Handle::current();
+        *provider.compaction_lock.bake_retire_hook.lock() = Some(Box::new(move || {
+            let mut seg =
+                crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-3_i64, -4]);
+            seg.stamp(sequence);
+            let cur = table.mem_tier.shard(0).load();
+            let next = cur.append_segment(Arc::new(vec![]), sequence, seg, 0, 0, 0);
+            table.mem_tier.shard(0).store(Arc::new(next));
+            let outcome = tokio::task::block_in_place(|| {
+                runtime.block_on(async { table.checkpoint_mem_tier().await.ok() })
+            });
+            *result.lock() = Some(outcome);
+        }));
+        provider.retire_bake_note_if_answered(
+            observed,
+            false,
+            true,
+            false,
+            provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let kept = provider.bake_held_back_by_pending_delete.is_set();
+        provider.compaction_lock.bake_retire_hook.lock().take();
+        let hook_outcome = checkpointed.lock().take();
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_IDLE, Ordering::Release);
+        assert_eq!(
+            (
+                emptied,
+                settled,
+                tier_empty,
+                before < TRIGGER,
+                kept,
+                hook_outcome,
+                provider.pk_deletion_snapshot().delete_len() >= TRIGGER
+            ),
+            (Some(0), true, true, true, true, Some(Some(0)), true),
+            "a delete checkpointed after the retire finds the tier empty crosses the trigger \
+             before the index read, and the note stays"
         );
     }
 
