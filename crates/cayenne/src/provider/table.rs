@@ -5319,7 +5319,7 @@ impl Drop for CompactionLockWait<'_> {
 /// publishes. A note asks for a pass only at a clear of the mem tier, or once
 /// the lock or a merge's claim that turned a pass away is gone; asks made while
 /// a pass runs fold into it. The merge note asks only while a pass is due, and
-/// the bake note also while a bake is owed
+/// the bake note also while a bake is owed on a table with no periodic compactor
 /// ([`CayenneTableProvider::held_back_pass_owed`]). The periodic compactor runs
 /// the trigger every tick whether or not a pass is due, and the trigger bakes
 /// when a bake is owed, unless the apply's back-pressure defers it or the
@@ -5338,10 +5338,10 @@ impl Drop for CompactionLockWait<'_> {
 /// not get its turn leaves the note. One the compaction lock turned away is
 /// asked for again by the release that leaves the lock free. One that the
 /// process-wide bake slot turned away, or that the apply's back-pressure
-/// deferred, is tried again by the next clear of the mem tier with a pass due,
-/// write, release of the lock with a pass turned away, or periodic tick: the
-/// slot skips rather than park a pass while another table bakes, and asks for
-/// nothing when it frees.
+/// deferred, is tried again at the next periodic tick, or sooner by a write with
+/// a pass due, or by a clear of the mem tier or a release of the lock that
+/// turned a pass away while its pass is owed: the slot skips rather than park a
+/// pass while another table bakes, and asks for nothing when it frees.
 #[derive(Debug, Default)]
 pub(crate) struct HeldBackNote(AtomicU64);
 
@@ -25482,7 +25482,8 @@ impl CayenneTableProvider {
     /// ([`Self::ask_for_held_back_pass_if_owed`]); when they cleared before this
     /// records it, that release may have read the record already, so this asks
     /// itself. A merge that no pending delete held back is tried again by the
-    /// next write, clear or periodic tick.
+    /// next write with a pass due, clear that finds a held-back pass owed, or
+    /// periodic tick.
     fn wait_for_protected_merge_claims(&self) {
         if !self.protected_merge_claims.lock().wait_until_cleared() {
             self.schedule_pass_held_back_by_pending_delete();
@@ -27344,7 +27345,7 @@ impl CayenneTableProvider {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
-                "Skipped a write-driven compaction pass asked for outside any runtime: there is no compaction runtime, and the table's runtime is not a multi-thread runtime",
+                "Skipped a write-driven compaction pass asked for outside any runtime: there is no compaction runtime, and the table holds no multi-thread runtime to run it on",
             );
         }
     }
@@ -38037,8 +38038,9 @@ impl CayenneTableProvider {
     /// read again after the tier, is still below the trigger and the memory
     /// ceiling: a delete's checkpoint publishes its tombstones before it empties
     /// the tier, can make a bake owed by them, and asks for the pass at its clear
-    /// only while the note is set. A bake that did not read the set leaves the
-    /// note for the release, or the clear, that asks for the pass again.
+    /// only while the note is set and no periodic compactor will run it. A bake
+    /// that did not read the set leaves the note for the release, or the clear,
+    /// that asks for the pass again, or for the periodic tick.
     fn retire_bake_note_if_answered(
         &self,
         observed: u64,
@@ -38082,16 +38084,22 @@ impl CayenneTableProvider {
     }
 
     /// Whether a held-back note leaves a compaction pass owed now
-    /// ([`HeldBackNote`]): the merge note while a pass is due, or the bake note
-    /// while a pass is due or a bake is owed ([`Self::bake_owed_now`]). Whether
-    /// a pass is due counts what a merge needs, not the deletion index, so a
-    /// bake can be owed with no pass due: fewer runs than a merge takes, and the
-    /// checkpoint that lifted the delete pushed the index to the bake's trigger.
+    /// ([`HeldBackNote`]): either note while a pass is due, and the bake note
+    /// also while a bake is owed ([`Self::bake_owed_now`]) on a table with no
+    /// periodic compactor. Whether a pass is due counts what a merge needs, not
+    /// the deletion index, so a bake can be owed with no pass due: fewer runs
+    /// than a merge takes, and the checkpoint that lifted the delete pushed the
+    /// index to the bake's trigger. The periodic compactor runs the trigger, and
+    /// so that bake, at its next tick, so a table that has one asks for no pass
+    /// beyond it: asking at every clear while a bake stays owed would run a bake
+    /// attempt per checkpoint on a table whose bake the apply's back-pressure
+    /// defers, or that a pending delete keeps holding back.
     fn held_back_pass_owed(&self) -> bool {
         let merge_noted = self.merge_held_back_by_pending_delete.is_set();
         let bake_noted = self.bake_held_back_by_pending_delete.is_set();
         (merge_noted || bake_noted)
-            && (self.post_write_compaction_due() || (bake_noted && self.bake_owed_now()))
+            && (self.post_write_compaction_due()
+                || (bake_noted && !self.has_background_compactor() && self.bake_owed_now()))
     }
 
     /// Whether a compaction trigger would bake now: the table keeps a key
@@ -78406,6 +78414,102 @@ mod tests {
                 vec![(1, 20), (2, 300), (10, 111)]
             ),
             "a bake asked for while a pass runs runs once that pass ends, and every live row stays"
+        );
+    }
+
+    /// On a table with a periodic compactor, a clear asks for no pass for a bake
+    /// owed with no pass due: the compactor's next tick runs that bake. As in
+    /// `a_held_back_bake_runs_after_its_checkpoint_with_no_pass_due`, the
+    /// checkpoint that makes the held-back deletes durable pushes the deletion
+    /// index to the bake's trigger, but no pass runs after it. The tick's
+    /// trigger, run here directly, then bakes. A held-back note still asks for a
+    /// pass due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_owed_with_no_pass_due_waits_for_the_periodic_compactor() {
+        const NAME: &str = "held_back_bake_waits_for_the_periodic_compactor";
+        const MERGE_TRIGGER: usize = 7;
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                compaction_trigger_protected_snapshots: MERGE_TRIGGER,
+                bake_deletion_index_trigger: BAKE_TRIGGER,
+                // The compactor's first tick is an hour away: the test runs the
+                // tick's trigger itself.
+                compaction_background_interval_ms: 3_600_000,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        let spawned =
+            provider.spawn_background_compaction(Arc::new(tokio::sync::Semaphore::new(1)));
+        let _ = cap_the_fence_at_the_oldest_run(&provider);
+        let _ = bake_outcomes(NAME);
+        let baked = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let (settled, after_bake, noted, due) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+                provider.post_write_compaction_due(),
+            )
+        };
+        let first = bake_outcomes(NAME);
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        // A pass the clear asked for is claimed before the checkpoint returns,
+        // so the settle waits for it to finish.
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+            provider.bake_owed_now(),
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.held_back_pass_owed(),
+        );
+        let ticked =
+            crate::provider::compaction::CompactionRunner::run_compaction_trigger(&*provider).await;
+        let after_tick = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len() < after_bake,
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        // With a held-back note set and a pass due, the note still asks.
+        provider.bake_held_back_by_pending_delete.note();
+        provider.new_files_since_last_compaction.store(
+            provider.context.compaction_picker_config().trigger_files,
+            Ordering::Relaxed,
+        );
+        let owed_with_a_pass_due = provider.held_back_pass_owed();
+        assert_eq!(
+            (
+                (spawned, baked),
+                (settled, after_bake, noted, due),
+                first,
+                (checkpointed, settled_after_checkpoint),
+                after_checkpoint,
+                (ticked, after_tick),
+                pairs,
+                owed_with_a_pass_due
+            ),
+            (
+                (true, Some(false)),
+                (true, snapshots, true, false),
+                vec![CompactionOutcome::DeclinedAboveDeleteFence],
+                (Some(0), true),
+                (Vec::new(), snapshots, true, true, false),
+                (Ok(true), (vec![CompactionOutcome::Committed], true)),
+                vec![(1, 20), (2, 300), (10, 111)],
+                true
+            ),
+            "a clear asks for no pass for a bake owed alone on a table with a periodic \
+             compactor, whose tick bakes, and every live row stays"
         );
     }
 
