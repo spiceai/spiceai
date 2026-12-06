@@ -324,37 +324,54 @@ fn parse_mountinfo_line(line: &str) -> Option<MountInfo> {
 
     Some(MountInfo {
         major_minor: (*major_minor).to_string(),
-        root: unescape_mountinfo_path(root),
-        mount_point: std::path::PathBuf::from(unescape_mountinfo_path(mount_point)),
+        root: String::from_utf8_lossy(&unescape_mountinfo_bytes(root)).into_owned(),
+        mount_point: unescape_mountinfo_path(mount_point),
         fstype: (*fstype).to_string(),
     })
 }
 
+/// A mountinfo field as the bytes the kernel holds: it writes a space, tab,
+/// newline or backslash as a three-digit octal escape (`\040`) and every
+/// other byte, UTF-8 included, as it is.
 #[cfg(any(target_os = "linux", test))]
-fn unescape_mountinfo_path(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let mut output = String::with_capacity(path.len());
+fn unescape_mountinfo_bytes(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
 
     while index < bytes.len() {
-        if bytes[index] == b'\\'
-            && index + 3 < bytes.len()
-            && bytes[index + 1].is_ascii_digit()
-            && bytes[index + 2].is_ascii_digit()
-            && bytes[index + 3].is_ascii_digit()
-        {
-            let value = (bytes[index + 1] - b'0') * 64
-                + (bytes[index + 2] - b'0') * 8
-                + (bytes[index + 3] - b'0');
-            output.push(char::from(value));
+        let escaped = match bytes.get(index..index + 4) {
+            Some(&[b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
+                Some(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'))
+            }
+            _ => None,
+        };
+        if let Some(value) = escaped {
+            output.push(value);
             index += 4;
         } else {
-            output.push(char::from(bytes[index]));
+            output.push(bytes[index]);
             index += 1;
         }
     }
 
     output
+}
+
+/// A mountinfo path field as a path, built from its bytes so a non-ASCII
+/// mount point matches the path it names.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_path(field: &str) -> std::path::PathBuf {
+    let bytes = unescape_mountinfo_bytes(field);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -717,8 +734,30 @@ mod tests {
     fn unescapes_mountinfo_paths() {
         assert_eq!(
             unescape_mountinfo_path("/mnt/local\\040ssd"),
-            "/mnt/local ssd"
+            Path::new("/mnt/local ssd")
         );
+        // Not a three-digit octal escape of a byte: kept as it is.
+        assert_eq!(
+            unescape_mountinfo_path("/mnt/a\\999\\400\\04"),
+            Path::new("/mnt/a\\999\\400\\04")
+        );
+    }
+
+    /// mountinfo escapes a space as `\040` but writes other bytes as they
+    /// are, so a UTF-8 mount point arrives as its raw bytes.
+    #[test]
+    fn finds_a_mount_point_with_utf8_characters_and_an_escaped_space() {
+        let mountinfo = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 259:0 / /mnt/caf\u{e9}\\040\u{30c7}\u{30a3}\u{30b9}\u{30af} rw - ext4 /dev/nvme0n1 rw";
+        let mount = find_longest_matching_mount(
+            Path::new("/mnt/caf\u{e9} \u{30c7}\u{30a3}\u{30b9}\u{30af}/table.db"),
+            mountinfo,
+        )
+        .expect("mount should resolve");
+        assert_eq!(
+            mount.mount_point,
+            Path::new("/mnt/caf\u{e9} \u{30c7}\u{30a3}\u{30b9}\u{30af}")
+        );
+        assert_eq!(mount.major_minor, "259:0");
     }
 
     #[test]
