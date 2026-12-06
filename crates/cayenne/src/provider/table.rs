@@ -21768,7 +21768,7 @@ impl CayenneTableProvider {
                 } else {
                     let mut pure_by_seq: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
                     let mut reinsert_by_seq: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-                    for (&pk, &delete_sequence) in &snapshot.tombstones.int64_pk {
+                    for (&pk, delete_sequence) in snapshot.tombstones.int64_pk.iter() {
                         if corpus_keys.contains_i64(pk) {
                             reinsert_by_seq.entry(delete_sequence).or_default().push(pk);
                             insert_pk_bytes.push(pk.to_be_bytes().to_vec());
@@ -21811,7 +21811,7 @@ impl CayenneTableProvider {
                 } else {
                     let mut pure_by_seq: BTreeMap<i64, Vec<Box<[u8]>>> = BTreeMap::new();
                     let mut reinsert_by_seq: BTreeMap<i64, Vec<Box<[u8]>>> = BTreeMap::new();
-                    for (key, &delete_sequence) in &snapshot.tombstones.row_keys {
+                    for (key, delete_sequence) in snapshot.tombstones.row_keys.iter() {
                         if corpus_keys.contains_row_key(key) {
                             reinsert_by_seq
                                 .entry(delete_sequence)
@@ -39768,17 +39768,9 @@ impl CayenneTableProvider {
             for row_key in row_keys {
                 if self.pk_deletion_strategy.is_int64_pk() {
                     let pk = Self::row_key_to_i64(&row_key, &self.table_metadata.table_name)?;
-                    maps.int64_pk
-                        .entry(pk)
-                        .and_modify(|sequence| {
-                            *sequence = (*sequence).max(delete.sequence_number);
-                        })
-                        .or_insert(delete.sequence_number);
+                    maps.int64_pk.insert_max(pk, delete.sequence_number);
                 } else {
-                    maps.row_keys
-                        .entry(row_key)
-                        .and_modify(|sequence| *sequence = (*sequence).max(delete.sequence_number))
-                        .or_insert(delete.sequence_number);
+                    maps.row_keys.insert_max(row_key, delete.sequence_number);
                 }
             }
         }
@@ -58028,8 +58020,8 @@ mod tests {
         // Tombstones at PKs {100, 200}, delete_sequence = 5 (the RAM-tier map the
         // mem-tier scan path projects into `InlinedDeletionMaps`).
         let mut inlined_deletions = InlinedDeletionMaps::default();
-        inlined_deletions.int64_pk.insert(100, 5);
-        inlined_deletions.int64_pk.insert(200, 5);
+        inlined_deletions.int64_pk.insert_max(100, 5);
+        inlined_deletions.int64_pk.insert_max(200, 5);
 
         // DISJOINT batch: PKs {1,2,3} (max 3 < tombstone min 100). The disjoint
         // gate fires and returns the batch unfiltered, all rows kept — at a

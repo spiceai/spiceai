@@ -386,16 +386,10 @@ impl PendingTombstoneDeltas {
                 break;
             }
             for &pk in &delta.int64_pk {
-                maps.int64_pk
-                    .entry(pk)
-                    .and_modify(|seq| *seq = (*seq).max(delta.delete_sequence))
-                    .or_insert(delta.delete_sequence);
+                maps.int64_pk.insert_max(pk, delta.delete_sequence);
             }
             for key in &delta.row_keys {
-                maps.row_keys
-                    .entry(key.clone())
-                    .and_modify(|seq| *seq = (*seq).max(delta.delete_sequence))
-                    .or_insert(delta.delete_sequence);
+                maps.row_keys.insert_max(key.clone(), delta.delete_sequence);
             }
         }
         (maps, self.seq)
@@ -1262,8 +1256,8 @@ impl PkDeletionSnapshot {
                 let updated = file.extend_max_deletes(
                     tombstones
                         .int64_pk
-                        .iter()
-                        .map(|(&pk, &delete_sequence)| (pk, delete_sequence)),
+                        .entries()
+                        .map(|(&pk, delete_sequence)| (pk, delete_sequence)),
                 );
                 Self::Int64Pk {
                     tombstones: Arc::new(updated),
@@ -1277,8 +1271,8 @@ impl PkDeletionSnapshot {
                 let updated = file.extend_max_deletes(
                     tombstones
                         .row_keys
-                        .iter()
-                        .map(|(key, &delete_sequence)| (key.as_ref(), delete_sequence)),
+                        .entries()
+                        .map(|(key, delete_sequence)| (key.as_ref(), delete_sequence)),
                 );
                 Self::RowConverterBased {
                     tombstones: Arc::new(updated),
