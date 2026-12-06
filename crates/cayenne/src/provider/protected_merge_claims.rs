@@ -77,8 +77,10 @@ impl ProtectedMergeClaims {
         }
     }
 
-    /// Records that a merge plan that saw claims declined and waits for them to
-    /// clear. `false`, recording nothing, when none remain.
+    /// Records that a merge waits for the claims and reservations to clear: one
+    /// whose plan saw them, whether it declined or, once it has claimed its
+    /// inputs, merges what they left it, or one whose admission found one in its
+    /// way. `false`, recording nothing, when none remain.
     pub(crate) fn wait_until_cleared(&mut self) -> bool {
         let held = !self.claims.is_empty();
         self.waiter |= held;

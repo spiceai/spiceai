@@ -321,6 +321,26 @@ where
     spawn_on(handle.as_ref(), future)
 }
 
+/// [`spawn_compaction`] for a pass that may be asked for outside any runtime, as
+/// from a destructor: with no dedicated compaction runtime and no current
+/// runtime it spawns on `fallback`, and with none of them it drops `future`
+/// unrun and returns `None` rather than panicking.
+pub(crate) fn try_spawn_compaction<F>(
+    fallback: Option<&Handle>,
+    future: F,
+) -> Option<JoinHandle<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handle = COMPACTION_RUNTIME
+        .read()
+        .clone()
+        .or_else(|| Handle::try_current().ok())
+        .or_else(|| fallback.cloned())?;
+    Some(handle.spawn(future))
+}
+
 /// Wait for active Vortex-producing Cayenne maintenance passes to finish.
 ///
 /// Runtime shutdown uses this before the dedicated compaction Tokio runtime is

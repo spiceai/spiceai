@@ -4132,6 +4132,11 @@ pub struct CayenneTableProvider {
     /// pass runs is re-evaluated once it ends
     /// (see [`coalesced_task_state_after_signal`]).
     post_write_compaction_state: Arc<AtomicU8>,
+    /// The runtime the table was opened on, if any. A pass asked for outside
+    /// any runtime, as when a compaction-lock guard or wait is dropped there,
+    /// runs on it when there is no dedicated compaction runtime
+    /// ([`super::compaction::try_spawn_compaction`]).
+    maintenance_runtime: Option<tokio::runtime::Handle>,
     /// Set to `true` by [`Self::quiesce`] once it has closed maintenance, so a
     /// maintenance task waiting for a lock a writer holds stops waiting
     /// ([`Self::write_lock_unless_maintenance_closes`]). `maintenance_closed`
@@ -4984,10 +4989,13 @@ const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::f
 /// guard holding the lock asks for nothing: the pass it would ask for could
 /// find the lock still unavailable, and, if that pass shares the lock and
 /// releases it, ask for itself again without end. A refusal stays recorded
-/// until a release that leaves the lock free finds a pass owed. Every
+/// until a release, or the end of a wait, that leaves the lock free, with no
+/// pass waiting for it, finds a pass owed. Every
 /// compaction pass takes the lock through the provider's
 /// `try_compaction_lock_*` and `compaction_lock_*` methods, whose guards
-/// release it this way.
+/// release it this way. A guard dropped, or a wait ended, outside any runtime
+/// asks for the pass on the runtime the table was opened on
+/// ([`CayenneTableProvider::schedule_post_write_compaction`]).
 ///
 /// A pass tries the lock and records the outcome under the record's mutex, and
 /// a guard updates the record and releases the lock under that mutex too. Only
@@ -4997,17 +5005,18 @@ const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::f
 /// by a later holder, whose release answers it. A pass that waits for the lock
 /// is counted from before it waits until it holds the lock, so a release while
 /// it waits leaves the refusal to that pass's own release, or, if it stops
-/// waiting, to the end of its wait. Tests that hold the lock directly, the
-/// drain's final barrier and [`CayenneTableProvider::hold_compaction`] stay
-/// outside the record: a refusal they cause waits for a guard's release, and
-/// theirs asks for nothing.
+/// waiting, to the end of its wait. The drain's final barrier holds the lock as a
+/// pass does. Tests that hold the lock directly and
+/// [`CayenneTableProvider::hold_compaction`] stay outside the record: a refusal
+/// they cause waits for a guard's release, and theirs asks for nothing.
 #[derive(Default)]
 pub(crate) struct CompactionLock {
     lock: Arc<tokio::sync::RwLock<()>>,
     record: ParkingMutex<CompactionLockRecord>,
     /// Guard releases, and ended waits, that may still ask for a pass. A release
-    /// counts itself before it releases the lock, so a barrier granted the lock
-    /// by that release sees it until it has asked
+    /// counts itself before it releases the lock, so the drain, which reads this
+    /// once its final barrier is released, sees a release that began before the
+    /// barrier waited until it has asked
     /// ([`CayenneTableProvider::drain_in_flight_maintenance`]).
     asking: AtomicUsize,
     /// Test-only seam a guard's release runs while the guard still holds the
@@ -5019,6 +5028,10 @@ pub(crate) struct CompactionLock {
     /// on first fire.
     #[cfg(test)]
     release_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only seam the drain runs while its final barrier holds the lock,
+    /// before it releases it. Consumed on first fire.
+    #[cfg(test)]
+    barrier_hook: ParkingMutex<Option<TestPrePublishHook>>,
 }
 
 /// The guards holding a [`CompactionLock`], and whether it turned a pass away
@@ -5150,6 +5163,14 @@ impl CompactionLock {
     ) -> std::result::Result<tokio::sync::RwLockReadGuard<'_, ()>, tokio::sync::TryLockError> {
         self.lock.try_read()
     }
+
+    /// Fire (and consume) [`Self::barrier_hook`].
+    async fn run_barrier_hook(&self) {
+        let hook = self.barrier_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
 }
 
 /// A compaction pass's hold on its table's [`CompactionLock`], shared or alone.
@@ -5221,7 +5242,8 @@ impl Drop for CompactionLockWait<'_> {
 
 /// Whether a protected-snapshot merge or seq-prefix bake left a snapshot out
 /// because a delete still in the mem tier capped its fence, with no merge since
-/// that planned holding nothing back.
+/// that planned holding nothing back and then published with no further pass
+/// due, or declined for the runs themselves.
 ///
 /// Bit 0 is the note; the bits above it count the notes made. Merges plan
 /// concurrently (key-delete merges share `compaction_lock`, and the write-driven
@@ -5233,8 +5255,11 @@ impl Drop for CompactionLockWait<'_> {
 /// or a reservation: a claimed snapshot may be one the floor held back, and that
 /// merge may fail and publish nothing, and a reservation may leave too little of
 /// the pass budget for the runs. And a merge retires the note only once it
-/// publishes, or once its plan declines for the runs themselves, so one that
-/// fails, or that another merge claims out at admission, leaves it.
+/// publishes with no further pass due, or once its plan declines for the runs
+/// themselves, so one that fails, or that another merge claims out at
+/// admission, leaves it. A merge merges one size tier, so one that publishes
+/// while a pass is due asks for that pass and leaves the note to its plan, which
+/// merges the next tier the delete held back or declines.
 #[derive(Debug, Default)]
 pub(crate) struct HeldBackMergeNote(AtomicU64);
 
@@ -6488,9 +6513,14 @@ struct ProtectedMergePlan {
     phase1_fence_ms: u128,
     sizing_ms: u128,
     /// The held-back note the plan observed, for the merge to retire once it
-    /// publishes, when the plan held nothing back and saw no running merge's
-    /// claim or reservation ([`MergePlanSight::note_to_retire`]).
+    /// publishes with no further pass due, when the plan held nothing back and
+    /// saw no running merge's claim or reservation
+    /// ([`MergePlanSight::note_to_retire`]).
     note_to_retire: Option<u64>,
+    /// Whether the plan saw running merges' claims or reservations, which may
+    /// have kept runs out of it ([`MergePlanSight::saw_claims`]): the merge then
+    /// waits for them to clear once it has claimed its inputs.
+    saw_claims: bool,
 }
 
 /// What a protected-snapshot merge plan saw besides its inputs.
@@ -6501,8 +6531,8 @@ struct MergePlanSight {
     saw_claims: bool,
     /// The held-back note as the plan observed it, when the plan was for a
     /// merge, held nothing back, saw no running merge's claim or reservation,
-    /// and sized every candidate it chose from, so only the runs themselves can
-    /// make it decline.
+    /// chose from every run it could, and sized every candidate it chose from, so
+    /// only the runs themselves can make it decline.
     note_to_retire: Option<u64>,
 }
 
@@ -14272,6 +14302,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
+            maintenance_runtime: tokio::runtime::Handle::try_current().ok(),
             maintenance_close: Arc::new(tokio::sync::watch::channel(false).0),
             maintenance_closed: Arc::new(AtomicBool::new(false)),
             orphan_dv_sweep_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
@@ -16918,6 +16949,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
+            maintenance_runtime: self.maintenance_runtime.clone(),
             maintenance_close: Arc::clone(&self.maintenance_close),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
             orphan_dv_sweep_state: Arc::clone(&self.orphan_dv_sweep_state),
@@ -27124,55 +27156,70 @@ impl CayenneTableProvider {
         }
 
         let table = self.clone_for_write();
+        // Held by the task from before it is spawned, so a task that never runs,
+        // with no runtime to run on or on one that has shut down, drops it and
+        // leaves the task idle rather than claimed by nothing.
+        let episode = CoalescedTaskEpisode::new(&self.post_write_compaction_state);
         // Run the compaction pass (size-tiered protected-snapshot merge and/or
         // full snapshot rewrite) on the dedicated compaction runtime, isolated
         // from the query (compute) and CDC (refresh) runtimes.
-        super::compaction::spawn_compaction(async move {
-            let mut episode = CoalescedTaskEpisode::new(&table.post_write_compaction_state);
+        let spawned = super::compaction::try_spawn_compaction(
+            self.maintenance_runtime.as_ref(),
+            async move {
+                let mut episode = episode;
 
-            tokio::task::yield_now().await;
-            let mut due = true;
-            loop {
-                if due {
-                    let (result, declined_for_a_writer) =
-                        super::compaction::run_noting_declines_for_a_writer(
-                            super::compaction::CompactionRunner::run_compaction_trigger(&table),
-                        )
-                        .await;
-                    table.log_post_write_compaction(&result);
-                    #[cfg(test)]
-                    if declined_for_a_writer {
-                        table
-                            .test_mem_tier_step("CompactionDeclinedForWriter")
+                tokio::task::yield_now().await;
+                let mut due = true;
+                loop {
+                    if due {
+                        let (result, declined_for_a_writer) =
+                            super::compaction::run_noting_declines_for_a_writer(
+                                super::compaction::CompactionRunner::run_compaction_trigger(&table),
+                            )
                             .await;
-                    }
-                    // The protected-snapshot merge of a table whose rewrites
-                    // exclude writers declines while one holds `write_lock`, and
-                    // a flush made under that lock asks for no other pass. When a
-                    // merge would choose inputs, wait for the lock, behind any
-                    // writer queued before, and run the merge holding the lock
-                    // granted, so no writer comes between the wait and the merge.
-                    // A merge with nothing to choose makes no writer wait.
-                    // Closing maintenance ends the wait.
-                    if declined_for_a_writer && table.protected_merge_would_select().await {
+                        table.log_post_write_compaction(&result);
                         #[cfg(test)]
-                        table.test_mem_tier_step("CompactionWaitsForWriter").await;
-                        if let Some(write) = table.write_lock_unless_maintenance_closes().await {
-                            let result = table
-                                .compact_protected_snapshots_holding_write_lock(write)
+                        if declined_for_a_writer {
+                            table
+                                .test_mem_tier_step("CompactionDeclinedForWriter")
                                 .await;
-                            table.log_post_write_compaction(&result);
+                        }
+                        // The protected-snapshot merge of a table whose rewrites
+                        // exclude writers declines while one holds `write_lock`, and
+                        // a flush made under that lock asks for no other pass. When a
+                        // merge would choose inputs, wait for the lock, behind any
+                        // writer queued before, and run the merge holding the lock
+                        // granted, so no writer comes between the wait and the merge.
+                        // A merge with nothing to choose makes no writer wait.
+                        // Closing maintenance ends the wait.
+                        if declined_for_a_writer && table.protected_merge_would_select().await {
+                            #[cfg(test)]
+                            table.test_mem_tier_step("CompactionWaitsForWriter").await;
+                            if let Some(write) = table.write_lock_unless_maintenance_closes().await
+                            {
+                                let result = table
+                                    .compact_protected_snapshots_holding_write_lock(write)
+                                    .await;
+                                table.log_post_write_compaction(&result);
+                            }
                         }
                     }
+                    if episode.try_finish() {
+                        break;
+                    }
+                    // A pass that committed has reset the file credit, so a request
+                    // it already served runs nothing.
+                    due = table.post_write_compaction_due();
                 }
-                if episode.try_finish() {
-                    break;
-                }
-                // A pass that committed has reset the file credit, so a request
-                // it already served runs nothing.
-                due = table.post_write_compaction_due();
-            }
-        });
+            },
+        );
+        if spawned.is_none() {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                "Skipped a write-driven compaction pass asked for outside any runtime: the table has no runtime to run it on",
+            );
+        }
     }
 
     /// Hold off maintenance deleting the table's files until the returned guard
@@ -27930,13 +27977,16 @@ impl CayenneTableProvider {
             }
             // Final barrier: serialize behind any compaction pass that grabbed the
             // lock without one of the flags above; once held, nothing is mid-flight.
-            // Released immediately — the caller is about to drop/replace this
-            // instance. Taken outside the lock's record, so its release asks for
-            // nothing: a pass the lock turned away that no guard's release answers
-            // stays recorded, and is dropped with this instance.
-            drop(self.compaction_lock.lock.write().await);
-            // The guard whose release granted the barrier may still be asking for a
-            // pass, after the loop above found none scheduled.
+            // Taken as a pass takes the lock alone, counted while it waits and while
+            // it holds the lock, so a pass the lock turns away meanwhile is left to
+            // the barrier's release, which asks for that pass when one is owed, and
+            // the check below then waits for it.
+            let barrier = self.compaction_lock_exclusive().await;
+            #[cfg(test)]
+            self.compaction_lock.run_barrier_hook().await;
+            drop(barrier);
+            // A release, or an ended wait, that began before the barrier waited may
+            // still be asking for a pass, after the loop above found none scheduled.
             while self.compaction_lock.is_asking() {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
@@ -34066,9 +34116,9 @@ impl CayenneTableProvider {
     /// outcome (it logs a candidate it cannot size, notes a run a pending
     /// mem-tier delete holds back, retires that note when a plan for a merge
     /// declines for the runs themselves ([`MergePlanSight::note_to_retire`]),
-    /// and a plan that saw running merges' claims or reservations, whether it
-    /// declines or not, waits for them to clear
-    /// ([`Self::wait_for_protected_merge_claims`])), so the write-driven
+    /// and a plan that saw running merges' claims or reservations waits for them
+    /// to clear ([`Self::wait_for_protected_merge_claims`]), a merge that merges
+    /// what they left it once it has claimed its inputs), so the write-driven
     /// compaction task can ask it before it queues for `write_lock`
     /// ([`Self::protected_merge_would_select`]).
     async fn plan_protected_snapshot_merge(
@@ -34080,9 +34130,11 @@ impl CayenneTableProvider {
         let plan = self
             .plan_protected_snapshot_merge_seeing(max_inputs, purpose, &mut sight)
             .await;
-        if sight.saw_claims {
-            // A claim or reservation may have kept runs out of this plan, whether
-            // it declined or merges what the claims left it.
+        if sight.saw_claims && (plan.is_err() || purpose != MergePlanPurpose::Merge) {
+            // A claim or reservation may have kept runs out of this plan. A merge
+            // that merges what the claims left it waits once it has claimed its
+            // inputs, so that its own claim is among those it waits for and its
+            // wait asks for nothing while it runs.
             self.wait_for_protected_merge_claims();
         } else if plan.is_err()
             && let Some(observed) = sight.note_to_retire
@@ -34208,6 +34260,11 @@ impl CayenneTableProvider {
             }
             ids.sort();
             let take = ids.len().min(max_inputs.max(2));
+            if take < ids.len() {
+                // The caller's limit, not the runs, then decides whether it
+                // declines, so the note stays.
+                sight.note_to_retire = None;
+            }
             ids.truncate(take);
 
             let candidates: Vec<(String, i64)> = ids
@@ -34316,6 +34373,7 @@ impl CayenneTableProvider {
                 phase1_fence_ms,
                 sizing_ms,
                 note_to_retire: sight.note_to_retire,
+                saw_claims: sight.saw_claims,
             }),
             ProtectedMergeSelection::OverPassBudget {
                 tier_runs,
@@ -34590,6 +34648,7 @@ impl CayenneTableProvider {
             phase1_fence_ms,
             sizing_ms,
             note_to_retire,
+            saw_claims,
         } = plan;
 
         // Diagnostics over the SELECTED (single-tier) input set.
@@ -34644,6 +34703,12 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         };
+        if saw_claims {
+            // The plan saw running merges' claims or reservations, which may have
+            // kept runs out of it: wait for them to clear, this merge's claim
+            // included, so the last claimant's release asks for those runs.
+            self.wait_for_protected_merge_claims();
+        }
 
         tracing::debug!(
             target: "cayenne::compaction",
@@ -34954,11 +35019,19 @@ impl CayenneTableProvider {
             });
         }
         // Published, from a plan that held nothing back beside no claim or
-        // reservation, so no pass is owed for the note it observed.
+        // reservation. A merge merges one size tier, so another tier the delete
+        // held back may still qualify: while the note is set and a pass is due,
+        // ask for that pass and leave the note to its plan, which merges that
+        // tier or declines for the runs and retires it. Otherwise no pass is
+        // owed for the note this plan observed.
         if let Some(observed) = note_to_retire {
-            #[cfg(test)]
-            self.run_test_merge_retire_hook().await;
-            self.retire_held_back_note(observed);
+            if self.merge_held_back_by_pending_delete.is_set() && self.post_write_compaction_due() {
+                self.schedule_post_write_compaction();
+            } else {
+                #[cfg(test)]
+                self.run_test_merge_retire_hook().await;
+                self.retire_held_back_note(observed);
+            }
         }
         // The merge left its superseded rows out but kept their tombstones, which
         // may still hide rows in files it did not read: the reclaim that takes them
@@ -37754,13 +37827,13 @@ impl CayenneTableProvider {
 
     /// Ask for the compaction a merge noted it held back for a delete still in the
     /// mem tier, once a pass is due. The note stays until a protected-snapshot
-    /// merge that planned with nothing held back publishes, or declines for the
-    /// runs themselves ([`HeldBackMergeNote`]), so a clear with no pass due
-    /// leaves it for the next clear. While the note is set, a pass another pass
-    /// turns away by holding `compaction_lock` is asked for again when the lock
-    /// is left free ([`CompactionLock`]), and a merge plan that declines beside
-    /// running merges' claims or reservations when the last one clears
-    /// ([`Self::wait_for_protected_merge_claims`]).
+    /// merge that planned with nothing held back publishes with no further pass
+    /// due, or declines for the runs themselves ([`HeldBackMergeNote`]), so a
+    /// clear with no pass due leaves it for the next clear. While the note is
+    /// set, a pass another pass turns away by holding `compaction_lock` is asked
+    /// for again when the lock is left free ([`CompactionLock`]), and a merge
+    /// that planned beside running merges' claims or reservations when the last
+    /// one clears ([`Self::wait_for_protected_merge_claims`]).
     fn schedule_merge_held_back_by_pending_delete(&self) {
         if self.merge_held_back_by_pending_delete.is_set() && self.post_write_compaction_due() {
             self.schedule_post_write_compaction();
@@ -75469,6 +75542,7 @@ mod tests {
             .await
             .is_ok();
         let noted = provider.merge_held_back_by_pending_delete.is_set();
+        let original = provider.merge_held_back_by_pending_delete.observe();
 
         // With the delete gone from the tier, a merge reads the floor, holds
         // nothing back, and parks once it has chosen all three runs, before it
@@ -75504,6 +75578,8 @@ mod tests {
         let parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked_rx)
             .await
             .is_ok_and(|arrived| arrived.is_ok());
+        // The parked merge has not published, so the note it observed stands.
+        let while_parked = provider.merge_held_back_by_pending_delete.observe();
 
         // A new delete caps the fence again, and a second merge, reading that
         // floor, holds the newest run back and notes it.
@@ -75515,6 +75591,7 @@ mod tests {
         .await
         .ok()
         .map(|planned| planned.is_ok());
+        let newer = provider.merge_held_back_by_pending_delete.observe();
 
         // The first merge merges the three runs it chose and publishes.
         let _ = release_tx.send(true);
@@ -75527,22 +75604,22 @@ mod tests {
             (
                 (protected, settled),
                 (checked, noted),
-                parked,
-                second,
+                (parked, while_parked == original),
+                (second, newer != original && newer & 1 == 1),
                 first_merged,
                 provider.protected_snapshots.load_full().len(),
-                provider.merge_held_back_by_pending_delete.is_set()
+                provider.merge_held_back_by_pending_delete.observe() == newer
             ),
             (
                 (3, true),
                 (true, true),
-                true,
-                Some(true),
+                (true, true),
+                (Some(true), true),
                 Some(Some(true)),
                 1,
                 true
             ),
-            "the merge that planned with nothing held back publishes and leaves the note the second merge made after it read the floor"
+            "the merge that planned with nothing held back keeps the note it observed until it publishes, and then leaves the exact note the second merge made after it read the floor"
         );
     }
 
@@ -76266,6 +76343,175 @@ mod tests {
         );
     }
 
+    /// A merge plan its caller limits to fewer runs than it could choose from
+    /// declines for that limit, not for the runs, so it keeps the held-back note
+    /// even though it held nothing back and saw no claim or reservation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_limited_to_fewer_runs_than_it_could_choose_keeps_the_note() {
+        const NAME: &str = "plan_limited_to_fewer_runs_keeps_the_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) = newest_run_held_back_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                // All three runs must fill the tier.
+                compaction_trigger_protected_snapshots: 3,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+
+        let limited = matches!(
+            provider
+                .plan_protected_snapshot_merge(2, MergePlanPurpose::Merge)
+                .await,
+            Err(ProtectedMergeDecline::TooFewRuns)
+        );
+        let kept = provider.merge_held_back_by_pending_delete.is_set();
+        let unlimited = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+            .await
+            .is_ok();
+        assert_eq!(
+            (setup, (limited, kept), unlimited),
+            ((3, true, false, true), (true, true), true),
+            "the plan limited to two of three runs declines for too few runs and keeps the note"
+        );
+    }
+
+    /// A merge that plans beside a running merge's claim and merges the runs that
+    /// claim left it waits for the claims to clear only once it has claimed its
+    /// inputs: when the other claim clears first, it asks for no pass that would
+    /// run beside it and find its runs claimed, and the release of its own guard
+    /// asks for the pass that merges what is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_beside_a_claim_waits_once_it_has_claimed_its_inputs() {
+        use crate::provider::maintenance_metrics::{CompactionKind, recorded_compactions};
+
+        const NAME: &str = "merge_beside_a_claim_waits_once_admitted";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let _ = recorded_compactions::take(NAME);
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+
+        // A running merge in a higher tier claims the newest run.
+        let claim = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec![runs[2].clone()],
+            5,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = claim.is_some();
+
+        // A merge plans beside it and parks while it sizes the two older runs, and
+        // again before it publishes.
+        let (sizing_tx, sizing_rx) = tokio::sync::oneshot::channel::<()>();
+        let sizing_tx = Arc::new(std::sync::Mutex::new(Some(sizing_tx)));
+        let (sized_tx, sized_rx) = tokio::sync::watch::channel(false);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let parked = (step == "ProtectedMergeSizing")
+                .then(|| sizing_tx.lock().expect("the sizing signal").take())
+                .flatten();
+            let mut sized = sized_rx.clone();
+            Box::pin(async move {
+                if let Some(parked) = parked {
+                    let _ = parked.send(());
+                    let _ = sized.wait_for(|sized| *sized).await;
+                }
+            })
+        }));
+        let (publishing_tx, publishing_rx) = tokio::sync::oneshot::channel::<()>();
+        let (publish_tx, publish_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = publishing_tx.send(());
+                let _ = publish_rx.await;
+            })
+        }));
+        let merge = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                table
+                    .compact_protected_snapshots_subset(usize::MAX)
+                    .await
+                    .ok()
+            })
+        };
+        let sizing = tokio::time::timeout(std::time::Duration::from_secs(10), sizing_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // The running merge's claim clears while the merge sizes its runs.
+        drop(claim);
+        let _ = sized_tx.send(true);
+        let publishing = tokio::time::timeout(std::time::Duration::from_secs(10), publishing_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+        let settled_while_merging = write_driven_maintenance_settles(&provider).await;
+        let waits_on_its_claim = provider.protected_merge_claims.lock().is_waited_on();
+        let _ = publish_tx.send(());
+        let merged_two = tokio::time::timeout(std::time::Duration::from_secs(10), merge)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        *provider.test_mem_tier_step_hook.lock() = None;
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let turned_away_by_claims = recorded_compactions::take(NAME)
+            .into_iter()
+            .filter(|(kind, outcome)| {
+                *kind == CompactionKind::ProtectedSubset
+                    && *outcome == CompactionOutcome::DeclinedLockBusy
+            })
+            .count();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                claimed,
+                (
+                    sizing,
+                    publishing,
+                    settled_while_merging,
+                    waits_on_its_claim
+                ),
+                merged_two,
+                (merged, settled_after),
+                turned_away_by_claims,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                true,
+                (true, true, true, true),
+                Some(Some(true)),
+                (true, true),
+                0,
+                false,
+                vec![(1, 30)]
+            ),
+            "the merge beside the claim asks for no pass while it runs, and its release asks for the pass that merges the rest"
+        );
+    }
+
     /// A guard's release reads whether a pass is owed only once it has released
     /// the lock: a held-back note made while the guard still held the lock, after
     /// the lock turned a pass away, is seen, so the release that leaves the lock
@@ -76421,13 +76667,13 @@ mod tests {
         );
     }
 
-    /// A guard released while the drain's final barrier waits behind it may ask
-    /// for a pass after the drain found none scheduled; the drain waits for that
-    /// release to finish asking, and then for the pass it asked for, so nothing
-    /// runs once the drain returns.
+    /// A guard released while the drain's final barrier waits behind it leaves
+    /// the refusal of a pass the lock turned away to the barrier, as to any pass
+    /// waiting for the lock; the barrier's release asks for that pass, and the
+    /// drain waits for it, so nothing runs once the drain returns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_drain_waits_for_a_pass_a_release_asks_for_while_its_barrier_waits() {
-        const NAME: &str = "drain_waits_for_a_pass_asked_for_at_its_barrier";
+    async fn the_drain_barrier_asks_for_a_pass_a_release_leaves_to_it() {
+        const NAME: &str = "drain_barrier_asks_for_a_pass_left_to_it";
         let ctx = SessionContext::new();
         let (provider, _catalog, _tmp, without_delete, setup) =
             newest_run_held_back_fixture(NAME, &ctx).await;
@@ -76451,10 +76697,7 @@ mod tests {
         .await
         .is_ok();
 
-        // The sharer's release grants the barrier and asks for the pass, slowly.
-        *provider.compaction_lock.release_hook.lock() = Some(Box::new(|| {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }));
+        // The sharer releases while the barrier waits.
         drop(sharer);
         let drained = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
             .await
@@ -76482,7 +76725,425 @@ mod tests {
                 false,
                 vec![(1, 30)]
             ),
-            "the drain waits for the release asking at its barrier and for the pass it asked for, which merges the runs"
+            "the barrier's release asks for the pass the sharer's release left to it, and the drain waits for that pass, which merges the runs"
+        );
+    }
+
+    /// A guard's release that left the lock free and is still asking for a pass
+    /// when the drain takes its barrier, after the drain found none scheduled,
+    /// holds the drain until it has asked; the drain then waits for the pass it
+    /// asked for, so nothing runs once the drain returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_drain_waits_for_a_release_still_asking_for_a_pass() {
+        const NAME: &str = "drain_waits_for_a_release_still_asking";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // A pass shares the lock, and another is turned away.
+        let (shared_tx, shared_rx) = tokio::sync::oneshot::channel::<()>();
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+        let sharer = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                let held = table.compaction_lock_shared().await;
+                let _ = shared_tx.send(());
+                let _ = end_rx.await;
+                drop(held);
+            })
+        };
+        let holding = tokio::time::timeout(std::time::Duration::from_secs(10), shared_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+
+        // The sharer's release leaves the lock free and takes the refusal, then
+        // stops before it asks for the pass until the test lets it go.
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<()>();
+        *provider.compaction_lock.release_hook.lock() = Some(Box::new(move || {
+            let _ = ask_rx.recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        let _ = end_tx.send(());
+        let asking = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !(provider.compaction_lock.is_asking()
+                && provider.compaction_lock.try_read().is_ok())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+
+        // The drain finds nothing scheduled, takes and releases its barrier, and
+        // does not return while the release is still asking.
+        let mut drain = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move { table.drain_in_flight_maintenance().await.is_ok() })
+        };
+        let held_by_the_release =
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut drain)
+                .await
+                .is_err();
+        let _ = ask_tx.send(());
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let _ = sharer.await;
+        let at_return = (
+            provider.detached_maintenance_scheduled(),
+            provider.protected_snapshots.load_full().len(),
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (holding, refused, asking),
+                held_by_the_release,
+                drained,
+                at_return,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true, true),
+                true,
+                Some(true),
+                (false, 1),
+                false,
+                vec![(1, 30)]
+            ),
+            "the drain waits for the release still asking, then for the pass it asked for, which merges the runs"
+        );
+    }
+
+    /// A pass the drain's final barrier turns away while it holds the lock is
+    /// asked for by the barrier's release, as by any guard's, and the drain waits
+    /// for that pass, so it returns with no pass owed and none running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_drain_asks_for_a_pass_its_barrier_turned_away() {
+        const NAME: &str = "drain_asks_for_a_pass_its_barrier_turned_away";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // The drain finds nothing scheduled, and its barrier holds the lock until
+        // the test lets it go.
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.compaction_lock.barrier_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = held_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let drain = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move { table.drain_in_flight_maintenance().await.is_ok() })
+        };
+        let held = tokio::time::timeout(std::time::Duration::from_secs(10), held_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // The barrier turns a pass away; then it is released.
+        let refused = provider.try_compaction_lock_shared().is_none();
+        let _ = release_tx.send(());
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let at_return = (
+            provider.detached_maintenance_scheduled(),
+            provider.protected_snapshots.load_full().len(),
+            *provider.compaction_lock.record.lock(),
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (held, refused),
+                drained,
+                at_return,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true),
+                Some(true),
+                (false, 1, CompactionLockRecord::default()),
+                false,
+                vec![(1, 30)]
+            ),
+            "the barrier's release asks for the pass it turned away, and the drain waits for that pass, which merges the runs"
+        );
+    }
+
+    /// A pass's wait for the compaction lock, dropped outside any Tokio runtime
+    /// after the lock turned a pass away, asks for that pass on the runtime the
+    /// table was opened on rather than panicking, and the runs merge.
+    #[test]
+    fn a_wait_dropped_outside_any_runtime_asks_for_the_pass_on_the_tables_runtime() {
+        use std::future::Future;
+
+        const NAME: &str = "wait_dropped_outside_any_runtime";
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a runtime for the table");
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            runtime.block_on(newest_run_held_back_fixture(NAME, &ctx));
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = runtime.block_on(write_driven_maintenance_settles(&provider));
+
+        // A pass shares the lock, another is turned away, and a third queues for
+        // the lock alone.
+        let sharer = runtime.block_on(provider.compaction_lock_shared());
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+        let mut wait = Box::pin(provider.compaction_lock_exclusive());
+        let waiting = runtime.block_on(std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(wait.as_mut().poll(cx).is_pending())
+        }));
+        // The sharer releases while the pass waits, which leaves the refusal to
+        // the end of that wait; then the waiting future is dropped on a thread
+        // outside any runtime.
+        drop(sharer);
+        let dropped = std::thread::scope(|scope| scope.spawn(move || drop(wait)).join().is_ok());
+        let merged = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while provider.protected_snapshots.load_full().len() > 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        });
+        let settled_after = runtime.block_on(write_driven_maintenance_settles(&provider));
+        let pairs = runtime.block_on(collect_id_value_pairs(&ctx, &provider, NAME));
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (refused, waiting),
+                dropped,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true),
+                true,
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the wait dropped outside any runtime asks for the pass on the table's runtime, which merges the runs"
+        );
+    }
+
+    /// A pass asked for outside any runtime once the runtime the table was opened
+    /// on has shut down never runs, and leaves the write-driven compaction task
+    /// idle rather than claimed by a task that never started, which would turn
+    /// every later request away and hold a drain forever.
+    #[test]
+    fn a_pass_asked_for_after_the_tables_runtime_shut_down_leaves_the_task_idle() {
+        const NAME: &str = "pass_asked_after_the_runtime_shut_down";
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime for the table");
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            runtime.block_on(newest_run_held_back_fixture(NAME, &ctx));
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = runtime.block_on(write_driven_maintenance_settles(&provider));
+        let due = provider.post_write_compaction_due();
+        runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+
+        let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provider.schedule_post_write_compaction();
+        }))
+        .is_ok();
+        assert_eq!(
+            (
+                setup,
+                (settled, due),
+                asked,
+                provider.post_write_compaction_state.load(Ordering::Acquire),
+                provider.protected_snapshots.load_full().len()
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, true),
+                true,
+                COALESCED_TASK_IDLE,
+                3
+            ),
+            "the pass asked for after the runtime shut down never runs and leaves the task idle"
+        );
+    }
+
+    /// A pending delete holds back runs in two size tiers. The pass the
+    /// checkpoint's clear asks for merges the lower tier only; while a pass is
+    /// still due it leaves the held-back note to the pass it asks for, which
+    /// merges the other tier, and the plan after that declines for the runs and
+    /// retires the note, with no further write, clear or tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_merge_that_leaves_another_tier_asks_for_the_pass_that_merges_it() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "held_back_merge_leaves_another_tier";
+        const LARGE_ROWS: i64 = 40_000;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            held_back_merge_config(),
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Two large runs of the same keys, then two small ones. The values come
+        // from a fixed-seed xorshift generator, so the large runs do not
+        // compress into the lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let ids: Vec<i64> = (1..=LARGE_ROWS).collect();
+        let first: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let second: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let setup_guard = provider.compaction_lock.write().await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &first)).await;
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &ids, &second),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[10])).await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[2], &[20])).await;
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let mut runs: Vec<(String, i64)> = provider
+            .protected_snapshots
+            .load_full()
+            .iter()
+            .map(|(id, threshold)| (id.clone(), *threshold))
+            .collect();
+        runs.sort();
+        let mut tiers = Vec::with_capacity(runs.len());
+        for (id, _) in &runs {
+            let bytes: u64 = provider
+                .list_snapshot_files_with_sizes(id)
+                .await
+                .expect("size a run")
+                .iter()
+                .map(|(_, bytes)| *bytes)
+                .sum();
+            tiers.push(protected_snapshot_size_tier(
+                bytes,
+                PROTECTED_TIER_BASE_BYTES,
+                PROTECTED_TIER_GROWTH,
+            ));
+        }
+        let thresholds: Vec<i64> = runs.iter().map(|(_, threshold)| *threshold).collect();
+
+        // A delete pending in the mem tier at the second run's threshold caps the
+        // fence below every run but the oldest, and a check notes the runs it
+        // holds back.
+        let floor = runs.get(1).map_or(0, |(_, threshold)| *threshold);
+        let mut seg =
+            crate::provider::mem_tier::SegmentTombstones::from_int64_keys([LARGE_ROWS + 1]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next_tier = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next_tier));
+        let checked = matches!(
+            provider
+                .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check)
+                .await,
+            Err(ProtectedMergeDecline::AboveDeleteFence { .. })
+        );
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+
+        // The checkpoint makes the pending delete durable, writing no row, and its
+        // clear lifts the cap and asks for a pass. Nothing writes, clears or
+        // ticks after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while provider.protected_snapshots.load_full().len() > 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let remaining = provider.protected_snapshot_ids();
+        let inputs_left = runs.iter().filter(|(id, _)| remaining.contains(id)).count();
+        // Every key holds the second large write's value but keys 1 and 2, which
+        // hold the small writes'.
+        let mut expected: Vec<(i64, i64)> =
+            ids.iter().copied().zip(second.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                thresholds.windows(2).all(|pair| pair[0] < pair[1]),
+                tiers,
+                (checked, noted),
+                checkpointed,
+                (merged, settled_after),
+                (remaining.len(), inputs_left),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs.len(),
+                pairs == expected
+            ),
+            (
+                (4, true),
+                true,
+                vec![1, 1, 0, 0],
+                (true, true),
+                Some(0),
+                (true, true),
+                (2, 0),
+                false,
+                expected.len(),
+                true
+            ),
+            "the pass the clear asks for merges the small runs and asks for the pass that merges the large ones, after which the note is retired"
         );
     }
 
