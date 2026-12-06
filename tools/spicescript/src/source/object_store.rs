@@ -29,14 +29,18 @@ limitations under the License.
 //!
 //! With `latency:`, a proxy sharing the store's network namespace delays the
 //! store's responses, and `.endpoint` and `.params` reach the store through
-//! it, so `spiced` sees a remote store's round trip. A duration puts a
-//! toxiproxy there that delays every response by that long; `s3-standard` an
-//! Envoy that delays each request by S3 Standard's per-method profile (see
-//! [`envoy_config`]). Sharing the namespace takes no network from Docker's
-//! address pools, which concurrent runs exhaust. The toxiproxy image has no
-//! shell, so it is configured through its HTTP API, not `source-exec`; Envoy
-//! takes its config on the command line. The harness's own requests go to the
-//! store directly.
+//! it, so `spiced` sees a remote store's round trip, while `.direct_endpoint`
+//! reaches the store itself. A duration puts a toxiproxy there that delays
+//! every response by that long; `s3-standard` an Envoy that delays each
+//! request by S3 Standard's per-method profile (see [`envoy_config`]). With a
+//! toxiproxy, `proxy-disable` and `proxy-enable` (in `source-exec`) cut every
+//! connection through the proxy and refuse new ones, then allow them again: an
+//! instance given `.endpoint` loses the store while one given
+//! `.direct_endpoint` keeps it. Sharing the namespace takes no network from
+//! Docker's address pools, which concurrent runs exhaust. The toxiproxy image
+//! has no shell, so it is configured through its HTTP API, not `source-exec`;
+//! Envoy takes its config on the command line. The harness's own requests go
+//! to the store directly.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -238,6 +242,53 @@ impl ObjectStore {
 }
 
 impl ObjectStore {
+    /// How many write units each instance holds in the Cayenne state
+    /// location at `prefix` of `bucket` (a script passes
+    /// `${sources.<name>.shared_bucket}`), from every lease object (a JSON
+    /// file in a `leases/` folder, not a handoff request) except the name
+    /// registry's (under `catalog/`), as [`count_lease_holders`] counts them.
+    /// One row per holder, the largest count first, as `writes`. Read straight
+    /// from the bucket, so it shares no code with Spice.
+    async fn lease_holders(&self, bucket: &str, prefix: &str) -> Result<TextResult> {
+        let prefix = prefix.trim_end_matches('/');
+        let registry = format!("{prefix}/catalog/");
+        let mut records = Vec::new();
+        for key in self.keys(bucket, prefix).await? {
+            let in_leases = key.split('/').rev().nth(1) == Some("leases");
+            if !in_leases
+                || !std::path::Path::new(&key)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                || key.ends_with("-request.json")
+                || key.starts_with(&registry)
+            {
+                continue;
+            }
+            let local = self.staging.join("lease.json");
+            let local_text = local.display().to_string();
+            self.aws(&[
+                "s3",
+                "cp",
+                "--quiet",
+                &format!("s3://{bucket}/{key}"),
+                &local_text,
+            ])
+            .await
+            .with_context(|| format!("Failed to download lease '{key}'"))?;
+            let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&local)?)
+                .with_context(|| format!("Lease '{key}' is not JSON"))?;
+            records.push((key, record));
+        }
+        let counts = count_lease_holders(&records)?;
+        Ok(TextResult {
+            columns: vec!["writes".into()],
+            rows: counts
+                .into_iter()
+                .map(|count| vec![Some(count.to_string())])
+                .collect(),
+        })
+    }
+
     /// The first key, in key order, under `prefix` that contains `contains`.
     async fn first_key(&self, bucket: &str, prefix: &str, contains: &str) -> Result<String> {
         let mut keys = self.keys(bucket, prefix).await?;
@@ -260,10 +311,25 @@ impl ObjectStore {
 /// - `delete-prefix <prefix>` deletes every object under a prefix.
 #[derive(Debug, PartialEq, Eq)]
 enum ObjectCommand {
-    DeleteFirst { prefix: String, contains: String },
-    TruncateFirst { prefix: String, contains: String },
-    Copy { from: String, to: String },
-    DeletePrefix { prefix: String },
+    DeleteFirst {
+        prefix: String,
+        contains: String,
+    },
+    TruncateFirst {
+        prefix: String,
+        contains: String,
+    },
+    Copy {
+        from: String,
+        to: String,
+    },
+    DeletePrefix {
+        prefix: String,
+    },
+    /// Enable or disable the `latency:` proxy in front of the store.
+    Proxy {
+        enabled: bool,
+    },
 }
 
 impl ObjectCommand {
@@ -285,11 +351,60 @@ impl ObjectCommand {
             ["delete-prefix", prefix] => Self::DeletePrefix {
                 prefix: (*prefix).to_string(),
             },
+            ["proxy-disable"] => Self::Proxy { enabled: false },
+            ["proxy-enable"] => Self::Proxy { enabled: true },
             _ => bail!(
-                "an object store runs `delete-first <prefix> <contains>`, `truncate-first <prefix> <contains>`, `copy <from-prefix> <to-prefix>` or `delete-prefix <prefix>`, not `{line}`"
+                "an object store runs `delete-first <prefix> <contains>`, `truncate-first <prefix> <contains>`, `copy <from-prefix> <to-prefix>`, `delete-prefix <prefix>`, `proxy-disable` or `proxy-enable`, not `{line}`"
             ),
         })
     }
+}
+
+/// How many write units each instance holds among the lease objects
+/// `records` (each one's key and contents), the largest count first. A unit
+/// counts for its `handoff-to` while a handoff is under way, or else its
+/// `holder-identity`. A unit's leases share one `holder-process` (a shared
+/// consumer's unit lease and each member's own `writer.json`), so a unit
+/// counts once however many leases it holds. A released lease (a zero
+/// `lease-duration-ms` handed to nobody) counts for no one.
+fn count_lease_holders(records: &[(String, serde_json::Value)]) -> Result<Vec<usize>> {
+    let mut units = std::collections::BTreeMap::<String, String>::new();
+    for (key, record) in records {
+        let handoff_to = record.get("handoff-to").and_then(serde_json::Value::as_str);
+        let duration_ms = record
+            .get("lease-duration-ms")
+            .and_then(serde_json::Value::as_u64)
+            .with_context(|| format!("Lease '{key}' has no `lease-duration-ms`"))?;
+        if duration_ms == 0 && handoff_to.is_none() {
+            continue;
+        }
+        let holder = handoff_to
+            .or_else(|| {
+                record
+                    .get("holder-identity")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .with_context(|| format!("Lease '{key}' names no holder"))?;
+        let process = record
+            .get("holder-process")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| format!("Lease '{key}' names no holder process"))?;
+        // A unit being handed over counts for the instance it goes to, even
+        // while its members' own leases still name the one handing it over.
+        let unit = units
+            .entry(process.to_string())
+            .or_insert_with(|| holder.to_string());
+        if handoff_to.is_some() {
+            *unit = holder.to_string();
+        }
+    }
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for holder in units.into_values() {
+        *counts.entry(holder).or_default() += 1;
+    }
+    let mut counts: Vec<usize> = counts.into_values().collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(counts)
 }
 
 /// `list-objects-v2 --query "Contents[].[Key,Size]" --output text`: one
@@ -367,6 +482,24 @@ async fn configure_proxy(api_port: u16, latency: Duration) -> Result<()> {
         }),
     )
     .await
+}
+
+/// Enables or disables the proxy `configure_proxy` created. Disabled, it
+/// closes every connection it relays and refuses new ones.
+async fn set_proxy_enabled(api_port: u16, enabled: bool) -> Result<()> {
+    let path = format!("http://127.0.0.1:{api_port}/proxies/store");
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?
+        .post(&path)
+        .json(&json!({ "enabled": enabled }))
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("POST {path}: {status}: {}", response.text().await?);
+    }
+    Ok(())
 }
 
 /// Waits until Envoy relays a request to the store; any answer will do.
@@ -597,6 +730,7 @@ impl Source for ObjectStore {
         extra.insert("bucket".into(), json!(bucket));
         extra.insert("shared_bucket".into(), json!(SHARED_BUCKET));
         extra.insert("endpoint".into(), json!(endpoint));
+        extra.insert("direct_endpoint".into(), json!(self.endpoint()?));
         extra.insert("key".into(), json!(USER));
         extra.insert("secret".into(), json!(self.secret));
         Ok(super::Namespace {
@@ -660,6 +794,22 @@ impl Source for ObjectStore {
                     .await
                     .with_context(|| format!("Failed to delete '{prefix}'"))?;
                 }
+                ObjectCommand::Proxy { enabled } => {
+                    if self.proxy.is_none() {
+                        bail!(
+                            "`proxy-disable` and `proxy-enable` need a store with `latency:`, which puts a proxy in front of it"
+                        );
+                    }
+                    let api = self.container.host_port(TOXIPROXY_API).context(
+                        "`proxy-disable` and `proxy-enable` need a duration `latency:` (a toxiproxy); `latency: s3-standard` puts an Envoy in front of the store, which cannot cut connections"
+                    )?;
+                    set_proxy_enabled(api, enabled).await.with_context(|| {
+                        format!(
+                            "Failed to {} the proxy in front of the store",
+                            if enabled { "enable" } else { "disable" }
+                        )
+                    })?;
+                }
                 ObjectCommand::Copy { from, to } => {
                     self.aws(&[
                         "s3",
@@ -678,7 +828,12 @@ impl Source for ObjectStore {
     }
 
     async fn query(&self, _namespace: &str, sql: &str) -> Result<TextResult> {
-        bail!("an object store answers no queries (`{sql}`); mirror its rows into a database")
+        match sql.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["lease-holders", bucket, prefix] => self.lease_holders(bucket, prefix).await,
+            _ => bail!(
+                "an object store answers only `lease-holders <bucket> <prefix>`, not `{sql}`; mirror its rows into a database"
+            ),
+        }
     }
 
     fn dialect(&self) -> Dialect {
@@ -806,7 +961,60 @@ mod object_command_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_key_sizes;
+    use super::{count_lease_holders, parse_key_sizes};
+    use serde_json::json;
+
+    fn lease(holder: &str, process: &str) -> serde_json::Value {
+        json!({
+            "format-version": 1,
+            "holder-identity": holder,
+            "holder-process": process,
+            "generation": 3,
+            "lease-duration-ms": 30_000,
+            "acquire-time-ms": 1,
+            "renew-time-ms": 2,
+        })
+    }
+
+    /// Nine held write units split five and four: a shared-slot unit counts once
+    /// although its holder also holds each member's own `writer.json`, a
+    /// unit being handed over counts for the instance it goes to, and a
+    /// released lease counts for nobody.
+    #[test]
+    fn each_unit_counts_once_for_its_holder_and_a_released_lease_for_none() {
+        let mut records = Vec::new();
+        let mut add = |key: String, record: serde_json::Value| records.push((key, record));
+        // A: four single-dataset units and one shared-slot unit with two members.
+        for i in 0..4 {
+            add(
+                format!("v1/d{i}/leases/writer.json"),
+                lease("a", &format!("a-{i}")),
+            );
+        }
+        add("v1/leases/consumer-slot.json".into(), lease("a", "a-slot"));
+        add("v1/s1/leases/writer.json".into(), lease("a", "a-slot"));
+        add("v1/s2/leases/writer.json".into(), lease("a", "a-slot"));
+        // B: three units, and a fourth A is handing over to it.
+        for i in 4..7 {
+            add(
+                format!("v1/d{i}/leases/writer.json"),
+                lease("b", &format!("b-{i}")),
+            );
+        }
+        // A shared-slot unit A is handing over to B: its member's own lease
+        // still names A, under the same process.
+        add("v1/s3/leases/writer.json".into(), lease("a", "a-7"));
+        let mut handed = lease("a", "a-7");
+        handed["handoff-to"] = json!("b");
+        add("v1/leases/consumer-slot2.json".into(), handed);
+        add("v1/s4/leases/writer.json".into(), lease("a", "a-7"));
+        // A lease its holder released on shutdown, still naming it.
+        let mut released = lease("c", "c-8");
+        released["lease-duration-ms"] = json!(0);
+        add("v1/d8/leases/writer.json".into(), released);
+
+        assert_eq!(count_lease_holders(&records).expect("count"), vec![5, 4]);
+    }
 
     #[test]
     fn a_listing_with_sizes_parses_and_an_empty_one_is_empty() {

@@ -1,5 +1,5 @@
 name: postgres-cdc-kill-under-load
-duration: 255s
+duration: 392s
 tags: [long]
 description: >
   Repeated SIGKILLs of spiced during PostgreSQL CDC load leave a file-mode

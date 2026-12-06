@@ -116,7 +116,7 @@ jobs:
         # Per-query FAIL/ERROR already exit 0 (report-only pass rate).
         # A nonzero exit is a harness/build/IO failure and must fail the job.
         run: |
-          cargo run -p spice-substrait-compliance -- \
+          cargo run --locked -p spice-substrait-compliance -- \
             --mode mode-a \
             --scale-factor 1 \
             --suite tools/substrait-compliance/.ibm/test-suites/tpch \
@@ -253,7 +253,7 @@ jobs:
         uses: $/.github/actions/setup-spiced
 
       - name: Build the harness
-        run: cargo build -p spice-substrait-compliance
+        run: cargo build --locked -p spice-substrait-compliance
 
       - name: Run Mode B TPC-H at SF 1
         env:
