@@ -90,5 +90,5 @@ steps:
   - assert-log:
       count:
         "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks": 1
-        "The Cayenne disk cache at '[^']+' rescanned [1-9][0-9]* slabs that had no index": 1
+        "The Cayenne disk cache at '[^']+' rescanned [1-9][0-9]* slabs? that had no index": 1
     only: disk-cache

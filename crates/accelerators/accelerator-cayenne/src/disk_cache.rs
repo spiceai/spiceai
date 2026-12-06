@@ -589,19 +589,25 @@ fn disk_cache_opened_message(
 
 /// The DEBUG line saying how the disk cache in `dir` rebuilt its index: from
 /// the slab indexes alone, which a clean shutdown leaves, or by also scanning
-/// the slabs that have none, as after a crash.
+/// the slabs that have none, as after a crash. A cache with nothing to read
+/// back, as on its first open, opens empty.
 fn disk_cache_reopen_message(
     dir: &std::path::Path,
     stats: &object_store_cache::NodeCacheStats,
 ) -> String {
     let dir = dir.display();
-    let entries = stats.entries;
-    match stats.rescanned_slabs {
-        0 => format!(
-            "The Cayenne disk cache at '{dir}' opened from its slab indexes alone, with {entries} blocks"
+    let plural = |count: u64, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    let blocks = plural(stats.entries, "block", "blocks");
+    match (stats.rescanned_slabs, stats.entries) {
+        (0, 0) => format!("The Cayenne disk cache at '{dir}' opened empty"),
+        (0, _) => format!(
+            "The Cayenne disk cache at '{dir}' opened from its slab indexes alone, with {blocks}"
         ),
-        rescanned => format!(
-            "The Cayenne disk cache at '{dir}' rescanned {rescanned} slabs that had no index, as after a stop that did not close it, and opened with {entries} blocks"
+        (rescanned, _) => format!(
+            "The Cayenne disk cache at '{dir}' rescanned {} that had no index, as after a stop that did not close it, and opened with {blocks}",
+            plural(rescanned, "slab", "slabs")
         ),
     }
 }
@@ -849,7 +855,7 @@ mod test {
         create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
         disk_cache_default_budget_bytes, disk_cache_locked_message, disk_cache_node_disk_message,
         disk_cache_non_s3_message, disk_cache_open_budget, disk_cache_open_failed_message,
-        disk_cache_opened_message, disk_cache_unusable_path_message,
+        disk_cache_opened_message, disk_cache_reopen_message, disk_cache_unusable_path_message,
         disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
@@ -1720,6 +1726,44 @@ mod test {
         ] {
             assert_eq!(format_bytes(bytes), text, "{bytes}");
         }
+    }
+
+    /// The DEBUG line for how the cache read back its blocks: empty on a
+    /// first open, from the indexes after a clean stop, with a rescan after a
+    /// kill, in the singular for one slab or block.
+    #[test]
+    fn reopen_message_says_how_the_cache_read_back_its_blocks() {
+        let dir = Path::new("/srv/.spice/data/cache/objects");
+        let line = |rescanned_slabs, entries| {
+            disk_cache_reopen_message(
+                dir,
+                &object_store_cache::NodeCacheStats {
+                    rescanned_slabs,
+                    entries,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(
+            line(0, 0),
+            "The Cayenne disk cache at '/srv/.spice/data/cache/objects' opened empty"
+        );
+        assert_eq!(
+            line(0, 1),
+            "The Cayenne disk cache at '/srv/.spice/data/cache/objects' opened from its slab indexes alone, with 1 block"
+        );
+        assert_eq!(
+            line(0, 42),
+            "The Cayenne disk cache at '/srv/.spice/data/cache/objects' opened from its slab indexes alone, with 42 blocks"
+        );
+        assert_eq!(
+            line(1, 0),
+            "The Cayenne disk cache at '/srv/.spice/data/cache/objects' rescanned 1 slab that had no index, as after a stop that did not close it, and opened with 0 blocks"
+        );
+        assert_eq!(
+            line(3, 42),
+            "The Cayenne disk cache at '/srv/.spice/data/cache/objects' rescanned 3 slabs that had no index, as after a stop that did not close it, and opened with 42 blocks"
+        );
     }
 
     /// The lines for an opened cache, each checked against the spec's
