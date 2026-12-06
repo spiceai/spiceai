@@ -61,6 +61,7 @@ pub mod exec;
 pub mod index;
 mod negative_query;
 pub mod query;
+mod tie_break;
 mod util;
 
 #[derive(Debug, Snafu)]
@@ -437,9 +438,33 @@ impl FullTextSearchFieldIndex {
             return Ok(Vec::new());
         }
 
-        searcher
-            .search(&q, &TopDocs::with_limit(limit).order_by_score())
-            .context(TextSearchSnafu)
+        // One hit past `limit` shows whether documents tie at the cutoff.
+        let probe = top_docs_limit(limit.saturating_add(1), searcher.num_docs());
+        let hits = searcher
+            .search(&q, &TopDocs::with_limit(probe).order_by_score())
+            .context(TextSearchSnafu)?;
+
+        // `TopDocs` breaks score ties by `DocAddress`, which differs between index builds of the
+        // same data; re-draw the cutoff by primary key so a search returns the same rows on every
+        // start. See `tie_break`.
+        tie_break::rank_hits(
+            searcher,
+            q.as_ref(),
+            &self.primary_key_fields(),
+            hits,
+            limit,
+        )
+        .context(TextSearchSnafu)
+    }
+
+    /// The index fields that hold the primary key, in primary-key order. Primary-key columns are
+    /// always stored (see `index::FullTextDatabaseIndex`); a column missing from the index is
+    /// skipped.
+    fn primary_key_fields(&self) -> Vec<tantivy::schema::Field> {
+        self.primary_key
+            .iter()
+            .filter_map(|pk| self.index_schema.get_field(pk).ok())
+            .collect()
     }
 
     /// Resolve a slice of scored hits' stored document contents into JSON. Kept separate from
@@ -586,11 +611,15 @@ pub struct FullTextSearchCandidate {
 
 #[async_trait]
 impl CandidateGeneration for FullTextSearchCandidate {
-    fn search(&self, query: String) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    fn search(
+        &self,
+        query: String,
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
         Ok(Arc::new(FullTextSearchQuery {
             index: Arc::clone(&self.inner),
             query,
-            pre_limit: None,
+            pre_limit: limit,
         }))
     }
 
@@ -704,6 +733,82 @@ pub(crate) mod tests {
         query::QueryParser,
         schema::{Schema, TEXT},
     };
+
+    /// An in-memory index over (`id`, `content`) with one segment per entry of `segments`, each
+    /// holding the given ids in that order. Every id below 100 gets the same `content`, so those
+    /// documents tie on score; id 100 repeats the term and outranks them.
+    fn tied_index(segments: &[&[i64]]) -> super::FullTextSearchFieldIndex {
+        let mut builder = Schema::builder();
+        let id = builder.add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
+        let content = builder.add_text_field("content", TEXT);
+        let index = Index::create_in_ram(builder.build());
+        let mut writer: tantivy::IndexWriter = index
+            .writer_with_num_threads(1, 15_000_000)
+            .expect("index writer");
+        writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        for segment in segments {
+            for &doc_id in *segment {
+                let text = if doc_id == 100 {
+                    "notornis notornis pearls"
+                } else {
+                    "notornis pearls quickly"
+                };
+                writer
+                    .add_document(tantivy::doc!(id => doc_id, content => text))
+                    .expect("add document");
+            }
+            writer.commit().expect("commit segment");
+        }
+        let reader = index.reader().expect("index reader");
+        reader.reload().expect("reload reader");
+        super::FullTextSearchFieldIndex::try_new(
+            reader,
+            "content".to_string(),
+            vec!["id".to_string()],
+        )
+        .expect("full-text index")
+    }
+
+    fn top_ids(fts: &super::FullTextSearchFieldIndex, limit: usize) -> Vec<i64> {
+        let searcher = fts.reader.searcher();
+        let id = fts.index_schema.get_field("id").expect("id field");
+        fts.search_top_docs(&searcher, "notornis", &[], limit)
+            .expect("search")
+            .into_iter()
+            .map(|(_, address)| {
+                let doc: tantivy::TantivyDocument = searcher.doc(address).expect("stored doc");
+                match tantivy::schema::OwnedValue::from(doc.get_first(id).expect("stored id")) {
+                    tantivy::schema::OwnedValue::I64(id) => id,
+                    other => panic!("expected an i64 id, got {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    /// Documents tied on score at the `limit` cutoff are chosen by primary key, not by where the
+    /// index happened to write them. Tantivy alone breaks ties by `DocAddress`, which made
+    /// `text_search(supplier, 'notornis', s_comment, 5)` return a different set of rows on each
+    /// fresh start (8 rows tied for 4 slots).
+    #[test]
+    fn test_ties_at_the_limit_are_broken_by_primary_key() {
+        let layouts: [&[&[i64]]; 4] = [
+            &[&[100, 8, 7, 6, 5, 4, 3, 2, 1]],
+            &[&[100, 1, 2, 3, 4, 5, 6, 7, 8]],
+            &[&[8, 7, 6, 5], &[100], &[4, 3, 2, 1]],
+            &[&[5, 1], &[7, 3, 100], &[8, 2], &[6, 4]],
+        ];
+        for layout in layouts {
+            let fts = tied_index(layout);
+            assert_eq!(top_ids(&fts, 1), vec![100], "layout {layout:?}");
+            assert_eq!(top_ids(&fts, 5), vec![100, 1, 2, 3, 4], "layout {layout:?}");
+            // Fewer matches than `limit`: every hit, ties ordered by primary key.
+            assert_eq!(
+                top_ids(&fts, 20),
+                vec![100, 1, 2, 3, 4, 5, 6, 7, 8],
+                "layout {layout:?}"
+            );
+        }
+    }
 
     fn text_parser() -> QueryParser {
         let mut builder = Schema::builder();
