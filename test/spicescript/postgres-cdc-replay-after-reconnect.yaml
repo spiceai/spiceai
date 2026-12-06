@@ -239,9 +239,14 @@ steps:
     eventually: 60s
     when: *killed
   # `v`'s and `g`'s next checkpoints, after Spice reconnected, acknowledge what
-  # they applied before it.
+  # they applied before it. In the object-native state location there is no
+  # in-memory tier, so these never tick: a change is served only once it is
+  # committed, so the queries above, which saw `v`'s delete and `g`'s last
+  # update, already put the kill below after those changes are durable.
   - wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: v }, increases: true, timeout: 90s }
+    only: as-written
   - wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: g }, increases: true, timeout: 90s }
+    only: as-written
   # Killed after `v` checkpoints.
   - kill-spiced: {}
     when: { reconnect: kill-after-checkpoint }
@@ -268,4 +273,10 @@ steps:
   - query: SELECT id, n FROM v
     eventually: 30s
   - query: SELECT id, rtrim(substr(t, 1, 12), ' g') AS t, length(t) AS len FROM g WHERE id = 0
+    eventually: 30s
+  # A truncate and its replacement row share a transaction. Only the replacement
+  # has a value to embed; its vector comes from the model defined above.
+  - source-exec: { src: "BEGIN; TRUNCATE g; INSERT INTO g VALUES (42, 'after'); COMMIT" }
+  - query: SELECT id, t, t_embedding[1] AS length, t_embedding[2] AS marker FROM g
+    oracle-sql: SELECT id, t, length(t)::real AS length, 1::real AS marker FROM g
     eventually: 30s

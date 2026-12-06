@@ -99,8 +99,8 @@ pub(crate) async fn post(
         "ai_decision",
         input = %serde_json::to_string(&request).unwrap_or_default()
     );
-    span.in_scope(|| tracing::info!(target: "task_history", model = %request.model, "labels"));
     crate::task_history::correlation::record_task_history_trace_id(&span, &context);
+    span.in_scope(|| tracing::info!(target: "task_history", model = %request.model, "labels"));
 
     // From here on, every response but a 200 emits an ERROR event, which is what marks
     // the `ai_decision` row as failed: the exporter derives `error_message` from ERROR
