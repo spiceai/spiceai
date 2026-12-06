@@ -440,10 +440,13 @@ waits on the cache's disk.
   it. `wait_idle` covers that removal.
 - **Crash.** Blocks written before a crash have no size on record, so they
   are never served; a read learns the size from the store, and the next
-  reconcile removes blocks of a path the table does not keep. See `Cacheable`
-  in `crates/object-store-cache/src/store.rs` for the one case this does not
-  cover (an overwrite of a cached path followed by a crash mid-upload), which
-  Cayenne's write-once names exclude.
+  reconcile removes blocks of a path the table does not keep. The one case
+  this does not cover is an overwrite of the path followed by a crash
+  mid-upload: once a read learns the size of the object the store then
+  holds, whatever that size, every crashed-upload block that is a full block
+  of that object is served as its bytes (`Cacheable` in
+  `crates/object-store-cache/src/store.rs`). Cayenne's write-once names
+  exclude it.
 
 Uploads claim no blocks, so no read waits on one: a read while the upload's
 blocks are still queued fetches from the store, and its fill may be written

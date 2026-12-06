@@ -137,10 +137,11 @@ use crate::node_cache::{
 /// Uploads rely on it too. An upload's blocks are written while it runs, so
 /// a crash before it completes leaves blocks with no size, which are never
 /// served until a read learns the object's size from the store. If the
-/// path held a cached object before and the crash left the store holding
-/// another object of the same size there, those blocks would be served as
-/// its bytes: this needs an overwrite of a cached path, through the wrapper
-/// or around it, followed by a crash mid-upload. Cayenne never overwrites a
+/// store holds other bytes at the path after the crash, whatever their size,
+/// a read that learns their size is then served each of those blocks that is
+/// a full block of that object, as its bytes: this needs an overwrite of the
+/// path, through the wrapper or around it, followed by a crash mid-upload.
+/// Cayenne never overwrites a
 /// cacheable path: data files get fresh `UUIDv7` names
 /// (`crates/vortex/src/persistent/sink.rs:628`, `1651-1654`) and deletion
 /// vectors are `delete_{uuidv7}.arrow`
