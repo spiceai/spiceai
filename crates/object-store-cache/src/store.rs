@@ -36,9 +36,9 @@ limitations under the License.
 //! written: the cache never blocks a change. See [`Cacheable`] for what the
 //! cache relies on instead.
 //!
-//! Write-through caching (cache on write): the store write completes first;
-//! only then are the bytes admitted. A successful put or completed multipart
-//! upload of a cacheable path serves the blocks written from its bytes,
+//! Write-through caching (cache on write): blocks written from an upload's
+//! bytes are served only once the store holds the upload. A successful put
+//! or completed multipart upload of a cacheable path serves those blocks,
 //! with the object's size and the e-tag and version the store reported,
 //! unless another change of the path overlapped the upload. A multipart
 //! upload's blocks are written as its parts arrive, and are removed unless
@@ -133,6 +133,18 @@ use crate::node_cache::{
 /// Under the contract they are blocks of a path that is never written again,
 /// so they are never served as another object's bytes; they stay until the
 /// caller's next [`NodeCache::evict_unreferenced`] or a reclaim removes them.
+///
+/// Uploads rely on it too. An upload's blocks are written while it runs, so
+/// a crash before it completes leaves blocks with no size, which are never
+/// served until a read learns the object's size from the store. If the
+/// path held a cached object before and the crash left the store holding
+/// another object of the same size there, those blocks would be served as
+/// its bytes: this needs an overwrite of a cached path, through the wrapper
+/// or around it, followed by a crash mid-upload. Cayenne never overwrites a
+/// cacheable path: data files get fresh `UUIDv7` names
+/// (`crates/vortex/src/persistent/sink.rs:628`, `1651-1654`) and deletion
+/// vectors are `delete_{uuidv7}.arrow`
+/// (`crates/cayenne/src/provider/delete/vector_io.rs:737`).
 ///
 /// [`NodeCache::evict_unreferenced`]: crate::NodeCache::evict_unreferenced
 pub type Cacheable = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
