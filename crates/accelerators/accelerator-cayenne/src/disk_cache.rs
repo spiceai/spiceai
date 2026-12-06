@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cayenne::{CAYENNE_DOCS_URL as CAYENNE_DOCS, CAYENNE_VNEXT_PARAM};
+use data_accelerator_api::storage::DiskCacheMount;
 use runtime_component::ClusterRole;
 
 /// The node disk cache's budget in MiB for Cayenne data in an `s3://`
@@ -98,11 +99,13 @@ enum DiskCacheBudget {
     /// `runtime.params.cayenne_disk_cache_mb`, in bytes.
     Configured(u64),
     /// `runtime.params.cayenne_disk_cache_path` without a size: the whole
-    /// volume less the free-space floor.
+    /// volume less the free-space floor. In a container, only on a volume of
+    /// its own ([`budget_for_mount`]).
     MostOfVolume,
     /// Neither setting, not in a container: half the volume.
     HalfOfVolume,
-    /// Neither setting, in a container: an eighth of memory, in bytes.
+    /// Neither setting, in a container: an eighth of memory, in bytes. Only on
+    /// a volume of its own ([`budget_for_mount`]).
     EighthOfMemory(u64),
 }
 
@@ -179,6 +182,36 @@ fn disk_cache_budget_bytes(
         (DiskCacheBudget::MostOfVolume | DiskCacheBudget::HalfOfVolume, None) => memory(),
     };
     (bytes.max(MIB), basis)
+}
+
+/// The budget once the cache directory's mount is known, or, when the cache
+/// stays off, the volume as its INFO line names it. In a container, the
+/// container's root filesystem and a Kubernetes `emptyDir` report the node's
+/// disk, not the container's storage limit, so the default stays off there
+/// and a path without a size gets the memory share rather than most of the
+/// node's disk. A mount that is unknown (not Linux) or of its own keeps the
+/// budget.
+fn budget_for_mount(
+    budget: DiskCacheBudget,
+    in_container: bool,
+    mount: Option<&DiskCacheMount>,
+    total_memory: u64,
+) -> Result<DiskCacheBudget, String> {
+    let volume = match mount {
+        _ if !in_container => return Ok(budget),
+        None | Some(DiskCacheMount::Mounted) => return Ok(budget),
+        Some(DiskCacheMount::ContainerRoot { fstype }) => {
+            format!("on the container's root filesystem ({fstype})")
+        }
+        Some(DiskCacheMount::EmptyDir) => "on a Kubernetes emptyDir volume".to_string(),
+    };
+    match budget {
+        DiskCacheBudget::Configured(_) => Ok(budget),
+        DiskCacheBudget::MostOfVolume => Ok(DiskCacheBudget::EighthOfMemory(
+            disk_cache_default_budget_bytes(total_memory),
+        )),
+        DiskCacheBudget::EighthOfMemory(_) | DiskCacheBudget::HalfOfVolume => Err(volume),
+    }
 }
 
 /// What this process does about the node disk cache.
@@ -350,10 +383,12 @@ fn create_disk_cache_dir(dir: &std::path::Path) -> std::io::Result<()> {
 enum DiskCacheVolumeProbe {
     /// The configured directory could not be created.
     Unusable(std::io::Error),
-    /// The filesystem-type check's verdict, and the volume's total size
-    /// when the check passed and the size could be read.
+    /// The filesystem-type check's verdict, the mount the directory is on
+    /// when it could be found, and the volume's total size when the check
+    /// passed and the size could be read.
     Checked {
         refusal: Result<Option<data_accelerator_api::storage::DiskCacheVolumeRefusal>, String>,
+        mount: Option<DiskCacheMount>,
         total: Option<u64>,
     },
 }
@@ -371,8 +406,10 @@ fn probe_disk_cache_volume(
     if create && let Err(error) = create_disk_cache_dir(dir) {
         return DiskCacheVolumeProbe::Unusable(error);
     }
-    let refusal = data_accelerator_api::storage::disk_cache_volume_refusal(dir)
-        .map_err(|error| error.to_string());
+    let (refusal, mount) = match data_accelerator_api::storage::disk_cache_volume(dir) {
+        Ok(volume) => (Ok(volume.refusal), volume.mount),
+        Err(error) => (Err(error.to_string()), None),
+    };
     let total = if matches!(refusal, Ok(None)) {
         dir.ancestors()
             .find(|p| p.exists())
@@ -381,7 +418,11 @@ fn probe_disk_cache_volume(
     } else {
         None
     };
-    DiskCacheVolumeProbe::Checked { refusal, total }
+    DiskCacheVolumeProbe::Checked {
+        refusal,
+        mount,
+        total,
+    }
 }
 
 /// The WARN line for an empty `runtime.params.cayenne_disk_cache_path`.
@@ -516,6 +557,16 @@ fn disk_cache_volume_refused_message(
     )
 }
 
+/// The INFO line for the default cache left off in a container because `dir`
+/// is `volume`, on the node's disk: the container's root filesystem or an
+/// `emptyDir`.
+fn disk_cache_node_disk_message(location: &str, dir: &std::path::Path, volume: &str) -> String {
+    format!(
+        "The Cayenne disk cache is off: '{}' is {volume}, whose free space is the node's disk, not this container's storage limit, so every read of Cayenne data in '{location}' goes to the object store. To turn it on, mount a volume and set `runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` to a folder on it, or set `runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` to the most MiB the cache may use here. See: {CAYENNE_DOCS}",
+        dir.display()
+    )
+}
+
 /// What the volume-type probe of `dir` means for the cache: when it stays
 /// off, the line to log and whether it is a warning; `None` when it may open.
 /// A volume whose type is unknown may be tmpfs or remote, so it keeps the
@@ -602,7 +653,7 @@ async fn open_disk_cache(
         probe_disk_cache_volume(&probe_dir, dir_configured, probe_volume.as_ref())
     })
     .await;
-    let (refusal, volume_total) = match probe {
+    let (refusal, mount, volume_total) = match probe {
         Ok(DiskCacheVolumeProbe::Unusable(error)) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
@@ -610,11 +661,16 @@ async fn open_disk_cache(
             );
             return;
         }
-        Ok(DiskCacheVolumeProbe::Checked { refusal, total }) => (refusal, total),
+        Ok(DiskCacheVolumeProbe::Checked {
+            refusal,
+            mount,
+            total,
+        }) => (refusal, mount, total),
         Err(join) => (
             Err(format!(
                 "the check of the cache volume's filesystem type did not finish: {join}"
             )),
+            None,
             None,
         ),
     };
@@ -626,6 +682,16 @@ async fn open_disk_cache(
         }
         return;
     }
+    let budget = match budget_for_mount(budget, in_container, mount.as_ref(), total_memory) {
+        Ok(budget) => budget,
+        Err(volume) => {
+            tracing::info!(target: "runtime::builder",
+                "{}",
+                disk_cache_node_disk_message(&location, &dir, &volume)
+            );
+            return;
+        }
+    };
     let (budget_bytes, basis) =
         disk_cache_budget_bytes(budget, volume_total, in_container, total_memory);
     let cache = match object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
@@ -683,12 +749,12 @@ async fn open_disk_cache(
 mod test {
     use super::{
         CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
-        ClusterRole, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, create_disk_cache_dir,
-        disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
-        disk_cache_locked_message, disk_cache_non_s3_message, disk_cache_open_failed_message,
-        disk_cache_opened_message, disk_cache_unusable_path_message,
-        disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
-        in_container_from,
+        ClusterRole, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, DiskCacheMount,
+        budget_for_mount, create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
+        disk_cache_default_budget_bytes, disk_cache_locked_message, disk_cache_node_disk_message,
+        disk_cache_non_s3_message, disk_cache_open_failed_message, disk_cache_opened_message,
+        disk_cache_unusable_path_message, disk_cache_volume_refused_message,
+        disk_cache_volume_verdict, format_bytes, in_container_from,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
@@ -757,6 +823,33 @@ mod test {
             budget,
             in_container,
             total_memory: MEMORY,
+        }
+    }
+
+    /// The budget the cache opens with for these settings, or the volume
+    /// its INFO line names when it stays off, with the cache directory on
+    /// `mount` (`None`: no mountinfo, as on macOS).
+    fn decide_on(
+        entries: &[(&str, &str)],
+        in_container: bool,
+        mount: Option<&DiskCacheMount>,
+    ) -> Result<DiskCacheBudget, String> {
+        match decide_in(
+            entries,
+            Some(&state("s3://bucket/state/")),
+            None,
+            in_container,
+        ) {
+            DiskCacheDecision::Open { budget, .. } => {
+                budget_for_mount(budget, in_container, mount, MEMORY)
+            }
+            other => panic!("expected the cache to open, got {other:?}"),
+        }
+    }
+
+    fn overlay_root() -> DiskCacheMount {
+        DiskCacheMount::ContainerRoot {
+            fstype: "overlay".to_string(),
         }
     }
 
@@ -936,6 +1029,119 @@ mod test {
         assert_eq!(
             disk_cache_budget_bytes(DiskCacheBudget::EighthOfMemory(8 * GIB), None, true, MEMORY),
             (8 * GIB, DiskCacheBasis::EighthOfMemory)
+        );
+    }
+
+    /// Outside a container the mount changes nothing: half the volume, or
+    /// most of it with the path set, on any mount or with no mountinfo.
+    #[test]
+    fn outside_a_container_the_mount_changes_nothing() {
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/mnt/nvme/spice-cache");
+        let root = DiskCacheMount::ContainerRoot {
+            fstype: "ext4".to_string(),
+        };
+        for mount in [None, Some(&root), Some(&DiskCacheMount::Mounted)] {
+            assert_eq!(
+                decide_on(&[vnext], false, mount),
+                Ok(DiskCacheBudget::HalfOfVolume),
+                "{mount:?}"
+            );
+            assert_eq!(
+                decide_on(&[vnext, path], false, mount),
+                Ok(DiskCacheBudget::MostOfVolume),
+                "{mount:?}"
+            );
+        }
+    }
+
+    /// In a container, a cache directory on a volume of its own (a
+    /// persistent volume, host path or Docker volume) keeps today's sizes:
+    /// an eighth of memory, or most of the volume with the path set.
+    #[test]
+    fn in_a_container_a_volume_of_its_own_keeps_the_default() {
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/cache/spice");
+        assert_eq!(
+            decide_on(&[vnext], true, Some(&DiskCacheMount::Mounted)),
+            Ok(DiskCacheBudget::EighthOfMemory(8 * GIB))
+        );
+        assert_eq!(
+            decide_on(&[vnext, path], true, Some(&DiskCacheMount::Mounted)),
+            Ok(DiskCacheBudget::MostOfVolume)
+        );
+    }
+
+    /// In a container, the default cache on the container's root
+    /// filesystem or an `emptyDir` stays off and names the volume.
+    #[test]
+    fn in_a_container_the_default_is_off_on_the_node_disk() {
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        assert_eq!(
+            decide_on(&[vnext], true, Some(&overlay_root())),
+            Err("on the container's root filesystem (overlay)".to_string())
+        );
+        assert_eq!(
+            decide_on(&[vnext], true, Some(&DiskCacheMount::EmptyDir)),
+            Err("on a Kubernetes emptyDir volume".to_string())
+        );
+    }
+
+    /// In a container, a path on the container's root filesystem or an
+    /// `emptyDir` without a size gets an eighth of memory, not most of a
+    /// volume whose size is the node's disk.
+    #[test]
+    fn in_a_container_a_path_on_the_node_disk_gets_an_eighth_of_memory() {
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/scratch/spice-cache");
+        for mount in [overlay_root(), DiskCacheMount::EmptyDir] {
+            assert_eq!(
+                decide_on(&[vnext, path], true, Some(&mount)),
+                Ok(DiskCacheBudget::EighthOfMemory(8 * GIB)),
+                "{mount:?}"
+            );
+        }
+    }
+
+    /// A configured size applies on any mount, in a container or not; and
+    /// with no mountinfo (not Linux) a container keeps the default.
+    #[test]
+    fn a_configured_size_applies_on_any_mount() {
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/scratch/spice-cache");
+        let mb = (CAYENNE_DISK_CACHE_MB_PARAM, "512");
+        let root = overlay_root();
+        for mount in [
+            None,
+            Some(&root),
+            Some(&DiskCacheMount::EmptyDir),
+            Some(&DiskCacheMount::Mounted),
+        ] {
+            for container in [false, true] {
+                for entries in [&[vnext, mb][..], &[vnext, mb, path][..]] {
+                    assert_eq!(
+                        decide_on(entries, container, mount),
+                        Ok(DiskCacheBudget::Configured(512 * MIB)),
+                        "{entries:?} {mount:?} in a container: {container}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            decide_on(&[vnext], true, None),
+            Ok(DiskCacheBudget::EighthOfMemory(8 * GIB))
+        );
+    }
+
+    #[test]
+    fn node_disk_line_says_why_and_how_to_turn_it_on() {
+        assert_eq!(
+            disk_cache_node_disk_message(
+                "s3://bucket/state/",
+                Path::new("/app/.spice/data/cache/objects"),
+                "on the container's root filesystem (overlay)"
+            ),
+            "The Cayenne disk cache is off: '/app/.spice/data/cache/objects' is on the container's root filesystem (overlay), whose free space is the node's disk, not this container's storage limit, so every read of Cayenne data in 's3://bucket/state/' goes to the object store. To turn it on, mount a volume and set `runtime.params.cayenne_disk_cache_path` to a folder on it, or set `runtime.params.cayenne_disk_cache_mb` to the most MiB the cache may use here. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

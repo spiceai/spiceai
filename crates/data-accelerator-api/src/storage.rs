@@ -182,24 +182,75 @@ pub enum DiskCacheVolumeError {
     NoMount { path: std::path::PathBuf },
 }
 
-/// Why a node disk cache must not be kept at `path`, or `None` when it may.
-/// Blocking: it reads `/proc` on Linux; on other platforms it refuses nothing.
+/// Which filesystem a node disk cache's directory is on, as it bears on the
+/// default size in a container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskCacheMount {
+    /// The container's root filesystem (the mount at `/`, usually
+    /// `overlay`), whose free space is the node's disk, not the container's
+    /// storage limit.
+    ContainerRoot { fstype: String },
+    /// A Kubernetes `emptyDir` volume: a folder on the node's disk, whose
+    /// free space is the node's, not the pod's ephemeral-storage limit.
+    EmptyDir,
+    /// A filesystem mounted at or above the directory: a persistent volume,
+    /// a host path or a Docker volume.
+    Mounted,
+}
+
+/// What `/proc/self/mountinfo` says about a node disk cache's volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCacheVolume {
+    /// Why the cache must not be kept there, or `None` when it may.
+    pub refusal: Option<DiskCacheVolumeRefusal>,
+    /// The mount the directory is on; `None` where there is no mountinfo
+    /// (not Linux).
+    pub mount: Option<DiskCacheMount>,
+}
+
+/// A Kubernetes `emptyDir` volume's folder on the node, as it appears in a
+/// mountinfo root field.
+#[cfg(any(target_os = "linux", test))]
+const EMPTY_DIR_ROOT_MARKER: &str = "/volumes/kubernetes.io~empty-dir/";
+
+#[cfg(any(target_os = "linux", test))]
+fn disk_cache_volume_of_mount(mount: &MountInfo) -> DiskCacheVolume {
+    let placement = if mount.mount_point == Path::new("/") {
+        DiskCacheMount::ContainerRoot {
+            fstype: mount.fstype.clone(),
+        }
+    } else if mount.root.contains(EMPTY_DIR_ROOT_MARKER) {
+        DiskCacheMount::EmptyDir
+    } else {
+        DiskCacheMount::Mounted
+    };
+    DiskCacheVolume {
+        refusal: disk_cache_refusal_of_fstype(&mount.fstype),
+        mount: Some(placement),
+    }
+}
+
+/// The volume holding `path` (or its nearest existing ancestor): why a node
+/// disk cache must not be kept there, and which mount it is. Blocking: it
+/// reads `/proc` on Linux; on other platforms it refuses nothing and knows no
+/// mount.
 ///
 /// # Errors
 ///
 /// On Linux, when the volume's filesystem type cannot be found; the caller
 /// must then not keep a cache there.
-pub fn disk_cache_volume_refusal(
-    path: &Path,
-) -> Result<Option<DiskCacheVolumeRefusal>, DiskCacheVolumeError> {
+pub fn disk_cache_volume(path: &Path) -> Result<DiskCacheVolume, DiskCacheVolumeError> {
     #[cfg(target_os = "linux")]
     {
-        Ok(disk_cache_refusal_of_fstype(&mount_of(path)?.fstype))
+        Ok(disk_cache_volume_of_mount(&mount_of(path)?))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
-        Ok(None)
+        Ok(DiskCacheVolume {
+            refusal: None,
+            mount: None,
+        })
     }
 }
 
@@ -239,15 +290,17 @@ fn normalize_detection_path(path: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|_| absolute_path.clone())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountInfo {
     major_minor: String,
+    /// The path within the source filesystem that is mounted (field 4).
+    root: String,
     mount_point: std::path::PathBuf,
     fstype: String,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn find_longest_matching_mount(path: &Path, mountinfo: &str) -> Option<MountInfo> {
     mountinfo
         .lines()
@@ -256,13 +309,14 @@ fn find_longest_matching_mount(path: &Path, mountinfo: &str) -> Option<MountInfo
         .max_by_key(|mount| mount.mount_point.components().count())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_mountinfo_line(line: &str) -> Option<MountInfo> {
     // mountinfo format:
     // mount_id parent_id major:minor root mount_point mount_options optional - fstype source super_options
     let (before_sep, after_sep) = line.split_once(" - ")?;
     let before_fields: Vec<&str> = before_sep.split(' ').collect();
     let major_minor = before_fields.get(2)?;
+    let root = before_fields.get(3)?;
     let mount_point = before_fields.get(4)?;
 
     let after_fields: Vec<&str> = after_sep.split(' ').collect();
@@ -270,12 +324,13 @@ fn parse_mountinfo_line(line: &str) -> Option<MountInfo> {
 
     Some(MountInfo {
         major_minor: (*major_minor).to_string(),
+        root: unescape_mountinfo_path(root),
         mount_point: std::path::PathBuf::from(unescape_mountinfo_path(mount_point)),
         fstype: (*fstype).to_string(),
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn unescape_mountinfo_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut output = String::with_capacity(path.len());
@@ -658,7 +713,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn unescapes_mountinfo_paths() {
         assert_eq!(
@@ -667,7 +721,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn finds_longest_matching_mount() {
         let mountinfo = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 259:0 / /mnt/local\\040ssd rw - ext4 /dev/nvme0n1 rw";
@@ -677,7 +730,6 @@ mod tests {
         assert_eq!(mount.fstype, "ext4");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn detects_tmpfs_fstype() {
         let mountinfo =
@@ -688,7 +740,6 @@ mod tests {
         assert!(is_in_memory_fstype(&mount.fstype));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn classifies_network_filesystems_as_network_tier() {
         // An NFS mount parses with an `nfs4` fstype (no block device), and is the
@@ -706,6 +757,72 @@ mod tests {
         for fstype in ["ext4", "xfs", "btrfs", "apfs", "tmpfs"] {
             assert!(!is_network_fstype(fstype), "{fstype} should not be network");
         }
+    }
+
+    /// The volume of `path` in a captured `/proc/self/mountinfo`.
+    fn volume_in(mountinfo: &str, path: &str) -> DiskCacheVolume {
+        let mount = find_longest_matching_mount(Path::new(path), mountinfo)
+            .unwrap_or_else(|| panic!("no mount contains {path}"));
+        disk_cache_volume_of_mount(&mount)
+    }
+
+    fn mounted_at(mount: DiskCacheMount) -> DiskCacheVolume {
+        DiskCacheVolume {
+            refusal: None,
+            mount: Some(mount),
+        }
+    }
+
+    /// In a Docker container (`docker run -v <named volume>:/data alpine cat
+    /// /proc/self/mountinfo`), the root is `overlay` and a named volume is a
+    /// mount of its own.
+    #[test]
+    fn classifies_mounts_in_a_docker_container() {
+        let mountinfo = include_str!("../tests/fixtures/mountinfo/docker-named-volume.txt");
+        let overlay = mounted_at(DiskCacheMount::ContainerRoot {
+            fstype: "overlay".to_string(),
+        });
+        for path in ["/", "/srv/.spice/data/cache/objects", "/app"] {
+            assert_eq!(volume_in(mountinfo, path), overlay, "{path}");
+        }
+        for path in ["/data", "/data/cache/objects"] {
+            assert_eq!(
+                volume_in(mountinfo, path),
+                mounted_at(DiskCacheMount::Mounted),
+                "{path}"
+            );
+        }
+    }
+
+    /// In a Kubernetes pod (kind, with an `emptyDir` at `/scratch`, a
+    /// memory `emptyDir` at `/memscratch` and a persistent volume claim at
+    /// `/cache`), each kind of volume is told apart.
+    #[test]
+    fn classifies_mounts_in_a_kubernetes_pod() {
+        let mountinfo = include_str!("../tests/fixtures/mountinfo/kubernetes-pod.txt");
+        assert_eq!(
+            volume_in(mountinfo, "/app/.spice/data/cache/objects"),
+            mounted_at(DiskCacheMount::ContainerRoot {
+                fstype: "overlay".to_string()
+            })
+        );
+        assert_eq!(
+            volume_in(mountinfo, "/scratch/cache"),
+            mounted_at(DiskCacheMount::EmptyDir)
+        );
+        assert_eq!(
+            volume_in(mountinfo, "/cache/objects"),
+            mounted_at(DiskCacheMount::Mounted)
+        );
+        assert_eq!(
+            volume_in(mountinfo, "/memscratch/cache"),
+            DiskCacheVolume {
+                refusal: Some(DiskCacheVolumeRefusal::InMemory {
+                    fstype: "tmpfs".to_string()
+                }),
+                mount: Some(DiskCacheMount::Mounted),
+            }
+        );
     }
 
     #[cfg(target_os = "linux")]

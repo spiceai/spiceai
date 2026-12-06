@@ -708,7 +708,16 @@ was observed on a cluster.
 v1 is on by default wherever it has data to serve: when the first
 object-native catalog is created under `cayenne_vnext: enabled` and an
 `s3://` state location. This includes a dataset added after startup by DDL or
-a Spicepod reload.
+a Spicepod reload. In a container, the default is on only when the cache
+directory is on a mount of its own (a persistent volume, host path or Docker
+volume): on the container's root filesystem (the mount at `/`, usually
+`overlay`) or a Kubernetes `emptyDir` (a mount whose mountinfo root contains
+`/volumes/kubernetes.io~empty-dir/`), it stays off with one INFO line, since
+both are the node's disk. `cayenne_disk_cache_path` without a size there gets
+the eighth of memory below, not most of the volume, and `cayenne_disk_cache_mb`
+applies anywhere (`budget_for_mount` in the Cayenne accelerator's
+`disk_cache.rs`, classified against mountinfo captured in Docker and in a kind
+pod).
 Its budget is not read from free space: unset, it is eight times the segment
 cache's default, an eighth of the process's memory clamped to
 [2 GiB, 16 GiB], from the same memory source
@@ -719,7 +728,7 @@ pressure. Refused: in-memory filesystems (tmpfs, which Kubernetes counts as
 container memory, and ramfs) and network or remote filesystems (NFS, SMB,
 Ceph, Lustre, 9p, virtiofs and FUSE, but not `fuseblk`); detection reads
 `/proc/self/mountinfo` and is Linux-only
-(`disk_cache_volume_refusal` in `crates/data-accelerator-api/src/storage.rs`).
+(`disk_cache_volume` in `crates/data-accelerator-api/src/storage.rs`).
 When the filesystem type cannot be found, the cache stays off with the
 open-failure WARN.
 Sizing from the ephemeral-storage entitlement (passed in by the operator
@@ -795,6 +804,9 @@ volume less the reserve when `cayenne_disk_cache_path` is set; otherwise half
 the volume, or in a container (`KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 `/run/.containerenv`, or a cgroup memory limit) an eighth of memory clamped to
 2–16 GiB, because a container sees the node's disk, not its own disk limit.
+In a container, a cache directory on the root filesystem or an `emptyDir`
+leaves the default off, and gets the eighth of memory when only
+`cayenne_disk_cache_path` is set.
 A volume whose size cannot be read gets the eighth of memory. The runtime makes and registers
 the decision at startup; the first object-native catalog runs it
 (`disk_cache_decision` and `install_disk_cache` in
@@ -814,7 +826,10 @@ the decision at startup; the first object-native catalog runs it
 4. `cayenne_disk_cache_path` that cannot be created or is not a directory: no
    cache, one warning. The cache directory on an in-memory or a network or
    remote filesystem: no cache; one warning when either setting is given, one
-   info line otherwise. A relative path is against the working directory; the
+   info line otherwise. In a container with `cayenne_disk_cache_mb` unset, the
+   directory on the container's root filesystem or a Kubernetes `emptyDir`:
+   no cache and one info line when the path is unset; an eighth of memory when
+   it is set. A relative path is against the working directory; the
    reserve and budget are measured on the chosen directory's volume.
 5. Open fails: no cache, one warning (locked: another process uses the
    directory; otherwise the cause). A platform without the cache's file APIs
@@ -864,6 +879,7 @@ or snapshot asserts:
 - INFO when the first object-native catalog opens the cache: ``The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 1.6 TiB, half of its volume. Set `runtime.params.cayenne_disk_cache_mb` to change the size, or `cayenne_disk_cache_path` to use another disk. See: <docs>``. In a container: ``… up to 8.0 GiB, an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.cayenne_disk_cache_mb` to change it.``; with only the path set: ``… up to 170.0 GiB, most of its volume. Set `runtime.params.cayenne_disk_cache_mb` to limit it.``; with a configured budget, the line ends ``set by `runtime.params.cayenne_disk_cache_mb`. See: <docs>``. When the volume's reserve lowers the capacity: ``The Cayenne disk cache for data in '<location>' is on at '<dir>': 512 MiB of its 64.0 GiB budget (set by `runtime.params.cayenne_disk_cache_mb`), as the cache leaves 15.0 GiB free on its volume (15.5 GiB free now). See: <docs>``. At a capacity of 0, the line begins `The Cayenne disk cache for data in '<location>' has no room` and names the fix.
 - INFO when the first object-native catalog uses a non-`s3://` location with no configured budget: ``The Cayenne disk cache is off: it caches only `s3://` locations, so every read of Cayenne data in '<location>' goes to the object store. See: <docs>``.
 - WARN (INFO when neither setting is given): `The Cayenne disk cache is off: '<dir>' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in '<location>' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: <docs>`, and the same for a network or remote filesystem.
+- INFO in a container when neither setting is given and the cache directory is on the node's disk: ``The Cayenne disk cache is off: '<dir>' is on the container's root filesystem (overlay), whose free space is the node's disk, not this container's storage limit, so every read of Cayenne data in '<location>' goes to the object store. To turn it on, mount a volume and set `runtime.params.cayenne_disk_cache_path` to a folder on it, or set `runtime.params.cayenne_disk_cache_mb` to the most MiB the cache may use here. See: <docs>``; for an `emptyDir`, `is on a Kubernetes emptyDir volume`.
 - WARN when the cache cannot be opened, or its volume's filesystem type cannot be found: `The Cayenne disk cache is off: failed to open it at '<dir>', so every read of Cayenne data in '<location>' goes to the object store. Cause: <error>. See: <docs>`.
 - WARN when the size is set but the cache cannot apply (no `cayenne_vnext`, a cluster role, no or a non-`s3://` location, a value that is not a number), naming the reason and the fix.
 - WARN, at most once a minute: `The Cayenne disk cache at '<dir>' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '<dir>'. Last cause: <error>. See: <docs>`
