@@ -2190,10 +2190,16 @@ async fn aborted_upload_on_a_full_cache_evicts_nothing_else() {
         || gated.gated_puts.load(Ordering::SeqCst) > 0,
     )
     .await;
-    let aborted = tokio::spawn(async move { up.abort().await });
     // The abort's eviction advances the path's generation before it waits for
-    // the write at the gate.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // the write at the gate, so the gate opens only after that.
+    let before = testing::path_generation(&cache, NS, p.as_ref());
+    let aborted = tokio::spawn(async move { up.abort().await });
+    poll_until(
+        Duration::from_secs(5),
+        "the abort's eviction advanced the generation",
+        || testing::path_generation(&cache, NS, p.as_ref()) > before,
+    )
+    .await;
     gated.open_gate();
     aborted.await.expect("abort task").expect("abort");
     cache.wait_idle().await;

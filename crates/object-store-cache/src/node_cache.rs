@@ -1403,6 +1403,21 @@ pub fn pending_claims(cache: &NodeCache) -> usize {
         .count()
 }
 
+/// The eviction generation of `path` in `namespace`, advanced by each
+/// eviction of it while it has reads, uploads or holds; 0 when it has none.
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn path_generation(cache: &NodeCache, namespace: &str, path: &str) -> u64 {
+    cache
+        .core
+        .gates
+        .lock()
+        .stores
+        .get(namespace)
+        .and_then(|by_path| by_path.get(path))
+        .map_or(0, |gate| gate.generation)
+}
+
 impl NodeCache {
     /// Opens the cache in `config.dir`, creating the directory (mode `0700`)
     /// if needed. A slab whose files do not verify is dropped and the rest
