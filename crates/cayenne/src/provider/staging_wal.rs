@@ -855,6 +855,19 @@ impl PreparedStagedAppend {
         }
     }
 
+    /// The snapshot this append commits to. An append into the current snapshot
+    /// at its final keys commits to the snapshot current now, under the apply's
+    /// locks, which a rewrite may have replaced since the append started (see
+    /// `commit_final_key_write`); every other append commits to its target.
+    fn commit_target_snapshot_id(&self) -> String {
+        if self.target_kind == StagingWalTargetKind::CurrentSnapshot
+            && self.table.is_final_key_write(&self.staging_snapshot_id)
+        {
+            return self.table.get_current_snapshot_id();
+        }
+        self.target_snapshot_id.clone()
+    }
+
     fn ensure_current_snapshot_target_unchanged(&self) -> Result<()> {
         if self.target_kind != StagingWalTargetKind::CurrentSnapshot {
             return Ok(());
@@ -864,12 +877,11 @@ impl PreparedStagedAppend {
         if current_snapshot_id == self.target_snapshot_id {
             return Ok(());
         }
-        // An append at its final keys has no staging WAL to resolve: it is not
-        // committed, its files are orphans, and it can be retried.
+        // An append at its final keys commits to whichever snapshot is current
+        // when it commits ([`Self::commit_target_snapshot_id`]); it has no
+        // staging WAL naming the one it started against.
         if self.table.is_final_key_write(&self.staging_snapshot_id) {
-            return Err(Error::WriteConflict {
-                table: self.table.table_name().to_string(),
-            });
+            return Ok(());
         }
 
         Err(Error::IncompleteWrite {
@@ -916,7 +928,10 @@ impl PreparedStagedAppend {
         let _fence = self.table.lock_listing_fence_write_owned().await;
         self.ensure_current_snapshot_target_unchanged()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &self.commit_target_snapshot_id(),
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -956,7 +971,10 @@ impl PreparedStagedAppend {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
         self.ensure_current_snapshot_target_unchanged()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &self.commit_target_snapshot_id(),
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table

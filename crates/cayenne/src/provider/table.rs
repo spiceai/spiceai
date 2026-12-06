@@ -11727,6 +11727,15 @@ impl CayenneTableProvider {
     /// in that snapshot's manifest, which is what makes them part of the table.
     /// Nothing is copied, moved, listed or deleted.
     ///
+    /// `target_snapshot_id` is the snapshot current at commit, which may not be
+    /// `directory`: a rewrite that encodes without holding writers off can
+    /// replace the current snapshot while the append writes. In the object-native
+    /// location that is no obstacle, because every snapshot's files share the
+    /// table's one directory and a file's key does not name its snapshot
+    /// ([`Self::data_file_key`]): the files already sit where the new snapshot
+    /// names them, and the rewrite neither named nor retired them. Only a layout
+    /// with a directory per snapshot requires the two to match.
+    ///
     /// When the commit fails, its outcome may still be that it landed, so the
     /// files are neither deleted nor held any longer: from then on the table's
     /// state decides. A commit that names them keeps them; otherwise they are
@@ -11742,8 +11751,10 @@ impl CayenneTableProvider {
         directory: &str,
         target_snapshot_id: &str,
     ) -> Result<()> {
+        let path = &self.table_metadata.path;
         ensure!(
-            directory == target_snapshot_id,
+            directory == target_snapshot_id
+                || (Self::is_flat(path, directory) && Self::is_flat(path, target_snapshot_id)),
             InternalSnafu {
                 table: self.table_metadata.table_name.clone(),
                 message: format!(
@@ -92583,6 +92594,7 @@ mod tests {
     }
 
     mod layered_upsert_state;
+    mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod object_native_unknown_outcome_reopen;
