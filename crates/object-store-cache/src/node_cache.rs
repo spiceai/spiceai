@@ -1711,6 +1711,7 @@ impl NodeCache {
         // A failure has turned the namespace off: the upload's blocks are
         // then refused.
         let _evicted = hold.evict(vec![Arc::clone(&path)]).await;
+        let refused = ns.is_disabled();
         let ticket = {
             let mut gates = core.gates.lock();
             let gate = gates
@@ -1748,6 +1749,7 @@ impl NodeCache {
             ticket,
             feed: Some(feed),
             fed: 0,
+            refused,
         }
     }
 
@@ -3176,6 +3178,9 @@ pub(crate) struct Upload {
     feed: Option<mpsc::UnboundedSender<Feed>>,
     /// Bytes fed so far: the offset of the next payload.
     fed: u64,
+    /// The namespace was off once the upload's path was evicted, so none of
+    /// its blocks are written and ending it has nothing to remove.
+    refused: bool,
 }
 
 impl Upload {
@@ -3253,6 +3258,9 @@ impl Upload {
     fn spawn_fail(&mut self) -> Option<JoinHandle<()>> {
         let hold = self.hold.take()?;
         self.feed = None;
+        if self.refused {
+            return None;
+        }
         let path = Arc::clone(&self.path);
         let ticket = Arc::clone(&self.ticket);
         let pending = Pending::new(&self.core);

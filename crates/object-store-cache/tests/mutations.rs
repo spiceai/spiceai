@@ -730,12 +730,13 @@ async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
         "the namespace is off: read from the store"
     );
     assert_eq!(cache.disabled().len(), 1, "the namespace is off");
-    // The put's eviction, then the cleanup of the upload the cache could
-    // not take: each fails and leaves its record unwritten.
+    // The put's eviction fails and its discard record cannot be written: two
+    // errors. The namespace is then off, so the upload writes no block and
+    // its end evicts nothing again.
     assert_eq!(
         cache.stats().evict_errors - errors,
-        4,
-        "each failed eviction and each unwritten record are counted"
+        2,
+        "the failed eviction and the unwritten record are counted once"
     );
     let last = cache.last_error().expect("an error is recorded");
     assert!(
