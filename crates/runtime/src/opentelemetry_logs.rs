@@ -1295,7 +1295,14 @@ mod tests {
         let hexed = builder.finish();
         let expected: Vec<Option<String>> = ids
             .iter()
-            .map(|id| Some(id.iter().map(|byte| format!("{byte:02x}")).collect()))
+            .map(|id| {
+                Some(
+                    id.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<Vec<_>>()
+                        .concat(),
+                )
+            })
             .collect();
         let actual: Vec<Option<String>> = hexed.iter().map(|v| v.map(str::to_string)).collect();
         assert_eq!(actual, expected);
@@ -1467,7 +1474,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_builder_panics_become_request_errors() {
-        let result = run_batch_builder((), |_| panic!("injected batch-builder failure")).await;
+        let result = run_batch_builder((), |()| panic!("injected batch-builder failure")).await;
         let Err(status) = result else {
             panic!("a batch-builder panic must fail the request");
         };
