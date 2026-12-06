@@ -27,9 +27,10 @@ limitations under the License.
 //! budget.
 //!
 //! A merge drops its claim or reservation before its compaction-lock guard, so
-//! the guard's release sees it gone: a merge plan that declined while claims
-//! were held waits here for them to clear, and the release of the last
-//! claimant's guard asks for the pass.
+//! the guard's release sees it gone: a merge plan that declined while claims or
+//! reservations were held waits here for them to clear, and the release of the
+//! last claimant's guard asks for the merge a pending delete held back, when
+//! that merge is owed a pass.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -42,7 +43,8 @@ use parking_lot::Mutex;
 pub(crate) struct ProtectedMergeClaims {
     next_claim_id: u64,
     claims: Vec<ProtectedMergeClaim>,
-    /// A merge plan that saw claims declined, and waits for every claim to clear.
+    /// A merge plan that saw claims or reservations declined, and waits for
+    /// every one to clear.
     waiter: bool,
 }
 
