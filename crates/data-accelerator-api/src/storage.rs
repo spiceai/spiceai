@@ -441,26 +441,25 @@ fn probe_storage_perf_blocking(path: &std::path::Path) -> StoragePerf {
     perf.unwrap_or_default()
 }
 
-/// Available and total bytes on the filesystem backing `path` (the mount whose
-/// mount point is the longest prefix of the canonicalized path), or `None` when
+/// Available and total bytes on the filesystem backing `path`, or `None` when
 /// undetectable / remote / empty. Best-effort, for a low-disk startup warning: a
 /// full data or spill volume turns a memory-pressure spill into a crash.
+///
+/// One `statvfs` of `path` (or of its nearest existing ancestor, when `path` is not
+/// created yet), so the answer comes from the filesystem that actually holds it.
+/// Enumerating mounts instead (`sysinfo::Disks`) makes macOS initialise the main
+/// `CFBundle`, which reads every entry in the executable's directory: about 20 s per
+/// process for a test binary in a crowded `target/*/deps` (#17181).
 #[must_use]
 pub fn disk_space_bytes(path: &str) -> Option<(u64, u64)> {
     if path.is_empty() {
         return None;
     }
-    let target = std::path::Path::new(path);
-    let target = target
-        .canonicalize()
-        .unwrap_or_else(|_| target.to_path_buf());
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    disks
-        .list()
-        .iter()
-        .filter(|disk| target.starts_with(disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().components().count())
-        .map(|disk| (disk.available_space(), disk.total_space()))
+    let stats = Path::new(path)
+        .ancestors()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| fs4::statvfs(dir).ok())?;
+    Some((stats.available_space(), stats.total_space()))
 }
 
 /// Resolve measured storage performance for `path`, off the async runtime (the
@@ -507,6 +506,19 @@ pub async fn probe_storage_perf_async(path: &str) -> StoragePerf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_space_of_a_path_not_created_yet_is_its_nearest_existing_ancestors() {
+        let existing = std::env::temp_dir();
+        let missing = existing.join("spice-disk-space-test-missing/a/b");
+        assert!(!missing.exists(), "{} must not exist", missing.display());
+        let (_, expected_total) = disk_space_bytes(existing.to_str().expect("temp dir is UTF-8"))
+            .expect("temp dir has stats");
+        let (available, total) = disk_space_bytes(missing.to_str().expect("UTF-8"))
+            .expect("an uncreated path resolves to its existing ancestor's filesystem");
+        assert_eq!(total, expected_total);
+        assert!(available <= total);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
