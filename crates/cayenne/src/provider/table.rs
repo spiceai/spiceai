@@ -4164,9 +4164,9 @@ pub struct CayenneTableProvider {
     post_write_compaction_state: Arc<AtomicU8>,
     /// Maintenance ticks running on this table, shared with write clones
     /// ([`MaintenanceTickRunning`]): compaction triggers, write-driven or
-    /// periodic, mem-tier checkpoint ticks and cold-tier ticks. A periodic tick
-    /// runs with none of the flags the drain reads, so [`Self::quiesce`] waits for
-    /// this to fall to zero once it has closed maintenance.
+    /// periodic, and cold-tier ticks. A periodic tick runs with none of the flags
+    /// the drain reads, so [`Self::quiesce`] waits for this to fall to zero once
+    /// it has closed maintenance.
     maintenance_ticks_running: Arc<AtomicUsize>,
     /// The runtime the table was opened on, if any. A pass asked for outside
     /// any runtime, as when a compaction-lock guard or wait is dropped there,
@@ -5129,11 +5129,18 @@ pub(crate) struct CompactionLock {
     /// own, when set.
     #[cfg(test)]
     manifest_rebuild_backoff_override: ParkingMutex<Option<Duration>>,
-    /// Test-only seam a mem-tier checkpoint tick or a cold-tier tick runs once it
-    /// has marked itself running and passed its admission re-check. Consumed on
-    /// first fire.
+    /// Test-only seam a cold-tier tick runs once it has marked itself running
+    /// and passed its admission re-check. Consumed on first fire.
     #[cfg(test)]
-    maintenance_tick_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    cold_tier_tick_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam a cold-tier GC runs just before it lists the datalake.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    cold_gc_list_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam a cold-tier GC runs just before its first delete.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    cold_gc_delete_hook: ParkingMutex<Option<TestPrePublishHook>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
     /// before it reads whether a request was raised while the pass ran
     /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
@@ -5324,9 +5331,25 @@ impl CompactionLock {
         }
     }
 
-    /// Fire (and consume) [`Self::maintenance_tick_hook`].
-    async fn run_maintenance_tick_hook(&self) {
-        let hook = self.maintenance_tick_hook.lock().take();
+    /// Fire (and consume) [`Self::cold_tier_tick_hook`].
+    async fn run_cold_tier_tick_hook(&self) {
+        let hook = self.cold_tier_tick_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::cold_gc_list_hook`].
+    async fn run_cold_gc_list_hook(&self) {
+        let hook = self.cold_gc_list_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::cold_gc_delete_hook`].
+    async fn run_cold_gc_delete_hook(&self) {
+        let hook = self.cold_gc_delete_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -9773,12 +9796,17 @@ impl CayenneTableProvider {
         let prefix = cold_url.prefix().clone();
         let object_store_url_str = cold_url.object_store().as_str().to_string();
 
+        // Closing maintenance ends the sweep before its next storage request: the
+        // tick that runs it holds `quiesce` until it returns, and an orphan this
+        // pass leaves is swept by a later pass, the replacement's included.
+        let mut closed = self.maintenance_close.subscribe();
         // GC ROOT: the current manifest's referenced URLs.
-        let live: HashSet<String> = match self
-            .catalog
-            .list_cold_tier_files(&self.table_metadata.table_id)
-            .await
-        {
+        let live_files = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => return,
+            files = self.catalog.list_cold_tier_files(&self.table_metadata.table_id) => files,
+        };
+        let live: HashSet<String> = match live_files {
             Ok(files) => files.into_iter().map(|f| f.file_url).collect(),
             Err(error) => {
                 tracing::warn!(
@@ -9793,8 +9821,18 @@ impl CayenneTableProvider {
 
         // Every `.vortex` object actually present under the cold prefix.
         let mut on_store: Vec<String> = Vec::new();
+        #[cfg(test)]
+        self.compaction_lock.run_cold_gc_list_hook().await;
         let mut listing = store.list(Some(&prefix));
-        while let Some(meta) = listing.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return,
+                next = listing.next() => next,
+            };
+            let Some(meta) = next else {
+                break;
+            };
             let meta = match meta {
                 Ok(meta) => meta,
                 Err(error) => {
@@ -9843,6 +9881,13 @@ impl CayenneTableProvider {
         let mut retired_cache_paths = HashSet::new();
         let mut retired_listing_dirs = HashSet::new();
         for full_url in to_delete {
+            #[cfg(test)]
+            self.compaction_lock.run_cold_gc_delete_hook().await;
+            // Once maintenance closes, issue no further delete; the deletes
+            // already made are counted and their caches evicted below.
+            if self.is_maintenance_closed() {
+                break;
+            }
             // Map the absolute URL back to the store-relative path for deletion.
             let Some(rel) = full_url.strip_prefix(object_store_url_str.as_str()) else {
                 continue;
@@ -28171,22 +28216,24 @@ impl CayenneTableProvider {
     /// of this instance is running or will start: every scheduler and periodic
     /// tick checks the flag set here, and the drain below waits out a pass that
     /// was already running, including one holding `compaction_lock`, and every
-    /// compaction trigger, mem-tier checkpoint tick and cold-tier tick, each of
-    /// which marks itself running before it re-checks admission.
+    /// compaction trigger and cold-tier tick, each of which marks itself running
+    /// before it re-checks admission. The exception is a mem-tier checkpoint
+    /// tick already past its check of the flag: it is not waited for, and runs
+    /// its checkpoint to its end.
     ///
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
     /// merge's wait for the visibility lock, the deletion-vector count's catalog
     /// read, a manifest-rebuild retry's backoff, and the write-driven task's
-    /// merge-selection read and its wait for `write_lock`. The rest of the
-    /// maintenance this waits for runs to its end, even where it waits for a
-    /// writer, a publish or a catalog read: a step holding `compaction_lock` (a
-    /// position-delete rewrite's waits for writers and publishes included), a
-    /// scheduled inline checkpoint, which takes `write_lock`, a mem-tier
-    /// checkpoint tick, a cold-tier tick's promotion, datalake merge and GC, an
-    /// orphaned-DV sweep, a snapshot-directory sweep and the file deletions it
-    /// started, a manifest rebuild, and queued retention, statistics and
-    /// listing-refresh passes.
+    /// merge-selection read and its wait for `write_lock`. A cold-tier GC reads
+    /// no further and issues no further delete. The rest of the maintenance this
+    /// waits for runs to its end, even where it waits for a writer, a publish or
+    /// a catalog read: a step holding `compaction_lock` (a position-delete
+    /// rewrite's waits for writers and publishes included), a scheduled inline
+    /// checkpoint, which takes `write_lock`, a cold-tier tick's promotion and
+    /// datalake merge, a GC delete already issued, an orphaned-DV sweep, a
+    /// snapshot-directory sweep and the file deletions it started, a manifest
+    /// rebuild, and queued retention, statistics and listing-refresh passes.
     ///
     /// Reads and writes through this instance keep working; only maintenance
     /// stops. Idempotent. Callers must not hold `write_lock` or
@@ -28212,10 +28259,10 @@ impl CayenneTableProvider {
                 "Failed to drain queued maintenance while quiescing the table"
             );
         }
-        // A periodic compaction trigger, mem-tier checkpoint tick or cold-tier
-        // tick sets none of the flags the drain reads. One marked before the
-        // close returns once its current step ends (see above); one marked after
-        // it sees the close and returns.
+        // A periodic compaction trigger or a cold-tier tick sets none of the
+        // flags the drain reads. One marked before the close returns once its
+        // current step ends (see above); one marked after it sees the close and
+        // returns.
         while self.maintenance_ticks_running.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -55032,13 +55079,14 @@ impl super::compaction::ColdTierPromotionRunner for CayenneTableProvider {
         }
         // Marked before the admission re-check, as a compaction trigger is: either
         // this tick sees the close and returns, or `quiesce` sees the mark and
-        // waits for the tick, whose GC holds nothing else the drain waits for.
+        // waits for the tick, whose GC holds nothing else the drain waits for and
+        // stops once maintenance closes.
         let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
         if !self.maintenance_still_admitted() {
             return;
         }
         #[cfg(test)]
-        self.compaction_lock.run_maintenance_tick_hook().await;
+        self.compaction_lock.run_cold_tier_tick_hook().await;
         // Moving data rewrites the table from its in-memory view, which may miss
         // rows after a write whose commit outcome is unknown.
         if self.ensure_publication_outcome_known().is_err() {
@@ -55107,15 +55155,6 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
         if self.is_maintenance_closed() {
             return;
         }
-        // Marked before the admission re-check, as a compaction trigger is: either
-        // this tick sees the close and returns, or `quiesce` sees the mark and
-        // waits for its checkpoint, which holds no flag the drain reads.
-        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
-        if !self.maintenance_still_admitted() {
-            return;
-        }
-        #[cfg(test)]
-        self.compaction_lock.run_maintenance_tick_hook().await;
         // Background tick OUTCOME telemetry (`cayenne_mem_tier_checkpoint_tick_total`):
         // attributes a stalled deferred slot ack to the trigger path vs the checkpoint
         // body. A flat-zero `fired` under a growing WAL backlog is the smoking gun the
@@ -58941,21 +58980,20 @@ mod tests {
         );
     }
 
-    /// Parks a mem-tier checkpoint tick (`cold_tier` false) or a cold-tier tick
-    /// just past its admission re-check, then quiesces the table. Returns whether
-    /// the tick parked, whether `quiesce` was still waiting 200 ms later, whether
-    /// it returned once the tick was released, whether the tick returned, and the
-    /// running-tick count once `quiesce` returned. The table has neither tier, so
-    /// a released tick finds no work.
-    async fn quiesce_beside_a_parked_maintenance_tick(
-        table_name: &str,
-        cold_tier: bool,
-    ) -> (bool, bool, bool, bool, usize) {
+    /// `quiesce` waits for a cold-tier tick that passed its admission re-check
+    /// before the close. Its promotion and datalake merge also take
+    /// `compaction_lock`, which the drain's barrier waits for, but its GC holds
+    /// nothing the drain waits for, so without its running mark its deletes could
+    /// outlive the hand-over. The tick is parked just past that re-check, on a
+    /// table with no cold tier, so a released tick finds no work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_waits_for_a_running_cold_tier_tick() {
+        let table_name = "quiesce_waits_for_cold_tier_tick";
         let ctx = SessionContext::new();
         let (provider, _tmp) = seeded_key_rewrite_table(table_name, &ctx).await;
         let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        *provider.compaction_lock.maintenance_tick_hook.lock() = Some(Box::new(move || {
+        *provider.compaction_lock.cold_tier_tick_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
                 let _ = parked_tx.send(());
                 let _ = release_rx.await;
@@ -58963,15 +59001,12 @@ mod tests {
         }));
         let ticking = provider.clone_for_write();
         let tick = tokio::spawn(async move {
-            if cold_tier {
-                <CayenneTableProvider as super::super::compaction::ColdTierPromotionRunner>::run_cold_tier_promotion_tick(&ticking).await;
-            } else {
-                ticking.run_mem_tier_checkpoint_tick_now().await;
-            }
+            <CayenneTableProvider as super::super::compaction::ColdTierPromotionRunner>::run_cold_tier_promotion_tick(&ticking).await;
         });
         let parked = tokio::time::timeout(Duration::from_secs(10), parked_rx)
             .await
             .is_ok_and(|parked| parked.is_ok());
+        let ticks_while_parked = provider.maintenance_ticks_running.load(Ordering::SeqCst);
         let quiescing = provider.clone_for_write();
         let mut quiesce = Box::pin(async move { quiescing.quiesce().await });
         let mut quiesced = tokio::time::timeout(Duration::from_millis(200), quiesce.as_mut())
@@ -58988,35 +59023,150 @@ mod tests {
         let returned = tokio::time::timeout(Duration::from_secs(10), tick)
             .await
             .is_ok_and(|joined| joined.is_ok());
-        (parked, waited, quiesced, returned, ticks_once_quiesced)
-    }
-
-    /// `quiesce` waits for a mem-tier checkpoint tick that passed its admission
-    /// re-check before the close. The tick holds no flag the drain reads, so
-    /// without its running mark its checkpoint could still commit, and
-    /// acknowledge its source, after the replacement took the table over.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn quiesce_waits_for_a_running_mem_tier_checkpoint_tick() {
         assert_eq!(
-            quiesce_beside_a_parked_maintenance_tick("quiesce_waits_for_mem_tier_tick", false)
-                .await,
-            (true, true, true, true, 0),
-            "quiesce waits for the running mem-tier tick, and returns once it has"
+            (
+                parked,
+                ticks_while_parked,
+                waited,
+                quiesced,
+                returned,
+                ticks_once_quiesced
+            ),
+            (true, 1, true, true, true, 0),
+            "quiesce waits for the running cold-tier tick, and returns once it has"
         );
     }
 
-    /// `quiesce` waits for a cold-tier tick that passed its admission re-check
-    /// before the close. Its promotion and datalake merge also take
-    /// `compaction_lock`, which the drain's barrier waits for, but its GC holds
-    /// nothing the drain waits for, so without its running mark its deletes could
-    /// outlive the hand-over.
+    /// A table with a cold tier on an in-memory store that holds `orphans`
+    /// `.vortex` objects no manifest names, with a GC grace of zero: a first GC
+    /// pass marks them and a second deletes them.
+    async fn cold_tier_table_with_orphans(
+        table_name: &str,
+        orphans: usize,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn ObjectStore>,
+        Vec<ObjectStorePath>,
+        tempfile::TempDir,
+    ) {
+        use crate::metadata::ObjectStoreConfig;
+        use object_store::memory::InMemory;
+
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir created");
+        let metadata_dir = temp_dir.path().join("metadata");
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}/cayenne.db",
+                metadata_dir
+                    .to_str()
+                    .expect("metadata path should be UTF-8")
+            ))
+            .expect("catalog created"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let cold_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_cold_object_store(ObjectStoreConfig {
+                url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
+                store: Arc::clone(&cold_store),
+            })
+            .create(CreateTableOptions {
+                table_name: table_name.to_string(),
+                schema,
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    cold_tier_location: Some("s3://cold-gc-close/root".to_string()),
+                    cold_tier_gc_interval_ms: 0,
+                    cold_tier_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("cold-tier table created");
+        let mut paths = Vec::with_capacity(orphans);
+        for i in 0..orphans {
+            let path = ObjectStorePath::from(format!(
+                "root/{}/data/orphan-{i}.vortex",
+                provider.table_metadata.datalake_dir_segment()
+            ));
+            cold_store
+                .put(&path, b"orphan".to_vec().into())
+                .await
+                .expect("put an orphan object");
+            paths.push(path);
+        }
+        (provider, cold_store, paths, temp_dir)
+    }
+
+    /// How many of `paths` the store still holds.
+    async fn objects_present(store: &Arc<dyn ObjectStore>, paths: &[ObjectStorePath]) -> usize {
+        let mut present = 0;
+        for path in paths {
+            if store.head(path).await.is_ok() {
+                present += 1;
+            }
+        }
+        present
+    }
+
+    /// A cold-tier GC that maintenance closes under issues no further delete. The
+    /// tick that runs it holds `quiesce` until it returns, so a sweep that went on
+    /// would hold a dataset reload for every object left to delete. The orphans it
+    /// leaves are swept by a later pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn quiesce_waits_for_a_running_cold_tier_tick() {
+    async fn a_cold_tier_gc_issues_no_delete_once_maintenance_closes() {
+        let (provider, cold_store, paths, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_close_deletes", 3).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_orphaned_first_seen.lock().len();
+        let quiescing = provider.clone_for_write();
+        *provider.compaction_lock.cold_gc_delete_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move { quiescing.quiesce().await })
+        }));
+        provider.run_cold_tier_gc_tick().await;
+        let marked_after = provider.cold_gc_orphaned_first_seen.lock().len();
         assert_eq!(
-            quiesce_beside_a_parked_maintenance_tick("quiesce_waits_for_cold_tier_tick", true)
-                .await,
-            (true, true, true, true, 0),
-            "quiesce waits for the running cold-tier tick, and returns once it has"
+            (
+                marked,
+                provider.is_maintenance_closed(),
+                objects_present(&cold_store, &paths).await,
+                marked_after,
+            ),
+            (3, true, 3, 3),
+            "a GC that maintenance closed before its first delete deletes nothing, and keeps \
+             its marks"
+        );
+    }
+
+    /// A cold-tier GC that maintenance closes under stops listing the datalake,
+    /// which is most of a sweep's time on a large one, so it marks no orphan and
+    /// deletes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_stops_listing_once_maintenance_closes() {
+        let (provider, cold_store, paths, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_close_listing", 3).await;
+        let quiescing = provider.clone_for_write();
+        *provider.compaction_lock.cold_gc_list_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move { quiescing.quiesce().await })
+        }));
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_orphaned_first_seen.lock().len();
+        assert_eq!(
+            (
+                provider.is_maintenance_closed(),
+                marked,
+                objects_present(&cold_store, &paths).await,
+            ),
+            (true, 0, 3),
+            "a GC that maintenance closed before its listing marks no orphan and deletes nothing"
         );
     }
 
