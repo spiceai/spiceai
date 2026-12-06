@@ -4142,6 +4142,12 @@ pub struct CayenneTableProvider {
     /// pass runs is re-evaluated once it ends
     /// (see [`coalesced_task_state_after_signal`]).
     post_write_compaction_state: Arc<AtomicU8>,
+    /// Compaction triggers running on this table, write-driven or periodic,
+    /// shared with write clones ([`CompactionTriggerRunning`]). A periodic tick
+    /// runs its trigger with none of the flags the drain reads, so
+    /// [`Self::quiesce`] waits for this to fall to zero once it has closed
+    /// maintenance.
+    compaction_triggers_running: Arc<AtomicUsize>,
     /// The runtime the table was opened on, if any. A pass asked for outside
     /// any runtime, as when a compaction-lock guard or wait is dropped there,
     /// runs on it when there is no dedicated compaction runtime and it is a
@@ -5060,6 +5066,12 @@ pub(crate) struct CompactionLock {
     /// Consumed on first fire.
     #[cfg(test)]
     bake_slot_hook: ParkingMutex<Option<TestBakeSlotHook>>,
+    /// Test-only seam a compaction trigger's count of the table's deletion
+    /// vectors runs before its catalog read, inside the read the close of
+    /// maintenance ends ([`CayenneTableProvider::refresh_key_deletion_vector_count`]).
+    /// Consumed on first fire.
+    #[cfg(test)]
+    deletion_vector_count_hook: ParkingMutex<Option<TestPrePublishHook>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
     /// before it reads whether a request was raised while the pass ran
     /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
@@ -5229,6 +5241,14 @@ impl CompactionLock {
     /// Fire (and consume) [`Self::barrier_hook`].
     async fn run_barrier_hook(&self) {
         let hook = self.barrier_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::deletion_vector_count_hook`].
+    async fn run_deletion_vector_count_hook(&self) {
+        let hook = self.deletion_vector_count_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -14410,6 +14430,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
+            compaction_triggers_running: Arc::new(AtomicUsize::new(0)),
             maintenance_runtime: tokio::runtime::Handle::try_current().ok(),
             maintenance_close: Arc::new(tokio::sync::watch::channel(false).0),
             maintenance_closed: Arc::new(AtomicBool::new(false)),
@@ -17058,6 +17079,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
+            compaction_triggers_running: Arc::clone(&self.compaction_triggers_running),
             maintenance_runtime: self.maintenance_runtime.clone(),
             maintenance_close: Arc::clone(&self.maintenance_close),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
@@ -25703,16 +25725,27 @@ impl CayenneTableProvider {
 
     /// Count the key deletion vectors this table's metastore holds, for
     /// [`Self::deletion_vector_reclaim_decision`]: one metastore read, on a
-    /// key-delete table only. A failed read leaves the previous count.
+    /// key-delete table only. A failed read leaves the previous count, as does a
+    /// read that the close of this instance's maintenance ends, so
+    /// [`Self::quiesce`] does not wait for the catalog.
     async fn refresh_key_deletion_vector_count(&self) {
         if self.pk_deletion_strategy.is_position_based() || self.should_capture_positions() {
             return;
         }
-        match self
-            .catalog
-            .get_table_delete_files(&self.table_metadata.table_id)
-            .await
-        {
+        let mut closed = self.maintenance_close.subscribe();
+        let read = async {
+            #[cfg(test)]
+            self.compaction_lock.run_deletion_vector_count_hook().await;
+            self.catalog
+                .get_table_delete_files(&self.table_metadata.table_id)
+                .await
+        };
+        let files = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => return,
+            files = read => files,
+        };
+        match files {
             Ok(files) => self.context.set_key_deletion_vector_files(
                 files
                     .iter()
@@ -28047,7 +28080,11 @@ impl CayenneTableProvider {
     /// directory the replacement is reading. After this returns no maintenance
     /// of this instance is running or will start: every scheduler and periodic
     /// tick checks the flag set here, and the drain below waits out a pass that
-    /// was already running, including one holding `compaction_lock`.
+    /// was already running, including one holding `compaction_lock` and a
+    /// compaction trigger a periodic tick runs. Such a trigger returns promptly:
+    /// its waits for the bake slot, for `write_lock` and for the catalog end
+    /// once maintenance closes, and its wait for a whole-table reclaim permit
+    /// within [`RECLAIM_PERMIT_CEILING_RECHECK`].
     ///
     /// Reads and writes through this instance keep working; only maintenance
     /// stops. Idempotent. Callers must not hold `write_lock` or
@@ -28071,6 +28108,12 @@ impl CayenneTableProvider {
                 %error,
                 "Failed to drain queued maintenance while quiescing the table"
             );
+        }
+        // A compaction trigger a periodic tick runs sets none of the flags the
+        // drain reads. One marked before the close returns promptly (see above);
+        // one marked after it sees the close and returns.
+        while self.compaction_triggers_running.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if !already_closed {
             tracing::debug!(
@@ -54288,12 +54331,38 @@ fn auto_unsized_at_open_message(dataset: &str, error: &dyn std::fmt::Display) ->
     )
 }
 
+/// A compaction trigger's mark on its table's
+/// [`CayenneTableProvider::compaction_triggers_running`], cleared when the
+/// trigger returns, however it returns.
+struct CompactionTriggerRunning<'a>(&'a AtomicUsize);
+
+impl<'a> CompactionTriggerRunning<'a> {
+    fn enter(running: &'a AtomicUsize) -> Self {
+        running.fetch_add(1, Ordering::SeqCst);
+        Self(running)
+    }
+}
+
+impl Drop for CompactionTriggerRunning<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[async_trait::async_trait]
 impl super::compaction::CompactionRunner for CayenneTableProvider {
     async fn run_compaction_trigger(&self) -> std::result::Result<bool, String> {
         // A quiesced instance has been replaced or removed; its periodic tick may
         // still fire until the last copy drops, and must do nothing.
         if self.is_maintenance_closed() {
+            return Ok(false);
+        }
+        // Marked before the admission re-check, which pairs with `quiesce`'s
+        // close: either this trigger sees the close and returns, or `quiesce`
+        // sees the mark and waits for the trigger to return. A periodic tick
+        // runs this with no other mark the drain reads.
+        let _running = CompactionTriggerRunning::enter(&self.compaction_triggers_running);
+        if !self.maintenance_still_admitted() {
             return Ok(false);
         }
         // Compaction rewrites the table from its in-memory view, which may miss
@@ -54482,13 +54551,13 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             bake_owed,
             bake_trigger,
         );
-        // A close of this instance's maintenance (a reload or removal, which also
-        // ends a bake's wait for the bake slot) made before this point stops the
-        // pass here, since `quiesce` waits for it and the deletion-vector count
-        // below reads the catalog with no admission check of its own. A pass past
-        // this point when the close lands runs on: each later step re-checks
-        // admission once it takes the compaction lock.
-        if !self.maintenance_still_admitted() {
+        // Once this instance's maintenance has closed (a reload or removal, which
+        // also ends a bake's wait for the bake slot), the pass stops here rather
+        // than read the catalog again: `quiesce` waits for it to return. A close
+        // that lands after this point ends the deletion-vector count's read, and
+        // every later step that changes the table re-checks admission under the
+        // compaction lock.
+        if self.is_maintenance_closed() {
             return Ok(baked);
         }
         // The whole-table reclaim below reads how many key deletion vectors the
@@ -58425,6 +58494,80 @@ mod tests {
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, table_name).await,
             vec![(0, 0), (1, 10), (2, 20), (3, 30)]
+        );
+    }
+
+    /// `quiesce` waits for a compaction trigger a periodic tick runs, which sets
+    /// none of the flags the drain reads and holds no lock while it counts the
+    /// table's deletion vectors, and the close ends that count's catalog read.
+    /// The test runs the trigger the tick runs, parks it in that read, and
+    /// quiesces the table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiesce_waits_for_a_periodic_pass_and_ends_its_catalog_read() {
+        use super::super::compaction::CompactionRunner as _;
+
+        const UNREAD_DELETION_VECTOR_COUNT: usize = 987_654;
+        let table_name = "quiesce_ends_a_periodic_count_read";
+        let ctx = SessionContext::new();
+        let (provider, _tmp) = seeded_key_rewrite_table(table_name, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let (parked, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let reading = Arc::new(AtomicBool::new(false));
+        let read_flag = Arc::clone(&reading);
+        *provider.compaction_lock.deletion_vector_count_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                struct EndsRead(Arc<AtomicBool>);
+                impl Drop for EndsRead {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                read_flag.store(true, Ordering::SeqCst);
+                let _ends = EndsRead(read_flag);
+                let _ = parked.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let periodic = provider.clone_for_write();
+        let pass = tokio::spawn(async move { periodic.run_compaction_trigger().await });
+        let parked = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+            .await
+            .is_ok_and(|parked| parked.is_ok());
+        provider
+            .context
+            .set_key_deletion_vector_files(UNREAD_DELETION_VECTOR_COUNT);
+        let quiesced = tokio::time::timeout(Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        let reading_once_quiesced = reading.load(Ordering::SeqCst);
+        let triggers_once_quiesced = provider.compaction_triggers_running.load(Ordering::SeqCst);
+        let _ = release.send(());
+        let pass = tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        assert_eq!(
+            (
+                settled,
+                parked,
+                quiesced,
+                reading_once_quiesced,
+                triggers_once_quiesced,
+                pass,
+                provider.context.key_deletion_vector_files(),
+            ),
+            (
+                true,
+                true,
+                true,
+                false,
+                0,
+                Some(Ok(false)),
+                UNREAD_DELETION_VECTOR_COUNT
+            ),
+            "quiesce returns once the periodic pass has returned, its catalog read \
+             ended by the close and its count unchanged"
         );
     }
 
@@ -78797,10 +78940,13 @@ mod tests {
         // inputs: the bake folded the prefix, leaving fewer than the
         // `keep_recent + 2` runs a bake needs.
         let choice = next_bake_slot_choice(&provider);
-        let free_slot = provider
-            .bake_seq_prefix_protected_snapshots_on_trigger(&mut false)
-            .await
-            .ok();
+        let free_slot = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.bake_seq_prefix_protected_snapshots_on_trigger(&mut false),
+        )
+        .await
+        .ok()
+        .map(std::result::Result::ok);
         let free_slot = (
             bake_slot_choice_within_10s(choice).await,
             free_slot,
@@ -78835,7 +78981,7 @@ mod tests {
                 (false, Some(false), Some(Some(false)), 1, Vec::new()),
                 (
                     Some(false),
-                    Some(false),
+                    Some(Some(false)),
                     0,
                     vec![CompactionOutcome::DeclinedNoCandidates]
                 ),
@@ -78903,6 +79049,9 @@ mod tests {
             .try_acquire_owned()
             .expect("the table's own bake slot is free");
         let choice = next_bake_slot_choice(&provider);
+        // The outcomes recorded before the compactor stops are not under test
+        // here; from now on only the pass it hands back records any.
+        let _ = crate::provider::maintenance_metrics::recorded_compactions::take(NAME);
         semaphore.close();
         let waited = bake_slot_choice_within_10s(choice).await;
         // A count no pass would read from the catalog: a pass that went on past
@@ -78913,8 +79062,10 @@ mod tests {
         let quiesced = tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
             .await
             .is_ok();
+        // Outcomes of every kind: a pass that went on past its bake would record
+        // its later steps' declines.
         let while_held = (
-            bake_outcomes(NAME),
+            crate::provider::maintenance_metrics::recorded_compactions::take(NAME),
             provider.protected_snapshots.load_full().len(),
             provider.is_maintenance_closed(),
             provider.context.key_deletion_vector_files(),
