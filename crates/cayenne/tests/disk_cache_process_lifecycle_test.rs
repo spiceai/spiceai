@@ -252,7 +252,9 @@ async fn a_refused_cache_is_closed() {
         "s3://bucket/state/".to_string()
     ));
 
-    let second = open(second_dir.path()).await.expect("open the second cache");
+    let second = open(second_dir.path())
+        .await
+        .expect("open the second cache");
     let store = second.wrap(
         "s3://bucket/",
         Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>,
