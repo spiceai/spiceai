@@ -3762,9 +3762,16 @@ mod tests {
     #[tokio::test]
     async fn entry_writes_of_another_version_are_dropped() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cache = NodeCache::open(NodeCacheConfig::new(tmp.path(), 1 << 30))
-            .await
-            .expect("open");
+        // A fixed volume, so the capacity does not depend on the machine.
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(crate::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+        })
+        .await
+        .expect("open");
         let core = &cache.core;
         let ns = core.namespace("s3://bucket/");
         let b = core.tuning.block_bytes;

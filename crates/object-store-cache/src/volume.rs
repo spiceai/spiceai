@@ -38,6 +38,14 @@ pub trait VolumeSpace: Send + Sync + Debug {
     fn space(&self, dir: &Path) -> std::io::Result<Space>;
 }
 
+/// A volume whose space never changes: a cache given one has a capacity that
+/// does not depend on the free space of the machine it runs on (tests).
+impl VolumeSpace for Space {
+    fn space(&self, _dir: &Path) -> std::io::Result<Space> {
+        Ok(*self)
+    }
+}
+
 /// The volume's space reported by `fs4`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Statvfs;

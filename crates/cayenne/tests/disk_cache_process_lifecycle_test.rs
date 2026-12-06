@@ -18,6 +18,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// A cache in `dir` of `budget` bytes on a fixed, roomy volume, so no test
+/// depends on the free space of the machine it runs on.
+fn cache_config(
+    dir: impl Into<std::path::PathBuf>,
+    budget: u64,
+) -> object_store_cache::NodeCacheConfig {
+    object_store_cache::NodeCacheConfig {
+        volume: Arc::new(object_store_cache::Space {
+            total: 1 << 40,
+            available: 1 << 40,
+        }),
+        ..object_store_cache::NodeCacheConfig::new(dir, budget)
+    }
+}
+
 /// A runtime that shuts down before any object-native catalog is created
 /// disables its opener permanently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -47,12 +62,9 @@ async fn a_closed_disk_cache_is_not_returned_to_later_catalogs() {
     let dir = tempfile::TempDir::new().expect("cache dir");
     let cache_dir = dir.path().to_path_buf();
     assert!(cayenne::disk_cache::register_opener(move || async move {
-        let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
-            &cache_dir,
-            32 << 20,
-        ))
-        .await
-        .expect("open cache");
+        let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
+            .await
+            .expect("open cache");
         assert!(cayenne::disk_cache::install(
             cache,
             cache_dir,
@@ -82,11 +94,9 @@ async fn a_later_runtime_reopens_the_closed_cache_directory() {
     let dir = tempfile::TempDir::new().expect("cache dir");
     let register = |cache_dir: std::path::PathBuf| {
         cayenne::disk_cache::register_opener(move || async move {
-            let cache = object_store_cache::NodeCache::open(
-                object_store_cache::NodeCacheConfig::new(&cache_dir, 32 << 20),
-            )
-            .await
-            .expect("open the cache in the directory");
+            let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
+                .await
+                .expect("open the cache in the directory");
             assert!(cayenne::disk_cache::install(
                 cache,
                 cache_dir,
@@ -123,11 +133,9 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
         move || async move {
             started.notify_one();
             release.notified().await;
-            let cache = object_store_cache::NodeCache::open(
-                object_store_cache::NodeCacheConfig::new(&cache_dir, 32 << 20),
-            )
-            .await
-            .expect("open cache");
+            let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
+                .await
+                .expect("open cache");
             assert!(cayenne::disk_cache::install(
                 cache,
                 cache_dir,
@@ -155,11 +163,7 @@ async fn a_cancelled_first_catalog_does_not_leave_the_cache_off() {
 async fn reopens_within(dir: &std::path::Path, within: Duration) -> bool {
     let deadline = std::time::Instant::now() + within;
     loop {
-        let opened = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
-            dir,
-            32 << 20,
-        ))
-        .await;
+        let opened = object_store_cache::NodeCache::open(cache_config(dir, 32 << 20)).await;
         if opened.is_ok() {
             return true;
         }
@@ -189,11 +193,9 @@ async fn close_during_a_stuck_open_returns_within_its_time() {
         move || async move {
             started.notify_one();
             release.notified().await;
-            let cache = object_store_cache::NodeCache::open(
-                object_store_cache::NodeCacheConfig::new(&cache_dir, 32 << 20),
-            )
-            .await
-            .expect("open cache");
+            let cache = object_store_cache::NodeCache::open(cache_config(&cache_dir, 32 << 20))
+                .await
+                .expect("open cache");
             installed.store(
                 cayenne::disk_cache::install(cache, cache_dir, "s3://bucket/state/".to_string()),
                 Ordering::SeqCst,
@@ -242,9 +244,8 @@ async fn a_refused_cache_is_closed() {
     crate::common::require_process_per_test("it installs the process disk cache");
     let first_dir = tempfile::TempDir::new().expect("first dir");
     let second_dir = tempfile::TempDir::new().expect("second dir");
-    let open = |dir: &std::path::Path| {
-        object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(dir, 32 << 20))
-    };
+    let open =
+        |dir: &std::path::Path| object_store_cache::NodeCache::open(cache_config(dir, 32 << 20));
     let first = open(first_dir.path()).await.expect("open the first cache");
     assert!(cayenne::disk_cache::install(
         first,
@@ -316,10 +317,8 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     let open = || async {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let opened = object_store_cache::NodeCache::open(
-                object_store_cache::NodeCacheConfig::new(dir.path(), 32 << 20),
-            )
-            .await;
+            let opened =
+                object_store_cache::NodeCache::open(cache_config(dir.path(), 32 << 20)).await;
             match opened {
                 Err(object_store_cache::Error::Locked { .. })
                     if std::time::Instant::now() < deadline =>

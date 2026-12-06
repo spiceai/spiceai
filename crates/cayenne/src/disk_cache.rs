@@ -697,10 +697,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn error_reporter_exits_when_the_cache_closes() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let cache = NodeCache::open(object_store_cache::NodeCacheConfig::new(
-            dir.path(),
-            64 << 20,
-        ))
+        // A fixed volume, so the capacity does not depend on the machine.
+        let cache = NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..object_store_cache::NodeCacheConfig::new(dir.path(), 64 << 20)
+        })
         .await
         .expect("open the cache");
         let installed = Arc::new(Installed {

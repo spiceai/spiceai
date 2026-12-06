@@ -2578,10 +2578,10 @@ mod test {
             CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
             ClusterRole, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, create_disk_cache_dir,
             disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
-            disk_cache_files_failed_message, disk_cache_locked_message, disk_cache_non_s3_message, disk_cache_open_failed_message,
-            disk_cache_opened_message, disk_cache_unusable_path_message,
-            disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
-            in_container_from,
+            disk_cache_files_failed_message, disk_cache_locked_message, disk_cache_non_s3_message,
+            disk_cache_open_failed_message, disk_cache_opened_message,
+            disk_cache_unusable_path_message, disk_cache_volume_refused_message,
+            disk_cache_volume_verdict, format_bytes, in_container_from,
         };
         use data_accelerator_api::storage::DiskCacheVolumeRefusal;
         use spicepod::component::runtime::RuntimeState;
@@ -3046,9 +3046,14 @@ mod test {
             std::fs::write(&file, b"x").expect("write file");
             create_disk_cache_dir(&file).expect_err("a file is not a directory");
 
-            let cache = object_store_cache::NodeCache::open(
-                object_store_cache::NodeCacheConfig::new(&dir, 64 << 20),
-            )
+            // A fixed volume, so the capacity does not depend on the machine.
+            let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
+                volume: std::sync::Arc::new(object_store_cache::Space {
+                    total: 1 << 40,
+                    available: 1 << 40,
+                }),
+                ..object_store_cache::NodeCacheConfig::new(&dir, 64 << 20)
+            })
             .await
             .expect("open the cache in the configured directory");
             cache.close().await.expect("close");

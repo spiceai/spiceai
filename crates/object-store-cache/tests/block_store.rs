@@ -1241,10 +1241,10 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
         "the open must fail with two unreadable slabs"
     );
     assert_eq!(slab_names(tmp.path()), names, "no file changed");
-    let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
-        tmp.path(),
-        64 * MIB as u64,
-    ))
+    let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
+        budget_bytes: 64 * MIB as u64,
+        ..crate::support::config(tmp.path())
+    })
     .await;
     assert!(cache.is_err(), "the cache stays off: {:?}", cache.err());
     assert_eq!(slab_names(tmp.path()), names, "no file changed");

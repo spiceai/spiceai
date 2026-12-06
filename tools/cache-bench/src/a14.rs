@@ -864,9 +864,16 @@ mod tests {
     #[tokio::test]
     async fn disk_arms_cache_what_ships() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cache = NodeCache::open(NodeCacheConfig::new(dir.path(), 64 * MIB))
-            .await
-            .expect("open the cache");
+        // A fixed volume, so the capacity does not depend on the machine.
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(dir.path(), 64 * MIB)
+        })
+        .await
+        .expect("open the cache");
         let (mut cached, mut passed) = (0, 0);
         for c in cells() {
             let cacheable = cacheable(&cache, c.name);
