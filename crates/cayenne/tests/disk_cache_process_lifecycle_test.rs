@@ -110,6 +110,12 @@ async fn a_later_runtime_reopens_the_closed_cache_directory() {
         .expect("the first runtime's cache");
     cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
     drop(first);
+    // No await since the drop: nothing of the closed cache still holds the
+    // directory's lock.
+    let lock = std::fs::File::open(dir.path().join("lock")).expect("open the lock file");
+    lock.try_lock()
+        .expect("the closed and dropped cache released the directory lock");
+    drop(lock);
 
     assert!(register(dir.path().to_path_buf()));
     let second = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open())

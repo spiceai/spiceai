@@ -318,11 +318,14 @@ pub async fn close_process_disk_cache(within: Duration) {
         .max(CLOSE_FLOOR);
     let dir = installed.dir.display().to_string();
     let reporter = installed.reporter.lock().take();
+    // Closed first: a reporter on a runtime that is not polling it cannot
+    // keep the cache from closing, only the directory from being released.
     let closing = async {
+        let closed = installed.cache.close().await;
         if let Some(reporter) = reporter {
             let _ = reporter.await;
         }
-        installed.cache.close().await
+        closed
     };
     match tokio::time::timeout(within, closing).await {
         Ok(Ok(())) => {}
