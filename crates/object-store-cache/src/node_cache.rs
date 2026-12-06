@@ -804,13 +804,16 @@ pub struct NodeCache {
     writes: mpsc::Sender<WriteJob>,
     /// The lane uploads' blocks are written from, behind `writes`.
     uploads: mpsc::Sender<WriteJob>,
-    budget_task: JoinHandle<()>,
+    /// Taken by [`NodeCache::close`], which waits for it to stop.
+    budget_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for NodeCache {
     fn drop(&mut self) {
         self.core.closed.cancel();
-        self.budget_task.abort();
+        if let Some(task) = self.budget_task.lock().take() {
+            task.abort();
+        }
     }
 }
 
@@ -1490,7 +1493,7 @@ impl NodeCache {
             core,
             writes,
             uploads,
-            budget_task,
+            budget_task: Mutex::new(Some(budget_task)),
         }))
     }
 
@@ -1627,6 +1630,13 @@ impl NodeCache {
     /// open.
     pub async fn close(&self) -> Result<()> {
         self.core.closed.cancel();
+        // A budget check in progress holds the core, and with it the
+        // directory lock: once it stops, the cache's last reference releases
+        // the lock.
+        let budget_task = self.budget_task.lock().take();
+        if let Some(task) = budget_task {
+            let _ = task.await;
+        }
         self.wait_idle().await;
         self.core.store.close().await
     }
@@ -3040,15 +3050,21 @@ async fn run_writer(
 }
 
 /// Checks the budget against the volume every `budget_check_interval` until
-/// the cache is dropped.
+/// the cache is closed or dropped.
 async fn run_budget(core: Weak<Core>) {
-    let Some(interval) = core.upgrade().map(|c| c.tuning.budget_check_interval) else {
+    let Some((interval, closed)) = core
+        .upgrade()
+        .map(|c| (c.tuning.budget_check_interval, c.closed.clone()))
+    else {
         return;
     };
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticks.tick().await;
+        tokio::select! {
+            () = closed.cancelled() => return,
+            _ = ticks.tick() => {}
+        }
         let Some(core) = core.upgrade() else {
             return;
         };
