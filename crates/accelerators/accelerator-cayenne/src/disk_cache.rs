@@ -420,14 +420,16 @@ fn create_disk_cache_dir(dir: &std::path::Path) -> std::io::Result<()> {
 enum DiskCacheVolumeProbe {
     /// The configured directory could not be created.
     Unusable(std::io::Error),
-    /// The filesystem-type check's verdict, the mount the directory is on
-    /// when it could be found, and the volume's total size when the check
-    /// passed and the size could be read.
-    Checked {
-        refusal: Result<Option<data_accelerator_api::storage::DiskCacheVolumeRefusal>, String>,
-        mount: Option<DiskCacheMount>,
-        total: Option<u64>,
-    },
+    Checked(DiskCacheVolumeChecked),
+}
+
+/// The filesystem-type check's verdict, the mount the directory is on when it
+/// could be found, and the volume's total size when the check passed and the
+/// size could be read.
+struct DiskCacheVolumeChecked {
+    refusal: Result<Option<data_accelerator_api::storage::DiskCacheVolumeRefusal>, String>,
+    mount: Option<DiskCacheMount>,
+    total: Option<u64>,
 }
 
 /// Creates `dir` when `create` (the configured directory, created here so a
@@ -455,11 +457,11 @@ fn probe_disk_cache_volume(
     } else {
         None
     };
-    DiskCacheVolumeProbe::Checked {
+    DiskCacheVolumeProbe::Checked(DiskCacheVolumeChecked {
         refusal,
         mount,
         total,
-    }
+    })
 }
 
 /// The WARN line for an empty `runtime.params.cayenne_disk_cache_path`.
@@ -643,6 +645,31 @@ fn disk_cache_volume_verdict(
     }
 }
 
+/// What the checks of the cache directory in `dir` mean for the cache: the
+/// budget in bytes and its basis to open it with, or the line to log when it
+/// stays off and whether that line is a warning.
+fn disk_cache_open_budget(
+    location: &str,
+    dir: &std::path::Path,
+    explicit: bool,
+    budget: DiskCacheBudget,
+    container: ContainerSignal,
+    total_memory: u64,
+    checked: DiskCacheVolumeChecked,
+) -> Result<(u64, DiskCacheBasis), (bool, String)> {
+    if let Some(off) = disk_cache_volume_verdict(location, dir, explicit, checked.refusal) {
+        return Err(off);
+    }
+    let budget = budget_for_mount(budget, container, checked.mount.as_ref(), total_memory)
+        .map_err(|volume| (false, disk_cache_node_disk_message(location, dir, &volume)))?;
+    Ok(disk_cache_budget_bytes(
+        budget,
+        checked.total,
+        container.in_container(),
+        total_memory,
+    ))
+}
+
 /// Register what the first object-native catalog does about the node disk
 /// cache, reporting startup refusals immediately.
 fn install_disk_cache(decision: DiskCacheDecision) {
@@ -710,7 +737,7 @@ async fn open_disk_cache(
         probe_disk_cache_volume(&probe_dir, dir_configured, probe_volume.as_ref())
     })
     .await;
-    let (refusal, mount, volume_total) = match probe {
+    let checked = match probe {
         Ok(DiskCacheVolumeProbe::Unusable(error)) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
@@ -718,39 +745,34 @@ async fn open_disk_cache(
             );
             return;
         }
-        Ok(DiskCacheVolumeProbe::Checked {
-            refusal,
-            mount,
-            total,
-        }) => (refusal, mount, total),
-        Err(join) => (
-            Err(format!(
+        Ok(DiskCacheVolumeProbe::Checked(checked)) => checked,
+        Err(join) => DiskCacheVolumeChecked {
+            refusal: Err(format!(
                 "the check of the cache volume's filesystem type did not finish: {join}"
             )),
-            None,
-            None,
-        ),
+            mount: None,
+            total: None,
+        },
     };
-    if let Some((warn, message)) = disk_cache_volume_verdict(&location, &dir, explicit, refusal) {
-        if warn {
-            tracing::warn!(target: "runtime::builder", "{message}");
-        } else {
-            tracing::info!(target: "runtime::builder", "{message}");
-        }
-        return;
-    }
-    let budget = match budget_for_mount(budget, container, mount.as_ref(), total_memory) {
-        Ok(budget) => budget,
-        Err(volume) => {
-            tracing::info!(target: "runtime::builder",
-                "{}",
-                disk_cache_node_disk_message(&location, &dir, &volume)
-            );
+    let (budget_bytes, basis) = match disk_cache_open_budget(
+        &location,
+        &dir,
+        explicit,
+        budget,
+        container,
+        total_memory,
+        checked,
+    ) {
+        Ok(opened) => opened,
+        Err((warn, message)) => {
+            if warn {
+                tracing::warn!(target: "runtime::builder", "{message}");
+            } else {
+                tracing::info!(target: "runtime::builder", "{message}");
+            }
             return;
         }
     };
-    let (budget_bytes, basis) =
-        disk_cache_budget_bytes(budget, volume_total, in_container, total_memory);
     let cache = match object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
         dir: dir.clone(),
         budget_bytes,
@@ -809,12 +831,12 @@ mod test {
     use super::{
         CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
         ClusterRole, ContainerSignal, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision,
-        DiskCacheMount, budget_for_mount, container_signal_from, create_disk_cache_dir,
-        disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
-        disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_non_s3_message,
-        disk_cache_open_failed_message, disk_cache_opened_message,
-        disk_cache_unusable_path_message, disk_cache_volume_refused_message,
-        disk_cache_volume_verdict, format_bytes,
+        DiskCacheMount, DiskCacheVolumeChecked, budget_for_mount, container_signal_from,
+        create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
+        disk_cache_default_budget_bytes, disk_cache_locked_message, disk_cache_node_disk_message,
+        disk_cache_non_s3_message, disk_cache_open_budget, disk_cache_open_failed_message,
+        disk_cache_opened_message, disk_cache_unusable_path_message,
+        disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
@@ -1245,6 +1267,86 @@ mod test {
         assert_eq!(
             decide_on(&[vnext], RUNTIME, None),
             Ok(DiskCacheBudget::EighthOfMemory(8 * GIB))
+        );
+    }
+
+    /// After the volume checks, `open_disk_cache` opens with the budget the
+    /// mount allows: off on a container's node disk, the memory share for a
+    /// path there, and the volume's share on a mount of its own.
+    #[test]
+    fn open_budget_follows_the_volume_checks_and_the_mount() {
+        const TIB: u64 = 1 << 40;
+        let dir = Path::new("/scratch/cache");
+        let location = "s3://bucket/state/";
+        let checked = |mount: DiskCacheMount| DiskCacheVolumeChecked {
+            refusal: Ok(None),
+            mount: Some(mount),
+            total: Some(TIB),
+        };
+        let open = |budget, container, mount| {
+            disk_cache_open_budget(
+                location,
+                dir,
+                false,
+                budget,
+                container,
+                MEMORY,
+                checked(mount),
+            )
+        };
+        assert_eq!(
+            open(
+                DiskCacheBudget::EighthOfMemory(8 * GIB),
+                RUNTIME,
+                DiskCacheMount::EmptyDir
+            ),
+            Err((
+                false,
+                disk_cache_node_disk_message(location, dir, "on a Kubernetes emptyDir volume")
+            ))
+        );
+        assert_eq!(
+            open(
+                DiskCacheBudget::MostOfVolume,
+                RUNTIME,
+                DiskCacheMount::EmptyDir
+            ),
+            Ok((8 * GIB, DiskCacheBasis::EighthOfMemory))
+        );
+        assert_eq!(
+            open(
+                DiskCacheBudget::MostOfVolume,
+                RUNTIME,
+                DiskCacheMount::Mounted
+            ),
+            Ok((TIB - TIB * 150 / 1000, DiskCacheBasis::MostOfVolume))
+        );
+        assert_eq!(
+            open(DiskCacheBudget::HalfOfVolume, HOST, DiskCacheMount::Mounted),
+            Ok((TIB / 2, DiskCacheBasis::HalfOfVolume))
+        );
+        // A refused volume stays off before the mount is looked at.
+        let tmpfs = DiskCacheVolumeRefusal::InMemory {
+            fstype: "tmpfs".to_string(),
+        };
+        assert_eq!(
+            disk_cache_open_budget(
+                location,
+                dir,
+                true,
+                DiskCacheBudget::Configured(GIB),
+                RUNTIME,
+                MEMORY,
+                DiskCacheVolumeChecked {
+                    refusal: Ok(Some(tmpfs.clone())),
+                    mount: Some(DiskCacheMount::Mounted),
+                    total: None,
+                },
+            ),
+            Err((
+                true,
+                disk_cache_volume_refused_message(location, dir, &tmpfs)
+            ))
         );
     }
 
