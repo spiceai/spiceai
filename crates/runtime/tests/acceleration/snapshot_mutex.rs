@@ -70,6 +70,12 @@ impl DatasetCheckpointer for MockCheckpointer {
     ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
         Ok(())
     }
+    async fn record_schema(
+        &self,
+        _schema: &arrow::datatypes::SchemaRef,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        Ok(())
+    }
 
     async fn last_checkpoint_time(
         &self,

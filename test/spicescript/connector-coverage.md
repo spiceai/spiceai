@@ -23,6 +23,13 @@ Run outputs belong in the PR, not this file.
 | DuckDB UNION branch bounds and formatted EXPLAIN | `duckdb-connector.yaml`; CLI answers and physical plan assertions |
 | JSON array, JSONL, object, auto, SODA with/without metadata | `json-projection.yaml`; literal source documents, federated and Cayenne memory/file. Uses local files instead of the original public S3 fixture; this tests format readers without depending on that bucket |
 | SQLite connector DECIMAL and btrim tests | No `runtime/tests/sqlite` module exists at the starting revision; do not recreate coverage for a removed connector/accelerator |
+| Databricks `delta_lake` dataset: registration, 15-column schema, all-types row (`databricks_delta`) | `live/databricks-delta-lake.yaml`; the fixture's literal values. Static-token auth stays in `live/databricks-static-token.yaml` |
+| Databricks `delta_lake` catalog: `include`, TPC-H and TPC-DS reads (`databricks_delta_catalog`) | `live/databricks-catalog.yaml`; TPC-H/TPC-DS spec rows and counts |
+| Databricks `spark_connect` catalog and demo table, schema, registration (`databricks_spark`, `databricks_spark_catalog`) | `live/databricks-spark-connect.yaml` (tagged `manual`: runs on a `trunk_tests.yml` dispatch with `manual_live`, which starts the cluster, as `extended_tests` did); TPC-H and TPC-DS spec rows, whole-query pushdown in the plan. The mode-advertised guard is `databricks-credentials.yaml` (offline, on the shipped build) |
+| Databricks `sql_warehouse` managed, external, foreign, materialized-view tables (`databricks_sql_warehouse`) | `live/databricks-sql-warehouse.yaml`; TPC-H spec rows for managed and foreign tables |
+| Databricks `delta_lake` over the AWS default credential chain (`aws_sdk`'s `region_databricks_delta`) | `live/databricks-aws-default-chain.yaml`; a profile `credential_process` in `live/aws-default-chain.config` |
+| Glue Iceberg and Hive datasets, federated join (`glue`) | `live/glue.yaml` |
+| Spice Cloud dataset federation and catalogs with `include` (`spiceai`, `catalog`) | `live/spice-cloud.yaml`; TPC-H spec rows and table names, whole-query pushdown in the plan |
 
 ## File audit
 
