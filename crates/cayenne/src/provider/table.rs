@@ -7663,6 +7663,31 @@ impl CayenneTableProvider {
         true
     }
 
+    /// Starts the staged append `staging_snapshot_id` into the current snapshot,
+    /// as [`Self::begin_final_key_write`] does, and returns that snapshot's id and
+    /// whether the append writes at final keys. The id and the table's snapshot
+    /// lineage are read together, under the id's lock: an id read earlier could
+    /// be replaced by a rewrite before the write began, and the write could then
+    /// no longer follow it ([`Self::final_key_write_may_follow`]).
+    pub(crate) fn begin_final_key_write_into_current(
+        &self,
+        staging_snapshot_id: &str,
+    ) -> (String, bool) {
+        let (current, lineage) = {
+            let current = self.current_snapshot_id.read();
+            (
+                current.clone(),
+                self.snapshot_lineage.load(Ordering::Acquire),
+            )
+        };
+        if !self.writes_at_final_keys() {
+            return (current, false);
+        }
+        self.uncommitted_files
+            .begin_final_key_write(staging_snapshot_id, &current, Some(lineage));
+        (current, true)
+    }
+
     /// Whether the append `staging_snapshot_id`, writing at its final keys, may
     /// commit into `target_snapshot_id`, the current snapshot, rather than the
     /// snapshot whose directory it wrote into. Only in a layout where every

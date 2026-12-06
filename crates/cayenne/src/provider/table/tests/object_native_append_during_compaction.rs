@@ -424,21 +424,30 @@ async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
     let placed = Placed::seeded("follows_only_a_rewrite").await;
     let provider = &placed.provider;
     let source = provider.get_current_snapshot_id();
-    let begin = |key: &str, snapshot_id: &str| {
+    let begin = |key: &str| {
+        let (target, at_final_keys) = provider.begin_final_key_write_into_current(key);
         assert!(
-            provider.begin_final_key_write(key, snapshot_id),
+            at_final_keys,
             "precondition: the table writes at final keys"
         );
+        target
     };
-    begin("_staging/after_rewrite", &source);
+    assert_eq!(
+        begin("_staging/after_rewrite"),
+        source,
+        "an append begins against the current snapshot"
+    );
 
     provider.update_current_snapshot_id_after_rewrite("rewritten");
     assert!(
         provider.final_key_write_may_follow("_staging/after_rewrite", "rewritten"),
         "an append follows a rewrite to its new snapshot"
     );
-    begin("_staging/after_replacement", "rewritten");
-    begin("_staging/stale", &source);
+    assert_eq!(begin("_staging/after_replacement"), "rewritten");
+    assert!(
+        provider.begin_final_key_write("_staging/stale", &source),
+        "precondition: the table writes at final keys"
+    );
     assert!(
         !provider.final_key_write_may_follow("_staging/stale", "rewritten"),
         "an append that began against a snapshot no longer current never moves"
