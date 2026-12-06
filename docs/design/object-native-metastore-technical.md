@@ -307,9 +307,20 @@ attempt, while a **new attempt** has a fresh id and may carry re-planned bytes.
   still land.
 - **An unresolved attempt is reported at once; it is final only past the evidence
   horizon.** While an attempt is unresolved, for example because the destination
-  did not respond, Spice logs **commit outcome unknown** and resolves it
-  again on the next commit or on restart; the source is not acknowledged
-  meanwhile. An attempt still unresolved past the evidence horizon is *final
+  did not respond, Spice logs **commit outcome unknown**, accepts no change to the
+  dataset, and resolves it in the background; the source is not acknowledged
+  meanwhile. Without a writer lease, the background resolution reads the head and never resends: its
+  caller was told the outcome is unknown and may have dropped what it wrote. An
+  attempt the head shows accepted, with the head still at this writer's commit and generation, resumes the log with nothing replayed; any
+  other finding, the head still at version V included, reopens the log, taking
+  it over at a new generation so that a copy of the attempt still in flight
+  fails its condition, and replays what committed. Under a writer lease, the log
+  follows what committed and the lease takes it over again at a new generation,
+  which settles the attempt the same way. Catalog reads on that node
+  wait for the resolution meanwhile, and the write learns its outcome from it
+  (see *Consistency* in the overview). Model:
+  `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
+  copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`. An attempt still unresolved past the evidence horizon is *final
   unresolved*: it is never retried, as a database reports a connection dropped
   during `COMMIT`. Nothing is lost: it was never acknowledged, and a CDC position
   commits with its data, so a new owner resumes from the head and the source
@@ -837,6 +848,21 @@ record as the state it covers (decision 1.9):
   little, and changes at or below the logged position are skipped, including
   changes already buffered at recovery or any head refresh;
 - in Milestone 3, each source partition's position lives in its writer's records.
+
+**Generated PostgreSQL slots across the SQLite rollback copy.** Default
+(generated) slots are named for the acceleration's state location. The SQLite
+copy kept for rollback used an instance-scoped name, which nothing consumes
+after the upgrade. Once the location-scoped slot is in place, the attaching
+writer drops that slot if it is inactive, so the source does not retain WAL for
+it ([#16917](https://github.com/spiceai/spiceai/pull/16917)). A rollback finds
+the slot missing and creates it again; the new slot starts past the position
+the rollback copy recorded, so it rebuilds from the source
+(`rebuild_cause=acknowledged_past`);
+see
+[PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade).
+An explicitly configured `pg_replication_slot` is shared by both copies, so a
+rollback after the object-native copy has acknowledged past it rebuilds with
+`rebuild_cause=acknowledged_past`.
 
 **Backfill versus live CDC.** A backfill (an initial snapshot, a re-bootstrap
 after slot loss, a repair) reflects the source as of its snapshot position P.
@@ -2170,17 +2196,24 @@ committed file sets, CDC, and the data-file lifecycle.
 - **PostgreSQL consumer identity and rollback:** an object-native dataset's
   generated slot is named for the dataset and the identity recorded in its state
   location. Instances sharing that location share the slot; another location
-  has its own consumer. The SQLite copy retained for rollback keeps its
-  instance-scoped default slot.
-  Acknowledging the object-native copy therefore does not advance the SQLite
-  copy's default slot. An explicitly configured slot keeps its configured name
-  across upgrades: if its acknowledged position exceeds the durable position in
-  the copy being opened, that copy rebuilds from the source before resuming.
-  Separate slots can retain WAL independently while either copy is stopped;
-  the upgrade does not drop the rollback copy's slot.
+  has its own consumer. The SQLite copy retained for rollback used an
+  instance-scoped default slot, which nothing consumes after the upgrade. Once
+  the location-scoped slot is in place, the attaching writer drops that slot if
+  it is inactive, so the source does not retain WAL for it
+  ([#16917](https://github.com/spiceai/spiceai/pull/16917)). A rollback finds
+  the slot missing and creates it again; the new slot starts past the position
+  the rollback copy recorded, so it rebuilds from the source
+  (`rebuild_cause=acknowledged_past`).
+  An explicitly configured slot keeps its configured name across upgrades: if
+  its acknowledged position exceeds the durable position in the copy being
+  opened, that copy rebuilds from the source before resuming
+  (`rebuild_cause=acknowledged_past`).
   The engine check is `test/spicescript/cayenne-vnext-rollback.yaml`: both slot
   policies against both release lines, with source row oracles, slot identities
-  and positions, and a rebuild required only for the explicitly shared slot.
+  and positions; a default slot is dropped after the upgrade and a rollback
+  rebuilds with `rebuild_cause=acknowledged_past` from the slot it creates again,
+  and the explicitly shared slot requires the same rebuild after the upgraded
+  copy has acknowledged past it.
 - **Prerequisites:** data placement (step 6). Until then data files are on the
   writer's local disk, so a standby could neither read them nor take over
   (model: `standby-local-files`).

@@ -126,13 +126,22 @@ impl JobStore {
     /// Takes over a queued job whose scheduler stopped: this store's node holds it from now on.
     /// The takeover lands only while the job is still queued and held as in `observed`, so of
     /// the schedulers that recover the same job one takes it over and the others get `None`.
+    ///
+    /// A takeover write can land and still report an error, or be retried after it landed and
+    /// report a conflict. The job is then read back: when it is queued under this node, which
+    /// `observed` does not name, the takeover is this store's.
     pub async fn take_over_pending_job(
         &self,
         observed: &JobState,
         submission_order: Option<u64>,
     ) -> Result<Option<JobState>> {
         let node = self.node_id.clone();
-        let (state, taken) = self
+        let taken_here = |state: &JobState| {
+            state.status == JobStatus::Pending
+                && state.scheduler_node.as_deref() == Some(node.as_str())
+                && observed.scheduler_node.as_deref() != Some(node.as_str())
+        };
+        let taken = match self
             .modify_job(&observed.job_id, |state| {
                 if state.status != JobStatus::Pending
                     || state.scheduler_node != observed.scheduler_node
@@ -145,8 +154,15 @@ impl JobStore {
                 }
                 Ok(true)
             })
-            .await?;
-        Ok(taken.then_some(state))
+            .await
+        {
+            Ok((state, written)) => (written || taken_here(&state)).then_some(state),
+            Err(e) => match self.get_job(&observed.job_id).await {
+                Ok(state) if taken_here(&state) => Some(state),
+                _ => return Err(e),
+            },
+        };
+        Ok(taken)
     }
 
     /// Marks a job that is still waiting to run as failed, without running it: one whose
@@ -1069,6 +1085,133 @@ mod tests {
             parameters: None,
             timeout_seconds: None,
             maximum_size: None,
+        }
+    }
+
+    /// Two schedulers take over the same queued job of a stopped one: exactly one gets it, and
+    /// reading the job back after an uncertain write never tells the other it won.
+    #[tokio::test]
+    async fn one_of_two_schedulers_takes_over_a_queued_job() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gone = JobStore::new(Arc::clone(&store), "test", "node-gone");
+        let job = gone
+            .create_job(make_request("SELECT 1"), false, test_owner())
+            .await
+            .expect("to create job");
+        assert_eq!(job.scheduler_node.as_deref(), Some("node-gone"));
+        let first = JobStore::new(Arc::clone(&store), "test", "node-1");
+        let second = JobStore::new(Arc::clone(&store), "test", "node-2");
+
+        let (a, b) = tokio::join!(
+            first.take_over_pending_job(&job, None),
+            second.take_over_pending_job(&job, None)
+        );
+        let (a, b) = (a.expect("first take-over"), b.expect("second take-over"));
+        assert_eq!(
+            usize::from(a.is_some()) + usize::from(b.is_some()),
+            1,
+            "exactly one scheduler takes the job over: {a:?} {b:?}"
+        );
+        let (winner, loser) = if a.is_some() {
+            ("node-1", &second)
+        } else {
+            ("node-2", &first)
+        };
+        let stored = gone.get_job(&job.job_id).await.expect("to get job");
+        assert_eq!(
+            (stored.status, stored.scheduler_node.as_deref()),
+            (JobStatus::Pending, Some(winner))
+        );
+        assert!(
+            loser
+                .take_over_pending_job(&job, None)
+                .await
+                .expect("a later take-over")
+                .is_none(),
+            "the job the other scheduler took over stays its"
+        );
+    }
+
+    /// A take-over that lost the race to another scheduler is not claimed, whether its answer
+    /// arrives as a conflict or is lost: its write reaches storage after the winner's and fails
+    /// its condition, and reading the job back finds the winner.
+    #[tokio::test]
+    async fn a_take_over_that_lost_the_race_is_not_claimed() {
+        use object_store_sim::fault::{Fault, FaultStore};
+        for drop_answer in [false, true] {
+            let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let gone = JobStore::new(Arc::clone(&inner), "test", "node-gone");
+            let job = gone
+                .create_job(make_request("SELECT 1"), false, test_owner())
+                .await
+                .expect("to create job");
+
+            // The loser reads the job while it is still the stopped scheduler's, and its write
+            // is held until the winner has taken the job over.
+            let faults = Arc::new(FaultStore::new(Arc::clone(&inner)));
+            faults.arm(object_store_sim::Op::Cas, |_| true, Fault::Hold);
+            let loser = JobStore::new(
+                Arc::clone(&faults) as Arc<dyn ObjectStore>,
+                "test",
+                "node-1",
+            );
+            let observed = job.clone();
+            let attempt =
+                tokio::spawn(async move { loser.take_over_pending_job(&observed, None).await });
+            let held = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(id) = faults.held_ids().first().copied() {
+                        return id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the loser's take-over write is held");
+
+            let winner = JobStore::new(Arc::clone(&inner), "test", "node-2");
+            assert!(
+                winner
+                    .take_over_pending_job(&job, None)
+                    .await
+                    .expect("the winner's take-over")
+                    .is_some()
+            );
+            assert!(
+                faults.deliver(held).await.is_err(),
+                "the loser's write fails its condition"
+            );
+            if drop_answer {
+                faults.drop_response(held).expect("drop the answer");
+            } else {
+                faults.answer(held).expect("release the conflict");
+            }
+            let lost = tokio::time::timeout(Duration::from_secs(10), attempt)
+                .await
+                .expect("the loser's take-over returns")
+                .expect("the loser's task");
+            // An arriving conflict is retried from a fresh read, which finds the winner; a
+            // lost answer is read back, finds the winner, and reports the write's error.
+            if drop_answer {
+                assert!(
+                    matches!(
+                        lost,
+                        Err(super::super::error::Error::ObjectStoreWrite { .. })
+                    ),
+                    "a lost answer leaves the write's error: {lost:?}"
+                );
+            } else {
+                assert!(
+                    matches!(lost, Ok(None)),
+                    "an arriving conflict is a lost race: {lost:?}"
+                );
+            }
+            let stored = gone.get_job(&job.job_id).await.expect("to get job");
+            assert_eq!(
+                (stored.status, stored.scheduler_node.as_deref()),
+                (JobStatus::Pending, Some("node-2")),
+                "drop_answer={drop_answer}"
+            );
         }
     }
 
