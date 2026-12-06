@@ -329,22 +329,31 @@ fn position(source: &str, partition: &str, value: Option<Vec<u8>>) -> Action {
 /// the oldest one remembered.
 const FOLLOWED_REVISIONS_KEPT: usize = 256;
 
-fn invalid(error: impl std::fmt::Display) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
-        message: error.to_string(),
+/// A failed request to the store holding the metastore, kept as the error's source
+/// so a caller can tell an unreachable store from an invalid metastore.
+fn store_error(source: object_store::Error) -> CatalogError {
+    CatalogError::ObjectStore { source }
+}
+/// An invalid operation caused by `error`, kept as the error's source.
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
+    CatalogError::InvalidOperationCausedBy {
+        source: error.into(),
     }
 }
 /// A failed read of a log: [`CatalogError::LocationUnreachable`] when the
 /// store did not answer (a transport failure or a server error, after the
 /// store's own retries), any other error when its answer cannot be used.
 fn read_failure(error: object_store_occ::headlog::Error) -> CatalogError {
-    match &error {
+    match error {
         object_store_occ::headlog::Error::Storage {
-            source: object_store::Error::Generic { .. } | object_store::Error::JoinError { .. },
+            source:
+                source @ (object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }),
         } => CatalogError::LocationUnreachable {
-            message: error.to_string(),
+            // The text `headlog::Error::Storage` displays.
+            message: format!("Head log storage error: {source}"),
+            source,
         },
-        _ => invalid(error),
+        error => invalid(error),
     }
 }
 fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {

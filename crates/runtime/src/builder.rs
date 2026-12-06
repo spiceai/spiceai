@@ -800,6 +800,7 @@ impl RuntimeBuilder {
                 dataset_parallelism.unwrap_or(tokio::sync::Semaphore::MAX_PERMITS),
             )),
             dataset_loads: Arc::default(),
+            synthesized_datasets: Arc::default(),
             model_loads: Arc::default(),
             tool_loads: Arc::default(),
             embedding_loads: Arc::default(),

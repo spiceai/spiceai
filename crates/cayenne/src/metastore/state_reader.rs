@@ -70,9 +70,11 @@ pub(crate) fn resolved_path(anchor: Option<&str>, path: &str, relative: bool) ->
     }
 }
 
-fn invalid(error: impl std::fmt::Display) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
-        message: error.to_string(),
+/// An invalid operation caused by `error`, kept as the error's source, so a store
+/// that could not be reached stays distinguishable from invalid state.
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
+    CatalogError::InvalidOperationCausedBy {
+        source: error.into(),
     }
 }
 
