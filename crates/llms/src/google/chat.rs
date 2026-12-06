@@ -710,7 +710,7 @@ mod tests {
             .reasoning_content
             .as_deref()
             .expect("the non-streamed reply carries reasoning");
-        assert!(!reasoning.is_empty());
+        assert_ne!(reasoning, "");
         assert_eq!(streamed_reasoning, reasoning);
         assert_eq!(Some(streamed_content.as_str()), message.content.as_deref());
     }
