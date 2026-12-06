@@ -856,6 +856,8 @@ async fn reconcile_leaves_other_datasets_alone() {
             .await
             .expect("read");
     }
+    // A reconcile leaves a file whose fill is still landing.
+    cache.wait_idle().await;
 
     orders.reconcile_disk_cache_now().await;
     assert_eq!(
