@@ -815,6 +815,13 @@ pub(crate) trait CompactionRunner: Send + Sync {
     fn background_interval_hint(&self) -> Option<Duration> {
         None
     }
+
+    /// Called when the background compactor stops while the runner still
+    /// lives, because its compaction semaphore closed: the runner hands what
+    /// only the compactor's ticks would have retried to its other schedulers.
+    /// [`BackgroundCompactor::is_running`] already reads `false` when this is
+    /// called. Not called when the runner is gone or the compactor is dropped.
+    fn periodic_compaction_stopped(&self);
 }
 
 /// Maximum protected-snapshot merge passes a single table runs per wake-up
@@ -840,6 +847,18 @@ const MAX_DRAIN_PASSES_PER_WAKE: usize = 64;
 pub(crate) struct BackgroundCompactor {
     handle: Option<tokio::task::JoinHandle<()>>,
     shutdown: Arc<Notify>,
+    running: Arc<AtomicBool>,
+}
+
+/// Clears a background compactor's running flag when its task ends, however it
+/// ends: its runner dropped, its semaphore closed, shut down, aborted, or its
+/// runtime gone.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl BackgroundCompactor {
@@ -856,11 +875,14 @@ impl BackgroundCompactor {
 
         let shutdown = Arc::new(Notify::new());
         let shutdown_task = Arc::clone(&shutdown);
+        let running = Arc::new(AtomicBool::new(true));
+        let running_task = Arc::clone(&running);
 
         // Spawn onto the dedicated compaction runtime (low priority, isolated
         // from the query and refresh runtimes) when one has been injected;
         // otherwise fall back to the ambient runtime.
         let handle = spawn_compaction(async move {
+            let _clear_on_exit = ClearOnDrop(Arc::clone(&running_task));
             // The interval is re-read from the runner each wake so the dynamic
             // auto-tuner can widen/tighten the compaction cadence at runtime
             // (defaults to the spawn-time interval when no hint is given).
@@ -909,11 +931,17 @@ impl BackgroundCompactor {
                     let _permit = tokio::select! {
                         biased;
                         () = shutdown_task.notified() => break 'wake,
-                        acquired = Arc::clone(&semaphore).acquire_owned() => match acquired {
-                            Ok(permit) => permit,
+                        acquired = Arc::clone(&semaphore).acquire_owned() => {
                             // Semaphore closed — provider tree shutting down.
-                            Err(_) => break 'wake,
-                        },
+                            // The runner may outlive it, so it is told, with
+                            // the compactor already reading as stopped.
+                            let Ok(permit) = acquired else {
+                                running_task.store(false, Ordering::SeqCst);
+                                runner.periodic_compaction_stopped();
+                                break 'wake;
+                            };
+                            permit
+                        }
                     };
                     // Attribute the wait for a compaction slot: a high value means
                     // peer tables saturate the fleet-wide semaphore, starving this
@@ -956,7 +984,15 @@ impl BackgroundCompactor {
         Some(Self {
             handle: Some(handle),
             shutdown,
+            running,
         })
+    }
+
+    /// Whether the compactor's task still runs, and so will run its runner's
+    /// trigger at a later tick. It stops when its runner is dropped, when its
+    /// compaction semaphore closes, or when it is shut down.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 }
 
@@ -1794,6 +1830,7 @@ mod tests {
     struct CountingRunner {
         name: String,
         calls: Arc<std::sync::atomic::AtomicU32>,
+        stopped: Arc<std::sync::atomic::AtomicU32>,
     }
 
     #[async_trait::async_trait]
@@ -1807,6 +1844,11 @@ mod tests {
         fn compaction_target_name(&self) -> &str {
             &self.name
         }
+
+        fn periodic_compaction_stopped(&self) {
+            self.stopped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1815,6 +1857,7 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             name: "test_table".to_string(),
             calls: Arc::clone(&calls),
+            stopped: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
 
         let weak: Weak<dyn CompactionRunner> =
@@ -1861,6 +1904,8 @@ mod tests {
         fn compaction_target_name(&self) -> &str {
             &self.name
         }
+
+        fn periodic_compaction_stopped(&self) {}
     }
 
     /// Dropping the compactor while a compaction is in flight must let it finish
@@ -1915,10 +1960,92 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             name: "test_table".to_string(),
             calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            stopped: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
         let weak: Weak<dyn CompactionRunner> =
             Arc::downgrade(&runner) as Weak<dyn CompactionRunner>;
         let semaphore = Arc::new(Semaphore::new(1));
         assert!(BackgroundCompactor::spawn(weak, Duration::ZERO, semaphore).is_none());
+    }
+
+    /// A compactor whose compaction semaphore closes stops and tells its runner
+    /// once; one whose runner is dropped stops without telling anyone. Neither runs a trigger here: the
+    /// test holds the semaphore's only permit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_reads_as_stopped_once_its_semaphore_closes_or_its_runner_drops() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        async fn stops(compactor: &BackgroundCompactor) -> bool {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while compactor.is_running() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let stopped = Arc::new(AtomicU32::new(0));
+        let runner = Arc::new(CountingRunner {
+            name: "closed_semaphore".to_string(),
+            calls: Arc::clone(&calls),
+            stopped: Arc::clone(&stopped),
+        });
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_millis(10),
+            Arc::clone(&semaphore),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        let running_before = compactor.is_running();
+        // The compactor's next wake blocks on the permit the test holds.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let running_while_blocked = compactor.is_running();
+        semaphore.close();
+        let stopped_on_close = stops(&compactor).await;
+        drop(permit);
+
+        let dropped_calls = Arc::new(AtomicU32::new(0));
+        let dropped_stopped = Arc::new(AtomicU32::new(0));
+        let dropped_runner = Arc::new(CountingRunner {
+            name: "dropped_runner".to_string(),
+            calls: Arc::clone(&dropped_calls),
+            stopped: Arc::clone(&dropped_stopped),
+        });
+        let held = Arc::new(Semaphore::new(1));
+        let held_permit = Arc::clone(&held)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let orphaned = BackgroundCompactor::spawn(
+            Arc::downgrade(&dropped_runner) as Weak<dyn CompactionRunner>,
+            Duration::from_millis(10),
+            Arc::clone(&held),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        drop(dropped_runner);
+        let stopped_on_drop = stops(&orphaned).await;
+        drop(held_permit);
+
+        assert_eq!(
+            (
+                (running_before, running_while_blocked, stopped_on_close),
+                (calls.load(Ordering::SeqCst), stopped.load(Ordering::SeqCst)),
+                stopped_on_drop,
+                (
+                    dropped_calls.load(Ordering::SeqCst),
+                    dropped_stopped.load(Ordering::SeqCst)
+                ),
+            ),
+            ((true, true, true), (0, 1), true, (0, 0)),
+            "a closed semaphore stops the compactor and tells its runner once; a dropped \
+             runner stops it and is told nothing"
+        );
     }
 }

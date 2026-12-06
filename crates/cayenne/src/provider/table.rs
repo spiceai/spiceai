@@ -5318,16 +5318,19 @@ impl Drop for CompactionLockWait<'_> {
 /// or at the pass budget: the prefix changes when a bake or a size-tier merge
 /// publishes. A note asks for a pass only at a clear of the mem tier, or once
 /// the lock or a merge's claim that turned a pass away is gone; asks made while
-/// a pass runs fold into it. The merge note asks only while a pass is due, and
-/// the bake note also while a bake is owed on a table with no periodic compactor
-/// ([`CayenneTableProvider::held_back_pass_owed`]). The periodic compactor runs
-/// the trigger every tick whether or not a pass is due, and the trigger bakes
-/// when a bake is owed, unless the apply's back-pressure defers it or the
-/// process-wide bake slot turns it away: a bake skips a busy slot up to
+/// a pass runs fold into it. The merge note asks only while a pass is due. The
+/// bake note asks while a pass is due or its bake is owed: while the table's
+/// periodic compactor runs, only a bake over its memory ceiling counts, and
+/// with none running, any owed bake does
+/// ([`CayenneTableProvider::held_back_bake_owed`]). A compactor that stops
+/// while its table lives asks then. The periodic compactor runs the trigger
+/// every tick whether or not a pass is due, and the trigger bakes when a bake is
+/// owed, unless the apply's back-pressure defers it or the process-wide bake
+/// slot turns it away: a bake skips a busy slot up to
 /// [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] times in a row, then waits for it, and over
-/// the memory ceiling waits at once. With the periodic compactor disabled, a
-/// bake the pass budget stops is tried again at each such clear or release
-/// while a delete stays pending and its pass stays owed.
+/// the memory ceiling waits at once and is never deferred. With no periodic
+/// compactor running, a bake the pass budget stops is tried again at each such
+/// clear or release while a delete stays pending and its pass stays owed.
 ///
 /// A compaction trigger retires the bake note it found as it began once its
 /// bake has read them, since that bake noted again whatever a delete still holds
@@ -5336,7 +5339,9 @@ impl Drop for CompactionLockWait<'_> {
 /// mem tier and the index, read again after the tier, is still below it
 /// ([`CayenneTableProvider::retire_bake_note_if_answered`]). A bake that does
 /// not get its turn leaves the note. One the compaction lock turned away is
-/// asked for again by the release that leaves the lock free. One that the
+/// asked for again by the release that leaves the lock free, if its pass is
+/// owed then; one owed with no pass due, below the memory ceiling, on a table
+/// whose periodic compactor runs is left to the next tick. One that the
 /// process-wide bake slot turned away, or that the apply's back-pressure
 /// deferred, is tried again at the next periodic tick, or sooner by a write with
 /// a pass due, or by a clear of the mem tier or a release of the lock that
@@ -38038,9 +38043,10 @@ impl CayenneTableProvider {
     /// read again after the tier, is still below the trigger and the memory
     /// ceiling: a delete's checkpoint publishes its tombstones before it empties
     /// the tier, can make a bake owed by them, and asks for the pass at its clear
-    /// only while the note is set and no periodic compactor will run it. A bake
-    /// that did not read the set leaves the note for the release, or the clear,
-    /// that asks for the pass again, or for the periodic tick.
+    /// only while the note is set and the pass is owed
+    /// ([`Self::held_back_bake_owed`]). A bake that did not read the set leaves
+    /// the note for the release, or the clear, that asks for the pass again, or
+    /// for the periodic tick.
     fn retire_bake_note_if_answered(
         &self,
         observed: u64,
@@ -38085,35 +38091,70 @@ impl CayenneTableProvider {
 
     /// Whether a held-back note leaves a compaction pass owed now
     /// ([`HeldBackNote`]): either note while a pass is due, and the bake note
-    /// also while a bake is owed ([`Self::bake_owed_now`]) on a table with no
-    /// periodic compactor. Whether a pass is due counts what a merge needs, not
-    /// the deletion index, so a bake can be owed with no pass due: fewer runs
-    /// than a merge takes, and the checkpoint that lifted the delete pushed the
-    /// index to the bake's trigger. The periodic compactor runs the trigger, and
-    /// so that bake, at its next tick, so a table that has one asks for no pass
-    /// beyond it: asking at every clear while a bake stays owed would run a bake
-    /// attempt per checkpoint on a table whose bake the apply's back-pressure
-    /// defers, or that a pending delete keeps holding back.
+    /// also while its own bake is owed ([`Self::held_back_bake_owed`]). Whether
+    /// a pass is due counts what a merge needs, not the deletion index, so a
+    /// bake can be owed with no pass due: fewer runs than a merge takes, and
+    /// the checkpoint that lifted the delete pushed the index to the bake's
+    /// trigger.
     fn held_back_pass_owed(&self) -> bool {
         let merge_noted = self.merge_held_back_by_pending_delete.is_set();
         let bake_noted = self.bake_held_back_by_pending_delete.is_set();
         (merge_noted || bake_noted)
-            && (self.post_write_compaction_due()
-                || (bake_noted && !self.has_background_compactor() && self.bake_owed_now()))
+            && (self.post_write_compaction_due() || (bake_noted && self.held_back_bake_owed()))
+    }
+
+    /// For [`Self::held_back_pass_owed`]: whether the bake note's bake is owed
+    /// with no pass due. While the table's periodic compactor runs, only a bake
+    /// over its memory ceiling is: the compactor's next tick runs the trigger,
+    /// and so any other owed bake, and asking at every clear while a bake stays
+    /// owed would run a bake attempt per checkpoint on a table whose bake the
+    /// apply's back-pressure defers, or that a pending delete keeps holding
+    /// back. Over the ceiling the bake is the guard against running out of
+    /// memory: nothing defers it, so it is not left to the tick. With no
+    /// periodic compactor running, any owed bake is, since nothing else would
+    /// run it; a compactor that stops hands its table this ask
+    /// ([`super::compaction::CompactionRunner::periodic_compaction_stopped`]).
+    fn held_back_bake_owed(&self) -> bool {
+        if self.periodic_compactor_running() {
+            self.bake_owed_over_memory_ceiling()
+        } else {
+            self.bake_owed_now()
+        }
+    }
+
+    /// Whether the table's periodic compactor still runs, so that a later tick
+    /// runs its compaction trigger. A compactor spawned for the table stops
+    /// when the provider it was spawned for is dropped, or when its compaction
+    /// semaphore closes.
+    fn periodic_compactor_running(&self) -> bool {
+        self.background_compactor
+            .get()
+            .is_some_and(super::compaction::BackgroundCompactor::is_running)
+    }
+
+    /// Whether the table keeps a key deletion index the seq-prefix bake can
+    /// prune: key deletes, with no positions captured.
+    fn bake_prunes_key_deletes(&self) -> bool {
+        !self.pk_deletion_strategy.is_position_based() && !self.should_capture_positions()
     }
 
     /// Whether a compaction trigger would bake now: the table keeps a key
     /// deletion index the bake can prune, and the index is at the bake's trigger
     /// or over its memory ceiling. The trigger itself may still defer the bake
-    /// for the apply's back-pressure, and the process-wide bake slot may turn it
-    /// away.
+    /// for the apply's back-pressure, below the ceiling, and the process-wide
+    /// bake slot may turn it away.
     fn bake_owed_now(&self) -> bool {
-        let key_mode =
-            !self.pk_deletion_strategy.is_position_based() && !self.should_capture_positions();
-        key_mode
+        self.bake_prunes_key_deletes()
             && (self.pk_deletion_snapshot().delete_len()
                 >= self.context.effective_bake_deletion_index_trigger()
                 || self.deletion_index_over_memory_ceiling())
+    }
+
+    /// Whether a compaction trigger would bake now because the deletion index is
+    /// over its memory ceiling, which the apply's back-pressure does not defer
+    /// and for which the bake waits for the process-wide bake slot at once.
+    fn bake_owed_over_memory_ceiling(&self) -> bool {
+        self.bake_prunes_key_deletes() && self.deletion_index_over_memory_ceiling()
     }
 
     /// Ask for the compaction a merge or bake noted it held back for a delete
@@ -54551,6 +54592,13 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
 
     fn background_interval_hint(&self) -> Option<std::time::Duration> {
         self.context.compaction_background_interval()
+    }
+
+    /// The bake a held-back note asks for while no periodic compactor runs is
+    /// owed from now on ([`CayenneTableProvider::held_back_bake_owed`]), and no
+    /// clear may follow to ask for it, so ask now.
+    fn periodic_compaction_stopped(&self) {
+        self.schedule_pass_held_back_by_pending_delete();
     }
 }
 
@@ -78417,15 +78465,18 @@ mod tests {
         );
     }
 
-    /// On a table with a periodic compactor, a clear asks for no pass for a bake
-    /// owed with no pass due: the compactor's next tick runs that bake. As in
+    /// While the table's periodic compactor runs, a clear asks for no pass for a
+    /// bake owed with no pass due below the memory ceiling: the compactor's next
+    /// tick runs that bake. As in
     /// `a_held_back_bake_runs_after_its_checkpoint_with_no_pass_due`, the
     /// checkpoint that makes the held-back deletes durable pushes the deletion
-    /// index to the bake's trigger, but no pass runs after it. The tick's
-    /// trigger, run here directly, then bakes. A held-back note still asks for a
-    /// pass due.
+    /// index to the bake's trigger, but no pass runs after it. The test then
+    /// calls the trigger the tick runs, directly, and it bakes; the compactor's
+    /// loop is covered by its own tests and by
+    /// `a_held_back_bake_owed_alone_runs_once_the_periodic_compactor_stops`. A
+    /// held-back note still asks for a pass due.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_held_back_bake_owed_with_no_pass_due_waits_for_the_periodic_compactor() {
+    async fn a_held_back_bake_owed_below_the_ceiling_is_left_to_a_running_periodic_compactor() {
         const NAME: &str = "held_back_bake_waits_for_the_periodic_compactor";
         const MERGE_TRIGGER: usize = 7;
         const BAKE_TRIGGER: usize = 4;
@@ -78510,6 +78561,249 @@ mod tests {
             ),
             "a clear asks for no pass for a bake owed alone on a table with a periodic \
              compactor, whose tick bakes, and every live row stays"
+        );
+    }
+
+    /// A held-back bake fixture whose table runs a periodic compactor every 10
+    /// ms on `semaphore`. The caller holds the semaphore's only permit, so every
+    /// tick waits for it and none runs a trigger. The fixture's bake has noted
+    /// the runs two pending deletes hold back, and nothing has run since.
+    /// Returns the provider, its catalog and directory, the fixture's protected
+    /// snapshot count, and what the bake left: the protected snapshot count,
+    /// whether the bake note is set, whether a pass is due, and the bake's
+    /// outcomes.
+    async fn held_back_bake_beside_a_blocked_compactor(
+        name: &str,
+        ctx: &SessionContext,
+        bake_trigger: usize,
+        semaphore: &Arc<tokio::sync::Semaphore>,
+    ) -> (
+        Arc<CayenneTableProvider>,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        usize,
+        (bool, usize, bool, bool, Vec<CompactionOutcome>),
+    ) {
+        let (provider, catalog, tmp, snapshots) = bake_above_fence_fixture_with(
+            name,
+            ctx,
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 7,
+                bake_deletion_index_trigger: bake_trigger,
+                compaction_background_interval_ms: 10,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        let spawned = provider.spawn_background_compaction(Arc::clone(semaphore));
+        let _ = cap_the_fence_at_the_oldest_run(&provider);
+        let _ = bake_outcomes(name);
+        let _ = provider.bake_seq_prefix_protected_snapshots().await;
+        let (settled, after_bake, noted, due) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+                provider.post_write_compaction_due(),
+            )
+        };
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        (
+            provider,
+            catalog,
+            tmp,
+            snapshots,
+            (
+                spawned && settled,
+                after_bake,
+                noted,
+                due,
+                bake_outcomes(name),
+            ),
+        )
+    }
+
+    /// Wait up to 10 s for `provider`'s protected snapshots to drop below
+    /// `count`.
+    async fn protected_snapshots_drop_below(provider: &CayenneTableProvider, count: usize) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= count {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A periodic compactor that stops while its table lives hands the table
+    /// the bake a held-back note leaves owed with no pass due: once its
+    /// compaction semaphore closes, the bake runs with no write or clear after
+    /// it. Until then, the checkpoint that made the bake owed asked for no pass,
+    /// since the compactor ran, and no tick ran a trigger, since the test holds
+    /// the semaphore's only permit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_owed_alone_runs_once_the_periodic_compactor_stops() {
+        const NAME: &str = "held_back_bake_runs_once_the_compactor_stops";
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, BAKE_TRIGGER, &semaphore).await;
+        let after_bake = setup.1;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+            provider.bake_owed_now(),
+            provider.periodic_compactor_running(),
+        );
+        semaphore.close();
+        let baked = protected_snapshots_drop_below(&provider, after_bake).await;
+        let settled_after_stop = write_driven_maintenance_settles(&provider).await;
+        let after_stop = (
+            bake_outcomes(NAME),
+            provider.periodic_compactor_running(),
+            provider.has_background_compactor(),
+        );
+        drop(permit);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (checkpointed, settled_after_checkpoint),
+                after_checkpoint,
+                (baked, settled_after_stop),
+                after_stop,
+                pairs
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (Some(0), true),
+                (Vec::new(), snapshots, true, true),
+                (true, true),
+                (vec![CompactionOutcome::Committed], false, true),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a compactor that stops hands its table the bake a held-back note leaves \
+             owed, and every live row stays"
+        );
+    }
+
+    /// A held-back bake over its deletion index's memory ceiling is asked for at
+    /// the clear that lifts its delete even while the periodic compactor runs:
+    /// nothing defers a bake over the ceiling, so it is not left to the tick. The
+    /// test holds the compactor's only permit, so no tick runs a trigger; the
+    /// bake commits at the checkpoint's clear and prunes the index under the
+    /// ceiling. Its count trigger is out of reach, so only the ceiling makes it
+    /// owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_over_the_memory_ceiling_runs_at_its_clear_beside_a_running_compactor()
+    {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        const NAME: &str = "held_back_bake_over_the_ceiling";
+        // About 32 bytes a tombstone: a million are far over a quarter of the
+        // 64 MiB pool, which leaves the test's own reads room beside them.
+        const POOL_BYTES: usize = 64 * 1024 * 1024;
+        const EXTRA_TOMBSTONES: i64 = 1_000_000;
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(POOL_BYTES)))
+                .build()
+                .expect("a runtime env with a finite pool"),
+        );
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, 100_000_000, &semaphore).await;
+        let after_bake = setup.1;
+        // Tombstones at sequence 1 for keys no file holds: below every run's
+        // threshold, so a committed bake prunes them, and they hide no row.
+        let PkDeletionStrategyWithCache::Int64Pk {
+            deletion_snapshot, ..
+        } = provider.pk_deletion_strategy()
+        else {
+            panic!("the fixture keys its rows by an Int64 primary key");
+        };
+        let current = deletion_snapshot.load_full();
+        deletion_snapshot.store(Arc::new(Int64PkDeletionSnapshot::from_index(
+            current
+                .tombstones
+                .extend_max_deletes((0..EXTRA_TOMBSTONES).map(|offset| (1_000_000 + offset, 1))),
+        )));
+        let extra_tombstones_left = || {
+            deletion_snapshot
+                .load_full()
+                .tombstones
+                .iter_entries()
+                .filter(|(key, _)| *key >= 1_000_000)
+                .count()
+        };
+        let before_checkpoint = (
+            extra_tombstones_left(),
+            provider.deletion_index_over_memory_ceiling(),
+            provider.periodic_compactor_running(),
+        );
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let baked = protected_snapshots_drop_below(&provider, after_bake).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let after_clear = (
+            bake_outcomes(NAME),
+            extra_tombstones_left(),
+            provider.deletion_index_over_memory_ceiling(),
+            provider.periodic_compactor_running(),
+        );
+        drop(permit);
+        // Asserted before the rows are read: with the added tombstones still in
+        // the index, the read can run out of the pool.
+        assert_eq!(
+            (
+                setup,
+                before_checkpoint,
+                checkpointed,
+                (baked, settled),
+                after_clear
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (1_000_000, true, true),
+                Some(0),
+                (true, true),
+                (vec![CompactionOutcome::Committed], 0, false, true)
+            ),
+            "a bake over its memory ceiling runs at the clear that lifts its delete while \
+             the periodic compactor runs"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, NAME).await,
+            vec![(1, 20), (2, 300), (10, 111)],
+            "every live row stays after the bake over the memory ceiling"
         );
     }
 
