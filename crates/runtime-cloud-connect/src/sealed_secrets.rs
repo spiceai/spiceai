@@ -188,6 +188,21 @@ pub fn open_delivered(
             wanted: inner.key_id.clone(),
         })?;
 
+    // The inner layer's plaintext is the secret payload, held to its own cap
+    // here as it is when sealed: the arrival cap above bounds the outer blob,
+    // which leaves room for an inner payload larger than any conforming sealer
+    // writes. The ciphertext is the plaintext plus one AEAD tag, so this
+    // refuses an oversized payload before decrypting it.
+    let inner_limit =
+        cloud_connect_crypto::MAX_SECRET_PLAINTEXT_SIZE + cloud_connect_crypto::AEAD_TAG_LEN;
+    snafu::ensure!(
+        inner.ciphertext.len() <= inner_limit,
+        TooLargeSnafu {
+            size: inner.ciphertext.len(),
+            limit: inner_limit,
+        }
+    );
+
     let inner_aad = SecretAddress::standalone(external_id, &inner.key_id)
         .context(AddressSnafu { layer: "inner" })?
         .inner_aad();
@@ -244,12 +259,21 @@ mod tests {
         session: &EncryptionKeypair,
         command_id: &str,
     ) -> proto::SealedSecretPayload {
-        seal_serialized(&secret_payload(entries), enrolled, session, command_id)
+        seal_serialized(
+            SealLayer::Inner,
+            &secret_payload(entries),
+            enrolled,
+            session,
+            command_id,
+        )
     }
 
     /// [`seal`] for a `SecretPayload` already serialized, to keys of either
-    /// suite.
+    /// suite. `inner_layer` is the cap the inner seal is held to: a conforming
+    /// sealer uses [`SealLayer::Inner`]; [`SealLayer::Outer`] stands in for one
+    /// that does not.
     fn seal_serialized(
+        inner_layer: SealLayer,
         payload: &[u8],
         enrolled: &EncryptionKeypair,
         session: &EncryptionKeypair,
@@ -260,7 +284,7 @@ mod tests {
             .inner_aad();
         let inner_sealed = enrolled
             .recipient()
-            .seal(SealLayer::Inner, payload, &inner_aad)
+            .seal(inner_layer, payload, &inner_aad)
             .expect("inner seal");
         let inner = proto::SealedSecretPayload {
             key_id: enrolled.key_id().to_string(),
@@ -306,7 +330,9 @@ mod tests {
     /// The inner cap bounds the serialized `SecretPayload`, the inner seal's
     /// plaintext. A payload at exactly the cap must arrive and open through
     /// both real layers, with real envelopes, for every pairing of enrolled
-    /// and per-connection suite; one byte more is refused when it is sealed.
+    /// and per-connection suite. One byte more is refused when it is sealed,
+    /// and refused on arrival when a sealer that does not hold to the cap
+    /// sends it anyway.
     ///
     /// The cap is not the Kubernetes `Secret` limit, which counts value bytes
     /// only: one secret whose value is 1 MiB serializes to more than the cap.
@@ -325,7 +351,11 @@ mod tests {
                 let enrolled =
                     EncryptionKeypair::generate_for(enrolled_suite).expect("enrolled key");
                 let session = EncryptionKeypair::generate_for(session_suite).expect("session key");
-                let sealed = seal_serialized(&at_cap, &enrolled, &session, COMMAND_ID);
+                let sealed =
+                    seal_serialized(SealLayer::Inner, &at_cap, &enrolled, &session, COMMAND_ID);
+                let over_cap = secret_payload_of_len(cap + 1);
+                let oversized =
+                    seal_serialized(SealLayer::Outer, &over_cap, &enrolled, &session, COMMAND_ID);
                 assert!(sealed.ciphertext.len() <= cloud_connect_crypto::MAX_SEALED_SECRETS_SIZE);
 
                 let keyring = EncryptionKeyring::new(enrolled, None);
@@ -343,7 +373,20 @@ mod tests {
                 // value's tag and 3-byte length.
                 assert_eq!(opened.secrets["TOKEN"].len(), cap - 15);
 
-                let over_cap = secret_payload_of_len(cap + 1);
+                assert!(
+                    matches!(
+                        open_delivered(
+                            &oversized,
+                            EXTERNAL_ID,
+                            COMMAND_ID,
+                            Some(&session),
+                            &keyring
+                        ),
+                        Err(Error::TooLarge { .. })
+                    ),
+                    "{enrolled_suite:?} inside {session_suite:?}: a payload one byte over the \
+                     inner cap must be refused on arrival"
+                );
                 assert!(
                     matches!(
                         keyring.current().recipient().seal(
