@@ -3495,6 +3495,7 @@ impl DataFusion {
                 update_type,
                 update_schema,
                 update_data,
+                true,
             )
             .await;
         }
@@ -3505,6 +3506,10 @@ impl DataFusion {
     /// The work every committed `write_data` call is followed by: forwarding to
     /// Drasi, invalidating cached query state, marking the dataset ready, and
     /// broadcasting the rows to subscribers.
+    ///
+    /// `invalidate_cache` is false only for a member of a shared write whose
+    /// dataset name an earlier member already invalidated after that write: the
+    /// one invalidation follows every member's rows.
     async fn after_write(
         &self,
         table_reference: &TableReference,
@@ -3512,6 +3517,7 @@ impl DataFusion {
         update_type: UpdateType,
         update_schema: SchemaRef,
         update_data: Arc<Vec<RecordBatch>>,
+        invalidate_cache: bool,
     ) {
         // Queue the committed write for Drasi, when `runtime.drasi` names this
         // table. After the write, so Drasi only sees rows the runtime kept; and
@@ -3535,10 +3541,11 @@ impl DataFusion {
         // - plans cache may hold stale `Arc<dyn TableProvider>` references
         //   whose in-memory state (e.g. Cayenne protected snapshots / deletion
         //   caches) no longer reflects the latest write.
-        if let Err(e) = self
-            .caching()
-            .invalidate_for_table(table_reference.clone())
-            .await
+        if invalidate_cache
+            && let Err(e) = self
+                .caching()
+                .invalidate_for_table(table_reference.clone())
+                .await
         {
             tracing::warn!(
                 "Failed to invalidate caches for table {table_reference} after write: {e}"
@@ -3737,7 +3744,14 @@ impl DataFusion {
             if result.is_ok()
                 && let Some(datafusion) = datafusion.as_ref().and_then(Weak::upgrade)
             {
+                // One cache invalidation per name the members wrote to, after the
+                // write that stored all their rows.
+                let mut invalidated: Vec<TableReference> = Vec::with_capacity(1);
                 for member in members {
+                    let invalidate_cache = !invalidated.contains(&member.table_reference);
+                    if invalidate_cache {
+                        invalidated.push(member.table_reference.clone());
+                    }
                     datafusion
                         .after_write(
                             &member.table_reference,
@@ -3745,6 +3759,7 @@ impl DataFusion {
                             UpdateType::Append,
                             Arc::clone(&schema),
                             member.data,
+                            invalidate_cache,
                         )
                         .await;
                 }

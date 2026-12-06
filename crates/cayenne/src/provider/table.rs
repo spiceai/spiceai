@@ -2983,6 +2983,12 @@ pub struct CayenneTableProvider {
     /// Uses `RwLock` for concurrent reads during normal operations with occasional
     /// writes on compaction. The lock is held briefly for string operations.
     current_snapshot_id: Arc<RwLock<String>>,
+    /// The snapshot whose directory an append's `insert_into` has found or made,
+    /// so later appends to that snapshot skip the check, a blocking-pool round
+    /// trip each. Only a retired snapshot's directory is ever removed, never the
+    /// current one's, and every writer that puts files in a snapshot directory
+    /// still ensures the directory itself.
+    snapshot_dir_ensured_for: Arc<ParkingMutex<Option<String>>>,
     /// Cold-tier manifest paired with its warm snapshot id and canonical schema,
     /// so a cross-tier read captures BOTH tiers' file sets in one fenced instant
     /// ([`Self::cold_manifest_under_held_fence`]). `None` until the first resolve.
@@ -12507,6 +12513,7 @@ impl CayenneTableProvider {
 
         let provider = Self {
             current_snapshot_id: Arc::new(RwLock::new(table_metadata.current_snapshot_id.clone())),
+            snapshot_dir_ensured_for: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
@@ -15139,6 +15146,7 @@ impl CayenneTableProvider {
                 &self.object_store_registered_runtime_envs,
             ),
             current_snapshot_id: Arc::clone(&self.current_snapshot_id),
+            snapshot_dir_ensured_for: Arc::clone(&self.snapshot_dir_ensured_for),
             #[cfg(test)]
             test_pre_publish_hook: Arc::clone(&self.test_pre_publish_hook),
             #[cfg(test)]
@@ -49940,16 +49948,20 @@ impl TableProvider for CayenneTableProvider {
 
         // For appends on local paths, ensure the snapshot directory exists before writing.
         // S3 creates paths on write automatically so this is only needed for local storage.
+        // Checked once per snapshot (see `snapshot_dir_ensured_for`).
         if overwrite != InsertOp::Overwrite && !is_s3 {
             let current_snapshot = self.get_current_snapshot_id();
-            let snapshot_dir = Self::snapshot_dir_path(
-                &self.table_metadata.path,
-                &self.table_metadata.table_id,
-                &current_snapshot,
-            );
-            Self::ensure_snapshot_dir_exists(&snapshot_dir)
-                .await
-                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+            if self.snapshot_dir_ensured_for.lock().as_deref() != Some(current_snapshot.as_str()) {
+                let snapshot_dir = Self::snapshot_dir_path(
+                    &self.table_metadata.path,
+                    &self.table_metadata.table_id,
+                    &current_snapshot,
+                );
+                Self::ensure_snapshot_dir_exists(&snapshot_dir)
+                    .await
+                    .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+                *self.snapshot_dir_ensured_for.lock() = Some(current_snapshot);
+            }
         }
 
         // Delegate entirely to CayenneDataSink which handles:
