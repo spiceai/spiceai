@@ -1213,7 +1213,7 @@ async fn warm_cache_for_slot_tests(
             block_bytes: BLOCK,
             lookup_deadline: deadline,
             // Every block of the cold read is written.
-            write_queue: 2 * BLOCKS as usize,
+            write_queue: usize::try_from(2 * BLOCKS).expect("write queue length"),
             ..Tuning::default()
         },
         Arc::clone(&slab) as Arc<dyn BlockStore>,
