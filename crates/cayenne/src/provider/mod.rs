@@ -176,8 +176,8 @@ pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
-    CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
+    CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, CompactionHold,
+    FileDeletionHold, IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
     PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};

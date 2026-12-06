@@ -4888,11 +4888,12 @@ async fn closing_maintenance_ends_a_merge_check_waiting_on_storage() {
 
 /// The check the write-driven task makes before it waits for a writer leaves a
 /// held-back merge's note alone: when the merge it then runs holding the
-/// writer's lock finds another pass holding `compaction_lock`, it declines, and
-/// the note stays for the next clear of the in-memory tier to ask again.
+/// writer's lock finds another pass holding `compaction_lock`, it declines, the
+/// note stays, and the other pass's release of the lock asks for the pass, which
+/// merges the four protected snapshots into one and retires the note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_that_declines_after_a_writer_wait_leaves_the_held_back_note() {
-    const NAME: &str = "merge_declining_after_a_writer_wait_leaves_the_note";
+async fn a_merge_that_declines_after_a_writer_wait_runs_when_the_compaction_lock_is_released() {
+    const NAME: &str = "merge_declining_after_a_writer_wait_runs_at_the_release";
     let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
     // A merge that a pending mem-tier delete held back noted it, and a clear of
     // the tier has since lifted the cap.
@@ -4916,7 +4917,7 @@ async fn a_merge_that_declines_after_a_writer_wait_leaves_the_held_back_note() {
                 if let Some(release) = release {
                     let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
                     let holder = tokio::spawn(async move {
-                        let _alone = table.compaction_lock.write().await;
+                        let _alone = table.compaction_lock_exclusive().await;
                         let _ = held_tx.send(());
                         let _ = release.await;
                     });
@@ -4952,19 +4953,86 @@ async fn a_merge_that_declines_after_a_writer_wait_leaves_the_held_back_note() {
         provider.protected_snapshot_ids().len(),
         provider.merge_held_back_by_pending_delete.is_set(),
     );
+    // The other pass releases the lock; nothing writes or clears the tier.
     let _ = release_tx.send(());
     let holder = other_pass.lock().expect("the other pass").take();
     let other_finished = writer_finished(holder).await;
+    let merged = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while provider.protected_snapshot_ids().len() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
     *provider.test_mem_tier_step_hook.lock() = None;
     assert_eq!(
         (
             (flushed.ok(), taken),
             finished,
             after_the_decline,
-            other_finished
+            other_finished,
+            merged,
+            provider.merge_held_back_by_pending_delete.is_set()
         ),
-        ((Some(50), true), true, (4, true), Some(())),
-        "the merge after the writer wait declines for the compaction lock, and the note the check left stays set"
+        ((Some(50), true), true, (4, true), Some(()), true, false),
+        "the merge after the writer wait declines for the compaction lock and leaves the note, and the lock's release asks for the pass that merges the four snapshots and retires it"
+    );
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(ids_served(&provider).await, Ok(expected), "every row once");
+}
+
+/// A held-back merge on a table whose merges take `compaction_lock` alone (a
+/// primary key with position deletes) is turned away while another pass shares
+/// the lock, as a datalake merge does. The lock records it, and the sharer's
+/// release asks for the pass, so the four protected snapshots merge into one with
+/// no further write or clear, and the note is retired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_turned_away_by_a_pass_sharing_the_compaction_lock_runs_at_its_release() {
+    const NAME: &str = "merge_turned_away_by_a_sharer_runs_at_its_release";
+    let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
+    // A merge that a pending mem-tier delete held back noted it, and a clear of
+    // the tier has since lifted the cap.
+    provider.note_merge_held_back_by_pending_delete(provider.mem_tier_clear_count());
+
+    let sharing = provider.compaction_lock_shared().await;
+    let flushed = provider.checkpoint_inlined_data().await;
+    // The pass the flush asks for finds the lock shared, and the lock records it.
+    let turned_away = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !*provider.compaction_lock.turned_away.lock() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while provider.post_write_compaction_state.load(Ordering::Acquire)
+            != super::super::COALESCED_TASK_IDLE
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let while_shared = provider.protected_snapshot_ids().len();
+
+    // The sharer releases the lock; nothing writes or clears the tier.
+    drop(sharing);
+    let merged = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while provider.protected_snapshot_ids().len() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert_eq!(
+        (
+            flushed.ok(),
+            (turned_away, finished, while_shared),
+            merged,
+            provider.merge_held_back_by_pending_delete.is_set()
+        ),
+        (Some(50), (true, true, 4), true, false),
+        "the merge the shared lock turned away runs at the sharer's release, merges the four protected snapshots into one, and retires the note"
     );
     let expected: Vec<i64> = (0..200).collect();
     assert_eq!(ids_served(&provider).await, Ok(expected), "every row once");

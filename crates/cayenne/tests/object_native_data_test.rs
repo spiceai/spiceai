@@ -4853,7 +4853,7 @@ enum FailedOperation {
 }
 
 /// The compaction lock a fixture holds until its operation runs.
-type HeldCompaction = Option<tokio::sync::OwnedRwLockWriteGuard<()>>;
+type HeldCompaction = Option<cayenne::CompactionHold>;
 
 /// A fresh placed table set up for `operation`: two appends (twelve before a
 /// compaction, with no pass during them; the hold is returned and released
