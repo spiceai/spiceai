@@ -1014,7 +1014,7 @@ impl SlabStore {
         // Building the maps of a full cache of small entries takes seconds of
         // CPU, so it runs on a blocking thread like the loads.
         tokio::task::spawn_blocking(move || {
-            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded, unindexed))
+            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded, &unindexed))
         })
         .await
         .context(JoinSnafu)
@@ -1028,7 +1028,7 @@ impl SlabStore {
         slab_bytes: u64,
         ids: &[u32],
         mut loaded: Vec<Loaded>,
-        unindexed: Vec<crate::Error>,
+        unindexed: &[crate::Error],
     ) -> Self {
         loaded.sort_unstable_by_key(|(id, _, _, _)| *id);
         let mut quarantined = (ids.len() - loaded.len()) as u64;
