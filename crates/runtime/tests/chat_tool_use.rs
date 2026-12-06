@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use spicepod::component::model::Model;
 
 mod tool_call_limit;
+mod trace_join;
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const QUESTION: &str = "How many rows are there?";

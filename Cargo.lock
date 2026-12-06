@@ -36,6 +36,8 @@ dependencies = [
  "data_components",
  "datafusion",
  "datafusion-datasource",
+ "datafusion-ddl",
+ "datafusion-dml",
  "datafusion-expr",
  "datafusion-table-providers",
  "fundu",
@@ -54,10 +56,13 @@ dependencies = [
  "runtime-acceleration",
  "runtime-checkpoint-api",
  "runtime-checkpoint-sqlite",
+ "runtime-cluster",
  "runtime-component",
  "runtime-datafusion",
  "runtime-object-store",
  "runtime-parameters",
+ "runtime-proto",
+ "runtime-request-context",
  "runtime-resources",
  "runtime-secrets",
  "runtime-state-location",
@@ -4088,7 +4093,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "clickhouse-rs"
 version = "1.1.0-alpha.1"
-source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=d93e350575d4be2f56f37d513bfbfc672d128528#d93e350575d4be2f56f37d513bfbfc672d128528"
+source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=9637abb68a4b492f2a8a3d78301b5e97cddc3943#9637abb68a4b492f2a8a3d78301b5e97cddc3943"
 dependencies = [
  "byteorder",
  "cfg-if",
@@ -4118,7 +4123,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-rs-cityhash-sys"
 version = "0.1.2"
-source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=d93e350575d4be2f56f37d513bfbfc672d128528#d93e350575d4be2f56f37d513bfbfc672d128528"
+source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=9637abb68a4b492f2a8a3d78301b5e97cddc3943#9637abb68a4b492f2a8a3d78301b5e97cddc3943"
 dependencies = [
  "cc",
 ]
@@ -4370,6 +4375,7 @@ dependencies = [
  "runtime-udfs-api",
  "secrecy",
  "snafu",
+ "tokio",
  "url",
  "uuid 1.23.2",
 ]
@@ -6196,7 +6202,10 @@ dependencies = [
  "arrow-schema",
  "arrow_tools",
  "async-trait",
+ "data_components",
  "datafusion",
+ "datafusion-ddl",
+ "datafusion-dml",
  "datafusion-table-providers",
  "futures",
  "hashbrown 0.17.1",
@@ -6204,8 +6213,10 @@ dependencies = [
  "paste",
  "runtime-acceleration",
  "runtime-checkpoint-api",
+ "runtime-cluster",
  "runtime-component",
  "runtime-parameters",
+ "runtime-request-context",
  "runtime-secrets",
  "runtime-table-partition",
  "secrecy",
@@ -6292,6 +6303,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "data-connector-types",
  "data_components",
+ "datafusion-common",
  "fundu",
  "governor",
  "object_store 0.13.2",
@@ -11868,8 +11880,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-src"
-version = "1.0.12600"
-source = "git+https://github.com/spiceai/llama.cpp?rev=726960fcf6f690d1379e089534a65dfe4c82087c#726960fcf6f690d1379e089534a65dfe4c82087c"
+version = "1.1.0"
+source = "git+https://github.com/spiceai/llama.cpp?rev=75f065a6a4942bef1b1bf5bdef459102c98204e1#75f065a6a4942bef1b1bf5bdef459102c98204e1"
 
 [[package]]
 name = "llguidance"
@@ -17671,7 +17683,6 @@ dependencies = [
  "connector-adbc",
  "connector-clickhouse",
  "connector-cosmosdb",
- "connector-databricks",
  "connector-delta-lake",
  "connector-dremio",
  "connector-duckdb",
@@ -17682,7 +17693,6 @@ dependencies = [
  "connector-gcs",
  "connector-git",
  "connector-github",
- "connector-glue",
  "connector-graphql",
  "connector-imap",
  "connector-kafka",
@@ -17697,7 +17707,6 @@ dependencies = [
  "connector-smb",
  "connector-snowflake",
  "connector-spark",
- "connector-spiceai",
  "cpu-budget",
  "criterion 0.7.0",
  "csv",
@@ -17770,6 +17779,7 @@ dependencies = [
  "ns_lookup",
  "object_store 0.13.2",
  "object_store_occ",
+ "object_store_sim",
  "opendal",
  "opendal-http-transport-reqwest",
  "opentelemetry 0.32.0",
@@ -17848,7 +17858,6 @@ dependencies = [
  "sha2 0.10.9",
  "snafu",
  "snowflake-api",
- "spice-cloud",
  "spice-cloud-client",
  "spice-table",
  "spiceai",
@@ -18673,6 +18682,7 @@ dependencies = [
 name = "runtime-table"
 version = "2.5.0-unstable"
 dependencies = [
+ "accelerator-cayenne",
  "arrow",
  "arrow-schema",
  "arrow_tools",

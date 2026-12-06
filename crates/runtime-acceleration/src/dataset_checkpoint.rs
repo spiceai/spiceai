@@ -20,6 +20,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 #[async_trait]
 pub trait DatasetCheckpointer: Send + Sync {
+    /// Whether a refresh has checkpointed this dataset. A schema recorded with
+    /// [`Self::record_schema`] alone is not one.
     async fn exists(&self) -> bool;
     async fn checkpoint(&self, schema: &SchemaRef, refresh_sql: Option<&str>) -> Result<()>;
     async fn get_schema(&self) -> Result<Option<SchemaRef>>;
@@ -45,6 +47,20 @@ pub trait DatasetCheckpointer: Send + Sync {
     ///
     /// [`RefreshMode::Full`]: https://spiceai.org/docs/components/data-accelerators#refresh-mode
     async fn set_schema(&self, schema: &SchemaRef) -> Result<()>;
+
+    /// Records `schema` as the dataset's schema without recording a refresh, for an
+    /// acceleration that no refresh loads (`refresh_mode: disabled`, such as a `sink`):
+    /// a start reads it back with [`Self::get_schema`] and registers the stored rows.
+    ///
+    /// Creates a row with no refresh time when none exists, and otherwise rewrites only
+    /// the schema. Such a row is not a load: [`Self::exists`] and
+    /// [`Self::last_checkpoint_time`] report no checkpoint until a refresh writes one,
+    /// so a dataset whose refresh mode later changes loads from its source instead of
+    /// treating the recorded schema as a completed load.
+    ///
+    /// Deliberately has no default implementation, for the reason [`Self::set_schema`]
+    /// gives.
+    async fn record_schema(&self, schema: &SchemaRef) -> Result<()>;
 
     /// Discards this dataset's checkpoint, so the next refresh treats the accelerated
     /// table as fresh.

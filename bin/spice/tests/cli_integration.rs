@@ -2057,6 +2057,70 @@ mod acceleration {
             .stdout(predicate::str::contains("snapshots"))
             .stdout(predicate::str::contains("snapshot"));
     }
+
+    /// Every `spice acceleration` subcommand, with the arguments it takes.
+    const SUBCOMMANDS: [&[&str]; 3] = [
+        &["snapshots", "orders"],
+        &["snapshot", "orders", "1"],
+        &["set-snapshot", "orders", "1"],
+    ];
+
+    const DISABLED: &str = "Acceleration snapshots are disabled. See: https://spiceai.org/docs/features/data-acceleration/snapshots#removal";
+
+    // No runtime is listening on the endpoint: a subcommand that reached for one
+    // would fail with a connection error instead of the removal message.
+    const UNREACHABLE: &str = "http://127.0.0.1:9";
+
+    #[test]
+    fn each_subcommand_fails_with_the_removal_message() {
+        for args in SUBCOMMANDS {
+            let output = spice_cmd()
+                .arg("acceleration")
+                .args(args)
+                .arg("--http-endpoint")
+                .arg(UNREACHABLE)
+                .output()
+                .expect("spice should run");
+            assert_eq!(output.status.code(), Some(1), "`{args:?}`");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                text.lines().filter(|line| line.contains(DISABLED)).count(),
+                1,
+                "`{args:?}` printed: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_subcommand_reports_its_machine_error_code() {
+        for args in SUBCOMMANDS {
+            let output = spice_cmd()
+                .arg("--machine")
+                .arg("acceleration")
+                .args(args)
+                .arg("--http-endpoint")
+                .arg(UNREACHABLE)
+                .output()
+                .expect("spice should run");
+            assert_eq!(output.status.code(), Some(1), "`{args:?}`");
+            assert!(
+                output.stdout.is_empty(),
+                "`{args:?}` wrote to stdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let json: serde_json::Value = serde_json::from_slice(&output.stderr)
+                .expect("machine error output should be valid JSON");
+            assert_eq!(json["status"], "error", "`{args:?}`");
+            assert_eq!(
+                json["error"]["code"], "acceleration_snapshots_disabled",
+                "`{args:?}`"
+            );
+        }
+    }
 }
 
 // ============================================================================

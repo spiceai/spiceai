@@ -496,6 +496,25 @@ pub(crate) fn init_tracing_with_task_history_plan_capture(
     (guard, provider)
 }
 
+/// Export every finished `task_history` span without blocking the test's runtime.
+///
+/// `SdkTracerProvider::force_flush` blocks its thread until the batch processor
+/// finishes exporting. Under `#[tokio::test]` that thread is the only one driving
+/// the runtime, so an export that needs the runtime to make progress stalls until
+/// the processor's 30-second timeout, which drops the batch. Flushing from a
+/// blocking-pool thread leaves the runtime free to run.
+///
+/// A flush error is printed rather than returned, so the wait that follows still
+/// decides the test, and its failure arrives beside the error that explains it.
+pub(crate) async fn flush_task_history(provider: &SdkTracerProvider) {
+    let provider = provider.clone();
+    match tokio::task::spawn_blocking(move || provider.force_flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("task_history flush failed: {e}"),
+        Err(e) => eprintln!("task_history flush task did not complete: {e}"),
+    }
+}
+
 /// Response structure for xAI models list API
 #[derive(Debug, Deserialize)]
 struct XaiModelsResponse {
@@ -1041,11 +1060,6 @@ async fn do_register_test_connectors() {
     )
     .await;
     register_connector_factory(
-        connector_databricks::CONNECTOR_NAME,
-        connector_databricks::factory(),
-    )
-    .await;
-    register_connector_factory(
         connector_delta_lake::CONNECTOR_NAME,
         connector_delta_lake::factory(),
     )
@@ -1134,17 +1148,24 @@ async fn do_register_test_connectors() {
         connector_github::factory(),
     )
     .await;
-    register_connector_factory(connector_glue::CONNECTOR_NAME, connector_glue::factory()).await;
+    // `connector-glue` and `connector-spiceai` register these factories, which live in
+    // `runtime`, from crates that depend on `runtime`; registering them here keeps those
+    // crates out of `runtime`'s dev-dependencies.
+    register_connector_factory(
+        "glue",
+        runtime::dataconnector::glue::GlueDataConnectorFactory::new_arc(),
+    )
+    .await;
     register_connector_factory(connector_kafka::CONNECTOR_NAME, connector_kafka::factory()).await;
     register_connector_factory(
-        connector_spiceai::CONNECTOR_NAME,
-        connector_spiceai::factory(),
+        "spice.ai",
+        runtime::dataconnector::spiceai::SpiceAIFactory::new_arc(),
     )
     .await;
     // Also register the legacy "spiceai" prefix
     register_connector_factory(
-        connector_spiceai::LEGACY_CONNECTOR_NAME,
-        connector_spiceai::legacy_factory(),
+        "spiceai",
+        runtime::dataconnector::spiceai::SpiceAIFactory::new_arc(),
     )
     .await;
 

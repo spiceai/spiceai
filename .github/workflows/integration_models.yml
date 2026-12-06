@@ -112,7 +112,7 @@ jobs:
             echo "Excluding extended_tests"
           fi
 
-          cargo nextest archive -p runtime --test integration_models --features ${FEATURES} --archive-file integration.tar.zst
+          cargo nextest archive --locked -p runtime --test integration_models --features ${FEATURES} --archive-file integration.tar.zst
 
       - name: Preserve sccache spiceio log
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''
@@ -786,7 +786,7 @@ jobs:
             echo "Excluding extended_tests"
           fi
 
-          cargo nextest archive -p runtime --test integration_models --features ${FEATURES} --archive-file integration-extended.tar.zst
+          cargo nextest archive --locked -p runtime --test integration_models --features ${FEATURES} --archive-file integration-extended.tar.zst
 
       - name: Preserve sccache spiceio log
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''

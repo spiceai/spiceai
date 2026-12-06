@@ -41,6 +41,9 @@ pub enum CatalogError {
     LocationUnreachable {
         /// What the store reported.
         message: String,
+        /// The failed request, kept so a caller can tell an unreachable
+        /// location from one that refused the request.
+        source: object_store::Error,
     },
 
     /// Database error
@@ -134,6 +137,23 @@ pub enum CatalogError {
     IoError {
         /// The underlying IO error  
         source: std::io::Error,
+    },
+
+    /// An invalid operation caused by `source`, which stays reachable through
+    /// [`std::error::Error::source`], so a caller can tell a store that could not be
+    /// reached from a metastore that is invalid.
+    #[snafu(display("Invalid operation: {source}"))]
+    InvalidOperationCausedBy {
+        /// The underlying error
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// A request to the object store holding an object-native metastore failed:
+    /// the store was unreachable, refused the request, or reported an error.
+    #[snafu(display("{source}"))]
+    ObjectStore {
+        /// The underlying object store error
+        source: object_store::Error,
     },
 
     /// Lock poisoning error
@@ -1410,6 +1430,10 @@ pub trait MetadataCatalog: Send + Sync {
     /// in the same commit as the flip so that no crash leaves the files of a
     /// snapshot that never became current named, where no sweep reclaims them.
     /// `None` when the caller recorded the manifest already.
+    ///
+    /// `table_statistics` describes the new rows and is recorded after the
+    /// clear, in the same commit, so no statistics record of the replaced rows
+    /// can follow the flip; `None` leaves the table with no record.
     async fn commit_overwrite(
         &self,
         table_id: &str,
@@ -1417,6 +1441,7 @@ pub trait MetadataCatalog: Send + Sync {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
     /// Add a partition to a table.

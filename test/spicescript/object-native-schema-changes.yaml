@@ -1,5 +1,5 @@
 name: object-native-schema-changes
-duration: 151s
+duration: 164s
 description: >
   Three instances share one object-native state location and one Postgres
   source under CDC. a and c run a Spicepod whose `on_schema_change` evolves

@@ -16,6 +16,7 @@ limitations under the License.
 use crate::{
     Runtime,
     datafusion::request_context_extension::get_current_datafusion,
+    egress::CollectError,
     http::v1::{
         ResponseMetadata, ResponseMimeType, SqlErrorKind, collect_buffered, to_http_response,
         too_large_to_buffer_message,
@@ -766,12 +767,7 @@ async fn handle_nsql_query(
                             }
                             // Running out of query memory is the runtime's capacity, not an
                             // error in the SQL for the model to correct.
-                            Err(e)
-                                if matches!(
-                                    SqlErrorKind::of_datafusion_error(&e),
-                                    SqlErrorKind::ResourcesExhausted
-                                ) =>
-                            {
+                            Err(CollectError::Refused(e)) => {
                                 tracing::debug!("Error collecting query results: {e}");
                                 return (
                                     StatusCode::SERVICE_UNAVAILABLE,
@@ -779,7 +775,16 @@ async fn handle_nsql_query(
                                     too_large_to_buffer_message(&e),
                                 );
                             }
-                            Err(e) => {
+                            Err(CollectError::Stream(e))
+                                if matches!(
+                                    SqlErrorKind::of_datafusion_error(&e),
+                                    SqlErrorKind::ResourcesExhausted
+                                ) =>
+                            {
+                                tracing::debug!("Error collecting query results: {e}");
+                                return (StatusCode::SERVICE_UNAVAILABLE, headers, e.to_string());
+                            }
+                            Err(CollectError::Stream(e)) => {
                                 if num_retries >= DEFAULT_NSQL_RETRIES {
                                     record_nsql_error(
                                         &span,
