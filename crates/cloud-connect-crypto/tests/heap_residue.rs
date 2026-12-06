@@ -37,7 +37,7 @@ limitations under the License.
 //! Out of reach here: fewer than 48 key bits in one block; the key in an
 //! encoding the crate never handles, such as hex; secrets derived from the
 //! key, such as X-Wing's expanded ML-KEM and X25519 keys; and copies on the
-//! stack, which the PR's disassembly covers.
+//! stack, which the README lists.
 //!
 //! The search is C's `memmem`, not Rust reads. A block being freed can hold
 //! bytes Rust treats as uninitialized (spare capacity, padding, `MaybeUninit`),
@@ -50,8 +50,7 @@ limitations under the License.
 //! is a write the compiler removed: a copy into a buffer that is freed right
 //! after. That can only hide residue, never invent it.
 //!
-//! Built only where `libc` has `memmem` and CI runs this crate's tests: Linux
-//! and macOS.
+//! Built only on Linux and macOS, which both provide `memmem` through `libc`.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
