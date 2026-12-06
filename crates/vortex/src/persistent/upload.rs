@@ -5,6 +5,8 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use object_store::MultipartUpload;
 use object_store::ObjectStore;
@@ -15,7 +17,6 @@ use object_store::path::Path;
 use tokio::task::JoinSet;
 use vortex::io::IoBuf;
 use vortex::io::VortexWrite;
-use vortex::io::object_store::ObjectStoreWrite;
 
 /// How each file of a write is uploaded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,132 +30,249 @@ pub enum FileUpload {
     SinglePutWhenSmall,
 }
 
-/// The part size of a multipart upload, and the largest file sent as one PUT;
-/// the same as the multipart mode's (`ObjectStoreWrite`) part size. Unit tests
-/// use a smaller part, so they cross part boundaries without large buffers.
+/// The part size of a multipart upload, and the largest file sent as one PUT.
+/// Unit tests use a smaller part, so they cross part boundaries without large
+/// buffers.
 #[cfg(not(test))]
 pub(super) const PART_SIZE: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 pub(super) const PART_SIZE: usize = 64 * 1024;
 
+/// The most bytes the staged small files of one write
+/// ([`FileUpload::SinglePutWhenSmall`]) hold in memory until the write
+/// publishes them: four parts. A file staged past it becomes a one-part
+/// multipart upload instead, which holds only its upload handle, so it is
+/// still not visible until it is published.
+pub(super) const MAX_STAGED_BUFFER_BYTES: usize = 4 * PART_SIZE;
+
+/// The bytes the staged small files of one write hold in memory, shared by
+/// every file of that write, and bounded by [`MAX_STAGED_BUFFER_BYTES`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct StagingBudget(Arc<AtomicUsize>);
+
+impl StagingBudget {
+    /// Takes `bytes` from the budget, or nothing and `false` when they would
+    /// exceed it.
+    fn try_reserve(&self, bytes: usize) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes)
+                    .filter(|total| *total <= MAX_STAGED_BUFFER_BYTES)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// The bytes held now.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Parts uploading at once. Besides the caller's input, a writer holds at most
 /// one more part-sized buffer: the tail it fills, or a part waiting for a slot.
 const MAX_PARTS_IN_FLIGHT: usize = 8;
 
-/// The object-store writer of one file, as [`FileUpload`] selects.
-pub(super) enum FileObjectWrite {
-    Multipart(ObjectStoreWrite),
-    SinglePutWhenSmall(SinglePutWhenSmallWrite),
-}
-
-impl VortexWrite for FileObjectWrite {
-    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
-        match self {
-            Self::Multipart(writer) => VortexWrite::write_all(writer, buffer).await,
-            Self::SinglePutWhenSmall(writer) => writer.write_all(buffer).await,
-        }
-    }
-
-    async fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Multipart(writer) => VortexWrite::flush(writer).await,
-            // Bytes leave as whole parts, or as the one PUT at shutdown.
-            Self::SinglePutWhenSmall(_) => Ok(()),
-        }
-    }
-
-    async fn shutdown(&mut self) -> io::Result<()> {
-        match self {
-            Self::Multipart(writer) => VortexWrite::shutdown(writer).await,
-            Self::SinglePutWhenSmall(writer) => writer.shutdown().await,
-        }
-    }
-}
-
 enum UploadState {
-    /// Nothing sent yet: the file's bytes so far, at most one part.
+    /// Nothing sent yet ([`FileUpload::SinglePutWhenSmall`]): the file's bytes
+    /// so far, at most one part.
     Buffering(Vec<u8>),
-    /// The file outgrew one part.
+    /// A multipart upload is begun and not yet completed.
     Multipart(PartUploads),
+    /// Published, or failed: the writer takes no more bytes.
     Finished,
 }
 
-/// Sends nothing until the file either outgrows one part, which begins a
-/// multipart upload, or ends, which sends it as one unconditional PUT. Either
-/// way the object becomes visible only at shutdown, and only as a whole file;
-/// it is not committed until a commit names it.
-pub(super) struct SinglePutWhenSmallWrite {
+/// A [`VortexWrite`] that uploads a file but never publishes it on its own.
+///
+/// `shutdown` only stages the file: every byte is uploaded (a multipart
+/// upload's parts have all landed), but nothing is visible at the destination
+/// until [`Self::publish`] completes the upload or sends the one PUT. A write
+/// that fails first calls [`Self::abort`] on every staged file, so it exposes
+/// no partial output and an object already at the destination stays intact.
+///
+/// A file of at most one [`PART_SIZE`] part, with [`FileUpload::SinglePutWhenSmall`],
+/// sends no request until it is published, so a staged small file holds its
+/// bytes in memory until then, within the write's [`StagingBudget`]. A small
+/// file that would exceed the budget is staged as a one-part multipart upload
+/// instead. Any other file holds only its upload handle.
+///
+/// An upload that is never published is aborted: explicitly by
+/// [`Self::abort`], or on drop (a cancelled writer task, an early return) by an
+/// abort spawned on the current Tokio runtime.
+pub(super) struct StagedObjectWrite {
     store: Arc<dyn ObjectStore>,
     location: Path,
     state: UploadState,
+    staged: bool,
+    /// Where a staged small file's bytes are counted, and how many it holds.
+    budget: StagingBudget,
+    reserved: usize,
 }
 
-impl SinglePutWhenSmallWrite {
-    pub(super) fn new(store: Arc<dyn ObjectStore>, location: Path) -> Self {
-        Self {
+impl StagedObjectWrite {
+    pub(super) async fn new(
+        store: Arc<dyn ObjectStore>,
+        location: Path,
+        upload: FileUpload,
+    ) -> io::Result<Self> {
+        let state = match upload {
+            FileUpload::Multipart => {
+                let upload = store
+                    .put_multipart_opts(&location, PutMultipartOptions::default())
+                    .await?;
+                UploadState::Multipart(PartUploads::new(upload, location.clone()))
+            }
+            FileUpload::SinglePutWhenSmall => UploadState::Buffering(Vec::new()),
+        };
+        Ok(Self {
             store,
             location,
-            state: UploadState::Buffering(Vec::new()),
+            state,
+            staged: false,
+            budget: StagingBudget::default(),
+            reserved: 0,
+        })
+    }
+
+    /// Counts the bytes this file holds once staged against `budget`, shared
+    /// with the other files of the same write.
+    pub(super) fn with_staging_budget(mut self, budget: StagingBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Make the staged file visible at its location: complete its multipart
+    /// upload, or send its one PUT.
+    ///
+    /// The multipart handle stays in the writer until the complete succeeds, so
+    /// a failed complete is aborted here and a cancelled one by [`Drop`].
+    pub(super) async fn publish(mut self) -> io::Result<()> {
+        if !self.staged {
+            return Err(io::Error::other(format!(
+                "the upload of '{}' was published before it was staged",
+                self.location
+            )));
+        }
+        match std::mem::replace(&mut self.state, UploadState::Finished) {
+            UploadState::Buffering(bytes) => {
+                self.store
+                    .put_opts(
+                        &self.location,
+                        PutPayload::from(bytes),
+                        PutOptions::default(),
+                    )
+                    .await?;
+                Ok(())
+            }
+            UploadState::Multipart(mut parts) => parts.complete().await,
+            UploadState::Finished => Err(finished(&self.location)),
         }
     }
 
+    /// Discard the staged file so none of it is ever published. The multipart
+    /// handle stays in the writer while the abort runs, so a cancelled abort is
+    /// retried by [`Drop`].
+    pub(super) async fn abort(mut self) -> io::Result<()> {
+        match std::mem::replace(&mut self.state, UploadState::Finished) {
+            UploadState::Multipart(mut parts) => parts.abort_upload().await,
+            UploadState::Buffering(_) | UploadState::Finished => Ok(()),
+        }
+    }
+}
+
+impl VortexWrite for StagedObjectWrite {
     async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
-        // A failed write leaves the upload finished, so a later shutdown
-        // cannot store or complete a partial file.
-        self.state = match std::mem::replace(&mut self.state, UploadState::Finished) {
-            UploadState::Buffering(mut pending) => {
+        if self.staged {
+            return Err(finished(&self.location));
+        }
+        match &mut self.state {
+            UploadState::Buffering(pending) => {
                 let bytes = buffer.as_slice();
                 if pending.len() + bytes.len() > PART_SIZE {
+                    let mut pending = std::mem::take(pending);
+                    // A failed write leaves the writer finished, so no later
+                    // call can stage or publish a partial file.
+                    self.state = UploadState::Finished;
                     let upload = self
                         .store
                         .put_multipart_opts(&self.location, PutMultipartOptions::default())
                         .await?;
+                    let mut parts = PartUploads::new(upload, self.location.clone());
                     // Buffer at most one part; the rest goes to the parts directly.
                     let (first, rest) = bytes.split_at(PART_SIZE - pending.len());
                     pending.extend_from_slice(first);
-                    let mut parts = PartUploads::new(upload, self.location.clone());
                     parts.send(pending).await?;
                     parts.write(rest).await?;
-                    UploadState::Multipart(parts)
+                    self.state = UploadState::Multipart(parts);
                 } else {
                     pending.extend_from_slice(bytes);
-                    UploadState::Buffering(pending)
                 }
             }
-            UploadState::Multipart(mut parts) => {
-                parts.write(buffer.as_slice()).await?;
-                UploadState::Multipart(parts)
-            }
+            UploadState::Multipart(parts) => parts.write(buffer.as_slice()).await?,
             UploadState::Finished => return Err(finished(&self.location)),
-        };
+        }
         Ok(buffer)
     }
 
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> {
+        // Bytes leave as whole parts, or as the one PUT at publish.
+        std::future::ready(Ok(()))
+    }
+
+    /// Stages the file; see [`StagedObjectWrite::publish`].
     async fn shutdown(&mut self) -> io::Result<()> {
-        match std::mem::replace(&mut self.state, UploadState::Finished) {
+        if self.staged {
+            return Err(finished(&self.location));
+        }
+        match &mut self.state {
+            // Held until it is published, while the write's budget allows.
             UploadState::Buffering(pending) => {
-                self.store
-                    .put_opts(
-                        &self.location,
-                        PutPayload::from(pending),
-                        PutOptions::default(),
-                    )
-                    .await?;
+                if self.budget.try_reserve(pending.len()) {
+                    self.reserved = pending.len();
+                } else {
+                    // Over the budget: stage it as a one-part multipart upload,
+                    // which holds no bytes and is still published only by
+                    // `publish`. A failure leaves the writer finished.
+                    let pending = std::mem::take(pending);
+                    self.state = UploadState::Finished;
+                    let upload = self
+                        .store
+                        .put_multipart_opts(&self.location, PutMultipartOptions::default())
+                        .await?;
+                    let mut parts = PartUploads::new(upload, self.location.clone());
+                    parts.send(pending).await?;
+                    parts.stage().await?;
+                    self.state = UploadState::Multipart(parts);
+                }
             }
-            UploadState::Multipart(parts) => parts.finish().await?,
+            UploadState::Multipart(parts) => parts.stage().await?,
             UploadState::Finished => return Err(finished(&self.location)),
         }
+        self.staged = true;
         Ok(())
+    }
+}
+
+impl Drop for StagedObjectWrite {
+    /// Returns a staged small file's bytes to the write's budget once it is
+    /// published, aborted or dropped.
+    fn drop(&mut self) {
+        self.budget.release(std::mem::take(&mut self.reserved));
     }
 }
 
 /// A multipart upload that sends whole parts as its bytes arrive, at most
 /// [`MAX_PARTS_IN_FLIGHT`] at once, and aborts on any failure so no parts are
-/// left on the store. Dropped unfinished (a cancelled write), it neither
-/// completes nor aborts: S3 keeps those parts until an explicit abort or an
-/// `AbortIncompleteMultipartUpload` lifecycle rule on the bucket removes them.
+/// left on the store. Dropped before it completes (a cancelled write), it
+/// aborts the upload from a task on the current runtime.
 struct PartUploads {
-    upload: Box<dyn MultipartUpload>,
+    /// Taken once the upload completed or aborted; none after that.
+    upload: Option<Box<dyn MultipartUpload>>,
     location: Path,
     in_flight: JoinSet<object_store::Result<()>>,
     /// Bytes not yet sent, less than one part.
@@ -164,7 +282,7 @@ struct PartUploads {
 impl PartUploads {
     fn new(upload: Box<dyn MultipartUpload>, location: Path) -> Self {
         Self {
-            upload,
+            upload: Some(upload),
             location,
             in_flight: JoinSet::new(),
             tail: Vec::new(),
@@ -192,12 +310,16 @@ impl PartUploads {
         if let Err(e) = self.wait_until_fewer_than(MAX_PARTS_IN_FLIGHT).await {
             return Err(self.abort(e).await);
         }
+        let Some(upload) = self.upload.as_mut() else {
+            return Err(finished(&self.location));
+        };
         self.in_flight
-            .spawn(self.upload.put_part(PutPayload::from(part)));
+            .spawn(upload.put_part(PutPayload::from(part)));
         Ok(())
     }
 
-    async fn finish(mut self) -> io::Result<()> {
+    /// Sends the last, shorter part and waits until every part has landed.
+    async fn stage(&mut self) -> io::Result<()> {
         if !self.tail.is_empty() {
             let part = std::mem::take(&mut self.tail);
             self.send(part).await?;
@@ -205,8 +327,20 @@ impl PartUploads {
         if let Err(e) = self.wait_until_fewer_than(1).await {
             return Err(self.abort(e).await);
         }
-        match self.upload.complete().await {
-            Ok(_) => Ok(()),
+        Ok(())
+    }
+
+    /// Completes the upload. The handle is kept until the complete succeeds,
+    /// so a failed or cancelled complete still aborts the upload.
+    async fn complete(&mut self) -> io::Result<()> {
+        let Some(upload) = self.upload.as_mut() else {
+            return Err(finished(&self.location));
+        };
+        match upload.complete().await {
+            Ok(_) => {
+                self.upload = None;
+                Ok(())
+            }
             Err(e) => Err(self.abort(e.into()).await),
         }
     }
@@ -226,14 +360,43 @@ impl PartUploads {
     /// Stops the parts still uploading and aborts the upload; returns `error`,
     /// the failure that caused it.
     async fn abort(&mut self, error: io::Error) -> io::Error {
-        self.in_flight.shutdown().await;
-        if let Err(abort) = self.upload.abort().await {
+        if let Err(abort) = self.abort_upload().await {
             tracing::debug!(
                 "Failed to abort the multipart upload of '{}' after its upload failed ({error}): {abort}",
                 self.location
             );
         }
         error
+    }
+
+    /// Stops the parts still uploading and aborts the upload. The handle is
+    /// kept until the abort succeeds, so a cancelled or failed abort is
+    /// retried by [`Drop`].
+    async fn abort_upload(&mut self) -> io::Result<()> {
+        self.in_flight.shutdown().await;
+        let Some(upload) = self.upload.as_mut() else {
+            return Ok(());
+        };
+        upload.abort().await?;
+        self.upload = None;
+        Ok(())
+    }
+}
+
+impl Drop for PartUploads {
+    fn drop(&mut self) {
+        let Some(mut upload) = self.upload.take() else {
+            return;
+        };
+        self.in_flight.abort_all();
+        let location = self.location.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = upload.abort().await {
+                    tracing::warn!(error = %e, "Failed to abort the unpublished multipart upload of '{location}'");
+                }
+            });
+        }
     }
 }
 
@@ -490,6 +653,7 @@ pub(super) mod recording_store {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
     use object_store::ObjectStoreExt;
 
     use super::recording_store::RecordingStore;
@@ -511,22 +675,14 @@ mod tests {
     ) -> io::Result<()> {
         let location = Path::from("t/file.vortex");
         let as_dyn = Arc::clone(store) as Arc<dyn ObjectStore>;
-        let mut writer = match upload {
-            FileUpload::Multipart => FileObjectWrite::Multipart(
-                ObjectStoreWrite::new(as_dyn, &location)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))?,
-            ),
-            FileUpload::SinglePutWhenSmall => {
-                FileObjectWrite::SinglePutWhenSmall(SinglePutWhenSmallWrite::new(as_dyn, location))
-            }
-        };
+        let mut writer = StagedObjectWrite::new(as_dyn, location, upload).await?;
         let step = bytes.len().div_ceil(write_calls.max(1)).max(1);
         for chunk in bytes.chunks(step) {
             VortexWrite::write_all(&mut writer, chunk.to_vec()).await?;
             VortexWrite::flush(&mut writer).await?;
         }
-        VortexWrite::shutdown(&mut writer).await
+        VortexWrite::shutdown(&mut writer).await?;
+        writer.publish().await
     }
 
     async fn stored(store: &RecordingStore) -> Option<Vec<u8>> {
@@ -612,10 +768,13 @@ mod tests {
     #[tokio::test]
     async fn a_failed_switch_to_multipart_stores_nothing_at_shutdown() {
         let store = Arc::new(RecordingStore::refusing_multipart());
-        let mut writer = SinglePutWhenSmallWrite::new(
+        let mut writer = StagedObjectWrite::new(
             Arc::clone(&store) as Arc<dyn ObjectStore>,
             Path::from("t/file.vortex"),
-        );
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await
+        .expect("the writer opens");
         writer
             .write_all(file_bytes(PART_SIZE))
             .await
@@ -638,26 +797,130 @@ mod tests {
         assert_eq!(stored(&store).await, None, "no object is stored");
     }
 
-    /// A finished upload sends nothing more: a second shutdown is an error, not
-    /// a second PUT that would replace the file with an empty one.
+    /// Staging sends nothing for a small file; publishing sends its one PUT,
+    /// and a second stage is an error, not a second PUT that would replace the
+    /// file with an empty one.
     #[tokio::test]
-    async fn a_second_shutdown_sends_nothing() {
+    async fn a_small_file_is_put_only_when_published() {
         let store = Arc::new(RecordingStore::default());
-        let mut writer = SinglePutWhenSmallWrite::new(
+        let mut writer = StagedObjectWrite::new(
             Arc::clone(&store) as Arc<dyn ObjectStore>,
             Path::from("t/file.vortex"),
-        );
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await
+        .expect("the writer opens");
         writer.write_all(vec![1_u8, 2, 3]).await.expect("write");
-        writer
-            .shutdown()
-            .await
-            .expect("the first shutdown puts the file");
+        writer.shutdown().await.expect("the file is staged");
         writer
             .shutdown()
             .await
             .expect_err("a second shutdown is refused");
+        assert_eq!(
+            store.requests(),
+            Vec::<String>::new(),
+            "staging sends nothing"
+        );
+        assert_eq!(stored(&store).await, None, "nothing is visible when staged");
+        writer.publish().await.expect("the file is published");
         assert_eq!(store.requests(), ["put 3"]);
         assert_eq!(stored(&store).await, Some(vec![1, 2, 3]));
+    }
+
+    /// A file that is not staged cannot be published.
+    #[tokio::test]
+    async fn an_unstaged_file_is_not_published() {
+        let store = Arc::new(RecordingStore::default());
+        let mut writer = StagedObjectWrite::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Path::from("t/file.vortex"),
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await
+        .expect("the writer opens");
+        writer.write_all(vec![1_u8]).await.expect("write");
+        writer
+            .publish()
+            .await
+            .expect_err("an unstaged file is not published");
+        assert_eq!(store.requests(), Vec::<String>::new());
+    }
+
+    /// A staged file that is aborted leaves nothing at its location: a small
+    /// one sends no request, and a multipart one aborts its upload.
+    #[tokio::test]
+    async fn an_aborted_staged_file_publishes_nothing() {
+        for (upload, len, expected) in [
+            (FileUpload::SinglePutWhenSmall, 4096, vec![]),
+            (
+                FileUpload::SinglePutWhenSmall,
+                PART_SIZE + 1,
+                vec![
+                    "begin".to_string(),
+                    format!("part {PART_SIZE}"),
+                    "part 1".to_string(),
+                    "abort".to_string(),
+                ],
+            ),
+            (
+                FileUpload::Multipart,
+                4096,
+                vec![
+                    "begin".to_string(),
+                    "part 4096".to_string(),
+                    "abort".to_string(),
+                ],
+            ),
+        ] {
+            let store = Arc::new(RecordingStore::default());
+            let mut writer = StagedObjectWrite::new(
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                Path::from("t/file.vortex"),
+                upload,
+            )
+            .await
+            .expect("the writer opens");
+            writer
+                .write_all(file_bytes(len))
+                .await
+                .expect("the bytes are written");
+            writer.shutdown().await.expect("the file is staged");
+            writer.abort().await.expect("the staged file is aborted");
+            assert_eq!(store.requests(), expected, "{upload:?} {len} bytes");
+            assert_eq!(stored(&store).await, None, "{upload:?} {len} bytes");
+        }
+    }
+
+    /// A staged multipart upload that is dropped without publishing is aborted.
+    #[tokio::test]
+    async fn a_dropped_staged_upload_is_aborted() {
+        let store = Arc::new(RecordingStore::default());
+        let mut writer = StagedObjectWrite::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Path::from("t/file.vortex"),
+            FileUpload::Multipart,
+        )
+        .await
+        .expect("the writer opens");
+        writer
+            .write_all(file_bytes(4096))
+            .await
+            .expect("the bytes are written");
+        writer.shutdown().await.expect("the file is staged");
+        drop(writer);
+        for _ in 0..50 {
+            if store.requests().last().map(String::as_str) == Some("abort") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            store.requests().last().map(String::as_str),
+            Some("abort"),
+            "{:?}",
+            store.requests()
+        );
+        assert_eq!(stored(&store).await, None);
     }
 
     /// One write of many parts uploads at most `MAX_PARTS_IN_FLIGHT` at once.
@@ -715,5 +978,73 @@ mod tests {
             );
             assert_eq!(stored(&store).await, None, "{case}: no object is stored");
         }
+    }
+
+    /// The staged small files of one write hold at most
+    /// [`MAX_STAGED_BUFFER_BYTES`] in memory until they are published. Each
+    /// file past the budget is staged as a one-part multipart upload instead,
+    /// so nothing is visible before publish, every file lands whole after it,
+    /// and the budget is empty once every file is published.
+    #[tokio::test]
+    async fn staged_small_files_past_the_write_budget_hold_no_bytes() -> io::Result<()> {
+        const FILES: usize = 12;
+        let file_len = PART_SIZE / 2;
+        let within_budget = MAX_STAGED_BUFFER_BYTES / file_len;
+        assert!(within_budget < FILES, "the test must cross the budget");
+
+        let store = Arc::new(RecordingStore::default());
+        let budget = StagingBudget::default();
+        let mut staged = Vec::new();
+        for i in 0..FILES {
+            let location = Path::from(format!("t/file_{i:05}.vortex"));
+            let as_dyn = Arc::clone(&store) as Arc<dyn ObjectStore>;
+            let mut writer =
+                StagedObjectWrite::new(as_dyn, location, FileUpload::SinglePutWhenSmall)
+                    .await?
+                    .with_staging_budget(budget.clone());
+            VortexWrite::write_all(&mut writer, file_bytes(file_len)).await?;
+            VortexWrite::shutdown(&mut writer).await?;
+            assert!(
+                budget.held() <= MAX_STAGED_BUFFER_BYTES,
+                "after staging file {i}, the write holds {} bytes, over the {MAX_STAGED_BUFFER_BYTES}-byte budget",
+                budget.held()
+            );
+            staged.push(writer);
+        }
+        assert_eq!(budget.held(), within_budget * file_len);
+        for i in 0..FILES {
+            let path = format!("t/file_{i:05}.vortex");
+            let expected: Vec<String> = if i < within_budget {
+                Vec::new()
+            } else {
+                vec!["begin".to_string(), format!("part {file_len}")]
+            };
+            assert_eq!(store.requests_for(&path), expected, "{path} before publish");
+        }
+        assert!(
+            store.inner.list(None).next().await.is_none(),
+            "a staged file is not visible before it is published"
+        );
+
+        for writer in staged {
+            writer.publish().await?;
+        }
+        assert_eq!(budget.held(), 0, "published files return their bytes");
+        for i in 0..FILES {
+            let path = Path::from(format!("t/file_{i:05}.vortex"));
+            let bytes = store
+                .inner
+                .get(&path)
+                .await
+                .expect("published")
+                .bytes()
+                .await;
+            assert_eq!(
+                bytes.expect("read").to_vec(),
+                file_bytes(file_len),
+                "{path}"
+            );
+        }
+        Ok(())
     }
 }
