@@ -358,6 +358,7 @@ fn assistant_message(
         refusal: None,
         name: None,
         audio: None,
+        reasoning_content: None,
         tool_calls,
         function_call: None,
     })
@@ -535,6 +536,8 @@ fn encode_message(e: &mut impl Encoder, message: &ChatCompletionRequestMessage) 
             }
         }
         ChatCompletionRequestMessage::Assistant(m) => {
+            // `reasoning_content` is left out: a client may send it back or not, and the
+            // returned message a turn's steps are stored under carries none.
             e.tag(tag::ASSISTANT);
             encode_optional(e, m.name.as_deref());
             match &m.content {
@@ -740,6 +743,19 @@ mod tests {
                 "{content}"
             );
         }
+    }
+
+    /// A client that sends back the reasoning of the answer Spice returned continues the
+    /// conversation stored under that answer.
+    #[test]
+    fn an_answer_sent_back_with_its_reasoning_encodes_as_without() {
+        let with_reasoning = message(json!({
+            "role": "assistant", "content": "D", "reasoning_content": "The user asks for D.",
+        }));
+        assert_eq!(
+            anonymous_key(&[user("A"), with_reasoning]),
+            anonymous_key(&[user("A"), assistant("D")])
+        );
     }
 
     #[test]

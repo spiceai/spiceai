@@ -233,14 +233,14 @@ arrow-json = "59.3.2"
 arrow-odbc = "25.3" # 25.2+ accepts arrow ">=29, <60", so it resolves to the workspace Arrow 59
 arrow-row = "59.3.2"
 arrow-schema = "59.3.2"
-async-openai = { git = "https://github.com/spiceai/async-openai", rev = "e92cdef14c1e1c027f4e18cdbd5a957148462889", features = [
+async-openai = { git = "https://github.com/spiceai/async-openai", rev = "5dba7b2819e0fda9df1215726fd814203abe0e06", features = [
     "byot",
     "embedding",
     "chat-completion",
     "responses",
     "model",
     "middleware",
-] } # branch: spiceai
+] } # branch: jeadie/request-assistant-reasoning-content (spiceai/async-openai#49; repoint at the merge commit on `spiceai`)
 async-stream = "0.3.5"
 async-trait = "0.1.89"
 aws-config = "1.8.17"

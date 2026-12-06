@@ -84,8 +84,9 @@ use llms::chat::mistral::{
     ReasoningControls, ReasoningSupport, convert_tool, reasoning_controls, request_tool_choice,
 };
 use llms::chat::{
-    Chat, ContentSupport, Error as ChatError, LocalModelOptions, PagedAttentionMode, Result,
-    gguf_files, message_to_mistral, nsql::SqlGeneration,
+    Chat, ContentSupport, EarlierReasoning, Error as ChatError, LocalModelOptions,
+    PagedAttentionMode, Result, chosen_template, gguf_files, message_to_mistral,
+    nsql::SqlGeneration,
 };
 use llms::streaming_utils::generate_stream_id;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
@@ -610,6 +611,10 @@ impl LlamaCpp {
             .map_err(|part| OpenAIError::InvalidArgument(part.refusal(&self.model_name)))?;
         self.content_support
             .rewrite(&mut messages, !tools.is_empty());
+        // A request with tools that no named template serves fails to render below.
+        if let Ok(template) = chosen_template(&self.template, !tools.is_empty()) {
+            EarlierReasoning::of(template).fit(&mut messages);
+        }
         render(
             &self.template,
             &self.special,
@@ -1299,42 +1304,6 @@ fn templates(template: &Template) -> impl Iterator<Item = &str> {
                 .into_iter()
                 .filter_map(|key| entry.get(key).map(String::as_str))
         }))
-}
-
-/// The template a request renders with, chosen as the mistral.rs engine chooses: of named
-/// templates, `tool_use` for a request with tools and `default` for one without. A request
-/// with tools fails where no template is named `tool_use`.
-fn chosen_template(template: &Template, with_tools: bool) -> std::result::Result<&str, String> {
-    let named = match template {
-        Either::Left(one) => return Ok(one),
-        Either::Right(named) => named,
-    };
-    let has_tool_use = named.iter().any(|entry| {
-        entry.get("name").is_some_and(|name| name == "tool_use") || entry.contains_key("tool_use")
-    });
-    if with_tools && !has_tool_use {
-        return Err(
-            "Tools were provided but this chat template does not handle tool usage".to_string(),
-        );
-    }
-    let mut found = None;
-    for entry in named {
-        if let Some(name) = entry.get("name") {
-            found = entry.get("template");
-            if (name == "tool_use" && with_tools) || (name == "default" && !with_tools) {
-                break;
-            }
-        } else if with_tools && entry.contains_key("tool_use") {
-            found = entry.get("tool_use");
-            break;
-        } else if !with_tools && entry.contains_key("default") {
-            found = entry.get("default");
-            break;
-        }
-    }
-    found.map(String::as_str).ok_or_else(|| {
-        "its `chat_template` list holds no template named `default` or `tool_use`".to_string()
-    })
 }
 
 /// Why `path` did not load. An architecture this release's llama.cpp does not know gets its

@@ -69,6 +69,7 @@ impl Databricks {
     fn alter_request(&self, mut req: CreateChatCompletionRequest) -> CreateChatCompletionRequest {
         req.model.clone_from(&self.model);
         req.stream_options = None; // Not supported by Databricks.
+        crate::chat::drop_earlier_reasoning(&mut req.messages);
         // Databricks should set Option::None parameters to a schema with no inputs, but doesn't.
         // Must be done explicitly.
         if let Some(ref mut tools) = req.tools {
