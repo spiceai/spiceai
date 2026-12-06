@@ -2804,17 +2804,20 @@ impl ScanViewCache {
         }
     }
 
-    /// Drop `latest_complete` iff it has gone unserved past `idle_window`.
-    /// Compare-and-swap so a concurrent publish is not clobbered.
-    fn evict_if_idle(&self, now: Instant, idle_window: Duration) {
-        let current = self.latest_complete.load();
-        let Some(current_view) = current.as_ref() else {
-            return;
-        };
-        if now.saturating_duration_since(current_view.last_access()) <= idle_window {
-            return;
+    /// Unpublish `latest_complete` iff it has gone unserved past `idle_window`,
+    /// returning it. Compare-and-swap so a concurrent publish is not clobbered.
+    fn evict_if_idle(&self, now: Instant, idle_window: Duration) -> Option<Arc<CompletedScanView>> {
+        let current = self.latest_complete.load_full()?;
+        if now.saturating_duration_since(current.last_access()) <= idle_window {
+            return None;
         }
-        let _ = self.latest_complete.compare_and_swap(&current, None);
+        let previous = self
+            .latest_complete
+            .compare_and_swap(&Some(Arc::clone(&current)), None);
+        let evicted = previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &current));
+        evicted.then_some(current)
     }
 
     #[cfg(test)]
@@ -40739,8 +40742,13 @@ impl CayenneTableProvider {
             let Some(provider) = weak.upgrade() else {
                 return; // provider torn down
             };
-            provider.evict_stale_scan_view(Instant::now());
+            let evicted = provider.evict_stale_scan_view(Instant::now());
             drop(provider);
+            // Freeing a view can free a large persistent tombstone map, which
+            // takes seconds at scale; keep it off this (async) worker.
+            if let Some(evicted) = evicted {
+                drop(task::spawn_blocking(move || drop(evicted)));
+            }
         }
     }
 
@@ -40753,15 +40761,16 @@ impl CayenneTableProvider {
         }
     }
 
-    /// One eviction step: drain completed builds, then drop `latest_complete`
+    /// One eviction step: drain completed builds, then unpublish `latest_complete`
     /// iff it has not been served within the idle window (last-access, not age).
-    fn evict_stale_scan_view(&self, now: Instant) {
+    /// Returns the unpublished view so the caller chooses where to free it.
+    fn evict_stale_scan_view(&self, now: Instant) -> Option<Arc<CompletedScanView>> {
         let idle_window = Self::scan_view_idle_window(self.scan_view_reuse);
         {
             let mut in_flight = self.scan_view_cache.in_flight.lock();
             self.scan_view_cache.drain_completed(&mut in_flight);
         }
-        self.scan_view_cache.evict_if_idle(now, idle_window);
+        self.scan_view_cache.evict_if_idle(now, idle_window)
     }
 
     /// Start a `ScanView` build for `raw` (validated at seqlock generation
