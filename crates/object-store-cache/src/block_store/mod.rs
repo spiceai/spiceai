@@ -401,6 +401,9 @@ pub struct StoreCounters {
     pub quarantined_slabs: u64,
     /// Slabs found at open, quarantined ones included.
     pub slabs_at_open: u64,
+    /// Slabs rescanned at open whose index could not be written: they are
+    /// served from the rescan, and rescanned again at the next open.
+    pub unindexed_slabs: u64,
     /// Bytes of [`BlockStore::disk_bytes`] given back since the open; never
     /// decreases. Counted before the files holding them are removed.
     pub freed_bytes: u64,

@@ -205,14 +205,17 @@ pub fn register_deferred_info(message: String) -> bool {
 /// in one process keeps the first one's) or the runtime that registered the
 /// open has shut down (an open that outlived the shutdown's wait). A closed
 /// cache is replaced. Warns when the open dropped cache files that failed
-/// their checks.
+/// their checks, or could not write the index of cache files it kept.
 pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     let stats = cache.stats();
-    if let Some(message) = quarantine_warning(
-        &dir.display().to_string(),
-        stats.quarantined_slabs,
-        stats.slabs_at_open,
-    ) {
+    let shown = dir.display().to_string();
+    if let Some(message) = quarantine_warning(&shown, stats.quarantined_slabs, stats.slabs_at_open)
+    {
+        tracing::warn!("{message}");
+    }
+    if let Some(message) =
+        unindexed_warning(&shown, stats.unindexed_slabs, cache.last_error().as_deref())
+    {
         tracing::warn!("{message}");
     }
     let installed = Arc::new(Installed {
@@ -327,6 +330,23 @@ fn quarantine_warning(dir: &str, dropped: u64, total: u64) -> Option<String> {
     })
 }
 
+/// The WARN for an open that could not write the index of `count` cache
+/// files it kept in `dir`, or `None` when it wrote every one.
+fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<String> {
+    (count > 0).then(|| {
+        let cause = cause.unwrap_or("unknown");
+        let (files, them, it) = if count == 1 {
+            ("cache file", "that file", "it")
+        } else {
+            ("cache files", "those files", "them")
+        };
+        format!(
+            "The Cayenne disk cache failed to write the index of {count} {files} in '{dir}' at startup, so it serves {them} from a scan of {its} contents, and every start scans {it} again, which takes longer. Check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}",
+            its = if count == 1 { "its" } else { "their" },
+        )
+    })
+}
+
 /// The WARN for a close that failed with `cause`.
 fn close_failure_warning(dir: &str, cause: &str) -> String {
     format!(
@@ -345,7 +365,9 @@ fn close_timeout_warning(dir: &str, waited: Duration) -> String {
 /// Until `installed` is closed: one WARN, once, as soon as it turns itself
 /// off, and every minute one WARN when it had errors since the last one.
 async fn report_errors(installed: Arc<Installed>) {
-    let mut reported = 0_u64;
+    // Errors counted at open were logged by `install`.
+    let at_open = installed.cache.stats();
+    let mut reported = at_open.read_errors + at_open.fill_errors + at_open.evict_errors;
     let mut reported_off = false;
     let dir = installed.dir.display().to_string();
     let mut every_period = tokio::time::interval_at(
@@ -735,6 +757,26 @@ mod tests {
             )
         );
         assert_eq!(quarantine_warning("/data/cache/objects", 0, 7), None);
+    }
+
+    #[test]
+    fn unindexed_warning_names_the_count_the_cause_and_the_fix() {
+        assert_eq!(
+            unindexed_warning("/data/cache/objects", 1, Some("disk full")).as_deref(),
+            Some(
+                "The Cayenne disk cache failed to write the index of 1 cache file in '/data/cache/objects' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '/data/cache/objects'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        assert_eq!(
+            unindexed_warning("/data/cache/objects", 3, Some("disk full")).as_deref(),
+            Some(
+                "The Cayenne disk cache failed to write the index of 3 cache files in '/data/cache/objects' at startup, so it serves those files from a scan of their contents, and every start scans them again, which takes longer. Check the disk that holds '/data/cache/objects'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        assert_eq!(
+            unindexed_warning("/data/cache/objects", 0, Some("disk full")),
+            None
+        );
     }
 
     #[test]

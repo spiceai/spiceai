@@ -399,6 +399,66 @@ async fn restart_keeps_entries() {
     }
 }
 
+/// A slab rescanned at open whose index cannot be written (a full disk, a
+/// read-only remount, a permission) is served from the rescan: the cache
+/// opens, its reads hit, the failed write counts as one fill error, and the
+/// next open rescans the slab again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unwritable_index_at_open_keeps_the_cache_on() {
+    let store = Arc::new(TestStore::default());
+    let a = Path::from("t/a.vortex");
+    let b = Path::from("t/b.vortex");
+    let a_bytes = data(1, 3 * MIB);
+    let b_bytes = data(2, 3 * MIB / 2);
+    put(&store, a.as_ref(), &a_bytes).await;
+    put(&store, b.as_ref(), &b_bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    {
+        // Dropped without a close, so the slab it wrote has no index.
+        let cache = open(tmp.path(), 1 << 30, MIB, roomy()).await;
+        let cached = wrap(&cache, "s3://bucket/", &store);
+        read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
+        read_check(&cached, &b, 0..3 * MIB / 2, &b_bytes).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 5);
+    }
+    let slabs = tmp.path().join("slabs");
+    let idx = slabs.join("slab-00000000.idx");
+    assert!(!idx.exists(), "no index before the restart");
+    // A directory where the index's temporary file goes fails its write.
+    std::fs::create_dir(slabs.join("slab-00000000.idx.tmp")).expect("block the index write");
+    for round in 0..2 {
+        let gets = store.gets();
+        let cache = open(tmp.path(), 1 << 30, MIB, roomy()).await;
+        let cached = wrap(&cache, "s3://bucket/", &store);
+        read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
+        read_check(&cached, &b, 0..3 * MIB / 2, &b_bytes).await;
+        let stats = cache.stats();
+        assert_eq!(store.gets() - gets, 0, "round {round}: {stats:?}");
+        assert_eq!(
+            (stats.entries, stats.accesses, stats.hits),
+            (5, 5, 5),
+            "round {round}: every block read is a hit: {stats:?}"
+        );
+        assert_eq!(
+            (stats.read_errors, stats.fill_errors, stats.evict_errors),
+            (0, 1, 0),
+            "round {round}: the index write is one fill error: {stats:?}"
+        );
+        assert_eq!(
+            (stats.unindexed_slabs, stats.quarantined_slabs),
+            (1, 0),
+            "round {round}: {stats:?}"
+        );
+        let cause = cache.last_error().expect("the index write's cause");
+        assert!(
+            cause.contains("slab-00000000.idx"),
+            "round {round}: {cause}"
+        );
+        assert!(!idx.exists(), "round {round}: still no index");
+    }
+}
+
 /// The free-space floor is 15 % of the volume, at least 4 GiB and, outside a
 /// container, at most 64 GiB (the boundaries are 26.7 GiB and 426.7 GiB);
 /// in a container it has no maximum.

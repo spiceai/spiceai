@@ -30,8 +30,9 @@ limitations under the License.
 //!   entry that does not (a torn write, or a write that failed after
 //!   reserving its region): past it, entry boundaries cannot be trusted. The
 //!   entries after it are dropped. The scanned slab is then sealed and its
-//!   `.idx` written. Slabs are never appended to after a reopen, and each
-//!   counts its whole file length on disk.
+//!   `.idx` written; when that write fails, the slab is served from the scan
+//!   and scanned again at the next open. Slabs are never appended to after a
+//!   reopen, and each counts its whole file length on disk.
 //! - **Quarantine.** A slab whose `.idx` does not verify, or whose `.del`
 //!   holds a record that does not verify (a torn append included), is dropped
 //!   at open, its `.dat` deleted first, and the other slabs open normally. An
@@ -405,6 +406,10 @@ pub struct SlabStore {
     quarantined: u64,
     /// Slabs found at open, quarantined ones included.
     slabs_at_open: u64,
+    /// Slabs rescanned at open whose `.idx` could not be written, and the
+    /// first such error's message.
+    unindexed: u64,
+    unindexed_cause: Option<String>,
     /// Entries [`BlockStore::remove_objects`] looked at.
     #[cfg(test)]
     removal_visits: AtomicU64,
@@ -824,11 +829,13 @@ fn quarantine_slab(root: &Path, id: u32) {
 }
 
 /// One slab's entries, tombstoned ones dropped, the metadata of their
-/// objects, and the length of its `.dat`. An `.idx` or `.del` that does not
-/// verify is an [`std::io::ErrorKind::InvalidData`] error, and the caller
+/// objects, and the length of its `.dat`, with the error writing the `.idx`
+/// of a rescanned slab: the rescan is complete without it, so the slab is
+/// served and rescanned again at the next open. An `.idx` or `.del` that does
+/// not verify is an [`std::io::ErrorKind::InvalidData`] error, and the caller
 /// quarantines the slab; a file that cannot be read is any other error, and
 /// fails the open.
-fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
+fn load_slab(root: &Path, id: u32) -> Result<(Loaded, Option<crate::Error>)> {
     let idx = idx_path(root, id);
     let dat = dat_path(root, id);
     let dead = read_tombstones(root, id).context(IoSnafu {
@@ -853,6 +860,7 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
         }
     };
     let indexed = from_idx.is_some();
+    let mut unindexed = None;
     let ((mut entries, metas), len) = if let Some(listed) = from_idx {
         let len = std::fs::metadata(&dat)
             .context(IoSnafu {
@@ -868,7 +876,7 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
         })?;
         let by_object: HashMap<&ObjectKey, &StoredMeta> =
             metas.iter().map(|(key, meta)| (&**key, meta)).collect();
-        write_idx(root, id, &entries, |object| {
+        unindexed = write_idx(root, id, &entries, |object| {
             by_object
                 .get(object)
                 .map(|meta| (*meta).clone())
@@ -877,24 +885,30 @@ fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
         .context(IoSnafu {
             action: "write",
             path: idx_path(root, id),
-        })?;
+        })
+        .err();
         drop(by_object);
         ((entries, metas), len)
     };
     if indexed && !dead.is_empty() {
         entries.retain(|entry| !dead.contains(&entry.offset));
     }
-    Ok((id, entries, metas, len))
+    Ok(((id, entries, metas, len), unindexed))
 }
 
-/// The slabs of `ids` that load; a slab whose files do not verify is
+/// The slabs of `ids` that load, and the errors writing the `.idx` of those
+/// rescanned without one being written; a slab whose files do not verify is
 /// quarantined. The first slab that could not be read is an error, and its
 /// files are left in place, since the error may pass.
-fn load_slabs(root: &Path, ids: &[u32]) -> Result<Vec<Loaded>> {
+fn load_slabs(root: &Path, ids: &[u32]) -> Result<(Vec<Loaded>, Vec<crate::Error>)> {
     let mut out = Vec::with_capacity(ids.len());
+    let mut unindexed = Vec::new();
     for &id in ids {
         match load_slab(root, id) {
-            Ok(loaded) => out.push(loaded),
+            Ok((loaded, error)) => {
+                out.push(loaded);
+                unindexed.extend(error);
+            }
             Err(crate::Error::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::InvalidData =>
             {
@@ -903,10 +917,17 @@ fn load_slabs(root: &Path, ids: &[u32]) -> Result<Vec<Loaded>> {
             Err(error) => return Err(error),
         }
     }
-    Ok(out)
+    Ok((out, unindexed))
 }
 
 impl SlabStore {
+    /// The first error writing the `.idx` of a slab rescanned at open, when
+    /// one could not be written ([`StoreCounters::unindexed_slabs`]).
+    #[must_use]
+    pub fn unindexed_cause(&self) -> Option<&str> {
+        self.unindexed_cause.as_deref()
+    }
+
     /// Opens (creating if needed) the layout under `dir` and rebuilds the index
     /// from the slab indexes, scanning any slab without one. A slab whose
     /// files do not verify is quarantined (see the module documentation).
@@ -975,11 +996,15 @@ impl SlabStore {
             tasks.push(tokio::task::spawn_blocking(move || load_slabs(&r, &group)));
         }
         let mut loaded = Vec::with_capacity(ids.len());
+        let mut unindexed = Vec::new();
         let mut unreadable = None;
         // Every load ends before the open returns, so none runs on after it.
         for t in tasks {
             match t.await.context(JoinSnafu)? {
-                Ok(group) => loaded.extend(group),
+                Ok((group, errors)) => {
+                    loaded.extend(group);
+                    unindexed.extend(errors);
+                }
                 Err(error) => unreadable = unreadable.or(Some(error)),
             }
         }
@@ -989,7 +1014,7 @@ impl SlabStore {
         // Building the maps of a full cache of small entries takes seconds of
         // CPU, so it runs on a blocking thread like the loads.
         tokio::task::spawn_blocking(move || {
-            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded))
+            Arc::new(Self::assemble(root, slab_bytes, &ids, loaded, unindexed))
         })
         .await
         .context(JoinSnafu)
@@ -997,7 +1022,14 @@ impl SlabStore {
 
     /// The store [`Self::open`] builds from the slabs `loaded` of the slab
     /// numbers `ids`: the entry index, the object table and the slab table.
-    fn assemble(root: PathBuf, slab_bytes: u64, ids: &[u32], mut loaded: Vec<Loaded>) -> Self {
+    /// `unindexed` are the errors writing the `.idx` of rescanned slabs.
+    fn assemble(
+        root: PathBuf,
+        slab_bytes: u64,
+        ids: &[u32],
+        mut loaded: Vec<Loaded>,
+        unindexed: Vec<crate::Error>,
+    ) -> Self {
         loaded.sort_unstable_by_key(|(id, _, _, _)| *id);
         let mut quarantined = (ids.len() - loaded.len()) as u64;
         // Past every slab found, quarantined ones included: a slab whose
@@ -1145,6 +1177,8 @@ impl SlabStore {
             corrupt_bytes: AtomicU64::new(0),
             quarantined,
             slabs_at_open: ids.len() as u64,
+            unindexed: unindexed.len() as u64,
+            unindexed_cause: unindexed.first().map(ToString::to_string),
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
             read_slots: Arc::new(tokio::sync::Semaphore::new(READ_SLOTS)),
@@ -2332,6 +2366,7 @@ impl BlockStore for SlabStore {
             corrupt_bytes: self.corrupt_bytes.load(Ordering::Relaxed),
             quarantined_slabs: self.quarantined,
             slabs_at_open: self.slabs_at_open,
+            unindexed_slabs: self.unindexed,
             freed_bytes: self.disk.freed.load(Ordering::SeqCst),
             freeing_bytes: self.disk.freeing.load(Ordering::SeqCst),
         }

@@ -393,6 +393,10 @@ pub struct NodeCacheStats {
     pub quarantined_slabs: u64,
     /// Slabs found when the cache was opened, quarantined ones included.
     pub slabs_at_open: u64,
+    /// Slabs rescanned when the cache was opened whose index could not be
+    /// written, each counted in `fill_errors`: they are served from the
+    /// rescan, and rescanned again at the next open.
+    pub unindexed_slabs: u64,
     /// Bytes on disk the cache's files take, headers, padding and removed
     /// entries not yet reclaimed included.
     pub used_bytes: u64,
@@ -1359,7 +1363,18 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
             .context(JoinSnafu)??;
         let slab_bytes = slab_bytes(config.budget_bytes, tuning.block_bytes);
         let store = SlabStore::open(&config.dir, slab_bytes).await?;
+        let unindexed = (
+            store.counters().unindexed_slabs,
+            store.unindexed_cause().map(str::to_string),
+        );
         let cache = NodeCache::build(config, tuning, store, Some(lock))?;
+        if let (slabs, Some(cause)) = unindexed {
+            cache.core.record_errors(
+                ErrorOp::Fill,
+                usize::try_from(slabs).unwrap_or(usize::MAX),
+                cause,
+            );
+        }
         // The capacity reported from the start reflects the volume's free
         // space, not the budget alone.
         cache.core.watermarks(true).await;
@@ -1544,6 +1559,7 @@ impl NodeCache {
             lookup_timeouts: load(&c.lookup_timeouts),
             quarantined_slabs: store_counters.quarantined_slabs,
             slabs_at_open: store_counters.slabs_at_open,
+            unindexed_slabs: store_counters.unindexed_slabs,
             used_bytes: store
                 .disk_bytes()
                 .saturating_add(self.core.staged_bytes.load(Ordering::Acquire)),

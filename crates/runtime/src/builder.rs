@@ -1555,6 +1555,19 @@ fn disk_cache_open_failed_message(
     )
 }
 
+/// The WARN line for a cache whose files could not be read or written at
+/// open; they are kept, so the next start tries again.
+fn disk_cache_files_failed_message(
+    location: &str,
+    dir: &std::path::Path,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    let dir = dir.display();
+    format!(
+        "The Cayenne disk cache is off for this run: failed to open its files at '{dir}', so every read of Cayenne data in '{location}' goes to the object store. Check the disk that holds '{dir}', or delete '{dir}' to start the cache empty. Cause: {cause}. See: {CAYENNE_DOCS}"
+    )
+}
+
 /// The INFO line reported when the first object-native catalog uses a state
 /// location the disk cache does not serve.
 fn disk_cache_non_s3_message(location: &str) -> String {
@@ -1764,6 +1777,13 @@ async fn open_disk_cache(
         }
         Err(object_store_cache::Error::UnsupportedPlatform) if !explicit => {
             tracing::debug!("The Cayenne disk cache is not supported on this platform");
+            return;
+        }
+        Err(error @ object_store_cache::Error::Io { .. }) => {
+            tracing::warn!(
+                "{}",
+                disk_cache_files_failed_message(&location, &dir, &error)
+            );
             return;
         }
         Err(error) => {
@@ -2558,7 +2578,7 @@ mod test {
             CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
             ClusterRole, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, create_disk_cache_dir,
             disk_cache_budget_bytes, disk_cache_decision, disk_cache_default_budget_bytes,
-            disk_cache_locked_message, disk_cache_non_s3_message, disk_cache_open_failed_message,
+            disk_cache_files_failed_message, disk_cache_locked_message, disk_cache_non_s3_message, disk_cache_open_failed_message,
             disk_cache_opened_message, disk_cache_unusable_path_message,
             disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
             in_container_from,
@@ -3054,6 +3074,10 @@ mod test {
             assert_eq!(
                 disk_cache_open_failed_message(location, dir, &cause),
                 "The Cayenne disk cache is off: failed to open it at '/mnt/nvme/spice-cache', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Cause: Permission denied (os error 13). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            assert_eq!(
+                disk_cache_files_failed_message(location, dir, &cause),
+                "The Cayenne disk cache is off for this run: failed to open its files at '/mnt/nvme/spice-cache', so every read of Cayenne data in 's3://bucket/state/' goes to the object store. Check the disk that holds '/mnt/nvme/spice-cache', or delete '/mnt/nvme/spice-cache' to start the cache empty. Cause: Permission denied (os error 13). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             );
         }
 

@@ -289,9 +289,11 @@ async fn a_refused_cache_is_closed() {
 }
 
 /// A cache file that fails its checks when the cache opens is dropped, and
-/// installing that cache logs one WARN counting it among the files found.
+/// installing that cache logs one WARN counting it among the files found. A
+/// cache file whose index cannot be rewritten at open is kept, and logs one
+/// WARN with the cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn install_warns_about_cache_files_dropped_at_open() {
+async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     use object_store::{ObjectStore, ObjectStoreExt};
     #[derive(Clone)]
     struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -353,12 +355,21 @@ async fn install_warns_about_cache_files_dropped_at_open() {
         b"not a slab index",
     )
     .expect("corrupt the first file's index");
+    // The second file is rescanned at open, and its index cannot be written:
+    // a directory is where the index's temporary file goes.
+    let slabs = dir.path().join("slabs");
+    std::fs::remove_file(slabs.join("slab-00000001.idx")).expect("remove the second index");
+    std::fs::create_dir(slabs.join("slab-00000001.idx.tmp")).expect("block the index write");
 
     let cache = open().await.expect("reopen the cache");
     let stats = cache.stats();
     assert_eq!(
-        (stats.quarantined_slabs, stats.slabs_at_open),
-        (1, 2),
+        (
+            stats.quarantined_slabs,
+            stats.unindexed_slabs,
+            stats.slabs_at_open
+        ),
+        (1, 1, 2),
         "{stats:?}"
     );
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -385,6 +396,13 @@ async fn install_warns_about_cache_files_dropped_at_open() {
     let expected = format!(
         "WARN cayenne::disk_cache: The Cayenne disk cache dropped 1 of 2 cache files in '{}' at startup because they failed their checks, so their data will be read from the object store again.",
         dir.path().display()
+    );
+    assert_eq!(output.matches(&expected).count(), 1, "{output}");
+    let idx = slabs.join("slab-00000001.idx");
+    let expected = format!(
+        "WARN cayenne::disk_cache: The Cayenne disk cache failed to write the index of 1 cache file in '{dir}' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '{dir}'. Cause: Failed to write cache file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        dir = dir.path().display(),
+        idx = idx.display(),
     );
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
     cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;

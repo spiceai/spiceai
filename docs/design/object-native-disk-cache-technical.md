@@ -593,15 +593,21 @@ Opening the cache rebuilds the index in memory from the slabs:
    lies inside the file. The scan stops at the first entry that does not
    verify, because past a torn write entry boundaries cannot be trusted: a
    complete entry inside another entry's data would verify as well as a real
-   one. The slab is then sealed and given an `.idx`.
+   one. The slab is then sealed and given an `.idx`. If the `.idx` cannot be
+   written (a full or read-only disk), the slab is served from the scan, the
+   failure counts as a fill error and is logged at open, and the next open
+   scans it again.
 4. **Apply tombstones.** Every record of the `.del` must be whole and verify.
    One that does not discards the **whole slab**: skipping a bad record could
    bring a removed block back (fail closed).
-5. **Quarantine.** A slab whose `.idx` does not verify, whose `.del` does not,
-   or whose files cannot be read is deleted, `.dat` first, and the other slabs
-   open normally. If the `.dat` cannot be deleted, its `.idx` and `.del` stay,
-   so the next open quarantines it again rather than loading it without its
-   tombstones.
+5. **Quarantine.** A slab whose `.idx` does not verify, or whose `.del` does
+   not, is deleted, `.dat` first, and the other slabs open normally. If the
+   `.dat` cannot be deleted, its `.idx` and `.del` stay, so the next open
+   quarantines it again rather than loading it without its tombstones. A
+   slab whose `.dat`, `.idx` or `.del` cannot be read fails the open and
+   keeps every file: the cache is off for the run, so no removal made
+   meanwhile can miss it, and the warning names the fix (check the disk, or
+   delete the directory to start empty).
 6. **Resolve duplicates.** A block listed in two slabs keeps its newest copy;
    the older copies are tombstoned, so removing the block later removes every
    copy. A slab whose old copy cannot be tombstoned is quarantined.
