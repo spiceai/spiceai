@@ -78,6 +78,9 @@ enum ContainerSignal {
     /// Only a cgroup memory limit, which a container runtime sets but so do
     /// systemd `MemoryMax=` and a capped slice on a host.
     MemoryLimit,
+    /// A cgroup memory limit and a root filesystem a container runtime builds
+    /// (an image root): a container whose runtime left no mark we know.
+    MemoryLimitOnImageRoot,
     /// A container runtime's own mark: the Kubernetes service env var or a
     /// file the runtime leaves.
     Runtime,
@@ -89,36 +92,58 @@ impl ContainerSignal {
         self != Self::Absent
     }
 
-    /// True when the free-space reserve has no maximum: only a container
-    /// runtime's own mark says the volume may be a node disk shared with
-    /// other pods. A memory limit alone keeps the host's reserve.
+    /// True when the free-space reserve has no maximum: a container runtime's
+    /// mark, or a memory limit on an image root, says the volume may be a node
+    /// disk shared with other pods. A memory limit on any other root keeps the
+    /// host's reserve. The budget and the cache both take their reserve from
+    /// this.
     fn uncapped_reserve(self) -> bool {
-        self == Self::Runtime
+        matches!(self, Self::Runtime | Self::MemoryLimitOnImageRoot)
     }
 }
 
 /// What says this process runs in a container (Kubernetes, Docker, Podman, or
 /// any cgroup with a memory limit).
 fn container_signal() -> ContainerSignal {
+    let kubernetes_env = std::env::var_os("KUBERNETES_SERVICE_HOST").is_some();
+    let cgroup_memory_limit = telemetry::hardware::cgroup_memory_limit().is_some();
+    // The root's filesystem only matters under a memory limit with no mark.
+    let root_fstype = if cgroup_memory_limit && !kubernetes_env {
+        match data_accelerator_api::storage::disk_cache_volume(std::path::Path::new("/")) {
+            Ok(volume) => match volume.mount {
+                Some(DiskCacheMount::Root { fstype }) => Some(fstype),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     container_signal_from(
-        std::env::var_os("KUBERNETES_SERVICE_HOST").is_some(),
+        kubernetes_env,
         std::path::Path::exists,
-        telemetry::hardware::cgroup_memory_limit().is_some(),
+        cgroup_memory_limit,
+        root_fstype.as_deref(),
     )
 }
 
 /// [`container_signal`] from its signals: the Kubernetes service env var, a file
-/// the container runtime leaves (`exists`), or a cgroup memory limit.
+/// the container runtime leaves (`exists`), or a cgroup memory limit
+/// with the root filesystem's type (`root_fstype`, `None` when unread): a limit
+/// on an image root is [`ContainerSignal::MemoryLimitOnImageRoot`].
 fn container_signal_from(
     kubernetes_env: bool,
     exists: impl Fn(&std::path::Path) -> bool,
     cgroup_memory_limit: bool,
+    root_fstype: Option<&str>,
 ) -> ContainerSignal {
     if kubernetes_env
         || exists(std::path::Path::new("/.dockerenv"))
         || exists(std::path::Path::new("/run/.containerenv"))
     {
         ContainerSignal::Runtime
+    } else if cgroup_memory_limit && root_fstype.is_some_and(is_container_image_fstype) {
+        ContainerSignal::MemoryLimitOnImageRoot
     } else if cgroup_memory_limit {
         ContainerSignal::MemoryLimit
     } else {
@@ -155,7 +180,7 @@ enum DiskCacheBasis {
     Configured,
     MostOfVolume,
     HalfOfVolume,
-    /// In a container, by a container runtime's mark or an image root.
+    /// In a container: a runtime's mark, or a memory limit on an image root.
     EighthOfMemory,
     /// Under a cgroup memory limit with no other sign of a container, which
     /// may be a host's `systemd` limit.
@@ -228,7 +253,7 @@ fn disk_cache_budget_bytes(
         (DiskCacheBudget::MostOfVolume, Some(total)) => (
             total.saturating_sub(object_store_cache::volume_floor_bytes(
                 total,
-                container.in_container(),
+                container.uncapped_reserve(),
             )),
             DiskCacheBasis::MostOfVolume,
         ),
@@ -738,6 +763,21 @@ fn install_disk_cache(decision: DiskCacheDecision) {
     }
 }
 
+/// The configuration `open_disk_cache` opens the cache with.
+fn node_cache_config(
+    dir: std::path::PathBuf,
+    budget_bytes: u64,
+    volume: Arc<dyn object_store_cache::VolumeSpace>,
+    container: ContainerSignal,
+) -> object_store_cache::NodeCacheConfig {
+    object_store_cache::NodeCacheConfig {
+        dir,
+        budget_bytes,
+        volume,
+        in_container: container.uncapped_reserve(),
+    }
+}
+
 /// Open and install the node disk cache, reporting why it cannot be opened.
 /// Never fails catalog creation: without the cache, reads go to the object
 /// store.
@@ -749,7 +789,6 @@ async fn open_disk_cache(
     container: ContainerSignal,
     total_memory: u64,
 ) {
-    let in_container = container.uncapped_reserve();
     if cayenne::disk_cache::process_disk_cache().is_some() {
         // A second runtime in one process keeps the first one's open cache.
         tracing::debug!(target: "runtime::builder", "The Cayenne disk cache is already installed; keeping it");
@@ -800,14 +839,9 @@ async fn open_disk_cache(
             return;
         }
     };
-    let cache = match object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
-        dir: dir.clone(),
-        budget_bytes,
-        volume,
-        in_container,
-    })
-    .await
-    {
+    let config = node_cache_config(dir.clone(), budget_bytes, volume, container);
+    let uncapped_reserve = config.in_container;
+    let cache = match object_store_cache::NodeCache::open(config).await {
         Ok(cache) => cache,
         Err(object_store_cache::Error::Locked { .. }) => {
             tracing::warn!(target: "runtime::builder", "{}", disk_cache_locked_message(&location, &dir));
@@ -831,7 +865,7 @@ async fn open_disk_cache(
     // figures agree.
     let space = cache.volume_space();
     let reserve =
-        space.map(|space| object_store_cache::volume_floor_bytes(space.total, in_container));
+        space.map(|space| object_store_cache::volume_floor_bytes(space.total, uncapped_reserve));
     let capacity = stats.capacity_bytes;
     if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone(), location.clone()) {
         let message = disk_cache_opened_message(
@@ -864,11 +898,13 @@ mod test {
         disk_cache_non_s3_message, disk_cache_open_budget, disk_cache_open_failed_message,
         disk_cache_opened_message, disk_cache_reopen_message, disk_cache_unusable_path_message,
         disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
+        node_cache_config,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
@@ -879,14 +915,42 @@ mod test {
     const RUNTIME: ContainerSignal = ContainerSignal::Runtime;
     const MEMORY_LIMIT: ContainerSignal = ContainerSignal::MemoryLimit;
 
-    /// The reserve the cache keeps free by signal, on a 4 TiB volume: 64 GiB
-    /// (the host maximum) without a runtime mark, 15 % = 614.4 GiB with one.
+    const IMAGE_ROOT_LIMIT: ContainerSignal = ContainerSignal::MemoryLimitOnImageRoot;
+
+    /// The container signal for a process, rows of (kubernetes env, cgroup
+    /// memory limit, root filesystem type) -> signal.
     #[test]
-    fn reserve_has_no_maximum_only_with_a_runtime_mark() {
+    fn a_memory_limit_on_an_image_root_is_its_own_signal() {
+        let none = |_: &Path| false;
+        for (kubernetes, limit, root, expected) in [
+            (true, false, None, RUNTIME),
+            (true, true, Some("overlay"), RUNTIME),
+            (false, true, Some("overlay"), IMAGE_ROOT_LIMIT),
+            (false, true, Some("aufs"), IMAGE_ROOT_LIMIT),
+            (false, true, Some("fuse.fuse-overlayfs"), IMAGE_ROOT_LIMIT),
+            (false, true, Some("ext4"), MEMORY_LIMIT),
+            (false, true, None, MEMORY_LIMIT),
+            (false, false, Some("overlay"), HOST),
+            (false, false, None, HOST),
+        ] {
+            assert_eq!(
+                container_signal_from(kubernetes, none, limit, root),
+                expected,
+                "{kubernetes} {limit} {root:?}"
+            );
+        }
+    }
+
+    /// The reserve the cache keeps free by signal, on a 4 TiB volume: 64 GiB
+    /// (the host maximum) without a runtime mark or an image root under a
+    /// memory limit; 15 % of 4 TiB = 614.4 GiB with either.
+    #[test]
+    fn reserve_has_no_maximum_with_a_runtime_mark_or_a_limit_on_an_image_root() {
         const TIB: u64 = 1 << 40;
         for (signal, expected) in [
             (HOST, 64 * GIB),
             (MEMORY_LIMIT, 64 * GIB),
+            (IMAGE_ROOT_LIMIT, TIB * 4 * 150 / 1000),
             (RUNTIME, TIB * 4 * 150 / 1000),
         ] {
             assert_eq!(
@@ -894,6 +958,52 @@ mod test {
                 expected,
                 "{signal:?}"
             );
+        }
+    }
+
+    /// With the path set and no size, the budget is the whole volume less the
+    /// reserve the cache keeps (docs/cayenne/cayenne.md): on a 4 TiB volume
+    /// 4096 - 64 = 4032 GiB under a host or a limit on a host root, and
+    /// 4096 - 614.4 = 3481.6 GiB (4 TiB less 15 %) with a runtime mark or a
+    /// limit on an image root.
+    #[test]
+    fn the_budget_and_the_cache_keep_the_same_reserve() {
+        const TIB: u64 = 1 << 40;
+        for (signal, expected) in [
+            (HOST, 4032 * GIB),
+            (MEMORY_LIMIT, 4032 * GIB),
+            (IMAGE_ROOT_LIMIT, 4 * TIB - TIB * 4 * 150 / 1000),
+            (RUNTIME, 4 * TIB - TIB * 4 * 150 / 1000),
+        ] {
+            let (bytes, basis) = disk_cache_budget_bytes(
+                DiskCacheBudget::MostOfVolume,
+                Some(4 * TIB),
+                signal,
+                MEMORY,
+            );
+            assert_eq!(bytes, expected, "{signal:?}");
+            assert_eq!(basis, DiskCacheBasis::MostOfVolume);
+        }
+    }
+
+    /// The configuration the open path builds carries each signal's reserve:
+    /// the cache would otherwise keep a different reserve than its budget
+    /// assumed.
+    #[test]
+    fn the_open_path_configures_the_cache_with_the_signals_reserve() {
+        for (signal, expected) in [
+            (HOST, false),
+            (MEMORY_LIMIT, false),
+            (IMAGE_ROOT_LIMIT, true),
+            (RUNTIME, true),
+        ] {
+            let config = node_cache_config(
+                PathBuf::from("/cache"),
+                GIB,
+                Arc::new(object_store_cache::Statvfs),
+                signal,
+            );
+            assert_eq!(config.in_container, expected, "{signal:?}");
         }
     }
 
@@ -1436,19 +1546,19 @@ mod test {
     #[test]
     fn container_detection_uses_each_signal() {
         let none = |_: &Path| false;
-        assert_eq!(container_signal_from(false, none, false), HOST);
-        assert_eq!(container_signal_from(true, none, false), RUNTIME);
-        assert_eq!(container_signal_from(true, none, true), RUNTIME);
-        assert_eq!(container_signal_from(false, none, true), MEMORY_LIMIT);
+        assert_eq!(container_signal_from(false, none, false, None), HOST);
+        assert_eq!(container_signal_from(true, none, false, None), RUNTIME);
+        assert_eq!(container_signal_from(true, none, true, None), RUNTIME);
+        assert_eq!(container_signal_from(false, none, true, None), MEMORY_LIMIT);
         for file in ["/.dockerenv", "/run/.containerenv"] {
             assert_eq!(
-                container_signal_from(false, |p: &Path| p == Path::new(file), true),
+                container_signal_from(false, |p: &Path| p == Path::new(file), true, None),
                 RUNTIME,
                 "{file}"
             );
         }
         assert_eq!(
-            container_signal_from(false, |p: &Path| p == Path::new("/etc/hosts"), false),
+            container_signal_from(false, |p: &Path| p == Path::new("/etc/hosts"), false, None),
             HOST
         );
     }

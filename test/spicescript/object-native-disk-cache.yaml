@@ -53,7 +53,8 @@ steps:
         CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR);
         INSERT INTO items SELECT i, 'v' || i FROM range(1, 200001) t(i);
   - start: {}
-  # The cache keeps min(15 %, 64 GiB) of its volume free, at least 4 GiB, and
+  # The cache keeps 15 % of its volume free (at most 64 GiB unless a container
+  # runtime or a memory limit on an image root is found), at least 4 GiB, and
   # opens with no room on a volume that has less free: the work directory's
   # volume needs more than that free for this script. The line names the
   # directory, its free space and the space the cache keeps free.
@@ -79,7 +80,7 @@ steps:
   - *query
   - assert-log:
       count:
-        "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks": 1
+        "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
         'The Cayenne disk cache at .* rescanned': 0
     only: disk-cache
 
@@ -97,6 +98,6 @@ steps:
   - *query
   - assert-log:
       count:
-        "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks": 1
+        "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
         "The Cayenne disk cache at '[^']+' rescanned [1-9][0-9]* slabs? that had no index": 1
     only: disk-cache

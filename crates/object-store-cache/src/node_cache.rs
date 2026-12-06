@@ -79,7 +79,7 @@ limitations under the License.
 //! - **The budget follows the volume.** The capacity (high watermark) is the
 //!   configured budget, or less when the volume would otherwise keep less
 //!   than its reserve free: [`VOLUME_RESERVE_PERMILLE`] of its total, at
-//!   least [`VOLUME_RESERVE_MIN_BYTES`] and, outside a container, at most
+//!   least [`VOLUME_RESERVE_MIN_BYTES`] and, unless the reserve is uncapped, at most
 //!   [`VOLUME_RESERVE_MAX_BYTES`]. The low watermark is
 //!   [`LOW_WATERMARK_PERMILLE`] of the budget, or the capacity less
 //!   [`VOLUME_REFILL_PERMILLE`] of the volume (at most a tenth of the
@@ -169,10 +169,10 @@ const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const VOLUME_RESERVE_PERMILLE: u64 = 150;
 /// The least free space the cache leaves to other writers.
 const VOLUME_RESERVE_MIN_BYTES: u64 = 4 << 30;
-/// The most free space the cache leaves to other writers, outside a
-/// container. In a container the volume is often a node disk shared with
-/// other pods, which Kubernetes evicts under disk pressure, so the share has
-/// no maximum there.
+/// The most free space the cache leaves to other writers, unless the
+/// caller says the volume may be a node disk shared with other pods (a
+/// container runtime). Kubernetes evicts under disk pressure, so the share
+/// has no maximum there.
 const VOLUME_RESERVE_MAX_BYTES: u64 = 64 << 30;
 /// Free space, in thousandths of the volume's total, a cache pushed under the
 /// reserve gives back on top of it.
@@ -220,8 +220,9 @@ pub struct NodeCacheConfig {
     pub budget_bytes: u64,
     /// Where the free space of the volume holding `dir` is read from.
     pub volume: Arc<dyn VolumeSpace>,
-    /// The process runs in a container: the free space the cache leaves on
-    /// its volume has no maximum ([`volume_floor_bytes`]).
+    /// The volume may be a node disk shared with other pods (the caller
+    /// found a container runtime): the free space the cache leaves on it has
+    /// no maximum ([`volume_floor_bytes`]).
     pub in_container: bool,
 }
 
@@ -240,7 +241,7 @@ impl NodeCacheConfig {
 }
 
 /// The free space a cache leaves to other writers on a volume of
-/// `volume_total` bytes: 15 % of it, at least 4 GiB and, outside a container,
+/// `volume_total` bytes: 15 % of it, at least 4 GiB and, unless `in_container`,
 /// at most 64 GiB.
 #[must_use]
 pub fn volume_floor_bytes(volume_total: u64, in_container: bool) -> u64 {

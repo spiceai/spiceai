@@ -24,8 +24,8 @@ limitations under the License.
 //! store. A cache error never fails a read the store can serve.
 //!
 //! The capacity is the budget, less when the volume would otherwise keep
-//! less than its reserve free (15 % of the volume, at least 4 GiB and, outside
-//! a container, at most 64 GiB); space is
+//! less than its reserve free (15 % of the volume, at least 4 GiB and, unless
+//! the reserve is uncapped, at most 64 GiB); space is
 //! reclaimed by whole slab weighed by a read-frequency sketch; removals and
 //! object sizes survive a restart; a caller evicts objects it no longer
 //! references with [`NodeCache::evict_unreferenced`], and the wrapper evicts
