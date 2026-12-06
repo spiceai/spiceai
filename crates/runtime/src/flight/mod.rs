@@ -248,7 +248,7 @@ impl Service {
         sql: &str,
         parameters: Option<datafusion::common::ParamValues>,
     ) -> Result<(Schema, Option<Schema>), Status> {
-        let read_only = crate::http::v1::current_principal_requires_read_only().await;
+        let read_only = crate::auth::write_access::current_principal_requires_read_only().await;
         let query = QueryBuilder::new(sql, datafusion)
             .parameters(parameters)
             .read_only(read_only)

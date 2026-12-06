@@ -630,7 +630,7 @@ impl LogsService for LogsIngestService {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> std::result::Result<Response<ExportLogsServiceResponse>, Status> {
-        crate::http::v1::ensure_otlp_grpc_write_access().await?;
+        crate::auth::write_access::ensure_otlp_grpc_write_access().await?;
         let request = request.into_inner();
         let records = log_record_count(&request);
         if records == 0 {
@@ -719,8 +719,8 @@ pub fn build_logs_service(
 pub(crate) fn create_logs_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
-) -> crate::http::v1::otlp::GrpcService<LogsIngestService> {
-    crate::http::v1::otlp::GrpcService::new(
+) -> crate::otlp_receiver::GrpcService<LogsIngestService> {
+    crate::otlp_receiver::GrpcService::new(
         build_logs_service(datafusion, runtime),
         Some(MAX_LOGS_MESSAGE_BYTES),
     )

@@ -839,7 +839,7 @@ mod served_from_acceleration {
         Option<chrono::DateTime<chrono::Utc>>,
         Option<chrono::DateTime<chrono::Utc>>,
     ) {
-        let infos = runtime::dataset_infos_with_status(rt).await;
+        let infos = runtime::dataset_info::dataset_infos_with_status(rt).await;
         let Some(orders) = infos.iter().find(|info| info.name == "orders") else {
             return (None, None);
         };
@@ -2093,7 +2093,7 @@ mod served_from_acceleration {
                     .is_some_and(|due| due > chrono::Utc::now())
         })
         .await;
-        let infos = runtime::dataset_infos_with_status(&rt).await;
+        let infos = runtime::dataset_info::dataset_infos_with_status(&rt).await;
         let parent_due = infos
             .iter()
             .find(|info| info.name == "orders")
@@ -2209,7 +2209,7 @@ mod served_from_acceleration {
             }
             // Exercise the same response builder as `/v1/datasets?status=true`.
             // No providers need loading to list configured datasets and freshness.
-            let warmup = runtime::dataset_infos_with_status(&rt).await;
+            let warmup = runtime::dataset_info::dataset_infos_with_status(&rt).await;
             assert_eq!(warmup.len(), count);
             assert!(
                 warmup
@@ -2219,7 +2219,7 @@ mod served_from_acceleration {
             let mut samples = Vec::with_capacity(200);
             for _ in 0..200 {
                 let started = std::time::Instant::now();
-                let infos = runtime::dataset_infos_with_status(&rt).await;
+                let infos = runtime::dataset_info::dataset_infos_with_status(&rt).await;
                 samples.push(started.elapsed());
                 assert_eq!(infos.len(), count);
                 assert!(

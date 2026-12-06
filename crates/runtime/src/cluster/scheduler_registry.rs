@@ -3360,7 +3360,7 @@ mod tests {
         let lost = crate::jobs::JobStore::new(Arc::clone(&inner), "", "lost-scheduler");
         let job_id = lost
             .create_job(
-                crate::http::v1::queries::SubmitQueryRequest {
+                crate::jobs::SubmitQueryRequest {
                     sql: "SELECT 1".to_string(),
                     parameters: None,
                     timeout_seconds: None,
