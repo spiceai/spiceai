@@ -167,10 +167,14 @@ const BLOCKS_PER_GET: usize = (MAX_GET_BYTES / BLOCK_BYTES) as usize;
 /// Entry writes queued behind the read path: twice the blocks one read
 /// fetches at once ([`GETS_IN_FLIGHT`] GETs of [`BLOCKS_PER_GET`]), so a
 /// cold read's burst fits whole, with room for the next while the disk writes
-/// it; a shorter queue drops part of every cold scan's own fills. A queued
-/// block holds its bytes, a slice of its GET's buffer: 256 MiB of blocks at
-/// most, and up to 8 MiB a block while the rest of its GET is written or was
-/// dropped (2 GiB in the worst case).
+/// it; a shorter queue drops part of every cold scan's own fills.
+///
+/// A queued block is a slice of its GET's buffer and keeps all of it alive.
+/// A GET's blocks are queued all or none, next to each other, and written in
+/// queue order, so the buffers the queue and the writers hold are the queued
+/// blocks' own bytes, the one buffer the write order is partway through, and
+/// one buffer per running write: at most `WRITE_QUEUE` × [`BLOCK_BYTES`] +
+/// ([`CONCURRENT_WRITES`] + 1) × [`MAX_GET_BYTES`], 296 MiB.
 const WRITE_QUEUE: usize = 2 * GETS_IN_FLIGHT * BLOCKS_PER_GET;
 /// Entry writes running at once.
 const CONCURRENT_WRITES: usize = 4;
@@ -752,6 +756,10 @@ struct Core {
     counters: Counters,
     /// Entry writes queued or running.
     pending: AtomicU64,
+    /// Held while a fetch queues its blocks, so each GET's blocks sit next
+    /// to each other in the write queue ([`WRITE_QUEUE`] states the memory
+    /// bound this gives).
+    fill_queue: Mutex<()>,
     idle: Notify,
     sketch: Arc<FrequencySketch>,
     limits: Mutex<Limits>,
@@ -1438,6 +1446,7 @@ impl NodeCache {
             counters: Counters::default(),
             pending: AtomicU64::new(0),
             idle: Notify::new(),
+            fill_queue: Mutex::new(()),
             sketch,
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
@@ -2290,9 +2299,10 @@ impl FillPart {
         );
         let meta = Arc::new(meta);
         let mut out = Vec::with_capacity(bytes.len());
+        let mut jobs = Vec::with_capacity(bytes.len());
         for ((j, key, slot), block) in part.into_iter().zip(bytes) {
             slot.ready(block.clone(), &meta);
-            let job = WriteJob {
+            jobs.push(WriteJob {
                 key,
                 bytes: block.clone(),
                 meta: Arc::clone(&meta),
@@ -2300,16 +2310,28 @@ impl FillPart {
                 cause: WriteCause::Fetch,
                 _slot: Some(slot),
                 _pending: Pending::new(core),
-            };
-            // Never waits for room: a fill that does not fit the queue is
-            // dropped (counted), so a slow cache disk never slows a read. Its
-            // slot goes with the job, so the next read fetches the block again.
-            // A closed queue means the cache was dropped: nothing to count.
-            if let Err(mpsc::error::TrySendError::Full(_)) = writes.try_send(job) {
-                core.count_dropped(DroppedReason::QueueFull, block.len() as u64);
-            }
+            });
             out.push((j, block));
         }
+        // All of the GET's blocks are queued or none: a block keeps its GET's
+        // whole buffer alive, so a GET queued in part would hold its dropped
+        // blocks' bytes too. Never waits for room: fills that do not fit are
+        // dropped (counted), so a slow cache disk never slows a read; their
+        // slots go with the jobs, so the next read fetches the blocks again. A
+        // closed queue means the cache was dropped: nothing to count.
+        let queued = {
+            let _contiguous = core.fill_queue.lock();
+            writes.try_reserve_many(jobs.len()).map(|permits| {
+                for (permit, job) in permits.zip(jobs.drain(..)) {
+                    permit.send(job);
+                }
+            })
+        };
+        if queued == Err(mpsc::error::TrySendError::Full(())) {
+            let dropped = jobs.iter().map(|job| job.bytes.len() as u64).sum();
+            core.count_dropped(DroppedReason::QueueFull, dropped);
+        }
+        drop(jobs);
         Ok((out, meta))
     }
 }

@@ -1096,8 +1096,8 @@ async fn slow_entry_write_does_not_delay_read() {
 }
 
 /// Bytes reads add to the cache count only blocks written: with entry writes
-/// stalled and a one-entry write queue, most fetched blocks are dropped, and
-/// those are fetched but not counted as added.
+/// stalled and a one-entry write queue, the 7-block GET after the first block
+/// does not fit and is dropped whole, fetched but not counted as added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_fill_bytes_exclude_dropped_bytes() {
     let store = Arc::new(TestStore::default());
@@ -1139,7 +1139,7 @@ async fn read_fill_bytes_exclude_dropped_bytes() {
 
     let stats = cache.stats();
     assert_eq!(stats.fetched_bytes_query, 8 * MIB, "{stats:?}");
-    assert_eq!(stats.dropped_bytes_queue_full, 6 * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 7 * MIB, "{stats:?}");
     assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     assert_eq!(stats.dropped_bytes_changed, 0, "{stats:?}");
     assert_eq!(stats.read_fill_bytes, stats.entries * MIB, "{stats:?}");
@@ -1196,6 +1196,107 @@ async fn cold_read_burst_fits_the_write_queue() {
     assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
     assert_eq!(stats.entries, BLOCKS, "every block is admitted: {stats:?}");
     assert_eq!(stats.read_fill_bytes, BLOCKS * MIB, "{stats:?}");
+}
+
+/// The fills a read queues keep alive no more GET buffers than the write
+/// queue's bound: an 8-block GET that finds fewer than 8 free slots is
+/// dropped whole, rather than queueing one block that keeps its whole 8 MiB
+/// buffer alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_fills_hold_at_most_the_queue_bound() {
+    const QUEUE: u64 = 8;
+    const STEPS: u64 = 8;
+    let live = Arc::new(AtomicU64::new(0));
+    let store = Arc::new(TestStore::default());
+    for i in 0..=QUEUE {
+        put(&store, &format!("d/small{i}.vortex"), &data(i, MIB)).await;
+    }
+    for i in 1..=STEPS {
+        put(&store, &format!("d/big{i}.vortex"), &data(100 + i, 8 * MIB)).await;
+    }
+    *store.live_get_bytes.lock() = Some(Arc::clone(&live));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slab");
+    let gated = Arc::new(FaultStore::new(slab));
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning {
+            write_queue: usize::try_from(QUEUE).expect("queue"),
+            concurrent_writes: 1,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let read = |name: String, size: u64| {
+        let cached = Arc::clone(&cached);
+        async move {
+            cached
+                .get_range(&Path::from(name), 0..size)
+                .await
+                .expect("read");
+        }
+    };
+    // Waits until `n` entry writes have reached the gate: the single writer
+    // then holds the next queued block, which frees one queue slot.
+    let at_gate = |n: u64| {
+        let gated = Arc::clone(&gated);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while gated.gated_puts.load(Ordering::SeqCst) < n {
+                assert!(
+                    Instant::now() < deadline,
+                    "{n} writes never reached the gate"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    // One 1-block fill at the gate and `QUEUE` queued behind it.
+    read("d/small0.vortex".to_string(), MIB).await;
+    at_gate(1).await;
+    for i in 1..=QUEUE {
+        read(format!("d/small{i}.vortex"), MIB).await;
+    }
+    // Each step finishes one write, so the writer takes the next queued block
+    // and frees a slot, then reads a cold 8-block file in one GET. Steps 1 to
+    // 7 find 1 to 7 free slots and drop their GET; step 8 finds 8 and queues
+    // it whole.
+    for i in 1..=STEPS {
+        gated.release_puts.notify_waiters();
+        at_gate(1 + i).await;
+        read(format!("d/big{i}.vortex"), 8 * MIB).await;
+    }
+
+    // Bound: the queued blocks' bytes plus one GET buffer for the write order
+    // and one per running write.
+    let bound = QUEUE * MIB + 2 * 8 * MIB;
+    let held = live.load(Ordering::SeqCst);
+    let stats = cache.stats();
+    assert!(
+        held <= bound,
+        "the cache holds {held} bytes of GET buffers, over the bound {bound}: {stats:?}"
+    );
+    // The last small block, at the gate, and the last GET, queued whole.
+    assert_eq!(held, MIB + 8 * MIB, "{stats:?}");
+    assert_eq!(
+        stats.dropped_bytes_queue_full,
+        (STEPS - 1) * 8 * MIB,
+        "{stats:?}"
+    );
+
+    gated.open_gate();
+    cache.wait_idle().await;
+    assert_eq!(live.load(Ordering::SeqCst), 0, "every GET buffer is freed");
+    let stats = cache.stats();
+    assert_eq!(stats.entries, QUEUE + 1 + 8, "{stats:?}");
 }
 
 /// A read of resident blocks whose lookup in the block store stalls (a hung

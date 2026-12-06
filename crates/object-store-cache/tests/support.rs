@@ -409,6 +409,38 @@ pub(crate) struct TestStore {
     pub(crate) deny_version_gets: AtomicBool,
     /// GETs that named a version.
     pub(crate) version_gets: AtomicU64,
+    /// When set, each GET's body is served as one buffer of its own whose
+    /// bytes this counts while any slice of the buffer is alive.
+    pub(crate) live_get_bytes: Mutex<Option<Arc<AtomicU64>>>,
+}
+
+/// A GET body's buffer that counts its bytes in `live` until dropped.
+struct TrackedBuffer {
+    bytes: Vec<u8>,
+    live: Arc<AtomicU64>,
+}
+
+impl TrackedBuffer {
+    fn new_bytes(bytes: &[u8], live: Arc<AtomicU64>) -> Bytes {
+        live.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Bytes::from_owner(Self {
+            bytes: bytes.to_vec(),
+            live,
+        })
+    }
+}
+
+impl AsRef<[u8]> for TrackedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for TrackedBuffer {
+    fn drop(&mut self) {
+        self.live
+            .fetch_sub(self.bytes.len() as u64, Ordering::SeqCst);
+    }
 }
 
 impl TestStore {
@@ -528,6 +560,24 @@ impl ObjectStore for TestStore {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+        }
+        let tracked = self.live_get_bytes.lock().clone();
+        if let Some(live) = tracked.filter(|_| !options.head) {
+            let result = self.inner.get_opts(location, options).await?;
+            let (meta, range, attributes) = (
+                result.meta.clone(),
+                result.range.clone(),
+                result.attributes.clone(),
+            );
+            let body = TrackedBuffer::new_bytes(&result.bytes().await?, live);
+            return Ok(GetResult {
+                payload: object_store::GetResultPayload::Stream(
+                    futures::stream::once(async move { Ok(body) }).boxed(),
+                ),
+                meta,
+                range,
+                attributes,
+            });
         }
         if !self.versioned.load(Ordering::SeqCst) {
             return self.inner.get_opts(location, options).await;

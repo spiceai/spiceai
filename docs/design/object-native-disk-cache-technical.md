@@ -327,12 +327,14 @@ A fetched block is handed to waiters and queued for writing; the read returns
 without waiting for the write. Writes have one queue of 256 blocks, and
 four run at once. The queue is twice what one read fetches at once (16 GETs
 of 8 blocks), so a cold scan's burst fits whole; with 64 a single cold scan
-dropped 18–54 % of its own fills. A queued block holds its bytes, a slice of
-its GET's buffer: 256 MiB of blocks at most (64 MiB with the old queue), and
-up to the whole 8 MiB buffer per block while the rest of its GET is written
-or was dropped, so 2 GiB in the worst case. A full queue drops the fill and
-counts it, so a slow cache disk never slows a read; a later read of a
-dropped block fetches it again. Hashing,
+dropped 18–54 % of its own fills. A queued block is a slice of its GET's
+buffer and keeps all of it alive, so a GET's blocks are queued all or none,
+next to each other: a GET the queue has no room for is dropped whole and
+counted, so a slow cache disk never slows a read, and a later read fetches
+those blocks again. Blocks are written in queue order, so the queue and the
+four writers hold at most the queued blocks' own bytes, the one buffer the
+write order is partway through, and one buffer per running write:
+256 × 1 MiB + 5 × 8 MiB = 296 MiB. Hashing,
 encoding and CRC computation run on blocking threads with the file I/O. A block stays in the in-flight map, with its bytes,
 until its write finishes, so a read in between gets the bytes from memory
 without a second fetch.
