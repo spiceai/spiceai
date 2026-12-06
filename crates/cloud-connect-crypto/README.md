@@ -92,17 +92,19 @@ cannot load an X-Wing private key. So the order is:
    superseded X25519 key for one renewal interval, so a payload sealed to it in
    that window still opens.
 
-Each step can be rolled back by going back to announcing or enrolling X25519
-keys, which every build still accepts. Rolling back step 3 has to be asked
-for: the runtime renews an encryption key into the suite it already has, so
-restarting a recipient on another build that has the X-Wing suite keeps its
-X-Wing key. Downgrading a component to a build
-without the X-Wing suite is a different matter after step 3, because such a
-build cannot load an X-Wing private key. Before downgrading a recipient that
-has enrolled one:
+Steps 2 and 3 are not in any build yet: today every recipient announces and
+enrolls X25519 keys, and turning each step on is a later change.
 
-1. Move it back to an X25519 key at a renewal. Its keyring keeps the X-Wing key
-   as the previous key.
+Rolling a step back means going back to announcing or enrolling X25519 keys,
+which every build still accepts. The change that turns on step 3 has to carry
+that switch back: the runtime renews an encryption key into the suite it
+already has, so neither a restart nor a renewal moves a recipient off X-Wing by
+itself. Downgrading a component to a build without the X-Wing suite is a
+different matter after step 3, because such a build cannot load an X-Wing
+private key. Before downgrading a recipient that has enrolled one:
+
+1. Switch it back to an X25519 key at a renewal. Its keyring keeps the X-Wing
+   key as the previous key.
 2. Wait for that previous key to be retired. The runtime retires it once a
    payload sealed to the new X25519 key opens, which the app's next deployment
    produces.
@@ -177,7 +179,7 @@ boundary.
 
 ### Private keys in memory
 
-No heap buffer is freed while it holds a private key.
+Within this crate, no heap buffer is freed while it holds a private key.
 `EncryptionKeypair::from_pkcs8_pem` stages the key's base64 in a zeroizing
 buffer that never grows, and decodes it with `base64ct`, in constant time,
 into another; `to_pkcs8_pem` encodes into one. `tests/heap_residue.rs` checks
@@ -196,6 +198,11 @@ endings and wrapping, whitespace anywhere in the body, and headers. A key file
 moved, edited or rewrapped since it was written therefore still loads after an
 upgrade. A test checks this against `pem` itself over thousands of
 reformattings of each suite's key, both ways.
+
+That covers what this crate does with a key. A caller that keeps the PEM
+`to_pkcs8_pem` returns in an ordinary `String`, as `runtime-cloud-connect` does
+for an identity's encryption key, frees that copy unwiped unless it wipes it
+itself.
 
 Copies on the stack are best-effort. `hpke` and `x-wing` return keys by value,
 `x-wing` expands the seed into stack arrays it does not wipe, on every X-Wing
