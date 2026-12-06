@@ -3370,35 +3370,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cache-bench"
-version = "2.5.0-unstable"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "cayenne",
- "chrono",
- "clap",
- "datafusion",
- "futures",
- "libc",
- "object-store-cache",
- "object_store 0.13.2",
- "object_store_sim",
- "parking_lot",
- "rand 0.10.4",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "toml 1.1.2+spec-1.1.0",
- "url",
- "vortex",
- "vortex-datafusion",
-]
-
-[[package]]
 name = "cached"
 version = "0.56.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
