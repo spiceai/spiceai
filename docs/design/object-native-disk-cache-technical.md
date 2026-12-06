@@ -401,10 +401,14 @@ the payload is released once the last one is copied. Bytes held for
 write-through (parts not yet staged, payloads not yet copied) count against a
 256 MiB backlog across the cache; staging writes go in chunks of 4 blocks,
 each waiting for its share of 64 write permits while the disk is busy, so
-concurrent uploads take turns rather than give up. Only when the backlog has
-no room (the disk is behind the store) or the staging file's create or a
-write fails is that upload's caching abandoned and its blocks counted as
-dropped fills; an upload abandoned before it completes claims no blocks, so
+concurrent uploads take turns rather than give up. Staged bytes count
+against the cache's capacity, reclaiming older entries as an entry write
+does, and each block's share moves to its entry when the entry is admitted,
+so an upload needs about its own size. Only when the backlog has no room (the
+disk is behind the store), a chunk of staged bytes does not fit in the
+capacity even after reclaiming, or the staging file's create or a write
+fails is that upload's caching abandoned and its blocks counted as dropped
+fills; an upload abandoned before it completes claims no blocks, so
 no read waits on it. On success the
 wrapper admits the object through the same hold that evicted the path
 (`Hold::convert_for_upload`), only if no other change of the path started or
