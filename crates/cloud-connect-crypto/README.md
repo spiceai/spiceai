@@ -213,9 +213,13 @@ both key layouts, those are the key's last 3 bytes, as the 4 characters the
 document ends with. It also decodes a last partial group through stack buffers,
 but neither layout has one, since both DERs (48 and 54 bytes) are whole groups.
 Those need fixing upstream. A suite read loads no key, so it adds nothing of
-`hpke`'s or `x-wing`'s to that; `reading_the_suite_loads_no_key` checks that it
-loads none, and `runtime-cloud-connect` checks the same of the renewal's suite
-read.
+`hpke`'s or `x-wing`'s to that. `reading_the_suite_loads_no_key` checks that it
+calls neither of the crate's key constructors, and `runtime-cloud-connect`
+checks the same of the renewal's suite read. Neither check would see a suite
+read that called `hpke` directly. No lint can rule that out either, because
+`hpke` reads private keys, public keys and encapsulated keys through the same
+trait method. So the rule that every private key is made through those
+constructors rests on review.
 
 ## For an implementation that is not Rust
 

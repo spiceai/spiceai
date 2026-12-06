@@ -58,6 +58,13 @@ thread_local! {
 /// Count a private key made from secret bytes on this thread. Does nothing
 /// unless this crate's own tests or the `test-util` feature compile the count
 /// in.
+///
+/// [`EncryptionKeypair::derive`] and
+/// [`EncryptionKeypair::from_private_key_bytes_for`] call this. They are the
+/// only places this crate turns secret bytes into an hpke private key. Any new
+/// place must call it too, or the tests that hold a function to loading no key
+/// cannot see it. No lint can enforce that: hpke deserializes private keys,
+/// public keys and encapsulated keys through the same trait method.
 fn count_private_key_construction() {
     #[cfg(any(test, feature = "test-util"))]
     PRIVATE_KEYS_CONSTRUCTED.with(|count| count.set(count.get().saturating_add(1)));
@@ -219,7 +226,8 @@ impl EncryptionKeypair {
     /// itself leaves on the stack is the same as for an import: the crate
     /// README lists it. For a caller that only needs to know which kind of key
     /// it holds, such as a renewal choosing the suite of the key that replaces
-    /// it. `reading_the_suite_loads_no_key` checks that it loads none.
+    /// it. `reading_the_suite_loads_no_key` checks that it calls neither of
+    /// the crate's key constructors.
     ///
     /// # Errors
     /// As [`Self::from_pkcs8_pem`], for exactly the same inputs:
@@ -230,10 +238,12 @@ impl EncryptionKeypair {
         Ok(suite)
     }
 
-    /// How many private keys this thread has made from secret bytes:
-    /// generated, derived or loaded. Compiled in only by the `test-util`
-    /// feature, for a test that checks that something promising not to load a
-    /// key loads none.
+    /// How many private keys this thread has made from secret bytes through
+    /// [`Self::derive`] and [`Self::from_private_key_bytes_for`], which every
+    /// generation, derivation and load in this crate goes through. A key made
+    /// by calling hpke directly is not counted. Compiled in only by the
+    /// `test-util` feature, for a test that checks that something promising
+    /// not to load a key loads none.
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     #[must_use]
