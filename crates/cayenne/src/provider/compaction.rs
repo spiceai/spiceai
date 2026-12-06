@@ -816,15 +816,16 @@ pub(crate) trait CompactionRunner: Send + Sync {
         None
     }
 
-    /// Called once when the background compactor's task ends while the runner
-    /// still lives: its compaction semaphore closed, a pass panicked, or its
-    /// runtime dropped the task, polled or not. The runner hands what only the
-    /// compactor's ticks would have retried to its other schedulers.
-    /// [`BackgroundCompactor::is_running`] already reads `false` when this is
-    /// called. Not called once the runner is gone: a compactor also stops for
-    /// that, and then has no runner to tell. Called from the task's drop, which
-    /// may run as its runtime shuts down, so it must not block or need a
-    /// current runtime.
+    /// Called once when the background compactor's task ends on its own while
+    /// the runner still lives: its compaction semaphore closed, a pass
+    /// panicked, or its runtime dropped the task, polled or not. The runner
+    /// hands what only the compactor's ticks would have retried to its other
+    /// schedulers. [`BackgroundCompactor::is_running`] already reads `false`
+    /// when this is called. Not called when the compactor is dropped, which
+    /// shuts it down, or once the runner is gone, which also stops it. Called
+    /// from the task's drop, so it must not block or need a current runtime;
+    /// as the compactor's runtime shuts down, a pass it spawns on that runtime
+    /// is cancelled with it.
     fn periodic_compaction_stopped(&self);
 }
 
@@ -859,17 +860,26 @@ pub(crate) struct BackgroundCompactor {
 /// its runner dropped, its semaphore closed, shut down, a pass panicked, or the
 /// task aborted or dropped with its runtime. It is built before the task is
 /// spawned and moved into the task's future, so a task dropped before its first
-/// poll drops it too. It clears the running flag, then tells a runner that
-/// still lives ([`CompactionRunner::periodic_compaction_stopped`]).
+/// poll drops it too. It clears the running flag, and when the task ended on
+/// its own, it then tells a runner that still lives
+/// ([`CompactionRunner::periodic_compaction_stopped`]). A compactor that was
+/// dropped cleared the flag first, so a shut-down task tells no one.
 struct StopOnExit {
     running: Arc<AtomicBool>,
     runner: Weak<dyn CompactionRunner>,
+    /// The runner the current wake upgraded, held until the task sleeps again,
+    /// so a task that ends mid-wake tells its runner even when its own
+    /// reference is the runner's last.
+    current: Option<Arc<dyn CompactionRunner>>,
 }
 
 impl Drop for StopOnExit {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(runner) = self.runner.upgrade() {
+        let current = self.current.take();
+        if !self.running.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(runner) = current.or_else(|| self.runner.upgrade()) {
             runner.periodic_compaction_stopped();
         }
     }
@@ -893,6 +903,7 @@ impl BackgroundCompactor {
         let stop_on_exit = StopOnExit {
             running: Arc::clone(&running),
             runner: Weak::clone(&runner),
+            current: None,
         };
         let task_runner = Weak::clone(&runner);
 
@@ -900,12 +911,15 @@ impl BackgroundCompactor {
         // from the query and refresh runtimes) when one has been injected;
         // otherwise fall back to the ambient runtime.
         let handle = spawn_compaction(async move {
-            let _stop_on_exit = stop_on_exit;
+            let mut stop_on_exit = stop_on_exit;
             // The interval is re-read from the runner each wake so the dynamic
             // auto-tuner can widen/tighten the compaction cadence at runtime
             // (defaults to the spawn-time interval when no hint is given).
             let mut current = interval;
             'wake: loop {
+                // Let go of the last wake's runner before sleeping, so the task
+                // never keeps its provider alive between wakes.
+                stop_on_exit.current = None;
                 tokio::select! {
                     () = tokio::time::sleep(current) => {}
                     () = shutdown_task.notified() => break,
@@ -915,6 +929,7 @@ impl BackgroundCompactor {
                     // Provider dropped — task exits naturally.
                     break;
                 };
+                stop_on_exit.current = Some(Arc::clone(&runner));
 
                 // Per-wake hook: the dynamic auto-tuning control step (+metrics).
                 // Runs before draining and before re-reading the interval so a
@@ -1076,6 +1091,9 @@ fn spawn_compactor_drain_thread(handle: JoinHandle<()>) {
 
 impl Drop for BackgroundCompactor {
     fn drop(&mut self) {
+        // Read as stopped from now on, so the task's `StopOnExit` tells no one:
+        // a compactor shut down by its owner has not stopped on its own.
+        self.running.store(false, Ordering::SeqCst);
         // Signal the loop to stop after its current pass.
         self.shutdown.notify_one();
         let Some(handle) = self.handle.take() else {
@@ -2105,9 +2123,10 @@ mod tests {
         );
     }
 
-    /// A compactor whose runner is dropped reads as stopped at once, before its
-    /// task wakes to find the runner gone; the task then ends at that wake and
-    /// tells no one.
+    /// A compactor whose runner is dropped between wakes reads as stopped at
+    /// once, before its task wakes to find the runner gone; the task then ends
+    /// at that wake and tells no one. Between wakes the task holds no
+    /// reference to its runner.
     #[tokio::test(start_paused = true)]
     async fn a_compactor_reads_as_stopped_once_its_runner_drops_and_tells_no_one() {
         let (runner, counts) = counting_runner("dropped_runner");
@@ -2117,6 +2136,9 @@ mod tests {
             Arc::new(Semaphore::new(1)),
         )
         .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().0 == 1).await;
+        let let_go = yields_until(|| Arc::strong_count(&runner) == 1).await;
         let running_before = compactor.is_running();
         drop(runner);
         let at_the_drop = (compactor.is_running(), task_ended(&compactor));
@@ -2124,15 +2146,82 @@ mod tests {
         let ended = yields_until(|| task_ended(&compactor)).await;
         assert_eq!(
             (
-                running_before,
+                (woke, let_go, running_before),
                 at_the_drop,
                 ended,
                 compactor.is_running(),
                 counts.read()
             ),
-            (true, (false, false), true, false, (0, 0, 0)),
+            ((true, true, true), (false, false), true, false, (1, 1, 0)),
             "a dropped runner reads as a stopped compactor before the task notices, \
              and no one is told"
+        );
+    }
+
+    /// A compactor whose semaphore closes while its wake holds the runner's
+    /// last reference still tells the runner: the test drops its own
+    /// reference once the wake has upgraded its runner and waits on the permit
+    /// the test holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_tells_its_runner_it_stopped_while_holding_the_runners_last_reference() {
+        let (runner, counts) = counting_runner("last_reference");
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::clone(&semaphore),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().1 == 1).await;
+        drop(runner);
+        let running_on_the_wakes_reference = compactor.is_running();
+        semaphore.close();
+        let ended = yields_until(|| task_ended(&compactor)).await;
+        drop(permit);
+        assert_eq!(
+            (
+                (woke, running_on_the_wakes_reference),
+                ended,
+                compactor.is_running(),
+                counts.read()
+            ),
+            ((true, true), true, false, (0, 1, 1)),
+            "a compactor that stops mid-wake tells the runner it holds, even its last \
+             reference"
+        );
+    }
+
+    /// A compactor dropped while its runner lives, as the loser of two spawns
+    /// for one table is, shuts down and tells no one: it did not stop on its
+    /// own.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_dropped_while_its_runner_lives_tells_no_one() {
+        let (runner, counts) = counting_runner("dropped_compactor");
+        let mut compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().0 == 1).await;
+        // Keep the task's handle, so the test sees the task end; the drop
+        // still signals the shutdown.
+        let handle = compactor
+            .handle
+            .take()
+            .expect("a spawned compactor holds its task's handle");
+        drop(compactor);
+        let ended = yields_until(|| handle.is_finished()).await;
+        assert_eq!(
+            (woke, ended, counts.read(), Arc::strong_count(&runner)),
+            (true, true, (1, 1, 0), 1),
+            "a dropped compactor shuts down without telling its live runner"
         );
     }
 
