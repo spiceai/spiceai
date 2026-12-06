@@ -2143,3 +2143,64 @@ async fn reads_after_complete_use_the_blocks_already_written() {
     gated.open_gate();
     cache.wait_idle().await;
 }
+
+/// Blocks an aborted upload had queued are refused before they make room: on
+/// a full cache they evict none of the other objects' entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_upload_on_a_full_cache_evicts_nothing_else() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+    let gated = Arc::new(FaultStore::new(slabs));
+    let mut cache_config = config(tmp.path());
+    cache_config.budget_bytes = 16 * MIB;
+    let cache = testing::with_block_store(
+        cache_config,
+        Tuning {
+            concurrent_writes: 1,
+            ..Tuning::default()
+        },
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let store = Arc::new(UploadStore::default());
+    let cached = wrap(&cache, &store);
+    for i in 0..7 {
+        let p = Path::from(format!("t/resident-{i}.vortex"));
+        cached
+            .put(&p, PutPayload::from_bytes(data(100 + i, 2 * MIB)))
+            .await
+            .expect("put");
+        cache.wait_idle().await;
+    }
+    let resident = cache.stats().entries;
+    assert_eq!(resident, 14);
+
+    // The first block's write waits at the gate; the others queue behind it.
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let p = Path::from("t/aborted-on-full.vortex");
+    let mut up = cached.put_multipart(&p).await.expect("multipart");
+    for seed in 0..4 {
+        up.put_part(PutPayload::from_bytes(data(110 + seed, MIB)))
+            .await
+            .expect("part");
+    }
+    poll_until(
+        Duration::from_secs(5),
+        "the first block at the gate",
+        || gated.gated_puts.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+    let aborted = tokio::spawn(async move { up.abort().await });
+    // The abort's eviction advances the path's generation before it waits for
+    // the write at the gate.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gated.open_gate();
+    aborted.await.expect("abort task").expect("abort");
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.evicted_bytes_size, stats.entries),
+        (0, resident),
+        "{stats:?}"
+    );
+}

@@ -2493,14 +2493,21 @@ impl Core {
     fn begin_put<'a>(&self, ticket: &'a Ticket) -> Option<PutGuard<'a>> {
         let mut gates = self.gates.lock();
         let gate = gates.get_mut(&ticket.ns.name, &ticket.path)?;
-        if gate.generation != ticket.generation()
-            || gate.held != ticket.owned_holds()
-            || ticket.ns.is_disabled()
-        {
+        if !admits_put(gate, ticket) {
             return None;
         }
         gate.putting += 1;
         Some(PutGuard { ticket })
+    }
+
+    /// Whether an entry write under `ticket` would be admitted now: checked
+    /// again by [`Self::begin_put`], and before a write makes room, so a
+    /// write already refused evicts nothing.
+    fn may_put(&self, ticket: &Ticket) -> bool {
+        let mut gates = self.gates.lock();
+        gates
+            .get_mut(&ticket.ns.name, &ticket.path)
+            .is_some_and(|gate| admits_put(gate, ticket))
     }
 
     /// Writes one entry under `ticket`. `false` when it was dropped: the
@@ -2675,6 +2682,10 @@ impl Core {
         let _pending = pending;
         let _slot = slot;
         let len = bytes.len() as u64;
+        if !self.may_put(&ticket) {
+            self.count_dropped(DroppedReason::Changed, len);
+            return;
+        }
         let Some(admitted) = self.make_room(entry_len(len)).await else {
             self.count_dropped(DroppedReason::NoRoom, len);
             return;
@@ -3066,7 +3077,7 @@ async fn feed_upload(
                 }
                 core.count_dropped(DroppedReason::QueueFull, carry.len() as u64);
                 carry.clear();
-                skip_to = (offset + len).div_ceil(b) * b;
+                skip_to = offset.saturating_add(len).div_ceil(b).saturating_mul(b);
             }
             Feed::Last { meta, .. } => {
                 let end = carry_index * b + carry.len() as u64;
@@ -3078,6 +3089,15 @@ async fn feed_upload(
             }
         }
     }
+}
+
+/// Whether `gate` admits an entry write under `ticket`: the object was not
+/// evicted since the ticket was taken, is held only by the hold an upload's
+/// ticket owns, and its namespace is on.
+fn admits_put(gate: &Gate, ticket: &Ticket) -> bool {
+    gate.generation == ticket.generation()
+        && gate.held == ticket.owned_holds()
+        && !ticket.ns.is_disabled()
 }
 
 /// Bytes of the write-through backlog one payload holds, released when
@@ -3120,7 +3140,7 @@ impl Upload {
     pub(crate) fn feed(&mut self, payload: PutPayload) {
         let offset = self.fed;
         let len = payload.content_length() as u64;
-        self.fed += len;
+        self.fed = self.fed.saturating_add(len);
         let Some(feed) = &self.feed else {
             return;
         };
