@@ -27,15 +27,20 @@ use data_accelerator_api::storage::DiskCacheMount;
 use runtime_component::ClusterRole;
 
 /// The node disk cache's budget in MiB for Cayenne data in an `s3://`
-/// `runtime.state.location`; `0` turns it off. Unset, it is most of the volume
+/// `runtime.state.location`, read only when the cache is enabled; `0` turns it
+/// off. Unset, it is most of the volume
 /// when `cayenne_disk_cache_path` is set, otherwise half the volume, or in a
 /// container an eighth of memory clamped to 2–16 GiB; in a container on the
 /// node's disk, a path gets the memory share and no path leaves it off
 /// ([`budget_for_mount`]).
 const CAYENNE_DISK_CACHE_MB_PARAM: &str = "cayenne_disk_cache_mb";
-/// The directory the node disk cache keeps its files in; unset, it is
+/// The directory the node disk cache keeps its files in, read only when the
+/// cache is enabled; unset, it is
 /// `<data dir>/cache/objects`. A relative path is against the working directory.
 const CAYENNE_DISK_CACHE_PATH_PARAM: &str = "cayenne_disk_cache_path";
+/// Turns the node disk cache on: `enabled`, or `disabled` (the default). Not
+/// enabled, the cache does not exist and its other settings are not read.
+const CAYENNE_VNEXT_DISK_CACHE_PARAM: &str = "cayenne_vnext_disk_cache";
 
 /// Decides on the node disk cache from the runtime's settings and this
 /// process's data directory, working directory, memory and container signals,
@@ -326,26 +331,30 @@ enum DiskCacheDecision {
 }
 
 /// The disk cache settings the user gave, as the subject of a refusal ("... is
-/// set") and as what to remove.
-fn disk_cache_settings_given(mb: bool, path: bool) -> Option<(String, String)> {
+/// set") and as the fix that undoes them ("remove ..."). With neither size nor
+/// path, the switch that turned the cache on is the setting given.
+fn disk_cache_settings_given(mb: bool, path: bool) -> (String, String) {
     let (subject, remove) = match (mb, path) {
-        (false, false) => return None,
+        (false, false) => (
+            format!("`runtime.params.{CAYENNE_VNEXT_DISK_CACHE_PARAM}` is enabled"),
+            format!("remove or disable `{CAYENNE_VNEXT_DISK_CACHE_PARAM}`"),
+        ),
         (true, false) => (
             format!("`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` is set"),
-            format!("`{CAYENNE_DISK_CACHE_MB_PARAM}`"),
+            format!("remove `{CAYENNE_DISK_CACHE_MB_PARAM}`"),
         ),
         (false, true) => (
             format!("`runtime.params.{CAYENNE_DISK_CACHE_PATH_PARAM}` is set"),
-            format!("`{CAYENNE_DISK_CACHE_PATH_PARAM}`"),
+            format!("remove `{CAYENNE_DISK_CACHE_PATH_PARAM}`"),
         ),
         (true, true) => (
             format!(
                 "`runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}` and `{CAYENNE_DISK_CACHE_PATH_PARAM}` are set"
             ),
-            format!("`{CAYENNE_DISK_CACHE_MB_PARAM}` and `{CAYENNE_DISK_CACHE_PATH_PARAM}`"),
+            format!("remove `{CAYENNE_DISK_CACHE_MB_PARAM}` and `{CAYENNE_DISK_CACHE_PATH_PARAM}`"),
         ),
     };
-    Some((subject, remove))
+    (subject, remove)
 }
 
 /// The node disk cache holds Cayenne data files read from an `s3://`
@@ -354,7 +363,9 @@ fn disk_cache_settings_given(mb: bool, path: bool) -> Option<(String, String)> {
 /// gives it something to serve, sized by [`DiskCacheBudget`] (`0` in
 /// `runtime.params.cayenne_disk_cache_mb` turns it off); `dir` is
 /// `runtime.params.cayenne_disk_cache_path` (relative to `working_dir`), else
-/// under `data_dir`, the Spice data directory.
+/// under `data_dir`, the Spice data directory. Unless
+/// `runtime.params.cayenne_vnext_disk_cache` is `enabled`, there is no cache
+/// and nothing is reported.
 fn disk_cache_decision(
     params: &HashMap<String, String>,
     state: Option<&spicepod::component::runtime::RuntimeState>,
@@ -365,6 +376,14 @@ fn disk_cache_decision(
     container: ContainerSignal,
 ) -> DiskCacheDecision {
     const MIB: u64 = 1 << 20;
+    match params
+        .get(CAYENNE_VNEXT_DISK_CACHE_PARAM)
+        .map(String::as_str)
+    {
+        Some("enabled") => {}
+        None | Some("disabled") => return DiskCacheDecision::Off,
+        Some(other) => return DiskCacheDecision::Refused(disk_cache_invalid_switch_message(other)),
+    }
     let configured_dir = match params.get(CAYENNE_DISK_CACHE_PATH_PARAM) {
         None => None,
         Some(raw) if raw.trim().is_empty() => {
@@ -387,35 +406,36 @@ fn disk_cache_decision(
             }
         },
     };
-    // Unset, the cache is simply not used where it has nothing to serve; a
-    // setting that cannot apply is reported.
-    let given = disk_cache_settings_given(configured_mb.is_some(), configured_dir.is_some());
-    let off = |message: &dyn Fn(&str, &str) -> String| match &given {
-        Some((subject, remove)) => DiskCacheDecision::Refused(format!(
+    // Turned on where it cannot apply, the cache reports why it is off.
+    let sized = configured_mb.is_some() || configured_dir.is_some();
+    let (subject, remove) =
+        disk_cache_settings_given(configured_mb.is_some(), configured_dir.is_some());
+    let off = |message: &dyn Fn(&str, &str) -> String| {
+        DiskCacheDecision::Refused(format!(
             "The Cayenne disk cache is off: {} See: {CAYENNE_DOCS}",
-            message(subject, remove)
-        )),
-        None => DiskCacheDecision::Off,
+            message(&subject, &remove)
+        ))
     };
     // An invalid value is reported by the accelerator, which refuses it.
     if !matches!(cayenne::vnext_enabled(params), Ok(true)) {
         return off(&|subject, remove| {
             format!(
-                "{subject}, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled`, so every read of Cayenne data goes to its local files. Enable `{CAYENNE_VNEXT_PARAM}`, or remove {remove}."
+                "{subject}, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.{CAYENNE_VNEXT_PARAM}: enabled`, so every read of Cayenne data goes to its local files. Enable `{CAYENNE_VNEXT_PARAM}`, or {remove}."
             )
         });
     }
     if cluster_role.is_some() {
         return off(&|subject, remove| {
             format!(
-                "{subject}, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the cache to serve. Remove {remove}."
+                "{subject}, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the cache to serve. {}.",
+                capitalized(remove)
             )
         });
     }
     let Some(location) = state.map(|state| state.location.clone()) else {
         return off(&|subject, remove| {
             format!(
-                "{subject}, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the cache to serve. Set `runtime.state.location` to an `s3://` location, or remove {remove}."
+                "{subject}, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the cache to serve. Set `runtime.state.location` to an `s3://` location, or {remove}."
             )
         });
     };
@@ -423,10 +443,10 @@ fn disk_cache_decision(
         .map(|url| url.scheme().to_string())
         .unwrap_or_default();
     if scheme != "s3" {
-        return if given.is_some() {
+        return if sized {
             off(&|subject, remove| {
                 format!(
-                    "{subject}, but `runtime.state.location` '{location}' is not an `s3://` location, and the cache serves only data in S3. Move `runtime.state.location` to S3, or remove {remove}."
+                    "{subject}, but `runtime.state.location` '{location}' is not an `s3://` location, and the cache serves only data in S3. Move `runtime.state.location` to S3, or {remove}."
                 )
             })
         } else if scheme == "file" {
@@ -454,6 +474,23 @@ fn disk_cache_decision(
         container,
         total_memory,
     }
+}
+
+/// `text` with its first letter in upper case, to start a sentence.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The WARN for a [`CAYENNE_VNEXT_DISK_CACHE_PARAM`] value other than
+/// `enabled` or `disabled`.
+fn disk_cache_invalid_switch_message(value: &str) -> String {
+    format!(
+        "The Cayenne disk cache is off: `runtime.params.{CAYENNE_VNEXT_DISK_CACHE_PARAM}` is '{value}', so every read of Cayenne data goes to the object store. Set it to 'enabled' or 'disabled'. See: {CAYENNE_DOCS}"
+    )
 }
 
 /// Creates the configured cache directory and its parents if missing.
@@ -914,10 +951,10 @@ async fn open_disk_cache(
 #[cfg(test)]
 mod test {
     use super::{
-        CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_PARAM,
-        ClusterRole, ContainerSignal, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision,
-        DiskCacheMount, DiskCacheVolumeChecked, budget_for_mount, container_signal_from,
-        create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
+        CAYENNE_DISK_CACHE_MB_PARAM, CAYENNE_DISK_CACHE_PATH_PARAM, CAYENNE_VNEXT_DISK_CACHE_PARAM,
+        CAYENNE_VNEXT_PARAM, ClusterRole, ContainerSignal, DiskCacheBasis, DiskCacheBudget,
+        DiskCacheDecision, DiskCacheMount, DiskCacheVolumeChecked, budget_for_mount,
+        container_signal_from, create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
         disk_cache_default_budget_bytes, disk_cache_files_failed_message,
         disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_non_s3_message,
         disk_cache_open_budget, disk_cache_open_failed_message, disk_cache_opened_message,
@@ -1046,6 +1083,11 @@ mod test {
         }
     }
 
+    /// The switch that turns the cache on, which every test of what the cache
+    /// does once on sets.
+    const ENABLED: (&str, &str) = (CAYENNE_VNEXT_DISK_CACHE_PARAM, "enabled");
+
+    /// The decision with the cache turned on and `entries` set.
     fn decide(
         entries: &[(&str, &str)],
         state: Option<&RuntimeState>,
@@ -1060,8 +1102,10 @@ mod test {
         role: Option<&ClusterRole>,
         container: ContainerSignal,
     ) -> DiskCacheDecision {
+        let mut entries = entries.to_vec();
+        entries.push(ENABLED);
         disk_cache_decision(
-            &params(entries),
+            &params(&entries),
             state,
             role,
             Path::new("/d"),
@@ -1150,7 +1194,7 @@ mod test {
         let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
         assert_eq!(
             disk_cache_decision(
-                &params(&[vnext]),
+                &params(&[vnext, ENABLED]),
                 Some(&s3),
                 None,
                 Path::new("/srv/.spice/data"),
@@ -1588,8 +1632,8 @@ mod test {
         );
     }
 
-    /// `0` turns the cache off, and with the param unset the cache is off
-    /// without a word wherever it has nothing to serve.
+    /// With the cache turned on, `0` turns it off again, and data in a local
+    /// location has nothing for it to serve: off without a word.
     #[test]
     fn off_without_a_word() {
         let s3 = state("s3://bucket/state/");
@@ -1601,15 +1645,111 @@ mod test {
                 None,
             ),
             decide(&[(CAYENNE_DISK_CACHE_MB_PARAM, "0")], Some(&s3), None),
-            decide(&[], Some(&s3), None),
-            decide(&[(CAYENNE_VNEXT_PARAM, "disabled")], Some(&s3), None),
-            decide(&[vnext], Some(&s3), Some(&ClusterRole::Executor)),
-            decide(&[vnext], None, None),
             decide(&[vnext], Some(&state("file:///srv/state/")), None),
         ];
         for (case, decision) in off.into_iter().enumerate() {
             assert_eq!(decision, DiskCacheDecision::Off, "case {case}");
         }
+    }
+
+    /// Unless `cayenne_vnext_disk_cache` is `enabled`, there is no cache and
+    /// nothing to report, whatever else is set: no size, path, or other
+    /// setting of the cache is read.
+    #[test]
+    fn not_enabled_is_no_cache_and_no_word() {
+        type Case<'a> = (
+            &'a [(&'a str, &'a str)],
+            Option<&'a RuntimeState>,
+            Option<&'a ClusterRole>,
+        );
+        let s3 = state("s3://bucket/state/");
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        let mb = (CAYENNE_DISK_CACHE_MB_PARAM, "512");
+        let path = (CAYENNE_DISK_CACHE_PATH_PARAM, "/mnt/nvme/spice-cache");
+        let disabled = (CAYENNE_VNEXT_DISK_CACHE_PARAM, "disabled");
+        let cases: [Case; 9] = [
+            (&[vnext], Some(&s3), None),
+            (&[vnext, mb, path], Some(&s3), None),
+            (&[vnext, disabled], Some(&s3), None),
+            (&[vnext, disabled, mb, path], Some(&s3), None),
+            (&[disabled, mb, path], Some(&s3), None),
+            (
+                &[disabled, (CAYENNE_DISK_CACHE_MB_PARAM, "lots")],
+                Some(&s3),
+                None,
+            ),
+            (
+                &[disabled, (CAYENNE_DISK_CACHE_PATH_PARAM, " ")],
+                Some(&s3),
+                None,
+            ),
+            (
+                &[vnext, disabled, mb],
+                Some(&s3),
+                Some(&ClusterRole::Executor),
+            ),
+            (&[vnext, mb, path], Some(&state("gs://bucket/state/")), None),
+        ];
+        for (case, (entries, state, role)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                disk_cache_decision(
+                    &params(entries),
+                    state,
+                    role,
+                    Path::new("/d"),
+                    Path::new("/work"),
+                    MEMORY,
+                    HOST,
+                ),
+                DiskCacheDecision::Off,
+                "case {case}"
+            );
+        }
+    }
+
+    /// A value of the switch other than `enabled` or `disabled` leaves the
+    /// cache off and says which values it takes.
+    #[test]
+    fn an_unknown_switch_value_is_refused() {
+        assert_eq!(
+            refused(disk_cache_decision(
+                &params(&[
+                    (CAYENNE_VNEXT_PARAM, "enabled"),
+                    (CAYENNE_VNEXT_DISK_CACHE_PARAM, "on")
+                ]),
+                Some(&state("s3://bucket/state/")),
+                None,
+                Path::new("/d"),
+                Path::new("/work"),
+                MEMORY,
+                HOST,
+            )),
+            "The Cayenne disk cache is off: `runtime.params.cayenne_vnext_disk_cache` is 'on', so every read of Cayenne data goes to the object store. Set it to 'enabled' or 'disabled'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    /// Turned on with no size or path where it cannot apply, the cache says
+    /// why it is off, naming the switch as the setting to remove or disable.
+    #[test]
+    fn enabled_where_it_cannot_apply_names_the_switch() {
+        let s3 = state("s3://bucket/state/");
+        let vnext = (CAYENNE_VNEXT_PARAM, "enabled");
+        assert_eq!(
+            [
+                refused(decide(&[], Some(&s3), None)),
+                refused(decide(&[(CAYENNE_VNEXT_PARAM, "disabled")], Some(&s3), None)),
+                refused(decide(&[vnext], Some(&s3), Some(&ClusterRole::Executor))),
+                refused(decide(&[vnext], None, None)),
+            ]
+            .join("\n"),
+            [
+                "The Cayenne disk cache is off: `runtime.params.cayenne_vnext_disk_cache` is enabled, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files. Enable `cayenne_vnext`, or remove or disable `cayenne_vnext_disk_cache`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                "The Cayenne disk cache is off: `runtime.params.cayenne_vnext_disk_cache` is enabled, but the cache serves only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files. Enable `cayenne_vnext`, or remove or disable `cayenne_vnext_disk_cache`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                "The Cayenne disk cache is off: `runtime.params.cayenne_vnext_disk_cache` is enabled, but a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the cache to serve. Remove or disable `cayenne_vnext_disk_cache`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                "The Cayenne disk cache is off: `runtime.params.cayenne_vnext_disk_cache` is enabled, but `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the cache to serve. Set `runtime.state.location` to an `s3://` location, or remove or disable `cayenne_vnext_disk_cache`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            ]
+            .join("\n")
+        );
     }
 
     /// The decision is independent of which datasets were present when

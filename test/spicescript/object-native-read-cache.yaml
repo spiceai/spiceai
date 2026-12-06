@@ -36,7 +36,7 @@ variants:
   disk-cache:
     spicepod:
       runtime:
-        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '16' }
+        params: { cayenne_vnext: enabled, cayenne_vnext_disk_cache: enabled, cayenne_segment_cache_mb: '16' }
         state: *slow-lake
   segment-2g:
     spicepod:

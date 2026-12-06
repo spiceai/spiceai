@@ -66,7 +66,8 @@ instance a reader today, because the writer lease cannot be configured.
 A Cayenne dataset in an object-store location reads its data files over the
 network. Its memory caches (the footer cache and the segment cache) are small
 and empty after every restart. Each Spice instance with
-`cayenne_vnext: enabled` and an `s3://` location registers a disk cache of the
+`cayenne_vnext: enabled`, `cayenne_vnext_disk_cache: enabled` and an `s3://`
+location registers a disk cache of the
 location's immutable data objects and opens it when its first object-native
 catalog is created, unless
 `runtime.params.cayenne_disk_cache_mb` is `0`. Reads fill it with aligned byte ranges of each file (1 MiB entries). Each table's committed
@@ -744,7 +745,10 @@ container's writable layer. A cache sized from free space could therefore get
 the pod evicted. This is read from the Kubernetes documentation; no eviction
 was observed on a cluster.
 
-v1 is on by default wherever it has data to serve: when the first
+v1 is off by default and turned on with
+`runtime.params.cayenne_vnext_disk_cache: enabled`; not enabled, the cache
+does not exist, its size and path are not read, and nothing about it is
+logged. Enabled, it is on wherever it has data to serve: when the first
 object-native catalog is created under `cayenne_vnext: enabled` and an
 `s3://` state location. This includes a dataset added after startup by DDL or
 a Spicepod reload. In a container, the default is on only when the cache
@@ -827,7 +831,7 @@ progress or finds the entry written.
 
 ## Configuration
 
-Two optional parameters in v1 (**for review**, awaiting sign-off in
+A switch and two optional parameters in v1 (**for review**, awaiting sign-off in
 [#15971](https://github.com/spiceai/spiceai/issues/15971)):
 
 ```yaml
@@ -836,6 +840,7 @@ runtime:
     location: s3://my-bucket/spice
   params:
     cayenne_vnext: enabled
+    cayenne_vnext_disk_cache: enabled   # unset or disabled: no cache
     cayenne_disk_cache_mb: "200000"   # unset: automatic (below); 0: off; N: at most N MiB
     cayenne_disk_cache_path: /mnt/nvme/spice-cache   # unset: <data dir>/cache/objects
 ```
@@ -855,13 +860,15 @@ the decision at startup; the first object-native catalog runs it
 (`disk_cache_decision` and `install_disk_cache` in
 `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`):
 
+0. `cayenne_vnext_disk_cache` unset or `disabled`: no cache, no log line,
+   whatever else is set. Another value: no cache, one warning.
 1. A value that is not a number: no cache, one warning. `0`: no cache, no log
    line, unless `cayenne_disk_cache_path` is set (one warning). An empty
    `cayenne_disk_cache_path`: no cache, one warning.
 2. `cayenne_vnext` not enabled, a cluster role, or no
-   `runtime.state.location`: no cache; one warning naming the setting when
-   `cayenne_disk_cache_mb` or `cayenne_disk_cache_path` is set, no log line
-   when neither is. A location
+   `runtime.state.location`: no cache; one warning naming
+   `cayenne_disk_cache_mb` or `cayenne_disk_cache_path` when either is set,
+   otherwise naming `cayenne_vnext_disk_cache`. A location
    that is not `s3://` behaves the same when the budget is set; when it is
    unset, the first object-native catalog logs one info line.
 3. An open cache or active opener already installed in this process (a second runtime): it is
