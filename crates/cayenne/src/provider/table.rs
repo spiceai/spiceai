@@ -5275,7 +5275,9 @@ impl Drop for CompactionLockWait<'_> {
 /// began once its bake has read the protected set under the compaction lock (a
 /// bake that a delete still holds back notes again), or when no bake is owed:
 /// the table keeps no key deletion index, or the index is below the bake's
-/// trigger. A bake that does not get its turn leaves the note. One the
+/// trigger. A bake that read the set and stopped for another reason (a run it
+/// could not size, the pass budget) retires it too: no delete holds a snapshot
+/// back any more, and the next tick or write that finds a pass due tries again. A bake that does not get its turn leaves the note. One the
 /// compaction lock turned away is asked for again by the release that leaves
 /// the lock free. One that the process-wide bake slot turned away, or that the
 /// apply's back-pressure deferred, is tried again by the next clear of the mem
