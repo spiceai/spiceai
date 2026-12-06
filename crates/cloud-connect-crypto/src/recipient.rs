@@ -34,8 +34,8 @@ use crate::suite::{
 /// Which of the two layers a seal is performing.
 ///
 /// The layers differ in *what their plaintext is*, and so in how large it may
-/// legitimately be. Holding both to the secret-payload cap would make a secret
-/// at exactly the Kubernetes limit impossible to deliver, because the outer
+/// legitimately be. Holding both to the secret-payload cap would make a payload
+/// at exactly that cap impossible to deliver, because the outer
 /// layer's plaintext is the inner envelope — which is always larger than the
 /// secret inside it.
 ///
@@ -625,7 +625,7 @@ mod tests {
 
     /// The outer layer's plaintext is the inner envelope, which is always bigger
     /// than the secret inside it. If both layers were held to the secret's own
-    /// cap, a secret at exactly the Kubernetes limit could be sealed once and
+    /// cap, a payload at exactly that cap could be sealed once and
     /// then never wrapped — undeliverable, with the failure landing on the
     /// component doing the wrapping rather than the one that set the size.
     ///
@@ -637,6 +637,11 @@ mod tests {
     /// Runs every pairing of inner and outer suite, since an X-Wing inner seal
     /// carries a 1120-byte encapsulated key inside the envelope the outer layer
     /// wraps. A cap sized for X25519 alone would refuse that envelope.
+    ///
+    /// The envelope here is a stand-in of the right size, since this crate
+    /// knows no protobuf. `runtime-cloud-connect`'s
+    /// `a_payload_at_the_inner_cap_opens_through_both_layers_in_every_suite`
+    /// walks the same chain with the real messages and opens the result.
     #[test]
     fn the_size_caps_let_a_maximum_sized_secret_through_both_layers() {
         for inner_suite in Suite::ALL {
@@ -662,7 +667,7 @@ mod tests {
                 &vec![0xab; MAX_SECRET_PLAINTEXT_SIZE],
                 b"inner-aad",
             )
-            .expect("a secret at the Kubernetes limit seals");
+            .expect("a payload at the inner cap seals");
         assert_eq!(inner.enc.len(), inner_suite.enc_len());
 
         // Stand in for the serialized envelope carrying that seal.

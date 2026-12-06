@@ -79,9 +79,12 @@ pub const AEAD_ID: u32 = 0x0003;
 /// Bytes the AEAD appends to a ciphertext: the Poly1305 authentication tag.
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Cap on the **secret payload** — the inner seal's plaintext. Matches the
-/// Kubernetes `Secret` size limit, which is the real constraint: the payload has
-/// to fit in one once applied.
+/// Cap on the **secret payload** — the inner seal's plaintext, the serialized
+/// `SecretPayload`. 1 MiB, the size of the Kubernetes `Secret` limit, but not
+/// the same measure: Kubernetes counts value bytes only, and this counts the
+/// serialized message, names and framing included. So a payload's values must
+/// total a little less than 1 MiB to fit; one value of exactly 1 MiB, under one
+/// name, serializes to 15 bytes over.
 pub const MAX_SECRET_PLAINTEXT_SIZE: usize = 1 << 20;
 
 /// Headroom over [`MAX_SECRET_PLAINTEXT_SIZE`] for what the two seal layers add
@@ -91,16 +94,16 @@ pub const MAX_SECRET_PLAINTEXT_SIZE: usize = 1 << 20;
 /// The inner encapsulated key is the large part under X-Wing, so the headroom
 /// is the largest one either suite produces ([`XWING_ENC_LEN`]) plus the
 /// 1 KiB that covered everything when X25519, with its 32-byte key, was the
-/// only suite. A smaller headroom would make a secret at exactly the
-/// Kubernetes limit undeliverable to a recipient with an X-Wing enrolled key.
+/// only suite. A smaller headroom would make a payload at exactly the inner cap
+/// undeliverable to a recipient with an X-Wing enrolled key.
 pub const SEALED_OVERHEAD_HEADROOM: usize = XWING_ENC_LEN + 1024;
 
 /// Cap a recipient applies to a sealed blob **as it arrives**, before spending
 /// anything on it. Applied to the outer blob, which bounds the inner envelope
 /// nested inside it.
 ///
-/// The caps form a chain that has to close, or a secret at exactly the
-/// Kubernetes limit becomes undeliverable: the outer seal's plaintext is the
+/// The caps form a chain that has to close, or a payload at exactly the inner
+/// cap becomes undeliverable: the outer seal's plaintext is the
 /// serialized inner envelope, which is *necessarily larger* than the secret it
 /// wraps, so it cannot be held to [`MAX_SECRET_PLAINTEXT_SIZE`]. See
 /// [`crate::SealLayer`], which is what keeps each layer to the right cap, and

@@ -149,13 +149,16 @@ before the swap:
   inner one's.** The two layers seal different things: the inner seals the secret
   payload, the outer seals the serialized envelope wrapping it. That envelope is
   *always* bigger than the secret inside it — an encapsulated key, an AEAD tag,
-  and its own framing — so holding the outer layer to the secret's 1 MiB limit
-  makes a secret at exactly that limit sealable once and then impossible to wrap.
+  and its own framing — so holding the outer layer to the inner 1 MiB cap makes
+  a payload at exactly that cap sealable once and then impossible to wrap.
   `SealLayer::Outer` is bounded instead so its ciphertext still fits a
   recipient's arrival cap. A copy that capped both layers at 1 MiB has this bug;
   the fix widens what is accepted, so nothing that worked before stops working.
-- **The two size caps are named apart.** `MAX_SECRET_PLAINTEXT_SIZE` (1 MiB) is
-  the Kubernetes `Secret` limit and caps the inner payload;
+- **The two size caps are named apart.** `MAX_SECRET_PLAINTEXT_SIZE` (1 MiB)
+  caps the inner payload, the serialized `SecretPayload`. It is the size of the
+  Kubernetes `Secret` limit but not the same measure: Kubernetes counts value
+  bytes only, so a `Secret` whose values total 1 MiB serializes to more than
+  the cap and is refused;
   `MAX_SEALED_SECRETS_SIZE` (1 MiB + 2144 bytes) caps a sealed blob as it
   *arrives* and is enforced inside `open`, so an oversized ciphertext is refused
   on its length before anything is decrypted rather than after the AEAD tag at
