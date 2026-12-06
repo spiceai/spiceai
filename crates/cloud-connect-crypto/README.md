@@ -182,11 +182,12 @@ boundary.
 Within this crate, no heap buffer is freed while it holds a private key.
 `EncryptionKeypair::from_pkcs8_pem` stages the key's base64 in a zeroizing
 buffer that never grows, and decodes it with `base64ct`, in constant time,
-into another; `to_pkcs8_pem` encodes into one. `tests/heap_residue.rs` checks
-this: its allocator scans every block freed during an import, an export or a
-rejected import for any run carrying 48 bits of the key, as raw bytes or as the
-document's base64, joined or as the document lays it out across line endings.
-Imports and rejections are checked with the key file as written, with CRLF or
+into another; `suite_of_pkcs8_pem` reads it the same way and stops at the
+algorithm identifier; `to_pkcs8_pem` encodes into one. `tests/heap_residue.rs`
+checks this: its allocator scans every block freed during an import, a suite
+read, an export or a rejected import for any run carrying 48 bits of the key,
+as raw bytes or as the document's base64, joined or as the document lays it out
+across line endings. Imports, suite reads and rejections are checked with the key file as written, with CRLF or
 CR line endings or spaces in their place, wrapped at 60 or at 2, and on one
 line. It cannot see fewer bits than that in one block, the key in an encoding
 the crate never handles (hex), secrets derived from the key such as X-Wing's

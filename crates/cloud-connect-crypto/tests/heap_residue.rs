@@ -473,6 +473,19 @@ fn importing_a_private_key_frees_no_copy_of_it() {
                 hits, 0,
                 "{suite:?}, {form:?}: import freed {hits} block(s) holding the key"
             );
+
+            let (read, hits) = freed_with_residue(&key, &document, || {
+                EncryptionKeypair::suite_of_pkcs8_pem(&document)
+            });
+            assert_eq!(
+                read.ok(),
+                Some(suite),
+                "{suite:?}, {form:?}: the suite reads back"
+            );
+            assert_eq!(
+                hits, 0,
+                "{suite:?}, {form:?}: reading the suite freed {hits} block(s) holding the key"
+            );
         }
     }
 }

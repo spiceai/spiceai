@@ -189,14 +189,27 @@ impl EncryptionKeypair {
     /// RFC 8410 X25519 nor an X-Wing (draft-connolly-cfrg-xwing-kem section
     /// 5.8.2) PKCS#8 private key. The message never echoes the input.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
-        let der = decode_pem(pem, PRIVATE_KEY_PEM_TAG, |len| {
-            Suite::ALL
-                .into_iter()
-                .any(|suite| len == pkcs8_prefix(suite).len() + suite.private_key_len())
-        })
-        .context(InvalidPrivateKeySnafu)?;
+        let der = decode_pkcs8_pem(pem)?;
         let (suite, raw) = split_pkcs8(&der).context(InvalidPrivateKeySnafu)?;
         Self::from_private_key_bytes_for(suite, raw)
+    }
+
+    /// The suite of a PKCS#8 PEM private key, without loading the key.
+    ///
+    /// Reads the document as [`Self::from_pkcs8_pem`] does and checks the same
+    /// exact layout, then stops at the algorithm identifier. No key is
+    /// constructed or expanded, so nothing derived from it reaches the stack,
+    /// and the decoded document stays in a zeroizing buffer. For a caller that
+    /// only needs to know which kind of key it holds, such as a renewal
+    /// choosing the suite of the key that replaces it.
+    ///
+    /// # Errors
+    /// As [`Self::from_pkcs8_pem`], for exactly the same inputs:
+    /// `from_pkcs8_pem_reads_exactly_what_pem_parse_read` checks both.
+    pub fn suite_of_pkcs8_pem(pem: &str) -> Result<Suite> {
+        let der = decode_pkcs8_pem(pem)?;
+        let (suite, _) = split_pkcs8(&der).context(InvalidPrivateKeySnafu)?;
+        Ok(suite)
     }
 
     /// Serialize the private key as PKCS#8 PEM, for persistence.
@@ -407,6 +420,18 @@ impl EncryptionKeyring {
     pub fn current_key_id(&self) -> &str {
         self.current.key_id()
     }
+}
+
+/// Decode a PKCS#8 PEM private key into a zeroizing buffer, refusing before
+/// decoding anything a document whose label or decoded length fits neither
+/// suite's encoding.
+fn decode_pkcs8_pem(pem: &str) -> Result<Zeroizing<Vec<u8>>> {
+    decode_pem(pem, PRIVATE_KEY_PEM_TAG, |len| {
+        Suite::ALL
+            .into_iter()
+            .any(|suite| len == pkcs8_prefix(suite).len() + suite.private_key_len())
+    })
+    .context(InvalidPrivateKeySnafu)
 }
 
 #[cfg(test)]
@@ -849,6 +874,11 @@ mod tests {
                     .ok()
                     .map(|loaded| loaded.key_id() == keypair.key_id());
                 assert_eq!(now, previously.then_some(true), "{suite:?}: {form}");
+                assert_eq!(
+                    EncryptionKeypair::suite_of_pkcs8_pem(document).ok(),
+                    previously.then_some(suite),
+                    "{suite:?}: {form}: suite_of_pkcs8_pem reads what from_pkcs8_pem reads"
+                );
                 if previously {
                     loads.push(form.as_str());
                 }

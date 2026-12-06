@@ -556,7 +556,8 @@ impl Identity {
     ///
     /// Read from the private key, which is the key this identity holds and
     /// opens payloads with, so a public key that does not match it cannot
-    /// choose the suite. An identity can reach a renewal without the check that
+    /// choose the suite. Only the key's algorithm identifier is read; the key
+    /// itself is never loaded or expanded here. An identity can reach a renewal without the check that
     /// binds the two: one adopted from disk because another process published a
     /// newer generation is not re-validated. Only when the private key is
     /// missing or unreadable does the public key decide, and only when neither
@@ -564,8 +565,7 @@ impl Identity {
     /// an identity that has no encryption key yet.
     #[must_use]
     pub fn encryption_suite(&self) -> cloud_connect_crypto::Suite {
-        cloud_connect_crypto::EncryptionKeypair::from_pkcs8_pem(&self.enc_private_key_pem)
-            .map(|key| key.suite())
+        cloud_connect_crypto::EncryptionKeypair::suite_of_pkcs8_pem(&self.enc_private_key_pem)
             .or_else(|_| {
                 cloud_connect_crypto::RecipientKey::from_spki_pem(&self.enc_public_key_pem)
                     .map(|key| key.suite())
@@ -4100,6 +4100,7 @@ mod tests {
             with_keys("not a key", &xwing.public_key_spki_pem()),
             Suite::XWing
         );
+        assert_eq!(with_keys(&xwing_private, "not a key"), Suite::XWing);
         assert_eq!(with_keys("", ""), Suite::X25519);
         assert_eq!(with_keys("not a key", "not a key"), Suite::X25519);
     }
