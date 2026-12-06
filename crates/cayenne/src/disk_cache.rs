@@ -317,20 +317,18 @@ pub async fn close_process_disk_cache(within: Duration) {
         .saturating_duration_since(tokio::time::Instant::now())
         .max(CLOSE_FLOOR);
     let dir = installed.dir.display().to_string();
-    let reporter = installed.reporter.lock().take();
-    // Closed first: a reporter on a runtime that is not polling it cannot
-    // keep the cache from closing, only the directory from being released.
-    let closing = async {
-        let closed = installed.cache.close().await;
-        if let Some(reporter) = reporter {
-            let _ = reporter.await;
-        }
-        closed
-    };
-    match tokio::time::timeout(within, closing).await {
+    let deadline = tokio::time::Instant::now() + within;
+    match tokio::time::timeout_at(deadline, installed.cache.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!("{}", close_failure_warning(&dir, &error.to_string())),
         Err(_) => tracing::warn!("{}", close_timeout_warning(&dir, within)),
+    }
+    // The reporter holds the cache until it sees the close: awaited after the
+    // close, in what is left of `within`, so a reporter on a runtime that is
+    // not polling it delays only the directory's release and warns nothing.
+    let reporter = installed.reporter.lock().take();
+    if let Some(reporter) = reporter {
+        let _ = tokio::time::timeout_at(deadline, reporter).await;
     }
 }
 
