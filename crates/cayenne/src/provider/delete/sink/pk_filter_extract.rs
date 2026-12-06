@@ -552,7 +552,7 @@ mod tests {
     fn test_in_list_row_keys_exact_cast_matches_native_key() {
         let target = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
         let converter = timestamp_us_converter();
-        let from_ns =
+        let nanosecond_key =
             try_extract_in_list_row_keys(&ns_in_list(&[1_000_000_000]), "at", &target, &converter)
                 .expect("an exact cast extracts the key");
         let native = col("at").in_list(
@@ -562,9 +562,9 @@ mod tests {
             )],
             false,
         );
-        let from_us = try_extract_in_list_row_keys(&native, "at", &target, &converter)
+        let native_key = try_extract_in_list_row_keys(&native, "at", &target, &converter)
             .expect("a literal of the key type extracts the key");
-        assert_eq!(from_ns, from_us);
+        assert_eq!(nanosecond_key, native_key);
     }
 
     #[test]
