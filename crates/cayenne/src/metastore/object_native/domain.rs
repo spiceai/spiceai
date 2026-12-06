@@ -535,6 +535,13 @@ impl Domain {
             }
             (Access::Writer | Access::Replica, _) => None,
         };
+        // A grouped log records its consumer, so an instance opening it
+        // before the group is declared again still opens it in the group.
+        if unit.is_some()
+            && let Some(units) = units
+        {
+            units.record_consumer(dataset, &prefix).await?;
+        }
         let mut config = config;
         let mut generation = None;
         let mut valid_until_boot_ns = None;
