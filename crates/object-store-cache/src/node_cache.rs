@@ -162,8 +162,16 @@ const SMALL_PART_BYTES: usize = 64 << 10;
 /// across streams: each streamed read holds at most this many chunks
 /// (128 MiB by default) fetched but not yet handed to its caller.
 const GETS_IN_FLIGHT: usize = 16;
-/// Entry writes queued behind the read path.
-const WRITE_QUEUE: usize = 64;
+/// Blocks one ranged GET of [`MAX_GET_BYTES`] holds.
+const BLOCKS_PER_GET: usize = (MAX_GET_BYTES / BLOCK_BYTES) as usize;
+/// Entry writes queued behind the read path: twice the blocks one read
+/// fetches at once ([`GETS_IN_FLIGHT`] GETs of [`BLOCKS_PER_GET`]), so a
+/// cold read's burst fits whole, with room for the next while the disk writes
+/// it; a shorter queue drops part of every cold scan's own fills. A queued
+/// block holds its bytes, a slice of its GET's buffer: 256 MiB of blocks at
+/// most, and up to 8 MiB a block while the rest of its GET is written or was
+/// dropped (2 GiB in the worst case).
+const WRITE_QUEUE: usize = 2 * GETS_IN_FLIGHT * BLOCKS_PER_GET;
 /// Entry writes running at once.
 const CONCURRENT_WRITES: usize = 4;
 /// How often the volume's free space is read again.

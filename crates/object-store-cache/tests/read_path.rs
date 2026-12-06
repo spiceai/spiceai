@@ -1151,6 +1151,53 @@ async fn read_fill_bytes_exclude_dropped_bytes() {
     );
 }
 
+/// One cold read fetches 16 GETs of 8 blocks at once; with the default
+/// tuning the write queue holds that whole burst even while no entry write
+/// finishes, so every block is admitted and none is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_read_burst_fits_the_write_queue() {
+    const BLOCKS: u64 = 16 * 8;
+    let store = Arc::new(TestStore::default());
+    let obj = data(29, BLOCKS * MIB);
+    put(&store, "d/a.vortex", &obj).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab = SlabStore::open(tmp.path(), 2 * BLOCKS * MIB)
+        .await
+        .expect("slab");
+    let gated = Arc::new(FaultStore::new(slab));
+    // Entry writes wait at the gate until the read returned: the disk is
+    // slower than the store for the whole burst.
+    gated.gate_puts.store(true, Ordering::SeqCst);
+    let cache = testing::with_block_store(
+        config(tmp.path()),
+        Tuning::default(),
+        Arc::clone(&gated) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let path = Path::from("d/a.vortex");
+    let read = cached
+        .get_range(&path, 0..BLOCKS * MIB)
+        .await
+        .expect("cold read");
+    assert_same(&read, &obj, "cold read");
+    let stats = cache.stats();
+    assert_eq!(stats.entries, 0, "no entry write finished yet: {stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    gated.open_gate();
+    cache.wait_idle().await;
+
+    let stats = cache.stats();
+    assert_eq!(stats.fetched_bytes_query, BLOCKS * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    assert_eq!(stats.entries, BLOCKS, "every block is admitted: {stats:?}");
+    assert_eq!(stats.read_fill_bytes, BLOCKS * MIB, "{stats:?}");
+}
+
 /// A read of resident blocks whose lookup in the block store stalls (a hung
 /// cache disk) reads them from the store once the shared-fetch deadline
 /// passes, returns the right bytes, and leaves no claim behind.
@@ -2774,7 +2821,9 @@ async fn read_miss_does_not_wait_for_the_write_queue() {
     .expect("cache");
     let store = Arc::new(TestStore::default());
     let p = Path::from("t/big.vortex");
-    let bytes = data(52, 128 * MIB);
+    // More blocks than the write queue (256) and the writes stuck at the
+    // gate (4) hold.
+    let bytes = data(52, 320 * MIB);
     put(&store, p.as_ref(), &bytes).await;
     let cached = cache.wrap(
         "s3://bucket/",

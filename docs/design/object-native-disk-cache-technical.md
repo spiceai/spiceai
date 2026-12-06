@@ -324,9 +324,15 @@ exactly as without the cache.
 ### Entry writes off the query path
 
 A fetched block is handed to waiters and queued for writing; the read returns
-without waiting for the write. Writes have one queue of 64, and four run at
-once. A full queue drops the fill and counts it, so a slow cache disk never
-slows a read; a later read of a dropped block fetches it again. Hashing,
+without waiting for the write. Writes have one queue of 256 blocks, and
+four run at once. The queue is twice what one read fetches at once (16 GETs
+of 8 blocks), so a cold scan's burst fits whole; with 64 a single cold scan
+dropped 18–54 % of its own fills. A queued block holds its bytes, a slice of
+its GET's buffer: 256 MiB of blocks at most (64 MiB with the old queue), and
+up to the whole 8 MiB buffer per block while the rest of its GET is written
+or was dropped, so 2 GiB in the worst case. A full queue drops the fill and
+counts it, so a slow cache disk never slows a read; a later read of a
+dropped block fetches it again. Hashing,
 encoding and CRC computation run on blocking threads with the file I/O. A block stays in the in-flight map, with its bytes,
 until its write finishes, so a read in between gets the bytes from memory
 without a second fetch.
@@ -882,7 +888,7 @@ blocks; hits include a block served from another read's in-flight fetch.
 Evicted bytes are block payload bytes for every reason, excluding slab
 headers, padding and dead space. Dropped bytes are bytes a read fetched or an
 upload wrote that the cache did not keep; the read or upload still succeeds.
-`queue_full` covers the 64-block disk-write queue and the 256 MiB
+`queue_full` covers the 256-block disk-write queue and the 256 MiB
 write-through backlog (the bytes of an upload not fed to the cache), and
 those blocks are fetched from the object store again on their next read;
 `no_room` covers admission with no reclaimable room, per block, for reads and
