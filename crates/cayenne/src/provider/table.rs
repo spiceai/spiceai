@@ -35415,7 +35415,8 @@ impl CayenneTableProvider {
     /// `compaction::bake_budget`) rather than skip: a caller that asks for a bake
     /// gets one, and two callers baking different tables at once — two tests
     /// running side by side in one process — run one after the other instead of
-    /// one of them seeing `Ok(false)`.
+    /// one of them seeing `Ok(false)`. It gives up, returning `Ok(false)`, if the
+    /// instance's maintenance closes while it waits ([`Self::quiesce`]).
     #[doc(hidden)]
     pub async fn bake_seq_prefix_protected_snapshots(&self) -> Result<bool> {
         self.bake_seq_prefix_protected_snapshots_accounted(BakeSlotWait::Wait, &mut false)
@@ -35547,7 +35548,9 @@ impl CayenneTableProvider {
         let _bake_permit = if slot == BakeSlotWait::Wait {
             // A wait for another table's bake ends when this instance's
             // maintenance closes, so a reload or removal does not wait for that
-            // bake; the bake runs on the instance that replaces this one.
+            // bake. The bake is left to the replacement instance's own triggers
+            // (its periodic tick, or a write with a pass due); a removal leaves
+            // no table to bake.
             let mut closed = self.maintenance_close.subscribe();
             tokio::select! {
                 biased;
@@ -35613,7 +35616,9 @@ impl CayenneTableProvider {
         // against writers — neither is the seq-prefix bake's domain.
         // Committed/failed outcomes belong to the wrapper (which owns the
         // duration); this body reports every decline, so the two together
-        // account for every attempt.
+        // account for every bake that reaches it. A bake the bake slot turns
+        // away (a skip, or maintenance closing while it waits) never reaches
+        // this body and records no outcome.
         let table_name = self.table_metadata.table_name.as_str();
         if self.should_capture_positions() || self.pk_deletion_strategy.is_position_based() {
             maintenance_metrics::track_compaction(
@@ -54476,6 +54481,13 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             bake_owed,
             bake_trigger,
         );
+        // Once this instance's maintenance has closed (a reload or removal, which
+        // also ends a bake's wait for the bake slot), the pass stops here:
+        // `quiesce` waits for it, and the deletion-vector count below reads the
+        // catalog with no admission check of its own.
+        if self.is_maintenance_closed() {
+            return Ok(baked);
+        }
         // The whole-table reclaim below reads how many key deletion vectors the
         // table holds; count them once a trigger.
         self.refresh_key_deletion_vector_count().await;
@@ -78756,21 +78768,28 @@ mod tests {
             provider.bake_slot_skips.load(Ordering::Relaxed),
         );
         // With the note retired, a trigger's bake on the stopped table skips a
-        // busy slot as on a table with no compactor. The slot is free here, so
-        // it then declines for its inputs: the bake folded the prefix, leaving
-        // fewer than the `keep_recent + 2` runs a bake needs.
+        // busy slot as on a table with no compactor: it returns at once, counts
+        // the skip, and records no outcome.
         let noted_after_bake = provider.bake_held_back_by_pending_delete.is_set();
+        let held = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the table's own bake slot is free");
         let choice = next_bake_slot_choice(&provider);
-        let without_note = provider
-            .bake_seq_prefix_protected_snapshots_on_trigger(&mut false)
-            .await
-            .ok();
+        let without_note = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.bake_seq_prefix_protected_snapshots_on_trigger(&mut false),
+        )
+        .await
+        .ok()
+        .map(std::result::Result::ok);
         let without_note = (
             noted_after_bake,
             bake_slot_choice_within_10s(choice).await,
             without_note,
+            provider.bake_slot_skips.load(Ordering::Relaxed),
             bake_outcomes(NAME),
         );
+        drop(held);
         drop(permit);
         let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
         assert_eq!(
@@ -78795,17 +78814,12 @@ mod tests {
                 (Vec::new(), snapshots, true, true, 0),
                 (Some(true), 0, true, true),
                 (vec![CompactionOutcome::Committed], false, true, 0),
-                (
-                    false,
-                    Some(false),
-                    Some(false),
-                    vec![CompactionOutcome::DeclinedNoCandidates]
-                ),
+                (false, Some(false), Some(Some(false)), 1, Vec::new()),
                 vec![(1, 20), (2, 300), (10, 111)]
             ),
             "a compactor that stops hands its table the bake a held-back note leaves \
-             owed, which waits for a busy bake slot while the note is set, and every \
-             live row stays"
+             owed, which waits for a busy bake slot while the note is set, a bake \
+             with no note skips it, and every live row stays"
         );
     }
 
@@ -78840,13 +78854,15 @@ mod tests {
 
     /// A bake waiting for a busy bake slot gives up when its instance's
     /// maintenance closes, so quiescing the table for a reload or removal does
-    /// not wait for another table's bake. The test parks the bake a stopped
-    /// compactor hands back on the table's own bake slot, which it holds, and
-    /// quiesces the table before it releases the slot.
+    /// not wait for another table's bake, and its pass stops before it reads the
+    /// catalog again. The test parks the bake a stopped compactor hands back on
+    /// the table's own bake slot, which it holds, and quiesces the table before
+    /// it releases the slot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn quiesce_ends_a_bakes_wait_for_a_busy_bake_slot() {
         const NAME: &str = "quiesce_ends_a_bake_slot_wait";
         const BAKE_TRIGGER: usize = 4;
+        const UNREAD_DELETION_VECTOR_COUNT: usize = 987_654;
         let ctx = SessionContext::new();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let permit = Arc::clone(&semaphore)
@@ -78864,6 +78880,11 @@ mod tests {
         let choice = next_bake_slot_choice(&provider);
         semaphore.close();
         let waited = bake_slot_choice_within_10s(choice).await;
+        // A count no pass would read from the catalog: a pass that went on past
+        // its bake would replace it with the table's own count.
+        provider
+            .context
+            .set_key_deletion_vector_files(UNREAD_DELETION_VECTOR_COUNT);
         let quiesced = tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
             .await
             .is_ok();
@@ -78871,6 +78892,7 @@ mod tests {
             bake_outcomes(NAME),
             provider.protected_snapshots.load_full().len(),
             provider.is_maintenance_closed(),
+            provider.context.key_deletion_vector_files(),
         );
         drop(held);
         let settled_after_release = write_driven_maintenance_settles(&provider).await;
@@ -78899,12 +78921,12 @@ mod tests {
                 ),
                 (Some(0), true),
                 (Some(true), true),
-                (Vec::new(), snapshots, true),
+                (Vec::new(), snapshots, true, UNREAD_DELETION_VECTOR_COUNT),
                 (true, (Vec::new(), snapshots)),
                 vec![(1, 20), (2, 300), (10, 111)]
             ),
-            "quiescing ends a bake's wait for a busy bake slot, the bake does not run \
-             once the slot frees, and every live row stays"
+            "quiescing ends a bake's wait for a busy bake slot and the rest of its \
+             pass, the bake does not run once the slot frees, and every live row stays"
         );
     }
 
