@@ -119,7 +119,7 @@ use bytes::{Bytes, BytesMut};
 use futures::future::{self, BoxFuture, Either, FutureExt};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
-use object_store::{Attributes, GetOptions, ObjectMeta, ObjectStore, PutPayload, PutResult};
+use object_store::{GetOptions, ObjectMeta, ObjectStore, PutPayload, PutResult};
 use parking_lot::{Mutex, RwLock};
 use snafu::{ResultExt, ensure};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -134,8 +134,7 @@ use crate::block_store::{
 };
 use crate::error::{InvalidConfigSnafu, IoSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
-use crate::lru::Lru;
-use crate::store::{Cacheable, CachedObjectStore, MAX_SIZES, Sizes};
+use crate::store::{Cacheable, CachedObjectStore, Sizes};
 use crate::util::{not_found_ok, sync_dir, to_usize};
 use crate::volume::{Reserve, Space, Statvfs, VolumeSpace, Watermarks, watermarks};
 
@@ -573,26 +572,12 @@ impl Gates {
     }
 }
 
-/// An object uploaded through the wrapper and admitted by a fenced upload:
-/// what the store's `PutResult` reported, and the store's own answer to a
-/// HEAD of it, once one matched.
-#[derive(Debug, Clone)]
-pub(crate) struct Uploaded {
-    size: u64,
-    e_tag: Option<String>,
-    version: Option<String>,
-    head: Option<(ObjectMeta, Attributes)>,
-}
-
-/// What the cache keeps per namespace: the object sizes known, the objects
-/// admitted by uploads, and whether the cache is off for it.
+/// What the cache keeps per namespace: the object sizes known, and whether
+/// the cache is off for it.
 #[derive(Debug)]
 pub(crate) struct Namespace {
     pub(crate) name: Arc<str>,
     pub(crate) sizes: Mutex<Sizes>,
-    /// Objects admitted by fenced uploads, at most [`MAX_SIZES`], the least
-    /// recently used dropped first; removed by every eviction of the path.
-    uploads: Mutex<Lru<Arc<str>, Uploaded>>,
     /// The message of the error that turned the namespace off, set when an
     /// eviction could not be made durable: the namespace's reads go to the
     /// store and nothing of it is written, until the cache is opened again.
@@ -604,39 +589,12 @@ impl Namespace {
         Self {
             name,
             sizes: Mutex::new(Sizes::default()),
-            uploads: Mutex::new(Lru::new(MAX_SIZES)),
             disabled: OnceLock::new(),
         }
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled.get().is_some()
-    }
-
-    /// Whether a fenced upload admitted `path`, and the store's answer to a
-    /// HEAD of it when a HEAD since matched what the upload reported.
-    pub(crate) fn upload_head(&self, path: &Path) -> (bool, Option<(ObjectMeta, Attributes)>) {
-        match self.uploads.lock().get(path.as_ref()) {
-            Some(up) => (true, up.head.clone()),
-            None => (false, None),
-        }
-    }
-
-    /// Keeps the store's answer to a HEAD of `path` when an upload admitted
-    /// the path and the answer reports the size, e-tag and version the upload
-    /// did. The caller checks that no change of the path through the wrapper
-    /// started since before the HEAD was sent.
-    pub(crate) fn learn_head(&self, path: &Path, meta: &ObjectMeta, attrs: &Attributes) {
-        let mut uploads = self.uploads.lock();
-        let Some(up) = uploads.peek_mut(path.as_ref()) else {
-            return;
-        };
-        let matches = up.size == meta.size
-            && up.e_tag == meta.e_tag
-            && (up.version.is_none() || up.version == meta.version);
-        if matches {
-            up.head = Some((meta.clone(), attrs.clone()));
-        }
     }
 }
 
@@ -734,7 +692,7 @@ impl Hold {
 
     /// Releases this hold's only hold of `location`, taken for an upload
     /// that succeeded, as the upload admission's ticket; records the object's
-    /// size and what `put` reported; and claims `keys`, the upload's first
+    /// size; and claims `keys`, the upload's first
     /// blocks: all in one step under the gates lock, so no read or change of
     /// the path comes between. `None`, leaving the hold to be released as
     /// usual, when another change of the path is held, started or ended since
@@ -744,7 +702,6 @@ impl Hold {
         &self,
         location: &Path,
         size: u64,
-        put: &PutResult,
         keys: &[BlockKey],
     ) -> Option<(Arc<Ticket>, Led)> {
         let mut gates = self.core.gates.lock();
@@ -770,15 +727,6 @@ impl Hold {
         let generation = gate.generation;
         let changes = gate.changes;
         self.ns.sizes.lock().insert_size(location, size);
-        self.ns.uploads.lock().insert(
-            Arc::clone(&path),
-            Uploaded {
-                size,
-                e_tag: put.e_tag.clone(),
-                version: put.version.clone(),
-                head: None,
-            },
-        );
         let ticket = Arc::new(Ticket {
             core: Arc::clone(&self.core),
             ns: Arc::clone(&self.ns),
@@ -1732,7 +1680,7 @@ impl NodeCache {
     }
 
     /// Evicts `path` of `ns` durably: the store holds another version of the
-    /// object, or none. Its size, upload and blocks are forgotten. A failed
+    /// object, or none. Its size and blocks are forgotten. A failed
     /// eviction is counted, recorded and turns the cache off for the
     /// namespace.
     pub(crate) async fn forget(&self, ns: &Arc<Namespace>, path: &Path) {
@@ -1795,7 +1743,7 @@ impl NodeCache {
             0
         };
         let keys: Vec<BlockKey> = (0..ahead).map(|i| object.block(i)).collect();
-        let Some((ticket, lead)) = hold.convert_for_upload(location, size, put, &keys) else {
+        let Some((ticket, lead)) = hold.convert_for_upload(location, size, &keys) else {
             if source.is_some() {
                 core.count_dropped(DroppedReason::Changed, size);
             }
@@ -2516,16 +2464,14 @@ impl Core {
     }
 
     /// Removes every resident block of `paths` of `ns`, durably, and forgets
-    /// their sizes and uploads. Returns the block bytes
+    /// their sizes. Returns the block bytes
     /// removed. A removal that is not durable turns the cache off for the
     /// namespace: its blocks could be listed again after a restart.
     async fn remove_paths(&self, ns: &Namespace, paths: &[Arc<str>]) -> Result<u64> {
         {
             let mut sizes = ns.sizes.lock();
-            let mut uploads = ns.uploads.lock();
             for path in paths {
                 sizes.remove_str(path);
-                uploads.remove(&**path);
             }
         }
         let objects = self.store.object_keys(&ns.name, paths);

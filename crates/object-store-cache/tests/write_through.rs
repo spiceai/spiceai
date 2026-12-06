@@ -17,10 +17,9 @@ limitations under the License.
 //! Write-through caching: a successful upload through the wrapper is served
 //! without the store's GETs; nothing is admitted when the upload or one of
 //! its parts failed, was dropped or aborted, or another change of the path
-//! overlapped it; a change of the path afterwards leaves nothing stale; a
-//! HEAD is answered locally only for an object a fenced upload admitted and
-//! the store has confirmed, and never with a precondition or range; and a
-//! read the store answers with `NotFound` forgets the object.
+//! overlapped it; a change of the path afterwards leaves nothing stale;
+//! every HEAD is the store's; and a read the store answers with `NotFound`
+//! forgets the object.
 
 use std::fmt;
 use std::ops::Range;
@@ -32,7 +31,7 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::{FutureExt, TryStreamExt};
+use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -352,11 +351,10 @@ async fn multipart_is_served_without_a_get() {
     assert_eq!(cache.stats().written_through_bytes, all.len() as u64);
 }
 
-/// A HEAD after an upload asks the store once; once the store's answer
-/// matched what the upload reported, later HEADs are answered with exactly
-/// that answer, modification time included, without the store.
+/// Every HEAD of an uploaded object is answered by the store, with the
+/// store's own answer: the cache keeps no HEAD answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
+async fn head_after_an_upload_asks_the_store_each_time() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     let cache = open(tmp.path()).await;
@@ -378,16 +376,10 @@ async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
     for (p, size) in [(&single, 6), (&multi, 10)] {
         let truth = store.inner.inner.head(p).await.expect("store head");
         let before = heads(&store);
-        let first = cached.head(p).await.expect("head");
-        assert_eq!(
-            heads(&store),
-            before + 1,
-            "{p}: the first HEAD asks the store"
-        );
-        let second = cached.head(p).await.expect("head");
-        assert_eq!(heads(&store), before + 1, "{p}: the second HEAD is local");
-        for got in [&first, &second] {
-            assert_eq!(got, &truth, "{p}");
+        for i in 1..=3 {
+            let got = cached.head(p).await.expect("head");
+            assert_eq!(heads(&store), before + i, "{p}: HEAD {i} asks the store");
+            assert_eq!(got, truth, "{p}");
             assert_eq!(got.size, size, "{p}");
         }
     }
@@ -398,35 +390,7 @@ async fn head_after_an_upload_is_confirmed_by_the_store_then_local() {
     );
 }
 
-/// Metadata the wrapper learned without a fenced upload (a listing, a noted
-/// size, a read) never answers a HEAD.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn head_is_never_answered_from_unfenced_metadata() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(UploadStore::default());
-    let cache = open(tmp.path()).await;
-    let cached = wrap(&cache, &store);
-    let p = Path::from("t/listed.vortex");
-    let bytes = data(5, MIB + 3);
-    store
-        .inner
-        .inner
-        .put(&p, PutPayload::from_bytes(bytes.clone()))
-        .await
-        .expect("put");
-    let listed: Vec<ObjectMeta> = cached.list(None).try_collect().await.expect("list");
-    assert_eq!(listed.len(), 1);
-    cache.note_size(NS, &p, bytes.len() as u64);
-    assert_same(&get_all(&cached, &p).await, &bytes, "read through");
-    let before = heads(&store);
-    for i in 1..=3 {
-        cached.head(&p).await.expect("head");
-        assert_eq!(heads(&store), before + i, "HEAD {i} asks the store");
-    }
-}
-
-/// A HEAD with a precondition, a range or an extension asks the store, even
-/// for an object whose plain HEAD is answered locally.
+/// A HEAD with a precondition, a range or an extension asks the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn head_with_a_precondition_or_range_asks_the_store() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -667,7 +631,7 @@ async fn change_after_an_upload_serves_nothing_stale() {
             .put(p, PutPayload::from_bytes(bytes.clone()))
             .await
             .expect("put");
-        // Learn the HEAD, so a stale one would be answered locally.
+        // HEADs after the upload, as a reader would send them.
         cached.head(p).await.expect("head");
         cached.head(p).await.expect("head");
     }
@@ -725,7 +689,7 @@ async fn not_found_from_the_store_forgets_the_object() {
         .expect("put");
     cached.get_range(&read, 0..10).await.expect("fill block 0");
     cache.wait_idle().await;
-    // Uploaded: every block resident, its HEAD local.
+    // Uploaded: every block resident.
     let up = Path::from("t/uploaded.vortex");
     cached
         .put(&up, PutPayload::from_bytes(data(19, 2 * MIB)))

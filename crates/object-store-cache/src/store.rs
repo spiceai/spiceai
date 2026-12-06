@@ -18,7 +18,7 @@ limitations under the License.
 //!
 //! Reads of paths the `cacheable` predicate accepts go through the node
 //! cache. Everything else is passed to the wrapped store unchanged: lists;
-//! HEAD requests (but see write-through below); reads with any precondition (`If-Match`, `If-None-Match`,
+//! HEAD requests; reads with any precondition (`If-Match`, `If-None-Match`,
 //! modified-since, version); reads of rejected paths; empty or invalid
 //! ranges and `get_ranges` ranges that end past the object, so the wrapped
 //! store produces its own result or error; and every read of a namespace the
@@ -45,13 +45,9 @@ limitations under the License.
 //! Neither an upload nor a read waits on the cache's disk: a multipart
 //! upload's parts are staged in the background, a put's blocks are copied
 //! from its payload, and a lookup of resident blocks the disk does not
-//! answer in time reads the store instead. A HEAD of such an object with
-//! no precondition, range or extension is answered without the store once the
-//! store's own answer to an earlier HEAD matched the upload's size, e-tag and
-//! version; nothing about it is persisted, so after a restart HEADs go to the
-//! store. A read the store answers with `NotFound`, or with another size or
-//! version than the one the read is pinned to, evicts the path: its size,
-//! upload and blocks are forgotten.
+//! answer in time reads the store instead. A read the store answers with
+//! `NotFound`, or with another size or version than the one the read is
+//! pinned to, evicts the path: its size and blocks are forgotten.
 //!
 //! Blocks are keyed by object size, so the wrapper needs each object's size
 //! before it can look a block up. Sizes come from [`NodeCache::note_size`],
@@ -407,52 +403,22 @@ impl CachedObjectStore {
         Ok(meta)
     }
 
-    /// A HEAD request: answered from the upload that admitted the object
-    /// when the store already confirmed what it reported, otherwise passed
-    /// to the store, whose answer is kept for the upload when it matches.
-    /// A HEAD passed to the store is counted as a bypass when `count`.
+    /// A HEAD request, passed to the store; counted as a bypass when `count`.
     async fn head_opts(
         &self,
         location: &Path,
         options: GetOptions,
         count: bool,
     ) -> Result<GetResult> {
-        let plain = is_plain(&options) && self.serves(location);
-        let (admitted, head) = if plain {
-            self.ns.upload_head(location)
-        } else {
-            (false, None)
-        };
-        if let Some((meta, attributes)) = head {
-            return Ok(GetResult {
-                payload: GetResultPayload::Stream(stream::empty().boxed()),
-                range: 0..meta.size,
-                meta,
-                attributes,
-            });
-        }
         if count {
             self.cache.count_bypass();
         }
-        if !plain {
-            return self.inner.get_opts(location, options).await;
-        }
-        // Taken before the HEAD is sent: the answer is kept for the upload
-        // only if no change of the path through the wrapper started since.
-        let stamp = admitted.then(|| self.cache.stamp(&self.ns, location));
-        let result = self.inner.get_opts(location, options).await?;
-        if let Some(stamp) = stamp
-            && !self.cache.is_changed(&stamp)
-        {
-            self.ns
-                .learn_head(location, &result.meta, &result.attributes);
-        }
-        Ok(result)
+        self.inner.get_opts(location, options).await
     }
 
     /// Forgets everything known of an object the store reported missing,
     /// or of another size or version than the cache holds: it was deleted or
-    /// rewritten around the wrapper. Its size, upload and blocks are evicted.
+    /// rewritten around the wrapper. Its size and blocks are evicted.
     async fn forget_object(&self, location: &Path) {
         self.cache.forget(&self.ns, location).await;
     }
@@ -652,15 +618,6 @@ fn remember(ns: &Namespace, cacheable: &Cacheable, meta: &ObjectMeta) {
     if cacheable(&meta.location) {
         ns.sizes.lock().insert_meta(meta.clone());
     }
-}
-
-/// A HEAD the upload that admitted an object may answer: no precondition,
-/// no range and no extension.
-fn is_plain(options: &GetOptions) -> bool {
-    options.head
-        && !is_conditional(options)
-        && options.range.is_none()
-        && options.extensions.is_empty()
 }
 
 fn is_not_found<T>(result: &Result<T>) -> bool {

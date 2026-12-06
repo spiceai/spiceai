@@ -65,15 +65,6 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.map.get(key).map(|(value, _)| value)
     }
 
-    /// The value of `key`, to change, without marking it used.
-    pub(crate) fn peek_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.get_mut(key).map(|(value, _)| value)
-    }
-
     /// Inserts or replaces the value of `key`, marked as used now, then
     /// forgets the least recently used entries past the bound.
     pub(crate) fn insert(&mut self, key: K, value: V) {
