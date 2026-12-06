@@ -106,6 +106,8 @@ steps:
   # no series, no directory.
   - &off-log
     assert-log:
+      # Logged at DEBUG, so the check runs with debug logging on.
+      contains: ['DEBUG runtime_parameters: Attempting to autoload secret for Cayenne metastore']
       lacks: ['(?i)disk cache|cayenne_(vnext_)?disk_cache|::disk_cache']
     only: &off [default-off, disabled-with-settings, disabled-invalid-settings]
   - &off-metric
