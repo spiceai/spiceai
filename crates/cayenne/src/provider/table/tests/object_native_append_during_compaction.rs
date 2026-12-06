@@ -18,9 +18,8 @@ limitations under the License.
 //! key, while the snapshot it started against is current. On a
 //! `deletion_mode: key` table the subset and the full rewrite replace the
 //! current snapshot without holding writers off, so one can commit while such
-//! an append is still writing. The append then failed its own commit with an
-//! internal error (#16957). Compaction must not wait for appends, nor appends for
-//! compaction: in these tests a write starts while each rewrite encodes and is
+//! an append is still writing (regression tests for #16957). Compaction must not
+//! wait for appends, nor appends for compaction: in these tests a write starts while each rewrite encodes and is
 //! still in flight when the rewrite commits; the rewrite commits, then the write
 //! commits into the snapshot the rewrite published, and every row is there, now
 //! and after the table is reopened from the store.
@@ -410,5 +409,51 @@ async fn a_change_stream_append_publishes_into_the_snapshot_a_rewrite_published_
         count_and_sum(&placed.reopen().await).await,
         every_row(),
         "every row after a reopen"
+    );
+}
+
+/// An append at its final keys may move to the snapshot a rewrite published
+/// while it wrote, which keeps the rows it extends, and to no other: after an
+/// overwrite, an append that publishes a new snapshot or a reload from the
+/// catalog, the snapshot it wrote against no longer holds the rows it was
+/// appended to, so its commit must conflict. The write lock keeps those
+/// replacements from landing between a write and its commit on today's paths;
+/// this pins the check that refuses the move if one ever does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
+    let placed = Placed::seeded("follows_only_a_rewrite").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let begin = |key: &str, snapshot_id: &str| {
+        assert!(
+            provider.begin_final_key_write(key, snapshot_id),
+            "precondition: the table writes at final keys"
+        );
+    };
+    begin("_staging/after_rewrite", &source);
+
+    provider.update_current_snapshot_id_after_rewrite("rewritten");
+    assert!(
+        provider.final_key_write_may_follow("_staging/after_rewrite", "rewritten"),
+        "an append follows a rewrite to its new snapshot"
+    );
+    begin("_staging/after_replacement", "rewritten");
+    begin("_staging/stale", &source);
+    assert!(
+        !provider.final_key_write_may_follow("_staging/stale", "rewritten"),
+        "an append that began against a snapshot no longer current never moves"
+    );
+    provider.update_current_snapshot_id("replaced");
+    assert!(
+        !provider.final_key_write_may_follow("_staging/after_rewrite", "replaced"),
+        "an append does not follow a replacement after a rewrite"
+    );
+    assert!(
+        !provider.final_key_write_may_follow("_staging/after_replacement", "replaced"),
+        "an append does not follow a replacement"
+    );
+    assert!(
+        !provider.final_key_write_may_follow("_staging/unknown", "replaced"),
+        "a write not at final keys never moves"
     );
 }

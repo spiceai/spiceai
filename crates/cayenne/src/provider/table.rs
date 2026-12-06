@@ -3866,6 +3866,14 @@ pub struct CayenneTableProvider {
     /// Unlike [`Self::new_files_since_last_compaction`] this tracks ONLY
     /// current-dir changes.
     current_dir_generation: Arc<AtomicU64>,
+    /// Counts replacements of the current snapshot by anything other than a
+    /// compaction rewrite, which keeps the snapshot's rows (an overwrite, an
+    /// append that publishes a new snapshot, a reload from the catalog). An
+    /// append at its final keys may commit into a snapshot a rewrite published
+    /// while it wrote, but not into one that replaced the rows it was appended
+    /// to ([`Self::final_key_write_may_follow`]). Bumped after the id changes,
+    /// under the id's write lock.
+    snapshot_lineage: Arc<AtomicU64>,
     /// Side-channel carrying `(snapshot_id, ObjectMeta of moved files)` from a
     /// current-snapshot staged move, so the next
     /// `publish_current_snapshot_files_changed_under_held_fence` can DELTA-APPLY
@@ -7642,9 +7650,44 @@ impl CayenneTableProvider {
         if !self.writes_at_final_keys() {
             return false;
         }
-        self.uncommitted_files
-            .begin_final_key_write(staging_snapshot_id, target_snapshot_id);
+        let lineage = {
+            let current = self.current_snapshot_id.read();
+            (current.as_str() == target_snapshot_id)
+                .then(|| self.snapshot_lineage.load(Ordering::Acquire))
+        };
+        self.uncommitted_files.begin_final_key_write(
+            staging_snapshot_id,
+            target_snapshot_id,
+            lineage,
+        );
         true
+    }
+
+    /// Whether the append `staging_snapshot_id`, writing at its final keys, may
+    /// commit into `target_snapshot_id`, the current snapshot, rather than the
+    /// snapshot whose directory it wrote into. Only in a layout where every
+    /// snapshot shares the table's one directory ([`Self::is_flat`]), and only
+    /// when every replacement of the current snapshot since the write began was
+    /// a compaction rewrite, which keeps the rows the write appends to. After an
+    /// overwrite or a reload the write conflicts, and is retried.
+    pub(crate) fn final_key_write_may_follow(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> bool {
+        let Some(directory) = self
+            .uncommitted_files
+            .final_key_directory(staging_snapshot_id)
+        else {
+            return false;
+        };
+        let path = &self.table_metadata.path;
+        Self::is_flat(path, &directory)
+            && Self::is_flat(path, target_snapshot_id)
+            && self
+                .uncommitted_files
+                .final_key_lineage(staging_snapshot_id)
+                == Some(self.snapshot_lineage.load(Ordering::Acquire))
     }
 
     /// Whether the staged append `staging_snapshot_id` writes at final keys and
@@ -11733,8 +11776,9 @@ impl CayenneTableProvider {
     /// location that is no obstacle, because every snapshot's files share the
     /// table's one directory and a file's key does not name its snapshot
     /// ([`Self::data_file_key`]): the files already sit where the new snapshot
-    /// names them, and the rewrite neither named nor retired them. Only a layout
-    /// with a directory per snapshot requires the two to match.
+    /// names them, and the rewrite neither named nor retired them. Any other
+    /// replacement, and a layout with a directory per snapshot, requires the
+    /// two to match ([`Self::final_key_write_may_follow`]).
     ///
     /// When the commit fails, its outcome may still be that it landed, so the
     /// files are neither deleted nor held any longer: from then on the table's
@@ -11751,10 +11795,9 @@ impl CayenneTableProvider {
         directory: &str,
         target_snapshot_id: &str,
     ) -> Result<()> {
-        let path = &self.table_metadata.path;
         ensure!(
             directory == target_snapshot_id
-                || (Self::is_flat(path, directory) && Self::is_flat(path, target_snapshot_id)),
+                || self.final_key_write_may_follow(write_key, target_snapshot_id),
             InternalSnafu {
                 table: self.table_metadata.table_name.clone(),
                 message: format!(
@@ -13399,6 +13442,7 @@ impl CayenneTableProvider {
                 LastSmallFileCompactPath::None as u8,
             )),
             current_dir_generation: Arc::new(AtomicU64::new(0)),
+            snapshot_lineage: Arc::new(AtomicU64::new(0)),
             last_moved_snapshot_files: Arc::new(ParkingMutex::new(None)),
             compaction_lock: Arc::new(tokio::sync::RwLock::new(())),
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -15972,6 +16016,7 @@ impl CayenneTableProvider {
             new_files_since_last_compaction: Arc::clone(&self.new_files_since_last_compaction),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
+            snapshot_lineage: Arc::clone(&self.snapshot_lineage),
             // Shared so a writer clone's move records the published files where the
             // (same-table) publish on any clone can delta-apply them.
             last_moved_snapshot_files: Arc::clone(&self.last_moved_snapshot_files),
@@ -25409,7 +25454,7 @@ impl CayenneTableProvider {
             }
 
             self.listing_table.store(new_listing_table);
-            self.update_current_snapshot_id(&new_snapshot_id);
+            self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             // As for a subset merge of protected snapshots: the tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
@@ -30599,7 +30644,7 @@ impl CayenneTableProvider {
             self.run_test_post_catalog_commit_hook().await;
 
             self.listing_table.store(new_listing_table);
-            self.update_current_snapshot_id(&new_snapshot_id);
+            self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             // As for the bake: a tombstone recorded meanwhile only shrinks the
             // difference, which overstates the yield.
             let held_before_clear = self.pk_deletion_snapshot().delete_len();
@@ -37256,6 +37301,17 @@ impl CayenneTableProvider {
     /// in sync with the catalog.
     ///
     pub(crate) fn update_current_snapshot_id(&self, new_snapshot_id: &str) {
+        self.replace_current_snapshot_id(new_snapshot_id, true);
+    }
+
+    /// [`Self::update_current_snapshot_id`] for a compaction rewrite, which
+    /// keeps the current snapshot's rows: it leaves [`Self::snapshot_lineage`]
+    /// as it is, so an append writing meanwhile commits into the new snapshot.
+    fn update_current_snapshot_id_after_rewrite(&self, new_snapshot_id: &str) {
+        self.replace_current_snapshot_id(new_snapshot_id, false);
+    }
+
+    fn replace_current_snapshot_id(&self, new_snapshot_id: &str, new_lineage: bool) {
         self.spawn_lookup_index_reconcile();
         // [sound output_ordering] Any snapshot-id change invalidates the
         // sorted-snapshot attestation. The sorted compaction rewrite re-sets it
@@ -37266,6 +37322,9 @@ impl CayenneTableProvider {
             let mut guard = self.current_snapshot_id.write();
             if guard.as_str() != new_snapshot_id {
                 *guard = new_snapshot_id.to_string();
+            }
+            if new_lineage {
+                self.snapshot_lineage.fetch_add(1, Ordering::Release);
             }
         }
 
