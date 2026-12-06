@@ -1484,7 +1484,7 @@ impl NodeCache {
             closed: CancellationToken::new(),
             _dir_lock: lock,
         });
-        runtime.spawn(run_writer(Arc::clone(&core), writes_rx, uploads_rx));
+        runtime.spawn(run_writer(Arc::downgrade(&core), writes_rx, uploads_rx));
         let budget_task = runtime.spawn(run_budget(Arc::downgrade(&core)));
         Ok(Arc::new(Self {
             core,
@@ -2982,13 +2982,18 @@ async fn next_job(
 
 /// Runs queued entry writes, `concurrent_writes` at a time, until the cache
 /// is dropped. A write slot is taken first, then the next job; the two lanes
-/// take turns being asked first, so neither starves the other.
+/// take turns being asked first, so neither starves the other. Holds the core
+/// only while a write runs: waiting for jobs, it must not keep the directory
+/// lock past the cache's last reference.
 async fn run_writer(
-    core: Arc<Core>,
+    core: Weak<Core>,
     mut writes: mpsc::Receiver<WriteJob>,
     mut uploads: mpsc::Receiver<WriteJob>,
 ) {
-    let permits = Arc::new(Semaphore::new(core.tuning.concurrent_writes));
+    let Some(concurrent_writes) = core.upgrade().map(|c| c.tuning.concurrent_writes) else {
+        return;
+    };
+    let permits = Arc::new(Semaphore::new(concurrent_writes));
     let mut uploads_first = false;
     loop {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
@@ -2998,7 +3003,9 @@ async fn run_writer(
             break;
         };
         uploads_first = !uploads_first;
-        let core = Arc::clone(&core);
+        let Some(core) = core.upgrade() else {
+            break;
+        };
         tokio::spawn(async move {
             core.write(job).await;
             drop(permit);

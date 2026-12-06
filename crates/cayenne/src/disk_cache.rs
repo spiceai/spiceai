@@ -60,6 +60,9 @@ struct Installed {
     /// Cancelled once, by [`close_process_disk_cache`] under the write lock of
     /// [`PROCESS_DISK_CACHE`].
     closed: CancellationToken,
+    /// The error reporter, which holds the cache: the close waits for it, so
+    /// the directory lock goes with the runtime's last reference.
+    reporter: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// The process's disk cache. A runtime's shutdown closes it and takes it out,
@@ -222,6 +225,7 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
         dir,
         location,
         closed: CancellationToken::new(),
+        reporter: Mutex::new(None),
     });
     {
         let mut current = PROCESS_DISK_CACHE.write();
@@ -244,7 +248,8 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
         *current = Some(Arc::clone(&installed));
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn(report_errors(installed));
+        let reporter = runtime.spawn(report_errors(Arc::clone(&installed)));
+        *installed.reporter.lock() = Some(reporter);
     }
     true
 }
@@ -312,7 +317,14 @@ pub async fn close_process_disk_cache(within: Duration) {
         .saturating_duration_since(tokio::time::Instant::now())
         .max(CLOSE_FLOOR);
     let dir = installed.dir.display().to_string();
-    match tokio::time::timeout(within, installed.cache.close()).await {
+    let reporter = installed.reporter.lock().take();
+    let closing = async {
+        if let Some(reporter) = reporter {
+            let _ = reporter.await;
+        }
+        installed.cache.close().await
+    };
+    match tokio::time::timeout(within, closing).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!("{}", close_failure_warning(&dir, &error.to_string())),
         Err(_) => tracing::warn!("{}", close_timeout_warning(&dir, within)),
@@ -687,6 +699,7 @@ mod tests {
             dir: dir.path().to_path_buf(),
             location: "s3://bucket/state/".to_string(),
             closed: CancellationToken::new(),
+            reporter: Mutex::new(None),
         });
         let reporter = tokio::spawn(report_errors(Arc::clone(&installed)));
         tokio::task::yield_now().await;
