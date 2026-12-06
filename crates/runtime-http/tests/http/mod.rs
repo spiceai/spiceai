@@ -20,6 +20,7 @@ mod view_hot_reload;
 mod basic_auth;
 mod deferred;
 mod path_escape;
+mod rate_control_reload;
 mod server_timing;
 mod trace_id;
 
