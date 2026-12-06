@@ -668,8 +668,9 @@ The budget is continuous (`watermarks` in
 
 - `reserve = max(4 GiB, min(15 % of the volume, 64 GiB))`; when a container
   runtime's own mark is present (`KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
-  `/run/.containerenv`), `max(4 GiB, 15 % of the volume)`. A cgroup memory
-  limit alone keeps the 64 GiB maximum.
+  `/run/.containerenv`) or a cgroup memory limit is set on a container image
+  root (`overlay`, `aufs`, `fuse-overlayfs`), `max(4 GiB, 15 % of the volume)`.
+  A memory limit on any other root keeps the 64 GiB maximum.
 - `high = min(budget, cache bytes on disk + volume free bytes − reserve)`
 - `low = 90 % × high`; while the volume's free space is below the reserve,
   `low` is the smaller of that and `cache bytes on disk + volume free bytes −
