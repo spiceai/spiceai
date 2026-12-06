@@ -149,7 +149,7 @@ impl SqliteDatasetCheckpointer {
         conn.conn
             .call(move |conn| {
                 let query =
-                    format!("SELECT 1 FROM {CHECKPOINT_TABLE_NAME} WHERE dataset_name = ? LIMIT 1");
+                    format!("SELECT 1 FROM {CHECKPOINT_TABLE_NAME} WHERE dataset_name = ? AND updated_at IS NOT NULL LIMIT 1");
                 let mut stmt = conn.prepare(&query)?;
                 let mut rows = stmt.query([dataset_name])?;
                 Ok::<bool, rusqlite::Error>(rows.next()?.is_some())
@@ -170,19 +170,22 @@ impl SqliteDatasetCheckpointer {
         let query = format!(
             "SELECT updated_at FROM {CHECKPOINT_TABLE_NAME} WHERE dataset_name = ? LIMIT 1"
         );
+        // A row with no `updated_at` holds a schema `record_schema` recorded, not a refresh.
         let checkpoint_time: Option<DateTime<Utc>> = conn
             .conn
             .call(move |conn| {
                 let mut stmt = conn.prepare(&query)?;
                 let mut rows = stmt.query([&dataset_name])?;
-                Ok::<Option<std::result::Result<DateTime<Utc>, rusqlite::Error>>, rusqlite::Error>(
-                    rows.next()?.map(|row| row.get(0)),
-                )
+                Ok::<
+                    Option<std::result::Result<Option<DateTime<Utc>>, rusqlite::Error>>,
+                    rusqlite::Error,
+                >(rows.next()?.map(|row| row.get(0)))
             })
             .await
             .map_err(store_error)?
             .transpose()
-            .map_err(store_error)?;
+            .map_err(store_error)?
+            .flatten();
 
         let checkpoint_time = checkpoint_time.map(Into::into);
         Ok(checkpoint_time)
@@ -237,6 +240,33 @@ impl SqliteDatasetCheckpointer {
                     "UPDATE {CHECKPOINT_TABLE_NAME} SET schema_json = ?2 WHERE dataset_name = ?1"
                 );
                 conn.execute(&update, rusqlite::params![&dataset_name, &schema_json])?;
+
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await
+            .map_err(store_error)
+    }
+
+    async fn record_schema_inner(&self, schema: &SchemaRef) -> Result<(), CheckpointError> {
+        let pool = &self.pool;
+        let dataset_name = self.dataset_name.clone();
+        let schema_json = serialize_schema(schema).map_err(store_error)?;
+
+        let conn_sync = pool.connect_sync();
+        let Some(conn) = conn_sync.as_any().downcast_ref::<SqliteConnection>() else {
+            return Err(downcast_failed());
+        };
+
+        conn.conn
+            .call(move |conn| {
+                // A new row has no `updated_at`: it records the schema, not a refresh. An
+                // existing row keeps its refresh time and refresh SQL.
+                let upsert = format!(
+                    "INSERT INTO {CHECKPOINT_TABLE_NAME} (dataset_name, schema_json, refresh_sql, updated_at)
+                     VALUES (?1, ?2, NULL, NULL)
+                     ON CONFLICT (dataset_name) DO UPDATE SET schema_json = ?2"
+                );
+                conn.execute(&upsert, rusqlite::params![&dataset_name, &schema_json])?;
 
                 Ok::<(), rusqlite::Error>(())
             })
@@ -363,6 +393,13 @@ impl DatasetCheckpointer for SqliteDatasetCheckpointer {
         schema: &SchemaRef,
     ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
         self.set_schema_inner(schema).await.map_err(Into::into)
+    }
+
+    async fn record_schema(
+        &self,
+        schema: &SchemaRef,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        self.record_schema_inner(schema).await.map_err(Into::into)
     }
 
     async fn delete(&self) -> runtime_acceleration::dataset_checkpoint::Result<()> {
@@ -816,6 +853,119 @@ mod tests {
                 .expect("read checkpoint time")
                 .is_none(),
             "an absent checkpoint must not gain a freshness timestamp"
+        );
+    }
+
+    /// A dataset that is never refreshed records its schema without a refresh: the
+    /// schema is readable, but no reader may take the row for a completed load.
+    #[tokio::test]
+    async fn record_schema_on_an_absent_checkpoint_records_no_refresh() {
+        let checkpoint = create_in_memory_sqlite_checkpoint().await;
+        let schema =
+            std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        checkpoint
+            .record_schema(&schema)
+            .await
+            .expect("record the schema of an absent checkpoint");
+
+        let reader = SqliteDatasetCheckpointer::new(
+            Arc::clone(&checkpoint.pool),
+            checkpoint.dataset_name.clone(),
+        );
+        assert!(
+            !reader.exists().await,
+            "a recorded schema must not read as a completed refresh"
+        );
+        assert_eq!(
+            reader
+                .last_checkpoint_time()
+                .await
+                .expect("read checkpoint time"),
+            None,
+            "a recorded schema must carry no refresh time"
+        );
+        assert_eq!(
+            reader.get_refresh_sql().await.expect("read refresh sql"),
+            None
+        );
+        assert_eq!(
+            reader
+                .get_schema()
+                .await
+                .expect("read schema")
+                .expect("schema present"),
+            schema
+        );
+
+        // A later refresh completes the row as usual.
+        checkpoint
+            .checkpoint(&schema, Some("SELECT 1"))
+            .await
+            .expect("checkpoint after the recorded schema");
+        assert!(reader.exists().await);
+        assert!(
+            reader
+                .last_checkpoint_time()
+                .await
+                .expect("read checkpoint time")
+                .is_some()
+        );
+    }
+
+    /// Recording a schema over a completed checkpoint changes only the schema: the
+    /// refresh time and refresh SQL stay those of the last refresh.
+    #[tokio::test]
+    async fn record_schema_over_a_completed_checkpoint_keeps_its_refresh() {
+        let checkpoint = create_in_memory_sqlite_checkpoint().await;
+        let original =
+            std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let widened = std::sync::Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+
+        checkpoint
+            .checkpoint(&original, Some("SELECT 1"))
+            .await
+            .expect("seed checkpoint");
+        backdate_checkpoint_by_seven_days(&checkpoint).await;
+        let before = checkpoint
+            .last_checkpoint_time()
+            .await
+            .expect("read checkpoint time")
+            .expect("checkpoint time present");
+
+        checkpoint
+            .record_schema(&widened)
+            .await
+            .expect("record the widened schema");
+
+        let reader = SqliteDatasetCheckpointer::new(
+            Arc::clone(&checkpoint.pool),
+            checkpoint.dataset_name.clone(),
+        );
+        assert!(reader.exists().await, "the completed refresh must remain");
+        assert_eq!(
+            reader
+                .last_checkpoint_time()
+                .await
+                .expect("read checkpoint time"),
+            Some(before),
+            "recording a schema must leave the refresh time alone"
+        );
+        assert_eq!(
+            reader.get_refresh_sql().await.expect("read refresh sql"),
+            Some("SELECT 1".to_string()),
+            "recording a schema must keep the refresh SQL"
+        );
+        assert_eq!(
+            reader
+                .get_schema()
+                .await
+                .expect("read schema")
+                .expect("schema present"),
+            widened
         );
     }
 

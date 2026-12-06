@@ -502,7 +502,8 @@ struct NativeDatasetCheckpointer(Values);
 #[async_trait]
 impl DatasetCheckpointer for NativeDatasetCheckpointer {
     async fn exists(&self) -> bool {
-        matches!(self.0.get().await, Ok(Some(_)))
+        // A value without `updated_at` holds a schema `record_schema` recorded, not a refresh.
+        matches!(self.0.get().await, Ok(Some(value)) if value.get("updated_at").is_some())
     }
 
     async fn checkpoint(
@@ -564,6 +565,26 @@ impl DatasetCheckpointer for NativeDatasetCheckpointer {
             return Ok(());
         };
         value["schema_json"] = Value::String(serialize_schema(schema)?);
+        self.0.set(Some(&value)).await.map_err(Into::into)
+    }
+
+    async fn record_schema(
+        &self,
+        schema: &SchemaRef,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        let schema_json = Value::String(serialize_schema(schema)?);
+        // A new value has no `updated_at`: it records the schema, not a refresh. An
+        // existing one keeps its refresh time and refresh SQL.
+        let value = match self.0.get().await? {
+            Some(mut value) => {
+                if value.get("schema_json") == Some(&schema_json) {
+                    return Ok(());
+                }
+                value["schema_json"] = schema_json;
+                value
+            }
+            None => json!({ "schema_json": schema_json }),
+        };
         self.0.set(Some(&value)).await.map_err(Into::into)
     }
 

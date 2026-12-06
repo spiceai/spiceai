@@ -36,8 +36,8 @@ use super::physical_plans::{
     DistributedCayenneCreateSchemaExec, DistributedCayenneCreateTableExec,
     DistributedCayenneDropTableExec,
 };
-use crate::cluster::ExecutorRegistry;
 use cayenne::ddl::operations;
+use runtime_cluster::ExecutorRegistry;
 
 /// Distributed Cayenne DDL handler.
 ///
