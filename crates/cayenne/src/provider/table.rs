@@ -4178,11 +4178,12 @@ pub struct CayenneTableProvider {
     /// wait for the bake slot, a whole-table reclaim's wait for its permit
     /// ([`Self::whole_table_reclaim_permit`]), a position-delete merge's wait for
     /// the visibility lock, the deletion-vector count's catalog read
-    /// ([`Self::refresh_key_deletion_vector_count`]), and the write-driven task's
-    /// merge-selection read ([`Self::protected_merge_would_select`]) and its wait
-    /// for `write_lock` ([`Self::write_lock_unless_maintenance_closes`]).
-    /// `maintenance_closed` stays the flag every path checks; this only wakes a
-    /// waiter.
+    /// ([`Self::refresh_key_deletion_vector_count`]), a manifest-rebuild retry's
+    /// backoff ([`Self::schedule_manifest_rebuild_retry`]), and the write-driven
+    /// task's merge-selection read ([`Self::protected_merge_would_select`]) and
+    /// its wait for `write_lock` ([`Self::write_lock_unless_maintenance_closes`]).
+    /// `maintenance_closed` stays the flag every path checks; this only ends a
+    /// wait early.
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
     /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
     /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
@@ -5104,12 +5105,14 @@ pub(crate) struct CompactionLock {
     #[cfg(test)]
     deletion_vector_count_ended_hook: ParkingMutex<Option<TestPrePublishHook>>,
     /// Test-only seam a position-delete protected-snapshot merge runs once its
-    /// wait for the visibility lock is pending. Consumed on first fire.
+    /// wait for the visibility lock is pending. Taken as the wait begins, so a
+    /// wait that is granted at once drops it unfired.
     #[cfg(test)]
     position_visibility_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only seam a whole-table reclaim runs once its wait for a reclaim
     /// permit is pending ([`CayenneTableProvider::whole_table_reclaim_permit`]).
-    /// Consumed on first fire.
+    /// Taken as the wait begins, so a wait that is granted at once drops it
+    /// unfired.
     #[cfg(test)]
     reclaim_permit_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only interval at which that wait re-checks the deletion index
@@ -5117,6 +5120,15 @@ pub(crate) struct CompactionLock {
     /// [`RECLAIM_PERMIT_CEILING_RECHECK`] when set.
     #[cfg(test)]
     reclaim_recheck_override: ParkingMutex<Option<Duration>>,
+    /// Test-only seam a manifest-rebuild retry runs once its backoff is pending
+    /// ([`CayenneTableProvider::schedule_manifest_rebuild_retry`]). Taken as the
+    /// first backoff begins.
+    #[cfg(test)]
+    manifest_rebuild_backoff_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only backoff a manifest-rebuild retry sleeps for, in place of its
+    /// own, when set.
+    #[cfg(test)]
+    manifest_rebuild_backoff_override: ParkingMutex<Option<Duration>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
     /// before it reads whether a request was raised while the pass ran
     /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
@@ -28143,22 +28155,25 @@ impl CayenneTableProvider {
     /// interleave with the replacement's maintenance — the duplicate-row race of
     /// #11581 — and a sweep run from this instance's scan pins could delete a
     /// directory the replacement is reading. After this returns no maintenance
-    /// of this instance is running or will start: every scheduler and periodic
-    /// tick checks the flag set here, and the drain below waits out a pass that
-    /// was already running, including one holding `compaction_lock` and a
-    /// compaction trigger a periodic tick runs.
+    /// of this instance will start, and none is running but a cold-tier tick
+    /// (below): every scheduler and periodic tick checks the flag set here, and
+    /// the drain below waits out a pass that was already running, including one
+    /// holding `compaction_lock` and a compaction trigger a periodic tick runs.
     ///
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
     /// merge's wait for the visibility lock, the deletion-vector count's catalog
-    /// read, and the write-driven task's merge-selection read and its wait for
-    /// `write_lock`. Every other step runs to its end, and this waits for it,
-    /// even one that waits for a writer, a publish or a catalog read: a step
-    /// holding `compaction_lock` (a position-delete rewrite's waits for writers
-    /// and publishes included), a scheduled inline checkpoint, which takes
-    /// `write_lock`, an orphaned-DV or snapshot-directory sweep, queued
-    /// retention, statistics and listing-refresh passes, and pending file
-    /// deletions.
+    /// read, a manifest-rebuild retry's backoff, and the write-driven task's
+    /// merge-selection read and its wait for `write_lock`. The rest of the
+    /// maintenance this waits for runs to its end, even where it waits for a
+    /// writer, a publish or a catalog read: a step holding `compaction_lock` (a
+    /// position-delete rewrite's waits for writers and publishes included), a
+    /// scheduled inline checkpoint, which takes `write_lock`, an orphaned-DV
+    /// sweep, a snapshot-directory sweep and the file deletions it started, a
+    /// manifest rebuild, and queued retention, statistics and listing-refresh
+    /// passes. A cold-tier promotion or GC tick is not waited for: it checks the
+    /// flag when it starts, and the drain does not track it, so one already
+    /// running can outlive this call.
     ///
     /// Reads and writes through this instance keep working; only maintenance
     /// stops. Idempotent. Callers must not hold `write_lock` or
@@ -28167,7 +28182,8 @@ impl CayenneTableProvider {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
         // Ends the maintenance waits that subscribe to `maintenance_close`
         // (listed on the field), so neither the drain nor the trigger wait below
-        // waits those out. The drain still waits for every other step to end.
+        // waits those out. The drain still waits for the rest of the maintenance
+        // it tracks to end.
         self.maintenance_close.send_replace(true);
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
@@ -31056,9 +31072,34 @@ impl CayenneTableProvider {
             }
             let mut slot = ReleaseSlot(Some(Arc::clone(&table.manifest_rebuild_retry_scheduled)));
 
+            // Closing maintenance ends the backoff: the drain waits for this
+            // task's slot, and a closed table rebuilds nothing.
+            let mut closed = table.maintenance_close.subscribe();
             let mut backoff = MANIFEST_REBUILD_RETRY_INITIAL_BACKOFF;
             loop {
-                tokio::time::sleep(backoff).await;
+                #[cfg(test)]
+                let sleep_for = (*table
+                    .compaction_lock
+                    .manifest_rebuild_backoff_override
+                    .lock())
+                .unwrap_or(backoff);
+                #[cfg(not(test))]
+                let sleep_for = backoff;
+                let sleep = tokio::time::sleep(sleep_for);
+                #[cfg(test)]
+                let sleep = fire_once_pending(
+                    sleep,
+                    table
+                        .compaction_lock
+                        .manifest_rebuild_backoff_hook
+                        .lock()
+                        .take(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|closed| *closed) => return,
+                    () = sleep => {}
+                }
                 if !table.maintenance_still_admitted() {
                     return;
                 }
@@ -31376,6 +31417,9 @@ impl CayenneTableProvider {
                 _ = closed.wait_for(|closed| *closed) => return Err(None),
                 permit = &mut acquire => return Ok(permit.ok()),
                 () = tokio::time::sleep(recheck) => {
+                    if self.is_maintenance_closed() {
+                        return Err(None);
+                    }
                     if self.deletion_index_over_memory_ceiling() {
                         return Ok(None);
                     }
@@ -79582,6 +79626,58 @@ mod tests {
             ),
             "a manifest rebuild turned away by the lock records no refusal, and takes the lock \
              once it is free"
+        );
+    }
+
+    /// Quiescing a table ends its manifest-rebuild retry's backoff at once. The
+    /// retry holds a slot the drain waits for while it sleeps, so a retry that
+    /// saw the close only when it woke would hold a reload for the rest of its
+    /// backoff, up to a second. The backoff is moved past the test's bound here,
+    /// so only the close can end it. The pending rebuild is left, as a retry
+    /// that wakes to a closed table leaves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_ends_a_manifest_rebuild_retrys_backoff() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "quiesce_ends_manifest_rebuild_backoff",
+            ctx.runtime_env(),
+            VortexConfig::default(),
+        )
+        .await;
+        *provider
+            .compaction_lock
+            .manifest_rebuild_backoff_override
+            .lock() = Some(std::time::Duration::from_secs(3600));
+        let (sleeping, sleeping_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider
+            .compaction_lock
+            .manifest_rebuild_backoff_hook
+            .lock() = Some(Box::new(move || {
+            let _ = sleeping.send(());
+        }));
+        provider.schedule_manifest_rebuild_retry();
+        let backing_off = tokio::time::timeout(std::time::Duration::from_secs(10), sleeping_rx)
+            .await
+            .is_ok_and(|sleeping| sleeping.is_ok());
+        let scheduled = provider
+            .manifest_rebuild_retry_scheduled
+            .load(Ordering::Acquire);
+        let quiesced = tokio::time::timeout(std::time::Duration::from_secs(5), provider.quiesce())
+            .await
+            .is_ok();
+        assert_eq!(
+            (
+                backing_off,
+                scheduled,
+                quiesced,
+                provider
+                    .manifest_rebuild_retry_scheduled
+                    .load(Ordering::Acquire),
+                provider.manifest_rebuild_pending.load(Ordering::Acquire),
+            ),
+            (true, true, true, false, true),
+            "quiesce ends a manifest-rebuild retry's backoff, which releases its slot and \
+             leaves the rebuild pending"
         );
     }
 

@@ -1358,7 +1358,7 @@ async fn a_reclaim_waiting_for_a_permit_holds_back_no_reclaim_over_the_memory_ce
 /// and `quiesce` waits for the post-write pass to finish; a pass still waiting
 /// for a permit would hold the reload until other tables' reclaims freed one, or
 /// until its next re-check of the memory ceiling. That re-check is moved past the
-/// test's bound here, so only the close can end the wait. The pass stops having
+/// test's bound here, so only the close can end the wait. The pass returns, having
 /// rewritten nothing.
 #[tokio::test]
 async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
@@ -1386,11 +1386,20 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     // The wait's re-check of the memory ceiling does not come round during the
     // test, so only the close can end it.
     *provider.compaction_lock.reclaim_recheck_override.lock() = Some(Duration::from_secs(3600));
+    let held = hold_every_reclaim_permit().await;
+    // Installed with every permit held, so the wait that takes this seam is one
+    // that cannot be granted.
     let (waiting, waiting_rx) = tokio::sync::oneshot::channel::<()>();
     *provider.compaction_lock.reclaim_permit_hook.lock() = Some(Box::new(move || {
         let _ = waiting.send(());
     }));
-    let held = hold_every_reclaim_permit().await;
+    // Set once the post-write pass has returned; a pass that panicked would not.
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pass_returned = Arc::clone(&returned);
+    *provider.compaction_lock.pass_ran_hook.lock() = Some(Box::new(move || {
+        pass_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }));
     // Stand in for the appends that make a post-write pass due; the pass then
     // waits for a permit to reclaim the index.
     provider.new_files_since_last_compaction.store(
@@ -1421,16 +1430,18 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     drop(held);
     assert_eq!(
         (
+            returned.load(std::sync::atomic::Ordering::SeqCst),
             provider.get_current_snapshot_id(),
             provider.last_small_file_compact_path(),
             provider.deletion_index_len(),
         ),
         (
+            true,
             snapshot_before,
             LastSmallFileCompactPath::None,
             index_before
         ),
-        "the waiting pass rewrote nothing"
+        "the waiting pass returned and rewrote nothing"
     );
 }
 
