@@ -560,8 +560,8 @@ entry.
 A hit verifies only the chunks it reads, so corruption in a chunk that no
 read covers stays undetected and is never served. The whole-data CRC32C is
 what the rescan after a crash verifies. A directory written in an earlier
-entry or index version is not served: its indexes are quarantined and its
-unindexed entries fail to decode.
+entry or index version is not served: its indexes are quarantined, and so
+is an unindexed slab whose first header carries another version.
 
 Metadata that does not fit beside the key and the chunk table is left out, and
 the object then reads back without a modification time. An e-tag or version longer than 65,535 bytes is
@@ -615,7 +615,9 @@ Opening the cache rebuilds the index in memory from the slabs:
    lies inside the file. The scan stops at the first entry that does not
    verify, because past a torn write entry boundaries cannot be trusted: a
    complete entry inside another entry's data would verify as well as a real
-   one. The slab is then sealed and given an `.idx`. If the `.idx` cannot be
+   one. A slab whose first entry was torn (a crash during the first write of
+   a new slab) lists nothing and is not quarantined. The slab is then sealed
+   and given an `.idx`. If the `.idx` cannot be
    written (a full or read-only disk), the slab is served from the scan, the
    failure counts as a fill error and is logged at open, and the next open
    scans it again.

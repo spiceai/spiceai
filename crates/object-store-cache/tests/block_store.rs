@@ -288,6 +288,69 @@ async fn unsealed_slab_is_rescanned_and_torn_tail_dropped() {
 }
 
 #[tokio::test]
+async fn slab_torn_in_its_first_entry_is_not_quarantined() {
+    // A crash while the first entry of a new active slab was being written,
+    // after later entries landed: its first page is zeros (nothing written
+    // yet), or its header landed and its data did not. Either is a torn
+    // write, not corruption or another format: nothing is listed (the scan
+    // cannot trust what follows) and the slab is not quarantined.
+    for header_landed in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+            .await
+            .expect("open");
+        for i in 0..4 {
+            store
+                .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+                .await
+                .expect("put");
+        }
+        let (path, at) = store.data_location(&key(0)).expect("located");
+        drop(store);
+        assert!(!tmp.path().join("slabs").join("slab-00000000.idx").exists());
+        if header_landed {
+            flip_byte(&path, at + 5, 0x5A);
+        } else {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open dat");
+            std::os::unix::fs::FileExt::write_all_at(
+                &file,
+                &vec![0u8; usize::try_from(entry_len(100_000)).expect("len")],
+                0,
+            )
+            .expect("zero the first entry");
+        }
+
+        let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+            .await
+            .expect("reopen");
+        assert_eq!(
+            store.counters().quarantined_slabs,
+            0,
+            "header_landed={header_landed}"
+        );
+        assert_eq!(store.len(), 0, "header_landed={header_landed}");
+        for i in 0..4 {
+            assert!(
+                store.get(&key(i)).await.expect("get").is_none(),
+                "header_landed={header_landed} key {i}"
+            );
+        }
+        // The store keeps working.
+        store
+            .put(&key(9), block(9, 4096), &StoredMeta::NONE)
+            .await
+            .expect("put after reopen");
+        assert!(same(
+            store.get(&key(9)).await.expect("get").as_ref(),
+            &block(9, 4096)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn torn_tail_is_not_relisted() {
     // A torn tail in the slab active at a crash (no `.idx`), and a
     // same-length corruption in a sealed slab (listed by its `.idx`). Over

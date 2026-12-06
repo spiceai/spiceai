@@ -758,10 +758,11 @@ fn data_verifies(file: &File, offset: u64, h: &codec::Header) -> std::io::Result
 /// written under its key. The entries after it are dropped, so they are
 /// later misses; the file still counts its whole length on disk.
 ///
-/// A slab whose first entry does not verify is an
-/// [`std::io::ErrorKind::InvalidData`] error, and is quarantined: it was
-/// written by another format version (or its first write was torn), and
-/// nothing in it would be listed.
+/// A slab whose first header is of another format version is an
+/// [`std::io::ErrorKind::InvalidData`] error, and is quarantined: another
+/// release wrote it, and nothing in it would be listed. A first entry that
+/// does not verify otherwise is a write torn by a crash, like a torn tail:
+/// nothing is listed and the slab is kept.
 fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)> {
     let file = owner_open(OpenOptions::new().read(true).write(true), path)?;
     let len = file.metadata()?.len();
@@ -808,7 +809,10 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
         offset += entry_len;
     }
     if offset == 0 && len >= page_len {
-        return Err(std::io::ErrorKind::InvalidData.into());
+        file.read_exact_at(&mut page, 0)?;
+        if codec::other_version(&page) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
     }
     let out = scanned
         .into_iter()

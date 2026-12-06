@@ -206,6 +206,14 @@ fn u32_at(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b)
 }
 
+/// True when `page` starts like a header of another format version: written
+/// by another release, not torn.
+pub(crate) fn other_version(page: &[u8]) -> bool {
+    page.len() >= HEADER_LEN
+        && page[0..4] == MAGIC
+        && u16::from_le_bytes([page[4], page[5]]) != VERSION
+}
+
 /// Parses and checks a header page (magic, version, chunk size, header CRC).
 /// Says nothing about the data, which [`verify_part`] checks.
 pub(crate) fn decode_header(page: &[u8]) -> Option<Header> {
