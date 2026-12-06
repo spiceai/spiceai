@@ -3865,4 +3865,98 @@ mod tests {
             "GETs and bytes fetched: the read without the size fetched no block"
         );
     }
+
+    /// A volume whose reads, once armed, block until released.
+    #[derive(Debug, Default)]
+    struct GatedVolume {
+        armed: AtomicBool,
+        entered: AtomicBool,
+        released: std::sync::Mutex<bool>,
+        release: std::sync::Condvar,
+    }
+
+    impl GatedVolume {
+        fn open(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+            *self.released.lock().expect("gate") = true;
+            self.release.notify_all();
+        }
+    }
+
+    /// Opens the gate when dropped, so a failed assertion does not leave a
+    /// blocking thread waiting on it.
+    struct OpenOnDrop(Arc<GatedVolume>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    impl VolumeSpace for GatedVolume {
+        fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
+            if self.armed.load(Ordering::SeqCst) {
+                self.entered.store(true, Ordering::SeqCst);
+                let mut released = self.released.lock().expect("gate");
+                while !*released {
+                    released = self.release.wait(released).expect("gate");
+                }
+            }
+            Ok(Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            })
+        }
+    }
+
+    /// A budget check holds the cache's core, and with it the directory
+    /// lock, while it reads the volume. `close` waits for a check in
+    /// progress, so once it returns the cache's last reference releases the
+    /// lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_waits_for_a_budget_check_in_progress() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let volume = Arc::new(GatedVolume::default());
+        let cache = open_with(
+            NodeCacheConfig {
+                volume: Arc::clone(&volume) as Arc<dyn VolumeSpace>,
+                ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+            },
+            Tuning {
+                budget_check_interval: Duration::from_millis(10),
+                ..Tuning::default()
+            },
+        )
+        .await
+        .expect("open");
+        let gate = OpenOnDrop(Arc::clone(&volume));
+        volume.armed.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !volume.entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no budget check read the volume");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut closing = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move { cache.close().await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut closing)
+                .await
+                .is_err(),
+            "the close returned while a budget check was reading the volume"
+        );
+        drop(gate);
+        closing
+            .await
+            .expect("the close does not panic")
+            .expect("close");
+
+        drop(cache);
+        // No await since the drop.
+        let lock = std::fs::File::open(tmp.path().join("lock")).expect("open the lock file");
+        lock.try_lock()
+            .expect("the closed and dropped cache released the directory lock");
+    }
 }
