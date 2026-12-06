@@ -5054,8 +5054,10 @@ pub(crate) struct CompactionLock {
     /// can hold it without touching other tests' bakes.
     #[cfg(test)]
     bake_slot_override: ParkingMutex<Option<Arc<tokio::sync::Semaphore>>>,
-    /// Test-only seam a bake runs before it takes the bake slot, with whether
-    /// it waits for a busy slot (`true`) or skips it. Consumed on first fire.
+    /// Test-only seam a compaction trigger's bake runs as it chooses, before it
+    /// takes the bake slot, with whether it waits for a busy slot (`true`) or
+    /// skips it. A bake run directly, which always waits, does not run it.
+    /// Consumed on first fire.
     #[cfg(test)]
     bake_slot_hook: ParkingMutex<Option<TestBakeSlotHook>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
@@ -5338,12 +5340,12 @@ impl Drop for CompactionLockWait<'_> {
 /// periodic compactor runs, only a bake over its memory ceiling counts, and
 /// with none running, any owed bake does
 /// ([`CayenneTableProvider::held_back_bake_owed`]). A compactor that stops on
-/// its own while its table lives asks then, and from then on the table's bakes
-/// wait for the process-wide bake slot rather than skip it. The periodic
-/// compactor runs the trigger every tick whether or not a pass is due, and the
-/// trigger bakes when a bake is owed, unless the apply's back-pressure defers
-/// it or the process-wide bake slot turns it away: a bake skips a busy slot up
-/// to
+/// its own while its table lives asks then. Once the table's compactor reads
+/// as stopped, a bake waits for the process-wide bake slot rather than skip it
+/// while the bake note is set. The periodic compactor runs the trigger every
+/// tick whether or not a pass is due, and the trigger bakes when a bake is
+/// owed, unless the apply's back-pressure defers it or the process-wide bake
+/// slot turns it away: a bake skips a busy slot up to
 /// [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] times in a row, then waits for it, and over
 /// the memory ceiling waits at once and is never deferred. With no periodic
 /// compactor running, a bake the pass budget stops is tried again at each such
@@ -35424,18 +35426,25 @@ impl CayenneTableProvider {
     /// another table's bake holds the process-wide bake slot, so the background
     /// pass goes on to its other work and the bake runs on a later tick.
     ///
-    /// After [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] skips in a row, with its deletion
-    /// index over its memory ceiling, or once the table's periodic compactor
-    /// has stopped, it waits for the slot instead. With the compactor stopped
-    /// no tick is left to try a skipped bake again, and the pass that asks may
-    /// be the last one asked for. Skipping alone is not fair: a table whose ticks keep landing while other tables
-    /// bake would skip for as long as they keep baking, and its deletion index —
-    /// which only a bake shrinks — would grow without bound. The slot is a
+    /// After [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] skips in a row, or with its deletion
+    /// index over its memory ceiling, it waits for the slot instead. It also
+    /// waits while the bake note is set on a table whose periodic compactor
+    /// reads as stopped ([`Self::periodic_compactor_stopped`]): no tick is left
+    /// to try a skipped bake again, and the pass the note asked for may be the
+    /// last one asked for. Other bakes on such a table skip as on a table with
+    /// no compactor, so its write-driven passes do not wait for other tables'
+    /// bakes before their merges. Skipping alone is not fair: a table whose
+    /// ticks keep landing while other tables bake would skip for as long as
+    /// they keep baking, and its deletion index — which only a bake shrinks —
+    /// would grow without bound. The slot is a
     /// semaphore that hands a released permit to its waiters in order, so a
     /// waiting table bakes next, ahead of any table that merely tries. Waiting
     /// only after repeated skips keeps the common case — the slot free, or one
     /// other bake briefly in the way — from parking a background pass, and with
     /// it the compaction permit it holds, for a whole bake.
+    ///
+    /// A bake waiting for the slot gives up, returning `Ok(false)`, once the
+    /// instance's maintenance closes ([`Self::quiesce`]).
     ///
     /// It sets `read_held_back` once the bake has read, under the compaction
     /// lock, whether a delete still in the mem tier holds back a snapshot it
@@ -35449,12 +35458,19 @@ impl CayenneTableProvider {
     ) -> Result<bool> {
         let wait = if self.deletion_index_over_memory_ceiling()
             || self.bake_slot_skips.load(Ordering::Relaxed) >= BAKE_SLOT_SKIPS_BEFORE_WAIT
-            || self.periodic_compactor_stopped()
+            || (self.bake_held_back_by_pending_delete.is_set() && self.periodic_compactor_stopped())
         {
             BakeSlotWait::Wait
         } else {
             BakeSlotWait::Skip
         };
+        #[cfg(test)]
+        {
+            let hook = self.compaction_lock.bake_slot_hook.lock().take();
+            if let Some(hook) = hook {
+                hook(wait == BakeSlotWait::Wait);
+            }
+        }
         self.bake_seq_prefix_protected_snapshots_accounted(wait, read_held_back)
             .await
     }
@@ -35528,15 +35544,16 @@ impl CayenneTableProvider {
             .lock()
             .clone()
             .unwrap_or_else(super::compaction::bake_budget);
-        #[cfg(test)]
-        {
-            let hook = self.compaction_lock.bake_slot_hook.lock().take();
-            if let Some(hook) = hook {
-                hook(slot == BakeSlotWait::Wait);
-            }
-        }
         let _bake_permit = if slot == BakeSlotWait::Wait {
-            budget.acquire_owned().await.ok()
+            // A wait for another table's bake ends when this instance's
+            // maintenance closes, so a reload or removal does not wait for that
+            // bake; the bake runs on the instance that replaces this one.
+            let mut closed = self.maintenance_close.subscribe();
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Ok(false),
+                permit = budget.acquire_owned() => permit.ok(),
+            }
         } else if let Ok(permit) = budget.try_acquire_owned() {
             Some(permit)
         } else {
@@ -38168,9 +38185,11 @@ impl CayenneTableProvider {
             .is_some_and(super::compaction::BackgroundCompactor::is_running)
     }
 
-    /// Whether a periodic compactor was spawned for the table and has stopped
-    /// ([`Self::periodic_compactor_running`]), so no tick is left to try again
-    /// a bake the process-wide bake slot turns away. A table spawned with no
+    /// Whether a periodic compactor was spawned for the table and reads as
+    /// stopped ([`Self::periodic_compactor_running`]): it stopped on its own,
+    /// its runtime dropped its task, or the provider it was spawned for is
+    /// dropped while a write clone lives. No tick is then left to try again a
+    /// bake the process-wide bake slot turns away. A table spawned with no
     /// compactor (`compaction_background_interval_ms: 0`) has none stopped.
     fn periodic_compactor_stopped(&self) -> bool {
         self.background_compactor
@@ -54642,9 +54661,9 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
 
     /// The bake a held-back note asks for while no periodic compactor runs is
     /// owed from now on ([`CayenneTableProvider::held_back_bake_owed`]), and no
-    /// clear may follow to ask for it, so ask now. That bake, and every later
-    /// one, waits for the process-wide bake slot rather than skip it, since no
-    /// tick is left to try it again
+    /// clear may follow to ask for it, so ask now. While the note stays set,
+    /// that bake and any retry wait for the process-wide bake slot rather than
+    /// skip it, since no tick is left to try them again
     /// ([`CayenneTableProvider::bake_seq_prefix_protected_snapshots_on_trigger`]).
     fn periodic_compaction_stopped(&self) {
         self.schedule_pass_held_back_by_pending_delete();
@@ -78736,6 +78755,22 @@ mod tests {
             provider.has_background_compactor(),
             provider.bake_slot_skips.load(Ordering::Relaxed),
         );
+        // With the note retired, a trigger's bake on the stopped table skips a
+        // busy slot as on a table with no compactor. The slot is free here, so
+        // it then declines for its inputs: the bake folded the prefix, leaving
+        // fewer than the `keep_recent + 2` runs a bake needs.
+        let noted_after_bake = provider.bake_held_back_by_pending_delete.is_set();
+        let choice = next_bake_slot_choice(&provider);
+        let without_note = provider
+            .bake_seq_prefix_protected_snapshots_on_trigger(&mut false)
+            .await
+            .ok();
+        let without_note = (
+            noted_after_bake,
+            bake_slot_choice_within_10s(choice).await,
+            without_note,
+            bake_outcomes(NAME),
+        );
         drop(permit);
         let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
         assert_eq!(
@@ -78745,6 +78780,7 @@ mod tests {
                 after_checkpoint,
                 (waited, skips_while_held, baked, settled_after_stop),
                 after_stop,
+                without_note,
                 pairs
             ),
             (
@@ -78759,10 +78795,17 @@ mod tests {
                 (Vec::new(), snapshots, true, true, 0),
                 (Some(true), 0, true, true),
                 (vec![CompactionOutcome::Committed], false, true, 0),
+                (
+                    false,
+                    Some(false),
+                    Some(false),
+                    vec![CompactionOutcome::DeclinedNoCandidates]
+                ),
                 vec![(1, 20), (2, 300), (10, 111)]
             ),
             "a compactor that stops hands its table the bake a held-back note leaves \
-             owed, which waits for a busy bake slot, and every live row stays"
+             owed, which waits for a busy bake slot while the note is set, and every \
+             live row stays"
         );
     }
 
@@ -78795,10 +78838,80 @@ mod tests {
             .and_then(std::result::Result::ok)
     }
 
+    /// A bake waiting for a busy bake slot gives up when its instance's
+    /// maintenance closes, so quiescing the table for a reload or removal does
+    /// not wait for another table's bake. The test parks the bake a stopped
+    /// compactor hands back on the table's own bake slot, which it holds, and
+    /// quiesces the table before it releases the slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiesce_ends_a_bakes_wait_for_a_busy_bake_slot() {
+        const NAME: &str = "quiesce_ends_a_bake_slot_wait";
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, BAKE_TRIGGER, &semaphore).await;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let slot = give_a_bake_slot_of_its_own(&provider);
+        let held = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the table's own bake slot is free");
+        let choice = next_bake_slot_choice(&provider);
+        semaphore.close();
+        let waited = bake_slot_choice_within_10s(choice).await;
+        let quiesced = tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        let while_held = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+            provider.is_maintenance_closed(),
+        );
+        drop(held);
+        let settled_after_release = write_driven_maintenance_settles(&provider).await;
+        let after_release = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+        );
+        drop(permit);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (checkpointed, settled_after_checkpoint),
+                (waited, quiesced),
+                while_held,
+                (settled_after_release, after_release),
+                pairs
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (Some(0), true),
+                (Some(true), true),
+                (Vec::new(), snapshots, true),
+                (true, (Vec::new(), snapshots)),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "quiescing ends a bake's wait for a busy bake slot, the bake does not run \
+             once the slot frees, and every live row stays"
+        );
+    }
+
     /// A held-back bake that a stopped compactor hands back, and that the
     /// compaction lock turns away, waits for the bake slot when the lock's
-    /// release asks for it again, as every bake of a table whose compactor
-    /// stopped does: nothing else would ask again. The test holds a pass's
+    /// release asks for it again, as a bake of a table whose compactor stopped
+    /// does while the bake note is set: nothing else would ask again. The test holds a pass's
     /// compaction-lock guard when the compactor stops, then the table's own
     /// bake slot while it releases the guard.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
