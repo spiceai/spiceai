@@ -77,6 +77,14 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     fn is_durable_write_back(&self) -> bool;
 
+    /// Refuses a write this table may not take now (another instance writes
+    /// its shared acceleration), before any of the write runs. A write path
+    /// calls it before it reads its input or writes a source.
+    ///
+    /// # Errors
+    /// The refusal, naming the instance that writes the dataset when known.
+    fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
+
     async fn takes_versioned_append(&self) -> bool;
 
     async fn prepare_scan_view_for_reads(&self);

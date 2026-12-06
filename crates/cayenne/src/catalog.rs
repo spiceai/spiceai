@@ -402,6 +402,17 @@ struct GateState {
     valid_until_ns: std::sync::atomic::AtomicU64,
     /// Whether writes are allowed, for whoever waits for a change of writer.
     changes: tokio::sync::watch::Sender<bool>,
+    /// Which instance writes the table and which this one is, for a leased
+    /// log ([`DataWriteGate::name_writers`]), so a refusal can name the writer.
+    names: std::sync::OnceLock<WriterNames>,
+}
+
+#[derive(Debug)]
+struct WriterNames {
+    /// The instance the lease names as the writer; `None` while not known.
+    writer: tokio::sync::watch::Receiver<Option<std::sync::Arc<str>>>,
+    /// This instance's identity in the lease.
+    own: std::sync::Arc<str>,
 }
 
 impl DataWriteGate {
@@ -413,6 +424,7 @@ impl DataWriteGate {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 valid_until_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
                 changes: tokio::sync::watch::Sender::new(allowed),
+                names: std::sync::OnceLock::new(),
             }),
             bound: None,
         }
@@ -474,6 +486,83 @@ impl DataWriteGate {
                     .valid_until_ns
                     .load(std::sync::atomic::Ordering::Acquire)
             })
+    }
+
+    /// Follow which instance writes the table (`writer`, by the identity its
+    /// lease names) and which identity is this instance's (`own`), so a
+    /// refusal names where to send the write. Set once, when the log opens.
+    pub fn name_writers(
+        &self,
+        writer: tokio::sync::watch::Receiver<Option<std::sync::Arc<str>>>,
+        own: std::sync::Arc<str>,
+    ) {
+        let named = self.state.names.set(WriterNames { writer, own });
+        debug_assert!(
+            named.is_ok(),
+            "a gate's writers are named once, as its log opens"
+        );
+    }
+
+    /// The error for a write this gate does not allow now, to `dataset`,
+    /// refused before any of it ran.
+    ///
+    /// While another instance writes the dataset, it names that instance: the
+    /// write never runs here, so the caller sends it there. Otherwise this
+    /// instance is the writer but may not write from this table now: it took
+    /// the dataset over after the table opened, or its lease could have lapsed
+    /// and it has not renewed it yet. A retry then succeeds once the table
+    /// reloads or the lease renews.
+    #[must_use]
+    pub fn refusal(&self, dataset: &str) -> String {
+        self.refusal_with(
+            dataset,
+            runtime_status::write_refused_off_writer_message,
+            crate::metastore::object_native::not_writer_message,
+        )
+    }
+
+    /// The error for a write this gate stopped while it ran, to `dataset`: a
+    /// check after planning, such as a sequence reservation, a data upload, or
+    /// an UPDATE's reread under the table's write lock. Unlike
+    /// [`Self::refusal`] it neither says that nothing changed nor asks for a
+    /// retry, because the write may already have changed something: a write
+    /// that commits in parts (a segmented streaming insert) may have committed
+    /// some of them, and a dual-write changes its source first.
+    #[must_use]
+    pub fn refusal_during_write(&self, dataset: &str) -> String {
+        self.refusal_with(
+            dataset,
+            runtime_status::write_stopped_off_writer_message,
+            runtime_status::write_stopped_unconfirmed_writer_message,
+        )
+    }
+
+    /// `off_writer` words the refusal while another instance writes `dataset`
+    /// (named when known), and `unconfirmed` while this instance is still
+    /// named its writer but may not write now.
+    fn refusal_with(
+        &self,
+        dataset: &str,
+        off_writer: fn(&str, Option<&str>) -> String,
+        unconfirmed: fn(&str) -> String,
+    ) -> String {
+        use std::sync::atomic::Ordering;
+        let another_writes = !self.state.allowed.load(Ordering::Acquire)
+            && !self.state.suspended.load(Ordering::Acquire);
+        if !another_writes {
+            return unconfirmed(dataset);
+        }
+        // A log with no lease that refuses writes is a replica.
+        let Some(names) = self.state.names.get() else {
+            return off_writer(dataset, None);
+        };
+        let writer = names.writer.borrow().clone();
+        match writer {
+            // This instance took the dataset over and opens its writes once
+            // every log of its write unit is ready.
+            Some(writer) if writer == names.own => unconfirmed(dataset),
+            writer => off_writer(dataset, writer.as_deref()),
+        }
     }
 
     /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]
