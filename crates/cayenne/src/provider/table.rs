@@ -5049,6 +5049,10 @@ pub(crate) struct CompactionLock {
     /// first fire.
     #[cfg(test)]
     pass_ran_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only count of tries the lock turned away without recording them
+    /// ([`CompactionLockRefusal::Ignore`]).
+    #[cfg(test)]
+    unrecorded_refusals: AtomicUsize,
 }
 
 /// The guards holding a [`CompactionLock`], and whether it turned a pass away
@@ -5111,6 +5115,10 @@ impl CompactionLock {
             (CompactionLockMode::Shared, true) => record.shared += 1,
             (CompactionLockMode::Alone, true) => record.alone = true,
             (_, false) => {
+                #[cfg(test)]
+                if refusal == CompactionLockRefusal::Ignore {
+                    self.unrecorded_refusals.fetch_add(1, Ordering::SeqCst);
+                }
                 if refusal == CompactionLockRefusal::Record {
                     record.turned_away = true;
                 }
@@ -27336,7 +27344,7 @@ impl CayenneTableProvider {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
-                "Skipped a write-driven compaction pass asked for outside any runtime: the table has no runtime to run it on",
+                "Skipped a write-driven compaction pass asked for outside any runtime: there is no compaction runtime, and the table's runtime is not a multi-thread runtime",
             );
         }
     }
@@ -78404,6 +78412,8 @@ mod tests {
     /// A manifest rebuild that finds the compaction lock held retries on its own
     /// and records no refusal: a recorded one would have the release ask for a
     /// held-back compaction pass that no compaction pass was turned away from.
+    /// The test releases the lock only once the retry has been turned away, and
+    /// the retry then takes the lock and consumes the pending rebuild.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_manifest_rebuild_the_compaction_lock_turns_away_records_no_refusal() {
         let ctx = SessionContext::new();
@@ -78415,13 +78425,24 @@ mod tests {
         .await;
         let holder = provider.compaction_lock_exclusive().await;
         provider.schedule_manifest_rebuild_retry();
-        // The retry tries the lock after 10 ms, 30 ms and 70 ms, while the holder
-        // keeps it.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The holder keeps the lock until the retry has tried it and been turned
+        // away.
+        let turned_away = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider
+                .compaction_lock
+                .unrecorded_refusals
+                .load(Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok();
         let pending_while_held = provider.manifest_rebuild_pending.load(Ordering::Acquire);
         let record = *provider.compaction_lock.record.lock();
         drop(holder);
-        let rebuilt = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let took_the_lock = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while provider.manifest_rebuild_pending.load(Ordering::Acquire) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -78429,8 +78450,9 @@ mod tests {
         .await
         .is_ok();
         assert_eq!(
-            (pending_while_held, record, rebuilt),
+            (turned_away, pending_while_held, record, took_the_lock),
             (
+                true,
                 true,
                 CompactionLockRecord {
                     alone: true,
@@ -78438,8 +78460,8 @@ mod tests {
                 },
                 true
             ),
-            "a manifest rebuild turned away by the lock records no refusal, and rebuilds once \
-             the lock is free"
+            "a manifest rebuild turned away by the lock records no refusal, and takes the lock \
+             once it is free"
         );
     }
 
