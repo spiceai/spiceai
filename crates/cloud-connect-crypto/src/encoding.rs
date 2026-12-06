@@ -23,6 +23,7 @@ limitations under the License.
 //! already in the caller's hands.
 
 use base64::Engine as _;
+use zeroize::Zeroizing;
 
 use crate::suite::Suite;
 
@@ -97,21 +98,34 @@ pub(crate) fn split_pkcs8(der: &[u8]) -> Option<(Suite, &[u8])> {
 /// input.
 const PEM_DER_BYTES_PER_LINE: usize = 48;
 
+/// Base64 characters in one full PEM line: [`PEM_DER_BYTES_PER_LINE`] encoded.
+const PEM_LINE_CHARS: usize = PEM_DER_BYTES_PER_LINE / 3 * 4;
+
 /// Append a PEM document for `der` to `out`, with LF line endings to match the
 /// PEM the rest of an instance's key material is written with.
 ///
-/// The base64 body is written **straight into `out`** rather than built
-/// separately, so a caller encoding key material ends up with every copy of it
-/// inside the one buffer it chose — pass a zeroizing one. For the same reason
-/// `out` must already have [`pem_len`] spare capacity: growing mid-write copies
-/// what has been encoded so far into a fresh allocation and frees the old one
-/// untouched.
+/// Each line is encoded into a zeroizing 64-byte buffer and copied into
+/// `out`, so a caller encoding key material ends up with every copy of it
+/// either wiped or inside the one buffer it chose — pass a zeroizing one.
+/// (`Engine::encode_string` would stage the base64 in a 1 KiB stack buffer it
+/// never wipes.) For the same reason `out` must already have [`pem_len`] spare
+/// capacity: growing mid-write copies what has been encoded so far into a fresh
+/// allocation and frees the old one untouched.
 pub(crate) fn write_pem(out: &mut String, tag: &str, der: &[u8]) {
     out.push_str("-----BEGIN ");
     out.push_str(tag);
     out.push_str("-----\n");
+    let mut line = Zeroizing::new([0u8; PEM_LINE_CHARS]);
     for chunk in der.chunks(PEM_DER_BYTES_PER_LINE) {
-        base64::engine::general_purpose::STANDARD.encode_string(chunk, out);
+        let Ok(written) =
+            base64::engine::general_purpose::STANDARD.encode_slice(chunk, line.as_mut_slice())
+        else {
+            // Only a too-small output slice fails, and a chunk of at most 48
+            // bytes encodes to at most 64 characters.
+            unreachable!("a {}-byte chunk overflowed a PEM line", chunk.len());
+        };
+        // Base64 is ASCII, so each byte is one `char`.
+        out.extend(line[..written].iter().copied().map(char::from));
         out.push('\n');
     }
     out.push_str("-----END ");

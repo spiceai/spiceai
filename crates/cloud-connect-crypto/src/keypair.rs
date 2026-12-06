@@ -181,17 +181,21 @@ impl EncryptionKeypair {
     /// 5.8.2) PKCS#8 private key. The message never echoes the input.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
         let parsed = pem::parse(pem).ok().context(InvalidPrivateKeySnafu)?;
-        ensure!(parsed.tag() == PRIVATE_KEY_PEM_TAG, InvalidPrivateKeySnafu);
+        // Take the decoded bytes into the zeroizing buffer before any check
+        // can return, so a rejected document is wiped too.
+        let is_private_key = parsed.tag() == PRIVATE_KEY_PEM_TAG;
         let der = Zeroizing::new(parsed.into_contents());
+        ensure!(is_private_key, InvalidPrivateKeySnafu);
         let (suite, raw) = split_pkcs8(&der).context(InvalidPrivateKeySnafu)?;
         Self::from_private_key_bytes_for(suite, raw)
     }
 
     /// Serialize the private key as PKCS#8 PEM, for persistence.
     ///
-    /// No buffer holding the encoded key is ever freed without being zeroized:
-    /// the returned buffer zeroizes on drop, and the DER it is built from lives
-    /// only in zeroizing buffers. A caller that wants a `secrecy::SecretString`
+    /// No buffer of this crate's holding the encoded key is ever freed or left
+    /// behind without being zeroized: the returned buffer zeroizes on drop, the
+    /// key is written straight into a zeroizing DER buffer, and each base64
+    /// line is staged in a zeroizing line buffer. A caller that wants a `secrecy::SecretString`
     /// should build one from `as_str()` — that allocates exactly the length it
     /// needs, so the conversion does not strand a copy in a grown allocation,
     /// and the buffer here is wiped when it drops.
