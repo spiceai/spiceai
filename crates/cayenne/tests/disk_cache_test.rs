@@ -25,8 +25,8 @@ limitations under the License.
 
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Int64Array, RecordBatch};
 use async_trait::async_trait;
@@ -85,6 +85,10 @@ impl VolumeSpace for RoomyVolume {
     }
 }
 
+/// A file whose residency in the cache the store records as it receives
+/// each delete of it: its path, its size, and the residency probe.
+type DeleteWatch = (Path, u64, Arc<dyn ObjectStore>);
+
 /// The location's store as one node reaches it: counts the reads of data files
 /// and deletion vectors that reach the location, and can be taken down or made
 /// to fail deletes.
@@ -95,6 +99,9 @@ struct NodeStore {
     delete_requests: AtomicUsize,
     offline: AtomicBool,
     fail_deletes: AtomicBool,
+    delete_watch: Mutex<Option<DeleteWatch>>,
+    /// Whether the watched file was resident at each delete of it received.
+    cached_at_delete: Arc<Mutex<Vec<bool>>>,
 }
 
 impl NodeStore {
@@ -105,7 +112,23 @@ impl NodeStore {
             delete_requests: AtomicUsize::new(0),
             offline: AtomicBool::new(false),
             fail_deletes: AtomicBool::new(false),
+            delete_watch: Mutex::new(None),
+            cached_at_delete: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Record, as each delete of `path` arrives, whether `probe` finds its
+    /// `size` bytes resident.
+    fn watch_deletes(&self, path: &Path, size: u64, probe: &Arc<dyn ObjectStore>) {
+        *self.delete_watch.lock().expect("delete watch") =
+            Some((path.clone(), size, Arc::clone(probe)));
+    }
+
+    fn cached_at_delete(&self) -> Vec<bool> {
+        self.cached_at_delete
+            .lock()
+            .expect("cached at delete")
+            .clone()
     }
 
     fn take_data_reads(&self) -> usize {
@@ -183,6 +206,26 @@ impl ObjectStore for NodeStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         self.delete_requests.fetch_add(1, Ordering::SeqCst);
+        let watch = self.delete_watch.lock().expect("delete watch").clone();
+        let locations = match watch {
+            Some((watched, size, probe)) => {
+                let seen = Arc::clone(&self.cached_at_delete);
+                locations
+                    .then(move |location| {
+                        let (watched, probe, seen) =
+                            (watched.clone(), Arc::clone(&probe), Arc::clone(&seen));
+                        async move {
+                            if location.as_ref().is_ok_and(|location| *location == watched) {
+                                let cached = probe.get_range(&watched, 0..size).await.is_ok();
+                                seen.lock().expect("cached at delete").push(cached);
+                            }
+                            location
+                        }
+                    })
+                    .boxed()
+            }
+            None => locations,
+        };
         if self.fail_deletes.load(Ordering::SeqCst) || self.offline.load(Ordering::SeqCst) {
             return locations
                 .map(|location| {
@@ -698,31 +741,37 @@ async fn delete_evicts_before_store_delete() {
     assert!(resident(&node, &old_path, 0..old_size).await);
     write(&table, rows(1_000, 1_049), InsertOp::Overwrite).await;
 
-    // The first sweep observes the retirement; the second, after the
-    // retention, sends the delete, which the location refuses.
+    // The first sweep observes the retirement; a sweep after the retention
+    // sends the delete, which the location refuses.
     node.requests.fail_deletes.store(true, Ordering::SeqCst);
+    node.requests
+        .watch_deletes(&old_path, old_size, &node.probe);
     table.sweep_retired_files_now().await;
-    table.elapse_data_file_retention();
     // No reconciliation round has run since the overwrite (a writer's round
     // comes at open and every 5 minutes), so only the delete can evict it.
     assert!(
         resident(&node, &old_path, 0..old_size).await,
         "the retired file is still cached before the delete"
     );
-    let deletes = node.requests.delete_requests.load(Ordering::SeqCst);
+    assert_eq!(node.requests.delete_requests.load(Ordering::SeqCst), 0);
+    // Ending the retention also wakes the table's follow-up sweep, so either
+    // sweep may send the delete: the store checks the cache as it arrives.
+    table.elapse_data_file_retention();
     table.sweep_retired_files_now().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while node.requests.cached_at_delete().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let cached_at_delete = node.requests.cached_at_delete();
     assert!(
-        node.requests.delete_requests.load(Ordering::SeqCst) > deletes,
-        "the sweep sent the delete"
+        !cached_at_delete.is_empty() && cached_at_delete.iter().all(|cached| !cached),
+        "evicted before each delete was sent: {cached_at_delete:?}"
     );
     assert!(
         objects.head(&old_path).await.is_ok(),
         "the location refused the delete"
     );
-    assert!(
-        !resident(&node, &old_path, 0..old_size).await,
-        "evicted before the delete was sent"
-    );
+    assert!(!resident(&node, &old_path, 0..old_size).await);
 
     let live = node.data_files(&table, &data_url).await;
     assert_eq!(live.len(), 1);
