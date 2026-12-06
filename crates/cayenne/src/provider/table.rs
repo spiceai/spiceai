@@ -2887,6 +2887,26 @@ type TestPrePublishHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static
 #[cfg(test)]
 type TestBakeSlotHook = Box<dyn FnOnce(bool) + Send>;
 
+/// `wait`, calling `hook` the first time a poll of it is pending, so a test
+/// learns that the wait has begun rather than that it is about to.
+#[cfg(test)]
+fn fire_once_pending<F: std::future::Future>(
+    wait: F,
+    hook: Option<Box<dyn FnOnce() + Send>>,
+) -> impl std::future::Future<Output = F::Output> {
+    let mut wait = Box::pin(wait);
+    let mut hook = hook;
+    std::future::poll_fn(move |cx| {
+        let polled = wait.as_mut().poll(cx);
+        if polled.is_pending()
+            && let Some(hook) = hook.take()
+        {
+            hook();
+        }
+        polled
+    })
+}
+
 #[cfg(test)]
 type TestSchemaStatisticsLockProbe = (
     tokio::sync::oneshot::Sender<()>,
@@ -4154,9 +4174,12 @@ pub struct CayenneTableProvider {
     /// multi-thread runtime ([`super::compaction::try_spawn_compaction`]).
     maintenance_runtime: Option<tokio::runtime::Handle>,
     /// Set to `true` by [`Self::quiesce`] once it has closed maintenance, so a
-    /// maintenance task waiting for a lock a writer holds stops waiting
-    /// ([`Self::write_lock_unless_maintenance_closes`]). `maintenance_closed`
-    /// stays the flag every path checks; this only wakes a waiter.
+    /// maintenance wait that `quiesce` would otherwise wait for ends: the
+    /// write-driven task's wait for `write_lock`
+    /// ([`Self::write_lock_unless_maintenance_closes`]), a bake's wait for the
+    /// bake slot, a position-delete merge's wait for the visibility lock, and the
+    /// deletion-vector count's catalog read. `maintenance_closed` stays the flag
+    /// every path checks; this only wakes a waiter.
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
     /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
     /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
@@ -5077,8 +5100,8 @@ pub(crate) struct CompactionLock {
     /// Consumed on first fire.
     #[cfg(test)]
     deletion_vector_count_ended_hook: ParkingMutex<Option<TestPrePublishHook>>,
-    /// Test-only seam a position-delete protected-snapshot merge runs right
-    /// before it waits for the visibility lock. Consumed on first fire.
+    /// Test-only seam a position-delete protected-snapshot merge runs once its
+    /// wait for the visibility lock is pending. Consumed on first fire.
     #[cfg(test)]
     position_visibility_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
@@ -28111,12 +28134,13 @@ impl CayenneTableProvider {
     /// tick checks the flag set here, and the drain below waits out a pass that
     /// was already running, including one holding `compaction_lock` and a
     /// compaction trigger a periodic tick runs. Such a trigger returns promptly:
-    /// its waits outside `compaction_lock` (for the bake slot, for a position-delete
-    /// merge's `write_lock` and visibility lock, and for the deletion-vector
-    /// count's catalog read) end once maintenance closes, and its wait for a
-    /// whole-table reclaim permit within [`RECLAIM_PERMIT_CEILING_RECHECK`]. A
-    /// step holding `compaction_lock`, which the drain's barrier already waits
-    /// for, runs to its end, a position-delete rewrite's wait for writers
+    /// its waits outside `compaction_lock` (for the bake slot, for a
+    /// position-delete merge's visibility lock, and for the deletion-vector
+    /// count's catalog read) end once maintenance closes, as does the write-driven
+    /// task's wait for `write_lock`, and its wait for a whole-table reclaim
+    /// permit within [`RECLAIM_PERMIT_CEILING_RECHECK`]. A step holding
+    /// `compaction_lock`, which the drain's barrier already waits for, runs to
+    /// its end, a position-delete rewrite's waits for writers and publishes
     /// included.
     ///
     /// Reads and writes through this instance keep working; only maintenance
@@ -34759,7 +34783,8 @@ impl CayenneTableProvider {
     ) -> Result<bool> {
         // Committed/failed outcomes are recorded by the wrapper (which also owns
         // the duration); this body records every DECLINE, so the two together
-        // account for every attempt.
+        // account for every attempt, but for one stopped because its instance's
+        // maintenance closed, which records none.
         let table_name = self.table_metadata.table_name.as_str();
         // Position deletes are file-path scoped. If a protected-snapshot rewrite
         // races a writer that adds a position tombstone for one of the input
@@ -34825,18 +34850,17 @@ impl CayenneTableProvider {
         // stalled commit; `quiesce` waits for this pass, so the wait ends when
         // maintenance closes, releasing `write_lock` with the rest.
         let _position_visibility_guard = if serialize_position_deletes {
+            let visibility = self.visibility_lock_arc().lock_owned();
             #[cfg(test)]
-            {
-                let hook = self.compaction_lock.position_visibility_hook.lock().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
+            let visibility = fire_once_pending(
+                visibility,
+                self.compaction_lock.position_visibility_hook.lock().take(),
+            );
             let mut closed = self.maintenance_close.subscribe();
             tokio::select! {
                 biased;
                 _ = closed.wait_for(|closed| *closed) => return Ok(false),
-                guard = self.visibility_lock_arc().lock_owned() => Some(guard),
+                guard = visibility => Some(guard),
             }
         } else {
             None
@@ -58551,7 +58575,8 @@ mod tests {
     /// lock, which a write's publish holds, gives up when its table's maintenance
     /// closes, so `quiesce` does not wait for that publish. The test holds every
     /// publish, runs the trigger as a periodic tick does on a table with a merge
-    /// due, and quiesces the table while the merge waits.
+    /// due, and quiesces the table once the merge's wait is pending, holding
+    /// `write_lock`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn quiesce_ends_a_position_merges_wait_for_a_held_publish() {
         use super::super::compaction::CompactionRunner as _;
@@ -58596,9 +58621,11 @@ mod tests {
         let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx)
             .await
             .is_ok_and(|reached| reached.is_ok());
+        let write_lock_held_by_the_merge = provider.write_lock_arc().try_lock().is_err();
         let quiesced = tokio::time::timeout(Duration::from_secs(10), provider.quiesce())
             .await
             .is_ok();
+        let write_lock_released = provider.write_lock_arc().try_lock().is_ok();
         drop(held);
         let pass = tokio::time::timeout(Duration::from_secs(10), pass)
             .await
@@ -58608,7 +58635,9 @@ mod tests {
             (
                 protected_before.len(),
                 reached,
+                write_lock_held_by_the_merge,
                 quiesced,
+                write_lock_released,
                 pass,
                 provider.protected_snapshot_ids() == protected_before,
                 collect_id_value_pairs(&ctx, &provider, table_name).await,
@@ -58617,12 +58646,14 @@ mod tests {
                 3,
                 true,
                 true,
+                true,
+                true,
                 Some(Ok(false)),
                 true,
                 vec![(0, 0), (1, 10), (2, 20)]
             ),
             "quiescing ends a position-delete merge's wait for a held publish, the \
-             merge does not run, and every row stays"
+             merge releases `write_lock` and does not run, and every row stays"
         );
     }
 
