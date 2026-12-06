@@ -1,5 +1,5 @@
 name: object-native-read-cache
-duration: 268s
+duration: 280s
 tags: [long]
 description: >
   Read latency and store traffic of a Cayenne dataset whose data files are in
@@ -23,7 +23,7 @@ variants:
   cache-off:
     spicepod:
       runtime:
-        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '16', cayenne_disk_cache_mb: '0' }
+        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '16' }
         state: &slow-lake
           location: s3://${sources.slow-lake.bucket}/state/
           params:
@@ -41,7 +41,7 @@ variants:
   segment-2g:
     spicepod:
       runtime:
-        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '2048', cayenne_disk_cache_mb: '0' }
+        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '2048' }
         state: *slow-lake
 
 spicepod:
