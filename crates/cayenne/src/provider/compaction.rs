@@ -325,6 +325,13 @@ where
 /// from a destructor: with no dedicated compaction runtime and no current
 /// runtime it spawns on `fallback`, and with none of them it drops `future`
 /// unrun and returns `None` rather than panicking.
+///
+/// Only a multi-thread `fallback` is used. Its workers run the pass with no
+/// thread driving the runtime, whereas a current-thread runtime runs a task only
+/// while a thread is inside its `block_on`. The runtime a table was opened on may
+/// be idle, its `block_on` returned and nothing driving it, so a pass spawned
+/// there would wait unpolled, keeping the write-driven task claimed and every
+/// drain of the table waiting for it.
 pub(crate) fn try_spawn_compaction<F>(
     fallback: Option<&Handle>,
     future: F,
@@ -337,7 +344,16 @@ where
         .read()
         .clone()
         .or_else(|| Handle::try_current().ok())
-        .or_else(|| fallback.cloned())?;
+        .or_else(|| {
+            fallback
+                .filter(|runtime| {
+                    matches!(
+                        runtime.runtime_flavor(),
+                        tokio::runtime::RuntimeFlavor::MultiThread
+                    )
+                })
+                .cloned()
+        })?;
     Some(handle.spawn(future))
 }
 
