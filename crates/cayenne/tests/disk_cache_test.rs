@@ -527,6 +527,66 @@ async fn restart_serves_from_disk_cache_on_data_store() {
     );
 }
 
+/// A file removed while the cache was off for a run (a run without it) is
+/// evicted by the reconciliation the table starts when it opens with the
+/// cache again, with no call naming the file: a removal made while the cache
+/// is off is not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_removed_while_the_cache_was_off_is_evicted_at_the_next_open() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = TempDir::new().expect("cache dir");
+    let data_url;
+    let (old_path, old_size);
+    {
+        let cache = open_cache(&dir, 64 << 20).await;
+        let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
+        data_url = node.data_url("orders");
+        let table = node.create("orders", &data_url).await;
+        write(&table, rows(1, 100), InsertOp::Append).await;
+        let files = node.data_files(&table, &data_url).await;
+        assert_eq!(files.len(), 1, "{files:?}");
+        (old_path, old_size) = files[0].clone();
+        read_through(&node, &cache, &files).await;
+        cache.close().await.expect("close the cache");
+    }
+    {
+        // The cache is off for this run: the file is retired and reclaimed.
+        let node = Node::open(&objects, Access::Writer, None).await;
+        let table = node.open_table("orders", &data_url).await;
+        write(&table, rows(1_000, 1_049), InsertOp::Overwrite).await;
+        table.reclaim_retired_snapshots_now().await;
+        assert!(
+            matches!(
+                objects.head(&old_path).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "the file was deleted from the location"
+        );
+    }
+
+    let cache = open_cache(&dir, 64 << 20).await;
+    let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
+    assert!(
+        cache.stats().resident_bytes >= old_size,
+        "the file's blocks are still on disk at open: {:?}",
+        cache.stats()
+    );
+    let _table = node.open_table("orders", &data_url).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while cache.stats().evicted_bytes_unreferenced < old_size {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not evicted after the open: {:?}",
+            cache.stats()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let stats = cache.stats();
+    assert_eq!(stats.evicted_bytes_unreferenced, old_size, "{stats:?}");
+    assert_eq!(stats.entries, 0, "{stats:?}");
+    assert!(!resident(&node, &old_path, 0..old_size).await);
+}
+
 /// A retired file stays cached while a scan that started before its retirement
 /// may still read it, and is evicted once its retention has passed; the live
 /// files stay.

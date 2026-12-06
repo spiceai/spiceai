@@ -498,6 +498,13 @@ Retirement timers are in memory. After a restart they restart from the
 retired set, so retired files can hold budget for up to an hour after a
 restart.
 
+Removals made while the cache is off for a run (a slab it could not read, the
+directory locked, or the cache turned off in the configuration) are not lost:
+the round each table runs when it opens with the cache again evicts every
+cached file its committed state no longer keeps, and a data file's name is
+written once and never reused, so no other bytes can appear under a cached
+name in the meantime.
+
 ## On-disk format
 
 ### Layout
@@ -774,7 +781,7 @@ progress or finds the entry written.
 | Cache directory unwritable at open | Open fails; the runtime logs a warning with the cause and runs without the cache. Reads go to the store. | Crate (open error); runtime (`install_disk_cache`) |
 | Cache directory made unwritable while running | Entry writes fail and are counted; reads are served from the store and nothing is cached. | Crate |
 | Cache directory deleted while running | Reads are served from the store; failures are counted. | Crate |
-| Volume filled by another writer | The next check (within 1 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
+| Volume filled by another writer | The next check (within 5 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
 | Disk full on an entry write | The write fails and is counted; the read already returned its bytes. | Crate |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched from the store. | Crate |
 | Corrupt `.idx` or `.del` at open | That slab is quarantined; the others open, and one WARN counts the quarantined files. | Crate + Cayenne |
