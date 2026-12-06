@@ -464,6 +464,7 @@ pub trait BlockStore: Send + Sync + Debug {
 
     /// True when the index lists the block. Reads nothing from disk, so the
     /// block may still fail verification on `get`.
+    #[cfg(any(test, feature = "test-util"))]
     fn contains(&self, key: &BlockKey) -> bool;
 
     /// Drops the entry if present. The removal survives a restart.

@@ -2253,6 +2253,7 @@ impl BlockStore for SlabStore {
             .and(listed)
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn contains(&self, key: &BlockKey) -> bool {
         self.index.read().contains_key(&key.digest())
     }
