@@ -164,7 +164,9 @@ impl CayenneStagedAppend {
         staging_snapshot_id: String,
         row_count: u64,
     ) -> Self {
-        // An append at its final keys commits to the snapshot it wrote into.
+        // An append at its final keys targets the snapshot it writes into, which
+        // a rewrite may replace before it commits
+        // (`PreparedStagedAppend::commit_target_snapshot_id`).
         let target_snapshot_id = table
             .uncommitted_files()
             .final_key_directory(&staging_snapshot_id)
@@ -855,6 +857,23 @@ impl PreparedStagedAppend {
         }
     }
 
+    /// The snapshot this append commits to. An append into the current snapshot
+    /// at its final keys commits to the snapshot current now, under the apply's
+    /// locks, which a rewrite may have replaced since the append started (see
+    /// `commit_final_key_write`); every other append commits to its target.
+    fn commit_target_snapshot_id(&self) -> String {
+        if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
+            let current = self.table.get_current_snapshot_id();
+            if self
+                .table
+                .final_key_write_may_follow(&self.staging_snapshot_id, &current)
+            {
+                return current;
+            }
+        }
+        self.target_snapshot_id.clone()
+    }
+
     fn ensure_current_snapshot_target_unchanged(&self) -> Result<()> {
         if self.target_kind != StagingWalTargetKind::CurrentSnapshot {
             return Ok(());
@@ -864,9 +883,17 @@ impl PreparedStagedAppend {
         if current_snapshot_id == self.target_snapshot_id {
             return Ok(());
         }
-        // An append at its final keys has no staging WAL to resolve: it is not
-        // committed, its files are orphans, and it can be retried.
+        // An append at its final keys has no staging WAL to resolve. It commits
+        // into a snapshot a rewrite published while it wrote
+        // ([`Self::commit_target_snapshot_id`]); after any other replacement it
+        // is not committed, its files are orphans, and it can be retried.
         if self.table.is_final_key_write(&self.staging_snapshot_id) {
+            if self
+                .table
+                .final_key_write_may_follow(&self.staging_snapshot_id, &current_snapshot_id)
+            {
+                return Ok(());
+            }
             return Err(Error::WriteConflict {
                 table: self.table.table_name().to_string(),
             });
@@ -916,7 +943,10 @@ impl PreparedStagedAppend {
         let _fence = self.table.lock_listing_fence_write_owned().await;
         self.ensure_current_snapshot_target_unchanged()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &self.commit_target_snapshot_id(),
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -956,7 +986,10 @@ impl PreparedStagedAppend {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
         self.ensure_current_snapshot_target_unchanged()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &self.commit_target_snapshot_id(),
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -981,8 +1014,9 @@ impl PreparedStagedAppend {
         self.table.table_id()
     }
 
-    /// The snapshot containing this prepared append's complete post-commit
-    /// contents.
+    /// The snapshot this prepared append targets. An append at its final keys
+    /// into the current snapshot commits into the snapshot a rewrite published
+    /// meanwhile, when one did ([`Self::commit_target_snapshot_id`]).
     #[must_use]
     pub fn target_snapshot_id(&self) -> &str {
         &self.target_snapshot_id
@@ -1330,7 +1364,10 @@ impl CayenneTableProvider {
         }
 
         let staging_snapshot_id = Self::new_staging_snapshot_id();
-        if !self.begin_final_key_write(&staging_snapshot_id, &self.get_current_snapshot_id()) {
+        if !self
+            .begin_final_key_write_into_current(&staging_snapshot_id)
+            .1
+        {
             self.clear_new_staging_snapshot_dir(&staging_snapshot_id)
                 .await?;
             self.mark_staging_may_have_files(&staging_snapshot_id);

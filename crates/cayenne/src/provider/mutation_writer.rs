@@ -673,31 +673,38 @@ impl<'a> AppendMutationWriter<'a> {
                 // bare ProtectedSnapshot).
                 let stage_on_conflict = may_have_on_conflict_deletions || pending_pk_deletions;
 
-                let (staging_snapshot_id, target_snapshot_id, target_kind) = if stage_on_conflict {
-                    let (staging_snapshot_id, target_snapshot_id) =
-                        CayenneTableProvider::new_staging_snapshot_id_pair();
-                    (
-                        staging_snapshot_id,
-                        target_snapshot_id,
-                        StagingWalTargetKind::ProtectedSnapshot,
-                    )
-                } else {
-                    (
-                        CayenneTableProvider::new_staging_snapshot_id(),
-                        self.table.get_current_snapshot_id(),
-                        StagingWalTargetKind::CurrentSnapshot,
-                    )
-                };
                 let target_size_bytes = self.context.target_file_size_bytes();
                 // On an object store a table in the object-native location writes
                 // each file once, at its final key in the snapshot it commits to.
                 // A new protected snapshot then commits once, at finalize, in one
                 // record with the deletes that hide the rows it replaces
                 // (`CayenneCdcWrite::finish`); nothing below commits it.
-                if !self
-                    .table
-                    .begin_final_key_write(&staging_snapshot_id, &target_snapshot_id)
-                {
+                let (staging_snapshot_id, target_snapshot_id, target_kind, at_final_keys) =
+                    if stage_on_conflict {
+                        let (staging_snapshot_id, target_snapshot_id) =
+                            CayenneTableProvider::new_staging_snapshot_id_pair();
+                        let at_final_keys = self
+                            .table
+                            .begin_final_key_write(&staging_snapshot_id, &target_snapshot_id);
+                        (
+                            staging_snapshot_id,
+                            target_snapshot_id,
+                            StagingWalTargetKind::ProtectedSnapshot,
+                            at_final_keys,
+                        )
+                    } else {
+                        let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
+                        let (target_snapshot_id, at_final_keys) = self
+                            .table
+                            .begin_final_key_write_into_current(&staging_snapshot_id);
+                        (
+                            staging_snapshot_id,
+                            target_snapshot_id,
+                            StagingWalTargetKind::CurrentSnapshot,
+                            at_final_keys,
+                        )
+                    };
+                if !at_final_keys {
                     self.table
                         .clear_new_staging_snapshot_dir(&staging_snapshot_id)
                         .await?;
@@ -1988,7 +1995,8 @@ impl<'a> AppendMutationWriter<'a> {
         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
         if !self
             .table
-            .begin_final_key_write(&staging_snapshot_id, &self.table.get_current_snapshot_id())
+            .begin_final_key_write_into_current(&staging_snapshot_id)
+            .1
         {
             self.table
                 .clear_new_staging_snapshot_dir(&staging_snapshot_id)

@@ -1,0 +1,31 @@
+version: v1
+kind: Spicepod
+name: verify-flightsql-result-schema
+runtime:
+  caching:
+    sql_results: { enabled: false }
+    search_results: { enabled: false }
+embeddings:
+  - name: potion
+    from: model2vec:minishlab/potion-base-8M
+datasets:
+  - from: s3://spiceai-demo-datasets/tpch/supplier/
+    name: supplier
+    description: TPC-H suppliers (10,000 rows, public S3)
+    params: { file_format: parquet }
+    acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: s_suppkey }
+    columns:
+      - name: s_comment
+        full_text_search:
+          enabled: true
+          index_store: file
+          row_id: [s_suppkey]
+        embeddings:
+          - from: potion
+            row_id: [s_suppkey]
+      - name: s_name
+        full_text_search:
+          enabled: true
+          row_id: [s_suppkey]
+      - name: s_nationkey
+        metadata: { vectors: filterable }

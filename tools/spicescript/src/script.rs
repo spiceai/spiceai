@@ -44,6 +44,11 @@ pub enum Tag {
     /// runners have no Docker, so every source must be `files`, `mock-http` or
     /// `duckdb`.
     MacosSmoke,
+    /// Needs a resource that costs money while it runs and that CI starts only
+    /// on request, such as a Databricks Spark Connect cluster: the scheduled
+    /// live run on trunk runs `--exclude-tag manual`, and a `trunk_tests.yml`
+    /// dispatch with `manual_live` set starts the resource and runs these too.
+    Manual,
 }
 
 /// Source kinds that run on the host rather than in a container.
@@ -3711,8 +3716,15 @@ mod tests {
             .expect_err("unknown tag");
         assert_eq!(
             error.to_string(),
-            "unknown variant `slow`, expected `long` or `macos-smoke`"
+            "unknown variant `slow`, expected one of `long`, `macos-smoke`, `manual`"
         );
+    }
+
+    #[test]
+    fn tags_parse_manual() {
+        let script =
+            Script::parse("name: s\ntags: [manual]\nspicepod: {}\nsteps: []").expect("tags parse");
+        assert_eq!(script.tags, vec![Tag::Manual]);
     }
 
     #[test]

@@ -191,7 +191,11 @@ every source of such a script must be `files`, `mock-http` or `duckdb` (which
 run on the host), and the parser refuses any other. Keep that set small: it is
 the macOS coverage of what differs by platform (file-mode acceleration on its
 filesystem, loading the host's DuckDB library, the CLI, the protocols), not a
-second copy of the suite. Write the list on
+second copy of the suite. `manual` marks a `live/` script that needs a
+resource CI starts only on request because it costs money while it runs (the
+Databricks Spark Connect cluster): the scheduled `spicescript: live` job runs
+`--exclude-tag manual`, and `gh workflow run trunk_tests.yml -f manual_live=true`
+starts the resource and runs those scripts too. Write the list on
 one line with plain names (`tags: [long]`), since CI selects those scripts by
 that line; a block list, a list over several lines, a quoted or escaped name,
 and unknown or duplicate tags are rejected.
@@ -846,7 +850,7 @@ Defaults (`defaults:`):
 - **Clusters:** `single-node: <reason>` makes `--cluster` skip the script with that reason, for what it cannot see in the spicepod up front (datasets a `spice` step adds while the script runs); `cluster: { executors, spare, containers }`, and `cluster-partition-by: { <dataset or *>: <column> }` for `--cluster` runs. `containers: true` runs each executor in a container of its own on the host's network (Linux only; elsewhere the script is skipped), with the work and script directories mounted, from `ubuntu:26.04` or the image `--executor-image` names. Behind a rootless Docker daemon, whose host network is not this machine's, the executors run on the bridge network instead: their ports and the script's object store sources are published on every interface, which reaches them at this machine's routable address as well as loopback, the nodes advertise that address, and the spicepod names the sources at it. Each object store then has a secret of its own. The spicepod of such a script may name only `rustfs`, `files` and `duckdb` sources; its other sources, such as an oracle, stay on loopback, and a spicepod that names one is refused. Each executor writes shuffle output to its own `/tmp`, so a stage reads another executor's output over the network, as on separate hosts; a spicepod that sets `runtime.query.temp_directory` to a shared path undoes this, since an executor reads a peer's shuffle file from disk wherever its path exists.
 - **Scheduling:**
   - `exclusive: true` runs the script alone, its instances one after another;
-  - `run-variants: side-by-side` runs variants that work together (a snapshot writer and its reader) a step at a time, as one job.
+  - `run-variants: side-by-side` runs variants that work together (object-native replicas on one state location) a step at a time, as one job.
 
 After the run, every instance's final answer to each query is compared with the
 first instance's, so variants and binaries must agree even where a query names
@@ -1028,6 +1032,20 @@ handle failures that depend on timing:
 - `pattern: <regex>`: the signature must match it, for a failure whose
   details vary too much to list around a stable core (which reader saw a
   torn read, which operator ran out of memory).
+
+A fourth ties a failure to the one that causes it, which a signature alone
+cannot do:
+
+- `with: { key, capture, cause-capture }`: the failure is expected only when
+  the check named by `key` (same run and instance) failed too, `capture`'s
+  first group finds at least one value in this failure's message, and every
+  value it finds is among those `cause-capture` finds in the other's. A
+  rebuild that also reloads a dataset is one example: a reload is expected
+  only for a dataset the rebuild names. A failed `assert-log` lists the whole
+  lines each `lacks` or `count` matched (up to 20) under its problem for this;
+  a failure that matched more than it lists is never explained by `with`. A
+  failure that matches the signature but not `with` is reported as changed,
+  with the reason; recording keeps `with`.
 
 A generated query is labeled with the known defect shapes it uses (`not`,
 `decimal-int`, …): the names `avoid:` takes. Passing scripts avoid them, the
