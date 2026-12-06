@@ -3230,6 +3230,11 @@ pub struct CayenneTableProvider {
     /// first fire.
     #[cfg(test)]
     test_pre_publish_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// Test-only seam fired inside a protected-snapshot merge's plan, after it
+    /// reads the pending-delete floor and before it notes a snapshot that floor
+    /// held back. Consumed on first fire.
+    #[cfg(test)]
+    test_merge_floor_read_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
     /// Test-only seam fired after a seq-prefix bake has built its deletion-index
     /// prune off the listing fence and before it takes the fence to publish it, so
     /// a test can scan, or republish table state, inside that window. Consumed on
@@ -3979,6 +3984,15 @@ pub struct CayenneTableProvider {
     /// For a table in the object-native location whose outcome is unknown:
     /// it has asked for its dataset to be reopened. Shared by every clone.
     reopen_requested: Arc<AtomicBool>,
+    /// Set when a protected-snapshot merge or bake left a snapshot out because a
+    /// delete still in the mem tier capped its fence, and cleared when a pass is
+    /// asked for after a clear of the tier. See
+    /// [`CayenneTableProvider::note_merge_held_back_by_pending_delete`].
+    merge_held_back_by_pending_delete: Arc<AtomicBool>,
+    /// How many clears of the mem tier have run, so a merge that read the
+    /// pending-delete floor before a clear learns that the clear may have missed
+    /// its note.
+    mem_tier_clears: Arc<AtomicU64>,
     /// For a table in the object-native location: the files its writers have put
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
@@ -5970,13 +5984,26 @@ fn protected_snapshot_size_tier(bytes: u64, base_bytes: u64, growth: u64) -> u32
 }
 
 /// The warning for a write-driven compaction pass on table `table` that failed
-/// with `error`.
-fn post_write_compaction_failed_message(table: &str, error: &dyn std::fmt::Display) -> String {
-    format!(
-        "Failed to compact table '{table}' after a write, so queries read its unmerged files \
-         until a later compaction succeeds; compaction runs again after later writes. See \
-         https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {error}"
-    )
+/// with `error`. `refuses_writes` when the table refuses writes until it is
+/// reloaded because a commit's outcome is unknown: `error` then says what it
+/// refuses and how it reloads, and queries may be refused too.
+fn post_write_compaction_failed_message(
+    table: &str,
+    error: &dyn std::fmt::Display,
+    refuses_writes: bool,
+) -> String {
+    if refuses_writes {
+        format!(
+            "Failed to compact table '{table}' after a write, and it refuses writes until it is \
+             reloaded. Cause: {error}"
+        )
+    } else {
+        format!(
+            "Failed to compact table '{table}' after a write, so queries read its unmerged files \
+             until a later compaction succeeds; compaction runs again after later writes. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {error}"
+        )
+    }
 }
 
 /// Select which same-size protected snapshots to consolidate this pass.
@@ -13628,6 +13655,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_merge_floor_read_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_bake_input_hook: Arc::new(ParkingMutex::new(None)),
@@ -13856,6 +13885,8 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
             reopen_requested: Arc::new(AtomicBool::new(false)),
+            merge_held_back_by_pending_delete: Arc::new(AtomicBool::new(false)),
+            mem_tier_clears: Arc::new(AtomicU64::new(0)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
@@ -16339,6 +16370,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_publish_hook: Arc::clone(&self.test_pre_publish_hook),
             #[cfg(test)]
+            test_merge_floor_read_hook: Arc::clone(&self.test_merge_floor_read_hook),
+            #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::clone(&self.test_pre_bake_prune_publish_hook),
             #[cfg(test)]
             test_bake_input_hook: Arc::clone(&self.test_bake_input_hook),
@@ -16499,6 +16532,8 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
             reopen_requested: Arc::clone(&self.reopen_requested),
+            merge_held_back_by_pending_delete: Arc::clone(&self.merge_held_back_by_pending_delete),
+            mem_tier_clears: Arc::clone(&self.mem_tier_clears),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
@@ -33466,10 +33501,11 @@ impl CayenneTableProvider {
             }
             Ok(false) => {}
             Err(error) => {
+                let refuses_writes = self.publication_outcome_unknown.load(Ordering::Acquire);
                 tracing::warn!(
                     table,
                     "{}",
-                    post_write_compaction_failed_message(table, error)
+                    post_write_compaction_failed_message(table, error, refuses_writes)
                 );
             }
         }
@@ -33533,9 +33569,12 @@ impl CayenneTableProvider {
     /// Chooses the inputs of one protected-snapshot merge pass: the oldest runs no
     /// running merge claims, at or below the delete fence, from the lowest size
     /// tier with `min_runs` runs that fits the pass budget, with the deletion
-    /// state captured alongside them under the listing fence. It takes no other
-    /// lock and records nothing, so the write-driven compaction task can ask it
-    /// before it queues for `write_lock` ([`Self::protected_merge_would_select`]).
+    /// state captured alongside them under the listing fence. It takes no lock
+    /// a writer holds besides that fence's read side, and records no compaction
+    /// outcome (it logs a candidate it cannot size, and notes a run a pending
+    /// mem-tier delete holds back), so the write-driven compaction task can ask
+    /// it before it queues for `write_lock`
+    /// ([`Self::protected_merge_would_select`]).
     async fn plan_protected_snapshot_merge(
         &self,
         max_inputs: usize,
@@ -33587,6 +33626,7 @@ impl CayenneTableProvider {
             // mem tier below it (cross-shard / off-fence commit reorder), so cap
             // the fence strictly below that pending floor; the floor also gates
             // the eligibility filter below.
+            let clears_before_floor = self.mem_tier_clear_count();
             let (fence_max_delete_seq, pending_floor) = self
                 .protected_snapshot_merge_fence_and_floor(
                     self.protected_merge_delete_fence(&deletion_snapshot),
@@ -33598,7 +33638,8 @@ impl CayenneTableProvider {
             // tagged higher would demote rows exempt from deletions in
             // `(fence, threshold]` and mask them — a hot upsert key loses its
             // only live version until the next commit. Excluded inputs become
-            // eligible when the pending floor advances at the next checkpoint.
+            // eligible when a clear of the tier lifts the cap, and that clear
+            // asks for the pass (`note_merge_held_back_by_pending_delete`).
             // With no pending floor the fence is the durable max: no deletion
             // above it exists, and filtering would only starve compaction.
             //
@@ -33612,6 +33653,11 @@ impl CayenneTableProvider {
                 })
                 .map(|&(id, _)| id.clone())
                 .collect();
+            if ids.len() < unclaimed.len() {
+                #[cfg(test)]
+                self.run_test_merge_floor_read_hook().await;
+                self.note_merge_held_back_by_pending_delete(clears_before_floor);
+            }
             if ids.len() < 2 {
                 return Err(ProtectedMergeDecline::AboveDeleteFence {
                     fence_max_delete_seq,
@@ -33659,6 +33705,8 @@ impl CayenneTableProvider {
         // + file count. Sizes drive the size-tier selection and reveal the size
         // distribution (e.g. one carried-forward merged snapshot dwarfing the
         // small new deltas). This is diagnostic I/O outside the fence.
+        #[cfg(test)]
+        self.test_mem_tier_step("ProtectedMergeSizing").await;
         let sizing_start = std::time::Instant::now();
         let mut sized_candidates: Vec<(String, i64, u64)> = Vec::with_capacity(candidates.len());
         for (snapshot_id, threshold) in &candidates {
@@ -33746,9 +33794,23 @@ impl CayenneTableProvider {
     /// Whether a protected-snapshot merge pass would choose inputs now. The
     /// write-driven compaction task asks before it queues for `write_lock`, so it
     /// makes no writer wait for a pass with nothing to merge. The pass chooses
-    /// again under the lock and can still decline.
+    /// again under the lock and can still decline. `false` once [`Self::quiesce`]
+    /// closes maintenance first: the planner only reads, so dropping it mid-sizing
+    /// leaves nothing behind, and the close does not wait for its storage reads.
     async fn protected_merge_would_select(&self) -> bool {
-        self.plan_protected_snapshot_merge(usize::MAX).await.is_ok()
+        // The merge under the lock declines at these gates, so its check reads
+        // nothing past them.
+        if self.is_maintenance_closed() || self.ensure_publication_outcome_known().is_err() {
+            return false;
+        }
+        let mut closed = self.maintenance_close.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => false,
+            plan = self.plan_protected_snapshot_merge(usize::MAX) => {
+                plan.is_ok() && !self.is_maintenance_closed()
+            }
+        }
     }
 
     /// Records a protected-snapshot merge pass that chose no inputs: its
@@ -34759,6 +34821,7 @@ impl CayenneTableProvider {
             thresholds,
             fence_max_delete_seq,
             pending_floor,
+            clears_before_floor,
             deletion_snapshot,
             snapshot_at_capture,
         ) = {
@@ -34788,6 +34851,7 @@ impl CayenneTableProvider {
             // Cap below the smallest still-pending mem-tier delete so a reordered
             // pending delete below the durable max is never tagged as baked; the
             // floor also gates the prefix eligibility stop below.
+            let clears_before_floor = self.mem_tier_clear_count();
             let (fence_max_delete_seq, pending_floor) = self
                 .protected_snapshot_merge_fence_and_floor(
                     self.protected_merge_delete_fence(&deletion_snapshot),
@@ -34797,6 +34861,7 @@ impl CayenneTableProvider {
                 thresholds,
                 fence_max_delete_seq,
                 pending_floor,
+                clears_before_floor,
                 deletion_snapshot,
                 snapshot_at_capture,
             )
@@ -34839,10 +34904,11 @@ impl CayenneTableProvider {
             // key's live version. Thresholds are allocated sequences in creation
             // order and the `<= T` prune needs a contiguous oldest prefix, so
             // stopping at the first above-fence input keeps the maximal sound
-            // prefix; the rest become eligible when the pending floor advances
-            // at the next checkpoint.
+            // prefix; the rest become eligible when a clear of the tier lifts
+            // the cap, and that clear asks for the pass.
             if pending_floor.is_some() && threshold > fence_max_delete_seq {
                 stopped_early = Some("above_fence");
+                self.note_merge_held_back_by_pending_delete(clears_before_floor);
                 break;
             }
             // On-disk bytes, sized as the size-tier path sizes its candidates.
@@ -37107,6 +37173,46 @@ impl CayenneTableProvider {
         (fence, pending_floor)
     }
 
+    /// How many clears of the mem tier have run. A merge reads it before it reads
+    /// the pending-delete floor, and passes it to
+    /// [`Self::note_merge_held_back_by_pending_delete`].
+    fn mem_tier_clear_count(&self) -> u64 {
+        self.mem_tier_clears.load(Ordering::SeqCst)
+    }
+
+    /// Note that a merge left a protected snapshot out because a delete still in
+    /// the mem tier capped its fence; `clears_before_floor` is
+    /// [`Self::mem_tier_clear_count`] as the merge read it before the floor.
+    ///
+    /// The snapshot can merge once a clear of the tier lifts the cap, and no write
+    /// may follow to ask for that pass, so the clear asks
+    /// ([`Self::schedule_merge_held_back_by_pending_delete`]). A clear that ran
+    /// after the merge read the floor may have looked before this note, so the
+    /// merge then asks itself. The count and the note are sequentially consistent:
+    /// either the clear sees the note, or this sees the clear's count.
+    fn note_merge_held_back_by_pending_delete(&self, clears_before_floor: u64) {
+        self.merge_held_back_by_pending_delete
+            .store(true, Ordering::SeqCst);
+        if self.mem_tier_clears.load(Ordering::SeqCst) != clears_before_floor {
+            self.schedule_merge_held_back_by_pending_delete();
+        }
+    }
+
+    /// Ask for the compaction a merge noted it held back for a delete still in the
+    /// mem tier, once a pass is due. The note stays until a pass is asked for, so a
+    /// clear that finds none due leaves it for the next one.
+    fn schedule_merge_held_back_by_pending_delete(&self) {
+        if self
+            .merge_held_back_by_pending_delete
+            .load(Ordering::SeqCst)
+            && self.post_write_compaction_due()
+        {
+            self.merge_held_back_by_pending_delete
+                .store(false, Ordering::SeqCst);
+            self.schedule_post_write_compaction();
+        }
+    }
+
     /// Clear ALL cached deletion vectors, insert records, and protected
     /// snapshots, unconditionally.
     ///
@@ -38009,6 +38115,17 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_pre_publish_hook(&self) {
         let hook = self.test_pre_publish_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook between a protected-snapshot merge's
+    /// read of the pending-delete floor and its note of a snapshot held back. See
+    /// [`Self::test_merge_floor_read_hook`].
+    #[cfg(test)]
+    async fn run_test_merge_floor_read_hook(&self) {
+        let hook = self.test_merge_floor_read_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -45319,6 +45436,9 @@ impl CayenneTableProvider {
             }
             drop(guards);
         }
+        // The clear may have lifted the cap a pending delete put on a merge's fence.
+        self.mem_tier_clears.fetch_add(1, Ordering::SeqCst);
+        self.schedule_merge_held_back_by_pending_delete();
         // Release the flushed bytes of every shard back to the process-global budget
         // once; survivor bytes stay resident. Bump the structural epoch once.
         crate::provider::mem_tier_budget::release_bytes(released_total);
@@ -46703,7 +46823,8 @@ impl CayenneTableProvider {
         // files count toward the small-file trigger, and a keyed fold adds a
         // protected snapshot. The scheduler starts one only when it is due, and
         // a merge that declines because the caller still holds `write_lock`
-        // waits for it and runs holding it once the caller releases it.
+        // waits for it, when a merge would choose inputs, and runs holding it
+        // once the caller releases it.
         self.schedule_post_write_compaction();
 
         // Persist table stats from the checkpoint write (best-effort; logs on
@@ -58677,11 +58798,27 @@ mod tests {
     #[test]
     fn the_post_write_compaction_warning_names_the_table_its_impact_and_its_cause() {
         assert_eq!(
-            post_write_compaction_failed_message("orders", &"Object store error: timed out"),
+            post_write_compaction_failed_message("orders", &"Object store error: timed out", false),
             "Failed to compact table 'orders' after a write, so queries read its unmerged files \
              until a later compaction succeeds; compaction runs again after later writes. See \
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
              error: timed out"
+        );
+        // A commit whose outcome is unknown: the cause says what the table refuses
+        // and how it reloads, so the warning promises no reads.
+        let unresolved = unresolved_commit_error(
+            "orders".to_string(),
+            "a compaction",
+            &"connection reset",
+            &"timed out",
+            true,
+        );
+        assert_eq!(
+            post_write_compaction_failed_message("orders", &unresolved, true),
+            format!(
+                "Failed to compact table 'orders' after a write, and it refuses writes until it is \
+                 reloaded. Cause: {unresolved}"
+            )
         );
     }
 
@@ -74222,21 +74359,154 @@ mod tests {
         );
     }
 
-    /// REGRESSION: the seq-prefix bake has the same above-fence hazard as the
-    /// size-tier subset pass — its older prefix can contain a snapshot whose
-    /// merge-on-read threshold exceeds the capped fence (a key updated at least
-    /// `BAKE_KEEP_RECENT_SNAPSHOTS` snapshots ago), and folding it retags that
-    /// key's live row at the fence, so scans re-apply the `(fence, threshold]`
-    /// supersede deletes and the row vanishes. The bake must stop its prefix at
-    /// the first above-fence input while a pending mem-tier delete caps the
-    /// fence, and still bake the eligible below-fence prefix.
-    #[tokio::test]
-    async fn bake_stops_prefix_at_first_input_above_delete_fence() {
+    /// A protected-snapshot merge held back by a delete still in the mem tier runs
+    /// once a checkpoint makes that delete durable, with no write after it: the
+    /// merge notes the runs it left, and the checkpoint's clear of the tier, which
+    /// lifts the fence's cap, asks for the pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkpoint_that_lifts_the_delete_fence_runs_the_merge_it_held_back() {
         use arrow::datatypes::{DataType, Field, Schema};
 
         let ctx = SessionContext::new();
         let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
-            "bake_fence_exclusion",
+            "checkpoint_lifts_the_delete_fence",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_trigger_protected_snapshots: 2,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        // Three upserts of one key, each its own protected snapshot, while the
+        // compaction lock keeps the write-driven pass from merging them.
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected_count = 0;
+        for _ in 0..100 {
+            protected_count = provider.protected_snapshots.load_full().len();
+            if protected_count >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        // The table's write-driven maintenance has nothing running or queued.
+        let settled = |provider: &CayenneTableProvider| {
+            let provider = provider.clone_for_write();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while provider
+                        .post_write_maintenance
+                        .scheduled
+                        .load(Ordering::Acquire)
+                        || !provider.post_write_maintenance.state.lock().is_empty()
+                        || provider.post_write_compaction_state.load(Ordering::Acquire)
+                            != COALESCED_TASK_IDLE
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        // The writes' own maintenance finishes first.
+        let settled_after_writes = settled(&provider).await;
+        let protected_after_writes = provider.protected_snapshots.load_full().len();
+
+        // A delete still in the mem tier caps the fence below the newest snapshot's
+        // threshold: the two older runs merge, and the merged run and the newest
+        // are then held back.
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), durable_max, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let first = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .ok();
+        let held_back = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .ok();
+        // Nothing asks for a pass while the delete stays in the tier.
+        let settled_held_back = settled(&provider).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let protected_held_back = provider.protected_snapshots.load_full().len();
+
+        // The checkpoint makes the delete durable; nothing writes after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "checkpoint_lifts_the_delete_fence").await;
+        assert_eq!(
+            (
+                protected_count,
+                (settled_after_writes, protected_after_writes),
+                first,
+                held_back,
+                (settled_held_back, protected_held_back),
+                checkpointed,
+                merged,
+                pairs
+            ),
+            (
+                3,
+                (true, 3),
+                Some(true),
+                Some(false),
+                (true, 2),
+                Some(0),
+                true,
+                vec![(1, 30)]
+            ),
+            "the merge the pending delete held back runs after the checkpoint without another write, and the live row stays"
+        );
+    }
+
+    /// A key-mode CDC upsert table whose seq-prefix bake stops short at an
+    /// above-fence input: an untouched key (10) in the oldest protected snapshot,
+    /// key 1 superseded once so its live version sits in the prefix's newest
+    /// snapshot, `BAKE_KEEP_RECENT_SNAPSHOTS` fillers on key 2, and a pending
+    /// mem-tier delete that caps the fence at the second-oldest snapshot's
+    /// threshold. Returns the protected-snapshot count.
+    async fn bake_above_fence_fixture(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        usize,
+    ) {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (provider, catalog, tmp) = create_cdc_upsert_table_with_vortex_config(
+            name,
             ctx.runtime_env(),
             VortexConfig {
                 inline_max_rows: 0,
@@ -74275,11 +74545,8 @@ mod tests {
             )
             .await;
         }
-        provider
-            .flush_pending_maintenance()
-            .await
-            .expect("drain pending post-write maintenance");
-        drop(setup_guard);
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
 
         let expected_snapshots = BAKE_KEEP_RECENT_SNAPSHOTS + 3;
         let mut protected_count = 0;
@@ -74317,6 +74584,223 @@ mod tests {
             Some(pending_floor),
             "the pending floor must cap the fence below key 1's supersede delete"
         );
+        (provider, catalog, tmp, expected_snapshots)
+    }
+
+    /// Whether the table's write-driven maintenance has nothing running or queued,
+    /// polled for up to 30 s, then again after 300 ms, so a debounced request
+    /// raised meanwhile has had its turn.
+    async fn write_driven_maintenance_settles(provider: &CayenneTableProvider) -> bool {
+        let idle = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while provider
+                    .post_write_maintenance
+                    .scheduled
+                    .load(Ordering::Acquire)
+                    || !provider.post_write_maintenance.state.lock().is_empty()
+                    || provider.post_write_compaction_state.load(Ordering::Acquire)
+                        != COALESCED_TASK_IDLE
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        let first = idle().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        first && idle().await
+    }
+
+    /// A seq-prefix bake that a delete still in the mem tier stops short runs the
+    /// rest once a checkpoint makes that delete durable, with no write after it: the
+    /// bake notes the snapshots it left, and the checkpoint's clear of the tier asks
+    /// for the pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkpoint_that_lifts_the_delete_fence_runs_the_bake_it_held_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) =
+            bake_above_fence_fixture("checkpoint_lifts_the_bake_fence", &ctx).await;
+        let baked = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        // Maintenance the bake's commit queued runs while this holds the compaction
+        // lock, so its passes decline before they plan: the note is the bake's, and
+        // nothing merges while the delete stays in the tier.
+        let (settled, after_bake, noted) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider
+                    .merge_held_back_by_pending_delete
+                    .load(Ordering::SeqCst),
+            )
+        };
+
+        // The checkpoint makes the pending delete durable; nothing writes after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= after_bake {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "checkpoint_lifts_the_bake_fence").await;
+        assert_eq!(
+            (
+                baked,
+                (settled, after_bake, noted),
+                checkpointed,
+                merged,
+                pairs
+            ),
+            (
+                Some(true),
+                (true, snapshots - 1, true),
+                Some(0),
+                true,
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "the snapshots the pending delete held out of the bake merge after the checkpoint without another write, and every live row stays"
+        );
+    }
+
+    /// A clear of the mem tier that runs after a merge read the pending-delete floor
+    /// and before it noted the run that floor held back still gets that run merged
+    /// with no write after it: the clear finds no note, so the merge, seeing that a
+    /// clear ran since it read the floor, asks for the pass itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clear_between_a_merge_floor_read_and_its_note_still_runs_the_merge() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "clear_between_floor_read_and_note",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_trigger_protected_snapshots: 2,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected_after_writes = 0;
+        for _ in 0..100 {
+            protected_after_writes = provider.protected_snapshots.load_full().len();
+            if protected_after_writes >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // Two runs, from a merge with no delete pending, so no merge has noted a run
+        // held back. A delete in the tier then caps the fence below both, so the next
+        // plan holds them back and declines, and plans no further pass.
+        let first = provider.compact_protected_snapshots_subset(2).await.ok();
+        let settled_after_merge = write_driven_maintenance_settles(&provider).await;
+        let protected_after_merge = provider.protected_snapshots.load_full().len();
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), durable_max, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let noted_before = provider
+            .merge_held_back_by_pending_delete
+            .load(Ordering::SeqCst);
+
+        // Park the write-driven merge after it reads the floor, before its note.
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.test_merge_floor_read_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = arrived_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        provider.schedule_post_write_compaction();
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(10), arrived_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // A delete of every row discards the tier, lifting the floor, while the
+        // merge is parked; it takes no listing fence, so the parked plan's read
+        // side does not hold it off.
+        let purged = {
+            let _write = provider.write_lock().lock().await;
+            provider.purge_mem_tier_all().await.ok()
+        };
+        let floor_after_purge = provider.min_pending_mem_tier_delete_sequence();
+        let _ = release_tx.send(());
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "clear_between_floor_read_and_note").await;
+        assert_eq!(
+            (
+                (protected_after_writes, settled),
+                (
+                    first,
+                    settled_after_merge,
+                    protected_after_merge,
+                    noted_before
+                ),
+                parked,
+                purged,
+                floor_after_purge,
+                merged,
+                pairs
+            ),
+            (
+                (3, true),
+                (Some(true), true, 2, false),
+                true,
+                Some(0),
+                None,
+                true,
+                vec![(1, 30)]
+            ),
+            "the run held back by a floor a clear lifted mid-plan merges without another write"
+        );
+    }
+
+    /// REGRESSION: the seq-prefix bake has the same above-fence hazard as the
+    /// size-tier subset pass — its older prefix can contain a snapshot whose
+    /// merge-on-read threshold exceeds the capped fence (a key updated at least
+    /// `BAKE_KEEP_RECENT_SNAPSHOTS` snapshots ago), and folding it retags that
+    /// key's live row at the fence, so scans re-apply the `(fence, threshold]`
+    /// supersede deletes and the row vanishes. The bake must stop its prefix at
+    /// the first above-fence input while a pending mem-tier delete caps the
+    /// fence, and still bake the eligible below-fence prefix.
+    #[tokio::test]
+    async fn bake_stops_prefix_at_first_input_above_delete_fence() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, expected_snapshots) =
+            bake_above_fence_fixture("bake_fence_exclusion", &ctx).await;
 
         let baked = provider
             .bake_seq_prefix_protected_snapshots()

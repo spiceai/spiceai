@@ -674,20 +674,29 @@ async fn flag_off_create(
 }
 
 /// With the flag disabled, an instance asks the object-native metastore about a
-/// dataset whose metadata directory has used it, opening that metastore, and from
-/// then on about every dataset it starts or creates. The runtime initializes every
-/// dataset before it creates their tables, so a dataset with a new metadata
-/// directory that only the object-native metastore holds is refused when it
-/// creates its table, even when its `init` ran first; on an instance with no
-/// dataset whose directory has used that metastore it loads into `SQLite`.
+/// dataset whose metadata directory has used it and that its `SQLite` metastore
+/// does not hold, opening that metastore, and from then on about every dataset it
+/// starts or creates. The runtime initializes every dataset before it creates
+/// their tables, so a dataset with a new metadata directory that only the
+/// object-native metastore holds is refused when it creates its table, even when
+/// its `init` ran first; on an instance that never opens that metastore it loads
+/// into `SQLite`, including beside a dataset its `SQLite` metastore holds whose
+/// directory has also used the object-native one.
 #[tokio::test]
 async fn with_the_flag_off_a_new_metadata_directory_is_refused_once_the_instance_has_opened_the_object_native_metastore()
  {
     let base = tempfile::tempdir().expect("temp dir");
     let (used, fresh) = ("flag_off_used_directory", "flag_off_new_directory");
+    // A dataset with a copy on each metastore: loaded with the flag off, then on.
+    let both = "flag_off_sqlite_and_used_directory";
+    {
+        let flag_off = dataset(base.path(), both, "disabled", Mode::File);
+        let (accelerator, table) = start(&flag_off).await;
+        load(&accelerator, &flag_off, &table, 0..1_000).await;
+    }
     {
         let accelerator = Arc::new(CayenneAccelerator::new());
-        for name in [used, fresh] {
+        for name in [used, fresh, both] {
             let flag_on = dataset(base.path(), name, "enabled", Mode::File);
             let (accelerator, table) = start_with(Arc::clone(&accelerator), &flag_on).await;
             load(&accelerator, &flag_on, &table, 0..1_000).await;
@@ -722,6 +731,20 @@ async fn with_the_flag_off_a_new_metadata_directory_is_refused_once_the_instance
     let on_sqlite = files_outside_the_location(third_host.path())
         .keys()
         .any(|path| path.ends_with("cayenne.db"));
+    drop(accelerator);
+
+    // Beside a dataset its SQLite metastore holds, whose directory has used the
+    // object-native one: served from SQLite, it does not open that metastore.
+    let fourth_host = tempfile::tempdir().expect("temp dir");
+    let fresh_beside = fresh_on(fourth_host.path());
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let both_init = flag_off_init(
+        &accelerator,
+        &dataset(base.path(), both, "disabled", Mode::File),
+    )
+    .await;
+    let fresh_init_beside = flag_off_init(&accelerator, &fresh_beside).await;
+    let fresh_created_beside = flag_off_create(&accelerator, &fresh_beside).await;
 
     assert_eq!(
         (
@@ -732,15 +755,21 @@ async fn with_the_flag_off_a_new_metadata_directory_is_refused_once_the_instance
             ],
             [used_init_first.as_str(), fresh_init_after.as_str()],
             [fresh_init_alone.as_str(), fresh_created_alone.as_str()],
-            on_sqlite
+            on_sqlite,
+            [
+                both_init.as_str(),
+                fresh_init_beside.as_str(),
+                fresh_created_beside.as_str()
+            ],
         ),
         (
             ["starts", "refused", "refused"],
             ["refused", "refused"],
             ["starts", "starts"],
-            true
+            true,
+            ["starts", "starts", "starts"],
         ),
-        "the new directory's dataset is refused once the instance has opened the object-native metastore, at its table when its `init` ran first, and loads into SQLite on an instance that never opens it"
+        "the new directory's dataset is refused once the instance has opened the object-native metastore, at its table when its `init` ran first, and loads into SQLite on an instance that never opens it, a dataset served from SQLite included"
     );
 }
 

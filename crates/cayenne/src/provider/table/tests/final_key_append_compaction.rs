@@ -4828,6 +4828,64 @@ async fn closing_maintenance_ends_a_merge_waiting_for_a_writer() {
     );
 }
 
+/// Closing the table's maintenance ends the write-driven compaction task's check
+/// of whether a merge would choose inputs, even while that check waits on its
+/// storage reads, so closing does not wait for them and no merge runs after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_maintenance_ends_a_merge_check_waiting_on_storage() {
+    const NAME: &str = "close_ends_a_merge_check_waiting_on_storage";
+    let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
+    let steps = Arc::new(WriterWaitSteps::default());
+    // The check's sizing reads wait until the test releases them.
+    let (parked, at_the_sizing) = tokio::sync::oneshot::channel::<()>();
+    let parked = Arc::new(std::sync::Mutex::new(Some(parked)));
+    let (release, released) = tokio::sync::watch::channel(false);
+    {
+        let steps = Arc::clone(&steps);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let _ = steps.count(step);
+            let parked = (step == "ProtectedMergeSizing")
+                .then(|| parked.lock().expect("the sizing signal").take())
+                .flatten();
+            let mut released = released.clone();
+            Box::pin(async move {
+                if let Some(parked) = parked {
+                    let _ = parked.send(());
+                    let _ = released.wait_for(|released| *released).await;
+                }
+            })
+        }));
+    }
+    let writer = provider.write_lock_arc().lock_owned().await;
+    let flushed = provider.checkpoint_inlined_data().await;
+    let checking = tokio::time::timeout(std::time::Duration::from_secs(10), at_the_sizing)
+        .await
+        .is_ok_and(|signal| signal.is_ok());
+    assert_eq!(
+        (flushed.ok(), checking),
+        (Some(50), true),
+        "premise: the flush made the merge due, it declined for the writer, and the check waits on its sizing reads"
+    );
+    // The sizing reads stay parked throughout the close.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
+        .await
+        .is_ok();
+    let _ = release.send(true);
+    drop(writer);
+    // Time for a merge that outlived the close to run once the lock is free.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    *provider.test_mem_tier_step_hook.lock() = None;
+    assert_eq!(
+        (
+            closed,
+            provider.protected_snapshot_ids().len(),
+            steps.counts()
+        ),
+        (true, 4, (1, 0, 0)),
+        "the close returns while the check waits on its reads, the task never queues for the lock, and no merge runs after the close"
+    );
+}
+
 /// A table on the SQLite metastore with its data in a local directory, and the
 /// directory, which holds both until it is dropped.
 async fn sqlite_table(
