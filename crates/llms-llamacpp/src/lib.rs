@@ -5548,4 +5548,115 @@ mod tests {
             "{prompt:?}"
         );
     }
+
+    /// gpt-oss's chat template, as llama.cpp ships it (`models/templates`).
+    const GPT_OSS_TEMPLATE: &str = include_str!("../fixtures/templates/openai-gpt-oss-120b.jinja");
+    /// Qwen3's chat template, as llama.cpp ships it (`models/templates`).
+    const QWEN3_TEMPLATE: &str = include_str!("../fixtures/templates/Qwen-Qwen3-0.6B.jinja");
+    /// The reasoning of the earlier assistant turn in [`earlier_call_prompt`].
+    const EARLIER_REASONING: &str = "The user wants the weather, so I call get_weather.";
+
+    /// The engine serving `template`. It renders prompts and decodes nothing.
+    fn templated(template: &str) -> LlamaCpp {
+        LlamaCpp {
+            decoder: DecodeThread {
+                model: "templated".to_string(),
+                jobs: None,
+                stopping: Arc::default(),
+                freed: None,
+            },
+            model_name: "templated".to_string(),
+            template: Either::Left(template.to_string()),
+            special: SpecialTokens::default(),
+            formats: reply::Formats::default(),
+            reasoning_support: ReasoningSupport::default(),
+            content_support: ContentSupport::default(),
+            counter: AtomicUsize::new(0),
+            context_window: 0,
+            reused_prompt_tokens: Arc::default(),
+            prompt_ends_in_steps: Arc::default(),
+        }
+    }
+
+    /// The prompt `template` renders for a conversation in which the assistant called
+    /// `get_weather` with `content` and [`EARLIER_REASONING`], as a client sends that turn back.
+    fn earlier_call_prompt(
+        template: &str,
+        content: serde_json::Value,
+    ) -> std::result::Result<String, OpenAIError> {
+        let mut request = weather_tools("auto");
+        request["model"] = serde_json::json!("templated");
+        request["messages"] = serde_json::json!([
+            { "role": "user", "content": "Weather in Paris?" },
+            {
+                "role": "assistant",
+                "content": content,
+                "reasoning_content": EARLIER_REASONING,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Paris\"}" },
+                }],
+            },
+            { "role": "tool", "tool_call_id": "call-1", "content": "21C" },
+        ]);
+        let req: CreateChatCompletionRequest = serde_json::from_value(request).expect("a request");
+        templated(template).render_prompt(&req)
+    }
+
+    /// gpt-oss's template renders the analysis of a tool-call turn that no final answer
+    /// follows before the call, from the message's `thinking`. llama-server gives it the
+    /// message's `reasoning_content` there.
+    #[test]
+    fn a_gpt_oss_prompt_renders_an_earlier_calls_reasoning_as_its_analysis() {
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, serde_json::Value::Null)
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|start|>assistant<|channel|>analysis<|message|>{EARLIER_REASONING}<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary"
+            )),
+            "{prompt:?}"
+        );
+    }
+
+    /// gpt-oss's template refuses an assistant message with tool calls that has both `content`
+    /// and `thinking`. llama-server then drops the message's `content` and renders its
+    /// reasoning as the analysis.
+    #[test]
+    fn a_gpt_oss_prompt_renders_the_reasoning_not_the_content_beside_an_earlier_call() {
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, serde_json::json!("Let me check."))
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|start|>assistant<|channel|>analysis<|message|>{EARLIER_REASONING}<|end|><|start|>assistant to=functions.get_weather"
+            )),
+            "{prompt:?}"
+        );
+        assert!(!prompt.contains("Let me check."), "{prompt:?}");
+    }
+
+    /// Qwen3's template renders the reasoning of an assistant turn after the last user query
+    /// in a `<think>` block, from the message's `reasoning_content`.
+    #[test]
+    fn a_qwen3_prompt_renders_an_earlier_calls_reasoning_in_a_think_block() {
+        let prompt = earlier_call_prompt(QWEN3_TEMPLATE, serde_json::Value::Null)
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|im_start|>assistant\n<think>\n{EARLIER_REASONING}\n</think>\n\n<tool_call>\n{{\"name\": \"get_weather\""
+            )),
+            "{prompt:?}"
+        );
+    }
+
+    /// A template that is not gpt-oss's gets an earlier turn's reasoning as
+    /// `reasoning_content` alone, as llama-server gives it: other templates read `thinking`
+    /// with other meanings.
+    #[test]
+    fn a_template_other_than_gpt_oss_gets_an_earlier_turns_reasoning_as_reasoning_content() {
+        let template = "{% for m in messages %}{% if m.role == 'assistant' %}[{{ m.reasoning_content }}][{{ m.thinking }}][{{ m.content }}]{% endif %}{% endfor %}";
+        let prompt = earlier_call_prompt(template, serde_json::json!("Let me check."))
+            .expect("the conversation renders");
+        assert_eq!(prompt, format!("[{EARLIER_REASONING}][][Let me check.]"));
+    }
 }
