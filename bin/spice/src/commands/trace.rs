@@ -468,12 +468,12 @@ fn truncate_string(s: &str, max_len: Option<usize>) -> String {
         return "<empty>".to_string();
     }
 
-    match max_len {
-        Some(max) if s.len() > max => {
-            let omitted = s.len() - max;
-            format!("{}... ({omitted} characters omitted)", &s[..max])
+    match max_len.and_then(|max| s.char_indices().nth(max)) {
+        Some((end, _)) => {
+            let omitted = s[end..].chars().count();
+            format!("{}... ({omitted} characters omitted)", &s[..end])
         }
-        _ => s.to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -507,6 +507,19 @@ mod tests {
         assert!(!is_valid_trace_task(""));
         // The bare prefix with no tool suffix is not a real task name.
         assert!(!is_valid_trace_task("tool_use::"));
+    }
+
+    #[test]
+    fn truncation_counts_characters_not_bytes() {
+        assert_eq!(
+            truncate_string("héllo wörld", Some(2)),
+            "hé... (9 characters omitted)"
+        );
+        assert_eq!(truncate_string("héllo", Some(5)), "héllo");
+        assert_eq!(
+            truncate_string("hello", Some(2)),
+            "he... (3 characters omitted)"
+        );
     }
 
     fn task(span_id: &str, parent_span_id: Option<&str>, task: &str, start_ms: i64) -> TaskHistory {
