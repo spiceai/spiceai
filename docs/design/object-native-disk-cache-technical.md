@@ -404,7 +404,10 @@ each waiting for its share of 64 write permits while the disk is busy, so
 concurrent uploads take turns rather than give up. Staged bytes count
 against the cache's capacity, reclaiming older entries as an entry write
 does, and each block's share moves to its entry when the entry is admitted,
-so an upload needs about its own size. When the backlog has no room (the disk
+so an upload needs about its own size. Until the staging file is removed,
+its admitted bytes still count as the cache's own when the volume's free
+space is read, so a cache bounded by its volume does not take that copy for
+another writer's and evict to make room for it. When the backlog has no room (the disk
 is behind the store), a chunk of staged bytes does not fit in the capacity
 even after reclaiming, or the staging file's create or a write fails, that
 upload's caching is abandoned; an upload abandoned before it completes

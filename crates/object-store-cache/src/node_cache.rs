@@ -120,7 +120,7 @@ use futures::future::{self, BoxFuture, Either, FutureExt};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{Attributes, GetOptions, ObjectMeta, ObjectStore, PutPayload, PutResult};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use snafu::{ResultExt, ensure};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -862,8 +862,17 @@ struct Core {
     /// Bytes held in multipart staging files. They share the cache's capacity
     /// with resident entries even though the block store does not own them.
     staged_bytes: AtomicU64,
-    /// Bytes `staged_bytes` gave back since the open; never decreases.
+    /// Bytes admission moved from `staged_bytes` to entries whose staging
+    /// file is still on disk: part of the use a volume read is set against
+    /// until the file is removed.
+    staging_on_disk: AtomicU64,
+    /// Bytes `staged_bytes` and `staging_on_disk` gave back since the open;
+    /// never decreases.
     staging_freed: AtomicU64,
+    /// Read-held across each volume read, and write-held across a staging
+    /// file's release and removal, so a read never sees a staging file
+    /// released from the use while still on disk.
+    staging_removal: RwLock<()>,
     /// The next staged upload's file name.
     next_stage: AtomicU64,
     /// Set once the discard marker is durable.
@@ -1488,7 +1497,9 @@ impl NodeCache {
             stage_permits,
             stage_backlog: AtomicU64::new(0),
             staged_bytes: AtomicU64::new(0),
+            staging_on_disk: AtomicU64::new(0),
             staging_freed: AtomicU64::new(0),
+            staging_removal: RwLock::new(()),
             next_stage: AtomicU64::new(0),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
@@ -1830,6 +1841,7 @@ impl NodeCache {
             writing: AtomicUsize::new(0),
             state: AtomicU8::new(STAGING_ACTIVE),
             reserved: AtomicU64::new(0),
+            admitted: AtomicU64::new(0),
             written: Notify::new(),
         })
     }
@@ -2654,6 +2666,9 @@ impl Core {
             self.count_dropped(DroppedReason::NoRoom, len);
             return;
         };
+        if let Some((staging, bytes)) = staged {
+            staging.admitted.fetch_add(bytes, Ordering::AcqRel);
+        }
         let put = self.put_entry(&ticket, &key, bytes, &meta).await;
         // The store counts the entry as settled from the moment `put` returns;
         // the admission ends here too, so the entry is counted twice for as
@@ -2679,7 +2694,7 @@ impl Core {
     /// measured, or, before any measurement, holds the cache at its current
     /// size: it never assumes the whole budget is free. The failure is
     /// counted as a fill error.
-    async fn watermarks(&self, force: bool) -> Watermarks {
+    async fn watermarks(self: &Arc<Self>, force: bool) -> Watermarks {
         {
             let limits = self.limits.lock();
             if !force
@@ -2697,17 +2712,25 @@ impl Core {
         // which never decreases, so the use before the read less what was
         // freed during it is at most the use at the read. A read during
         // which bytes were freed is made again, a bounded number of times,
-        // to keep that bound tight.
+        // to keep that bound tight. The use is read on the blocking thread
+        // right before the volume, so writes landing while the read waits for
+        // a thread are not counted as another writer's.
         let mut attempt = 1;
         let (space, own) = loop {
-            let freed = self.freed_bytes();
-            let before = self.volume_use();
-            let volume = Arc::clone(&self.config.volume);
-            let dir = self.config.dir.clone();
-            let space = tokio::task::spawn_blocking(move || volume.space(&dir))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-            let freed_during = self.freed_bytes().saturating_sub(freed);
+            let core = Arc::clone(self);
+            let read = tokio::task::spawn_blocking(move || {
+                let _removal = core.staging_removal.read();
+                let freed = core.freed_bytes();
+                let before = core.volume_use();
+                let space = core.config.volume.space(&core.config.dir);
+                let freed_during = core.freed_bytes().saturating_sub(freed);
+                (space, before, freed_during)
+            })
+            .await;
+            let (space, before, freed_during) = match read {
+                Ok(read) => read,
+                Err(e) => (Err(std::io::Error::other(e)), self.volume_use(), 0),
+            };
             if freed_during == 0 || space.is_err() || attempt >= VOLUME_READ_ATTEMPTS {
                 break (space, before.saturating_sub(freed_during));
             }
@@ -2756,11 +2779,15 @@ impl Core {
     }
 
     /// [`Self::disk_bytes`] without the bytes whose files are being removed,
-    /// which [`Self::freed_bytes`] already counts: the use a volume read is
-    /// set against. Read in that order, so it is never larger than the use.
+    /// which [`Self::freed_bytes`] already counts, and with the staging files'
+    /// bytes already admitted as entries, which stay on disk until the file
+    /// is removed: the use a volume read is set against. Read in that order,
+    /// so it is never larger than the use.
     fn volume_use(&self) -> u64 {
         let freeing = self.store.counters().freeing_bytes;
-        self.disk_bytes().saturating_sub(freeing)
+        self.disk_bytes()
+            .saturating_add(self.staging_on_disk.load(Ordering::SeqCst))
+            .saturating_sub(freeing)
     }
 
     /// Disk use counting staged uploads and entry writes admitted but not
@@ -2794,9 +2821,14 @@ impl Core {
         true
     }
 
-    fn release_staging(&self, bytes: u64) {
+    /// Gives back `bytes` reserved for staging and `admitted` bytes of its
+    /// file admission moved to entries; called just before the file is
+    /// removed, or when it was never created.
+    fn release_staging(&self, bytes: u64, admitted: u64) {
         self.staged_bytes.fetch_sub(bytes, Ordering::SeqCst);
-        self.staging_freed.fetch_add(bytes, Ordering::SeqCst);
+        self.staging_on_disk.fetch_sub(admitted, Ordering::SeqCst);
+        self.staging_freed
+            .fetch_add(bytes.saturating_add(admitted), Ordering::SeqCst);
     }
 
     /// Bytes of [`Core::disk_bytes`] given back since the open; never
@@ -2812,7 +2844,8 @@ impl Core {
     /// `limit`. The check and the admission are one step, so concurrent
     /// writes cannot together overshoot. The entry takes the place of
     /// `replaces` staged bytes, which stop counting as staged in that step,
-    /// so the bytes are counted once throughout.
+    /// so the bytes are counted once throughout; they count in
+    /// [`Self::volume_use`] until their staging file is removed.
     fn admit(self: &Arc<Self>, entry_bytes: u64, limit: u64, replaces: u64) -> Option<Admitted> {
         let mut admitted = self.admitted.lock();
         if self.committed_with(*admitted) + entry_bytes > limit.saturating_add(replaces) {
@@ -2820,7 +2853,8 @@ impl Core {
         }
         *admitted += entry_bytes;
         if replaces > 0 {
-            self.release_staging(replaces);
+            self.staged_bytes.fetch_sub(replaces, Ordering::SeqCst);
+            self.staging_on_disk.fetch_add(replaces, Ordering::SeqCst);
         }
         Some(Admitted {
             core: Arc::clone(self),
@@ -2881,7 +2915,7 @@ impl Core {
     /// The periodic check: reads the volume again and, if the cache is over
     /// the high watermark (another writer filled the volume), reclaims to the
     /// low one.
-    async fn enforce_budget(&self) {
+    async fn enforce_budget(self: &Arc<Self>) {
         let marks = self.watermarks(true).await;
         if self.committed_bytes() > marks.high {
             let _one = self.reclaim.lock().await;
@@ -3072,6 +3106,9 @@ pub(crate) struct Staging {
     state: AtomicU8,
     /// Bytes this upload has reserved from the cache capacity.
     reserved: AtomicU64,
+    /// Bytes of `reserved` admission moved to entries
+    /// ([`Core::staging_on_disk`]), still in the file.
+    admitted: AtomicU64,
     written: Notify,
 }
 
@@ -3160,12 +3197,14 @@ impl Staging {
             let file = staging.file.get().map(Arc::clone);
             let core = Arc::clone(&staging.core);
             let reserved = staging.reserved.swap(0, Ordering::AcqRel);
+            let admitted = staging.admitted.swap(0, Ordering::AcqRel);
             drop(
                 tokio::task::spawn_blocking(move || {
+                    let _removal = core.staging_removal.write();
                     // Released before the bytes are freed (see
                     // `Core::freed_bytes`), so a removed staging file always
                     // means its capacity is back.
-                    core.release_staging(reserved);
+                    core.release_staging(reserved, admitted);
                     // The upload keeps the file open until it ends; truncating
                     // frees its blocks now, as the released capacity assumes.
                     if let Some(file) = file {
@@ -3362,8 +3401,9 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         let reserved = self.reserved.swap(0, Ordering::AcqRel);
+        let admitted = self.admitted.swap(0, Ordering::AcqRel);
         if !self.file.initialized() {
-            self.core.release_staging(reserved);
+            self.core.release_staging(reserved, admitted);
             return;
         }
         let path = std::mem::take(&mut self.path);
@@ -3376,9 +3416,11 @@ impl Drop for Staging {
         // file is gone.
         let pending = Pending::new(&self.core);
         drop(self.core.runtime.spawn_blocking(move || {
+            let removal = core.staging_removal.write();
             // Released before the bytes are freed (see `Core::freed_bytes`).
-            core.release_staging(reserved);
+            core.release_staging(reserved, admitted);
             let _ = std::fs::remove_file(path);
+            drop(removal);
             drop(pending);
             drop(core);
         }));

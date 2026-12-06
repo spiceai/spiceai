@@ -242,6 +242,44 @@ impl VolumeSpace for TestVolume {
     }
 }
 
+/// Bytes the files under `dir` hold on disk: their allocated blocks, as a
+/// volume's free space counts them, so a sparse file counts what was written.
+pub(crate) fn allocated_under(dir: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => total += m.blocks() * 512,
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// A volume of `capacity` bytes whose used space is what the files under
+/// `root` hold on disk ([`allocated_under`]).
+#[derive(Debug)]
+pub(crate) struct AllocatedVolume {
+    pub(crate) root: PathBuf,
+    pub(crate) capacity: u64,
+}
+
+impl VolumeSpace for AllocatedVolume {
+    fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
+        Ok(Space {
+            total: self.capacity,
+            available: self.capacity.saturating_sub(allocated_under(&self.root)),
+        })
+    }
+}
+
 /// Polls `cond` every 5 ms until it holds; fails after `timeout`.
 pub(crate) async fn poll_until(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + timeout;

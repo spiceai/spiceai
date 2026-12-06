@@ -39,14 +39,16 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UpdateVersion, UploadPart,
 };
-use object_store_cache::testing::{self, BlockStore, SlabStore, StagingHook, StagingOp, Tuning};
-use object_store_cache::{Cacheable, NodeCache};
+use object_store_cache::testing::{
+    self, BlockStore, Reserve, SlabStore, StagingHook, StagingOp, Tuning, entry_len,
+};
+use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, ThreadGate, assert_same, config, data, is_not_found, poll_until,
-    put, slice, to_usize,
+    AllocatedVolume, FaultStore, MIB, TestStore, ThreadGate, allocated_under, assert_same, config,
+    data, is_not_found, open_retrying, poll_until, put, slice, to_usize,
 };
 
 const NS: &str = "s3://bucket/";
@@ -1293,6 +1295,97 @@ async fn multipart_upload_of_most_of_the_cache_is_written_through() {
     assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
     assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
     assert_eq!(gets(&store), 0, "no GET for the uploaded object");
+}
+
+/// A multipart upload's staging file stays on disk while its blocks are
+/// admitted, so a cache bounded by its volume counts those bytes as its own
+/// until the file is removed: the second copy is not read as another writer
+/// filling the volume. An upload that fits once in the room over the warm
+/// entries, though not twice, evicts none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_upload_on_a_volume_bound_cache_evicts_only_what_it_needs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let block = 64 * 1024;
+    let (total, reserve) = (48 * MIB, 20 * MIB);
+    let cache_config = NodeCacheConfig {
+        dir: tmp.path().to_path_buf(),
+        budget_bytes: 1 << 30,
+        volume: Arc::new(AllocatedVolume {
+            root: tmp.path().to_path_buf(),
+            capacity: total,
+        }),
+        in_container: false,
+    };
+    let tuning = Tuning {
+        block_bytes: block,
+        max_get_bytes: 8 * block,
+        // Every admission reads the volume afresh.
+        budget_check_interval: Duration::from_millis(1),
+        volume_reserve: Some(Reserve {
+            permille: 0,
+            min_bytes: reserve,
+            max_bytes: u64::MAX,
+            refill_permille: 0,
+        }),
+        ..Tuning::default()
+    };
+    let store = Arc::new(UploadStore::default());
+    let warm = Path::from("t/warm.vortex");
+    let warm_bytes = data(1, 8 * MIB);
+    put(&store.inner, warm.as_ref(), &warm_bytes).await;
+    {
+        // Closed, so the warm entries are in a sealed slab a reclaim can take.
+        let cache = open_retrying(cache_config.clone(), tuning.clone()).await;
+        let cached = wrap(&cache, &store);
+        // A MiB at a time, so no fill finds the write queue full.
+        for i in 0..8 {
+            let range = i * MIB..(i + 1) * MIB;
+            let got = cached
+                .get_range(&warm, range.clone())
+                .await
+                .expect("warm read");
+            assert_same(&got, &slice(&warm_bytes, range), "warm read");
+            cache.wait_idle().await;
+        }
+        cache.close().await.expect("close");
+    }
+    let cache = open_retrying(cache_config, tuning).await;
+    let (warm_blocks, upload_blocks) = (8 * MIB / block, 16 * MIB / block);
+    assert_eq!(cache.stats().entries, warm_blocks);
+    // The room over the warm entries, from the files on disk: one copy of
+    // the upload fits, its staging file and its entries together do not.
+    let room = total - allocated_under(tmp.path()) - reserve;
+    let entries = upload_blocks * entry_len(block);
+    assert!(
+        entries < room && entries + 16 * MIB > room,
+        "room {room}, entries {entries}"
+    );
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/upload.vortex");
+    let parts: Vec<Bytes> = (0..16).map(|i| data(10 + i, MIB)).collect();
+    let all = upload(&cached, &p, &parts).await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.written_through_bytes, 16 * MIB, "{stats:?}");
+    assert_eq!(
+        (
+            stats.dropped_bytes_queue_full,
+            stats.dropped_bytes_no_room,
+            stats.dropped_bytes_changed
+        ),
+        (0, 0, 0),
+        "{stats:?}"
+    );
+    assert_eq!(
+        stats.evicted_bytes_size, 0,
+        "no warm entry evicted: {stats:?}"
+    );
+    assert_eq!(stats.entries, warm_blocks + upload_blocks, "{stats:?}");
+    assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
+    let gets_before = gets(&store);
+    assert_same(&get_all(&cached, &warm).await, &warm_bytes, "warm, cached");
+    assert_same(&get_all(&cached, &p).await, &all, "upload, cached");
+    assert_eq!(gets(&store), gets_before, "both served from the cache");
 }
 
 /// A put never waits on the cache's disk and is admitted without staging:
