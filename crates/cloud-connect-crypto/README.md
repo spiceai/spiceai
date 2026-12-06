@@ -93,7 +93,10 @@ cannot load an X-Wing private key. So the order is:
    that window still opens.
 
 Each step can be rolled back by going back to announcing or enrolling X25519
-keys, which every build still accepts. Downgrading a component to a build
+keys, which every build still accepts. Rolling back step 3 has to be asked
+for: the runtime renews an encryption key into the suite it already has, so
+restarting a recipient on another build that has the X-Wing suite keeps its
+X-Wing key. Downgrading a component to a build
 without the X-Wing suite is a different matter after step 3, because such a
 build cannot load an X-Wing private key. Before downgrading a recipient that
 has enrolled one:
