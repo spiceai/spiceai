@@ -16,7 +16,7 @@ limitations under the License.
 
 #![expect(clippy::expect_used, reason = "integration-test helpers")]
 
-//! The crate's one integration-test binary (docs/dev/integration_test_layout.md).
+//! The crate's one integration-test binary (`docs/dev/integration_test_layout.md`).
 
 mod conformance_vectors;
 mod xwing_draft_vectors;

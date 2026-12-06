@@ -169,7 +169,11 @@ impl EncryptionKeypair {
     /// best-effort where the emitting direction is exact.
     ///
     /// The suite is read from the key's algorithm identifier, so this restores
-    /// either kind.
+    /// either kind. Only the exact encoding [`Self::to_pkcs8_pem`] writes is
+    /// accepted: a version 1 `PrivateKeyInfo` with no attributes and no public
+    /// key. A recipient only ever reads back a key it wrote itself, so a
+    /// fixed-layout check is the whole parser, and there is no general DER
+    /// parser running over private key material to get wrong.
     ///
     /// # Errors
     /// Returns [`crate::Error::InvalidPrivateKey`] when `pem` is neither an
@@ -193,14 +197,11 @@ impl EncryptionKeypair {
     /// and the buffer here is wiped when it drops.
     #[must_use]
     pub fn to_pkcs8_pem(&self) -> Zeroizing<String> {
-        let raw = Zeroizing::new(match &self.private_key {
-            PrivateKey::X25519(key) => key.to_bytes().to_vec(),
-            PrivateKey::XWing(key) => key.to_bytes().to_vec(),
-        });
         let prefix = pkcs8_prefix(self.suite());
-        let mut der = Zeroizing::new(Vec::with_capacity(prefix.len() + raw.len()));
-        der.extend_from_slice(prefix);
-        der.extend_from_slice(&raw);
+        let der = match &self.private_key {
+            PrivateKey::X25519(key) => pkcs8_der(prefix, key),
+            PrivateKey::XWing(key) => pkcs8_der(prefix, key.as_ref()),
+        };
 
         let mut pem = Zeroizing::new(String::with_capacity(pem_len(PRIVATE_KEY_PEM_TAG, &der)));
         write_pem(&mut pem, PRIVATE_KEY_PEM_TAG, &der);
@@ -284,6 +285,20 @@ impl EncryptionKeypair {
             }
         }
     }
+}
+
+/// `prefix` followed by the raw private key, in a zeroizing buffer of exactly
+/// that length.
+///
+/// The key is written straight into the buffer. `Serializable::to_bytes`
+/// would return it by value first, which leaves a copy of the key in the
+/// caller's stack frame that nothing wipes.
+fn pkcs8_der<K: Serializable>(prefix: &[u8], key: &K) -> Zeroizing<Vec<u8>> {
+    let mut der = Zeroizing::new(vec![0u8; prefix.len() + K::size()]);
+    let (head, raw) = der.split_at_mut(prefix.len());
+    head.copy_from_slice(prefix);
+    key.write_exact(raw);
+    der
 }
 
 /// HPKE base-mode single-shot open with KEM `K`. Every failure is the same
@@ -764,6 +779,37 @@ mod tests {
         let restored = EncryptionKeypair::from_pkcs8_pem(&encode_pem(PRIVATE_KEY_PEM_TAG, &der))
             .expect("a 32-byte X25519 key");
         assert_eq!(restored.suite(), Suite::X25519);
+    }
+
+    /// A well-formed RFC 5958 key carrying an optional attribute (a PKCS#9
+    /// `friendlyName`) is still refused, for both suites: the loader accepts
+    /// only the encoding `to_pkcs8_pem` writes. See [`EncryptionKeypair::from_pkcs8_pem`].
+    #[test]
+    fn from_pkcs8_pem_accepts_only_the_encoding_it_writes() {
+        // [0] { SEQUENCE { friendlyName (1.2.840.113549.1.9.20), SET { BMPString "k" } } }
+        const FRIENDLY_NAME_ATTRIBUTES: [u8; 21] = [
+            0xa0, 0x13, 0x30, 0x11, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09,
+            0x14, 0x31, 0x04, 0x1e, 0x02, 0x00, 0x6b,
+        ];
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let pem = keypair.to_pkcs8_pem();
+            let mut der = pem::parse(pem.as_str()).expect("pem").into_contents();
+            EncryptionKeypair::from_pkcs8_pem(&encode_pem(PRIVATE_KEY_PEM_TAG, &der))
+                .expect("the encoding it writes loads");
+
+            // Append the attributes and grow the outer SEQUENCE's short-form
+            // length to cover them.
+            der[1] += u8::try_from(FRIENDLY_NAME_ATTRIBUTES.len()).expect("short length");
+            der.extend_from_slice(&FRIENDLY_NAME_ATTRIBUTES);
+            assert!(
+                matches!(
+                    EncryptionKeypair::from_pkcs8_pem(&encode_pem(PRIVATE_KEY_PEM_TAG, &der)),
+                    Err(Error::InvalidPrivateKey)
+                ),
+                "{suite:?}: a key with attributes must be refused"
+            );
+        }
     }
 
     #[test]
