@@ -1132,7 +1132,6 @@ rather than a `cayenne_` one. That scope is part of the same review.
 | Tail policy: a first-attempt timeout with one retry, or a hedge after the observed P95 first byte | Real S3 in-region, with at least 10,000 samples |
 | Real S3 measurement | Required before `cayenne_vnext` is on by default |
 | Prefetch is not implemented: fetching live files' footer ranges, deletion vectors and whole files into free room when a table opens, on nodes that did not write them | On the harness, footer-range prefetch at open took the first point lookup's median from 318 to 237 ms (hot keys) and 298 to 218 ms (uniform); fetching only the columns queries read cut fetched bytes by 85.5 % on a table whose unread column was 54 % of its bytes. Needs its own measurement through `spiced` |
-| A durable retirement time | Shared with the retirement sweep, which has the same restart gap |
 | A compact index if 10.5 M entries fails its open-time or RSS gate | That measurement |
 
 ## Appendix: invariants

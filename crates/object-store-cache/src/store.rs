@@ -48,7 +48,7 @@ limitations under the License.
 //! backlog are dropped, and a lookup of resident blocks the disk does not
 //! answer in time reads the store instead. A read the store answers with
 //! `NotFound`, or with another size or version than the one the read is
-//! pinned to, evicts the path: its size and blocks are forgotten.
+//! pinned to, evicts the path: its blocks are forgotten.
 //!
 //! Blocks are keyed by path, and each object's size is part of the
 //! metadata its blocks carry, which the block store keeps per object (the
@@ -225,7 +225,7 @@ impl CachedObjectStore {
 
     /// Forgets everything known of an object the store reported missing,
     /// or of another size or version than the cache holds: it was deleted or
-    /// rewritten around the wrapper. Its size and blocks are evicted.
+    /// rewritten around the wrapper. Its blocks are evicted.
     async fn forget_object(&self, location: &Path) {
         self.cache.forget(&self.ns, location).await;
     }
@@ -676,8 +676,6 @@ impl fmt::Debug for CachedObjectStore {
 /// The parts of a multipart upload through the wrapper, for write-through.
 #[derive(Debug, Default)]
 struct UploadParts {
-    /// Bytes of every part started: the next part's offset.
-    size: u64,
     /// Parts started and not yet resolved.
     in_flight: usize,
     /// Set when a part failed or its future was dropped before it resolved
@@ -732,7 +730,6 @@ impl MultipartUpload for HeldUpload {
         {
             let mut parts = self.parts.lock();
             parts.in_flight += 1;
-            parts.size = parts.size.saturating_add(data.content_length() as u64);
         }
         // A refcounted clone, released once its blocks are queued. The part
         // never waits for it; the write-through backlog bounds what is held.

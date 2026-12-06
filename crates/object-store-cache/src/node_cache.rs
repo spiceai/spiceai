@@ -463,8 +463,7 @@ fn add(counter: &AtomicU64, n: u64) {
 #[derive(Debug, Clone)]
 enum Slot {
     Pending,
-    /// The fetched block, with the object's metadata as its GET (or the
-    /// upload that wrote it) reported it.
+    /// The fetched block, with the object's metadata as its GET reported it.
     Ready(Bytes, Arc<StoredMeta>),
     /// The leader read its requested part from a resident block. A waiter
     /// reads its own part from that block.
@@ -1010,7 +1009,7 @@ pub(crate) enum ReadError {
     /// The object store's own error, returned to the caller as is.
     Store(object_store::Error),
     /// The object is no longer the version the read started on: the store
-    /// reported another size than the one the blocks are keyed by, another
+    /// reported another size than the one the read is pinned to, another
     /// e-tag or version (or refused the pinned one), or a change of the path
     /// through the wrapper started.
     Changed,
@@ -1388,7 +1387,7 @@ pub fn freeing_bytes(cache: &NodeCache) -> u64 {
     cache.core.store.counters().freeing_bytes
 }
 
-/// Blocks claimed in the in-flight map whose fetch or upload has not
+/// Blocks claimed in the in-flight map whose fetch has not
 /// produced their bytes yet: what reads arriving now would wait on.
 #[cfg(feature = "test-util")]
 #[must_use]
@@ -1688,7 +1687,7 @@ impl NodeCache {
     }
 
     /// Evicts `path` of `ns` durably: the store holds another version of the
-    /// object, or none. Its size and blocks are forgotten. A failed
+    /// object, or none. Its blocks are forgotten. A failed
     /// eviction is counted, recorded and turns the cache off for the
     /// namespace.
     pub(crate) async fn forget(&self, ns: &Arc<Namespace>, path: &Path) {
