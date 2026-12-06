@@ -1133,27 +1133,35 @@ async fn evict_unreferenced_is_scoped_to_its_prefix() {
     assert_eq!(gets_for(&in_a, 0).await, 0, "a is still cached");
 }
 
-/// A volume of `total` bytes whose free space is `free` less what the cache
-/// counts as its own use, without the bytes a reclaim is removing: a reclaim
-/// counts them as freed just before their files go.
+/// A volume of `total` bytes whose free space is `free` less the lengths of
+/// the slab data files under `root`, read from the file system: the cache's
+/// use comes from its files on disk, never from its own counters.
 #[derive(Debug)]
 struct ReservedVolume {
-    cache: parking_lot::Mutex<std::sync::Weak<NodeCache>>,
+    root: PathBuf,
     total: u64,
     free: AtomicU64,
+    /// Reads finished.
+    reads: AtomicU64,
 }
 
 impl VolumeSpace for ReservedVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
-        let used = self.cache.lock().upgrade().map_or(0, |c| {
-            c.stats()
-                .used_bytes
-                .saturating_sub(object_store_cache::testing::freeing_bytes(&c))
-        });
-        Ok(Space {
+        // A reclaim may remove a file between the listing and its stat.
+        let used: u64 = std::fs::read_dir(self.root.join(testing::SLAB_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "dat"))
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        let space = Space {
             total: self.total,
             available: self.free.load(Ordering::SeqCst).saturating_sub(used),
-        })
+        };
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(space)
     }
 }
 
@@ -1163,9 +1171,10 @@ async fn capacity_keeps_the_volume_reserve() {
     const GIB: u64 = 1 << 30;
     let tmp = tempfile::tempdir().expect("tempdir");
     let volume = Arc::new(ReservedVolume {
-        cache: parking_lot::Mutex::new(std::sync::Weak::new()),
+        root: tmp.path().to_path_buf(),
         total: 100 * GIB,
         free: AtomicU64::new(15 * GIB + 6 * MIB),
+        reads: AtomicU64::new(0),
     });
     let budget = 64 * MIB;
     let tuning = Tuning {
@@ -1185,7 +1194,6 @@ async fn capacity_keeps_the_volume_reserve() {
         tuning,
     )
     .await;
-    *volume.cache.lock() = Arc::downgrade(&cache);
     let cached = wrap(&cache, "s3://bucket/", &store);
     // 6 MiB above the reserve: that, not the 64 MiB budget, is the capacity.
     let s = wait_for(
@@ -1200,6 +1208,13 @@ async fn capacity_keeps_the_volume_reserve() {
         read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
         cache.wait_idle().await;
     }
+    // Two volume reads started after the last write: the capacity comes
+    // from a read of the files at rest.
+    let reads = volume.reads.load(Ordering::SeqCst);
+    poll_until(Duration::from_secs(5), "a volume read at rest", || {
+        volume.reads.load(Ordering::SeqCst) >= reads + 2
+    })
+    .await;
     let s = cache.stats();
     assert_eq!(s.capacity_bytes, 6 * MIB, "{s:?}");
     assert!(s.used_bytes <= 6 * MIB, "{s:?}");
