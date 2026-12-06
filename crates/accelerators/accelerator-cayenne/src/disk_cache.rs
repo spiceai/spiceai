@@ -309,10 +309,11 @@ fn budget_for_mount(
 /// What this process does about the node disk cache.
 #[derive(Debug, PartialEq, Eq)]
 enum DiskCacheDecision {
-    /// No cache, and nothing to report: `0`, or the param unset where the
-    /// cache has nothing to serve.
+    /// No cache, and nothing to report: the switch not enabled, `0`, or a
+    /// local location with neither size nor path set.
     Off,
-    /// The param is set, but the cache cannot be on: the WARN line.
+    /// The switch is enabled or invalid, but the cache cannot be on: the
+    /// WARN line.
     Refused(String),
     /// The cache is off, reported at INFO when the first object-native catalog
     /// is created.
