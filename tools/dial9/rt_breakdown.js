@@ -22,7 +22,7 @@ const LONG_MS = opt('--long-ms', 50);
 const longPolls = [];
 const tasks = new Map(); // taskId -> {loc, rt, first, last, busy, delay}
 
-const files = fs.readdirSync(dir).filter(f => f.endsWith('.bin'))
+const files = fs.readdirSync(dir).filter(f => /\.bin(\.gz)?$/.test(f))
   .sort((a, b) => Number(a.split('.')[1]) - Number(b.split('.')[1]));
 // --every N analyzes every Nth segment (a rotating trace is one segment per
 // rotation period), so a multi-GB trace can be sampled evenly across the run.
