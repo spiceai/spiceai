@@ -25,7 +25,6 @@ pub mod gemini;
 pub mod iceberg;
 pub mod messages;
 pub mod responses;
-pub mod snapshots;
 
 pub mod models;
 pub mod nsql;
