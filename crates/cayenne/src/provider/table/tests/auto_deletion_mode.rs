@@ -1393,13 +1393,6 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     *provider.compaction_lock.reclaim_permit_hook.lock() = Some(Box::new(move || {
         let _ = waiting.send(());
     }));
-    // Set once the post-write pass has returned; a pass that panicked would not.
-    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pass_returned = Arc::clone(&returned);
-    *provider.compaction_lock.pass_ran_hook.lock() = Some(Box::new(move || {
-        pass_returned.store(true, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {})
-    }));
     // Stand in for the appends that make a post-write pass due; the pass then
     // waits for a permit to reclaim the index.
     provider.new_files_since_last_compaction.store(
@@ -1415,6 +1408,15 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         .await
         .expect("premise: the post-write pass waits for a reclaim permit")
         .expect("premise: the wait's seam fired");
+    // Installed while that pass waits, so the pass that takes this seam, which
+    // the write-driven task runs after a pass returns, is the waiting one. A pass
+    // that panicked would not reach it.
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pass_returned = Arc::clone(&returned);
+    *provider.compaction_lock.pass_ran_hook.lock() = Some(Box::new(move || {
+        pass_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }));
     assert_ne!(
         provider
             .post_write_compaction_state

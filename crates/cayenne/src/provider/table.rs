@@ -4162,12 +4162,12 @@ pub struct CayenneTableProvider {
     /// pass runs is re-evaluated once it ends
     /// (see [`coalesced_task_state_after_signal`]).
     post_write_compaction_state: Arc<AtomicU8>,
-    /// Compaction triggers running on this table, write-driven or periodic,
-    /// shared with write clones ([`CompactionTriggerRunning`]). A periodic tick
-    /// runs its trigger with none of the flags the drain reads, so
-    /// [`Self::quiesce`] waits for this to fall to zero once it has closed
-    /// maintenance.
-    compaction_triggers_running: Arc<AtomicUsize>,
+    /// Maintenance ticks running on this table, shared with write clones
+    /// ([`MaintenanceTickRunning`]): compaction triggers, write-driven or
+    /// periodic, mem-tier checkpoint ticks and cold-tier ticks. A periodic tick
+    /// runs with none of the flags the drain reads, so [`Self::quiesce`] waits for
+    /// this to fall to zero once it has closed maintenance.
+    maintenance_ticks_running: Arc<AtomicUsize>,
     /// The runtime the table was opened on, if any. A pass asked for outside
     /// any runtime, as when a compaction-lock guard or wait is dropped there,
     /// runs on it when there is no dedicated compaction runtime and it is a
@@ -5121,14 +5121,19 @@ pub(crate) struct CompactionLock {
     #[cfg(test)]
     reclaim_recheck_override: ParkingMutex<Option<Duration>>,
     /// Test-only seam a manifest-rebuild retry runs once its backoff is pending
-    /// ([`CayenneTableProvider::schedule_manifest_rebuild_retry`]). Taken as the
-    /// first backoff begins.
+    /// ([`CayenneTableProvider::schedule_manifest_rebuild_retry`]). Taken as each
+    /// backoff begins, so a backoff that a close ends at once drops it unfired.
     #[cfg(test)]
     manifest_rebuild_backoff_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only backoff a manifest-rebuild retry sleeps for, in place of its
     /// own, when set.
     #[cfg(test)]
     manifest_rebuild_backoff_override: ParkingMutex<Option<Duration>>,
+    /// Test-only seam a mem-tier checkpoint tick or a cold-tier tick runs once it
+    /// has marked itself running and passed its admission re-check. Consumed on
+    /// first fire.
+    #[cfg(test)]
+    maintenance_tick_hook: ParkingMutex<Option<TestPrePublishHook>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
     /// before it reads whether a request was raised while the pass ran
     /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
@@ -5314,6 +5319,14 @@ impl CompactionLock {
     /// Fire (and consume) [`Self::deletion_vector_count_ended_hook`].
     async fn run_deletion_vector_count_ended_hook(&self) {
         let hook = self.deletion_vector_count_ended_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::maintenance_tick_hook`].
+    async fn run_maintenance_tick_hook(&self) {
+        let hook = self.maintenance_tick_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -14495,7 +14508,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
-            compaction_triggers_running: Arc::new(AtomicUsize::new(0)),
+            maintenance_ticks_running: Arc::new(AtomicUsize::new(0)),
             maintenance_runtime: tokio::runtime::Handle::try_current().ok(),
             maintenance_close: Arc::new(tokio::sync::watch::channel(false).0),
             maintenance_closed: Arc::new(AtomicBool::new(false)),
@@ -17144,7 +17157,7 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
-            compaction_triggers_running: Arc::clone(&self.compaction_triggers_running),
+            maintenance_ticks_running: Arc::clone(&self.maintenance_ticks_running),
             maintenance_runtime: self.maintenance_runtime.clone(),
             maintenance_close: Arc::clone(&self.maintenance_close),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
@@ -28155,10 +28168,11 @@ impl CayenneTableProvider {
     /// interleave with the replacement's maintenance — the duplicate-row race of
     /// #11581 — and a sweep run from this instance's scan pins could delete a
     /// directory the replacement is reading. After this returns no maintenance
-    /// of this instance will start, and none is running but a cold-tier tick
-    /// (below): every scheduler and periodic tick checks the flag set here, and
-    /// the drain below waits out a pass that was already running, including one
-    /// holding `compaction_lock` and a compaction trigger a periodic tick runs.
+    /// of this instance is running or will start: every scheduler and periodic
+    /// tick checks the flag set here, and the drain below waits out a pass that
+    /// was already running, including one holding `compaction_lock`, and every
+    /// compaction trigger, mem-tier checkpoint tick and cold-tier tick, each of
+    /// which marks itself running before it re-checks admission.
     ///
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
@@ -28168,12 +28182,11 @@ impl CayenneTableProvider {
     /// maintenance this waits for runs to its end, even where it waits for a
     /// writer, a publish or a catalog read: a step holding `compaction_lock` (a
     /// position-delete rewrite's waits for writers and publishes included), a
-    /// scheduled inline checkpoint, which takes `write_lock`, an orphaned-DV
-    /// sweep, a snapshot-directory sweep and the file deletions it started, a
-    /// manifest rebuild, and queued retention, statistics and listing-refresh
-    /// passes. A cold-tier promotion or GC tick is not waited for: it checks the
-    /// flag when it starts, and the drain does not track it, so one already
-    /// running can outlive this call.
+    /// scheduled inline checkpoint, which takes `write_lock`, a mem-tier
+    /// checkpoint tick, a cold-tier tick's promotion, datalake merge and GC, an
+    /// orphaned-DV sweep, a snapshot-directory sweep and the file deletions it
+    /// started, a manifest rebuild, and queued retention, statistics and
+    /// listing-refresh passes.
     ///
     /// Reads and writes through this instance keep working; only maintenance
     /// stops. Idempotent. Callers must not hold `write_lock` or
@@ -28199,10 +28212,11 @@ impl CayenneTableProvider {
                 "Failed to drain queued maintenance while quiescing the table"
             );
         }
-        // A compaction trigger a periodic tick runs sets none of the flags the
-        // drain reads. One marked before the close returns promptly (see above);
-        // one marked after it sees the close and returns.
-        while self.compaction_triggers_running.load(Ordering::SeqCst) != 0 {
+        // A periodic compaction trigger, mem-tier checkpoint tick or cold-tier
+        // tick sets none of the flags the drain reads. One marked before the
+        // close returns once its current step ends (see above); one marked after
+        // it sees the close and returns.
+        while self.maintenance_ticks_running.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if !already_closed {
@@ -54473,19 +54487,19 @@ fn auto_unsized_at_open_message(dataset: &str, error: &dyn std::fmt::Display) ->
     )
 }
 
-/// A compaction trigger's mark on its table's
-/// [`CayenneTableProvider::compaction_triggers_running`], cleared when the
-/// trigger returns, however it returns.
-struct CompactionTriggerRunning<'a>(&'a AtomicUsize);
+/// A maintenance tick's mark on its table's
+/// [`CayenneTableProvider::maintenance_ticks_running`], cleared when the tick
+/// returns, however it returns.
+struct MaintenanceTickRunning<'a>(&'a AtomicUsize);
 
-impl<'a> CompactionTriggerRunning<'a> {
+impl<'a> MaintenanceTickRunning<'a> {
     fn enter(running: &'a AtomicUsize) -> Self {
         running.fetch_add(1, Ordering::SeqCst);
         Self(running)
     }
 }
 
-impl Drop for CompactionTriggerRunning<'_> {
+impl Drop for MaintenanceTickRunning<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -54503,7 +54517,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // close: either this trigger sees the close and returns, or `quiesce`
         // sees the mark and waits for the trigger to return. A periodic tick
         // runs this with no other mark the drain reads.
-        let _running = CompactionTriggerRunning::enter(&self.compaction_triggers_running);
+        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
@@ -55016,6 +55030,15 @@ impl super::compaction::ColdTierPromotionRunner for CayenneTableProvider {
         if self.is_maintenance_closed() {
             return;
         }
+        // Marked before the admission re-check, as a compaction trigger is: either
+        // this tick sees the close and returns, or `quiesce` sees the mark and
+        // waits for the tick, whose GC holds nothing else the drain waits for.
+        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
+        if !self.maintenance_still_admitted() {
+            return;
+        }
+        #[cfg(test)]
+        self.compaction_lock.run_maintenance_tick_hook().await;
         // Moving data rewrites the table from its in-memory view, which may miss
         // rows after a write whose commit outcome is unknown.
         if self.ensure_publication_outcome_known().is_err() {
@@ -55084,6 +55107,15 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
         if self.is_maintenance_closed() {
             return;
         }
+        // Marked before the admission re-check, as a compaction trigger is: either
+        // this tick sees the close and returns, or `quiesce` sees the mark and
+        // waits for its checkpoint, which holds no flag the drain reads.
+        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
+        if !self.maintenance_still_admitted() {
+            return;
+        }
+        #[cfg(test)]
+        self.compaction_lock.run_maintenance_tick_hook().await;
         // Background tick OUTCOME telemetry (`cayenne_mem_tier_checkpoint_tick_total`):
         // attributes a stalled deferred slot ack to the trigger path vs the checkpoint
         // body. A flat-zero `fired` under a growing WAL backlog is the smoking gun the
@@ -58815,7 +58847,7 @@ mod tests {
                 .await
                 .is_ok();
         }
-        let triggers_once_quiesced = provider.compaction_triggers_running.load(Ordering::SeqCst);
+        let ticks_once_quiesced = provider.maintenance_ticks_running.load(Ordering::SeqCst);
         let _ = release.send(());
         let pass = tokio::time::timeout(Duration::from_secs(10), pass)
             .await
@@ -58828,7 +58860,7 @@ mod tests {
                 reading_once_ended,
                 waits_for_the_trigger,
                 quiesced,
-                triggers_once_quiesced,
+                ticks_once_quiesced,
                 pass,
                 provider.context.key_deletion_vector_files(),
                 crate::provider::maintenance_metrics::recorded_compactions::take(table_name),
@@ -58906,6 +58938,85 @@ mod tests {
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, table_name).await,
             vec![(0, 0), (1, 10), (2, 20)]
+        );
+    }
+
+    /// Parks a mem-tier checkpoint tick (`cold_tier` false) or a cold-tier tick
+    /// just past its admission re-check, then quiesces the table. Returns whether
+    /// the tick parked, whether `quiesce` was still waiting 200 ms later, whether
+    /// it returned once the tick was released, whether the tick returned, and the
+    /// running-tick count once `quiesce` returned. The table has neither tier, so
+    /// a released tick finds no work.
+    async fn quiesce_beside_a_parked_maintenance_tick(
+        table_name: &str,
+        cold_tier: bool,
+    ) -> (bool, bool, bool, bool, usize) {
+        let ctx = SessionContext::new();
+        let (provider, _tmp) = seeded_key_rewrite_table(table_name, &ctx).await;
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.compaction_lock.maintenance_tick_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = parked_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move {
+            if cold_tier {
+                <CayenneTableProvider as super::super::compaction::ColdTierPromotionRunner>::run_cold_tier_promotion_tick(&ticking).await;
+            } else {
+                ticking.run_mem_tier_checkpoint_tick_now().await;
+            }
+        });
+        let parked = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+            .await
+            .is_ok_and(|parked| parked.is_ok());
+        let quiescing = provider.clone_for_write();
+        let mut quiesce = Box::pin(async move { quiescing.quiesce().await });
+        let mut quiesced = tokio::time::timeout(Duration::from_millis(200), quiesce.as_mut())
+            .await
+            .is_ok();
+        let waited = !quiesced;
+        let _ = release_tx.send(());
+        if !quiesced {
+            quiesced = tokio::time::timeout(Duration::from_secs(10), quiesce.as_mut())
+                .await
+                .is_ok();
+        }
+        let ticks_once_quiesced = provider.maintenance_ticks_running.load(Ordering::SeqCst);
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        (parked, waited, quiesced, returned, ticks_once_quiesced)
+    }
+
+    /// `quiesce` waits for a mem-tier checkpoint tick that passed its admission
+    /// re-check before the close. The tick holds no flag the drain reads, so
+    /// without its running mark its checkpoint could still commit, and
+    /// acknowledge its source, after the replacement took the table over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_waits_for_a_running_mem_tier_checkpoint_tick() {
+        assert_eq!(
+            quiesce_beside_a_parked_maintenance_tick("quiesce_waits_for_mem_tier_tick", false)
+                .await,
+            (true, true, true, true, 0),
+            "quiesce waits for the running mem-tier tick, and returns once it has"
+        );
+    }
+
+    /// `quiesce` waits for a cold-tier tick that passed its admission re-check
+    /// before the close. Its promotion and datalake merge also take
+    /// `compaction_lock`, which the drain's barrier waits for, but its GC holds
+    /// nothing the drain waits for, so without its running mark its deletes could
+    /// outlive the hand-over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_waits_for_a_running_cold_tier_tick() {
+        assert_eq!(
+            quiesce_beside_a_parked_maintenance_tick("quiesce_waits_for_cold_tier_tick", true)
+                .await,
+            (true, true, true, true, 0),
+            "quiesce waits for the running cold-tier tick, and returns once it has"
         );
     }
 
