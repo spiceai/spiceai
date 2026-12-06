@@ -1814,10 +1814,10 @@ impl NodeCache {
 
     /// The bytes of `range` (non-empty) of `ctx`'s object, as one `Bytes` per
     /// block touched, in order. With the object's size known, `range` lies
-    /// within the object. With it not known, no block is looked up (see
-    /// [`NodeCache::probe_blocks`]), `range` may end past the object and the
-    /// parts returned end with it, and the size learned is in the returned
-    /// version.
+    /// within the object. With it not known, blocks are looked up only once
+    /// the object's record names the size (see [`NodeCache::probe_blocks`]),
+    /// `range` may end past the object and the parts returned end with it,
+    /// and the size learned is in the returned version.
     ///
     /// Boxed so callers inside `async_trait` methods see a `Send` future at a
     /// concrete lifetime (the streams of borrowing closures inside defeat the
