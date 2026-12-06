@@ -1,0 +1,6 @@
+3890 3533 0:930 / / rw,relatime - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/C2TMPYWNCPQOAJSPNCRBGVW573:/var/lib/docker/overlay2/l/OQFODX76H5GQAAHNVZMI3TCBMN,upperdir=/var/lib/docker/overlay2/ddd155407d68/diff,workdir=/var/lib/docker/overlay2/ddd155407d68/work
+3892 3890 0:983 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+3893 3890 0:984 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755
+3898 3893 0:987 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=26717184k
+3899 3890 0:38 /docker/volumes/cache-mountinfo-vol/_data /data rw,noatime master:69 - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+3901 3890 0:38 /docker/containers/f40b1587c477/hosts /etc/hosts rw,noatime - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
