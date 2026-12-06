@@ -17,7 +17,7 @@ limitations under the License.
 //! Reasoning from an `OpenAI`-compatible upstream, under the one name Spice emits.
 //!
 //! Upstreams name a reasoning model's reasoning in two ways: `reasoning_content` (llama-server,
-//! SGLang, `DeepSeek`) and `reasoning` (vLLM, Ollama, `OpenRouter`). The async-openai types read
+//! `SGLang`, `DeepSeek`) and `reasoning` (vLLM, Ollama, `OpenRouter`). The async-openai types read
 //! only `reasoning_content`. A serde alias cannot add `reasoning`, because it refuses a payload
 //! that carries both names, and some servers send both. So these wrappers parse the payload as
 //! usual and then read `reasoning` from the same text when it is there.
@@ -377,7 +377,7 @@ mod tests {
             .reasoning_content
             .as_deref()
             .expect("the non-streamed reply carries reasoning");
-        assert!(!reasoning.is_empty());
+        assert_ne!(reasoning, "");
         assert_eq!(streamed_reasoning, reasoning);
         assert_eq!(Some(streamed_content.as_str()), message.content.as_deref());
     }
