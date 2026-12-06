@@ -505,8 +505,8 @@ fn append_id(builder: &mut StringBuilder, id: &[u8], scratch: &mut String) {
     }
     let mut stack = [0_u8; 2 * STACK_HEX_ID_BYTES];
     if let Some(hex) = stack.get_mut(..2 * id.len()) {
-        for (pair, byte) in hex.chunks_exact_mut(2).zip(id) {
-            pair.copy_from_slice(&HEX_PAIRS[usize::from(*byte)]);
+        for (pair, byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(id) {
+            *pair = HEX_PAIRS[usize::from(*byte)];
         }
         // Hex digits are ASCII, so the digits always form a string.
         if let Ok(hex) = std::str::from_utf8(hex) {
