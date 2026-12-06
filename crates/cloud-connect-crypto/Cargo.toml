@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
-description = "Spice Cloud Connect sealed-secret wire crypto: HPKE suite, key-id derivation, AAD construction, and the conformance vectors that hold every implementation to them"
+description = "Spice Cloud Connect sealed-secret wire crypto: HPKE suites, key-id derivation, AAD construction, and the conformance vectors that hold every implementation to them"
+autotests = false
 
 [dependencies]
 base64 = { workspace = true }
@@ -13,15 +14,14 @@ base64 = { workspace = true }
 # draw can be the `source` of a typed error rather than a stringified one.
 getrandom = { version = "0.3", features = ["std"] }
 hex = { workspace = true }
-# RFC 9180 HPKE. The suite is fixed (see `suite.rs`), so only what it names is
-# compiled in — the default set adds a post-quantum KEM and its whole
-# dependency tree, which this crate would never reach and every consumer of it
-# would still build.
-hpke = { version = "0.14", default-features = false, features = [
+# RFC 9180 HPKE. Only what the two suites (see `suite.rs`) name is compiled
+# in: X25519 and X-Wing (`mlkem`) for the KEM, HKDF-SHA256, ChaCha20-Poly1305.
+hpke = { version = "0.14.1", default-features = false, features = [
     "alloc",
     "chacha",
     "getrandom",
     "hkdfsha2",
+    "mlkem",
     "x25519",
 ] }
 # PEM *parsing* only — tolerating whatever a peer wrote is the hard part.
@@ -36,15 +36,27 @@ zeroize = "1.8"
 
 [dev-dependencies]
 # An integration test links only against this crate and its dev-dependencies,
-# so the two the conformance-artifact test needs are repeated here.
+# so what the integration tests need is repeated here.
+base64 = { workspace = true }
 hex = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 # A P-256 PKCS#8 PEM to prove the encryption keypair loader rejects the
 # identity key's algorithm.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 # Parses the emitted SPKI back as a SubjectPublicKeyInfo, the way a recipient of
 # `enc_pubkey_pem` does.
 x509-parser = "0.18"
+# The KEM under the X-Wing suite, driven directly to check it against the
+# draft's test vectors (`tests/xwing_draft_vectors.rs`): HPKE never exposes the
+# shared secret. The same version hpke builds on; `hazmat` (which hpke already
+# enables) exposes encapsulation from fixed randomness for those vectors.
+x-wing = { version = "0.1.1", features = ["hazmat"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [lints]
 workspace = true

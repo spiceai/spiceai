@@ -53,21 +53,14 @@ pub enum Error {
     #[snafu(display(
         "Failed to accept a Cloud Connect encryption key: unsupported HPKE suite \
          (kem={kem:#06x} kdf={kdf:#06x} aead={aead:#06x}). \
-         This build seals to kem={expected_kem:#06x} kdf={expected_kdf:#06x} \
-         aead={expected_aead:#06x} only. Upgrade the peer to a build that announces it."
+         This build seals to kdf=0x0001 aead=0x0003 with kem=0x0020 (X25519) or \
+         kem=0x647a (X-Wing) only. Upgrade the peer to a build that announces one of them."
     ))]
-    UnsupportedSuite {
-        kem: u32,
-        kdf: u32,
-        aead: u32,
-        expected_kem: u32,
-        expected_kdf: u32,
-        expected_aead: u32,
-    },
+    UnsupportedSuite { kem: u32, kdf: u32, aead: u32 },
 
     #[snafu(display(
         "Failed to accept a Cloud Connect encryption key: the announced public key is not a \
-         valid X25519 public key."
+         valid public key for the suite it names (32 bytes for X25519, 1216 for X-Wing)."
     ))]
     InvalidPublicKey,
 
@@ -103,7 +96,7 @@ pub enum Error {
 
     #[snafu(display(
         "Failed to load a Cloud Connect encryption private key: expected an RFC 8410 X25519 \
-         PKCS#8 private key in PEM form."
+         or an X-Wing (draft-connolly-cfrg-xwing-kem) PKCS#8 private key in PEM form."
     ))]
     InvalidPrivateKey,
 

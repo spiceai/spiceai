@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The recipient side: the X25519 keypair a payload is sealed to, its
-//! encodings, and `open`.
+//! The recipient side: the keypair a payload is sealed to, its encodings, and
+//! `open`. A keypair belongs to one [`Suite`]: X25519, or the X-Wing hybrid of
+//! ML-KEM-768 and X25519.
 //!
 //! An instance holds two kinds of these. The **enrolled** keypair is persisted
 //! and its public half registered with the control plane, which seals the inner
@@ -35,49 +36,74 @@ use snafu::{OptionExt as _, ResultExt as _, ensure};
 use zeroize::Zeroizing;
 
 use crate::encoding::{
-    PRIVATE_KEY_PEM_TAG, PUBLIC_KEY_PEM_TAG, X25519_PKCS8_PREFIX, encode_pem, pem_len, spki_der,
-    write_pem,
+    PRIVATE_KEY_PEM_TAG, PUBLIC_KEY_PEM_TAG, encode_pem, pem_len, pkcs8_prefix, spki_der,
+    split_pkcs8, write_pem,
 };
 use crate::error::{InvalidPrivateKeySnafu, RandomnessSnafu, Result, SealedPayloadTooLargeSnafu};
 use crate::key_id::derive_key_id;
 use crate::recipient::RecipientKey;
-use crate::suite::{Aead, HPKE_INFO, Kdf, Kem, MAX_SEALED_SECRETS_SIZE, X25519_KEY_LEN};
+use crate::suite::{Aead, Kdf, Kem, MAX_SEALED_SECRETS_SIZE, Suite, XWingKem};
 
 /// Bytes of input keying material fed to the KEM's deterministic key
 /// derivation. 32 bytes matches the KEM's own secret size — more would not add
 /// entropy the KEM can carry.
 const KEYGEN_IKM_LEN: usize = 32;
 
-/// An X25519 HPKE recipient keypair.
+/// A private key of one suite. Both zeroize on drop. The X-Wing key is boxed:
+/// it carries its expanded encapsulation key, kilobytes beside X25519's 32
+/// bytes, and its own `Drop` wipes the seed before the box is freed.
+enum PrivateKey {
+    X25519(<Kem as KemTrait>::PrivateKey),
+    XWing(Box<<XWingKem as KemTrait>::PrivateKey>),
+}
+
+/// An HPKE recipient keypair, X25519 or X-Wing.
 pub struct EncryptionKeypair {
-    private_key: <Kem as KemTrait>::PrivateKey,
+    private_key: PrivateKey,
     public_key_bytes: Vec<u8>,
     key_id: String,
 }
 
-/// Prints the key id only. The private key must never reach a formatter.
+/// Prints the suite and key id only. The private key must never reach a
+/// formatter.
 impl std::fmt::Debug for EncryptionKeypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EncryptionKeypair")
+            .field("suite", &self.suite())
             .field("key_id", &self.key_id)
             .finish_non_exhaustive()
     }
 }
 
 impl EncryptionKeypair {
-    /// Generate a fresh keypair from operating-system randomness.
+    /// Generate a fresh X25519 keypair from operating-system randomness.
     ///
     /// # Errors
     /// Returns [`crate::Error::Randomness`] when the OS randomness source
     /// fails. Deriving a keypair from a fallback is never correct here, so this
     /// is a hard failure rather than a degraded mode.
     pub fn generate() -> Result<Self> {
-        let mut ikm = Zeroizing::new([0u8; KEYGEN_IKM_LEN]);
-        getrandom::fill(ikm.as_mut()).context(RandomnessSnafu)?;
-        Ok(Self::derive(ikm.as_ref()))
+        Self::generate_for(Suite::X25519)
     }
 
-    /// Derive a keypair deterministically from input keying material.
+    /// Generate a fresh keypair of `suite` from operating-system randomness.
+    ///
+    /// An X-Wing private key is its 32-byte seed, drawn here directly, which
+    /// is `GenerateKeyPair` in draft-connolly-cfrg-xwing-kem section 5.2.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::Randomness`] when the OS randomness source
+    /// fails, as [`Self::generate`] does.
+    pub fn generate_for(suite: Suite) -> Result<Self> {
+        let mut ikm = Zeroizing::new([0u8; KEYGEN_IKM_LEN]);
+        getrandom::fill(ikm.as_mut()).context(RandomnessSnafu)?;
+        match suite {
+            Suite::X25519 => Ok(Self::derive(ikm.as_ref())),
+            Suite::XWing => Self::from_private_key_bytes_for(Suite::XWing, ikm.as_ref()),
+        }
+    }
+
+    /// Derive an X25519 keypair deterministically from input keying material.
     ///
     /// Exposed for the conformance vectors and for tests, which need a keypair
     /// that is the same on every run so a failure is reproducible. Production
@@ -86,27 +112,47 @@ impl EncryptionKeypair {
     #[must_use]
     pub fn derive(ikm: &[u8]) -> Self {
         let (private_key, public_key) = Kem::derive_keypair(ikm);
-        Self::from_parts(private_key, &public_key)
+        Self::from_parts(
+            PrivateKey::X25519(private_key),
+            public_key.to_bytes().to_vec(),
+        )
     }
 
-    /// Reconstruct a keypair from raw private key bytes (32 bytes for X25519).
+    /// Reconstruct an X25519 keypair from its raw 32-byte private key.
     ///
     /// # Errors
     /// Returns [`crate::Error::InvalidPrivateKey`] when the bytes are not a
     /// valid X25519 private key. The message never echoes the input.
     pub fn from_private_key_bytes(bytes: &[u8]) -> Result<Self> {
-        let private_key = <Kem as KemTrait>::PrivateKey::from_bytes(bytes)
-            .ok()
-            .context(InvalidPrivateKeySnafu)?;
-        let public_key = Kem::sk_to_pk(&private_key);
-        Ok(Self::from_parts(private_key, &public_key))
+        Self::from_private_key_bytes_for(Suite::X25519, bytes)
     }
 
-    fn from_parts(
-        private_key: <Kem as KemTrait>::PrivateKey,
-        public_key: &<Kem as KemTrait>::PublicKey,
-    ) -> Self {
-        let public_key_bytes = public_key.to_bytes().to_vec();
+    /// Reconstruct a keypair of `suite` from its raw private key: 32 bytes for
+    /// X25519, and for X-Wing the 32-byte seed the whole key expands from.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::InvalidPrivateKey`] when the bytes are not a
+    /// valid private key of `suite`. The message never echoes the input.
+    pub fn from_private_key_bytes_for(suite: Suite, bytes: &[u8]) -> Result<Self> {
+        Ok(match suite {
+            Suite::X25519 => {
+                let private_key = <Kem as KemTrait>::PrivateKey::from_bytes(bytes)
+                    .ok()
+                    .context(InvalidPrivateKeySnafu)?;
+                let public_key = Kem::sk_to_pk(&private_key).to_bytes().to_vec();
+                Self::from_parts(PrivateKey::X25519(private_key), public_key)
+            }
+            Suite::XWing => {
+                let private_key = <XWingKem as KemTrait>::PrivateKey::from_bytes(bytes)
+                    .ok()
+                    .context(InvalidPrivateKeySnafu)?;
+                let public_key = XWingKem::sk_to_pk(&private_key).to_bytes().to_vec();
+                Self::from_parts(PrivateKey::XWing(Box::new(private_key)), public_key)
+            }
+        })
+    }
+
+    fn from_parts(private_key: PrivateKey, public_key_bytes: Vec<u8>) -> Self {
         let key_id = derive_key_id(&public_key_bytes);
         Self {
             private_key,
@@ -122,19 +168,19 @@ impl EncryptionKeypair {
     /// allocates internally is outside this crate's reach, so this direction is
     /// best-effort where the emitting direction is exact.
     ///
+    /// The suite is read from the key's algorithm identifier, so this restores
+    /// either kind.
+    ///
     /// # Errors
-    /// Returns [`crate::Error::InvalidPrivateKey`] when `pem` is not an
-    /// RFC 8410 X25519 PKCS#8 private key. The message never echoes the input.
+    /// Returns [`crate::Error::InvalidPrivateKey`] when `pem` is neither an
+    /// RFC 8410 X25519 nor an X-Wing (draft-connolly-cfrg-xwing-kem section
+    /// 5.8.2) PKCS#8 private key. The message never echoes the input.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
         let parsed = pem::parse(pem).ok().context(InvalidPrivateKeySnafu)?;
         ensure!(parsed.tag() == PRIVATE_KEY_PEM_TAG, InvalidPrivateKeySnafu);
         let der = Zeroizing::new(parsed.into_contents());
-        ensure!(
-            der.len() == X25519_PKCS8_PREFIX.len() + X25519_KEY_LEN
-                && der.starts_with(&X25519_PKCS8_PREFIX),
-            InvalidPrivateKeySnafu
-        );
-        Self::from_private_key_bytes(&der[X25519_PKCS8_PREFIX.len()..])
+        let (suite, raw) = split_pkcs8(&der).context(InvalidPrivateKeySnafu)?;
+        Self::from_private_key_bytes_for(suite, raw)
     }
 
     /// Serialize the private key as PKCS#8 PEM, for persistence.
@@ -147,11 +193,13 @@ impl EncryptionKeypair {
     /// and the buffer here is wiped when it drops.
     #[must_use]
     pub fn to_pkcs8_pem(&self) -> Zeroizing<String> {
-        let raw = Zeroizing::new(self.private_key.to_bytes().to_vec());
-        let mut der = Zeroizing::new(Vec::with_capacity(
-            X25519_PKCS8_PREFIX.len() + X25519_KEY_LEN,
-        ));
-        der.extend_from_slice(&X25519_PKCS8_PREFIX);
+        let raw = Zeroizing::new(match &self.private_key {
+            PrivateKey::X25519(key) => key.to_bytes().to_vec(),
+            PrivateKey::XWing(key) => key.to_bytes().to_vec(),
+        });
+        let prefix = pkcs8_prefix(self.suite());
+        let mut der = Zeroizing::new(Vec::with_capacity(prefix.len() + raw.len()));
+        der.extend_from_slice(prefix);
         der.extend_from_slice(&raw);
 
         let mut pem = Zeroizing::new(String::with_capacity(pem_len(PRIVATE_KEY_PEM_TAG, &der)));
@@ -163,7 +211,19 @@ impl EncryptionKeypair {
     /// at enrollment and seals the inner layer to.
     #[must_use]
     pub fn public_key_spki_pem(&self) -> String {
-        encode_pem(PUBLIC_KEY_PEM_TAG, &spki_der(&self.public_key_bytes))
+        encode_pem(
+            PUBLIC_KEY_PEM_TAG,
+            &spki_der(self.suite(), &self.public_key_bytes),
+        )
+    }
+
+    /// The suite this keypair belongs to, which is the suite a sealer must use.
+    #[must_use]
+    pub fn suite(&self) -> Suite {
+        match self.private_key {
+            PrivateKey::X25519(_) => Suite::X25519,
+            PrivateKey::XWing(_) => Suite::XWing,
+        }
     }
 
     /// The raw public key bytes, as announced on the wire and as
@@ -184,7 +244,11 @@ impl EncryptionKeypair {
     /// [`RecipientKey`] from what the recipient announced.
     #[must_use]
     pub fn recipient(&self) -> RecipientKey {
-        RecipientKey::from_validated_parts(self.key_id.clone(), self.public_key_bytes.clone())
+        RecipientKey::from_validated_parts(
+            self.suite(),
+            self.key_id.clone(),
+            self.public_key_bytes.clone(),
+        )
     }
 
     /// Open a sealed payload (HPKE base mode, single-shot). The returned buffer
@@ -211,19 +275,37 @@ impl EncryptionKeypair {
                 limit: MAX_SEALED_SECRETS_SIZE,
             }
         );
-        let encapped =
-            <Kem as KemTrait>::EncappedKey::from_bytes(enc).map_err(|_| crate::Error::Open)?;
-        hpke::single_shot_open::<Aead, Kdf, Kem>(
-            &OpModeR::Base,
-            &self.private_key,
-            &encapped,
-            HPKE_INFO,
-            ciphertext,
-            aad,
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| crate::Error::Open)
+        match &self.private_key {
+            PrivateKey::X25519(key) => {
+                open_with::<Kem>(key, Suite::X25519.info(), enc, ciphertext, aad)
+            }
+            PrivateKey::XWing(key) => {
+                open_with::<XWingKem>(key, Suite::XWing.info(), enc, ciphertext, aad)
+            }
+        }
     }
+}
+
+/// HPKE base-mode single-shot open with KEM `K`. Every failure is the same
+/// causeless [`crate::Error::Open`].
+fn open_with<K: KemTrait>(
+    private_key: &K::PrivateKey,
+    info: &[u8],
+    enc: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let encapped = K::EncappedKey::from_bytes(enc).map_err(|_| crate::Error::Open)?;
+    hpke::single_shot_open::<Aead, Kdf, K>(
+        &OpModeR::Base,
+        private_key,
+        &encapped,
+        info,
+        ciphertext,
+        aad,
+    )
+    .map(Zeroizing::new)
+    .map_err(|_| crate::Error::Open)
 }
 
 /// The enrolled encryption keys an instance holds: the key the control plane
@@ -261,7 +343,7 @@ impl EncryptionKeyring {
     ///
     /// # Errors
     /// Returns [`crate::Error::InvalidPrivateKey`] when either PEM is not a
-    /// usable X25519 key — an unusable one is an error, not a silently smaller
+    /// usable key of either suite — an unusable one is an error, not a silently smaller
     /// keyring, because a keyring missing its previous key fails closed on
     /// exactly the payloads the overlap exists to cover.
     pub fn from_pkcs8_pems(current: &str, previous: Option<&str>) -> Result<Self> {
@@ -302,9 +384,19 @@ impl EncryptionKeyring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::{X25519_PKCS8_PREFIX, XWING_PKCS8_PREFIX, XWING_SPKI_PREFIX};
     use crate::error::Error;
-    use crate::suite::MAX_SEALED_SECRETS_SIZE;
+    use crate::suite::{
+        MAX_SEALED_SECRETS_SIZE, X25519_KEY_LEN, XWING_PRIVATE_KEY_LEN, XWING_PUBLIC_KEY_LEN,
+    };
     use crate::{SealLayer, SecretAddress};
+
+    fn raw_private_key(keypair: &EncryptionKeypair) -> Vec<u8> {
+        match &keypair.private_key {
+            PrivateKey::X25519(key) => key.to_bytes().to_vec(),
+            PrivateKey::XWing(key) => key.to_bytes().to_vec(),
+        }
+    }
 
     fn address(key_id: &str) -> SecretAddress {
         SecretAddress::new("cell_x", "publicorg-7", "spicepod-secrets", key_id)
@@ -549,21 +641,206 @@ mod tests {
 
     #[test]
     fn debug_never_leaks_the_private_key() {
-        let keypair = EncryptionKeypair::generate().expect("keygen");
-        let rendered = format!("{keypair:?}");
-        let raw_private = hex::encode(keypair.private_key.to_bytes());
-        assert!(!rendered.contains(&raw_private), "must not leak the key");
-        assert!(
-            rendered.contains(keypair.key_id()),
-            "the key id is safe to show: {rendered}"
-        );
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let rendered = format!("{keypair:?}");
+            let raw_private = hex::encode(raw_private_key(&keypair));
+            assert!(!rendered.contains(&raw_private), "must not leak the key");
+            assert!(
+                rendered.contains(keypair.key_id()),
+                "the key id is safe to show: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("{suite:?}")),
+                "the suite is safe to show: {rendered}"
+            );
+        }
 
         let keyring = EncryptionKeyring::new(
-            EncryptionKeypair::generate().expect("current"),
+            EncryptionKeypair::generate_for(Suite::XWing).expect("current"),
             Some(EncryptionKeypair::generate().expect("previous")),
         );
         let rendered = format!("{keyring:?}");
         assert!(rendered.contains(keyring.current_key_id()));
-        assert!(!rendered.contains(&hex::encode(keyring.current().private_key.to_bytes())));
+        assert!(!rendered.contains(&hex::encode(raw_private_key(keyring.current()))));
+    }
+
+    #[test]
+    fn generate_for_xwing_yields_fresh_full_size_keys() {
+        let a = EncryptionKeypair::generate_for(Suite::XWing).expect("keygen");
+        let b = EncryptionKeypair::generate_for(Suite::XWing).expect("keygen");
+        for keypair in [&a, &b] {
+            assert_eq!(keypair.suite(), Suite::XWing);
+            assert_eq!(keypair.public_key().len(), XWING_PUBLIC_KEY_LEN);
+            assert_eq!(raw_private_key(keypair).len(), XWING_PRIVATE_KEY_LEN);
+            assert_eq!(keypair.key_id(), derive_key_id(keypair.public_key()));
+        }
+        assert_ne!(a.public_key(), b.public_key());
+        assert_ne!(a.key_id(), b.key_id());
+        assert_eq!(
+            EncryptionKeypair::generate().expect("keygen").suite(),
+            Suite::X25519
+        );
+    }
+
+    #[test]
+    fn an_xwing_pkcs8_pem_round_trips_the_same_recipient_key() {
+        let keypair = EncryptionKeypair::generate_for(Suite::XWing).expect("keygen");
+        let pem = keypair.to_pkcs8_pem();
+        assert!(
+            pem.starts_with("-----BEGIN PRIVATE KEY-----\n")
+                && pem.ends_with("-----END PRIVATE KEY-----\n"),
+            "the persisted key must be PKCS#8 PEM with LF line endings"
+        );
+        let der = pem::parse(pem.as_str()).expect("pem");
+        assert_eq!(
+            &der.contents()[..XWING_PKCS8_PREFIX.len()],
+            XWING_PKCS8_PREFIX
+        );
+        assert_eq!(
+            der.contents().len(),
+            XWING_PKCS8_PREFIX.len() + XWING_PRIVATE_KEY_LEN
+        );
+
+        let restored = EncryptionKeypair::from_pkcs8_pem(&pem).expect("restore from PEM");
+        assert_eq!(restored.suite(), Suite::XWing);
+        assert_eq!(restored.public_key(), keypair.public_key());
+        assert_eq!(restored.key_id(), keypair.key_id());
+
+        let aad = address(keypair.key_id()).inner_aad();
+        let sealed = keypair
+            .recipient()
+            .seal(SealLayer::Inner, b"across-a-restart", &aad)
+            .expect("seal");
+        let opened = restored
+            .open(&sealed.enc, &sealed.ciphertext, &aad)
+            .expect("open after restore");
+        assert_eq!(opened.as_slice(), b"across-a-restart");
+    }
+
+    #[test]
+    fn an_xwing_public_key_spki_pem_carries_the_xwing_oid_and_the_raw_key() {
+        use x509_parser::prelude::FromDer;
+
+        let keypair = EncryptionKeypair::generate_for(Suite::XWing).expect("keygen");
+        let der = pem::parse(keypair.public_key_spki_pem()).expect("spki pem");
+        assert_eq!(
+            &der.contents()[..XWING_SPKI_PREFIX.len()],
+            XWING_SPKI_PREFIX
+        );
+
+        // Parsed as a SubjectPublicKeyInfo by an independent DER parser: the
+        // algorithm is id-XWing (1.3.6.1.4.1.62253.25722) with no parameters,
+        // and the key is the raw 1216 bytes `key_id` is derived from.
+        let (rest, spki) =
+            x509_parser::x509::SubjectPublicKeyInfo::from_der(der.contents()).expect("spki der");
+        assert!(rest.is_empty(), "no trailing bytes");
+        assert_eq!(
+            spki.algorithm.algorithm.to_id_string(),
+            "1.3.6.1.4.1.62253.25722"
+        );
+        assert!(spki.algorithm.parameters.is_none());
+        assert_eq!(spki.subject_public_key.data.as_ref(), keypair.public_key());
+    }
+
+    #[test]
+    fn from_pkcs8_pem_rejects_a_malformed_xwing_private_key() {
+        for len in [XWING_PRIVATE_KEY_LEN - 1, XWING_PRIVATE_KEY_LEN + 1] {
+            let mut der = XWING_PKCS8_PREFIX.to_vec();
+            der.extend_from_slice(&vec![7u8; len]);
+            assert!(
+                matches!(
+                    EncryptionKeypair::from_pkcs8_pem(&encode_pem(PRIVATE_KEY_PEM_TAG, &der)),
+                    Err(Error::InvalidPrivateKey)
+                ),
+                "a {len}-byte X-Wing key must be rejected"
+            );
+        }
+        // An X-Wing seed under the X25519 prefix is a 32-byte X25519 key, so it
+        // loads, but as X25519: the algorithm identifier decides the suite, not
+        // the bytes.
+        let mut der = X25519_PKCS8_PREFIX.to_vec();
+        der.extend_from_slice(&[7u8; XWING_PRIVATE_KEY_LEN]);
+        let restored = EncryptionKeypair::from_pkcs8_pem(&encode_pem(PRIVATE_KEY_PEM_TAG, &der))
+            .expect("a 32-byte X25519 key");
+        assert_eq!(restored.suite(), Suite::X25519);
+    }
+
+    #[test]
+    fn from_private_key_bytes_for_xwing_takes_exactly_a_seed() {
+        for len in [
+            0,
+            XWING_PRIVATE_KEY_LEN - 1,
+            XWING_PRIVATE_KEY_LEN + 1,
+            2400,
+        ] {
+            assert!(
+                matches!(
+                    EncryptionKeypair::from_private_key_bytes_for(Suite::XWing, &vec![1u8; len]),
+                    Err(Error::InvalidPrivateKey)
+                ),
+                "a {len}-byte X-Wing private key must be rejected"
+            );
+        }
+        let seed = [9u8; XWING_PRIVATE_KEY_LEN];
+        let a = EncryptionKeypair::from_private_key_bytes_for(Suite::XWing, &seed).expect("seed");
+        let b = EncryptionKeypair::from_private_key_bytes_for(Suite::XWing, &seed).expect("seed");
+        assert_eq!(a.public_key(), b.public_key(), "the seed is the whole key");
+    }
+
+    /// The migration: an instance enrolled with an X25519 key renews onto an
+    /// X-Wing one. A payload sealed to the superseded X25519 key in the overlap
+    /// still opens, and one sealed to the new key opens too.
+    #[test]
+    fn a_keyring_spanning_both_suites_opens_a_payload_for_either() {
+        let previous = EncryptionKeypair::generate().expect("previous");
+        let current = EncryptionKeypair::generate_for(Suite::XWing).expect("current");
+        let keyring = EncryptionKeyring::from_pkcs8_pems(
+            &current.to_pkcs8_pem(),
+            Some(&previous.to_pkcs8_pem()),
+        )
+        .expect("restore a mixed keyring");
+        assert_eq!(keyring.current().suite(), Suite::XWing);
+
+        for (sealer, payload) in [
+            (&previous, b"sealed-to-the-x25519-key".as_slice()),
+            (&current, b"sealed-to-the-xwing-key".as_slice()),
+        ] {
+            let aad = address(sealer.key_id()).inner_aad();
+            let sealed = sealer
+                .recipient()
+                .seal(SealLayer::Inner, payload, &aad)
+                .expect("seal");
+            let opened = keyring
+                .select(sealer.key_id())
+                .expect("the keyring holds the key the payload names")
+                .open(&sealed.enc, &sealed.ciphertext, &aad)
+                .expect("open");
+            assert_eq!(opened.as_slice(), payload);
+        }
+    }
+
+    /// An encapsulation from one suite is refused by a key of the other. Both
+    /// fail as the causeless `Open`.
+    #[test]
+    fn an_encapsulation_from_the_other_suite_does_not_open() {
+        let x25519 = EncryptionKeypair::generate().expect("x25519");
+        let xwing = EncryptionKeypair::generate_for(Suite::XWing).expect("xwing");
+        let to_x25519 = x25519
+            .recipient()
+            .seal(SealLayer::Inner, b"payload", b"aad")
+            .expect("seal");
+        let to_xwing = xwing
+            .recipient()
+            .seal(SealLayer::Inner, b"payload", b"aad")
+            .expect("seal");
+        assert!(matches!(
+            xwing.open(&to_x25519.enc, &to_x25519.ciphertext, b"aad"),
+            Err(Error::Open)
+        ));
+        assert!(matches!(
+            x25519.open(&to_xwing.enc, &to_xwing.ciphertext, b"aad"),
+            Err(Error::Open)
+        ));
     }
 }

@@ -1,6 +1,6 @@
 # cloud-connect-crypto
 
-The sealed-secret wire crypto for Spice Cloud Connect: the HPKE suite, `key_id`
+The sealed-secret wire crypto for Spice Cloud Connect: the HPKE suites, `key_id`
 derivation, both AAD forms and the canonicalisation of their inputs, the
 recipient keypair and its encodings, `seal`, and `open`.
 
@@ -30,8 +30,11 @@ component.
 ## The contract
 
 ```text
-suite   HPKE (RFC 9180) base mode, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305
-info    spice-cloud-connect/secrets/v1
+suite   HPKE (RFC 9180) base mode, one of:
+          x25519  DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305
+                  ids 0x0020 / 0x0001 / 0x0003, info spice-cloud-connect/secrets/v1
+          xwing   X-Wing (ML-KEM-768 + X25519) / HKDF-SHA256 / ChaCha20-Poly1305
+                  ids 0x647a / 0x0001 / 0x0003, info spice-cloud-connect/secrets/v2
 key_id  hex(SHA-256(raw KEM public key)[..8])
 
 outer AAD   external_id 0x00 namespace 0x00 secret_name 0x00 key_id 0x00 command_id
@@ -43,6 +46,55 @@ ingest; `external_id`, `key_id`, and `command_id` are verbatim; nothing is
 Unicode-normalised or case-folded; no component may contain the separator byte.
 **Adding a component means deciding its rule first and implementing it
 everywhere in one change.**
+
+Each layer is sealed with its own recipient's suite, named by the key: the
+announcement carries the KEM id for a per-connection key, and the SPKI
+algorithm identifier carries it for an enrolled key. The two layers of one
+payload may use different suites.
+
+### The X-Wing suite
+
+X-Wing is draft-connolly-cfrg-xwing-kem (draft 11), the hybrid of ML-KEM-768
+(FIPS 203) and X25519. Its shared secret holds unless both halves are broken,
+so a payload recorded today cannot be opened later by breaking X25519 alone,
+which is the threat a future quantum computer poses to the X25519 suite.
+
+```text
+public key    1216 bytes: ML-KEM-768 encapsulation key || X25519 public key
+private key   32 bytes: the seed the whole key expands from
+enc           1120 bytes: ML-KEM-768 ciphertext || X25519 ephemeral public key
+OID           1.3.6.1.4.1.62253.25722 (id-XWing), no parameters
+SPKI          308204d4 300d 060b2b0601040183e62d81c87a 038204c100 || public key
+PKCS#8        3034 020100 300d 060b2b0601040183e62d81c87a 0420 || private key
+```
+
+The PKCS#8 `privateKey` OCTET STRING holds the 32-byte seed directly, as the
+draft's section 5.8.2 specifies, with no inner OCTET STRING as RFC 8410 has
+for X25519. An announced or enrolled public key must be exactly 1216 bytes, and
+its ML-KEM-768 half must pass the encapsulation key check of FIPS 203 section
+7.2; one that fails is refused as invalid rather than sealed to. The KEM is the
+`x-wing` crate through `hpke`, and `tests/xwing_draft_vectors.rs` holds it to
+the draft's test vectors and its Appendix D key encodings.
+
+### Moving a deployment to X-Wing
+
+A key can only be sealed to by a sealer that knows its suite. An older sealer
+refuses an X-Wing announcement as an unsupported suite, and an older recipient
+cannot load an X-Wing private key. So the order is:
+
+1. Every sealer and recipient runs a build of this crate with the X-Wing suite.
+   Nothing changes on the wire yet: every key is still X25519.
+2. Recipients announce X-Wing per-connection keys. This protects the outer
+   layer, which is what crosses the network.
+3. Recipients enroll X-Wing keys at their next renewal. The keyring keeps the
+   superseded X25519 key for one renewal interval, so a payload sealed to it in
+   that window still opens.
+
+Each step can be rolled back by going back to announcing or enrolling X25519
+keys, which every build still accepts. Downgrading a component to a build
+without the X-Wing suite is a different matter after step 3: a recipient holding
+an X-Wing enrolled key cannot load it on such a build, so move it back to an
+X25519 key first.
 
 Trimming means Rust's `str::trim` — leading and trailing characters with the
 Unicode `White_Space` property. That is not what every language's `trim` does:
@@ -88,10 +140,14 @@ before the swap:
   the fix widens what is accepted, so nothing that worked before stops working.
 - **The two size caps are named apart.** `MAX_SECRET_PLAINTEXT_SIZE` (1 MiB) is
   the Kubernetes `Secret` limit and caps the inner payload;
-  `MAX_SEALED_SECRETS_SIZE` (1 MiB + 1 KiB) caps a sealed blob as it *arrives*
-  and is enforced inside `open`, so an oversized ciphertext is refused on its
-  length before anything is decrypted rather than after the AEAD tag at the end
-  of it fails.
+  `MAX_SEALED_SECRETS_SIZE` (1 MiB + 2144 bytes) caps a sealed blob as it
+  *arrives* and is enforced inside `open`, so an oversized ciphertext is refused
+  on its length before anything is decrypted rather than after the AEAD tag at
+  the end of it fails. The headroom is the X-Wing encapsulated key (1120 bytes)
+  plus the 1 KiB that sufficed when X25519 was the only suite. Only a payload
+  whose inner layer is sealed to an X-Wing key can exceed the old 1 MiB + 1 KiB,
+  and only a recipient running a build with the larger cap can enroll one, so
+  raising the cap refuses nothing that an older recipient accepted.
 
 Smaller ones: failures are a typed `Error` rather than a `String`, `open` and
 `seal` are on the key types, `to_pkcs8_pem` returns a `Zeroizing<String>` (build
@@ -102,13 +158,22 @@ boundary.
 
 ## For an implementation that is not Rust
 
-`testdata/conformance_vectors.json` is a language-neutral artifact — suite
-parameters, the canonicalisation rule, `key_id` derivations, both AAD forms over
-inputs chosen to break a naive implementation, and the inputs that must be
-*rejected* — with all bytes hex-encoded. Read it, apply your implementation to
-each `input`, and assert byte equality against `canonical`, `inner_aad_hex`,
-`outer_aad_hex`, and `key_id`. A divergence then fails your CI instead of
+`testdata/conformance_vectors.json` is a language-neutral artifact — both
+suites' parameters, one key per suite in its SPKI and PKCS#8 encodings, the
+canonicalisation rule, `key_id` derivations, both AAD forms over inputs chosen
+to break a naive implementation, and the inputs that must be *rejected* — with
+all bytes hex-encoded. Read it, apply your implementation to each `input`, and
+assert byte equality against `canonical`, `inner_aad_hex`, `outer_aad_hex`,
+`key_id`, and the PEM documents. A divergence then fails your CI instead of
 surfacing as an unexplained open failure in a customer's cluster.
+
+Version 2 of the artifact replaced the single `suite` object with a `suites`
+list and added `key_encodings`. The X25519 values are unchanged.
+
+`testdata/xwing_draft11_vectors.json` is the X-Wing draft's own test vectors
+(Appendix C) and example keys (Appendix D), copied from the draft. An
+implementation should hold its X-Wing KEM to those too: this crate's artifact
+pins what is Spice's, and the draft pins X-Wing.
 
 Vectors worth reading before writing the code: `bom_is_not_whitespace`,
 `verbatim_components_keep_their_padding`, `empty_command_id`, and the
