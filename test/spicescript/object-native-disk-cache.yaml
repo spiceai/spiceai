@@ -53,6 +53,13 @@ steps:
         CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR);
         INSERT INTO items SELECT i, 'v' || i FROM range(1, 200001) t(i);
   - start: {}
+  # The cache keeps min(15 %, 64 GiB) of its volume free, at least 4 GiB, and
+  # opens with no room on a volume that has less free: the work directory's
+  # volume needs more than that free for this script. The line names the
+  # directory, its free space and the space the cache keeps free.
+  - assert-log:
+      lacks: ["The Cayenne disk cache for data in '[^']+' has no room"]
+    only: disk-cache
   - &query
     query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT v) AS d FROM items
     expect: { rows: [['200000', '20000100000', '200000']] }
