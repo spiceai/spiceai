@@ -283,6 +283,70 @@ impl<'a> PreparedRecord<'a> {
     }
 }
 
+/// The value bytes each string column of a batch holds, so its builder can be sized once
+/// instead of growing, which copies the values appended so far each time it doubles.
+#[derive(Default)]
+struct StringColumnBytes {
+    severity_text: usize,
+    body: usize,
+    attributes: usize,
+    trace_id: usize,
+    span_id: usize,
+    event_name: usize,
+    service_name: usize,
+    resource_attributes: usize,
+    resource_schema_url: usize,
+    scope_name: usize,
+    scope_version: usize,
+    scope_attributes: usize,
+    scope_schema_url: usize,
+}
+
+impl StringColumnBytes {
+    /// What the batch that starts with `window` holds when it takes the window's first
+    /// `max_rows` stored records: exact when the batch ends there or at the window's end. Those
+    /// records holding more than `string_byte_limit` end the batch early or fail the export, so
+    /// for them the builders start empty and grow, rather than hold room no batch uses.
+    fn of_batch_starting_with(
+        resource: &ResourceColumns<'_>,
+        scope: &ScopeColumns<'_>,
+        window: &[LogRecord],
+        prepared: &[Option<PreparedRecord<'_>>],
+        max_rows: usize,
+        string_byte_limit: usize,
+    ) -> Self {
+        let mut bytes = Self::default();
+        let mut rows = 0_usize;
+        let mut total = 0_usize;
+        let stored = window
+            .iter()
+            .zip(prepared)
+            .filter_map(|(record, prepared)| Some((record, prepared.as_ref()?)));
+        for (record, prepared) in stored.take(max_rows) {
+            rows += 1;
+            total = total.saturating_add(prepared.string_bytes);
+            bytes.severity_text += non_empty(&record.severity_text).map_or(0, str::len);
+            bytes.body += prepared.body.as_deref().map_or(0, str::len);
+            bytes.attributes += prepared.attributes.len();
+            bytes.trace_id += encoded_id_len(&record.trace_id);
+            bytes.span_id += encoded_id_len(&record.span_id);
+            bytes.event_name += non_empty(&record.event_name).map_or(0, str::len);
+        }
+        if total > string_byte_limit {
+            return Self::default();
+        }
+        let every_row = |value: Option<&str>| rows * value.map_or(0, str::len);
+        bytes.service_name = every_row(resource.service_name.as_deref());
+        bytes.resource_attributes = every_row(Some(resource.attributes.as_str()));
+        bytes.resource_schema_url = every_row(resource.schema_url);
+        bytes.scope_name = every_row(scope.name);
+        bytes.scope_version = every_row(scope.version);
+        bytes.scope_attributes = every_row(Some(scope.attributes.as_str()));
+        bytes.scope_schema_url = every_row(scope.schema_url);
+        bytes
+    }
+}
+
 /// Builders for every column of [`LOGS_STORE_SCHEMA`].
 struct LogsBuilders {
     timestamp: TimestampNanosecondBuilder,
@@ -307,28 +371,28 @@ struct LogsBuilders {
 }
 
 impl LogsBuilders {
-    fn with_capacity(rows: usize) -> Self {
-        let strings = || StringBuilder::with_capacity(rows, 0);
+    fn with_capacity(rows: usize, bytes: &StringColumnBytes) -> Self {
+        let strings = |data: usize| StringBuilder::with_capacity(rows, data);
         let timestamps = || TimestampNanosecondBuilder::with_capacity(rows).with_timezone(UTC);
         Self {
             timestamp: timestamps(),
             observed_timestamp: timestamps(),
             severity_number: Int32Builder::with_capacity(rows),
-            severity_text: strings(),
-            body: strings(),
-            attributes: strings(),
-            trace_id: strings(),
-            span_id: strings(),
+            severity_text: strings(bytes.severity_text),
+            body: strings(bytes.body),
+            attributes: strings(bytes.attributes),
+            trace_id: strings(bytes.trace_id),
+            span_id: strings(bytes.span_id),
             flags: UInt32Builder::with_capacity(rows),
-            event_name: strings(),
-            service_name: strings(),
-            resource_attributes: strings(),
-            resource_schema_url: strings(),
-            scope_name: strings(),
-            scope_version: strings(),
-            scope_attributes: strings(),
-            scope_schema_url: strings(),
-            id_scratch: String::with_capacity(32),
+            event_name: strings(bytes.event_name),
+            service_name: strings(bytes.service_name),
+            resource_attributes: strings(bytes.resource_attributes),
+            resource_schema_url: strings(bytes.resource_schema_url),
+            scope_name: strings(bytes.scope_name),
+            scope_version: strings(bytes.scope_version),
+            scope_attributes: strings(bytes.scope_attributes),
+            scope_schema_url: strings(bytes.scope_schema_url),
+            id_scratch: String::new(),
         }
     }
 
@@ -416,6 +480,21 @@ fn prepared_body(body: Option<&AnyValue>) -> Option<Cow<'_, str>> {
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
+/// Every byte's two lowercase hex digits.
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    let mut pairs = [[0_u8; 2]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        pairs[byte] = [HEX_DIGITS[byte >> 4], HEX_DIGITS[byte & 0x0f]];
+        byte += 1;
+    }
+    pairs
+};
+
+/// The longest id hexed in a buffer on the stack: a trace id's 16 bytes. A longer id is
+/// hexed in the caller's scratch string.
+const STACK_HEX_ID_BYTES: usize = 16;
+
 /// A trace or span id as lowercase hex, or null when it is absent or all zero (an invalid id
 /// in W3C Trace Context, which some SDKs send in place of none). An id of an unexpected length
 /// is stored as sent. `scratch` is reused across records.
@@ -423,6 +502,17 @@ fn append_id(builder: &mut StringBuilder, id: &[u8], scratch: &mut String) {
     if id.iter().all(|b| *b == 0) {
         builder.append_null();
         return;
+    }
+    let mut stack = [0_u8; 2 * STACK_HEX_ID_BYTES];
+    if let Some(hex) = stack.get_mut(..2 * id.len()) {
+        for (pair, byte) in hex.chunks_exact_mut(2).zip(id) {
+            pair.copy_from_slice(&HEX_PAIRS[usize::from(*byte)]);
+        }
+        // Hex digits are ASCII, so the digits always form a string.
+        if let Ok(hex) = std::str::from_utf8(hex) {
+            builder.append_value(hex);
+            return;
+        }
     }
     scratch.clear();
     for byte in id {
@@ -546,7 +636,9 @@ fn export_to_batches_with_limits(
     let mut rejected = 0;
     let mut batch_string_bytes = 0_usize;
     let mut export_string_bytes = 0_usize;
-    let mut builders = LogsBuilders::with_capacity(total.min(max_rows));
+    let rows = total.min(max_rows);
+    // Sized, with each string column's bytes, where a window starts a batch.
+    let mut builders = LogsBuilders::with_capacity(0, &StringColumnBytes::default());
     for resource_logs in &request.resource_logs {
         let resource = ResourceColumns::new(
             resource_logs
@@ -574,6 +666,21 @@ fn export_to_batches_with_limits(
                     received_unix_nano,
                     parallel_min_records,
                 );
+                if builders.len() == 0 {
+                    builders = LogsBuilders::with_capacity(
+                        rows,
+                        &StringColumnBytes::of_batch_starting_with(
+                            &resource,
+                            &scope,
+                            window,
+                            &prepared_window,
+                            max_rows,
+                            max_string_bytes.min(
+                                max_export_string_bytes.saturating_sub(export_string_bytes),
+                            ),
+                        ),
+                    );
+                }
                 for (record, prepared) in window.iter().zip(prepared_window) {
                     let Some(prepared) = prepared else {
                         rejected += 1;
@@ -628,19 +735,26 @@ fn now_unix_nanos() -> u64 {
 /// it serves, including `/health`.
 async fn build_batches(request: ExportLogsServiceRequest) -> Result<LogsBatches, Status> {
     let received_unix_nano = now_unix_nanos();
-    run_batch_builder(move || export_to_batches(&request, received_unix_nano, MAX_LOGS_BATCH_ROWS))
-        .await
+    run_batch_builder(request, move |request| {
+        export_to_batches(request, received_unix_nano, MAX_LOGS_BATCH_ROWS)
+    })
+    .await
 }
 
 const BATCH_BUILD_FAILED_MESSAGE: &str =
     "Failed to convert the OTLP logs export: the batch builder failed";
 
-async fn run_batch_builder(
-    builder: impl FnOnce() -> Result<LogsBatches, ArrowError> + Send + 'static,
+/// Runs `builder` over `input` on the rayon pool. `input` is freed there only once the result
+/// has been sent: a decoded export holds several allocations per record, most of them made on
+/// the decode's threads, and the batches own copies of everything they need, so the request
+/// does not wait while the export is freed.
+async fn run_batch_builder<T: Send + 'static>(
+    input: T,
+    builder: impl FnOnce(&T) -> Result<LogsBatches, ArrowError> + Send + 'static,
 ) -> Result<LogsBatches, Status> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     rayon::spawn(move || {
-        let result = match catch_unwind(AssertUnwindSafe(builder)) {
+        let result = match catch_unwind(AssertUnwindSafe(|| builder(&input))) {
             Ok(Ok(batches)) => Ok(batches),
             Ok(Err(ArrowError::InvalidArgumentError(message))) => {
                 Err(Status::invalid_argument(message))
@@ -652,6 +766,7 @@ async fn run_batch_builder(
         };
         // The receiver is gone only when the export was cancelled; nothing waits for the result.
         let _ = tx.send(result);
+        drop(input);
     });
     rx.await
         .map_err(|_| Status::internal(BATCH_BUILD_FAILED_MESSAGE))?
@@ -1114,6 +1229,75 @@ mod tests {
         );
     }
 
+    /// A batch built from one window holds each string column's values in a buffer of their
+    /// size: no column grew while the batch was built, and none keeps room it does not use.
+    #[test]
+    fn a_batch_from_one_window_holds_its_strings_in_buffers_of_their_size() {
+        let records = (0..1_000)
+            .map(|i| {
+                let mut record = full_record();
+                record.body = Some(string_body(&"x".repeat(i % 97)));
+                if i % 5 == 0 {
+                    record.trace_id = vec![0; 16];
+                    record.severity_text.clear();
+                    record.event_name.clear();
+                }
+                record
+            })
+            .collect();
+        let mut request = request_with(
+            vec![s("service.name", "checkout"), s("host.name", "h1")],
+            Some(InstrumentationScope {
+                name: "app.logger".to_string(),
+                version: "2.1".to_string(),
+                attributes: vec![s("scope.attr", "x")],
+                dropped_attributes_count: 0,
+            }),
+            records,
+        );
+        request.resource_logs[0].schema_url = "https://opentelemetry.io/schemas/1.26.0".to_string();
+        request.resource_logs[0].scope_logs[0].schema_url =
+            "https://opentelemetry.io/schemas/1.24.0".to_string();
+        let batch = single_batch(&request);
+        assert_eq!(batch.num_rows(), 1_000);
+        let mut string_columns = 0;
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            let Some(strings) = column.as_string_opt::<i32>() else {
+                continue;
+            };
+            string_columns += 1;
+            assert_eq!(
+                strings.values().capacity(),
+                strings.values().len(),
+                "column {}",
+                field.name()
+            );
+        }
+        assert_eq!(string_columns, 13);
+    }
+
+    /// Every byte value, in the stack buffer's longest id and beyond it, hexes as `format!`'s
+    /// two lowercase digits do.
+    #[test]
+    fn every_byte_hexes_as_two_lowercase_digits() {
+        let mut ids: Vec<Vec<u8>> = (0..=255_u8).map(|byte| vec![byte, 0x01]).collect();
+        ids.push((0..=255_u8).step_by(17).collect());
+        ids.push((0..16_u8).map(|i| 0xF0 | i).collect());
+        ids.push((0..17_u8).map(|i| i.wrapping_mul(29).wrapping_add(3)).collect());
+        let mut builder = StringBuilder::new();
+        let mut scratch = String::new();
+        for id in &ids {
+            append_id(&mut builder, id, &mut scratch);
+        }
+        let hexed = builder.finish();
+        let expected: Vec<Option<String>> = ids
+            .iter()
+            .map(|id| Some(id.iter().map(|byte| format!("{byte:02x}")).collect()))
+            .collect();
+        let actual: Vec<Option<String>> = hexed.iter().map(|v| v.map(str::to_string)).collect();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn service_name_is_the_last_string_service_name_resource_attribute() {
         let service = |resource: Vec<KeyValue>| {
@@ -1280,12 +1464,57 @@ mod tests {
 
     #[tokio::test]
     async fn batch_builder_panics_become_request_errors() {
-        let result = run_batch_builder(|| panic!("injected batch-builder failure")).await;
+        let result = run_batch_builder((), |_| panic!("injected batch-builder failure")).await;
         let Err(status) = result else {
             panic!("a batch-builder panic must fail the request");
         };
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.message(), BATCH_BUILD_FAILED_MESSAGE);
+    }
+
+    /// Frees itself only once the test says the batches have arrived, and reports whether that
+    /// signal came: an input freed before its batches are sent waits for a signal that only
+    /// follows them, and times out.
+    struct FreedAfterTheBatches {
+        batches_arrived: std::sync::mpsc::Receiver<()>,
+        freed: Option<tokio::sync::oneshot::Sender<bool>>,
+    }
+
+    impl Drop for FreedAfterTheBatches {
+        fn drop(&mut self) {
+            let after = self
+                .batches_arrived
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok();
+            if let Some(freed) = self.freed.take() {
+                let _ = freed.send(after);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_export_is_freed_after_its_batches_are_sent() {
+        let (arrived, batches_arrived) = std::sync::mpsc::channel();
+        let (freed, was_freed) = tokio::sync::oneshot::channel();
+        let input = FreedAfterTheBatches {
+            batches_arrived,
+            freed: Some(freed),
+        };
+        let built = run_batch_builder(input, |_| {
+            Ok(LogsBatches {
+                batches: Vec::new(),
+                rejected: 7,
+            })
+        })
+        .await
+        .expect("the batch builder succeeds");
+        assert_eq!(built.rejected, 7);
+        // Fails only when the input, and the receiver with it, is already gone.
+        let _ = arrived.send(());
+        assert!(
+            was_freed.await.expect("the input is freed"),
+            "the input was freed before its batches were sent"
+        );
     }
 
     #[test]

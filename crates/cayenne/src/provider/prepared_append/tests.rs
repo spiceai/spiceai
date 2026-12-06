@@ -136,6 +136,54 @@ fn the_encoding_is_the_writes_cut_at_its_schema_message_and_end_marker() {
     assert_eq!(&schema_only[..schema_only.len() - 8], &ipc[..lead_end]);
 }
 
+/// Both encoders write the stream into the room `ipc_stream_capacity` makes for it, without
+/// growing it, for one batch and several, nulls, a dictionary, a slice and an empty batch; and
+/// a slice of a large batch gets room for its own rows, not for its parent's buffers.
+#[test]
+fn the_stream_is_written_into_the_room_made_for_it() {
+    let capacity = super::super::table::ipc_stream_capacity;
+    let big = batch(100_000, 3);
+    let dictionary_schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        false,
+    )]));
+    let strings: Vec<String> = (0..40_000)
+        .map(|i| format!("value {} of a dictionary", i % 997))
+        .collect();
+    let dictionary: DictionaryArray<Int32Type> = strings.iter().map(String::as_str).collect();
+    let dictionary = RecordBatch::try_new(dictionary_schema, vec![Arc::new(dictionary)])
+        .expect("the dictionary batch matches its schema");
+    let cases = [
+        ("one batch", vec![batch(3_000, 5)]),
+        ("two batches", vec![batch(20_000, 1), batch(5_000, 2)]),
+        ("nulls", vec![random_batch(&mut Lcg(7), 4_000)]),
+        ("a dictionary", vec![dictionary]),
+        ("a slice", vec![big.slice(50_000, 10)]),
+        ("an empty batch", vec![batch(0, 0)]),
+    ];
+    for (name, batches) in &cases {
+        let room = capacity(batches);
+        let written = super::super::table::serialize_batches_to_ipc(batches)
+            .expect("the test batches encode");
+        assert!(
+            written.len() <= room,
+            "{name}: a {}-byte stream in room for {room}",
+            written.len()
+        );
+        assert_eq!(written.capacity(), room, "{name}: the write's stream grew");
+        let (encoded, _, _) = encode(batches).expect("the test batches encode");
+        assert_eq!(encoded, written, "{name}: the encodings differ");
+        assert_eq!(encoded.capacity(), room, "{name}: the prepared stream grew");
+    }
+    let slice = [big.slice(50_000, 10)];
+    assert!(
+        capacity(&slice) < 32 * 1024,
+        "a 10-row slice of a 100,000-row batch gets room for {} bytes",
+        capacity(&slice)
+    );
+}
+
 #[tokio::test]
 async fn the_write_claims_a_job_that_has_not_started_and_the_job_then_does_nothing() {
     let batches = vec![batch(20_000, 3)];

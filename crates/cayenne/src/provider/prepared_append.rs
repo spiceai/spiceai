@@ -241,10 +241,10 @@ fn prepare(batches: &[RecordBatch]) -> Option<Prepared> {
 /// with where its schema message ends and where its end-of-stream marker
 /// starts.
 fn encode(batches: &[RecordBatch]) -> Result<(Vec<u8>, usize, usize), ArrowError> {
-    let mut ipc = Vec::new();
     let Some(first) = batches.first() else {
-        return Ok((ipc, 0, 0));
+        return Ok((Vec::new(), 0, 0));
     };
+    let mut ipc = Vec::with_capacity(super::table::ipc_stream_capacity(batches));
     let (lead_end, middle_end) = {
         let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut ipc, first.schema_ref())?;
         let lead_end = writer.get_ref().len();

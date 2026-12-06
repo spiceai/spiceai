@@ -1409,11 +1409,30 @@ enum PayloadState {
     Ready(Vec<u8>),
 }
 
+/// Room for the IPC stream of `batches`, so it is written into one allocation instead of one
+/// that grows, which copies everything written so far each time it doubles: the bytes of each
+/// column's slice, plus each column's padding (the writer aligns every buffer to 64 bytes) and
+/// each message's header, both allowed for generously.
+pub(super) fn ipc_stream_capacity(batches: &[RecordBatch]) -> usize {
+    const SCHEMA_MESSAGE_BYTES: usize = 16 * 1024;
+    const BATCH_MESSAGE_BYTES: usize = 4 * 1024;
+    const COLUMN_BYTES: usize = 256;
+    batches.iter().fold(SCHEMA_MESSAGE_BYTES, |capacity, batch| {
+        batch.columns().iter().fold(
+            capacity.saturating_add(BATCH_MESSAGE_BYTES),
+            |capacity, column| {
+                let values = column.to_data().get_slice_memory_size().unwrap_or(0);
+                capacity.saturating_add(values.saturating_add(COLUMN_BYTES))
+            },
+        )
+    })
+}
+
 /// Serialize one or more `RecordBatch`es to Arrow IPC stream bytes.
 pub(super) fn serialize_batches_to_ipc(
     batches: &[RecordBatch],
 ) -> std::result::Result<Vec<u8>, arrow::error::ArrowError> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(ipc_stream_capacity(batches));
     if let Some(first) = batches.first() {
         let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut buf, first.schema_ref())?;
         for batch in batches {
