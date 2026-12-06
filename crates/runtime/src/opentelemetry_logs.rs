@@ -675,9 +675,8 @@ fn export_to_batches_with_limits(
                             window,
                             &prepared_window,
                             max_rows,
-                            max_string_bytes.min(
-                                max_export_string_bytes.saturating_sub(export_string_bytes),
-                            ),
+                            max_string_bytes
+                                .min(max_export_string_bytes.saturating_sub(export_string_bytes)),
                         ),
                     );
                 }
@@ -1283,7 +1282,11 @@ mod tests {
         let mut ids: Vec<Vec<u8>> = (0..=255_u8).map(|byte| vec![byte, 0x01]).collect();
         ids.push((0..=255_u8).step_by(17).collect());
         ids.push((0..16_u8).map(|i| 0xF0 | i).collect());
-        ids.push((0..17_u8).map(|i| i.wrapping_mul(29).wrapping_add(3)).collect());
+        ids.push(
+            (0..17_u8)
+                .map(|i| i.wrapping_mul(29).wrapping_add(3))
+                .collect(),
+        );
         let mut builder = StringBuilder::new();
         let mut scratch = String::new();
         for id in &ids {

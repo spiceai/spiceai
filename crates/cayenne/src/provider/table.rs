@@ -1417,15 +1417,17 @@ pub(super) fn ipc_stream_capacity(batches: &[RecordBatch]) -> usize {
     const SCHEMA_MESSAGE_BYTES: usize = 16 * 1024;
     const BATCH_MESSAGE_BYTES: usize = 4 * 1024;
     const COLUMN_BYTES: usize = 256;
-    batches.iter().fold(SCHEMA_MESSAGE_BYTES, |capacity, batch| {
-        batch.columns().iter().fold(
-            capacity.saturating_add(BATCH_MESSAGE_BYTES),
-            |capacity, column| {
-                let values = column.to_data().get_slice_memory_size().unwrap_or(0);
-                capacity.saturating_add(values.saturating_add(COLUMN_BYTES))
-            },
-        )
-    })
+    batches
+        .iter()
+        .fold(SCHEMA_MESSAGE_BYTES, |capacity, batch| {
+            batch.columns().iter().fold(
+                capacity.saturating_add(BATCH_MESSAGE_BYTES),
+                |capacity, column| {
+                    let values = column.to_data().get_slice_memory_size().unwrap_or(0);
+                    capacity.saturating_add(values.saturating_add(COLUMN_BYTES))
+                },
+            )
+        })
 }
 
 /// Serialize one or more `RecordBatch`es to Arrow IPC stream bytes.
