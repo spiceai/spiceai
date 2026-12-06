@@ -2028,7 +2028,8 @@ impl NodeCache {
     }
 
     /// [`NodeCache::read_blocks`] of an object whose size is not known: its
-    /// resident blocks are never served, so none is looked up. Blocks other
+    /// resident blocks are not served, so none is looked up, unless the
+    /// object's record is there once the blocks are claimed. Blocks other
     /// reads are fetching are awaited first, since they name the size; the
     /// rest are fetched, those past the end left out once the size is known,
     /// with GETs whose end may lie past the object (the store clamps it), and
@@ -2064,13 +2065,38 @@ impl NodeCache {
                 Shared::Resident | Shared::Missing => unresolved.push(j),
             }
         }
+        // A fill that finished after the caller found no record wrote its
+        // blocks and dropped its claims before these claims were taken: the
+        // record names the size now, and the claimed blocks are looked up
+        // before any is fetched, so none is fetched twice.
+        let record = self.resident_info(&ctx.ns.name, ctx.path);
+        if let Some(info) = &record {
+            narrow(&mut version, &info.meta)?;
+        }
         let within = |j: usize, size: Option<u64>| {
             size.is_none_or(|size| (first + j as u64).saturating_mul(b) < size)
         };
-        let (lead, past): (Led, Led) = leading
+        let (mut lead, past): (Led, Led) = leading
             .into_iter()
             .partition(|(j, _)| within(*j, version.size));
         release_slots(&self.core, past.into_iter().map(|(_, slot)| slot).collect());
+        if let (Some(_), Some(size)) = (&record, version.size) {
+            let whole = |j: usize| {
+                let span = block_span(b, size, first + j as u64);
+                0..span.end - span.start
+            };
+            let mut found = Vec::new();
+            let (hits, missed, timed_out) = self
+                .lookup_into(size, &keys, &whole, lead, &mut full, |slot: SlotGuard| {
+                    slot.resident();
+                    found.push(slot);
+                })
+                .await;
+            release_slots(&self.core, found);
+            hit += hits;
+            unresolved.extend(timed_out);
+            lead = missed;
+        }
         let pin = version.clone();
         let fill_ctx = ReadCtx {
             size: pin.size,
