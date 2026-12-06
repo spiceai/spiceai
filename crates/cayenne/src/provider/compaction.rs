@@ -139,26 +139,49 @@ pub(crate) async fn run_holding_compaction_permit<F: Future>(pass: F) -> F::Outp
         .await
 }
 
-/// Why a protected-snapshot subset pass inside one trigger run declined, as
+/// The side of `compaction_lock` a pass needed: a key-delete subset merge
+/// shares it, while a bake or a subset merge that keeps row positions takes it
+/// alone. Ordered so the stronger need wins when two passes declined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CompactionLockSide {
+    Shared,
+    Exclusive,
+}
+
+/// Why a protected-snapshot pass inside one trigger run declined, as
 /// [`run_noting_declines`] reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PassDeclines {
     /// A writer held `write_lock` ([`note_declined_for_a_writer`]).
     pub(crate) for_a_writer: bool,
-    /// Another pass held `compaction_lock` ([`note_declined_for_the_compaction_lock`]).
-    pub(crate) for_the_compaction_lock: bool,
+    /// Another pass held `compaction_lock`, and the strongest side a declining
+    /// pass needed ([`note_declined_for_the_compaction_lock`]).
+    pub(crate) for_the_compaction_lock: Option<CompactionLockSide>,
+}
+
+impl PassDeclines {
+    /// The declines of this run and of `later`, a run after it in one pass of
+    /// the write-driven task.
+    pub(crate) fn and(self, later: Self) -> Self {
+        Self {
+            for_a_writer: self.for_a_writer || later.for_a_writer,
+            for_the_compaction_lock: self
+                .for_the_compaction_lock
+                .max(later.for_the_compaction_lock),
+        }
+    }
 }
 
 tokio::task_local! {
-    /// Set inside [`run_noting_declines`] by a protected-snapshot subset pass that
-    /// declined for a lock another task held. Scoped to one trigger run, so a
+    /// Set inside [`run_noting_declines`] by a protected-snapshot subset merge or
+    /// seq-prefix bake that declined for a lock another task held. Scoped to one trigger run, so a
     /// decline by another pass of the same table (the periodic compactor's) is not
     /// read as this run's.
     static DECLINES: std::cell::Cell<PassDeclines>;
 }
 
-/// Run `pass`, returning its output and why a protected-snapshot subset pass
-/// inside it declined.
+/// Run `pass`, returning its output and why a protected-snapshot subset merge
+/// or seq-prefix bake inside it declined.
 pub(crate) async fn run_noting_declines<F: Future>(pass: F) -> (F::Output, PassDeclines) {
     DECLINES
         .scope(std::cell::Cell::new(PassDeclines::default()), async move {
@@ -181,13 +204,15 @@ pub(crate) fn note_declined_for_a_writer() {
 }
 
 /// Record, for an enclosing [`run_noting_declines`], that a protected-snapshot
-/// subset pass declined because another pass held `compaction_lock`. Outside one
-/// it records nothing.
-pub(crate) fn note_declined_for_the_compaction_lock() {
+/// subset merge or seq-prefix bake declined because another pass held
+/// `compaction_lock`, and the side of it the pass needed. Outside one it records
+/// nothing.
+pub(crate) fn note_declined_for_the_compaction_lock(side: CompactionLockSide) {
     let _ = DECLINES.try_with(|declines| {
+        let recorded = declines.get();
         declines.set(PassDeclines {
-            for_the_compaction_lock: true,
-            ..declines.get()
+            for_the_compaction_lock: recorded.for_the_compaction_lock.max(Some(side)),
+            ..recorded
         });
     });
 }

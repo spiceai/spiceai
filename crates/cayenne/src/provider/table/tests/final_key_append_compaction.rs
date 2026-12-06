@@ -4886,6 +4886,171 @@ async fn closing_maintenance_ends_a_merge_check_waiting_on_storage() {
     );
 }
 
+/// Counts the write-driven compaction task's waits for `compaction_lock`.
+fn count_compaction_lock_waits(
+    provider: &CayenneTableProvider,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    let lock_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&lock_waits);
+    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+        if step == "CompactionWaitsForTheCompactionLock" {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+        Box::pin(async {})
+    }));
+    lock_waits
+}
+
+/// The protected-snapshot merge of a table that keeps row positions needs
+/// `compaction_lock` alone. When it finds another pass sharing the lock (a
+/// cold-tier merge, for one) while a held-back merge's note is set, the
+/// write-driven task waits until that pass releases the lock, once, rather than
+/// running again while the pass still holds it; the merge then runs with nothing
+/// written after, and retires the note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_needs_the_compaction_lock_alone_waits_out_a_pass_sharing_it() {
+    const NAME: &str = "merge_needing_the_lock_alone_waits_out_a_sharer";
+    let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
+    let lock_waits = count_compaction_lock_waits(&provider);
+    // A merge that a pending mem-tier delete held back noted it, and a clear of
+    // the tier has since lifted the cap.
+    provider.note_merge_held_back_by_pending_delete(provider.mem_tier_clear_count());
+
+    let sharing = provider.compaction_lock.read().await;
+    let flushed = provider.checkpoint_inlined_data().await;
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while lock_waits.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    // A task that ran again while the pass still shares the lock would wait
+    // again, and again.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let while_shared = (
+        lock_waits.load(Ordering::Acquire),
+        provider.protected_snapshot_ids().len(),
+    );
+    drop(sharing);
+    let merged = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while provider.protected_snapshot_ids().len() >= 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    *provider.test_mem_tier_step_hook.lock() = None;
+    assert_eq!(
+        (
+            flushed.ok(),
+            waiting,
+            while_shared,
+            merged,
+            provider.protected_snapshot_ids().len(),
+            lock_waits.load(Ordering::Acquire),
+            provider.merge_held_back_by_pending_delete.is_set()
+        ),
+        (Some(50), true, (1, 4), true, 1, 1, false),
+        "the merge waits once for the pass sharing the lock, merges the four protected snapshots into one once it is free, and retires the note"
+    );
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(ids_served(&provider).await, Ok(expected), "every row once");
+}
+
+/// A merge that declined for a writer, waited for that writer's lock, and then
+/// finds another pass holding `compaction_lock` while a held-back merge's note is
+/// set, waits for that pass too and runs again: the check before the wait leaves
+/// the note for the merge's own plan, so the protected snapshots merge with
+/// nothing written after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_waited_for_a_writer_then_waits_for_a_pass_holding_the_compaction_lock() {
+    const NAME: &str = "merge_waited_for_a_writer_waits_for_the_compaction_lock";
+    let (provider, _uploads) = keyed_position_table_one_flush_from_a_merge(NAME).await;
+    // A merge that a pending mem-tier delete held back noted it, and a clear of
+    // the tier has since lifted the cap.
+    provider.note_merge_held_back_by_pending_delete(provider.mem_tier_clear_count());
+
+    // Where the merge queues for the writer's lock, another pass takes
+    // `compaction_lock` and holds it until the test releases it.
+    let lock_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let other_pass = Arc::new(std::sync::Mutex::new(None::<tokio::task::JoinHandle<()>>));
+    {
+        let table = provider.clone_for_write();
+        let lock_waits = Arc::clone(&lock_waits);
+        let other_pass = Arc::clone(&other_pass);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let release = (step == "CompactionQueuedForWriter")
+                .then(|| release_rx.lock().expect("the release signal").take())
+                .flatten();
+            if step == "CompactionWaitsForTheCompactionLock" {
+                lock_waits.fetch_add(1, Ordering::AcqRel);
+            }
+            let table = table.clone_for_write();
+            let other_pass = Arc::clone(&other_pass);
+            Box::pin(async move {
+                if let Some(release) = release {
+                    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+                    let holder = tokio::spawn(async move {
+                        let _alone = table.compaction_lock.write().await;
+                        let _ = held_tx.send(());
+                        let _ = release.await;
+                    });
+                    *other_pass.lock().expect("the other pass") = Some(holder);
+                    let _ = held_rx.await;
+                }
+            })
+        }));
+    }
+
+    // The flush's caller holds `write_lock`, as the automatic flush does.
+    let caller = provider.write_lock_arc().lock_owned().await;
+    let flushed = provider.checkpoint_inlined_data().await;
+    let taken = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while other_pass.lock().expect("the other pass").is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    drop(caller);
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while lock_waits.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let protected_while_held = provider.protected_snapshot_ids().len();
+    let _ = release_tx.send(());
+    let holder = other_pass.lock().expect("the other pass").take();
+    let other_finished = writer_finished(holder).await;
+    let merged = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while provider.protected_snapshot_ids().len() >= 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    *provider.test_mem_tier_step_hook.lock() = None;
+    assert_eq!(
+        (
+            (flushed.ok(), taken),
+            (waiting, protected_while_held, other_finished),
+            merged,
+            provider.protected_snapshot_ids().len(),
+            lock_waits.load(Ordering::Acquire),
+            provider.merge_held_back_by_pending_delete.is_set()
+        ),
+        ((Some(50), true), (true, 4, Some(())), true, 1, 1, false),
+        "the merge that waited for the writer waits once more for the pass holding the compaction lock, then merges the four protected snapshots into one and retires the note"
+    );
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(ids_served(&provider).await, Ok(expected), "every row once");
+}
+
 /// A table on the SQLite metastore with its data in a local directory, and the
 /// directory, which holds both until it is dropped.
 async fn sqlite_table(
