@@ -283,7 +283,7 @@ runs can be lined up with system activity.
 
 `a14 run` reports, per open, the node cache's counters since that open
 (`NodeCacheStats`): `cache_accesses` and `cache_hits` (blocks),
-`cache_fetched_bytes`, `cache_dropped_fills`, `disk_resident_bytes` and
+`cache_fetched_bytes`, `cache_dropped_bytes`, `disk_resident_bytes` and
 `disk_entries`, beside the remote's `gets`, `get_bytes` and `heads`. `a14
 fill` reads the cell again until a pass fetches nothing (at most 4 passes),
 since the cache drops block writes when its write queue is full.

@@ -319,7 +319,7 @@ async fn put_is_served_without_a_get() {
     let stats = cache.stats();
     assert_eq!(stats.entries, 3, "{stats:?}");
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 }
 
 /// A multipart upload with parts that do not line up with blocks is served
@@ -842,7 +842,7 @@ async fn large_puts_and_multipart_uploads_are_admitted() {
         (bytes.len() + all.len()) as u64,
         "{stats:?}"
     );
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     // 80 MiB + 1 byte is 81 blocks; the parts, 90 MiB + 4 bytes, are 91.
     assert_eq!(stats.entries, 81 + 91, "{stats:?}");
     for (p, want) in [(&single, &bytes), (&multi, &all)] {
@@ -904,13 +904,13 @@ async fn concurrent_largest_uploads_are_admitted_or_counted() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, 16 * MIB, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 
     futures::future::join_all((2..22).map(put)).await;
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, 22 * 8 * MIB, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 }
 
 /// Every version the concurrent test writes to path `c-{index}`, as
@@ -1141,12 +1141,12 @@ async fn multipart_upload_does_not_wait_for_staging() {
         assert!(gets(&store) > 0, "served by the store");
         cache.wait_idle().await;
         let stats = cache.stats();
-        // The read's own fills are admitted; the upload's blocks are all counted.
+        // The read's own fills are admitted; the upload's bytes are all counted.
         assert_eq!(stats.written_through_bytes, 0, "{stalled:?}: {stats:?}");
         assert_eq!(
-            stats.dropped_fills,
-            (all.len() as u64).div_ceil(MIB),
-            "{stalled:?} stalled: every block of the upload is counted: {stats:?}"
+            stats.dropped_bytes_queue_full,
+            all.len() as u64,
+            "{stalled:?} stalled: every byte of the upload is counted: {stats:?}"
         );
         gate.open();
         poll_until(
@@ -1208,9 +1208,9 @@ async fn multipart_staging_cannot_exceed_the_cache_capacity() {
     assert_eq!(stats.entries, 0, "{stats:?}");
     assert_eq!(stats.used_bytes, 0, "staging released: {stats:?}");
     assert_eq!(
-        stats.dropped_fills,
-        (all.len() as u64).div_ceil(MIB),
-        "every upload block is counted: {stats:?}"
+        stats.dropped_bytes_no_room,
+        all.len() as u64,
+        "every upload byte is counted: {stats:?}"
     );
     assert_same(&get_all(&cached, &p).await, &all, "store holds the upload");
     assert!(gets(&store) > 0, "the abandoned upload was not cached");
@@ -1253,7 +1253,7 @@ async fn multipart_upload_to_a_full_cache_is_written_through() {
         all.len() as u64,
         "{stats:?}"
     );
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
     let gets_before = gets(&store);
     assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
@@ -1289,7 +1289,7 @@ async fn multipart_upload_of_most_of_the_cache_is_written_through() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, 10 * MIB, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
     assert_same(&get_all(&cached, &p).await, &all, "served from the cache");
     assert_eq!(gets(&store), 0, "no GET for the uploaded object");
@@ -1345,7 +1345,7 @@ async fn put_is_admitted_while_the_staging_disk_stalls() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
     assert_eq!(gets(&store), 0, "served from the cache");
 }
@@ -1408,9 +1408,9 @@ async fn put_payloads_beyond_the_backlog_are_not_held() {
         "the first put's payload is still admitting"
     );
     assert_eq!(
-        cache.stats().dropped_fills,
-        96,
-        "the second put's blocks are counted: {:?}",
+        cache.stats().dropped_bytes_queue_full,
+        b_bytes.len() as u64,
+        "the second put's bytes are counted: {:?}",
         cache.stats()
     );
     gated.open_gate();
@@ -1576,7 +1576,7 @@ async fn reconcile_during_an_upload_keeps_its_blocks() {
             (
                 stats.entries,
                 stats.written_through_bytes,
-                stats.dropped_fills
+                stats.dropped_bytes_total()
             ),
             (6, all.len() as u64, 0),
             "admission {during_admission}: {stats:?}"
@@ -1631,7 +1631,7 @@ async fn concurrent_large_uploads_are_both_cached() {
     let b_all: Bytes = b_parts.concat().into();
     cache.wait_idle().await;
     let stats = cache.stats();
-    assert_eq!(stats.dropped_fills, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
     assert_eq!(
         stats.written_through_bytes,
         (a_all.len() + b_all.len()) as u64,

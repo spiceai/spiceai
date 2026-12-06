@@ -261,7 +261,7 @@ async fn budget_is_respected() {
             stats.used_bytes,
             "object {n}: {stats:?}"
         );
-        assert_eq!(stats.dropped_fills, 0, "object {n}: {stats:?}");
+        assert_eq!(stats.dropped_bytes_total(), 0, "object {n}: {stats:?}");
         // One `.dat` per resident entry, an `.idx` for every slab but the
         // active one, and nothing else: no tombstones, no temporaries.
         let names = slab_names(tmp.path());
@@ -280,7 +280,7 @@ async fn budget_is_respected() {
     assert_eq!(stats.fill_bytes, 64 * MIB, "{stats:?}");
     assert_eq!(
         stats.evicted_bytes_size,
-        (64 - stats.entries) * entry,
+        (64 - stats.entries) * MIB,
         "{stats:?}"
     );
     assert_eq!(stats.capacity_bytes, budget);
@@ -323,7 +323,9 @@ async fn concurrent_writes_stay_within_budget() {
     // The fourth write found no room (the first three were still running, so
     // nothing could be reclaimed) and was dropped.
     assert_eq!(stats.entries, 3, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 1, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_changed, 0, "{stats:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -925,7 +927,7 @@ async fn hot_blocks_survive_slab_eviction() {
         cache.wait_idle().await;
     }
     let stats = cache.stats();
-    assert_eq!(stats.evicted_bytes_size, 3 * entry_len(BLOCK), "{stats:?}");
+    assert_eq!(stats.evicted_bytes_size, 3 * BLOCK, "{stats:?}");
     // The hot block's slab stayed; the next slab, as cold as the others and
     // the oldest of them, was reclaimed.
     for (i, fetched) in [(0, 0), (1, 0), (2, 0), (3, 1), (6, 0)] {
@@ -973,7 +975,7 @@ async fn reclaim_weighs_value_per_byte_of_unequal_slabs() {
         cache.wait_idle().await;
     }
     let stats = cache.stats();
-    assert_eq!(stats.evicted_bytes_size, 3 * entry, "{stats:?}");
+    assert_eq!(stats.evicted_bytes_size, 3 * BLOCK, "{stats:?}");
     // Hits first: the refetches after them write, and may reclaim again.
     for (i, fetched) in [(3, 0), (4, 0), (0, 1), (1, 1), (2, 1)] {
         let gets = store.gets();
@@ -1530,7 +1532,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     )
     .await;
     assert_eq!(stats.entries, 0, "{stats:?}");
-    assert_eq!(stats.evicted_bytes_size, 4 * entry, "{stats:?}");
+    assert_eq!(stats.evicted_bytes_size, 4 * MIB, "{stats:?}");
     assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
     // The cache still works: the next read fetches and serves the bytes.
     read_check(&cached, &p, 0..MIB, &bytes).await;
@@ -1572,7 +1574,9 @@ async fn eviction_waits_for_inflight_fill() {
     cache.wait_idle().await;
     let stats = cache.stats();
     assert_eq!(stats.entries, 0, "the fetched block was written: {stats:?}");
-    assert_eq!(stats.dropped_fills, 1, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_changed, MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     let gets = store.gets();
     read_check(&cached, &x, MIB..2 * MIB, &x_bytes).await;
     assert_eq!(store.gets() - gets, 1);

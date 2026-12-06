@@ -284,7 +284,11 @@ async fn ranges_match_inner_store() {
         cache.wait_idle().await;
         let stats = cache.stats();
         eprintln!("pass {pass}: {stats:?}");
-        assert_eq!(stats.dropped_fills, 0, "seed {seed}: fills were dropped");
+        assert_eq!(
+            stats.dropped_bytes_total(),
+            0,
+            "seed {seed}: bytes were dropped"
+        );
         assert_eq!(
             (stats.read_errors, stats.fill_errors, stats.evict_errors),
             (0, 0, 0),
@@ -1053,7 +1057,7 @@ async fn slow_entry_write_does_not_delay_read() {
 /// stalled and a one-entry write queue, most fetched blocks are dropped, and
 /// those are fetched but not counted as added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn read_fill_bytes_exclude_dropped_fills() {
+async fn read_fill_bytes_exclude_dropped_bytes() {
     let store = Arc::new(TestStore::default());
     let obj = data(19, 8 * MIB);
     put(&store, "d/a.vortex", &obj).await;
@@ -1076,24 +1080,30 @@ async fn read_fill_bytes_exclude_dropped_fills() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let got = cached
-        .get(&Path::from("d/a.vortex"))
+    let path = Path::from("d/a.vortex");
+    let put_started = gated.put_started.notified();
+    let first = cached.get_range(&path, 0..MIB).await.expect("first block");
+    assert_same(&first, &slice(&obj, 0..MIB), "first block");
+    tokio::time::timeout(Duration::from_secs(5), put_started)
         .await
-        .expect("get")
-        .bytes()
+        .expect("the first entry write reached the gate");
+    let rest = cached
+        .get_range(&path, MIB..8 * MIB)
         .await
-        .expect("bytes");
-    assert_same(&got, &obj, "cold read");
+        .expect("remaining blocks");
+    assert_same(&rest, &slice(&obj, MIB..8 * MIB), "remaining blocks");
     gated.open_gate();
     cache.wait_idle().await;
 
     let stats = cache.stats();
     assert_eq!(stats.fetched_bytes_query, 8 * MIB, "{stats:?}");
-    assert!(stats.dropped_fills > 0, "fills were dropped: {stats:?}");
+    assert_eq!(stats.dropped_bytes_queue_full, 6 * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_changed, 0, "{stats:?}");
     assert_eq!(stats.read_fill_bytes, stats.entries * MIB, "{stats:?}");
     assert_eq!(stats.fill_bytes, stats.read_fill_bytes, "{stats:?}");
     assert_eq!(
-        stats.read_fill_bytes + stats.dropped_fills * MIB,
+        stats.read_fill_bytes + stats.dropped_bytes_queue_full,
         stats.fetched_bytes_query,
         "each fetched block is added or dropped: {stats:?}"
     );
@@ -1929,7 +1939,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
     // The failed reclaim left slab 0 as it was, its three entries listed.
     let stats = cache.stats();
     assert_eq!(stats.entries, 15, "{stats:?}");
-    assert_eq!(stats.dropped_fills, 1, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, BLOCK, "{stats:?}");
     assert!(slabs.join("slab-00000000.dat").exists());
 
     // Keep filling: slab 0 is reclaimed again, and disk stays within budget.
@@ -2085,7 +2095,7 @@ impl ObjectStore for GeneratedStore {
 /// A read of an object far larger than 64 MiB (and than an eighth of the
 /// budget) streams through the cache: when the caller holds its first chunk
 /// the store has produced at most one GET, a paused caller stops further
-/// fetches, every block is either admitted or counted as a dropped fill (a
+/// fetches, every block is either admitted or counted as dropped bytes (a
 /// full write queue never delays the read), and a second read fetches from the
 /// store exactly the blocks that were not admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2164,7 +2174,7 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
         let stats = cache.stats();
         assert!(stats.entries > 0, "{size}: blocks are admitted: {stats:?}");
         assert_eq!(
-            stats.entries + stats.dropped_fills,
+            stats.entries + stats.dropped_bytes_queue_full / MIB,
             size / MIB,
             "{size}: every block is admitted or counted as dropped: {stats:?}"
         );
@@ -2181,7 +2191,7 @@ async fn large_read_streams_through_the_cache_and_is_admitted() {
         assert_eq!(at, size);
         assert_eq!(
             pulled.load(Ordering::SeqCst) - before,
-            stats.dropped_fills * MIB,
+            stats.dropped_bytes_queue_full,
             "{size}: the second read fetches only the blocks the first did not admit"
         );
     }
@@ -2688,7 +2698,7 @@ async fn read_miss_does_not_wait_for_the_write_queue() {
     assert_same(&got, &bytes, "whole object");
     let stats = cache.stats();
     assert!(
-        stats.dropped_fills > 0,
+        stats.dropped_bytes_queue_full > 0,
         "fills that did not fit are counted: {stats:?}"
     );
     stuck.open_gate();

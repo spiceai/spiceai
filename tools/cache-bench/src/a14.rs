@@ -685,13 +685,13 @@ async fn fill(dir: &std::path::Path, c: &Cell, cache_dir: PathBuf, seed: u64) ->
     }
     let stats = cache.stats();
     println!(
-        "filled {}: {:.1} s in {passes} passes, resident {} B in {} entries, fetched {} B, dropped fills {}",
+        "filled {}: {:.1} s in {passes} passes, resident {} B in {} entries, fetched {} B, dropped {} B",
         c.name,
         t.elapsed().as_secs_f64(),
         stats.resident_bytes,
         stats.entries,
         stats.fetched_bytes_query,
-        stats.dropped_fills
+        stats.dropped_bytes_total()
     );
     cache
         .close()
@@ -789,7 +789,7 @@ async fn run(
             "requests": lat.len(), "req_p50_ms": pct(&lat, 0.5), "req_p99_ms": pct(&lat, 0.99), "req_max_ms": lat.last(),
             "cache_fetched_bytes": fetched, "disk_resident_bytes": resident, "disk_entries": entries,
             "cache_accesses": stats.map(|s| s.accesses), "cache_hits": stats.map(|s| s.hits),
-            "cache_dropped_fills": stats.map(|s| s.dropped_fills),
+            "cache_dropped_bytes": stats.map(|s| s.dropped_bytes_total()),
         });
         println!("{line}");
         std::io::Write::write_all(&mut out_file, format!("{line}\n").as_bytes())?;

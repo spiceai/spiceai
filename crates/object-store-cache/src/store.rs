@@ -967,7 +967,9 @@ impl MultipartUpload for HeldUpload {
             // Caching already given up claims no blocks, so no read waits on it.
             let bytes = match staging {
                 Some(staging) if staging.is_abandoned() => {
-                    self.cache.count_dropped_upload(parts.size);
+                    if let Some(reason) = staging.dropped_reason() {
+                        self.cache.count_dropped_upload(reason, parts.size);
+                    }
                     None
                 }
                 staging => staging.map(UploadBytes::Staged),

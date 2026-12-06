@@ -404,12 +404,13 @@ each waiting for its share of 64 write permits while the disk is busy, so
 concurrent uploads take turns rather than give up. Staged bytes count
 against the cache's capacity, reclaiming older entries as an entry write
 does, and each block's share moves to its entry when the entry is admitted,
-so an upload needs about its own size. Only when the backlog has no room (the
-disk is behind the store), a chunk of staged bytes does not fit in the
-capacity even after reclaiming, or the staging file's create or a write
-fails is that upload's caching abandoned and its blocks counted as dropped
-fills; an upload abandoned before it completes claims no blocks, so
-no read waits on it. On success the
+so an upload needs about its own size. When the backlog has no room (the disk
+is behind the store), a chunk of staged bytes does not fit in the capacity
+even after reclaiming, or the staging file's create or a write fails, that
+upload's caching is abandoned; an upload abandoned before it completes
+claims no blocks, so no read waits on it. A full backlog counts the upload's
+bytes as dropped with `reason="queue_full"`, and a capacity it does not fit
+with `reason="no_room"`; a staging I/O failure is a fill error. On success the
 wrapper admits the object through the same hold that evicted the path
 (`Hold::convert_for_upload`), only if no other change of the path started or
 ended meanwhile and, for a multipart upload, every part uploaded. A failed put
@@ -844,24 +845,34 @@ and counters are published at 0, with every label value, from the cache's open.
 
 | Metric | Type | Unit | Labels |
 |---|---|---|---|
-| `cayenne_disk_cache_accesses` | counter | `{lookup}` | none |
-| `cayenne_disk_cache_hits` | counter | `{lookup}` | none |
+| `cayenne_disk_cache_accesses` | counter | `{block}` | none |
+| `cayenne_disk_cache_hits` | counter | `{block}` | none |
 | `cayenne_disk_cache_inserted_bytes` | counter | `By` | `cause="read"\|"write"` |
 | `cayenne_disk_cache_evicted_bytes` | counter | `By` | `reason="size"\|"unreferenced"\|"corrupt"` |
+| `cayenne_disk_cache_dropped_bytes` | counter | `By` | `reason="queue_full"\|"no_room"\|"changed"` |
 | `cayenne_disk_cache_errors` | counter | `{error}` | `operation="read"\|"fill"\|"evict"` |
 | `cayenne_disk_cache_used_bytes` | gauge | `By` | none |
 | `cayenne_disk_cache_capacity_bytes` | gauge | `By` | none |
-| `cayenne_disk_cache_entries_count` | gauge | `{entry}` | none |
+| `cayenne_disk_cache_entries` | gauge | `{entry}` | none |
 
 `operation="read"` counts failed lookups and reads of resident byte ranges,
 including entries that did not verify; `fill` a failed entry write, from a
 read or an upload; `evict` a failed reclaim or eviction. Every label value is
-published at 0 when the cache opens.
+published at 0 when the cache opens. Accesses and hits count 1 MiB cache
+blocks; hits include a block served from another read's in-flight fetch.
+Evicted bytes are block payload bytes for every reason, excluding slab
+headers, padding and dead space. Dropped bytes are bytes a read fetched or an
+upload wrote that the cache did not keep; the read or upload still succeeds.
+`queue_full` covers the 64-block disk-write queue and the 256 MiB
+write-through staging backlog, and those blocks are fetched from the object
+store again on their next read; `no_room` covers admission with no reclaimable
+room or upload staging beyond the cache's capacity; `changed` covers a file
+deleted, overwritten or evicted while its block was fetched or uploaded.
 
 Store requests stay in `state_store_request_duration_ms{feature="cayenne_data"}`,
 which with the cache on counts misses only, so it no longer tracks query
-load. The crate's statistics also count bypassed reads, dropped fills,
-shared-wait timeouts, quarantined slabs and the watermarks; these are not published as metrics.
+load. The crate's statistics also count bypassed reads, shared-wait timeouts,
+quarantined slabs and the watermarks; these are not published as metrics.
 
 Log lines (**for review**), each built in a function whose text a unit test
 or snapshot asserts:

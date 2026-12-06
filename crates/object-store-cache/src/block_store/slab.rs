@@ -1470,13 +1470,13 @@ impl SlabStore {
         .context(JoinSnafu)
     }
 
-    /// [`BlockStore::reclaim`], adding the bytes each slab it takes frees to
-    /// `freed`; stops at the first slab that fails to go.
+    /// [`BlockStore::reclaim`], adding what each slab frees to `reclaimed`;
+    /// stops at the first slab that fails to go.
     async fn reclaim_into(
         &self,
         heat: &BlockHeat,
         over: &(dyn Fn() -> bool + Send + Sync),
-        freed: &mut u64,
+        reclaimed: &mut Reclaimed,
     ) -> Result<()> {
         let mut order = VecDeque::new();
         loop {
@@ -1502,7 +1502,10 @@ impl SlabStore {
                 None => self.reclaim_slab(None).await?,
             };
             match taken {
-                Some(bytes) => *freed += bytes,
+                Some((freed, evicted)) => {
+                    reclaimed.freed += freed;
+                    reclaimed.evicted_bytes += evicted;
+                }
                 None => return Ok(()),
             }
         }
@@ -1512,8 +1515,9 @@ impl SlabStore {
     /// every entry still in it, if it is still idle (no write pending, no
     /// other reclaim on it). Taking the active slab lets a cache that writes
     /// nothing still shrink (another writer filled the volume). Returns the
-    /// slab's bytes on disk, or `None` when it cannot be reclaimed now.
-    async fn reclaim_slab(&self, victim: Option<u32>) -> Result<Option<u64>> {
+    /// slab's bytes on disk and live block bytes evicted, or `None` when it
+    /// cannot be reclaimed now.
+    async fn reclaim_slab(&self, victim: Option<u32>) -> Result<Option<(u64, u64)>> {
         let (id, size) = {
             // Marked, so no other reclaim takes it. A sealed slab takes no new
             // writes. The active slab stops being active in the same step, so
@@ -1561,18 +1565,23 @@ impl SlabStore {
             self.disk.abort_free(size);
             return Ok(None);
         };
-        {
+        let evicted = {
             let mut index = self.index.write();
             let mut objects = self.objects.lock();
-            for e in state.entries.iter() {
-                self.unlist(&mut index, &mut objects, None, &e.digest, |l| {
-                    l.is_copy(id, e.offset)
-                });
-            }
-        }
+            state
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    self.unlist(&mut index, &mut objects, None, &e.digest, |l| {
+                        l.is_copy(id, e.offset)
+                    })
+                })
+                .map(|loc| u64::from(loc.data_len))
+                .sum()
+        };
         drop(slabs);
         self.disk.finish_free(size);
-        Ok(Some(size))
+        Ok(Some((size, evicted)))
     }
 
     /// Reserves space for an entry of `entry_len` bytes; returns the
@@ -1753,9 +1762,11 @@ impl SlabStore {
         let mut by_slab: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
         for (digest, loc) in corrupt {
             self.corrupt.fetch_add(1, Ordering::Relaxed);
-            self.corrupt_bytes
-                .fetch_add(u64::from(loc.data_len), Ordering::Relaxed);
             if let Some(forgotten) = self.forget_copy(digest, loc) {
+                // Only the read that evicts the copy counts its bytes, so two
+                // reads of one corrupt copy evict its bytes once.
+                self.corrupt_bytes
+                    .fetch_add(u64::from(forgotten.data_len), Ordering::Relaxed);
                 by_slab
                     .entry(forgotten.slab)
                     .or_default()
@@ -2286,9 +2297,9 @@ impl BlockStore for SlabStore {
     /// only once that order is used up; when a fresh order has no slab that
     /// can go, the active slab, once idle.
     async fn reclaim(&self, heat: BlockHeat, over: &(dyn Fn() -> bool + Send + Sync)) -> Reclaimed {
-        let mut freed = 0;
-        let error = self.reclaim_into(&heat, over, &mut freed).await.err();
-        Reclaimed { freed, error }
+        let mut reclaimed = Reclaimed::default();
+        reclaimed.error = self.reclaim_into(&heat, over, &mut reclaimed).await.err();
+        reclaimed
     }
 
     fn paths_under(&self, store: &str, prefix: &str) -> Vec<Arc<str>> {
@@ -2405,6 +2416,13 @@ mod tests {
             "block 1 bytes differ"
         );
         assert_eq!(store.counters().corrupt_reads, 1);
+        assert_eq!(store.counters().corrupt_bytes, 512 << 10, "the short entry");
+        // Another read that found the same corrupt copy evicts nothing more.
+        store
+            .forget_corrupt(&[(first.digest(), a)])
+            .await
+            .expect("forget the copy again");
+        assert_eq!(store.counters().corrupt_bytes, 512 << 10, "counted once");
         assert!(!store.contains(&first));
         assert!(store.contains(&second));
         store.close().await.expect("close");

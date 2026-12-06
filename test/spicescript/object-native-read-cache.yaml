@@ -127,7 +127,7 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  # The disk cache served lookups since the restart, and what it fetched for
+  # The disk cache served blocks since the restart, and what it fetched for
   # the blocks it did not hold yet.
   - wait-metric: { name: cayenne_disk_cache_hits, above: 0, timeout: 5s }
     only: disk-cache

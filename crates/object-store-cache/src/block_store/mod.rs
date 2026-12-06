@@ -353,11 +353,14 @@ pub struct ObjectInfo {
 /// threads.
 pub type BlockHeat = Arc<dyn Fn(&Digest) -> u32 + Send + Sync>;
 
-/// What one [`BlockStore::reclaim`] call freed: bytes on disk, and the error
-/// that stopped it early, if any.
+/// What one [`BlockStore::reclaim`] call freed: bytes on disk, live block
+/// bytes evicted with them, and the error that stopped it early, if any.
 #[derive(Debug, Default)]
 pub struct Reclaimed {
+    /// Bytes freed on disk, including headers, padding and dead space.
     pub freed: u64,
+    /// Live block payload bytes evicted.
+    pub evicted_bytes: u64,
     pub error: Option<crate::Error>,
 }
 
@@ -389,7 +392,8 @@ pub struct StoreCounters {
     /// Entries whose checksum, length or key did not verify on read; each was
     /// returned as a miss and dropped.
     pub corrupt_reads: u64,
-    /// Block bytes of the entries counted in `corrupt_reads`.
+    /// Block bytes of the entries evicted because they did not verify, each
+    /// copy once however many reads found it.
     pub corrupt_bytes: u64,
     /// Slabs dropped at open because one of their files did not verify. A
     /// slab whose files could not be read fails the open instead.

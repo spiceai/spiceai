@@ -109,7 +109,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -350,12 +350,12 @@ pub struct NodeCacheStats {
     /// Of `fill_bytes`, those reads fetched; the rest are
     /// `written_through_bytes`. Fetched blocks that were dropped are not in it.
     pub read_fill_bytes: u64,
-    /// Bytes on disk freed to stay within the capacity.
+    /// Block bytes evicted to stay within the capacity.
     pub evicted_bytes_size: u64,
     /// Block bytes evicted because their object is no longer referenced, or
     /// was deleted, renamed or overwritten through the wrapper.
     pub evicted_bytes_unreferenced: u64,
-    /// Block bytes dropped because their entry did not verify.
+    /// Block bytes evicted because their entry did not verify.
     pub evicted_bytes_corrupt: u64,
     /// Errors reading resident byte ranges: block-store read errors and
     /// entries that did not verify (checksum, length, key). The read is
@@ -372,12 +372,15 @@ pub struct NodeCacheStats {
     /// ranges, ranges past the object's end, and reads of a namespace the
     /// cache is off for.
     pub bypass_reads: u64,
-    /// Fetched or uploaded blocks not written: the write queue was full, the
-    /// budget had no room that could be reclaimed, the write-through backlog
-    /// had no room for the upload, a staged block could not be read back, or
-    /// the object was evicted
-    /// or changed while the block was being fetched or uploaded.
-    pub dropped_fills: u64,
+    /// Bytes not kept because the disk-write queue or write-through staging
+    /// backlog was full. A later read fetches them from the object store
+    /// again.
+    pub dropped_bytes_queue_full: u64,
+    /// Bytes not kept because admission found no room.
+    pub dropped_bytes_no_room: u64,
+    /// Bytes not kept because their file changed while they were fetched or
+    /// uploaded.
+    pub dropped_bytes_changed: u64,
     /// Waits on another read's fetch that timed out and read the store.
     pub shared_wait_timeouts: u64,
     /// Slabs dropped when the cache was opened because one of their files did
@@ -395,6 +398,49 @@ pub struct NodeCacheStats {
     pub resident_bytes: u64,
     /// Blocks resident.
     pub entries: u64,
+}
+
+impl NodeCacheStats {
+    /// Bytes the cache did not keep for `reason`.
+    #[must_use]
+    pub const fn dropped_bytes(&self, reason: DroppedReason) -> u64 {
+        match reason {
+            DroppedReason::QueueFull => self.dropped_bytes_queue_full,
+            DroppedReason::NoRoom => self.dropped_bytes_no_room,
+            DroppedReason::Changed => self.dropped_bytes_changed,
+        }
+    }
+
+    /// Bytes the cache did not keep, across every reason.
+    #[must_use]
+    pub const fn dropped_bytes_total(&self) -> u64 {
+        self.dropped_bytes_queue_full
+            .saturating_add(self.dropped_bytes_no_room)
+            .saturating_add(self.dropped_bytes_changed)
+    }
+}
+
+/// Why bytes fetched or uploaded for the cache were not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedReason {
+    /// The disk-write queue or write-through staging backlog was full.
+    QueueFull,
+    /// Admission found no room.
+    NoRoom,
+    /// The file changed while its block was fetched or uploaded.
+    Changed,
+}
+
+impl DroppedReason {
+    /// The stable metric-label value.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::NoRoom => "no_room",
+            Self::Changed => "changed",
+        }
+    }
 }
 
 /// What a cache error interrupted, as counted in [`NodeCacheStats`].
@@ -422,7 +468,9 @@ struct Counters {
     fill_errors: AtomicU64,
     evict_errors: AtomicU64,
     bypass_reads: AtomicU64,
-    dropped_fills: AtomicU64,
+    dropped_queue_full: AtomicU64,
+    dropped_no_room: AtomicU64,
+    dropped_changed: AtomicU64,
     shared_wait_timeouts: AtomicU64,
 }
 
@@ -1481,7 +1529,9 @@ impl NodeCache {
             fill_errors: load(&c.fill_errors),
             evict_errors: load(&c.evict_errors),
             bypass_reads: load(&c.bypass_reads),
-            dropped_fills: load(&c.dropped_fills),
+            dropped_bytes_queue_full: load(&c.dropped_queue_full),
+            dropped_bytes_no_room: load(&c.dropped_no_room),
+            dropped_bytes_changed: load(&c.dropped_changed),
             shared_wait_timeouts: load(&c.shared_wait_timeouts),
             quarantined_slabs: store_counters.quarantined_slabs,
             used_bytes: store
@@ -1657,9 +1707,9 @@ impl NodeCache {
         add(&self.core.counters.bypass_reads, 1);
     }
 
-    /// Counts the blocks of a `size`-byte upload as dropped fills.
-    pub(crate) fn count_dropped_upload(&self, size: u64) {
-        self.core.count_dropped_upload(size);
+    /// Counts all `size` bytes of an upload the cache did not keep.
+    pub(crate) fn count_dropped_upload(&self, reason: DroppedReason, size: u64) {
+        self.core.count_dropped(reason, size);
     }
 
     /// The store write completes first; only then are the bytes admitted.
@@ -1696,7 +1746,7 @@ impl NodeCache {
                         _backlog: backlog,
                     }))
                 } else {
-                    core.count_dropped_upload(size);
+                    core.count_dropped(DroppedReason::QueueFull, size);
                     None
                 }
             }
@@ -1710,7 +1760,7 @@ impl NodeCache {
         let keys: Vec<BlockKey> = (0..ahead).map(|i| object.block(i)).collect();
         let Some((ticket, lead)) = hold.convert_for_upload(location, size, put, &keys) else {
             if source.is_some() {
-                core.count_dropped_upload(size);
+                core.count_dropped(DroppedReason::Changed, size);
             }
             return;
         };
@@ -1752,9 +1802,8 @@ impl NodeCache {
             )),
             file: tokio::sync::OnceCell::new(),
             writing: AtomicUsize::new(0),
-            abandoned: AtomicBool::new(false),
+            state: AtomicU8::new(STAGING_ACTIVE),
             reserved: AtomicU64::new(0),
-            cleanup_started: AtomicBool::new(false),
             written: Notify::new(),
         })
     }
@@ -2177,9 +2226,11 @@ impl FillPart {
                 _pending: Pending::new(core),
             };
             // Never waits for room: a fill that does not fit the queue is
-            // dropped (counted), so a slow cache disk never slows a read.
-            if writes.try_send(job).is_err() {
-                add(&core.counters.dropped_fills, 1);
+            // dropped (counted), so a slow cache disk never slows a read. Its
+            // slot goes with the job, so the next read fetches the block again.
+            // A closed queue means the cache was dropped: nothing to count.
+            if let Err(mpsc::error::TrySendError::Full(_)) = writes.try_send(job) {
+                core.count_dropped(DroppedReason::QueueFull, block.len() as u64);
             }
             out.push((j, block));
         }
@@ -2192,12 +2243,14 @@ impl Core {
         self.closed.is_cancelled()
     }
 
-    /// Counts the blocks of a `size`-byte upload as dropped fills.
-    fn count_dropped_upload(&self, size: u64) {
-        add(
-            &self.counters.dropped_fills,
-            size.div_ceil(self.tuning.block_bytes),
-        );
+    /// Counts `bytes` the cache did not keep for `reason`.
+    fn count_dropped(&self, reason: DroppedReason, bytes: u64) {
+        let counter = match reason {
+            DroppedReason::QueueFull => &self.counters.dropped_queue_full,
+            DroppedReason::NoRoom => &self.counters.dropped_no_room,
+            DroppedReason::Changed => &self.counters.dropped_changed,
+        };
+        add(counter, bytes);
     }
 
     /// The namespace's state, created if this is its first use.
@@ -2574,7 +2627,7 @@ impl Core {
             if let Some((staging, bytes)) = staged {
                 staging.reserved.fetch_add(bytes, Ordering::AcqRel);
             }
-            add(&self.counters.dropped_fills, 1);
+            self.count_dropped(DroppedReason::NoRoom, len);
             return;
         };
         let put = self.put_entry(&ticket, &key, bytes, &meta).await;
@@ -2591,7 +2644,7 @@ impl Core {
                     add(&self.counters.read_fill_bytes, len);
                 }
             }
-            Ok(false) => add(&self.counters.dropped_fills, 1),
+            Ok(false) => self.count_dropped(DroppedReason::Changed, len),
             Err(e) => self.record_error(ErrorOp::Fill, e.to_string()),
         }
     }
@@ -2758,7 +2811,7 @@ impl Core {
         let sketch = Arc::clone(&self.sketch);
         let heat: BlockHeat = Arc::new(move |d: &Digest| sketch.estimate(d));
         let reclaimed = self.store.reclaim(heat, &|| over(self)).await;
-        add(&self.counters.evicted_size, reclaimed.freed);
+        add(&self.counters.evicted_size, reclaimed.evicted_bytes);
         if let Some(e) = reclaimed.error {
             self.record_error(ErrorOp::Evict, e.to_string());
         }
@@ -2922,6 +2975,18 @@ enum UploadSource {
     Staged(Arc<Staging>),
 }
 
+const STAGING_ACTIVE: u8 = 0;
+const STAGING_ERROR: u8 = 1;
+const STAGING_QUEUE_FULL: u8 = 2;
+const STAGING_NO_ROOM: u8 = 3;
+
+#[derive(Debug, Clone, Copy)]
+enum StagingFailure {
+    QueueFull,
+    NoRoom,
+    Error,
+}
+
 /// A put's payload, its blocks copied out in order, so the payload is
 /// released once the last one is taken rather than when the last entry
 /// write finishes. Holds its share of the write-through backlog.
@@ -2978,14 +3043,11 @@ pub(crate) struct Staging {
     file: tokio::sync::OnceCell<Arc<std::fs::File>>,
     /// Writes started and not yet finished.
     writing: AtomicUsize,
-    /// Set when a write found no room in the backlog or the cache's capacity,
-    /// or the file's create or a write failed: the upload admits no bytes.
-    abandoned: AtomicBool,
+    /// Active, or why the upload admits no bytes: a dropped-byte reason or a
+    /// staging I/O error.
+    state: AtomicU8,
     /// Bytes this upload has reserved from the cache capacity.
     reserved: AtomicU64,
-    /// Ensures abandonment removes the staging file and releases its capacity
-    /// exactly once.
-    cleanup_started: AtomicBool,
     written: Notify,
 }
 
@@ -3010,7 +3072,7 @@ impl Staging {
             return;
         }
         let Some(backlog) = self.core.reserve_backlog(payload.content_length() as u64) else {
-            self.abandon();
+            self.abandon(StagingFailure::QueueFull);
             return;
         };
         self.writing.fetch_add(1, Ordering::AcqRel);
@@ -3018,8 +3080,8 @@ impl Staging {
         drop(self.core.runtime.spawn(async move {
             let written = staging.write_chunks(offset, payload).await;
             drop(backlog);
-            if !written {
-                staging.abandon();
+            if let Err(failure) = written {
+                staging.abandon(failure);
             }
             if staging.writing.fetch_sub(1, Ordering::AcqRel) == 1 {
                 staging.written.notify_waiters();
@@ -3039,14 +3101,32 @@ impl Staging {
 
     /// True once the upload's caching was given up.
     pub(crate) fn is_abandoned(&self) -> bool {
-        self.abandoned.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) != STAGING_ACTIVE
+    }
+
+    /// Why the upload's bytes were dropped, or `None` when staging is active
+    /// or failed with a fill error.
+    pub(crate) fn dropped_reason(&self) -> Option<DroppedReason> {
+        match self.state.load(Ordering::Acquire) {
+            STAGING_QUEUE_FULL => Some(DroppedReason::QueueFull),
+            STAGING_NO_ROOM => Some(DroppedReason::NoRoom),
+            _ => None,
+        }
     }
 
     /// Gives up write-through for the upload, then removes its staging file
     /// after every write already using it has stopped.
-    fn abandon(self: &Arc<Self>) {
-        self.abandoned.store(true, Ordering::Release);
-        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+    fn abandon(self: &Arc<Self>, failure: StagingFailure) {
+        let state = match failure {
+            StagingFailure::QueueFull => STAGING_QUEUE_FULL,
+            StagingFailure::NoRoom => STAGING_NO_ROOM,
+            StagingFailure::Error => STAGING_ERROR,
+        };
+        if self
+            .state
+            .compare_exchange(STAGING_ACTIVE, state, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
         let staging = Arc::clone(self);
@@ -3102,11 +3182,10 @@ impl Staging {
         }
     }
 
-    /// Writes `payload` at `offset` chunk by chunk; false when the file's
-    /// create or a write failed, or the upload was abandoned meanwhile.
-    async fn write_chunks(&self, offset: u64, payload: PutPayload) -> bool {
+    /// Writes `payload` at `offset` chunk by chunk.
+    async fn write_chunks(&self, offset: u64, payload: PutPayload) -> Result<(), StagingFailure> {
         let Some(file) = self.file().await else {
-            return false;
+            return Err(StagingFailure::Error);
         };
         let b = self.core.tuning.block_bytes;
         let chunk_blocks = STAGE_CHUNK_BLOCKS;
@@ -3114,13 +3193,13 @@ impl Staging {
         let mut at = offset;
         for chunk in staging_chunks(&payload, chunk_len) {
             if self.is_abandoned() {
-                return false;
+                return Err(StagingFailure::Error);
             }
             let len = chunk.iter().map(Bytes::len).sum::<usize>() as u64;
             // Staged bytes share the cache's capacity with its entries; an
             // upload that does not fit is not cached.
             if !self.core.reserve_staging(len).await {
-                return false;
+                return Err(StagingFailure::NoRoom);
             }
             self.reserved.fetch_add(len, Ordering::AcqRel);
             let blocks = u32::try_from(len.div_ceil(b).max(1)).unwrap_or(chunk_blocks);
@@ -3128,7 +3207,7 @@ impl Staging {
                 .acquire_many_owned(blocks.min(chunk_blocks))
                 .await
             else {
-                return false;
+                return Err(StagingFailure::Error);
             };
             let file = Arc::clone(&file);
             let written = self
@@ -3137,11 +3216,11 @@ impl Staging {
             drop(permit);
             if let Err(failed) = written {
                 self.core.record_error(ErrorOp::Fill, failed);
-                return false;
+                return Err(StagingFailure::Error);
             }
             at += len;
         }
-        true
+        Ok(())
     }
 
     /// Waits for every write started; true when each one landed and none was
@@ -3465,7 +3544,9 @@ impl AdmitUpload {
         if let UploadSource::Staged(staging) = &source
             && !staging.finished().await
         {
-            core.count_dropped_upload(size);
+            if let Some(reason) = staging.dropped_reason() {
+                core.count_dropped(reason, size);
+            }
             return;
         }
         // Staged blocks read ahead together, each with its upload permit.
@@ -3489,12 +3570,11 @@ impl AdmitUpload {
                     None => source.block(offset, len).await.map(|block| (block, None)),
                 };
                 // Dropping the slot fails it: waiting reads go to the store.
-                match block {
-                    Some((block, permit)) => {
-                        slot.ready(block.clone(), &meta);
-                        ready = Some((slot, block, permit));
-                    }
-                    None => add(&core.counters.dropped_fills, 1),
+                // A staged read failure is already a fill error, not one of
+                // the dropped-byte reasons.
+                if let Some((block, permit)) = block {
+                    slot.ready(block.clone(), &meta);
+                    ready = Some((slot, block, permit));
                 }
             }
             // Claimed once this block is ready, so at most the window is
@@ -3513,8 +3593,8 @@ impl AdmitUpload {
             let permit = if let Some(permit) = permit {
                 permit
             } else {
+                // Nothing closes this semaphore, so this never skips a block.
                 let Ok(permit) = Arc::clone(&core.upload_permits).acquire_owned().await else {
-                    add(&core.counters.dropped_fills, 1);
                     continue;
                 };
                 permit
@@ -3535,10 +3615,9 @@ impl AdmitUpload {
                 _pending: Pending::new(&core),
             };
             // The lane holds as many jobs as there are permits, so it is never
-            // full; it fails only once the cache is dropped.
-            if uploads.try_send(job).is_err() {
-                add(&core.counters.dropped_fills, 1);
-            }
+            // full; it fails only once the cache is dropped, when there is no
+            // cache left to keep the block.
+            let _ = uploads.try_send(job);
         }
     }
 }
