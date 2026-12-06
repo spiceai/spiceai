@@ -703,6 +703,12 @@ async fn delete_evicts_before_store_delete() {
     node.requests.fail_deletes.store(true, Ordering::SeqCst);
     table.sweep_retired_files_now().await;
     table.elapse_data_file_retention();
+    // No reconciliation round has run since the overwrite (a writer's round
+    // comes at open and every 5 minutes), so only the delete can evict it.
+    assert!(
+        resident(&node, &old_path, 0..old_size).await,
+        "the retired file is still cached before the delete"
+    );
     let deletes = node.requests.delete_requests.load(Ordering::SeqCst);
     table.sweep_retired_files_now().await;
     assert!(
