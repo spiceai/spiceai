@@ -401,9 +401,7 @@ impl PreparedTxnCommit {
     /// reloaded, after a shared commit whose outcome could not be read back.
     pub(crate) fn retain_after_unknown_outcome(&mut self) {
         self.publish.retain_files_for_wal_recovery();
-        self.table
-            .publication_outcome_unknown()
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.table.mark_publication_outcome_unknown();
     }
 
     /// Disarm the publish's destructive abort cleanup after the shared

@@ -115,7 +115,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-index-select-cu](#candle-and-its-kernel-crates) | `75fc0b689b33a327907d36dd479f7d242640ca71` | `master` |
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
-| [clickhouse-rs](#clickhouse-rs) | `d93e350575d4be2f56f37d513bfbfc672d128528` | `async-await` |
+| [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `e9c2f4d85232c705faa002feeda6f91b14b8b2e6` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
@@ -743,6 +743,8 @@ Upstream [gengteng/clickhouse-rs](https://github.com/gengteng/clickhouse-rs), br
 | `LowCardinality(Nullable(T))` decoding — the dictionary is read as plain `T`, with key 0 as NULL | Reading the column misreads the stream: the query fails with a garbage compression method or the process aborts on a huge allocation | silent (crash) | `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated`, which reads a `LowCardinality(Nullable(String))` column holding a NULL from a real server and asserts every row; only a server produces this wire layout |
 | `Tuple` columns — `SqlType`/`Value`/`ValueRef::Tuple` and `TupleColumnData` | ClickHouse `Tuple` columns fail to decode (`Unsupported column type`) | build (variant) | compile-guarded by `crates/data-connectors/connector-clickhouse/src/block_to_arrow.rs`; `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated` reads named and unnamed tuples from a real server |
 | `ValueRef::Map` holds its entries as a `Vec` in server order | Map entries lose their order and duplicate keys, and a key type the driver cannot hash (`Date`, `UUID`, `Enum`) panics while decoding | silent (wrong values) + crash | `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated` reads `{'b': 2, 'a': 1, 'b': 3}` from a real server and asserts all three entries in that order; decoding through a map keyed by entry collapses the duplicate key and fails it on every run |
+| `ReadEx::read_string` refuses a string longer than 1 MiB with a protocol error; it reads the handshake's server name, time zone and display name, column names and types, and exception text | A server, or anyone who can change its traffic when `clickhouse_secure` is off, declares a string far larger than memory and the client's allocation aborts `spiced`. The handshake reads the server name, so this runs at dataset load and on every reconnect | silent (crash) | `crates/data-connectors/connector-clickhouse/src/lib.rs::tests::a_server_name_longer_than_the_limit_fails_the_connection`, whose local server declares a server name one byte over the limit and which asserts the protocol error, so it fails if `read_string` loses the limit; without the patch the connection waits for the bytes until it times out |
+| Data packets and compressed frames are bounded by the bytes the server sends: `ReadEx::skip_string` refuses a temporary table name longer than 1 MiB; column values, row counts and offsets reserve at most 1 MiB before their bytes arrive, grow with the bytes read, and keep no spare capacity once loaded; decreasing array offsets, `FixedString(0)`, a `LowCardinality` key count that differs from the row count, and an LZ4 frame that declares more than LZ4 can decode, more than 64 MiB at over 255 times its compressed size, or a size other than the one it decodes to are refused | A data block or compressed frame declares a row count, value length, offset or decoded size that its bytes do not back, and the client's allocation aborts `spiced` at dataset load (schema inference reads a block), during a query or during an acceleration refresh. Losing only the trim lets a loaded column keep up to twice its size while `spiced` holds it | silent (crash / memory) | **GAP** — a guard needs a local server that answers a query with a crafted data block or compressed frame. The refusals show as a protocol error; the 1 MiB reservation shows only as the size of an allocation. The fork's boundary tests (`src/binary/read_ex.rs`, `src/types/block/mod.rs`, `src/types/block/compressed.rs`) measure it there |
 
 ## rusqlite and tokio-rusqlite
 
@@ -1033,7 +1035,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**77 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**78 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1158,17 +1160,24 @@ They are not equal in consequence; this is the order to close them in.
    needs no column; a guard needs a `DuckDB` dataset that a statement only filters while
    another part of the plan stays local, the shape TPC-DS q9 took.
 
+13. `clickhouse-rs` bounds on data packets and compressed frames — losing them lets a
+   ClickHouse server declare a temporary table name, row count, value length, offset
+   or decoded size that aborts `spiced` on its allocation. A guard needs a local
+   server that answers a query with a crafted data packet or compressed frame: the
+   refusals show as a protocol error, and the 1 MiB reservation needs a memory
+   measurement around the query. The `read_string` limit is guarded.
+
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-13. `snowflake-rs` (five rows) — no host override, private response types. Needs a
+14. `snowflake-rs` (five rows) — no host override, private response types. Needs a
    live account, or an upstream change letting the base URL be set.
-14. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+15. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-15. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+16. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on.
-16. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+17. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
@@ -1177,7 +1186,7 @@ writing a test; each says what would unblock it:
 
 **Reported late rather than wrongly.** The right answer, after an avoidable wait:
 
-17. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
+18. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
    `endpoint` is retried through the whole backoff budget before reporting, so a
    configuration error looks like a slow provider. What changes is *when* the
    error arrives, and asserting that is a timing test.
@@ -1185,7 +1194,7 @@ writing a test; each says what would unblock it:
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-18. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+19. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — plain `EXPLAIN` is guarded
    through the cluster harness, and `ANALYZE` is not issued through it by anything. Closing this needs the
    harness to submit the statement rather than build its text as a label.
@@ -1196,7 +1205,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-19. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
@@ -1229,7 +1238,7 @@ without becoming a flaky timing test:
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-20. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+21. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's

@@ -13,8 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-use crate::changes::Indexes;
-use crate::changes::{index_change_envelope, unapplied};
+use crate::changes::{Indexes, index_change_envelope, scatter_upserts, take_rows, unapplied};
 use crate::component::ComponentInitialization;
 use crate::component::dataset::DatasetSpec;
 use crate::dataconnector::ConnectorContext;
@@ -28,6 +27,7 @@ use crate::model::ENABLE_MODEL_SUPPORT_MESSAGE;
 use crate::model::EmbeddingModelStore;
 use crate::secrets::Secrets;
 use crate::status::{ComponentStatus, RuntimeStatus};
+use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use data_components::cdc::{
     AccelerationContents, ChangeEnvelope, ChangesStream, StreamError, replace_change_batch_data,
@@ -228,10 +228,45 @@ impl EmbeddingConnector {
                 .into_parts_offloaded()
                 .await
                 .map_err(|e| unapplied(redelivered, e.to_string()))?;
-        let data_batch = batch.data_batch();
+        let changes = batch
+            .index_change_set()
+            .map_err(|e| unapplied(redelivered, e.to_string()))?;
+        let rows = changes.upsert_rows();
+        let data = batch.data_batch();
+        let embedded = if rows.is_empty() {
+            // Control rows carry no values to embed, but need the same columns
+            // as upserts when the accelerator coalesces adjacent changes.
+            RecordBatch::new_empty(embedding_table.schema())
+        } else if rows.len() == data.num_rows() {
+            Self::embed_rows(&data, &embedding_table, redelivered).await?
+        } else {
+            let input =
+                take_rows(&data, rows).map_err(|e| unapplied(redelivered, e.to_string()))?;
+            Self::embed_rows(&input, &embedding_table, redelivered).await?
+        };
+        let augmented = scatter_upserts(&data, &[embedded], rows)
+            .map_err(|e| unapplied(redelivered, e.to_string()))?;
+        let batch = replace_change_batch_data(&augmented, &batch)
+            .map_err(|e| unapplied(redelivered, e.to_string()))?;
 
+        // `from_parts` rather than `new`, so every envelope flag survives this
+        // wrapper — see the same forwarding in `crate::changes`.
+        Ok(ChangeEnvelope::from_parts(
+            change_committer,
+            batch,
+            is_dataset_ready,
+            history_unavailable,
+            snapshot_rows,
+        ))
+    }
+
+    async fn embed_rows(
+        input: &RecordBatch,
+        embedding_table: &EmbeddingTable,
+        redelivered: bool,
+    ) -> Result<RecordBatch, StreamError> {
         let embeddings = compute_additional_embedding_columns(
-            &data_batch,
+            input,
             &embedding_table.embedded_columns,
             Arc::clone(&embedding_table.embedding_models),
         )
@@ -248,22 +283,8 @@ impl EmbeddingConnector {
             );
         }
 
-        let embedded_batch =
-            construct_record_batch(&data_batch, &embedding_table.schema(), &embeddings)
-                .map_err(|e| unapplied(redelivered, e.to_string()))?;
-
-        let new_change_batch = replace_change_batch_data(&embedded_batch, &batch)
-            .map_err(|e| unapplied(redelivered, e.to_string()))?;
-
-        // `from_parts` rather than `new`, so every envelope flag survives this
-        // wrapper — see the same forwarding in `crate::changes`.
-        Ok(ChangeEnvelope::from_parts(
-            change_committer,
-            new_change_batch,
-            is_dataset_ready,
-            history_unavailable,
-            snapshot_rows,
-        ))
+        construct_record_batch(input, &embedding_table.schema(), &embeddings)
+            .map_err(|e| unapplied(redelivered, e.to_string()))
     }
 }
 

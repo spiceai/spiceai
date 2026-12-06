@@ -185,6 +185,13 @@ use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
+/// The post-write maintenance debounce of a table in the state location. Each
+/// pass that persists statistics commits a record to the dataset's log, and the
+/// log takes one commit at a time, so on a steady change stream a 100 ms
+/// debounce adds a statistics commit after nearly every change and delays the
+/// next change's commit behind it. A longer debounce folds the statistics of
+/// the changes in between into one commit.
+const POST_WRITE_MAINTENANCE_DEBOUNCE_IN_LOCATION: Duration = Duration::from_secs(1);
 /// First wait of a post-write manifest rebuild retried because
 /// `compaction_lock` was held; doubles up to the maximum below.
 const MANIFEST_REBUILD_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
@@ -1069,18 +1076,13 @@ impl CayenneCdcWrite {
                     // unknown here, so its files and deletes are kept and the
                     // table refuses work until it is reloaded from its catalog.
                     prepared.retain_files_for_wal_recovery();
-                    publish
-                        .table
-                        .publication_outcome_unknown()
-                        .store(true, Ordering::Release);
+                    publish.table.mark_publication_outcome_unknown();
                     publish.table.clear_cached_pk_keyset();
                 } else {
                     // Published before its record, which did not commit: its rows
                     // are visible without being durable, so the table refuses work
                     // until it is reloaded from its catalog.
-                    published
-                        .publication_outcome_unknown()
-                        .store(true, Ordering::Release);
+                    published.mark_publication_outcome_unknown();
                     published.clear_cached_pk_keyset();
                 }
             });
@@ -3910,6 +3912,9 @@ pub struct CayenneTableProvider {
     /// committed. Its files are kept, and every later write fails until the
     /// table is reopened from the catalog.
     publication_outcome_unknown: Arc<AtomicBool>,
+    /// For a table in the object-native location whose outcome is unknown:
+    /// it has asked for its dataset to be reopened. Shared by every clone.
+    reopen_requested: Arc<AtomicBool>,
     /// For a table in the object-native location: the files its writers have put
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
@@ -3997,6 +4002,9 @@ pub struct CayenneTableProvider {
     retired_snapshot_generation: Arc<AtomicU64>,
     /// Guards the single in-flight follow-up of `sweep_retired_snapshot_dirs`.
     retired_snapshot_follow_up: Arc<AtomicBool>,
+    /// Wakes a follow-up waiting out the retention of retired files when
+    /// [`Self::elapse_data_file_retention`] ends it, as the clock would.
+    retention_elapsed: Arc<tokio::sync::Notify>,
     /// Per-snapshot IN-FLIGHT-SCAN ref-count: `snapshot_id -> live scan count`.
     /// A scan increments the ids it reads (under `listing_fence.read()`, via
     /// [`crate::provider::scan::SnapshotScanRef`]) and decrements when its
@@ -4838,15 +4846,21 @@ fn retention_deleted_message(table_name: &str, deleted: u64) -> String {
 /// task; larger ones hash and sort their keys on the blocking pool.
 const MEM_TIER_INDEX_INLINE_ROWS: usize = 1_024;
 
-/// What a table refuses, until it is reloaded, after a write that could not
-/// learn whether it committed: writes, and queries as well when its data is in
+/// How long a table waits between requests to be reopened, while its
+/// dataset's state cannot be read after a write whose outcome it could not
+/// learn.
+const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What a table refuses after a write that could not learn whether it
+/// committed, and until when: writes, and queries as well when its data is in
 /// the object-native location (`refuses_queries`), whose in-memory view may then
-/// differ from its state.
+/// differ from its state. Such a table reopens from its state location on its
+/// own once the location answers; any other waits for a restart.
 pub(crate) fn refused_until_reload(refuses_queries: bool) -> &'static str {
     if refuses_queries {
-        "writes and queries are refused"
+        "writes and queries are refused until the dataset reloads from its state location, which Spice does on its own once the location answers"
     } else {
-        "writes are refused"
+        "writes are refused until the table is reloaded from its catalog. Restart Spice to reload it"
     }
 }
 
@@ -4863,7 +4877,7 @@ pub(crate) fn unresolved_commit_error(
     Error::IncompleteWrite {
         table,
         message: format!(
-            "{writer}'s commit failed ({error}), and reading back whether it committed failed too ({read_error}). Its files are kept, and {} until the table is reloaded from its catalog. Restart Spice to reload it",
+            "{writer}'s commit failed ({error}), and reading back whether it committed failed too ({read_error}). Its files are kept, and {}",
             refused_until_reload(refuses_queries)
         ),
     }
@@ -4873,7 +4887,7 @@ pub(crate) fn unresolved_commit_error(
 /// could not confirm whether it committed (see [`refused_until_reload`]).
 pub(crate) fn outcome_unknown_message(refuses_queries: bool) -> String {
     format!(
-        "an earlier write could not confirm whether it committed, so {} until the table is reloaded from its catalog. Restart Spice to reload it",
+        "an earlier write could not confirm whether it committed, so {}",
         refused_until_reload(refuses_queries)
     )
 }
@@ -7958,8 +7972,62 @@ impl CayenneTableProvider {
         }
     }
 
-    pub(crate) fn publication_outcome_unknown(&self) -> &AtomicBool {
-        &self.publication_outcome_unknown
+    /// Refuse work until this table is reopened from its catalog: a write could
+    /// not learn whether its catalog change committed, or a committed change
+    /// could not be applied in memory, so this table's in-memory view may differ
+    /// from the catalog's state ([`Self::ensure_publication_outcome_known`]). A
+    /// table in the object-native location then asks to be reopened, which the
+    /// runtime does once the dataset's log serves reads again
+    /// ([`crate::metastore::object_native::ObjectNativeCatalog::reopen_table_once_readable`]);
+    /// one elsewhere waits for a restart.
+    pub(crate) fn mark_publication_outcome_unknown(&self) {
+        self.publication_outcome_unknown
+            .store(true, Ordering::Release);
+        self.request_reopen();
+    }
+
+    /// Ask once for this table's dataset to be reopened, for a table in the
+    /// object-native location whose outcome is unknown. Recorded outside a
+    /// Tokio runtime, as a write dropped there records it, the request waits
+    /// for the next call refused ([`Self::ensure_publication_outcome_known`]),
+    /// which runs in one.
+    fn request_reopen(&self) {
+        if !self.data_in_object_native_location() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.reopen_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let catalog = Arc::clone(&self.catalog);
+        let table = self.clone_for_write();
+        runtime.spawn(async move {
+            let table_id = table.table_metadata.table_id.clone();
+            let table_name = table.table_metadata.table_name.clone();
+            // Until the request is made or this table is replaced, which ends
+            // its need: a reopened table is a new one.
+            while !table.is_maintenance_closed() {
+                let Some(native) = catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
+                ) else {
+                    return;
+                };
+                match native.reopen_table_once_readable(&table_id).await {
+                    Ok(()) => return,
+                    Err(error) => {
+                        tracing::debug!(
+                            table = table_name.as_str(),
+                            %error,
+                            "Dataset '{table_name}' cannot reopen yet after a write whose outcome it could not learn, because its state cannot be read; it tries again"
+                        );
+                        tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
+                    }
+                }
+            }
+        });
     }
 
     /// Refuse a write once an earlier one could not learn whether its catalog
@@ -7970,11 +8038,15 @@ impl CayenneTableProvider {
     ///
     /// Returns [`Error::IncompleteWrite`] after such a write.
     pub(crate) fn ensure_publication_outcome_known(&self) -> Result<()> {
-        ensure_outcome_known(
+        let known = ensure_outcome_known(
             &self.publication_outcome_unknown,
             self.table_name(),
             self.data_in_object_native_location(),
-        )
+        );
+        if known.is_err() {
+            self.request_reopen();
+        }
+        known
     }
 
     #[must_use]
@@ -9413,7 +9485,12 @@ impl CayenneTableProvider {
         let table = self.clone_for_write();
         tokio::spawn(async move {
             if table.reclaims_retired_files() {
-                tokio::time::sleep(wait.max(Self::SNAPSHOT_CLEANUP_GRACE)).await;
+                // The wait may be the rest of a retired file's retention: ending
+                // the retention early ends it too.
+                tokio::select! {
+                    () = tokio::time::sleep(wait.max(Self::SNAPSHOT_CLEANUP_GRACE)) => {}
+                    () = table.retention_elapsed.notified() => {}
+                }
                 table
                     .retired_snapshot_follow_up
                     .store(false, Ordering::Release);
@@ -10178,6 +10255,13 @@ impl CayenneTableProvider {
     /// state and never list, and every write records its files before returning.
     /// The table path the metastore recorded at creation is the placement record
     /// (see [`crate::metastore_layout::is_object_native_data_path`]).
+    /// Whether the table's data and commits are in `runtime.state.location`,
+    /// where a write is visible only once its record commits there.
+    #[must_use]
+    pub fn commits_in_state_location(&self) -> bool {
+        self.data_in_object_native_location()
+    }
+
     pub(crate) fn data_in_object_native_location(&self) -> bool {
         self.data_in_object_native_location
     }
@@ -10239,6 +10323,31 @@ impl CayenneTableProvider {
         }
         self.uniform_snapshot_manifest_rows(snapshot_id, sequence, sequence)
             .await
+    }
+
+    /// Whether the commit that records `files` in `snapshot_id`'s manifest
+    /// landed, read back from the catalog after the commit reported a failure:
+    /// it commits in one record, so it landed exactly when the manifest names
+    /// every file. The read waits while the dataset reads its state back after
+    /// a commit whose outcome is unknown, for up to a minute.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the outcome cannot be read within that time.
+    async fn final_key_write_landed(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> std::result::Result<bool, crate::catalog::CatalogError> {
+        let table_id = self.table_metadata.table_id.as_str();
+        let named: HashSet<String> = super::append_commit::once_readable(|| {
+            self.catalog.get_snapshot_files(table_id, snapshot_id)
+        })
+        .await?
+        .into_iter()
+        .map(|row| row.file_path)
+        .collect();
+        Ok(files.iter().all(|(name, _)| named.contains(name)))
     }
 
     /// Records `files` (`(file name, size)` in `snapshot_id`'s directory) in the
@@ -11091,7 +11200,7 @@ impl CayenneTableProvider {
 
     /// Test-only: end the retention of every retired file this process has
     /// observed, as if [`crate::metastore_layout::data_file_reclaim_after`] had
-    /// passed.
+    /// passed, and wake the follow-up sweep waiting for it.
     #[doc(hidden)]
     pub fn elapse_data_file_retention(&self) {
         let Some(past) =
@@ -11102,6 +11211,7 @@ impl CayenneTableProvider {
         for observed in self.retired_file_timers.lock().values_mut() {
             *observed = past;
         }
+        self.retention_elapsed.notify_waiters();
     }
 
     /// Group retired snapshots' deletions into batches of at most
@@ -11621,7 +11731,11 @@ impl CayenneTableProvider {
     /// files are neither deleted nor held any longer: from then on the table's
     /// state decides. A commit that names them keeps them; otherwise they are
     /// orphans the orphan sweep reclaims after its age floor, and it does not
-    /// run while the outcome is unknown.
+    /// run while the outcome is unknown. In the object-native location the
+    /// write reads its outcome back ([`Self::final_key_write_landed`]): one
+    /// that landed is published as committed, so the table's rows never miss a
+    /// commit its catalog holds, which a refresh resuming from those rows
+    /// would append again.
     async fn commit_final_key_write(
         &self,
         write_key: &str,
@@ -11642,8 +11756,36 @@ impl CayenneTableProvider {
             .record_files_in_manifest(target_snapshot_id, &files)
             .await
         {
-            self.uncommitted_files.end_final_key_write(write_key);
-            return Err(error);
+            if !self.data_in_object_native_location() {
+                self.uncommitted_files.end_final_key_write(write_key);
+                return Err(error);
+            }
+            match self
+                .final_key_write_landed(target_snapshot_id, &files)
+                .await
+            {
+                Ok(true) => {
+                    let table = self.table_metadata.table_name.as_str();
+                    tracing::warn!(
+                        "Dataset '{table}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}"
+                    );
+                }
+                Ok(false) => {
+                    self.uncommitted_files.end_final_key_write(write_key);
+                    return Err(error);
+                }
+                Err(read_error) => {
+                    self.uncommitted_files.end_final_key_write(write_key);
+                    self.mark_publication_outcome_unknown();
+                    return Err(unresolved_commit_error(
+                        self.table_metadata.table_name.clone(),
+                        "a write",
+                        &error,
+                        &read_error,
+                        true,
+                    ));
+                }
+            }
         }
         self.uncommitted_files
             .mark_final_key_write_committed(write_key);
@@ -13221,6 +13363,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
+            reopen_requested: Arc::new(AtomicBool::new(false)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
@@ -13266,6 +13409,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::new(AtomicU8::new(0)),
             retired_snapshot_generation: Arc::new(AtomicU64::new(0)),
             retired_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
+            retention_elapsed: Arc::new(tokio::sync::Notify::new()),
             maintained_aggregates,
             filter_column_observations: Arc::new(
                 super::predicate_stats::FilterColumnObservations::new(),
@@ -15799,6 +15943,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::clone(&self.staging_wal_present),
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
+            reopen_requested: Arc::clone(&self.reopen_requested),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
@@ -15841,6 +15986,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::clone(&self.snapshot_cleanup_rearms_left),
             retired_snapshot_generation: Arc::clone(&self.retired_snapshot_generation),
             retired_snapshot_follow_up: Arc::clone(&self.retired_snapshot_follow_up),
+            retention_elapsed: Arc::clone(&self.retention_elapsed),
             maintained_aggregates: Arc::clone(&self.maintained_aggregates),
             filter_column_observations: Arc::clone(&self.filter_column_observations),
             maintained_aggregate_epoch: Arc::clone(&self.maintained_aggregate_epoch),
@@ -21320,8 +21466,7 @@ impl CayenneTableProvider {
                 "Cayenne could not apply a committed delete to dataset '{}' in memory, so the dataset refuses writes until it is reloaded",
                 self.table_metadata.table_name
             );
-            self.publication_outcome_unknown
-                .store(true, Ordering::Release);
+            self.mark_publication_outcome_unknown();
         }
         self.release_replaced_inlined_entries(awaiting_publish);
         if !inline_rewrite.is_empty() {
@@ -27783,8 +27928,13 @@ impl CayenneTableProvider {
     }
 
     async fn run_post_write_maintenance_loop(self) {
+        let debounce = if self.data_in_object_native_location() {
+            POST_WRITE_MAINTENANCE_DEBOUNCE_IN_LOCATION
+        } else {
+            POST_WRITE_MAINTENANCE_DEBOUNCE
+        };
         loop {
-            tokio::time::sleep(POST_WRITE_MAINTENANCE_DEBOUNCE).await;
+            tokio::time::sleep(debounce).await;
 
             let state = self.post_write_maintenance.take_state();
 
@@ -34535,8 +34685,7 @@ impl CayenneTableProvider {
             }
             Err(read_error) => {
                 self.uncommitted_files.forget(new_snapshot_id);
-                self.publication_outcome_unknown
-                    .store(true, Ordering::Release);
+                self.mark_publication_outcome_unknown();
                 Err(unresolved_commit_error(
                     table.to_string(),
                     "a compaction",
@@ -37262,7 +37411,9 @@ impl CayenneTableProvider {
             Ok(Err(join_error)) => Err(Error::Catalog {
                 source: CatalogError::TaskJoin { source: join_error },
             }),
-            Ok(Ok(Err(CatalogError::LocationUnreachable { message }))) => Err(unreachable(message)),
+            Ok(Ok(Err(CatalogError::LocationUnreachable { message, .. }))) => {
+                Err(unreachable(message))
+            }
             Ok(Ok(Err(source))) => Err(Error::Catalog { source }),
             Ok(Ok(Ok(followed))) => Ok(followed),
         }
@@ -38501,9 +38652,7 @@ impl CayenneTableProvider {
         };
         let table = self.clone_for_write();
         let abandon = Box::new(move || {
-            table
-                .publication_outcome_unknown
-                .store(true, Ordering::Release);
+            table.mark_publication_outcome_unknown();
             table.clear_cached_pk_keyset();
             release.release();
         });
@@ -78486,7 +78635,7 @@ mod tests {
     fn an_unknown_outcome_says_what_the_table_refuses() {
         assert_eq!(
             outcome_unknown_message(true),
-            "an earlier write could not confirm whether it committed, so writes and queries are refused until the table is reloaded from its catalog. Restart Spice to reload it"
+            "an earlier write could not confirm whether it committed, so writes and queries are refused until the dataset reloads from its state location, which Spice does on its own once the location answers"
         );
         assert_eq!(
             outcome_unknown_message(false),
@@ -92438,6 +92587,7 @@ mod tests {
     mod layered_upsert_state;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
+    mod object_native_unknown_outcome_reopen;
     mod repeated_keys;
     mod replica_read_deadline;
     mod scan_deletes_across_compaction;

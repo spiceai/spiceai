@@ -1,0 +1,8 @@
+[
+  {"sql": "SELECT s_suppkey, _score FROM vector_search(supplier, $1, 3)", "params": ["angry customer complaints"], "rows": 3},
+  {"sql": "SELECT s_suppkey, _score FROM vector_search(supplier, 'angry customer complaints', 3) WHERE s_nationkey = $1", "params": [7], "rows": 3},
+  {"sql": "SELECT s_suppkey, _score FROM vector_search(supplier, 'angry customer complaints', 3)", "rows": 3},
+  {"sql": "SELECT s_suppkey FROM vector_search(supplier, $1, 3)", "params": ["angry customer complaints"], "rows": 3},
+  {"sql": "SELECT s_suppkey, _score FROM text_search(supplier, $1, s_comment, 3)", "params": ["dolphins"], "rows": 3},
+  {"sql": "SELECT s_suppkey, _fused_score FROM rrf(vector_search(supplier, $1, 5), text_search(supplier, $2, s_comment, 5))", "params": ["angry customer complaints", "dolphins"]}
+]
