@@ -412,3 +412,94 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
     cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
 }
+
+/// The shutdown reports the cache's close on its own: a close that fails is
+/// reported as that failure, not as a close timeout, even when the error
+/// reporter runs on a runtime that is no longer polled and so never ends.
+#[test]
+fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
+    use object_store::{ObjectStore, ObjectStoreExt};
+    #[derive(Clone)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    crate::common::require_process_per_test("it installs the process disk cache");
+    let dir = tempfile::TempDir::new().expect("cache dir");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let cache = runtime.block_on(async {
+        let cache = object_store_cache::NodeCache::open(cache_config(dir.path(), 32 << 20))
+            .await
+            .expect("open the cache");
+        let store = cache.wrap(
+            "s3://bucket/",
+            Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>,
+            Arc::new(|_: &object_store::path::Path| true),
+        );
+        store
+            .put(
+                &object_store::path::Path::from("t/a.vortex"),
+                object_store::PutPayload::from(vec![7u8; 1 << 20]),
+            )
+            .await
+            .expect("put through the cache");
+        cache.wait_idle().await;
+        cache
+    });
+    // The reporter is spawned on a runtime that is never polled again.
+    let idle = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("idle runtime");
+    assert!(idle.block_on(async {
+        cayenne::disk_cache::install(
+            cache,
+            dir.path().to_path_buf(),
+            "s3://bucket/state/".to_string(),
+        )
+    }));
+    // The close cannot write the index of the file being written: a
+    // directory is where the index's temporary file goes.
+    std::fs::create_dir(dir.path().join("slabs").join("slab-00000000.idx.tmp"))
+        .expect("block the index write");
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&captured));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    // Registers a second dispatcher, so the WARN's callsite interest is not
+    // cached from a thread without this subscriber.
+    let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(cayenne::disk_cache::close_process_disk_cache(
+            Duration::from_secs(1),
+        ));
+    });
+    let output =
+        String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8 log");
+    let failed = format!(
+        "WARN cayenne::disk_cache: The Cayenne disk cache at '{}' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: ",
+        dir.path().display()
+    );
+    assert_eq!(output.matches(&failed).count(), 1, "{output}");
+    assert_eq!(output.matches("WARN").count(), 1, "{output}");
+    assert!(cayenne::disk_cache::process_disk_cache().is_none());
+    drop(idle);
+}
