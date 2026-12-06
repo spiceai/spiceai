@@ -83,7 +83,8 @@ steps:
   - start: {}
   - *query
   # The cache writes what a read fetched after the read returns.
-  - sleep: 2s
+  - wait-metric: { name: cayenne_disk_cache_entries_count, above: 0, timeout: 30s }
+    only: disk-cache
   - kill-spiced: {}
   - start: {}
   - *query
