@@ -83,6 +83,19 @@ rules the metastore can enforce (decisions 1.10 to 1.14).
   needs, and then it fails with an error, never other rows (model:
   `dataset-query-expiry*`). With several writers (Milestones 2 and 3),
   nodes can briefly see different recent states.
+- **On the node that writes, a catalog read waits for an unknown commit
+  outcome.** While a dataset's log resolves a commit whose outcome is unknown,
+  a read of its catalog state waits for the resolution, for up to a minute,
+  rather than answer the state from before that commit: that state may lack a
+  commit that landed, and a write that reads back whether its own commit
+  landed would read that it did not and be retried, applying the commit twice.
+  The wait sends nothing to the destination; a read still waiting after a
+  minute fails with an error. A query of the table meanwhile answers the rows
+  the table has published, which never include the commit whose outcome is
+  unknown: the write publishes them once it has read back that its commit
+  landed (model: `unknown-outcome-wait-2-exhaust`; a write that reads back the
+  earlier state applies a landed batch twice:
+  `unknown-outcome-stale-read-2-exhaust`).
 - **Read-your-writes holds on the node that wrote.** There, buffered writes are
   queryable before they commit, as today, so a read can see a value a crash,
   a fence or an unresolved commit then drops. That value was never
@@ -423,7 +436,19 @@ decides only which long queries can fail, never which rows a query returns.
 - *Readers write nothing.* A query starts from a head confirmed within S of
   when its GET was sent, so every object it needs survives at least T − S.
   One that outlives that may fail, with an error saying to rerun it; it never
-  gets other rows. A read-only node needs only read access.
+  gets other rows. A read-only node needs only read access. A replica's scan
+  stops before any read once T has passed on its own clock since its GET was
+  sent, and reports any read error after that as having outlived its files; GC
+  waits T plus a twelfth after first observing a removal, so a read meets a
+  deleted file only past the reader's deadline, even on clocks whose rates
+  differ, and then fails as outlived. The writer answers from its own state
+  only while its gate, timed from the renewal's send, keeps any other instance
+  from committing. That relies on the gate's clock running on while the writer
+  is paused and at the other instances' rate within the gate's margin: the gate
+  is timed on a clock that keeps counting through a host suspend and closes a
+  twelfth of the lease duration early. A clock that stops during a suspend, or
+  a rate difference beyond that margin, breaks it. Model: `retention-deadline`,
+  `standby-reads*`.
 - *Uploads that never committed* are collected by age on the store's clock.
   Every object has a fresh name (its identity plus its owner: the leased unit
   that created it and that unit's generation). GC deletes an unreferenced upload once the head's
@@ -664,6 +689,22 @@ object-native Enhancement ([#16245](https://github.com/spiceai/spiceai/issues/16
 metadata. Milestone 1 maps the tier as it is: a promotion is one record, the
 new cold manifest plus the removal of the promoted warm files, and its GC roots
 in the destination. Existing datalake locations keep working.
+
+## PostgreSQL CDC slots across the upgrade
+
+A dataset that uses a **generated** PostgreSQL logical replication slot (no
+`pg_replication_slot`) names that slot for the acceleration's state location
+once object-native Cayenne is in use. The SQLite copy kept for rollback used an
+instance-scoped generated slot, which nothing consumes after the upgrade. Spice
+drops it once the location-scoped slot is in place, so a busy source does not
+retain WAL for it. Rolling back creates the slot again, starting past the
+position the rollback copy recorded, so it rebuilds the acceleration from the
+source (`rebuild_cause=acknowledged_past`): it costs a first load, not data. An explicitly
+configured slot is shared by both copies; rolling back after the object-native
+copy has acknowledged past it forces a full re-read
+(`rebuild_cause=acknowledged_past`). Operator guidance is in
+[PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade);
+the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
 ## Multi-region
 

@@ -1,5 +1,5 @@
 name: object-native-replicas-takeover
-duration: 422s
+duration: 303s
 tags: [long]
 description: >
   The setup of object-native-replicas.yaml, over each change source a writer
@@ -283,13 +283,12 @@ steps:
   # A, still writing, is cut off from the location but not from the source.
   # It can no longer commit, so it must acknowledge nothing more; B takes over
   # once A's lease lapses and resumes the slot from the last commit.
-  # Expected to fail for now (recordings/expected-failures.json): A only learns
-  # it lost the lease once it reaches the location again, so it keeps the slot
-  # and B cannot stream until then (#16757). B's checks are may-pass: whether B
-  # is still loading when they run depends on timing, and in 1 of 4 runs it
-  # was not. And A, demoted, cannot replace its
-  # writer table, so it serves the rows it applied but never committed beside
-  # B's.
+  # A serves only committed rows, so it never answers with rows B also holds
+  # (#16931). Expected to fail (recordings/expected-failures.json) until
+  # #17086: B finds the slot acknowledged past the recorded position and
+  # rebuilds the acceleration from the source (the `acknowledged_past` check
+  # at the end). B's checks below are may-pass because that rebuild may still
+  # be loading when they run.
   - pause-source: cut
     when: { src: postgres }
   - source-exec:
@@ -341,7 +340,7 @@ steps:
     eventually: 180s
     only: a
     when: { src: postgres }
-  - query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch
+  - query: SELECT batch, count(*) - count(DISTINCT id) AS duplicate_rows FROM events GROUP BY batch ORDER BY batch
     eventually: 180s
     only: a
     when: { src: postgres }
@@ -571,9 +570,9 @@ steps:
   # Expected to fail at times (recordings/expected-failures.json, may-pass): in
   # 1 of 7 runs B, writing within seconds of taking over, kept two rows for
   # some keys of this primary-keyed dataset. Only that shape is waived: the
-  # exact distinct (id, v) rows are checked first and never waived, so a waived
-  # row-count mismatch can only be extra copies of rows the source has, never
-  # a missing key or a stale value.
+  # exact distinct (id, v) rows are checked first and never waived, and the
+  # waived check counts duplicate rows alone, so the waiver covers extra copies
+  # of rows the source has and never a missing key or a stale value.
   - source-exec:
       src: |
         DO $$ BEGIN FOR i IN 1..300 LOOP
@@ -600,7 +599,7 @@ steps:
     eventually: 180s
     only: b
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 180s
     only: b
     when: { src: debezium }
@@ -619,7 +618,7 @@ steps:
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 120s
     only: b
     when: { src: debezium }
@@ -627,7 +626,7 @@ steps:
     eventually: 120s
     only: a
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 120s
     only: a
     when: { src: debezium }

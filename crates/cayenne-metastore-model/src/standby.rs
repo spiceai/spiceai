@@ -6,10 +6,30 @@
 //! and takeover by a head commit that raises the writer generation. Only the
 //! generation in the head fences writers; lease timing decides availability.
 //!
-//! Every instance serves reads: a writer from its local table, which includes
-//! the changes it applied but has not committed, and any other instance from
-//! the committed head. A writer discards that uncommitted buffer the moment it
-//! is demoted, so a former writer serves only committed rows.
+//! The lease grants the generation the head checks: every head takeover is at
+//! the generation of the lease its taker holds. In the `handoff` runs a holder
+//! hands its lease to the other instance at a commit boundary: it stops its
+//! data writes, then names that instance in the lease, which takes it over at
+//! once, without waiting for a lapse. A data write outside a commit (an upload,
+//! a delete) is made only while the writer's gate is open: it holds a
+//! generation and its own lease timer has not run out. The `release-first`
+//! control names the target before stopping its data writes; the `unnamed`
+//! control stops renewing without naming anyone, so the target waits for the
+//! lease to lapse.
+//!
+//! In the `retake` runs a holder
+//! also takes its head over again (after a commit whose outcome it could not
+//! learn, or a takeover that failed): it first moves its own lease to the next
+//! generation, then takes the head over at it. The `split` control keeps two
+//! generations instead, as a takeover at the head's next generation whatever
+//! the lease holds, and the head's generation then drifts from the lease's.
+//!
+//! Every instance serves reads, and only committed rows: a writer from its
+//! local table up to its last commit, and any other instance from the
+//! committed head. A writer still holds the changes it applied but has not
+//! committed, and discards them the moment it is demoted. The `serves-buffer`
+//! control serves that buffer from the writer's table too, the visibility
+//! #16238 removed; `keeps-buffer` also keeps it after demotion.
 //!
 //! The `partition` modes cut one instance off from the location but not from
 //! the source: it cannot renew or commit, and it keeps the source's single
@@ -23,6 +43,8 @@
 //! the consumer, not that it makes ingestion progress. A paused (frozen)
 //! partitioned holder is excluded: source-side consumer timeout is not modeled.
 use stateright::{Model, Property};
+
+pub(crate) mod reads;
 
 /// Ticks a lease lasts after acquisition or renewal.
 const DURATION: usize = 3;
@@ -90,10 +112,14 @@ struct Lease {
     epoch: usize,
     /// Ticks until expiry; 0 means expired.
     left: usize,
-    /// How the holder failed since it acquired or renewed: 0 none, 1 crash, 2 pause.
+    /// How the holder failed since it acquired or renewed: 0 none, 1 crash, 2
+    /// pause, 3 let go on purpose (a handoff).
     lost: u8,
     /// `lost` of the previous holder when this lease was acquired.
     cause: u8,
+    /// The instance the holder handed the lease to, which may take it over
+    /// before it lapses.
+    handoff: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[expect(
@@ -124,12 +150,32 @@ pub(crate) struct State {
     /// (change, instance) of each committed data file left on the committing
     /// instance's local disk; only the local-files control records any.
     local_files: Vec<(usize, usize)>,
+    /// The lease generation its taker held when the head was last taken over.
+    head_epoch: usize,
+    /// Retakes so far; at most one, to keep the runs finite.
+    retakes: u8,
+    /// Handoffs so far; at most one.
+    handoffs: u8,
+    /// Ticks since a handoff whose running target has not taken the lease.
+    handoff_wait: Option<usize>,
+    /// A data write was made under a generation older than the head's.
+    stale_data: bool,
+    /// A handed-over lease was taken by the instance it names.
+    handed_over: bool,
+    /// Data writes so far; at most two, so each is a step of the trace.
+    data_writes: u8,
+    /// The instance a lease was handed to wrote data under it.
+    handed_write: bool,
     /// A standby read or a takeover needed a file on another instance's disk.
     unreadable_file: bool,
     /// A read showed a row twice or rows that are not a source prefix.
     duplicate_read: bool,
     /// An instance without a writer generation read rows not in the head.
     uncommitted_read: bool,
+    /// A read showed rows beyond the committed head.
+    served_uncommitted: bool,
+    /// A writer served committed rows from its local table.
+    writer_served: bool,
     /// A writer read its own uncommitted change.
     writer_read: bool,
     /// An instance that discarded its buffer at demotion served a read.
@@ -150,6 +196,17 @@ pub(crate) enum Action {
     Acquire(usize),
     Renew(usize),
     Takeover(usize),
+    /// A holder that writes the head takes it over again: under the next
+    /// generation of its own lease, or, in the `split` control, at the head's
+    /// next generation with the lease left as it is.
+    Retake(usize),
+    /// The holder hands its lease to the next instance.
+    Handoff(usize),
+    /// In the `release-first` control: the holder, which named the target
+    /// while still writing, stops writing.
+    StopWriting(usize),
+    /// A data write outside a commit (an upload, a delete).
+    DataWrite(usize),
     Read(usize),
     Commit(usize),
     Ack(usize),
@@ -198,16 +255,20 @@ impl Protocol {
             && n.epoch > 0
             && n.left == 0
     }
-    /// What instance `i` serves: a writer its local table (its committed
-    /// rows and its uncommitted buffer); any other instance the committed head,
-    /// plus whatever buffer it kept.
-    fn view(s: &State, i: usize) -> Vec<usize> {
+    /// What instance `i` serves: a writer its local table up to its last
+    /// commit; any other instance the committed head. `serves-buffer` adds a
+    /// writer's uncommitted buffer, and `keeps-buffer` the buffer a demoted
+    /// writer kept.
+    fn view(&self, s: &State, i: usize) -> Vec<usize> {
         let n = &s.instances[i];
+        let demoted = n.generation == 0 || n.base.is_none();
         let mut v = match n.base {
             Some(b) if n.generation != 0 => s.rows.get(..b.pos).unwrap_or(&s.rows).to_vec(),
             _ => s.rows.clone(),
         };
-        v.extend(&n.buffer);
+        if self.has("serves-buffer") || self.has("keeps-buffer") && demoted {
+            v.extend(&n.buffer);
+        }
         v
     }
     /// An action no tick may overtake: a due renewal, an acquisition of an
@@ -221,6 +282,7 @@ impl Protocol {
                     && !n.partitioned
                     && (n.epoch > 0 && n.left <= 1 && !self.has("no-renew")
                         || n.epoch > 0 && n.generation == 0
+                        || s.lease.handoff == Some(i) && n.epoch != s.lease.epoch
                         || s.lease.left == 0 && n.epoch != s.lease.epoch && s.lease.epoch < EPOCHS)
         })
     }
@@ -266,14 +328,16 @@ impl Protocol {
                 if s.instances[i].status != Status::Running || from_head && n.partitioned {
                     return None;
                 }
-                let v = Self::view(s, i);
+                let v = self.view(s, i);
                 if !Self::ingester(s, i) && Self::ingesting(s) {
                     next.standby_read = true;
                 }
                 next.bad_read |= s.rows != (1..=s.head.pos).collect::<Vec<_>>();
                 next.duplicate_read |= v != (1..=v.len()).collect::<Vec<_>>();
                 next.uncommitted_read |= from_head && v.len() > s.head.pos;
-                next.writer_read |= !from_head && !n.buffer.is_empty();
+                next.served_uncommitted |= v.len() > s.head.pos;
+                next.writer_served |= !from_head && !v.is_empty();
+                next.writer_read |= !from_head && v.len() > s.head.pos;
                 next.demoted_read |= from_head && n.discarded;
                 if from_head {
                     next.unreadable_file |= s.local_files.iter().any(|&(_, o)| o != i);
@@ -348,6 +412,7 @@ impl Model for Protocol {
                 left: DURATION,
                 lost: 0,
                 cause: 0,
+                handoff: None,
             },
             fenced: 1,
             instances,
@@ -363,8 +428,18 @@ impl Model for Protocol {
             bad_read: false,
             local_files: vec![],
             unreadable_file: false,
+            head_epoch: 1,
+            retakes: 0,
+            handoffs: 0,
+            handoff_wait: None,
+            stale_data: false,
+            handed_over: false,
+            data_writes: 0,
+            handed_write: false,
             duplicate_read: false,
             uncommitted_read: false,
+            served_uncommitted: false,
+            writer_served: false,
             writer_read: false,
             demoted_read: false,
             consumer: None,
@@ -381,6 +456,10 @@ impl Model for Protocol {
                 Action::Acquire(i),
                 Action::Renew(i),
                 Action::Takeover(i),
+                Action::Retake(i),
+                Action::Handoff(i),
+                Action::StopWriting(i),
+                Action::DataWrite(i),
                 Action::Read(i),
                 Action::Commit(i),
                 Action::Ack(i),
@@ -424,26 +503,41 @@ impl Model for Protocol {
                 for n in &mut next.instances {
                     n.left = n.left.saturating_sub(1);
                 }
+                // The wait counts only while the target runs: a handoff to an
+                // instance that stopped falls back to a lapse, as designed.
+                let target_runs = s
+                    .lease
+                    .handoff
+                    .is_some_and(|to| s.instances[to].status == Status::Running);
+                next.handoff_wait = s
+                    .handoff_wait
+                    .filter(|_| target_runs || self.has("unnamed"))
+                    .map(|w| (w + 1).min(DURATION + 1));
             }
             Action::Acquire(i) => {
                 let n = &s.instances[i];
                 // The lease object's conditional write admits one acquirer per
                 // epoch, and only after expiry.
+                let handed = s.lease.handoff == Some(i);
                 if !running(i)
                     || n.partitioned
                     || n.epoch == s.lease.epoch
                     || s.lease.epoch >= EPOCHS
-                    || s.lease.left > 0 && !self.has("early")
+                    || s.lease.left > 0 && !self.has("early") && !handed
                 {
                     return None;
                 }
-                next.churn |= s.lease.lost == 0;
+                // A lease handed over, or let go on purpose, is not churn.
+                next.churn |= s.lease.lost == 0 && !handed;
+                next.handed_over |= handed;
+                next.handoff_wait = None;
                 next.lease = Lease {
                     holder: i,
                     epoch: s.lease.epoch + 1,
                     left: DURATION,
                     lost: 0,
                     cause: s.lease.lost,
+                    handoff: None,
                 };
                 self.step_down(&mut next, i);
                 let m = &mut next.instances[i];
@@ -461,7 +555,7 @@ impl Model for Protocol {
                 {
                     return None;
                 }
-                if s.lease.epoch == n.epoch {
+                if s.lease.epoch == n.epoch && s.lease.handoff.is_none_or(|to| to == i) {
                     next.lease.left = DURATION;
                     next.lease.lost = 0;
                     next.instances[i].left = DURATION;
@@ -475,21 +569,130 @@ impl Model for Protocol {
                 if !running(i) || n.partitioned || n.epoch == 0 || n.generation != 0 {
                     return None;
                 }
-                if self.has("no-generation") {
+                let generation = if self.has("no-generation") {
                     // Fencing by the lease object only: the head is read, not written.
+                    n.epoch
+                } else if self.has("split") {
+                    // Two generations: the head's next, whatever the lease holds.
+                    next.head.generation = s.head.generation + 1;
+                    next.head.generation
                 } else if s.head.generation >= n.epoch {
                     // The takeover CAS requires a lower generation in the head.
                     self.step_down(&mut next, i);
                     return Some(next);
                 } else {
                     next.head.generation = n.epoch;
+                    n.epoch
+                };
+                if !self.has("no-generation") {
+                    next.head_epoch = n.epoch;
                 }
                 next.crash_takeover |= s.lease.epoch == n.epoch && s.lease.cause == 1;
                 next.unreadable_file |= s.local_files.iter().any(|&(_, o)| o != i);
-                next.fenced = n.epoch;
+                next.fenced = generation;
                 let m = &mut next.instances[i];
-                m.generation = n.epoch;
+                m.generation = generation;
                 m.base = Some(next.head);
+            }
+            Action::Retake(i) => {
+                let n = &s.instances[i];
+                if !self.has("retake")
+                    || !running(i)
+                    || s.retakes >= 1
+                    || n.generation == 0
+                    || n.left == 0
+                    || s.lease.epoch != n.epoch
+                {
+                    return None;
+                }
+                next.retakes += 1;
+                if !self.has("split") {
+                    // The holder moves its own lease to the next generation:
+                    // a conditional write on the version it wrote.
+                    if s.lease.epoch >= EPOCHS {
+                        return None;
+                    }
+                    next.lease.epoch = s.lease.epoch + 1;
+                    next.lease.left = DURATION;
+                    next.lease.lost = 0;
+                    next.instances[i].epoch = next.lease.epoch;
+                    next.instances[i].left = DURATION;
+                }
+                // It takes the head over next; a commit it sent before stays in
+                // flight. It reads back the committed state first, so it
+                // discards what it buffered but never committed, as a demoted
+                // writer does (the current-code control keeps it).
+                let keeps_buffer = self.has("keeps-buffer");
+                let m = &mut next.instances[i];
+                m.generation = 0;
+                m.base = None;
+                if !keeps_buffer && !m.buffer.is_empty() {
+                    m.buffer.clear();
+                    m.discarded = true;
+                }
+            }
+            Action::Handoff(i) => {
+                let n = &s.instances[i];
+                let to = (i + 1) % self.instances;
+                // At a commit boundary: nothing prepared, nothing to acknowledge.
+                if !self.has("handoff")
+                    || !running(i)
+                    || !running(to)
+                    || s.handoffs >= 1
+                    || n.generation == 0
+                    || n.left == 0
+                    || s.lease.epoch != n.epoch
+                    || n.pending.is_some()
+                    || n.to_ack.is_some()
+                {
+                    return None;
+                }
+                next.handoffs += 1;
+                next.handoff_wait = Some(0);
+                if self.has("unnamed") {
+                    // Stops writing and renewing, naming no one: the lease is
+                    // let go (not lost) and lapses after its duration.
+                    next.lease.lost = 3;
+                    self.step_down(&mut next, i);
+                } else if self.has("release-first") {
+                    // Names the target while its own writes are still open.
+                    next.lease.handoff = Some(to);
+                    next.lease.lost = 3;
+                } else {
+                    // Stops its data writes, then names the target. The lease
+                    // is let go, not lost: if the target stops before taking
+                    // it, it lapses and anyone may take it.
+                    self.step_down(&mut next, i);
+                    next.lease.handoff = Some(to);
+                    next.lease.lost = 3;
+                }
+            }
+            Action::StopWriting(i) => {
+                let n = &s.instances[i];
+                if !self.has("release-first")
+                    || !running(i)
+                    || n.generation == 0
+                    || s.lease.handoff.is_none_or(|to| to == i)
+                {
+                    return None;
+                }
+                self.step_down(&mut next, i);
+            }
+            Action::DataWrite(i) => {
+                let n = &s.instances[i];
+                // The gate: a generation held and the instance's own lease
+                // timer still running.
+                if !self.has("handoff")
+                    || !running(i)
+                    || n.generation == 0
+                    || n.left == 0
+                    || s.data_writes >= 2
+                {
+                    return None;
+                }
+                next.data_writes += 1;
+                next.stale_data |= n.generation < s.head.generation;
+                next.handed_write |= s.handed_over && n.generation >= 2;
             }
             Action::Read(i) => {
                 let n = &s.instances[i];
@@ -626,9 +829,33 @@ impl Model for Protocol {
                     "instance {i} takes over (lease object only; the head generation is not raised)"
                 )
             }
+            Action::Takeover(i) if self.has("split") => {
+                format!("instance {i} takes over the head at its next generation")
+            }
             Action::Takeover(i) => {
                 format!("instance {i} takes over the head (raises its generation)")
             }
+            Action::Retake(i) if self.has("split") => {
+                format!("instance {i} takes its head over again (lease unchanged)")
+            }
+            Action::Retake(i) => {
+                format!(
+                    "instance {i} moves its lease to the next generation to take its head over again"
+                )
+            }
+            Action::Handoff(i) if self.has("unnamed") => {
+                format!("instance {i} stops writing and renewing, naming no successor")
+            }
+            Action::Handoff(i) if self.has("release-first") => format!(
+                "instance {i} names instance {} in the lease while still writing",
+                (i + 1) % self.instances
+            ),
+            Action::Handoff(i) => format!(
+                "instance {i} stops writing, then hands its lease to instance {}",
+                (i + 1) % self.instances
+            ),
+            Action::StopWriting(i) => format!("instance {i} stops writing"),
+            Action::DataWrite(i) => format!("instance {i} writes a data object"),
             Action::Read(i) => format!("instance {i} reads a source change and prepares a commit"),
             Action::Commit(i) => format!("instance {i}'s commit CAS arrives at the head"),
             Action::Ack(i) => format!("instance {i} acknowledges the source"),
@@ -665,6 +892,10 @@ impl Model for Protocol {
             format!(
                 "ticks with no ingester since the last holder failure: {}",
                 s.waiting
+            ),
+            format!(
+                "lease generation {}; head taken over under lease generation {}",
+                s.lease.epoch, s.head_epoch
             ),
             format!(
                 "uncommitted buffers {:?}; source consumer {:?} (ingester blocked {} ticks)",
@@ -733,6 +964,16 @@ impl Model for Protocol {
                     .to(head)
                     .tone(if ok { Tone::Live } else { Tone::Gone })
                 }
+                Action::Retake(i) => {
+                    Event::on(i, format!("retake (lease epoch {})", after.lease.epoch)).to(lease)
+                }
+                Action::Handoff(i) => Event::on(i, "hand over").to(lease),
+                Action::StopWriting(i) => Event::on(i, "stop writing"),
+                Action::DataWrite(i) => Event::on(i, "data write").tone(if after.stale_data {
+                    Tone::Bad
+                } else {
+                    Tone::Staged
+                }),
                 Action::Read(i) => Event::on(i, "read a change, prepare commit").tone(Tone::Staged),
                 Action::Commit(i) => {
                     let ok = after.head.pos > before.head.pos;
@@ -753,12 +994,12 @@ impl Model for Protocol {
                 Action::Pause(i) => Event::on(i, "PAUSE").tone(Tone::Bad),
                 Action::Resume(i) => Event::on(i, "resume"),
                 Action::Serve(i) if before.instances[i].generation != 0 => {
-                    Event::on(i, format!("serve local rows {:?}", Self::view(&before, i)))
+                    Event::on(i, format!("serve local rows {:?}", self.view(&before, i)))
                         .tone(Tone::Actor)
                 }
                 Action::Serve(i) => Event::on(
                     head,
-                    format!("instance {i} serves {:?}", Self::view(&before, i)),
+                    format!("instance {i} serves {:?}", self.view(&before, i)),
                 )
                 .to(i)
                 .tone(Tone::Actor),
@@ -883,7 +1124,7 @@ impl Model for Protocol {
                 |_, s: &State| !s.duplicate_read,
             ),
             Property::always(
-                "only a writer reads its uncommitted rows",
+                "an instance reading the head reads no row beyond it",
                 |_, s: &State| !s.uncommitted_read,
             ),
             Property::always(
@@ -893,6 +1134,11 @@ impl Model for Protocol {
             Property::sometimes("takeover after holder crash", |_, s: &State| {
                 s.crash_takeover
             }),
+            // The lease grants the generation the head checks.
+            Property::always(
+                "a head takeover carries its lease's generation",
+                |_, s: &State| s.head_epoch == 0 || s.head.generation == s.head_epoch,
+            ),
             Property::sometimes(
                 "standby serves reads while another ingests",
                 |_, s: &State| s.standby_read,
@@ -901,14 +1147,61 @@ impl Model for Protocol {
                 "all source changes acknowledged across a takeover",
                 |_, s: &State| s.acknowledged == CHANGES && s.fenced >= 2,
             ),
-            Property::sometimes("writer reads its uncommitted change", |_, s: &State| {
-                s.writer_read
-            }),
             Property::sometimes(
                 "demoted writer discards its buffer and serves committed rows",
                 |_, s: &State| s.demoted_read,
             ),
         ];
+        p.push(Property::always(
+            "every instance reads only committed rows",
+            |_, s: &State| !s.served_uncommitted,
+        ));
+        p.push(Property::sometimes(
+            "writer serves committed rows from its table",
+            |_, s: &State| s.writer_served,
+        ));
+        // The control that serves a writer's buffer must reach the read it
+        // breaks.
+        if self.has("serves-buffer") {
+            p.push(Property::sometimes(
+                "writer reads its uncommitted change",
+                |_, s: &State| s.writer_read,
+            ));
+        }
+        if self.has("handoff") {
+            p.extend([
+                Property::always(
+                    "no data write below the head's generation",
+                    |_, s: &State| !s.stale_data,
+                ),
+                Property::always(
+                    "a handed-over lease is taken without a lapse",
+                    |_, s: &State| s.handoff_wait.is_none_or(|wait| wait == 0),
+                ),
+                Property::sometimes(
+                    "the instance handed the lease writes data under it",
+                    |_, s: &State| s.handed_write,
+                ),
+                Property::sometimes(
+                    "a handoff completes and the new holder commits",
+                    |_, s: &State| {
+                        (s.handed_over || s.handoffs > 0 && s.fenced >= 2)
+                            && s.committers.iter().any(|&(g, _)| g >= 2)
+                    },
+                ),
+            ]);
+        }
+        if self.has("retake") {
+            p.push(Property::sometimes(
+                "a holder takes its head over again and commits",
+                |_, s: &State| {
+                    s.retakes > 0
+                        && s.committers
+                            .iter()
+                            .any(|&(g, _)| g == s.head.generation && g >= 2)
+                },
+            ));
+        }
         if self.has("partition") {
             p.extend([
                 Property::always(
@@ -963,6 +1256,200 @@ impl Model for Protocol {
         }
         p
     }
+}
+
+/// What one action of a standby trace did, as a replay checks it against the
+/// implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    Tick,
+    /// The instance acquired the lease at this generation.
+    Acquire {
+        instance: usize,
+        epoch: usize,
+    },
+    /// The instance renewed its lease, or (`renewed: false`) found another
+    /// instance holds it and stepped down.
+    Renew {
+        instance: usize,
+        renewed: bool,
+    },
+    /// The instance took the head over at `generation`, or was refused.
+    Takeover {
+        instance: usize,
+        accepted: bool,
+        generation: usize,
+    },
+    /// The instance takes its head over again: under lease generation
+    /// `epoch` (`None` in the `split` control, which leaves the lease as is).
+    Retake {
+        instance: usize,
+        epoch: Option<usize>,
+    },
+    /// The holder handed its lease over: to `to`, or (`None`, the `unnamed`
+    /// control) to no one.
+    Handoff {
+        instance: usize,
+        to: Option<usize>,
+    },
+    /// The holder stopped writing (the `release-first` control).
+    StopWriting {
+        instance: usize,
+    },
+    /// The instance wrote a data object outside a commit.
+    DataWrite {
+        instance: usize,
+    },
+    /// The instance prepared a commit of source change `change`.
+    Read {
+        instance: usize,
+        change: usize,
+    },
+    /// The instance's prepared commit reached the head.
+    Commit {
+        instance: usize,
+        outcome: CommitOutcome,
+    },
+    Ack {
+        instance: usize,
+    },
+    Crash {
+        instance: usize,
+    },
+    Restart {
+        instance: usize,
+    },
+    Pause {
+        instance: usize,
+    },
+    Resume {
+        instance: usize,
+    },
+    Serve {
+        instance: usize,
+    },
+}
+
+/// How a prepared commit fared at the head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Accepted,
+    /// Refused because the head moved under the same generation; the writer
+    /// reads the head again.
+    Rebase,
+    /// Refused by a newer generation; the writer steps down.
+    Fenced,
+    /// Refused after the instance had already moved on from the generation
+    /// that prepared it.
+    Stale,
+}
+
+/// One step of a standby trace: what the action did and the state after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub kind: StepKind,
+    pub lease_epoch: usize,
+    pub head_generation: usize,
+    pub rows: Vec<usize>,
+}
+
+fn parse(text: &str) -> Option<Action> {
+    let (name, arg) = match text.split_once('(') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(')')?.trim().parse().ok()?)),
+        None => (text, None),
+    };
+    Some(match (name, arg) {
+        ("Tick", None) => Action::Tick,
+        ("Acquire", Some(i)) => Action::Acquire(i),
+        ("Renew", Some(i)) => Action::Renew(i),
+        ("Takeover", Some(i)) => Action::Takeover(i),
+        ("Retake", Some(i)) => Action::Retake(i),
+        ("Handoff", Some(i)) => Action::Handoff(i),
+        ("StopWriting", Some(i)) => Action::StopWriting(i),
+        ("DataWrite", Some(i)) => Action::DataWrite(i),
+        ("Read", Some(i)) => Action::Read(i),
+        ("Commit", Some(i)) => Action::Commit(i),
+        ("Ack", Some(i)) => Action::Ack(i),
+        ("Crash", Some(i)) => Action::Crash(i),
+        ("Restart", Some(i)) => Action::Restart(i),
+        ("Pause", Some(i)) => Action::Pause(i),
+        ("Resume", Some(i)) => Action::Resume(i),
+        ("Serve", Some(i)) => Action::Serve(i),
+        _ => return None,
+    })
+}
+
+/// Step the model through `actions` (as a trace prints them) and say what
+/// each did. `None` when an action does not parse or is not enabled, or is
+/// a partition step.
+#[must_use]
+pub fn steps(mode: &str, actions: &[String]) -> Option<Vec<Step>> {
+    let protocol = Protocol::new(mode);
+    let mut state = protocol.init_states().pop()?;
+    let mut out = Vec::with_capacity(actions.len());
+    for text in actions {
+        let action = parse(text)?;
+        let next = protocol.next_state(&state, action.clone())?;
+        let kind = match action {
+            Action::Tick => StepKind::Tick,
+            Action::Acquire(i) => StepKind::Acquire {
+                instance: i,
+                epoch: next.lease.epoch,
+            },
+            Action::Renew(i) => StepKind::Renew {
+                instance: i,
+                renewed: next.instances[i].epoch != 0,
+            },
+            Action::Takeover(i) => StepKind::Takeover {
+                instance: i,
+                accepted: next.instances[i].generation != 0,
+                generation: next.instances[i].generation,
+            },
+            Action::Retake(i) => StepKind::Retake {
+                instance: i,
+                epoch: (!protocol.has("split")).then_some(next.lease.epoch),
+            },
+            Action::Handoff(i) => StepKind::Handoff {
+                instance: i,
+                to: next.lease.handoff,
+            },
+            Action::StopWriting(i) => StepKind::StopWriting { instance: i },
+            Action::DataWrite(i) => StepKind::DataWrite { instance: i },
+            Action::Read(i) => StepKind::Read {
+                instance: i,
+                change: next.instances[i].pending?.change,
+            },
+            Action::Commit(i) => StepKind::Commit {
+                instance: i,
+                outcome: if next.head.pos > state.head.pos {
+                    CommitOutcome::Accepted
+                } else if next.instances[i].generation == 0 && state.instances[i].generation != 0 {
+                    CommitOutcome::Fenced
+                } else if next.instances[i].base != state.instances[i].base {
+                    CommitOutcome::Rebase
+                } else {
+                    CommitOutcome::Stale
+                },
+            },
+            Action::Ack(i) => StepKind::Ack { instance: i },
+            Action::Crash(i) => StepKind::Crash { instance: i },
+            Action::Restart(i) => StepKind::Restart { instance: i },
+            Action::Pause(i) => StepKind::Pause { instance: i },
+            Action::Resume(i) => StepKind::Resume { instance: i },
+            Action::Serve(i) => StepKind::Serve { instance: i },
+            // The partition steps have no counterpart a replay drives (`parse`
+            // reads none of them), so a trace naming one is not replayed.
+            Action::Partition(_) | Action::Heal(_) | Action::SelfFence(_) => return None,
+        };
+        out.push(Step {
+            kind,
+            lease_epoch: next.lease.epoch,
+            head_generation: next.head.generation,
+            rows: next.rows.clone(),
+        });
+        state = next;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

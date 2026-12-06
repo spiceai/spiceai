@@ -302,6 +302,7 @@ pub async fn run(cli: Args) -> Result<bool> {
     if cli.check {
         return check(&paths, &scripts);
     }
+    check_shared_state_targets(&scripts, &targets)?;
     if cli.cluster {
         // Before any source starts: a script that cannot run distributed
         // should not fail on a source it would never use.
@@ -890,6 +891,35 @@ fn scripts_in(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
         .collect();
     entries.sort();
     Ok(entries)
+}
+
+/// Refuses several `--spiced` targets for a script whose instances share
+/// state (see [`script::Script::shares_state_across_instances`]): every
+/// target's instances would join one replica set, over one source namespace,
+/// replication slot and state bucket, so the targets would not be compared at
+/// all. Such a script compares builds by running once per build.
+fn check_shared_state_targets(
+    scripts: &[script::Script],
+    targets: &[runner::Target],
+) -> Result<()> {
+    if targets.len() < 2 {
+        return Ok(());
+    }
+    let sharing: Vec<&str> = scripts
+        .iter()
+        .filter(|script| script.shares_state_across_instances())
+        .map(|script| script.name.as_str())
+        .collect();
+    anyhow::ensure!(
+        sharing.is_empty(),
+        "With {} `--spiced` targets, every target's instances would join one replica set, so \
+         a script whose instances share state (a `shared: true` source, a `.shared_bucket`, or \
+         `${{instances.<name>.id}}`) runs one target at a time. Run these scripts once per \
+         target: {}",
+        targets.len(),
+        sharing.join(", ")
+    );
+    Ok(())
 }
 
 fn targets(specs: &[String]) -> Result<Vec<runner::Target>> {
