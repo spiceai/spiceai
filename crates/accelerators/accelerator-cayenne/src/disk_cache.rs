@@ -148,8 +148,11 @@ enum DiskCacheBasis {
     Configured,
     MostOfVolume,
     HalfOfVolume,
-    /// In a container.
+    /// In a container, by a container runtime's mark or an image root.
     EighthOfMemory,
+    /// Under a cgroup memory limit with no other sign of a container, which
+    /// may be a host's `systemd` limit.
+    EighthOfMemoryUnderMemoryLimit,
     /// The volume's size could not be read, so the memory share applies.
     EighthOfMemoryVolumeUnknown,
 }
@@ -161,9 +164,9 @@ impl DiskCacheBasis {
             Self::Configured => format!("set by `runtime.params.{CAYENNE_DISK_CACHE_MB_PARAM}`"),
             Self::MostOfVolume => "most of its volume".to_string(),
             Self::HalfOfVolume => "half of its volume".to_string(),
-            Self::EighthOfMemory | Self::EighthOfMemoryVolumeUnknown => {
-                "an eighth of memory".to_string()
-            }
+            Self::EighthOfMemory
+            | Self::EighthOfMemoryUnderMemoryLimit
+            | Self::EighthOfMemoryVolumeUnknown => "an eighth of memory".to_string(),
         }
     }
 
@@ -181,6 +184,9 @@ impl DiskCacheBasis {
             Self::EighthOfMemory => format!(
                 "an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.{mb}` to change it."
             ),
+            Self::EighthOfMemoryUnderMemoryLimit => format!(
+                "an eighth of memory, because Spice runs under a memory limit, as in a container, where the volume it sees can be larger than its storage limit. Set `runtime.params.{mb}` to change it."
+            ),
             Self::EighthOfMemoryVolumeUnknown => format!(
                 "an eighth of memory, because the size of its volume could not be read. Set `runtime.params.{mb}` to change it."
             ),
@@ -194,7 +200,7 @@ impl DiskCacheBasis {
 fn disk_cache_budget_bytes(
     budget: DiskCacheBudget,
     volume_total: Option<u64>,
-    in_container: bool,
+    container: ContainerSignal,
     total_memory: u64,
 ) -> (u64, DiskCacheBasis) {
     const MIB: u64 = 1 << 20;
@@ -206,9 +212,17 @@ fn disk_cache_budget_bytes(
     };
     let (bytes, basis) = match (budget, volume_total) {
         (DiskCacheBudget::Configured(bytes), _) => (bytes, DiskCacheBasis::Configured),
+        (DiskCacheBudget::EighthOfMemory(bytes), _)
+            if container == ContainerSignal::MemoryLimit =>
+        {
+            (bytes, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit)
+        }
         (DiskCacheBudget::EighthOfMemory(bytes), _) => (bytes, DiskCacheBasis::EighthOfMemory),
         (DiskCacheBudget::MostOfVolume, Some(total)) => (
-            total.saturating_sub(object_store_cache::volume_floor_bytes(total, in_container)),
+            total.saturating_sub(object_store_cache::volume_floor_bytes(
+                total,
+                container.in_container(),
+            )),
             DiskCacheBasis::MostOfVolume,
         ),
         (DiskCacheBudget::HalfOfVolume, Some(total)) => (total / 2, DiskCacheBasis::HalfOfVolume),
@@ -665,7 +679,7 @@ fn disk_cache_open_budget(
     Ok(disk_cache_budget_bytes(
         budget,
         checked.total,
-        container.in_container(),
+        container,
         total_memory,
     ))
 }
@@ -1073,26 +1087,26 @@ mod test {
     fn budget_bytes_come_from_the_volume() {
         const TIB: u64 = 1 << 40;
         assert_eq!(
-            disk_cache_budget_bytes(DiskCacheBudget::HalfOfVolume, Some(TIB), false, MEMORY),
+            disk_cache_budget_bytes(DiskCacheBudget::HalfOfVolume, Some(TIB), HOST, MEMORY),
             (TIB / 2, DiskCacheBasis::HalfOfVolume)
         );
         assert_eq!(
-            disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(TIB), false, MEMORY),
+            disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(TIB), HOST, MEMORY),
             (TIB - 64 * GIB, DiskCacheBasis::MostOfVolume)
         );
         assert_eq!(
-            disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(TIB), true, MEMORY),
+            disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(TIB), RUNTIME, MEMORY),
             (TIB - TIB * 150 / 1000, DiskCacheBasis::MostOfVolume)
         );
         // A volume smaller than its 4 GiB floor: the least budget, which
         // opens a cache that reports no room.
         assert_eq!(
-            disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(3 * GIB), false, MEMORY),
+            disk_cache_budget_bytes(DiskCacheBudget::MostOfVolume, Some(3 * GIB), HOST, MEMORY),
             (MIB, DiskCacheBasis::MostOfVolume)
         );
         for budget in [DiskCacheBudget::HalfOfVolume, DiskCacheBudget::MostOfVolume] {
             assert_eq!(
-                disk_cache_budget_bytes(budget, None, false, MEMORY),
+                disk_cache_budget_bytes(budget, None, HOST, MEMORY),
                 (8 * GIB, DiskCacheBasis::EighthOfMemoryVolumeUnknown),
                 "{budget:?}"
             );
@@ -1101,14 +1115,28 @@ mod test {
             disk_cache_budget_bytes(
                 DiskCacheBudget::Configured(2 * GIB),
                 Some(TIB),
-                false,
+                HOST,
                 MEMORY
             ),
             (2 * GIB, DiskCacheBasis::Configured)
         );
         assert_eq!(
-            disk_cache_budget_bytes(DiskCacheBudget::EighthOfMemory(8 * GIB), None, true, MEMORY),
+            disk_cache_budget_bytes(
+                DiskCacheBudget::EighthOfMemory(8 * GIB),
+                None,
+                RUNTIME,
+                MEMORY
+            ),
             (8 * GIB, DiskCacheBasis::EighthOfMemory)
+        );
+        assert_eq!(
+            disk_cache_budget_bytes(
+                DiskCacheBudget::EighthOfMemory(8 * GIB),
+                None,
+                MEMORY_LIMIT,
+                MEMORY
+            ),
+            (8 * GIB, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit)
         );
     }
 
@@ -1312,6 +1340,16 @@ mod test {
                 DiskCacheMount::EmptyDir
             ),
             Ok((8 * GIB, DiskCacheBasis::EighthOfMemory))
+        );
+        // A memory limit alone may be a host's, so the line does not say
+        // Spice is in a container.
+        assert_eq!(
+            open(
+                DiskCacheBudget::EighthOfMemory(8 * GIB),
+                MEMORY_LIMIT,
+                DiskCacheMount::Mounted
+            ),
+            Ok((8 * GIB, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit))
         );
         assert_eq!(
             open(
@@ -1720,6 +1758,18 @@ mod test {
                     Some(64 * GIB),
                 ),
                 "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 8.0 GiB, an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.cayenne_disk_cache_mb` to change it.",
+            ),
+            (
+                disk_cache_opened_message(
+                    location,
+                    dir,
+                    8 * GIB,
+                    DiskCacheBasis::EighthOfMemoryUnderMemoryLimit,
+                    8 * GIB,
+                    roomy,
+                    Some(64 * GIB),
+                ),
+                "The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 8.0 GiB, an eighth of memory, because Spice runs under a memory limit, as in a container, where the volume it sees can be larger than its storage limit. Set `runtime.params.cayenne_disk_cache_mb` to change it.",
             ),
             (
                 disk_cache_opened_message(
