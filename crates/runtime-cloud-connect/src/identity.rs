@@ -4105,6 +4105,41 @@ mod tests {
         assert_eq!(with_keys("not a key", "not a key"), Suite::X25519);
     }
 
+    /// Reading an identity's encryption suite loads no key, whether it reads
+    /// the private key or falls back to the public one: a renewal only needs
+    /// the kind, and loading the key would leave on the stack what
+    /// `cloud-connect-crypto`'s README says loading leaves there. Loading the
+    /// key, the control, is counted.
+    #[test]
+    fn reading_the_encryption_suite_loads_no_key() {
+        use cloud_connect_crypto::{EncryptionKeypair, Suite};
+
+        let loaded = EncryptionKeypair::private_keys_constructed_on_this_thread;
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let mut identity = sample_identity();
+            identity.enc_private_key_pem = keypair.to_pkcs8_pem().to_string();
+            identity.enc_public_key_pem = keypair.public_key_spki_pem();
+            let mut public_only = sample_identity();
+            public_only.enc_private_key_pem = "not a key".to_string();
+            public_only.enc_public_key_pem = keypair.public_key_spki_pem();
+
+            let before = loaded();
+            assert_eq!(identity.encryption_suite(), suite);
+            assert_eq!(public_only.encryption_suite(), suite);
+            assert_eq!(
+                loaded(),
+                before,
+                "{suite:?}: reading the suite loaded a key"
+            );
+
+            let reloaded = EncryptionKeypair::from_pkcs8_pem(&identity.enc_private_key_pem)
+                .expect("the key loads");
+            assert_eq!(reloaded.suite(), suite);
+            assert_eq!(loaded(), before + 1, "{suite:?}: a load is counted");
+        }
+    }
+
     /// An identity whose encryption key is X-Wing passes the reconnectability
     /// check, rotates into another X-Wing key, and keeps the outgoing key so a
     /// payload sealed before the rotation still opens.

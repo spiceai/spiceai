@@ -8,6 +8,13 @@ repository.workspace = true
 description = "Spice Cloud Connect sealed-secret wire crypto: HPKE suites, key-id derivation, AAD construction, and the conformance vectors that hold every implementation to them"
 autotests = false
 
+[features]
+# Compiles in a per-thread count of the private keys made from secret bytes
+# (`EncryptionKeypair::private_keys_constructed_on_this_thread`), for a test
+# that checks that something promising not to load a key loads none. Turned on
+# only from dev-dependencies, which no shipped build includes.
+test-util = []
+
 [dependencies]
 base64 = { workspace = true }
 # Constant-time base64 decoding into a buffer the caller provides, so a private

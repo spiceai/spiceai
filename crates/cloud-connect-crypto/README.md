@@ -206,9 +206,16 @@ for an identity's encryption key, frees that copy unwiped unless it wipes it
 itself.
 
 Copies on the stack are best-effort. `hpke` and `x-wing` return keys by value,
-`x-wing` expands the seed into stack arrays it does not wipe, on every X-Wing
-open, and `base64ct` decodes the last partial group of base64 through a small
-stack buffer. Those need fixing upstream.
+and `x-wing` expands the seed into stack arrays it does not wipe, on every
+X-Wing open. `base64ct` checks the last group of base64 it decodes by encoding
+that group's 3 bytes again into a 4-byte stack buffer it does not wipe: for
+both key layouts, those are the key's last 3 bytes, as the 4 characters the
+document ends with. It also decodes a last partial group through stack buffers,
+but neither layout has one, since both DERs (48 and 54 bytes) are whole groups.
+Those need fixing upstream. A suite read loads no key, so it adds nothing of
+`hpke`'s or `x-wing`'s to that; `reading_the_suite_loads_no_key` checks that it
+loads none, and `runtime-cloud-connect` checks the same of the renewal's suite
+read.
 
 ## For an implementation that is not Rust
 

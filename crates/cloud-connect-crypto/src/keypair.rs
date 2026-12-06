@@ -49,6 +49,20 @@ use crate::suite::{Aead, Kdf, Kem, MAX_SEALED_SECRETS_SIZE, Suite, XWingKem};
 /// entropy the KEM can carry.
 const KEYGEN_IKM_LEN: usize = 32;
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    /// How many private keys this thread has made from secret bytes.
+    static PRIVATE_KEYS_CONSTRUCTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a private key made from secret bytes on this thread. Does nothing
+/// unless this crate's own tests or the `test-util` feature compile the count
+/// in.
+fn count_private_key_construction() {
+    #[cfg(any(test, feature = "test-util"))]
+    PRIVATE_KEYS_CONSTRUCTED.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// A private key of one suite. Both zeroize on drop. The X-Wing key is boxed:
 /// it carries its expanded encapsulation key, kilobytes beside X25519's 32
 /// bytes, and its own `Drop` wipes the seed before the box is freed.
@@ -111,6 +125,7 @@ impl EncryptionKeypair {
     /// unpredictable as whatever produced it.
     #[must_use]
     pub fn derive(ikm: &[u8]) -> Self {
+        count_private_key_construction();
         let (private_key, public_key) = Kem::derive_keypair(ikm);
         Self::from_parts(
             PrivateKey::X25519(private_key),
@@ -134,6 +149,7 @@ impl EncryptionKeypair {
     /// Returns [`crate::Error::InvalidPrivateKey`] when the bytes are not a
     /// valid private key of `suite`. The message never echoes the input.
     pub fn from_private_key_bytes_for(suite: Suite, bytes: &[u8]) -> Result<Self> {
+        count_private_key_construction();
         Ok(match suite {
             Suite::X25519 => {
                 let private_key = <Kem as KemTrait>::PrivateKey::from_bytes(bytes)
@@ -199,9 +215,11 @@ impl EncryptionKeypair {
     /// Reads the document as [`Self::from_pkcs8_pem`] does and checks the same
     /// exact layout, then stops at the algorithm identifier. No key is
     /// constructed or expanded, so nothing derived from it reaches the stack,
-    /// and the decoded document stays in a zeroizing buffer. For a caller that
-    /// only needs to know which kind of key it holds, such as a renewal
-    /// choosing the suite of the key that replaces it.
+    /// and the decoded document stays in a zeroizing buffer. What decoding
+    /// itself leaves on the stack is the same as for an import: the crate
+    /// README lists it. For a caller that only needs to know which kind of key
+    /// it holds, such as a renewal choosing the suite of the key that replaces
+    /// it. `reading_the_suite_loads_no_key` checks that it loads none.
     ///
     /// # Errors
     /// As [`Self::from_pkcs8_pem`], for exactly the same inputs:
@@ -210,6 +228,17 @@ impl EncryptionKeypair {
         let der = decode_pkcs8_pem(pem)?;
         let (suite, _) = split_pkcs8(&der).context(InvalidPrivateKeySnafu)?;
         Ok(suite)
+    }
+
+    /// How many private keys this thread has made from secret bytes:
+    /// generated, derived or loaded. Compiled in only by the `test-util`
+    /// feature, for a test that checks that something promising not to load a
+    /// key loads none.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn private_keys_constructed_on_this_thread() -> usize {
+        PRIVATE_KEYS_CONSTRUCTED.with(std::cell::Cell::get)
     }
 
     /// Serialize the private key as PKCS#8 PEM, for persistence.
@@ -963,6 +992,34 @@ mod tests {
             ),
             Err(Error::Open)
         ));
+    }
+
+    /// `suite_of_pkcs8_pem` loads no key, in either suite; `from_pkcs8_pem`,
+    /// the control, loads exactly one. A suite read that loaded the key would
+    /// leave on the stack what loading does there, which the heap scan in
+    /// `tests/heap_residue.rs` cannot see.
+    #[test]
+    fn reading_the_suite_loads_no_key() {
+        let loaded = EncryptionKeypair::private_keys_constructed_on_this_thread;
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let pem = keypair.to_pkcs8_pem();
+
+            let before = loaded();
+            assert_eq!(
+                EncryptionKeypair::suite_of_pkcs8_pem(&pem).ok(),
+                Some(suite)
+            );
+            assert_eq!(
+                loaded(),
+                before,
+                "{suite:?}: reading the suite loaded a key"
+            );
+
+            let imported = EncryptionKeypair::from_pkcs8_pem(&pem).expect("the key loads");
+            assert_eq!(imported.key_id(), keypair.key_id());
+            assert_eq!(loaded(), before + 1, "{suite:?}: an import loads one key");
+        }
     }
 
     #[test]
