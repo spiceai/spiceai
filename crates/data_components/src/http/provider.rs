@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 mod completeness;
-pub use completeness::HttpFetchCompletion;
+pub use completeness::{HttpFetchCompletion, RequestPages};
 
 use super::json_nest::{HttpJsonNesting, decompose_json_row};
 use crate::rate_limit::RateLimiter;
@@ -29,10 +29,13 @@ use arrow_array::UInt16Array;
 use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
-    common::{Constraints, TableReference, project_schema},
+    common::{Constraints, TableReference, project_schema, runtime::IoWaitExt},
     datasource::{TableProvider, TableType},
     error::{DataFusionError, Result as DataFusionResult},
-    execution::{SendableRecordBatchStream, TaskContext},
+    execution::{
+        SendableRecordBatchStream, TaskContext,
+        memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation},
+    },
     logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown, expr::InList},
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -50,13 +53,14 @@ use reqwest::{
     header::{CACHE_CONTROL, HeaderMap, HeaderName, HeaderValue},
 };
 use runtime_rate_control::{Permit, RateController, RequestOutcome};
+use runtime_request_context::{TRACEPARENT_HEADER, resolve_request_context};
 use snafu::prelude::*;
-use std::collections::{HashSet, VecDeque, hash_map::DefaultHasher};
+use std::collections::{HashSet, VecDeque};
 use std::{
     borrow::ToOwned,
     fmt,
-    hash::{Hash, Hasher},
-    sync::Arc,
+    hash::{BuildHasher, Hash, RandomState},
+    sync::{Arc, LazyLock},
     time::Instant,
     time::{Duration, SystemTime},
 };
@@ -69,10 +73,23 @@ use util::{
 #[derive(Debug, Snafu)]
 pub enum Error {
     /// Build with [`Error::http_request`].
-    #[snafu(display("HTTP request to {endpoint} failed: {source}"))]
+    #[snafu(display("HTTP request to {endpoint} failed: {source}{refusal}"))]
     HttpRequest {
         endpoint: String,
         source: reqwest::Error,
+        /// `": {reason}"` when a destination guard refused the request, which `source`'s
+        /// `Display` does not show; empty otherwise.
+        refusal: String,
+    },
+
+    #[snafu(display(
+        "Failed to fetch {endpoint} for {dataset}: {source}. Point the dataset at the URL the \
+         server redirects to. See: https://spiceai.org/docs/components/data-connectors/https"
+    ))]
+    RedirectRefused {
+        endpoint: String,
+        dataset: String,
+        source: http_egress::RedirectRefused,
     },
 
     #[snafu(display("HTTP client error ({status}): {message}"))]
@@ -92,6 +109,12 @@ pub enum Error {
 
     #[snafu(display("Filter rejected: {message}"))]
     FilterRejected { message: String },
+
+    /// A query whose request filters, or a subquery's values, combine into more
+    /// requests than `max_request_partitions` allows. Typed, so callers classify it
+    /// as a refused request by type (see `crate::refusal`), not by its message.
+    #[snafu(display("{message}"))]
+    TooManyRequests { message: String },
 
     #[snafu(display("HTTP provider configuration error: {message}"))]
     Configuration { message: String },
@@ -113,9 +136,59 @@ pub enum Error {
         endpoint: String,
         dataset: String,
     },
+
+    #[snafu(display(
+        "Failed to read the response from {endpoint} for {dataset}: {source} \
+        See: https://spiceai.org/docs/components/data-connectors/https"
+    ))]
+    CompressionRatio {
+        endpoint: String,
+        dataset: String,
+        source: http_body_limit::Error,
+    },
+
+    #[snafu(display("Failed to read the response from {endpoint} for {dataset}: {source}"))]
+    ResponseDecode {
+        endpoint: String,
+        dataset: String,
+        source: http_body_limit::Error,
+    },
+
+    #[snafu(display(
+        "Failed to read the response from {endpoint} for {dataset}: {source}. Raise \
+        `runtime.query.memory_limit`, or request less data per call with filters or \
+        pagination. See: https://spiceai.org/docs/reference/memory"
+    ))]
+    ResponseMemory {
+        endpoint: String,
+        dataset: String,
+        source: http_body_limit::Error,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// `n` with a comma between each group of three digits, as error messages print counts.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// How a message refers to the dataset: by name when there is one, and by a phrase that
+/// still reads as a sentence when there is not.
+fn dataset_subject(dataset_name: Option<&str>) -> String {
+    dataset_name.map_or_else(
+        || "this dataset".to_string(),
+        |name| format!("dataset '{name}'"),
+    )
+}
 
 /// The part of a *configured* endpoint that is safe to put in an error or a log line:
 /// scheme, host and port, and nothing else.
@@ -139,6 +212,43 @@ fn endpoint_label(url: &Url) -> String {
     // carry nothing else — no path, query, fragment or userinfo — so the redaction is a
     // property of the type rather than of remembering to clear each field.
     url.origin().ascii_serialization()
+}
+
+/// The key every request digest in this module is computed with. It is drawn at random
+/// once per process: equal values get equal digests within one process's log, which is
+/// what a reader following a request through it needs, while a digest cannot be checked
+/// against a guessed value — `/users/42`, a short token — anywhere else.
+static REQUEST_DIGEST_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// A digest of a request, or of a part of one, that a log line or an error can carry in
+/// place of the request itself. See [`request_value_label`] for why the value cannot go
+/// there.
+fn request_digest(value: &impl Hash) -> u64 {
+    REQUEST_DIGEST_KEY.hash_one(value)
+}
+
+/// How a log line refers to a value a query contributes to a request: the
+/// `request_path`, `request_query`, `request_body` or `request_headers` it filtered on.
+///
+/// **The value itself is never written.** The query chose it, so it can be a token, a
+/// signed parameter, an identifier or a whole payload, and the reader of a diagnostic
+/// log is not the caller who chose it — the boundary [`endpoint_label`] draws for the
+/// configured endpoint. Nor is escaping enough: a body may hold line breaks or terminal
+/// control sequences that, written as they are, start a line a plain-text log reader
+/// takes for one the runtime wrote. What a reader needs to follow a request through the
+/// log is its size and which values repeat, so the label carries the length and a
+/// [`request_digest`] and nothing a query can shape.
+fn request_value_label(value: &str) -> String {
+    format!(
+        "<redacted {} bytes, digest {:016x}>",
+        value.len(),
+        request_digest(&value)
+    )
+}
+
+/// [`request_value_label`] for a request part a partition may leave unset.
+fn optional_request_value_label(value: Option<&str>) -> String {
+    value.map_or_else(|| "<none>".to_string(), request_value_label)
 }
 
 /// The half of an [`Error::ErrorResponse`] message that tells the operator what to do.
@@ -251,9 +361,17 @@ impl Error {
     /// A transport failure on a request to `endpoint`. `reqwest::Error`'s `Display` appends
     /// the full request URL, so it is stripped and only [`endpoint_label`] is named.
     fn http_request(endpoint: &Url, source: reqwest::Error) -> Self {
+        let refusal = std::iter::successors(
+            Some(&source as &(dyn std::error::Error + 'static)),
+            |error| error.source(),
+        )
+        .find_map(|error| error.downcast_ref::<object_store_spawn::DestinationRefused>())
+        .map(|refused| format!(": {refused}"))
+        .unwrap_or_default();
         Error::HttpRequest {
             endpoint: endpoint_label(endpoint),
             source: source.without_url(),
+            refusal,
         }
     }
 }
@@ -314,11 +432,26 @@ impl From<Error> for DataFusionError {
             Error::InvalidUrl { source } => DataFusionError::External(Box::new(source)),
             Error::Arrow { source } => DataFusionError::ArrowError(Box::new(source), None),
             Error::DataFusion { source } => source,
-            err @ (Error::HttpRequest { .. } | Error::JsonNesting { .. }) => {
-                DataFusionError::External(Box::new(err))
-            }
+            // Kept typed. `TooManyRequests` and `CompressionRatio` are refusals callers
+            // classify by type (see `crate::refusal`): `/v1/sql` answers them as JSON, and a
+            // refresh does not ask again for a query or a response that would be refused
+            // again.
+            err @ (Error::HttpRequest { .. }
+            | Error::JsonNesting { .. }
+            | Error::TooManyRequests { .. }
+            | Error::CompressionRatio { .. }) => DataFusionError::External(Box::new(err)),
             Error::FilterRejected { message } | Error::Configuration { message } => {
                 DataFusionError::Plan(message)
+            }
+            // `Plan`, so a refresh does not re-ask: the origin will redirect the same way.
+            err @ Error::RedirectRefused { .. } => DataFusionError::Plan(err.to_string()),
+            // The pool's own error kind, so the query fails as any other that ran out of
+            // query memory does.
+            err @ Error::ResponseMemory { .. } => {
+                DataFusionError::ResourcesExhausted(err.to_string())
+            }
+            err @ Error::ResponseDecode { .. } => {
+                DataFusionError::External(Box::new(std::io::Error::other(err.to_string())))
             }
             Error::Pagination { message } => {
                 DataFusionError::External(Box::new(std::io::Error::other(message)))
@@ -331,6 +464,9 @@ pub const DEFAULT_MAX_QUERY_LENGTH: usize = 1024;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024; // 16 KiB
 pub const DEFAULT_MAX_HEADERS_LENGTH: usize = 16 * 1024; // 16 KiB
 pub const DEFAULT_PAGINATION_MAX_PAGES: usize = 100;
+/// The most distinct requests one scan of an HTTP dataset may send by default, one for
+/// each combination of its request filter values (`max_request_partitions`).
+pub const DEFAULT_MAX_REQUEST_PARTITIONS: usize = 1000;
 const MAX_REQUEST_PATH_LENGTH: usize = 1024;
 const PAGINATION_REPEAT_DETECTION_WINDOW: usize = 1024;
 pub type PartitionSpec = (
@@ -465,9 +601,10 @@ impl CachedResponse {
     /// The reported window is the entry's own retention rather than anything
     /// re-derived: it is already the effective value the entry was admitted
     /// under.
-    fn into_fetch_result(self) -> HttpFetchResult {
+    fn into_fetch_result(self, reservation: MemoryReservation) -> HttpFetchResult {
         HttpFetchResult {
             content: (*self.content).clone(),
+            _reservation: reservation,
             directives: CacheDirectives {
                 present: true,
                 max_age: Some(self.max_age),
@@ -741,8 +878,31 @@ impl RequestFilterOptions {
     }
 }
 
+/// The W3C `traceparent` of the query that a fetch serves. It is sent to the
+/// origin, so that a trace links the query to the origin call. It is not part of
+/// the response cache key: a response does not depend on the trace that asked for it.
+#[derive(Clone, Debug)]
+struct ForwardedTraceParent(HeaderValue);
+
+impl ForwardedTraceParent {
+    /// The trace context of the request that `context` executes, if it has one.
+    /// On a cluster executor, the context arrives as a serialized config extension.
+    fn from_task_context(context: &TaskContext) -> Option<Self> {
+        let request_context = resolve_request_context(context, false)?;
+        let trace_parent = request_context.trace_parent().as_ref()?;
+        // Hex digits and dashes only, so the conversion does not fail.
+        HeaderValue::try_from(trace_parent.to_string())
+            .ok()
+            .map(Self)
+    }
+}
+
 struct HttpFetchResult {
     content: String,
+    /// The share of the query memory pool `content` is charged to. Never read: it is
+    /// held so the charge lasts exactly as long as the result, and returned when the
+    /// result is dropped.
+    _reservation: MemoryReservation,
     /// What the origin's `Cache-Control` said. The retention decision is made by
     /// the caller, which is where a configured fallback is in scope.
     directives: CacheDirectives,
@@ -782,9 +942,7 @@ impl CacheKey {
     }
 
     fn redacted_label(&self) -> String {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        format!("http-cache-key:{:016x}", hasher.finish())
+        format!("http-cache-key:{:016x}", request_digest(self))
     }
 
     /// Bytes this key keeps alive. Counted alongside the response because the
@@ -806,6 +964,12 @@ pub struct HttpTableProvider {
     table_ref: Option<TableReference>,
     base_url: Url,
     client: Client,
+    /// The egress policy every request follows its redirects under; see
+    /// [`HttpTableProvider::with_egress`].
+    egress: http_egress::Egress,
+    /// Which redirects off the dataset's origin are refused; see
+    /// [`HttpTableProvider::with_egress`].
+    on_origin_change: http_egress::OnOriginChange,
     file_format: String,
     schema: SchemaRef,
     constraints: Constraints,
@@ -824,7 +988,7 @@ pub struct HttpTableProvider {
     custom_headers: HeaderMap,
     allowed_paths: Option<(GlobSet, Vec<String>)>,
     request_filter_options: RequestFilterOptions,
-    max_request_partitions: Option<usize>,
+    max_request_partitions: usize,
     health_probe: Option<String>,
     pagination: Option<PaginationConfig>,
     auth: Option<Arc<dyn super::auth::HttpAuthenticator>>,
@@ -843,7 +1007,10 @@ pub struct HttpTableProvider {
 impl std::fmt::Debug for HttpTableProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpTableProvider")
-            .field("base_url", &self.base_url)
+            .field(
+                "base_url",
+                &redact::redact_url_credentials(self.base_url.as_str()),
+            )
             .field("file_format", &self.file_format)
             .field("acceleration_enabled", &self.acceleration_enabled)
             .field("pagination", &self.pagination)
@@ -864,6 +1031,8 @@ impl HttpTableProvider {
             table_ref: None,
             base_url,
             client,
+            egress: http_egress::Egress::default(),
+            on_origin_change: http_egress::OnOriginChange::Follow,
             file_format,
             schema: Arc::new(Self::base_table_schema()),
             // No primary key constraints - HTTP responses can contain multiple rows
@@ -886,7 +1055,7 @@ impl HttpTableProvider {
             custom_headers: HeaderMap::new(),
             allowed_paths: None,
             request_filter_options: RequestFilterOptions::default(),
-            max_request_partitions: None,
+            max_request_partitions: DEFAULT_MAX_REQUEST_PARTITIONS,
             health_probe: None,
             pagination: None,
             auth: None,
@@ -922,10 +1091,14 @@ impl HttpTableProvider {
     /// How a message refers to the dataset: by name when there is one, and by a phrase
     /// that still reads as a sentence when there is not.
     fn dataset_subject(&self) -> String {
-        self.dataset_name.as_ref().map_or_else(
-            || "this dataset".to_string(),
-            |name| format!("dataset '{name}'"),
-        )
+        dataset_subject(self.dataset_name.as_deref())
+    }
+
+    /// A reservation on `memory_pool` for one response to this dataset, named so that a
+    /// query that runs out of memory says which dataset's response it was holding.
+    fn response_reservation(&self, memory_pool: &Arc<dyn MemoryPool>) -> MemoryReservation {
+        MemoryConsumer::new(format!("HTTP response for {}", self.dataset_subject()))
+            .register(memory_pool)
     }
 
     /// Set what a response the origin did not mark successful becomes: a failed
@@ -1153,12 +1326,12 @@ impl HttpTableProvider {
     }
 
     #[must_use]
-    pub fn max_request_partitions(&self) -> Option<usize> {
+    pub fn max_request_partitions(&self) -> usize {
         self.max_request_partitions
     }
 
     #[must_use]
-    pub fn with_max_request_partitions(mut self, max_request_partitions: Option<usize>) -> Self {
+    pub fn with_max_request_partitions(mut self, max_request_partitions: usize) -> Self {
         self.max_request_partitions = max_request_partitions;
         self
     }
@@ -1209,6 +1382,22 @@ impl HttpTableProvider {
     #[must_use]
     pub fn with_content_type(mut self, content_type: Option<String>) -> Self {
         self.content_type = content_type;
+        self
+    }
+
+    /// Follow redirects under `egress`, the state the client's resolver was built with by
+    /// [`http_egress::configure`], refusing those `on_origin_change` refuses for the dataset's
+    /// credentials. Every request is sent through [`http_egress::send`], so the dataset's
+    /// headers and credentials reach only its origin; with a client that follows redirects
+    /// itself, `send` sees no redirect to apply the policy to.
+    #[must_use]
+    pub fn with_egress(
+        mut self,
+        egress: http_egress::Egress,
+        on_origin_change: http_egress::OnOriginChange,
+    ) -> Self {
+        self.egress = egress;
+        self.on_origin_change = on_origin_change;
         self
     }
 
@@ -1420,7 +1609,12 @@ impl HttpTableProvider {
 
         let _rate_control_permit = self.acquire_rate_control_permit().await?;
 
-        match self.client.get(test_url.clone()).send().await {
+        let probe = self
+            .client
+            .get(test_url.clone())
+            .build()
+            .map_err(|e| Error::http_request(&self.base_url, e))?;
+        match http_egress::send(&self.client, probe, &self.egress, self.on_origin_change).await {
             Ok(response) => {
                 self.update_rate_limiter_from_headers(response.headers())
                     .await;
@@ -1447,10 +1641,19 @@ impl HttpTableProvider {
                 }
                 Ok(())
             }
-            Err(e) => {
-                // Check the error type to provide more specific messages and just return the error
-                Err(Error::http_request(&self.base_url, e))
-            }
+            Err(e) => Err(self.send_error(e)),
+        }
+    }
+
+    /// The error a failed [`http_egress::send`] becomes.
+    fn send_error(&self, error: http_egress::SendError) -> Error {
+        match error {
+            http_egress::SendError::Http { source } => Error::http_request(&self.base_url, source),
+            http_egress::SendError::Redirect { source } => Error::RedirectRefused {
+                endpoint: endpoint_label(&self.base_url),
+                dataset: self.dataset_subject(),
+                source,
+            },
         }
     }
 
@@ -1759,13 +1962,17 @@ impl HttpTableProvider {
         url: Url,
         body: Option<&str>,
         request_headers: Option<&HeaderMap>,
+        trace_parent: Option<&ForwardedTraceParent>,
         path_label: &str,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> Result<HttpFetchResult> {
         let retry_strategy = self.retry_strategy.clone();
         let this = self.clone();
+        let memory_pool = Arc::clone(memory_pool);
         let url_clone = url.clone();
         let body_owned = body.map(ToOwned::to_owned);
         let request_headers_owned = request_headers.cloned();
+        let trace_parent_owned = trace_parent.cloned();
         let path_owned = path_label.to_string();
 
         // The ladder spends exactly the configured budget: no request follows the last
@@ -1777,11 +1984,20 @@ impl HttpTableProvider {
             let url = url_clone.clone();
             let body = body_owned.clone();
             let request_headers = request_headers_owned.clone();
+            let trace_parent = trace_parent_owned.clone();
             let path = path_owned.clone();
+            let memory_pool = Arc::clone(&memory_pool);
 
             async move {
-                this.perform_single_request(&url, body.as_deref(), request_headers.as_ref(), &path)
-                    .await
+                this.perform_single_request(
+                    &url,
+                    body.as_deref(),
+                    request_headers.as_ref(),
+                    trace_parent.as_ref(),
+                    &path,
+                    &memory_pool,
+                )
+                .await
             }
         })
         .await
@@ -1812,7 +2028,9 @@ impl HttpTableProvider {
         url: &Url,
         body: Option<&str>,
         request_headers: Option<&HeaderMap>,
+        trace_parent: Option<&ForwardedTraceParent>,
         path_label: &str,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> std::result::Result<HttpFetchResult, RetryError<Error>> {
         // Held until the body below has been read, so a response still streaming counts
         // against the rate controller's concurrency limit.
@@ -1852,19 +2070,40 @@ impl HttpTableProvider {
             }
         }
 
+        // A `traceparent` that the dataset or the query sets is sent as written.
+        if let Some(trace_parent) = trace_parent
+            && !self.custom_headers.contains_key(TRACEPARENT_HEADER)
+            && !request_headers.is_some_and(|headers| headers.contains_key(TRACEPARENT_HEADER))
+        {
+            request_builder = request_builder.header(TRACEPARENT_HEADER, trace_parent.0.clone());
+        }
+
         if let Some(auth) = self.auth.as_ref() {
             request_builder = auth.apply(request_builder);
         }
 
-        let response = request_builder.send().await.map_err(|e| {
-            let err = Error::http_request(&self.base_url, e);
-            tracing::debug!("{err}");
-            // A timeout or connection error is a failure signal for adaptive
-            // rate control: the origin is unreachable or too slow, so admit
-            // fewer requests until it recovers.
-            self.record_request_outcome(RequestOutcome::Failure);
-            RetryError::transient(err)
-        })?;
+        let request = request_builder
+            .build()
+            .map_err(|e| RetryError::Permanent(Error::http_request(&self.base_url, e)))?;
+        // Waiting on the origin: a distributed task can lend its slot meanwhile.
+        let response =
+            http_egress::send(&self.client, request, &self.egress, self.on_origin_change)
+                .io_wait()
+                .await
+                .map_err(|e| {
+                    let refused_redirect = e.as_http().is_none();
+                    let err = self.send_error(e);
+                    tracing::debug!("{err}");
+                    if refused_redirect {
+                        // The origin answered; asking again gets the same redirect.
+                        return RetryError::Permanent(err);
+                    }
+                    // A timeout or connection error is a failure signal for adaptive
+                    // rate control: the origin is unreachable or too slow, so admit
+                    // fewer requests until it recovers.
+                    self.record_request_outcome(RequestOutcome::Failure);
+                    RetryError::transient(err)
+                })?;
 
         let status = response.status();
         let status_code = status.as_u16();
@@ -1915,11 +2154,13 @@ impl HttpTableProvider {
 
         let fetched = Self::extract_response(
             response,
+            self.response_reservation(memory_pool),
             &self.base_url,
             status_code,
             path_label,
             attempt_started,
             self.auth.as_ref().map(|auth| auth.header_name()),
+            self.dataset_name.as_deref(),
         )
         .await?;
 
@@ -1938,13 +2179,19 @@ impl HttpTableProvider {
     }
 
     /// Extract content and metadata from an HTTP response.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a distinct property of the one response being read"
+    )]
     async fn extract_response(
         response: reqwest::Response,
+        reservation: MemoryReservation,
         endpoint: &Url,
         status_code: u16,
         path_label: &str,
         attempt_started: Instant,
         auth_header_name: Option<&HeaderName>,
+        dataset_name: Option<&str>,
     ) -> std::result::Result<HttpFetchResult, RetryError<Error>> {
         let detected_format = Self::detect_file_format(&response, path_label);
         tracing::debug!(
@@ -2060,10 +2307,70 @@ impl HttpTableProvider {
         // truncated compressed body, so it is NOT a reliable "permanent" signal; this mirrors
         // the retriable-error classification in `graphql/mod.rs`, which groups
         // is_timeout/is_connect/is_body/is_decode together as transient.
-        let content = response
-            .text()
+        //
+        // The body is charged to the query memory pool as it is read, so a response larger
+        // than the pool can hold fails the query instead of the process. The client is
+        // built with `http_body_limit::decode_manually`, so a compressed body is decoded
+        // here and refused once it expands past a ratio real responses do not reach. Both
+        // refusals are permanent: asking again gets the same body.
+        let memory_error = |source| Error::ResponseMemory {
+            endpoint: endpoint_label(endpoint),
+            dataset: dataset_subject(dataset_name),
+            source,
+        };
+        let response =
+            http_body_limit::buffer(response, http_body_limit::Limit::Reserve(&reservation))
+                .io_wait()
+                .await
+                .map_err(|e| match e {
+                    http_body_limit::Error::Read { source } => {
+                        RetryError::transient(Error::http_request(endpoint, source))
+                    }
+                    source @ (http_body_limit::Error::Decode { .. }
+                    | http_body_limit::Error::Io { .. }) => {
+                        RetryError::transient(Error::ResponseDecode {
+                            endpoint: endpoint_label(endpoint),
+                            dataset: dataset_subject(dataset_name),
+                            source,
+                        })
+                    }
+                    source @ http_body_limit::Error::MemoryLimit { .. } => {
+                        RetryError::Permanent(memory_error(source))
+                    }
+                    source @ (http_body_limit::Error::CompressionRatio { .. }
+                    | http_body_limit::Error::TooLarge { .. }) => {
+                        RetryError::Permanent(Error::CompressionRatio {
+                            endpoint: endpoint_label(endpoint),
+                            dataset: dataset_subject(dataset_name),
+                            source,
+                        })
+                    }
+                })?;
+        // The text is decoded while the body is still held, and in a legacy charset or
+        // with invalid UTF-8 it is longer than the body, so it is charged at its exact
+        // length before it is made; once the body is released, the charge is what the
+        // text holds.
+        let content = http_body_limit::text(response, &reservation)
+            .io_wait()
             .await
-            .map_err(|e| RetryError::transient(Error::http_request(endpoint, e)))?;
+            .map_err(|e| match e {
+                http_body_limit::Error::Read { source } => {
+                    RetryError::transient(Error::http_request(endpoint, source))
+                }
+                source @ http_body_limit::Error::MemoryLimit { .. } => {
+                    RetryError::Permanent(memory_error(source))
+                }
+                source => RetryError::Permanent(Error::ResponseDecode {
+                    endpoint: endpoint_label(endpoint),
+                    dataset: dataset_subject(dataset_name),
+                    source,
+                }),
+            })?;
+        reservation
+            .try_resize(content.capacity())
+            .map_err(|source| {
+                RetryError::Permanent(memory_error(http_body_limit::Error::MemoryLimit { source }))
+            })?;
 
         let detected_format = if detected_format.is_empty() {
             let inferred = Self::infer_format_from_content(&content);
@@ -2075,6 +2382,7 @@ impl HttpTableProvider {
 
         Ok(HttpFetchResult {
             content,
+            _reservation: reservation,
             directives,
             // The age on arrival plus the time spent here since — reading the
             // body and getting to admission. Saturating throughout, because
@@ -2096,6 +2404,8 @@ impl HttpTableProvider {
         query: Option<&str>,
         body: Option<&str>,
         request_headers: Option<&str>,
+        trace_parent: Option<&ForwardedTraceParent>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> Result<HttpFetchResult> {
         let url = self.build_request_url(path, query)?;
         let path_owned = path.to_string();
@@ -2111,7 +2421,9 @@ impl HttpTableProvider {
                 url,
                 body_owned.as_deref(),
                 parsed_request_headers.as_ref(),
+                trace_parent,
                 &path_owned,
+                memory_pool,
             )
             .await?;
 
@@ -2121,17 +2433,29 @@ impl HttpTableProvider {
         Ok(fetch_result)
     }
 
+    /// The response to one request, from the response cache or the origin. Its content
+    /// is charged to `memory_pool`, the query memory pool of the query reading it, for as
+    /// long as the result is held.
     async fn get_response(
         &self,
         path: &str,
         query: Option<&str>,
         body: Option<&str>,
         request_headers: Option<&str>,
+        trace_parent: Option<&ForwardedTraceParent>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> Result<HttpFetchResult> {
         // When acceleration is enabled, skip HTTP-level caching - the acceleration layer handles it.
         if self.acceleration_enabled {
             return self
-                .fetch_response(path, query, body, request_headers)
+                .fetch_response(
+                    path,
+                    query,
+                    body,
+                    request_headers,
+                    trace_parent,
+                    memory_pool,
+                )
                 .await;
         }
 
@@ -2149,11 +2473,27 @@ impl HttpTableProvider {
                     cache_key.redacted_label()
                 );
             }
-            return Ok(cached.into_fetch_result());
+            // The copy handed to the query is charged like a body read from the origin.
+            let reservation = self.response_reservation(memory_pool);
+            reservation
+                .try_grow(cached.content.len())
+                .map_err(|source| Error::ResponseMemory {
+                    endpoint: endpoint_label(&self.base_url),
+                    dataset: self.dataset_subject(),
+                    source: http_body_limit::Error::MemoryLimit { source },
+                })?;
+            return Ok(cached.into_fetch_result(reservation));
         }
 
         let fetch_result = self
-            .fetch_response(path, query, body, request_headers)
+            .fetch_response(
+                path,
+                query,
+                body,
+                request_headers,
+                trace_parent,
+                memory_pool,
+            )
             .await?;
 
         // Retention is resolved here because this is the only place both the
@@ -2307,21 +2647,31 @@ impl TableProvider for HttpTableProvider {
             filters.len(),
             limit
         );
-        for (i, filter) in filters.iter().enumerate() {
-            tracing::trace!("  Filter {}: {:?}", i, filter);
+        // A filter is named by the columns it reads, not printed: its literals are the
+        // request values `request_value_label` keeps out of the log.
+        if tracing::enabled!(tracing::Level::TRACE) {
+            for (i, filter) in filters.iter().enumerate() {
+                let mut columns = filter
+                    .column_refs()
+                    .into_iter()
+                    .map(|column| column.name.as_str())
+                    .collect::<Vec<_>>();
+                columns.sort_unstable();
+                tracing::trace!("  Filter {i} reads columns {columns:?}");
+            }
         }
 
         // Extract all (path, query, body) combinations that are allowed for this provider
         let partitions = self.extract_partitions(filters)?;
 
         tracing::trace!("Extracted {} partitions from filters", partitions.len());
-        for (i, partition) in partitions.iter().enumerate() {
+        for (i, (path, query, body, request_headers)) in partitions.iter().enumerate() {
             tracing::trace!(
-                "  Partition {}: path={:?}, query={:?}, body={:?}",
-                i,
-                partition.0,
-                partition.1,
-                partition.2
+                "  Partition {i}: path={}, query={}, body={}, headers={}",
+                optional_request_value_label(path.as_deref()),
+                optional_request_value_label(query.as_deref()),
+                optional_request_value_label(body.as_deref()),
+                optional_request_value_label(request_headers.as_deref()),
             );
         }
 
@@ -2361,6 +2711,11 @@ impl HttpExec {
     #[must_use]
     pub fn for_cache_fetch(&self) -> (Self, HttpFetchCompletion) {
         let completion = HttpFetchCompletion::new(self.partitions.len());
+        let completion = if self.provider.is_paginated() {
+            completion.for_paginated_source()
+        } else {
+            completion
+        };
         let mut plan = self.clone();
         plan.completion = Some(completion.clone());
         plan.metrics = ExecutionPlanMetricsSet::new();
@@ -2375,7 +2730,7 @@ impl HttpExec {
 
     /// Returns the maximum number of request partitions allowed, if configured.
     #[must_use]
-    pub fn max_request_partitions(&self) -> Option<usize> {
+    pub fn max_request_partitions(&self) -> usize {
         self.provider.max_request_partitions()
     }
 
@@ -2443,17 +2798,26 @@ impl HttpExec {
         values: &[String],
     ) -> DataFusionResult<Self> {
         let existing = &self.partitions;
-        let new_count = existing.len() * values.len();
-
-        if let Some(max) = self.max_request_partitions()
-            && new_count > max
-        {
-            return Err(DataFusionError::Plan(format!(
-                "HttpExec: expanding params would create {new_count} partitions (existing {} x {} values), which exceeds max_request_partitions={max}. Reduce the number of dynamic values or increase max_request_partitions.",
-                existing.len(),
-                values.len(),
-            )));
-        }
+        let max = self.max_request_partitions();
+        let new_count = existing.len().checked_mul(values.len());
+        let new_count = match new_count {
+            Some(count) if count <= max => count,
+            _ => {
+                let needed = new_count.map_or_else(
+                    || "more requests than can be counted".to_string(),
+                    |count| format!("{} requests", thousands(count)),
+                );
+                return Err(DataFusionError::External(Box::new(
+                    Error::TooManyRequests {
+                        message: format!(
+                            "Failed to run the query on {} (https): the values a subquery supplied for {col_name} combine into {needed}, more than the {} allowed. Filter the subquery, or set `max_request_partitions` on the dataset. See: https://spiceai.org/docs/components/data-connectors/https",
+                            self.provider.dataset_subject(),
+                            thousands(max),
+                        ),
+                    },
+                )));
+            }
+        };
 
         let mut new_partitions = Vec::with_capacity(new_count);
 
@@ -2512,6 +2876,8 @@ impl HttpExec {
         &self,
         provider: &HttpTableProvider,
         partition: usize,
+        trace_parent: Option<&ForwardedTraceParent>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<RecordBatch> {
         let (path, query, body, request_headers) = &self.partitions[partition];
 
@@ -2522,17 +2888,23 @@ impl HttpExec {
         let request_headers_val = request_headers.as_deref();
 
         tracing::debug!(
-            "HttpExec fetching partition {}: request_path={:?}, request_query={:?}, request_body={:?}, request_headers_present={}",
-            partition,
-            path_val,
-            query_val,
-            body_val,
-            request_headers_val.is_some()
+            "HttpExec fetching partition {partition}: request_path={}, request_query={}, request_body={}, request_headers={}",
+            optional_request_value_label(path.as_deref()),
+            optional_request_value_label(query_val),
+            optional_request_value_label(body_val),
+            optional_request_value_label(request_headers_val),
         );
 
         // Fetch content with path, query, and body
         let result = provider
-            .get_response(path_val, query_val, body_val, request_headers_val)
+            .get_response(
+                path_val,
+                query_val,
+                body_val,
+                request_headers_val,
+                trace_parent,
+                memory_pool,
+            )
             .await
             .map_err(DataFusionError::from)?;
 
@@ -2650,8 +3022,8 @@ impl HttpExec {
         let headers_for_batch = request_headers.unwrap_or("");
 
         tracing::debug!(
-            "Creating batch with request_path={:?}, content_len={}, num_rows={}",
-            path_for_batch,
+            "Creating batch with request_path={}, content_len={}, num_rows={}",
+            optional_request_value_label(path),
             fetch_result.content.len(),
             num_rows
         );
@@ -2997,10 +3369,13 @@ impl std::fmt::Debug for HttpExec {
 
 impl DisplayAs for HttpExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> std::fmt::Result {
+        // Any caller can `EXPLAIN` a query against the dataset, so the configured URL is
+        // shown as `/v1/datasets` shows it: without a key or password it carries.
         write!(
             f,
             "HttpExec: base_url={}, format={}, ",
-            self.provider.base_url, self.provider.file_format
+            redact::redact_url_credentials(self.provider.base_url.as_str()),
+            self.provider.file_format
         )?;
 
         if self.deferred_partitions {
@@ -3065,7 +3440,7 @@ impl ExecutionPlan for HttpExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         tracing::trace!(
             "HttpExec::execute called for partition {}, total partitions: {}",
@@ -3076,6 +3451,9 @@ impl ExecutionPlan for HttpExec {
         let exec = Arc::new(self.clone());
         let provider = Arc::clone(&self.provider);
         let schema = Arc::clone(&self.projected_schema);
+        let trace_parent = ForwardedTraceParent::from_task_context(&context);
+        // Every response body this partition reads is charged to the query's memory pool.
+        let memory_pool = Arc::clone(context.memory_pool());
         let completion = self
             .completion
             .as_ref()
@@ -3107,6 +3485,8 @@ impl ExecutionPlan for HttpExec {
                 let exec = Arc::clone(&exec);
                 let provider = Arc::clone(&provider);
                 let progress = progress.clone();
+                let trace_parent = trace_parent.clone();
+                let memory_pool = Arc::clone(&memory_pool);
 
                 async move {
                     loop {
@@ -3171,6 +3551,8 @@ impl ExecutionPlan for HttpExec {
                                     merged_query.as_deref(),
                                     body_val,
                                     state.request_headers.as_deref(),
+                                    trace_parent.as_ref(),
+                                    &memory_pool,
                                 )
                                 .await
                                 .map_err(DataFusionError::from)?
@@ -3216,7 +3598,9 @@ impl ExecutionPlan for HttpExec {
                                             url,
                                             state.body.as_deref(),
                                             parsed_request_headers.as_ref(),
+                                            trace_parent.as_ref(),
                                             &format!("page_{}", state.page),
+                                            &memory_pool,
                                         )
                                         .await
                                         .map_err(DataFusionError::from)?
@@ -3244,7 +3628,9 @@ impl ExecutionPlan for HttpExec {
                                             url,
                                             state.body.as_deref(),
                                             parsed_request_headers.as_ref(),
+                                            trace_parent.as_ref(),
                                             &format!("page_{}", state.page),
+                                            &memory_pool,
                                         )
                                         .await
                                         .map_err(DataFusionError::from)?
@@ -3273,7 +3659,9 @@ impl ExecutionPlan for HttpExec {
                                             url,
                                             state.body.as_deref(),
                                             parsed_request_headers.as_ref(),
+                                            trace_parent.as_ref(),
                                             &format!("page_{}", state.page),
+                                            &memory_pool,
                                         )
                                         .await
                                         .map_err(DataFusionError::from)?
@@ -3414,7 +3802,14 @@ impl ExecutionPlan for HttpExec {
             // Non-paginated: single fetch
             let stream = futures::stream::once(async move {
                 tracing::trace!("Fetching partition {}", partition);
-                let batch = exec.fetch_and_create_batch(&provider, partition).await?;
+                let batch = exec
+                    .fetch_and_create_batch(
+                        &provider,
+                        partition,
+                        trace_parent.as_ref(),
+                        &memory_pool,
+                    )
+                    .await?;
                 if batch
                     .schema()
                     .metadata()
@@ -3468,10 +3863,57 @@ struct PaginationState {
     recent_page_urls: VecDeque<String>,
 }
 
+const REQUEST_PATH_DOT_SEGMENT_MESSAGE: &str = "The 'request_path' value contains a '.' or '..' segment, including a percent-encoded one such as '%2e%2e', which is not allowed for security reasons. Remove the segment from the path.";
+
+const REQUEST_PATH_REWRITTEN_MESSAGE: &str = "The 'request_path' value would be changed before the request is sent, because URLs cannot contain tabs or newlines and treat '\\' as '/'. Remove those characters, using '/' to separate path segments.";
+
+const REQUEST_PATH_RELATIVE_MESSAGE: &str =
+    "The 'request_path' value must start with '/', such as '/api/endpoint'.";
+
+const REQUEST_PATH_DOUBLE_DOT_MESSAGE: &str = "The 'request_path' value contains '..', which is not allowed for security reasons. Remove it from the path.";
+
+/// Rejects a `request_path` the HTTP request would not send as written.
+///
+/// `allowed_request_paths` is matched against the path as written, but the request goes to
+/// the path `Url::set_path` produces, and WHATWG URL parsing resolves percent-encoded dot
+/// segments (`%2e%2e`, `.%2e`), removes tabs and newlines, and turns `\` into `/`. Each of
+/// these lets a path that matches an allowed pattern reach one that does not, or climb out
+/// of the path in the dataset's `from` URL. Comparing the decoded path before and after
+/// parsing catches every such rewrite rather than a list of known encodings. The segment
+/// check also rejects a dot segment behind an encoded slash (`%2e%2e%2fadmin`), which the
+/// URL parser leaves alone but an origin that decodes `%2f` before routing would resolve.
+///
+/// The messages do not repeat the value: a path can carry identifiers or tokens, and these
+/// errors reach logs and query history.
+fn ensure_request_path_is_sent_as_written(raw: &str, base_url: &Url) -> Result<()> {
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    if decoded
+        .split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(Error::FilterRejected {
+            message: REQUEST_PATH_DOT_SEGMENT_MESSAGE.to_string(),
+        });
+    }
+
+    // Only the request path is compared, so replacing the base path here is deliberate: the
+    // base path is joined in front of an accepted value, which cannot remove a segment of it.
+    let mut url = base_url.clone();
+    url.set_path(raw);
+    if percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy() != decoded {
+        return Err(Error::FilterRejected {
+            message: REQUEST_PATH_REWRITTEN_MESSAGE.to_string(),
+        });
+    }
+
+    Ok(())
+}
+
 fn pagination_request_label(url: &Url) -> String {
-    let mut hasher = DefaultHasher::new();
-    url.as_str().hash(&mut hasher);
-    format!("http-pagination-request:{:016x}", hasher.finish())
+    format!(
+        "http-pagination-request:{:016x}",
+        request_digest(&url.as_str())
+    )
 }
 
 fn record_pagination_request_url(state: &mut PaginationState, url: &Url) -> Result<()> {
@@ -3844,6 +4286,14 @@ fn merge_base_and_partition_queries_with_override(
 }
 
 impl HttpTableProvider {
+    /// The `allowed_request_paths` patterns, for a log line: the compiled `GlobSet`'s
+    /// `Debug` is its automaton, dozens of lines long.
+    fn allowed_path_patterns(&self) -> Option<&[String]> {
+        self.allowed_paths
+            .as_ref()
+            .map(|(_, patterns)| patterns.as_slice())
+    }
+
     /// Extract request partition values from filters.
     ///
     /// Path, query, body, and header filters are all used to build the partition
@@ -3853,7 +4303,7 @@ impl HttpTableProvider {
         tracing::trace!(
             "extract_partitions called with {} filters, allowed_paths={:?}, allow_query_filters={}, allow_body_filters={}, allow_header_filters={}",
             filters.len(),
-            self.allowed_paths,
+            self.allowed_path_patterns(),
             self.request_filter_options
                 .is_enabled(RequestFilterKind::Query),
             self.request_filter_options
@@ -3880,10 +4330,10 @@ impl HttpTableProvider {
         let partition_values = accumulator.finalize();
 
         tracing::trace!(
-            "After finalize: paths={:?}, queries={:?}, bodies={:?}, headers_count={}",
-            partition_values.paths,
-            partition_values.queries,
-            partition_values.bodies,
+            "After finalize: {} paths, {} queries, {} bodies, {} header sets",
+            partition_values.paths.len(),
+            partition_values.queries.len(),
+            partition_values.bodies.len(),
             partition_values.headers.len()
         );
 
@@ -4032,38 +4482,41 @@ impl HttpTableProvider {
         value: &str,
         accumulator: &mut PartitionAccumulator,
     ) -> Result<()> {
-        if column_name == "request_headers" {
-            tracing::trace!(
-                "apply_literal_filter: column={}, value=<redacted {} bytes>",
-                column_name,
-                value.len()
-            );
-        } else {
-            tracing::trace!(
-                "apply_literal_filter: column={}, value={}",
-                column_name,
-                value
-            );
-        }
+        tracing::trace!(
+            "apply_literal_filter: column={column_name}, value={}",
+            request_value_label(value)
+        );
         match column_name {
             "request_path" => {
                 let normalized = self.ensure_allowed_path(value)?;
-                tracing::trace!("Path filter validated and normalized: {}", normalized);
+                tracing::trace!(
+                    "Path filter validated and normalized: {}",
+                    request_value_label(&normalized)
+                );
                 accumulator.record_path(normalized);
             }
             "request_query" => {
                 let normalized = self.ensure_allowed_query(value)?;
-                tracing::trace!("Query filter validated and normalized: {}", normalized);
+                tracing::trace!(
+                    "Query filter validated and normalized: {}",
+                    request_value_label(&normalized)
+                );
                 accumulator.record_query(normalized);
             }
             "request_body" => {
                 let normalized = self.ensure_allowed_body(value)?;
-                tracing::trace!("Body filter validated and normalized: {}", normalized);
+                tracing::trace!(
+                    "Body filter validated and normalized: {}",
+                    request_value_label(&normalized)
+                );
                 accumulator.record_body(normalized);
             }
             "request_headers" => {
                 let normalized = self.ensure_allowed_headers(value)?;
-                tracing::trace!("Header filter validated: {} bytes", normalized.len());
+                tracing::trace!(
+                    "Header filter validated: {}",
+                    request_value_label(&normalized)
+                );
                 accumulator.record_headers(normalized);
             }
             _ => {
@@ -4167,11 +4620,15 @@ impl HttpTableProvider {
         }
     }
 
+    /// Validates a `request_path` filter value.
+    ///
+    /// Neither the log line nor the rejections repeat the value, for the reasons
+    /// [`request_value_label`] gives; the caller who wrote the filter still has it.
     fn ensure_allowed_path(&self, raw: &str) -> Result<String> {
         tracing::debug!(
             "ensure_allowed_path called with raw={}, allowed_paths={:?}",
-            raw,
-            self.allowed_paths
+            request_value_label(raw),
+            self.allowed_path_patterns()
         );
 
         if raw.is_empty() {
@@ -4182,25 +4639,22 @@ impl HttpTableProvider {
         if raw.len() > MAX_REQUEST_PATH_LENGTH {
             return Err(Error::FilterRejected {
                 message: format!(
-                    "The 'request_path' value '{raw}' is too long ({} characters). Maximum allowed length is {MAX_REQUEST_PATH_LENGTH} characters.",
+                    "The 'request_path' value is too long ({} characters). Maximum allowed length is {MAX_REQUEST_PATH_LENGTH} characters.",
                     raw.len()
                 ),
             });
         }
         if !raw.starts_with('/') {
             return Err(Error::FilterRejected {
-                message: format!(
-                    "The 'request_path' value '{raw}' must start with '/'. For example: '/api/endpoint' instead of '{raw}'."
-                ),
+                message: REQUEST_PATH_RELATIVE_MESSAGE.to_string(),
             });
         }
         if raw.contains("..") {
             return Err(Error::FilterRejected {
-                message: format!(
-                    "The 'request_path' value '{raw}' contains '..' segments, which are not allowed for security reasons."
-                ),
+                message: REQUEST_PATH_DOUBLE_DOT_MESSAGE.to_string(),
             });
         }
+        ensure_request_path_is_sent_as_written(raw, &self.base_url)?;
 
         let Some((globset, patterns)) = &self.allowed_paths else {
             tracing::warn!("Path filter attempted but allowed_paths is None");
@@ -4214,7 +4668,7 @@ impl HttpTableProvider {
         if !globset.is_match(raw) {
             return Err(Error::FilterRejected {
                 message: format!(
-                    "The 'request_path' value '{raw}' does not match any allowed path patterns. Allowed patterns are: [{}]. Update the 'allowed_request_paths' parameter in your dataset configuration to include a matching pattern.",
+                    "The 'request_path' value does not match any allowed path patterns. Allowed patterns are: [{}]. Update the 'allowed_request_paths' parameter in your dataset configuration to include a matching pattern.",
                     patterns
                         .iter()
                         .map(|p| format!("'{p}'"))
@@ -4230,7 +4684,7 @@ impl HttpTableProvider {
     fn ensure_allowed_query(&self, raw: &str) -> Result<String> {
         tracing::debug!(
             "ensure_allowed_query called with raw={}, allow_query_filters={}",
-            raw,
+            request_value_label(raw),
             self.request_filter_options
                 .is_enabled(RequestFilterKind::Query)
         );
@@ -4273,7 +4727,7 @@ impl HttpTableProvider {
     fn ensure_allowed_body(&self, raw: &str) -> Result<String> {
         tracing::debug!(
             "ensure_allowed_body called with raw={}, allow_body_filters={}",
-            raw,
+            request_value_label(raw),
             self.request_filter_options
                 .is_enabled(RequestFilterKind::Body)
         );
@@ -4412,27 +4866,37 @@ impl HttpTableProvider {
         body_count: usize,
         header_count: usize,
     ) -> Result<()> {
+        let max = self.max_request_partitions;
         let partition_count = path_count
             .checked_mul(query_count)
             .and_then(|count| count.checked_mul(body_count))
-            .and_then(|count| count.checked_mul(header_count))
-            .ok_or_else(|| Error::FilterRejected {
-                message: "The HTTP request partition count overflowed while combining request_path, request_query, request_body, and request_headers filters. Reduce the number of filter values.".to_string(),
-            })?;
-
-        if let Some(max_request_partitions) = self.max_request_partitions {
-            ensure!(
-                partition_count <= max_request_partitions,
-                FilterRejectedSnafu {
-                    message: format!(
-                        "The HTTP connector would create {partition_count} request partitions, which exceeds max_request_partitions={max_request_partitions}. Reduce the number of request_path, request_query, request_body, or request_headers filter values, or increase max_request_partitions."
-                    )
-                }
-            );
+            .and_then(|count| count.checked_mul(header_count));
+        let (needed, fix) = match partition_count {
+            Some(count) if count <= max => return Ok(()),
+            Some(count) => (
+                format!("{} requests", thousands(count)),
+                format!("set `max_request_partitions: {count}` on the dataset"),
+            ),
+            None => (
+                "more requests than can be counted".to_string(),
+                "set `max_request_partitions` on the dataset".to_string(),
+            ),
+        };
+        TooManyRequestsSnafu {
+            message: format!(
+                "Failed to plan the query on {} (https): its request filters combine into {needed}, more than the {} allowed. Use fewer request_path, request_query, request_body or request_headers values, or {fix}. See: https://spiceai.org/docs/components/data-connectors/https",
+                self.dataset_subject(),
+                thousands(max),
+            ),
         }
-
-        Ok(())
+        .fail()
     }
+}
+
+/// A pool with no limit, for tests whose responses are not about memory.
+#[cfg(test)]
+pub(crate) fn test_memory_pool() -> Arc<dyn MemoryPool> {
+    Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
 }
 
 #[cfg(test)]
@@ -4567,6 +5031,62 @@ mod response_cache_tests {
         );
     }
 
+    /// Text can need more room than the body it is decoded from: windows-1252 0x80 is
+    /// U+20AC, three bytes of UTF-8 for each byte received. The body and its text are
+    /// held together while it is decoded, so a response needs room for both, and the
+    /// pool is never held past its limit.
+    #[tokio::test]
+    async fn a_response_whose_text_outgrows_its_body_is_held_to_the_pool() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        const BODY: usize = 1024 * 1024;
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/legacy"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json; charset=windows-1252")
+                    .insert_header("cache-control", "no-store")
+                    .set_body_bytes(vec![0x80_u8; BODY]),
+            )
+            .mount(&origin)
+            .await;
+        let provider = provider_for(&origin);
+
+        for limit in [3 * BODY - 1, 4 * BODY - 1] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            match provider
+                .get_response("/legacy", None, None, None, None, &pool)
+                .await
+            {
+                Ok(served) => panic!(
+                    "a {BODY}-byte body decoding to {} bytes of text was held under a \
+                     {limit}-byte limit; the pool holds {} bytes",
+                    served.content.len(),
+                    pool.reserved()
+                ),
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message
+                            .contains("holding the decoded data would pass the query memory limit"),
+                        "{message}"
+                    );
+                }
+            }
+            assert_eq!(pool.reserved(), 0, "a refused response holds nothing");
+        }
+
+        let limit = 4 * BODY;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let served = provider
+            .get_response("/legacy", None, None, None, None, &pool)
+            .await
+            .expect("a pool with room for the body and its text holds the response");
+        assert_eq!(served.content, "\u{20AC}".repeat(BODY));
+        assert_eq!(pool.reserved(), served.content.len());
+    }
+
     /// The invariant the admission path exists to hold: a response the origin
     /// refused to have stored is served to its caller and kept by nobody.
     ///
@@ -4590,7 +5110,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         let served = provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served to its caller");
         assert_eq!(served.content, r#"{"rows":1}"#);
@@ -4631,7 +5158,14 @@ mod response_cache_tests {
         let provider = provider_for(&origin);
         for id in 0..200 {
             provider
-                .get_response(&format!("/report/{id}"), None, None, None)
+                .get_response(
+                    &format!("/report/{id}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &crate::http::provider::test_memory_pool(),
+                )
                 .await
                 .expect("each response is served");
         }
@@ -4667,7 +5201,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         let served = provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served to its caller");
         assert_eq!(served.content, r#"{"rows":6}"#);
@@ -4699,7 +5240,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served");
         settle(&provider.cache).await;
@@ -4734,7 +5282,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         let served = provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is served rather than panicking the query");
         assert_eq!(served.content, r#"{"rows":8}"#);
@@ -4860,14 +5415,28 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin).with_cache_limits(4096, None);
         provider
-            .get_response("/small", None, None, None)
+            .get_response(
+                "/small",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&provider.cache).await;
         assert_eq!(provider.cache.entry_count(), 1, "the small entry is held");
 
         provider
-            .get_response("/huge", None, None, None)
+            .get_response(
+                "/huge",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the oversized response is still served to its caller");
         settle(&provider.cache).await;
@@ -4897,7 +5466,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served");
         settle(&provider.cache).await;
@@ -4926,7 +5502,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&provider.cache).await;
@@ -5058,7 +5641,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served");
         settle(&provider.cache).await;
@@ -5088,7 +5678,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&provider.cache).await;
@@ -5132,7 +5729,14 @@ mod response_cache_tests {
         // `Vary` naming anything at all.
         let unauthenticated = provider_for(&origin);
         unauthenticated
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&unauthenticated.cache).await;
@@ -5140,7 +5744,14 @@ mod response_cache_tests {
 
         let authenticated = provider_for(&origin).with_auth(Arc::new(RotatingAuth));
         authenticated
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&authenticated.cache).await;
@@ -5172,7 +5783,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served");
         settle(&provider.cache).await;
@@ -5204,7 +5822,14 @@ mod response_cache_tests {
         let provider = provider_for(&origin);
         for _ in 0..3 {
             let served = provider
-                .get_response("/report", None, None, None)
+                .get_response(
+                    "/report",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &crate::http::provider::test_memory_pool(),
+                )
                 .await
                 .expect("the response is served");
             assert_eq!(served.content, r#"{"rows":2}"#);
@@ -5233,7 +5858,14 @@ mod response_cache_tests {
 
         let without_fallback = provider_for(&origin);
         without_fallback
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&without_fallback.cache).await;
@@ -5246,7 +5878,14 @@ mod response_cache_tests {
         let with_fallback =
             provider_for(&origin).with_cache_limits(1024 * 1024, Some(Duration::from_mins(5)));
         with_fallback
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&with_fallback.cache).await;
@@ -5270,7 +5909,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin).with_cache_limits(1024 * 1024, Some(Duration::ZERO));
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("served");
         settle(&provider.cache).await;
@@ -5293,7 +5939,14 @@ mod response_cache_tests {
 
         let provider = provider_for(&origin).with_cache_limits(0, None);
         provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("the response is still served");
         settle(&provider.cache).await;
@@ -5323,7 +5976,14 @@ mod response_cache_tests {
         let provider = provider_for(&origin)
             .with_error_response_action(crate::http::provider::ErrorResponseAction::Store);
         let fetched = provider
-            .get_response("/report", None, None, None)
+            .get_response(
+                "/report",
+                None,
+                None,
+                None,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("`store` must answer a 404 with its body, or this asserts nothing");
         assert_eq!(
@@ -5770,7 +6430,14 @@ mod tests {
             let (provider, permits) =
                 retry_test_provider(url.clone(), budget, Duration::from_secs(2));
             let Err(error) = provider
-                .perform_request_with_retry(url.clone(), None, None, "/lookup")
+                .perform_request_with_retry(
+                    url.clone(),
+                    None,
+                    None,
+                    None,
+                    "/lookup",
+                    &crate::http::provider::test_memory_pool(),
+                )
                 .await
             else {
                 panic!("connection refusal should fail");
@@ -5783,7 +6450,14 @@ mod tests {
             retry_test_server(vec![(200, "{}".to_string())], Duration::from_millis(300)).await;
         let (provider, permits) = retry_test_provider(url.clone(), 0, Duration::from_millis(50));
         let Err(error) = provider
-            .perform_request_with_retry(url, None, None, "/lookup")
+            .perform_request_with_retry(
+                url,
+                None,
+                None,
+                None,
+                "/lookup",
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
         else {
             panic!("timed out origin should fail");
@@ -5811,7 +6485,14 @@ mod tests {
         let (provider, _) = retry_test_provider(url.clone(), 0, Duration::from_secs(2));
 
         let Err(send_error) = provider
-            .perform_request_with_retry(url, None, None, "/path-secret")
+            .perform_request_with_retry(
+                url,
+                None,
+                None,
+                None,
+                "/path-secret",
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
         else {
             panic!("connection refusal should fail");
@@ -5879,7 +6560,14 @@ mod tests {
                         retry_test_provider(url.clone(), budget, Duration::from_secs(3));
                     let provider = provider.with_error_response_action(action);
                     let Err(error) = provider
-                        .perform_request_with_retry(url, None, None, "/lookup")
+                        .perform_request_with_retry(
+                            url,
+                            None,
+                            None,
+                            None,
+                            "/lookup",
+                            &crate::http::provider::test_memory_pool(),
+                        )
                         .await
                     else {
                         panic!("{status} under `{action}` must fail the request");
@@ -5959,7 +6647,14 @@ mod tests {
         let second_url = url.clone();
         let request = tokio::spawn(async move {
             provider
-                .perform_request_with_retry(url, None, None, "/lookup")
+                .perform_request_with_retry(
+                    url,
+                    None,
+                    None,
+                    None,
+                    "/lookup",
+                    &crate::http::provider::test_memory_pool(),
+                )
                 .await
         });
         tokio::time::timeout(Duration::from_secs(2), headers_received)
@@ -5968,7 +6663,14 @@ mod tests {
             .expect("headers signal sent");
         let second_request = tokio::spawn(async move {
             second_provider
-                .perform_request_with_retry(second_url, None, None, "/lookup")
+                .perform_request_with_retry(
+                    second_url,
+                    None,
+                    None,
+                    None,
+                    "/lookup",
+                    &crate::http::provider::test_memory_pool(),
+                )
                 .await
         });
         assert!(
@@ -6041,7 +6743,14 @@ mod tests {
             .with_error_response_action(ErrorResponseAction::Store);
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            provider.perform_request_with_retry(url, None, None, "/lookup"),
+            provider.perform_request_with_retry(
+                url,
+                None,
+                None,
+                None,
+                "/lookup",
+                &crate::http::provider::test_memory_pool(),
+            ),
         )
         .await
         .expect("the refusal must not wait for the withheld body");
@@ -6087,7 +6796,14 @@ mod tests {
             // `store`, so the 404 body is data and the case can assert what was read.
             let provider = provider.with_error_response_action(ErrorResponseAction::Store);
             let result = provider
-                .perform_request_with_retry(url, None, None, "/lookup")
+                .perform_request_with_retry(
+                    url,
+                    None,
+                    None,
+                    None,
+                    "/lookup",
+                    &crate::http::provider::test_memory_pool(),
+                )
                 .await
                 .expect("HTTP response should remain available");
             assert_eq!(result.response_status, expected_status);
@@ -6106,7 +6822,14 @@ mod tests {
         .await;
         let (provider, permits) = retry_test_provider(url.clone(), 2, Duration::from_secs(3));
         let Err(error) = provider
-            .perform_request_with_retry(url, None, None, "/lookup")
+            .perform_request_with_retry(
+                url,
+                None,
+                None,
+                None,
+                "/lookup",
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
         else {
             panic!("a 404 under the default `on_error_response` must fail the request");
@@ -6900,7 +7623,7 @@ mod tests {
             .with_allowed_paths(vec!["/api/users".to_string(), "/api/posts".to_string()])
             .expect("allowed paths")
             .enable_query_filters(64)
-            .with_max_request_partitions(Some(3));
+            .with_max_request_partitions(3);
         let filters = vec![
             Expr::InList(InList::new(
                 Box::new(Expr::Column(Column::from_name("request_path"))),
@@ -6923,13 +7646,17 @@ mod tests {
         let err = provider
             .extract_partitions(&filters)
             .expect_err("expected partition cap rejection");
-        match err {
-            DataFusionError::Plan(message) => {
-                assert!(message.contains("4 request partitions"));
-                assert!(message.contains("max_request_partitions=3"));
-            }
-            other => panic!("Unexpected error: {other:?}"),
-        }
+        assert!(
+            crate::refusal::is_request_bound_refusal(&err),
+            "the refusal keeps its type: {err:?}"
+        );
+        let DataFusionError::External(refused) = err else {
+            panic!("Unexpected error: {err:?}");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "Failed to plan the query on this dataset (https): its request filters combine into 4 requests, more than the 3 allowed. Use fewer request_path, request_query, request_body or request_headers values, or set `max_request_partitions: 4` on the dataset. See: https://spiceai.org/docs/components/data-connectors/https"
+        );
     }
 
     #[test]
@@ -6954,6 +7681,124 @@ mod tests {
 
         assert_eq!(url.path(), "/v1/users");
         assert_eq!(url.as_str(), "https://api.example.com/v1/users");
+    }
+
+    /// Every rejected value here matches `/shows/**` as written, yet `Url::set_path` would
+    /// send it somewhere else — outside `/shows/`, or outside the `/api/v1` base path.
+    #[test]
+    fn test_request_path_rewritten_by_url_parsing_is_rejected() {
+        let base_url = Url::parse("https://api.example.com/api/v1").expect("valid URL");
+        // The messages are asserted in full so a reword cannot reintroduce the path, which
+        // may carry identifiers or tokens, or a raw newline from it.
+        let dot_segment = "The 'request_path' value contains a '.' or '..' segment, including a percent-encoded one such as '%2e%2e', which is not allowed for security reasons. Remove the segment from the path.";
+        let rewritten = "The 'request_path' value would be changed before the request is sent, because URLs cannot contain tabs or newlines and treat '\\' as '/'. Remove those characters, using '/' to separate path segments.";
+
+        let cases = [
+            ("/shows/%2e%2e/people/1", dot_segment),
+            ("/shows/%2E%2E/people/1", dot_segment),
+            ("/shows/%2E%2e/people/1", dot_segment),
+            ("/shows/.%2e/people/1", dot_segment),
+            ("/shows/%2e./people/1", dot_segment),
+            ("/shows/%2e/people/1", dot_segment),
+            ("/shows/./people/1", dot_segment),
+            ("/shows/%2e%2e/%2e%2e/%2e%2e/admin", dot_segment),
+            ("/shows/%2e%2e%2fadmin", dot_segment),
+            ("/shows/%2e%2e%5cadmin", dot_segment),
+            ("/shows/.\t./people/1", rewritten),
+            ("/shows/.\n./people/1", rewritten),
+            ("/shows/a\\b", rewritten),
+        ];
+        for (raw, expected) in cases {
+            match ensure_request_path_is_sent_as_written(raw, &base_url) {
+                Err(Error::FilterRejected { message }) => {
+                    assert_eq!(message, expected, "request_path {raw:?}");
+                }
+                other => panic!("request_path {raw:?} must be rejected, got {other:?}"),
+            }
+        }
+
+        // Percent-encoding the URL parser applies or leaves alone does not change the path
+        // the origin sees, and an encoded slash inside a segment is an ordinary value.
+        for raw in [
+            "/shows/1",
+            "/shows/a b",
+            "/shows/caf\u{e9}",
+            "/shows/%2e%2e-not-a-dot-segment",
+            "/shows/group%2Fproject",
+            "/shows/%252e%252e",
+            "/shows/a..b",
+        ] {
+            if let Err(err) = ensure_request_path_is_sent_as_written(raw, &base_url) {
+                panic!("request_path {raw:?} must be accepted, got {err:?}");
+            }
+        }
+    }
+
+    /// The rejections a `request_path` can get before the allowlist is consulted, asserted
+    /// in full so a reword cannot bring the path back into a message that reaches logs.
+    #[test]
+    fn test_request_path_rejections_do_not_repeat_the_path() {
+        let provider = base_provider()
+            .with_allowed_paths(vec!["/hooks/*".to_string()])
+            .expect("allowed paths");
+        let too_long = format!("/hooks/{}", "s".repeat(MAX_REQUEST_PATH_LENGTH));
+        let cases = [
+            (
+                "hooks/PATH-SECRET",
+                "The 'request_path' value must start with '/', such as '/api/endpoint'.".to_string(),
+            ),
+            (
+                "/hooks/..PATH-SECRET",
+                "The 'request_path' value contains '..', which is not allowed for security reasons. Remove it from the path.".to_string(),
+            ),
+            (
+                too_long.as_str(),
+                format!(
+                    "The 'request_path' value is too long ({} characters). Maximum allowed length is {MAX_REQUEST_PATH_LENGTH} characters.",
+                    too_long.len()
+                ),
+            ),
+            (
+                "/admin/PATH-SECRET",
+                "The 'request_path' value does not match any allowed path patterns. Allowed patterns are: ['/hooks/*']. Update the 'allowed_request_paths' parameter in your dataset configuration to include a matching pattern.".to_string(),
+            ),
+        ];
+        for (raw, expected) in cases {
+            match provider.ensure_allowed_path(raw) {
+                Err(Error::FilterRejected { message }) => {
+                    assert_eq!(message, expected, "request_path {raw:?}");
+                }
+                other => panic!("request_path {raw:?} must be rejected, got {other:?}"),
+            }
+        }
+    }
+
+    /// What a log line says about a request value: its size and a digest, never the
+    /// value, and nothing a value can shape — a body's line break or escape sequence
+    /// included.
+    #[test]
+    fn test_request_value_label_carries_size_and_digest_only() {
+        let forged =
+            "{\"token\":\"BODY-SECRET\"}\n2026-01-01T00:00:00Z ERROR runtime: forged\u{1b}[2K";
+        let label = request_value_label(forged);
+        let digest = label
+            .strip_prefix(&format!("<redacted {} bytes, digest ", forged.len()))
+            .and_then(|rest| rest.strip_suffix('>'))
+            .unwrap_or_else(|| panic!("unexpected label shape: {label:?}"));
+        assert_eq!(digest.len(), 16, "a 64-bit hex digest: {label:?}");
+        assert!(
+            digest.chars().all(|c| c.is_ascii_hexdigit()),
+            "a hex digest: {label:?}"
+        );
+
+        // Repeats of one value can be followed through a log; different values differ.
+        assert_eq!(request_value_label(forged), label);
+        assert_ne!(
+            request_value_label("/hooks/a"),
+            request_value_label("/hooks/b")
+        );
+        assert_eq!(optional_request_value_label(None), "<none>");
+        assert_eq!(optional_request_value_label(Some(forged)), label);
     }
 
     #[test]
@@ -7125,6 +7970,8 @@ mod tests {
         let request_headers = r#"{"x-sandbox-id":"sandbox-1"}"#.to_string();
         let fetch_result = HttpFetchResult {
             content: r#"[{"id":1},{"id":2}]"#.to_string(),
+            _reservation: datafusion::execution::memory_pool::MemoryConsumer::new("test")
+                .register(&crate::http::provider::test_memory_pool()),
             directives: CacheDirectives {
                 present: true,
                 max_age: Some(Duration::from_mins(1)),
@@ -7171,7 +8018,12 @@ mod tests {
         );
 
         let batch = exec
-            .fetch_and_create_batch(provider.as_ref(), 0)
+            .fetch_and_create_batch(
+                provider.as_ref(),
+                0,
+                None,
+                &crate::http::provider::test_memory_pool(),
+            )
             .await
             .expect("batch should be created from cached response");
 
@@ -7414,6 +8266,201 @@ mod tests {
         values.iter().copied().map(String::from).collect()
     }
 
+    const CALLER_TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    /// A session whose queries run as a request that arrived with `traceparent`,
+    /// the way the runtime installs the caller's `RequestContext` on a query.
+    fn traced_session(
+        table: &str,
+        provider: HttpTableProvider,
+        traceparent: &str,
+    ) -> datafusion::prelude::SessionContext {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            http::HeaderValue::from_str(traceparent).expect("the traceparent is a valid header"),
+        );
+        let request_context = runtime_request_context::RequestContextBuilder::new(
+            runtime_request_context::Protocol::Http,
+        )
+        .from_headers(&headers)
+        .build();
+        let config =
+            datafusion::prelude::SessionConfig::new().with_extension(Arc::new(request_context));
+        let ctx = datafusion::prelude::SessionContext::new_with_config(config);
+        ctx.register_table(table, Arc::new(provider))
+            .expect("the HTTP table registers");
+        ctx
+    }
+
+    /// Every `traceparent` value of each request the origin received, in order.
+    async fn received_traceparents(origin: &MockServer) -> Vec<Vec<String>> {
+        origin
+            .received_requests()
+            .await
+            .expect("the mock origin records requests")
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get_all("traceparent")
+                    .iter()
+                    .map(|value| value.to_str().expect("ASCII header").to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The origin call joins the caller's trace: it carries the `traceparent`
+    /// of the query that caused it.
+    #[tokio::test]
+    async fn test_origin_request_carries_the_callers_traceparent() {
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(json_response(200, format!("[{POST_1}]")))
+            .mount(&origin)
+            .await;
+
+        let ctx = traced_session("posts", origin_provider(&origin), CALLER_TRACEPARENT);
+        assert_eq!(
+            sql_rows(&ctx, "SELECT content FROM posts").await,
+            vec![row(&[POST_1])]
+        );
+
+        assert_eq!(
+            received_traceparents(&origin).await,
+            vec![vec![CALLER_TRACEPARENT.to_string()]]
+        );
+    }
+
+    /// On a cluster executor, the request context arrives as the serialized
+    /// `SpiceRequestContextConfig`, not as a typed extension. The origin call
+    /// still carries the caller's `traceparent`, with its sampling decision.
+    #[tokio::test]
+    async fn test_executor_origin_request_carries_the_callers_unsampled_traceparent() {
+        const UNSAMPLED: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(json_response(200, format!("[{POST_1}]")))
+            .mount(&origin)
+            .await;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert("traceparent", http::HeaderValue::from_static(UNSAMPLED));
+        let scheduler_context = runtime_request_context::RequestContextBuilder::new(
+            runtime_request_context::Protocol::Http,
+        )
+        .from_headers(&headers)
+        .build();
+        let config = datafusion::prelude::SessionConfig::new().with_option_extension(
+            runtime_request_context::SpiceRequestContextConfig::from_request_context(
+                &scheduler_context,
+            ),
+        );
+        let ctx = datafusion::prelude::SessionContext::new_with_config(config);
+        ctx.register_table("posts", Arc::new(origin_provider(&origin)))
+            .expect("the HTTP table registers");
+
+        assert_eq!(
+            sql_rows(&ctx, "SELECT content FROM posts").await,
+            vec![row(&[POST_1])]
+        );
+        assert_eq!(
+            received_traceparents(&origin).await,
+            vec![vec![UNSAMPLED.to_string()]]
+        );
+    }
+
+    /// Each page after the first is fetched outside the response cache path,
+    /// and still carries the caller's `traceparent`.
+    #[tokio::test]
+    async fn test_every_page_carries_the_callers_traceparent() {
+        let origin = MockServer::start().await;
+        for (offset, body) in [
+            ("0", format!("[{POST_1},{POST_2}]")),
+            ("2", format!("[{POST_3}]")),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/posts"))
+                .and(query_param("offset", offset))
+                .respond_with(json_response(200, body))
+                .expect(1)
+                .mount(&origin)
+                .await;
+        }
+
+        let base_url = Url::parse(&format!("{}/posts", origin.uri()))
+            .expect("the mock server's URI is a valid URL");
+        let provider = HttpTableProvider::new(base_url, Client::new(), "json".to_string(), false)
+            .with_pagination(PaginationConfig {
+                query_params: Some("offset={offset}&limit={limit}".to_string()),
+                page_size: Some(2),
+                use_link_header: false,
+                ..Default::default()
+            })
+            .expect("pagination config");
+        let ctx = traced_session("posts", provider, CALLER_TRACEPARENT);
+        assert_eq!(
+            sql_rows(&ctx, "SELECT content FROM posts ORDER BY content")
+                .await
+                .len(),
+            3
+        );
+
+        origin.verify().await;
+        assert_eq!(
+            received_traceparents(&origin).await,
+            vec![
+                vec![CALLER_TRACEPARENT.to_string()],
+                vec![CALLER_TRACEPARENT.to_string()],
+            ]
+        );
+    }
+
+    /// A query with no trace context sends no `traceparent`.
+    #[tokio::test]
+    async fn test_untraced_query_sends_no_traceparent() {
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(json_response(200, format!("[{POST_1}]")))
+            .mount(&origin)
+            .await;
+
+        let ctx = http_session("posts", origin_provider(&origin));
+        sql_rows(&ctx, "SELECT content FROM posts").await;
+
+        assert_eq!(
+            received_traceparents(&origin).await,
+            vec![Vec::<String>::new()]
+        );
+    }
+
+    /// A `traceparent` the dataset sets in its own headers is sent as written:
+    /// the caller's trace context does not replace it or add a second value.
+    #[tokio::test]
+    async fn test_configured_traceparent_header_is_not_replaced() {
+        const CONFIGURED: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(json_response(200, format!("[{POST_1}]")))
+            .mount(&origin)
+            .await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", HeaderValue::from_static(CONFIGURED));
+        let ctx = traced_session(
+            "posts",
+            origin_provider(&origin).with_headers(headers),
+            CALLER_TRACEPARENT,
+        );
+        sql_rows(&ctx, "SELECT content FROM posts").await;
+
+        assert_eq!(
+            received_traceparents(&origin).await,
+            vec![vec![CONFIGURED.to_string()]]
+        );
+    }
+
     /// A `request_query` filter is sent to the origin exactly as written, in
     /// whichever order its parameters appear. Re-ordering it (say, sorting) would
     /// still fetch the right body but stamp every row's `request_query` with a
@@ -7596,7 +8643,11 @@ mod tests {
         match err {
             DataFusionError::Plan(message) => {
                 assert!(message.contains("does not match any allowed path patterns"));
-                assert!(message.contains("/admin/users"));
+                assert!(message.contains("'/api/*'"), "names the allowed patterns");
+                assert!(
+                    !message.contains("/admin/users"),
+                    "repeats the rejected path: {message}"
+                );
             }
             other => panic!("Unexpected error: {other:?}"),
         }
@@ -10262,6 +11313,8 @@ mod tests {
     fn empty_fetch_result() -> HttpFetchResult {
         HttpFetchResult {
             content: String::new(),
+            _reservation: datafusion::execution::memory_pool::MemoryConsumer::new("test")
+                .register(&crate::http::provider::test_memory_pool()),
             directives: CacheDirectives::default(),
             response_age: None,
             age_measured_at: Instant::now(),
@@ -10808,6 +11861,8 @@ mod tests {
         );
         let fetch_result = HttpFetchResult {
             content: String::new(),
+            _reservation: datafusion::execution::memory_pool::MemoryConsumer::new("test")
+                .register(&crate::http::provider::test_memory_pool()),
             directives: CacheDirectives::default(),
             response_age: None,
             age_measured_at: Instant::now(),
@@ -10883,6 +11938,8 @@ mod tests {
         ];
         let fetch_result = HttpFetchResult {
             content: String::new(),
+            _reservation: datafusion::execution::memory_pool::MemoryConsumer::new("test")
+                .register(&crate::http::provider::test_memory_pool()),
             directives: CacheDirectives::default(),
             response_age: None,
             age_measured_at: Instant::now(),
@@ -10908,10 +11965,7 @@ mod tests {
     ///
     /// Enables all filter types (path, query, body, headers) so that
     /// `with_expanded_params` validation passes for any column.
-    fn make_exec(
-        partitions: Vec<PartitionSpec>,
-        max_request_partitions: Option<usize>,
-    ) -> HttpExec {
+    fn make_exec(partitions: Vec<PartitionSpec>, max_request_partitions: usize) -> HttpExec {
         let provider = base_provider()
             .with_allowed_paths(["/*"])
             .expect("valid path glob")
@@ -10930,7 +11984,10 @@ mod tests {
 
     #[test]
     fn content_builder_preserves_utf8_empty_nul_and_duplicate_values() {
-        let plain = make_exec(vec![(None, None, None, None)], None);
+        let plain = make_exec(
+            vec![(None, None, None, None)],
+            DEFAULT_MAX_REQUEST_PARTITIONS,
+        );
         let (cached, _) = plain.for_cache_fetch();
         let rows: Vec<String> = ["", "雪🌶", "before\0after", "same", "same"]
             .into_iter()
@@ -10979,7 +12036,10 @@ mod tests {
 
     #[test]
     fn cache_fetch_metadata_matches_plain_http() {
-        let plain = make_exec(vec![(None, None, None, None)], None);
+        let plain = make_exec(
+            vec![(None, None, None, None)],
+            DEFAULT_MAX_REQUEST_PARTITIONS,
+        );
         let (cached, completion) = plain.for_cache_fetch();
         let rows = vec!["same".to_string(), "same".to_string()];
         for query in [None, Some("")] {
@@ -11097,7 +12157,10 @@ mod tests {
 
     #[test]
     fn test_with_expanded_params_request_path() {
-        let exec = make_exec(vec![(None, None, None, None)], None);
+        let exec = make_exec(
+            vec![(None, None, None, None)],
+            DEFAULT_MAX_REQUEST_PARTITIONS,
+        );
         let result = exec
             .with_expanded_params("request_path", &["/a".to_string(), "/b".to_string()])
             .expect("expand should succeed");
@@ -11118,7 +12181,7 @@ mod tests {
                 (Some("/a".to_string()), None, None, None),
                 (Some("/b".to_string()), None, None, None),
             ],
-            None,
+            DEFAULT_MAX_REQUEST_PARTITIONS,
         );
         let result = exec
             .with_expanded_params(
@@ -11155,7 +12218,10 @@ mod tests {
     /// counter as its template, not a fresh one, for that fallback to see it.
     #[test]
     fn test_with_expanded_params_shares_metrics_with_template() {
-        let exec = make_exec(vec![(None, None, None, None)], None);
+        let exec = make_exec(
+            vec![(None, None, None, None)],
+            DEFAULT_MAX_REQUEST_PARTITIONS,
+        );
         let expanded = exec
             .with_expanded_params("request_path", &["/a".to_string(), "/b".to_string()])
             .expect("expand should succeed");
@@ -11185,12 +12251,25 @@ mod tests {
                 (Some("/a".to_string()), None, None, None),
                 (Some("/b".to_string()), None, None, None),
             ],
-            Some(3),
+            3,
         );
 
-        _ = exec
+        let error = exec
             .with_expanded_params("request_query", &["q=1".to_string(), "q=2".to_string()])
             .expect_err("should exceed max_request_partitions");
+        assert!(
+            crate::refusal::is_request_bound_refusal(&error),
+            "the refusal keeps its type: {error:?}"
+        );
+        let DataFusionError::External(refused) = error else {
+            panic!("expected a typed refusal, got {error:?}");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "Failed to run the query on this dataset (https): the values a subquery supplied for request_query combine into 4 requests, more than the 3 allowed. Filter the subquery, or set `max_request_partitions` on the dataset. See: https://spiceai.org/docs/components/data-connectors/https"
+        );
+        assert_eq!(thousands(90_000), "90,000");
+        assert_eq!(thousands(1_000), "1,000");
     }
 
     type PartitionAccessor = Box<dyn Fn(&PartitionSpec) -> &Option<String>>;
@@ -11214,7 +12293,10 @@ mod tests {
         ];
 
         for (test_value, col_name, accessor) in &cases {
-            let exec = make_exec(vec![(None, None, None, None)], None);
+            let exec = make_exec(
+                vec![(None, None, None, None)],
+                DEFAULT_MAX_REQUEST_PARTITIONS,
+            );
             let result = exec
                 .with_expanded_params(col_name, &[test_value.to_string()])
                 .unwrap_or_else(|e| panic!("expand for {col_name} should succeed: {e}"));
@@ -11257,7 +12339,10 @@ mod tests {
 
     #[test]
     fn test_with_expanded_params_unknown_column_errors() {
-        let exec = make_exec(vec![(Some("/orig".to_string()), None, None, None)], None);
+        let exec = make_exec(
+            vec![(Some("/orig".to_string()), None, None, None)],
+            DEFAULT_MAX_REQUEST_PARTITIONS,
+        );
         let _ = exec
             .with_expanded_params("nonexistent_column", &["x".to_string()])
             .expect_err("unknown column should error");

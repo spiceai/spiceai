@@ -16,13 +16,20 @@ limitations under the License.
 #![allow(clippy::missing_errors_doc)]
 #![recursion_limit = "256"]
 
+// Windows users run `spiced` under WSL or in Docker, and the Windows `spice` CLI
+// connects to it.
+#[cfg(windows)]
+compile_error!(
+    "spiced does not build for native Windows. Run it under WSL or in Docker. See: https://spiceai.org/docs/installation"
+);
+
 use ::tools::SpiceModelTool;
 use ::tools::naming::{decode_tool_name, encode_tool_name};
 use ::tools::rename::with_name;
 use async_stream::stream;
 use datafusion_expr::Expr;
 use datafusion_proto::bytes::Serializeable;
-use init::scheduler::ScheduleRegistry;
+use init::scheduler::{DatasetScheduleWaiters, ScheduleRegistry};
 use spicepod::component::runtime::TelemetryConfig;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -45,6 +52,7 @@ use crate::datafusion::DataFusion;
 use crate::datafusion::DeferredRefreshOutcome;
 use crate::datafusion::error::format_datafusion_error;
 use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
+use crate::model::LLMMessagesModelStore;
 use crate::model::LLMResponsesModelStore;
 use crate::{auth::EndpointAuth, dataconnector::DataConnector};
 
@@ -75,9 +83,9 @@ use model::{EmbeddingModelStore, LLMChatCompletionsModelStore};
 
 use crate::tools::{Tooling, factory::default_available_catalogs};
 pub use notify::Error as NotifyError;
+use runtime_status::ComponentStatus;
 use runtime_tls::TlsConfig;
 use snafu::prelude::*;
-use status::ComponentStatus;
 
 use tokio::sync::{RwLock, oneshot::error::RecvError};
 use tokio_util::sync::CancellationToken;
@@ -109,6 +117,7 @@ pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
 mod http;
+pub use http::host_policy::no_authentication_message as http_no_authentication_message;
 pub use http::v1::datasets::dataset_infos_with_status;
 
 pub mod http_types {
@@ -123,9 +132,11 @@ pub mod jobs;
 mod management;
 mod metrics_server;
 pub mod model;
-mod object_store_state;
 pub mod opentelemetry;
-pub mod otel_push_exporter;
+pub mod opentelemetry_logs;
+pub mod opentelemetry_store;
+// Moved to `runtime-otel-push`; re-exported so `runtime::otel_push_exporter` still resolves.
+pub use runtime_otel_push as otel_push_exporter;
 // Host/container resource introspection lives in `runtime-resources`; it names
 // nothing from the runtime. Re-exported so `crate::resource_monitor::…` resolves.
 pub mod resource_monitor {
@@ -149,9 +160,12 @@ pub(crate) mod secrets {
     pub use runtime_secrets::*;
 }
 pub mod cluster;
-mod secrets_preflight;
+mod server_timing;
 pub mod spice_metrics;
-pub mod status;
+// The status tracker lives in `runtime-status`. Aliased so `runtime::status::…`
+// (used by tests, `spiced` and grouped `crate::{status, …}` imports) still resolves.
+pub use runtime_status as status;
+mod state_location;
 pub mod task_history;
 pub mod token_providers;
 pub mod tools;
@@ -319,6 +333,57 @@ pub enum Error {
     #[snafu(display("Unable to create view: {reason}"))]
     UnableToCreateView { reason: String },
 
+    /// A dataset selects the `duckdb` vector engine, removed in v2.5. Only that dataset
+    /// fails to load.
+    #[snafu(display(
+        "Failed to load dataset '{}': {}",
+        dataset.escape_debug(),
+        runtime_component::vector_engine::removed_vector_engine_message()
+    ))]
+    DatasetVectorEngineRemoved { dataset: String },
+
+    /// A view selects the `duckdb` vector engine, removed in v2.5. Only that view fails
+    /// to load.
+    #[snafu(display(
+        "Failed to load view '{}': {}",
+        view_name.escape_debug(),
+        runtime_component::vector_engine::removed_vector_engine_message()
+    ))]
+    ViewVectorEngineRemoved { view_name: String },
+
+    /// A dataset reads only acceleration snapshots (`refresh_mode: snapshot` or
+    /// `file_format: snapshot`), which are disabled. Only that dataset fails to load.
+    #[snafu(display(
+        "Failed to load dataset '{}': {}",
+        dataset.escape_debug(),
+        runtime_acceleration::snapshot::disabled::snapshot_only_dataset_message(setting)
+    ))]
+    DatasetReadsOnlySnapshots {
+        dataset: String,
+        setting: &'static str,
+    },
+
+    /// A dataset's acceleration sets an engine removed in v2.5. Only that dataset fails to
+    /// load: Spice never switches it to Cayenne on its own.
+    #[snafu(display(
+        "Failed to load dataset '{dataset}': {}",
+        runtime_acceleration::removed_engine_message(engine)
+    ))]
+    AcceleratedDatasetEngineRemoved {
+        dataset: String,
+        engine: &'static str,
+    },
+
+    /// A view's acceleration sets an engine removed in v2.5.
+    #[snafu(display(
+        "Failed to load view '{view_name}': {}",
+        runtime_acceleration::removed_engine_message(engine)
+    ))]
+    AcceleratedViewEngineRemoved {
+        view_name: String,
+        engine: &'static str,
+    },
+
     #[snafu(display(
         "Specify the SQL string for view {name} using either `sql: SELECT * FROM...` inline or as a file reference with `sql_ref: my_view.sql`"
     ))]
@@ -348,7 +413,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Failed to register dataset {dataset_name} ({connector}): durable write-back needs a source that can apply a delivered row in one atomic step, and the {connector} connector cannot yet. Delivering as a separate delete and insert lets the deleted state echo back over CDC, which can silently drop a committed write. Remove 'on_conflict' to keep writes on the accelerator, or use a different 'acceleration.write_mode'. See: https://spiceai.org/docs/reference/spicepod/datasets#acceleration"
+        "Failed to register dataset {dataset_name} ({connector}): durable write-back needs a source that can apply a delivered row in one atomic step, and the {connector} connector cannot yet. Delivering as a separate delete and insert lets the deleted state echo back over CDC, which can silently drop a committed write. Set 'acceleration.write_mode: write_through' to send writes to the source directly instead, and also set 'access: read' if the source does not accept writes. See: https://spiceai.org/docs/reference/spicepod/datasets#acceleration"
     ))]
     DurableWriteBackUnsupportedBySource {
         dataset_name: String,
@@ -362,6 +427,17 @@ pub enum Error {
         dataset_name: String,
         connector: String,
         retention_setting: String,
+    },
+
+    #[snafu(display(
+        "Failed to register dataset {dataset_name} ({connector}): '{param}: none' turns off the primary-key check Cayenne uses to replace a stored row, but {consequence}. {advice} See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    PkConflictDetectionDisabled {
+        dataset_name: String,
+        connector: String,
+        param: String,
+        consequence: String,
+        advice: String,
     },
 
     #[snafu(display(
@@ -596,6 +672,17 @@ pub enum Error {
     ))]
     FullTextSearchRequiresAcceleration { dataset_name: String },
 
+    #[snafu(display(
+        "Dataset '{dataset_name}' sets `{setting}`, which keeps its data on object storage, but a sidecar serves data only from memory and local disk; the cluster it reads from serves object-storage tiers. Remove `{setting}` from the sidecar's Spicepod, or start Spice without `--role sidecar`."
+    ))]
+    SidecarColdTier {
+        dataset_name: String,
+        setting: &'static str,
+    },
+
+    #[snafu(display("{reason}"))]
+    StateLocationRefused { reason: String },
+
     #[snafu(display("Failed to start Ballista scheduler: {source}"))]
     FailedToStartClusterScheduler {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -643,26 +730,16 @@ pub struct LogErrors(pub bool);
 
 /// State of the initial [`Runtime::load_components`] pass.
 ///
-/// The load has no deadline: `load_dataset` retries a transient failure for as
-/// long as the runtime is up, so a spicepod the runtime cannot satisfy — an
-/// unreachable source, a `${ secrets:… }` reference nothing resolves — leaves
-/// the load running indefinitely. A caller holding the configuration that fixes
-/// that (Spice Cloud Connect applying a deployment) needs to supersede the load
-/// rather than race it: a load left running keeps registering datasets from the
-/// app it started against, after a new app has replaced it.
-///
 /// `in_flight` starts `true` — a load is pending from the moment the runtime
-/// exists — so a supersede that lands before the load begins still stops it,
-/// and `load_components` returns without starting.
+/// exists — and turns `false` once the load is over, however it ends. See
+/// [`Runtime::initial_load_in_flight`].
 struct InitialLoad {
-    cancel: CancellationToken,
     in_flight: AtomicBool,
 }
 
 impl Default for InitialLoad {
     fn default() -> Self {
         Self {
-            cancel: CancellationToken::new(),
             in_flight: AtomicBool::new(true),
         }
     }
@@ -684,9 +761,9 @@ pub struct Runtime {
     /// keeping the read-lock-for-diff / write-lock-for-swap discipline, so the
     /// diff phase can still read the app `RwLock` without deadlocking.
     apply_app_lock: Arc<tokio::sync::Mutex<()>>,
-    /// State of the process's one-time initial component load, so a caller that
-    /// cannot wait for it can stop it. See [`Runtime::supersede_initial_load`].
-    /// Shared, not copied, so every clone of the runtime supersedes the same load.
+    /// State of the process's one-time initial component load. See
+    /// [`Runtime::initial_load_in_flight`]. Shared, not copied, so every clone of
+    /// the runtime reports the same load.
     initial_load: Arc<InitialLoad>,
     df: Arc<DataFusion>,
     llm_runtime_stores: Arc<model::LlmRuntimeStores>,
@@ -695,7 +772,7 @@ pub struct Runtime {
     /// Registered reranker models (native cross-encoders, reranker-API
     /// providers). Consumed by the `rerank()` UDTF; may be empty when only
     /// LLM-as-reranker usage is needed — chat models are resolved from
-    /// `completion_llms` as a fallback.
+    /// `completion_llms`, then evaluation models from `evaluate_models`, as fallbacks.
     rerankers: Arc<RwLock<RerankerModelStore>>,
     workers: WorkerRegistry,
     tools: Arc<RwLock<HashMap<String, Tooling>>>,
@@ -725,6 +802,7 @@ pub struct Runtime {
     token_provider_registry: Arc<TokenProviderRegistry>,
 
     schedulers: Arc<ScheduleRegistry>,
+    dataset_schedule_waiters: Arc<DatasetScheduleWaiters>,
 
     /// When the runtime is part of a distributed cluster, this holds the node-specific information. It is `None` for stand-alone runtimes.
     distributed: Option<DistributedNode>,
@@ -740,6 +818,31 @@ pub struct Runtime {
     /// The dataset loads still retrying, so a Spicepod change can stop the load
     /// of a configuration it replaces or removes.
     dataset_loads: Arc<init::dataset_loads::DatasetLoads>,
+    /// The datasets a catalog synthesized for its tables (catalog-level
+    /// acceleration), by name. They are not in the Spicepod, so a reload that
+    /// looks a dataset up by name (a change of writer) finds them here.
+    synthesized_datasets:
+        Arc<parking_lot::RwLock<HashMap<TableReference, Arc<crate::component::dataset::Dataset>>>>,
+    /// The model loads in progress, so a Spicepod change can stop the load of a
+    /// configuration it replaces or removes.
+    model_loads: Arc<init::model::LoadTasks>,
+    /// The Spicepod tool loads in progress, so a Spicepod change can stop the load of a
+    /// configuration it replaces or removes.
+    tool_loads: Arc<init::model::LoadTasks>,
+    /// The embedding model loads in progress, kept apart from `model_loads` because a model and
+    /// an embedding model can share a name.
+    embedding_loads: Arc<init::model::LoadTasks>,
+    /// The reranker loads in progress.
+    reranker_loads: Arc<init::model::LoadTasks>,
+    /// The catalog loads in progress, so a Spicepod change can stop the load of a
+    /// configuration it replaces or removes.
+    catalog_loads: Arc<init::model::LoadTasks>,
+    /// Names of the SQL functions registered for `as_sql` tools.
+    tool_udfs: Arc<parking_lot::Mutex<HashSet<String>>>,
+    /// The installed app's `row_id` keys, read by `/v1/search` and `vector_search`.
+    search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys,
+    /// Startup view registrations still waiting, cancelled when a Spicepod change replaces or removes the view.
+    view_loads: Arc<init::view_loads::ViewLoads>,
 
     /// Handle for resolving the spicepod `TelemetryConfig` for anonymous
     /// telemetry. For executors this is set after the app definition is
@@ -750,6 +853,9 @@ pub struct Runtime {
     /// The engines found to have created the snapshots of datasets that read snapshots
     /// (`file_format: snapshot`), which building those datasets needs.
     snapshot_sources: Arc<component::dataset::snapshot_source::SnapshotSourceRegistry>,
+
+    /// The startup check of `runtime.state.location`, when it is set.
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
 }
 
 impl Debug for Runtime {
@@ -773,6 +879,12 @@ impl Runtime {
     #[must_use]
     pub fn datafusion(&self) -> Arc<DataFusion> {
         Arc::clone(&self.df)
+    }
+
+    /// The `--role` this runtime started with. A Spicepod reload cannot change it.
+    #[must_use]
+    pub fn role(&self) -> config::Role {
+        self.df.role()
     }
 
     #[must_use]
@@ -825,35 +937,65 @@ impl Runtime {
         Arc::clone(&self.rerankers)
     }
 
-    /// How each loaded model supports the Responses API, including which models are
-    /// evaluation-only.
+    /// What each loaded model can serve, by model name.
     #[must_use]
-    pub fn responses_api_support(
-        &self,
-    ) -> Arc<RwLock<HashMap<String, crate::model::ResponsesApiSupport>>> {
-        self.llm_runtime_stores.responses_api_support()
+    pub fn model_capabilities(&self) -> Arc<RwLock<model_capabilities::CapabilityStore>> {
+        self.llm_runtime_stores.capabilities()
     }
 
-    pub async fn responses_api_support_for_model(
+    /// What answers `/v1/responses` for model `name`: its own Responses API, or, for a chat
+    /// model whose provider has none, its chat completions, by translation.
+    ///
+    /// # Errors
+    ///
+    /// Returns why `name` cannot answer when it serves neither.
+    pub async fn responses_model(
         &self,
-        model_name: &str,
-    ) -> Option<crate::model::ResponsesApiSupport> {
-        self.llm_runtime_stores
-            .responses_api_support()
-            .read()
-            .await
-            .get(model_name)
-            .cloned()
+        name: &str,
+    ) -> Result<Arc<dyn llms::responses::Responses>, model_capabilities::Refusal> {
+        use model_capabilities::{Capability, Refusal, require};
+
+        let capabilities = self.llm_runtime_stores.capabilities();
+        let capabilities = capabilities.read().await;
+        let responses = self.llm_runtime_stores.responses_llms();
+        let own = require(
+            &capabilities,
+            &*responses.read().await,
+            name,
+            Capability::Responses,
+        );
+        let through_chat = match &own {
+            Err(Refusal::Unsupported(found)) => found.has(Capability::Chat),
+            // A worker router serves chat completions without a capability entry of its own.
+            Err(Refusal::NotFound) => true,
+            Ok(_) | Err(Refusal::Unavailable) => false,
+        };
+        if !through_chat {
+            return own;
+        }
+        let chat = self.llm_runtime_stores.completion_llms();
+        require(&capabilities, &*chat.read().await, name, Capability::Chat).map(|chat| {
+            Arc::new(model::ResponsesViaChat::new(chat)) as Arc<dyn llms::responses::Responses>
+        })
     }
 
+    /// The models `/v1/responses` serves: those [`Self::responses_model`] answers for, of the
+    /// models and the worker routers that serve chat completions.
     pub async fn responses_supported_model_names(&self) -> HashSet<String> {
-        self.llm_runtime_stores
-            .responses_api_support()
-            .read()
-            .await
-            .iter()
-            .filter_map(|(name, support)| support.supports_responses_api().then_some(name.clone()))
-            .collect()
+        let names: HashSet<String> = {
+            let capabilities = self.llm_runtime_stores.capabilities();
+            let capabilities = capabilities.read().await;
+            let chat = self.llm_runtime_stores.completion_llms();
+            let chat = chat.read().await;
+            capabilities.keys().chain(chat.keys()).cloned().collect()
+        };
+        let mut served = HashSet::with_capacity(names.len());
+        for name in names {
+            if self.responses_model(&name).await.is_ok() {
+                served.insert(name);
+            }
+        }
+        served
     }
 
     #[must_use]
@@ -863,9 +1005,20 @@ impl Runtime {
         self.llm_runtime_stores.rate_controllers()
     }
 
+    /// This node's rank in each loaded model split across several nodes, by model name.
+    #[must_use]
+    pub fn model_node_ranks(&self) -> Arc<RwLock<HashMap<String, usize>>> {
+        self.llm_runtime_stores.node_ranks()
+    }
+
     #[must_use]
     pub fn responses_llms(&self) -> Arc<RwLock<LLMResponsesModelStore>> {
         self.llm_runtime_stores.responses_llms()
+    }
+
+    #[must_use]
+    pub fn messages_llms(&self) -> Arc<RwLock<LLMMessagesModelStore>> {
+        self.llm_runtime_stores.messages_llms()
     }
 
     #[must_use]
@@ -893,6 +1046,13 @@ impl Runtime {
     #[must_use]
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
         Arc::clone(&self.accelerator_engine_registry)
+    }
+
+    /// The startup check of `runtime.state.location`, when it is set.
+    pub(crate) fn state_location_check(
+        &self,
+    ) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
     }
 
     /// The engines of the snapshot sources this runtime has resolved.
@@ -952,22 +1112,39 @@ impl Runtime {
         }
     }
 
+    /// Adds `assignments` to the partitions this executor holds and loads the
+    /// tables whose partitions change. Partitions the scheduler pushed earlier
+    /// are kept: the scheduler removes a partition by an explicit update.
     pub async fn set_partition_assignments(&self, assignments: PartitionAssignments) {
         if let Some(DistributedNode::Executor {
             partition_assignments,
+            assignment_updates,
             ..
         }) = self.distributed.as_ref()
         {
+            let _applying = assignment_updates.lock().await;
             let mut guard = partition_assignments.write().await;
-            guard.clone_from(&assignments);
+            let mut changed = Vec::new();
+            for (table, partitions) in assignments {
+                let held = guard.entry(table.clone()).or_default();
+                let before = held.len();
+                for partition in partitions {
+                    if !held.contains(&partition) {
+                        held.push(partition);
+                    }
+                }
+                if held.len() != before {
+                    changed.push(table);
+                }
+            }
+            let merged = guard.clone();
             drop(guard); // drop lock before updating tables
 
-            self.record_executor_assigned_partitions(&assignments);
+            self.record_executor_assigned_partitions(&merged);
 
-            // Update all assigned tables
-            for table in assignments.keys() {
+            for table in changed {
                 if let Err(e) = self
-                    .update_partition_refresh_sql(table.clone(), &assignments)
+                    .update_partition_refresh_sql(table.clone(), &merged)
                     .await
                 {
                     tracing::warn!("Failed to update partition refresh SQL for {table}: {e}");
@@ -1006,6 +1183,7 @@ impl Runtime {
     ) -> Result<()> {
         let Some(DistributedNode::Executor {
             partition_assignments,
+            assignment_updates,
             ..
         }) = self.distributed.as_ref()
         else {
@@ -1017,6 +1195,7 @@ impl Runtime {
             // misconfigured here.
             return Ok(());
         };
+        let _applying = assignment_updates.lock().await;
 
         // Compute the prospective post-update state from a snapshot of the
         // current map. We apply the DataFusion filter updates against this
@@ -1064,19 +1243,29 @@ impl Runtime {
             }
         }
 
-        let affected_tables: HashSet<_> = new_partitions
-            .keys()
-            .chain(removed_partitions.keys())
-            .collect();
+        // Tables whose partitions this update changes load them. An update
+        // that repeats what the executor already holds (the scheduler re-sends
+        // partitions it has no load report for) repairs that report instead.
+        let (affected_tables, repeated_tables): (
+            HashSet<ResolvedTableReference>,
+            HashSet<ResolvedTableReference>,
+        ) = {
+            let current = partition_assignments.read().await;
+            new_partitions
+                .keys()
+                .chain(removed_partitions.keys())
+                .map(|table_name| {
+                    TableReference::parse_str(table_name)
+                        .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+                })
+                .partition(|table| current.get(table) != prospective.get(table))
+        };
 
         // Apply DataFusion filter updates against the prospective state. If any
         // fails, the shared partition_assignments map is not modified — the
         // scheduler retries the update and we'll re-attempt all tables.
-        for table_name in affected_tables {
-            let resolved = TableReference::parse_str(table_name)
-                .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
-
-            self.update_partition_refresh_sql(resolved.clone(), &prospective)
+        for resolved in affected_tables {
+            self.update_partition_refresh_sql(resolved, &prospective)
                 .await?;
         }
 
@@ -1085,8 +1274,75 @@ impl Runtime {
         // All filter updates succeeded — commit the new routing state. Last
         // step so the planner's view of executor partitions never gets ahead
         // of what the AcceleratedTables actually know about.
-        *partition_assignments.write().await = prospective;
+        *partition_assignments.write().await = prospective.clone();
+
+        for resolved in repeated_tables {
+            self.repair_partition_load(resolved, &prospective).await?;
+        }
         Ok(())
+    }
+
+    /// Answers a scheduler that re-sent partitions of `table` this executor
+    /// already holds because it has no report of them loaded: replays the
+    /// report of the load of the current partitions, or loads them again when
+    /// no load of them finished (it failed) and none is running. Does nothing
+    /// before the table's initial load reports, which reports on its own.
+    async fn repair_partition_load(
+        &self,
+        table: ResolvedTableReference,
+        assignments: &PartitionAssignments,
+    ) -> Result<()> {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return Ok(());
+        };
+        let table_name = table.to_string();
+        if broadcaster.is_loading(&table_name) {
+            return Ok(());
+        }
+        let Some(loaded) = broadcaster.loaded_partitions(&table_name).await else {
+            return Ok(());
+        };
+        let assigned: HashSet<Vec<u8>> = assignments
+            .get(&table)
+            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if loaded.into_iter().collect::<HashSet<_>>() == assigned {
+            let sent = broadcaster.rebroadcast_partitions_loaded(&table_name).await;
+            tracing::debug!("Re-sent PartitionsLoaded for {table_name} to {sent} scheduler(s)");
+            return Ok(());
+        }
+        tracing::info!("Loading the assigned partitions of {table_name} again");
+        self.update_partition_refresh_sql(table, assignments).await
+    }
+
+    /// Loads the partitions of `table` assigned while its initial load read
+    /// `loaded`, the partitions that load filtered to.
+    pub(crate) async fn load_partitions_assigned_during_initial_load(
+        &self,
+        table: ResolvedTableReference,
+        loaded: &[Expr],
+    ) -> Result<()> {
+        let Some(DistributedNode::Executor {
+            partition_assignments,
+            assignment_updates,
+            ..
+        }) = self.distributed.as_ref()
+        else {
+            return Ok(());
+        };
+        let _applying = assignment_updates.lock().await;
+        let current = partition_assignments.read().await.clone();
+        let loaded: HashSet<&Expr> = loaded.iter().collect();
+        let assigned: HashSet<&Expr> = current
+            .get(&table)
+            .map(|exprs| exprs.iter().collect())
+            .unwrap_or_default();
+        if loaded == assigned {
+            return Ok(());
+        }
+        self.update_partition_refresh_sql(table, &current).await
     }
 
     pub(crate) async fn update_partition_refresh_sql(
@@ -1129,75 +1385,80 @@ impl Runtime {
         // Capturing later would tie the ack to whatever the name resolves to by
         // then, which is a different table if a rebuild has landed in between.
         let instance = self.datafusion().capture_table_instance(&table_ref).await;
+        let table_name = table.to_string();
+        let broadcaster = self.executor_outbound_broadcaster();
+        // Dropping the guard ends the load, including when this future is
+        // cancelled before the completion task below takes it over.
+        let load = broadcaster
+            .as_ref()
+            .map(|broadcaster| broadcaster.start_load(&table_name));
 
         // Propagate the filter-update error so the caller (and the executor's
         // ack to the scheduler) sees the failure rather than just logging it.
-        self.datafusion()
-            .update_partition_filters(table_ref.clone(), partition_filters)
-            .await
-            .map_err(|source| Error::UnableToUpdateClusterPartitionFilters {
-                table: table.to_string(),
-                source: Box::new(source),
-            })?;
-
-        tracing::info!("Updated partition assignments for {table}");
-
         // Trigger a refresh to load the data for the new partitions, capturing
         // the completion notifier so we can ack the scheduler with a
         // `PartitionsLoaded` once the accelerated table has actually finished
-        // loading. Refresh failures are non-fatal — the assignment is still
-        // valid; data just hasn't been pulled yet, so we skip the ack.
-        let notifier = match self.datafusion().refresh_table(&table_ref, None).await {
-            Ok(notifier) => notifier,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to trigger refresh for {table} after updating partitions: {e}"
-                );
-                return Ok(());
-            }
-        };
+        // loading. A refresh that cannot start fails the update, so the
+        // scheduler sends it again rather than count it delivered.
+        let started = async {
+            self.datafusion()
+                .update_partition_filters(table_ref.clone(), partition_filters)
+                .await
+                .map_err(|source| Error::UnableToUpdateClusterPartitionFilters {
+                    table: table_name.clone(),
+                    source: Box::new(source),
+                })?;
+            tracing::info!("Updated partition assignments for {table}");
+            self.datafusion()
+                .refresh_table(&table_ref, None)
+                .await
+                .map_err(|source| Error::UnableToUpdateClusterPartitionFilters {
+                    table: table_name.clone(),
+                    source: Box::new(source),
+                })
+        }
+        .await;
+        let notifier = started?;
 
         // Snapshot the partition exprs assigned to us for this table, encoded
         // the same way the scheduler encodes them when sending UpdatePartitions
         // (`Expr::to_bytes()`). `partition_value_to_bytes` sorts entries by
         // key so the encoding is deterministic across re-serialization.
-        let table_str = table.to_string();
         let partition_expr_bytes: Vec<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_str))
+            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
             .unwrap_or_default();
 
-        if let Some(broadcaster) = self.executor_outbound_broadcaster() {
+        if let (Some(broadcaster), Some(load)) = (broadcaster, load) {
             // Send the ack even when `partition_expr_bytes` is empty — a
             // legitimately empty assignment (e.g. zero-partition source, or
             // partitions that all failed to serialize) still needs to flip
             // the scheduler-side readiness gate via the
             // `is_table_loaded`/`updated_at` shortcut. Suppressing the empty
             // case here would leave the dataset stuck in `Refreshing`.
-            let table_name = table.to_string();
             let df = self.datafusion();
             tokio::spawn(async move {
                 // Acking readiness for a table that did not load this partition
                 // set tells the scheduler a lie it then caches, so wait for the
                 // refresh *and* re-resolve the table before broadcasting.
-                match df.await_refresh_completion(instance, notifier).await {
-                    DeferredRefreshOutcome::Apply => {}
+                let loaded = match df.await_refresh_completion(instance, notifier).await {
+                    DeferredRefreshOutcome::Apply => true,
                     DeferredRefreshOutcome::Abandoned => {
                         // The table was removed before the refresh we triggered
                         // landed, so the partition set was never loaded.
                         tracing::debug!(
                             "{table_name} was removed before its partition refresh completed; not broadcasting PartitionsLoaded."
                         );
-                        return;
+                        false
                     }
                     DeferredRefreshOutcome::Failed => {
                         // A one-shot refresh failed. Advertising those
                         // partitions as queryable would tell the scheduler a
                         // lie it then caches.
-                        tracing::debug!(
+                        tracing::warn!(
                             "{table_name} partition refresh failed terminally; not broadcasting PartitionsLoaded."
                         );
-                        return;
+                        false
                     }
                     DeferredRefreshOutcome::TableChanged => {
                         // A refresh did land, but not on the table this ack is
@@ -1206,17 +1467,24 @@ impl Runtime {
                         tracing::debug!(
                             "{table_name} was removed or rebuilt after its partition refresh completed; not broadcasting PartitionsLoaded."
                         );
-                        return;
+                        false
                     }
+                };
+                if loaded {
+                    // Statistics flow via the periodic ExecutorStatistics
+                    // reporter, not this readiness ack.
+                    let sent = broadcaster
+                        .broadcast_partitions_loaded(
+                            table_name.clone(),
+                            partition_expr_bytes,
+                            load.load_sequence(),
+                        )
+                        .await;
+                    tracing::debug!(
+                        "Broadcast PartitionsLoaded for {table_name} to {sent} scheduler(s)"
+                    );
                 }
-                // Statistics flow via the periodic ExecutorStatistics reporter, not
-                // this readiness ack.
-                let sent = broadcaster
-                    .broadcast_partitions_loaded(table_name.clone(), partition_expr_bytes)
-                    .await;
-                tracing::debug!(
-                    "Broadcast PartitionsLoaded for {table_name} to {sent} scheduler(s)"
-                );
+                drop(load);
             });
         }
 
@@ -1290,11 +1558,8 @@ impl Runtime {
             // are cayenne *catalog* tables (not spice.public datasets), so the
             // dataset partition-assignment map doesn't cover them; enumerate the
             // cayenne catalog directly. Also include any dataset assignments.
-            let mut tables: Vec<TableReference> = Vec::new();
-            #[cfg(not(windows))]
-            {
-                tables.extend(crate::cluster::discover_cayenne_tables(&df).await);
-            }
+            let mut tables: Vec<TableReference> =
+                crate::cluster::discover_cayenne_tables(&df).await;
             if let Some(assignments_lock) = self.partition_assignments() {
                 for resolved in assignments_lock.read().await.keys() {
                     tables.push(TableReference::full(
@@ -1406,6 +1671,20 @@ impl Runtime {
         }
     }
 
+    /// The shared slot [`Self::set_job_executor`] fills, for servers that start before the
+    /// scheduler installs its executor and so must resolve it per request.
+    ///
+    /// `None` when this runtime is not a cluster scheduler.
+    #[must_use]
+    pub(crate) fn job_executor_handle(
+        &self,
+    ) -> Option<Arc<tokio::sync::RwLock<Option<Arc<jobs::JobExecutor>>>>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler { job_executor, .. }) => Some(Arc::clone(job_executor)),
+            None | Some(DistributedNode::Executor { .. }) => None,
+        }
+    }
+
     /// Sets the job executor for async SQL queries.
     pub async fn set_job_executor(&self, executor: Arc<jobs::JobExecutor>) {
         match self.distributed.as_ref() {
@@ -1462,6 +1741,7 @@ impl Runtime {
     /// [`Runtime::init_cache_metrics`].
     pub fn init_component_metrics(&self) {
         runtime_metrics::publish_component_counters_at_zero();
+        runtime_state_location::metrics::init();
     }
 
     /// Requests a loaded extension, or will attempt to load it if part of the autoloaded extensions.
@@ -1505,6 +1785,16 @@ impl Runtime {
         tls_config: Option<Arc<TlsConfig>>,
         endpoint_auth: EndpointAuth,
     ) -> Result<()> {
+        // A request with no principal may call read-write tools only when the runtime
+        // authenticates no caller, as it may then write through `/v1/sql`.
+        ::tools::set_runtime_authenticates_callers(
+            endpoint_auth.http_auth.is_some()
+                || !matches!(
+                    endpoint_auth.identity_source,
+                    runtime_auth::IdentitySource::Anonymous
+                ),
+        );
+
         // Executors: mark cluster status Initializing before any await so a
         // concurrent `load_components` cannot report ready from dataset-only
         // status while task slots are still closed (Fix B for #11758).
@@ -1698,6 +1988,7 @@ impl Runtime {
                 executor_future,
                 flight_future,
                 health_http_future,
+                self.state_location_refusal(),
             )
             .map(|_| ());
         }
@@ -1789,7 +2080,8 @@ impl Runtime {
                 pods_watcher_future,
                 cache_maintenance_future,
                 cluster_future,
-                shutdown_signal_future
+                shutdown_signal_future,
+                self.state_location_refusal()
             ) {
                 Err(err) => Err(err),
                 _ => Ok(()),
@@ -1802,10 +2094,27 @@ impl Runtime {
             metrics_future,
             pods_watcher_future,
             cache_maintenance_future,
-            shutdown_signal_future
+            shutdown_signal_future,
+            self.state_location_refusal()
         ) {
             Err(err) => Err(err),
             _ => Ok(()),
+        }
+    }
+
+    /// Fails when the startup check refuses `runtime.state.location`, which
+    /// stops startup. Otherwise resolves once the check passes, or at shutdown.
+    async fn state_location_refusal(&self) -> Result<()> {
+        let Some(check) = &self.state_location_check else {
+            return Ok(());
+        };
+        let shutdown = self.status.shutdown_token();
+        tokio::select! {
+            refused = check.finished() => match refused {
+                Some(reason) => StateLocationRefusedSnafu { reason: reason.to_string() }.fail(),
+                None => Ok(()),
+            },
+            () = shutdown.cancelled() => Ok(()),
         }
     }
 
@@ -1910,32 +2219,6 @@ impl Runtime {
         }
     }
 
-    /// Abandon the initial component load.
-    ///
-    /// The load has no deadline — `load_dataset` retries a transient failure for
-    /// as long as the runtime is up — so a process that is on its way out (a
-    /// Spice Cloud deployment restarting onto a new spicepod) has to be able to
-    /// stop it: left running it keeps registering datasets from the
-    /// configuration being replaced, for the whole of the shutdown drain.
-    ///
-    /// Returns `true` only when this call is the one that stopped a pending or
-    /// running load, and `false` once the load has finished or was already
-    /// superseded.
-    ///
-    /// Components already registered when this fires stay registered; only the
-    /// load's remaining work is dropped.
-    pub fn supersede_initial_load(&self) -> bool {
-        if self.initial_load.in_flight.swap(false, Ordering::SeqCst) {
-            tracing::info!(
-                "Superseding the initial component load: a new configuration replaces the one being loaded"
-            );
-            self.initial_load.cancel.cancel();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Whether the initial component load is still running.
     ///
     /// While it is, what is registered is not yet what the loaded app describes,
@@ -1976,26 +2259,26 @@ impl Runtime {
         // round trip, and holding the guard across it stalls a writer (and
         // risks the write-preferring deadlock `Secrets::snapshot` documents).
         let secrets = secrets::Secrets::snapshot(&self.secrets).await;
-        secrets_preflight::run(&app, &secrets).await;
+        runtime_secrets::preflight::run(&app, &secrets).await;
     }
 
     /// Will load all of the components of the Runtime, including `secret_stores`, `catalogs`, `datasets`, `models`, and `embeddings`.
     ///
     /// The future returned by this function will not resolve until all components have been loaded and marked as ready.
     /// This includes waiting for the first refresh of any accelerated tables to complete.
-    ///
-    /// [`Runtime::supersede_initial_load`] abandons the load — including before
-    /// it starts, in which case this returns immediately and the superseding
-    /// caller loads the app it applied.
     pub async fn load_components(self: Arc<Self>) {
-        if self.initial_load.cancel.is_cancelled() {
-            tracing::info!(
-                "Skipping the initial component load: it was superseded before it started"
-            );
-            return;
-        }
-
         self.secrets_preflight().await;
+
+        // Object-store URL tables borrow credentials only from the Spicepod's datasets.
+        self.df.set_url_table_datasets(Arc::new(
+            crate::datafusion::url_table_datasets::RuntimeUrlTableDatasets::new(Arc::downgrade(
+                &self,
+            )),
+        ));
+
+        if let Some(app) = self.read_app().await {
+            log_refused_components(&app, None);
+        }
 
         let hold_ready_for_warmup = self.df.results_cache_warmup_holds_ready();
         if hold_ready_for_warmup {
@@ -2032,6 +2315,15 @@ impl Runtime {
         self.load_embeddings().await;
         self.load_rerankers().await;
 
+        // A dataset whose writer changes (another instance took its shared
+        // acceleration over, or this one did) reloads.
+        if let Some(changes) = self.df.take_writer_role_changes() {
+            tokio::spawn(Self::reload_on_writer_changes(
+                Arc::downgrade(&self),
+                changes,
+            ));
+        }
+
         // Spawn each remaining component load in its own task to run in parallel
         let datasets = tokio::spawn({
             let self_clone = Arc::clone(&self);
@@ -2063,13 +2355,14 @@ impl Runtime {
             }
         });
 
-        if let Some(cfg) = self
+        let management_cfg = self
             .app
             .read()
             .await
             .as_ref()
-            .and_then(|app| app.management.as_ref())
-            && let Err(err) = management::init_management(Arc::clone(&self), cfg).await
+            .and_then(|app| app.management.clone());
+        if let Some(cfg) = management_cfg
+            && let Err(err) = management::init_management(Arc::clone(&self), &cfg).await
         {
             tracing::error!("Failed to initialize management of the Spice runtime: {err}");
         }
@@ -2083,8 +2376,7 @@ impl Runtime {
         let components = vec![task_history, datasets, catalogs, models];
 
         // Signal that the load must be canceled if the runtime is shut down before the components are loaded.
-        // A child of the initial-load token so `supersede_initial_load` abandons the load through this same path.
-        let cancel_loading = self.initial_load.cancel.child_token();
+        let cancel_loading = CancellationToken::new();
 
         // Wait for all components to load returning the first error
         // or canceling spawned tokio tasks if the runtime is shutting down
@@ -2115,8 +2407,7 @@ impl Runtime {
 
         let load_outcome = load_result.await;
 
-        // The initial load is over — completed, failed, or cancelled — so a
-        // later deployment has nothing left to supersede and applies normally.
+        // The initial load is over — completed, failed, or cancelled.
         self.initial_load.in_flight.store(false, Ordering::SeqCst);
 
         if let Err(err) = load_outcome {
@@ -2168,6 +2459,15 @@ impl Runtime {
         }
 
         self.status.mark_shutdown();
+        // The catalogs' datasets hold the runtime; nothing reloads them now.
+        self.synthesized_datasets.write().clear();
+
+        let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
+            app.runtime.shutdown_timeout().unwrap_or_else(|err| {
+                tracing::warn!("Invalid shutdown timeout: {err}. Using default: {RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT:?}");
+                Some(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT)
+            })
+        }).unwrap_or(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT);
 
         // Tell CDC sources to release their upstream resources NOW, before
         // the connection-drain phase below: a Postgres replication connection
@@ -2176,13 +2476,6 @@ impl Runtime {
         // during a rolling deploy instead of retrying against "slot is
         // active".
         data_components::cdc::begin_shutdown();
-
-        let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
-            app.runtime.shutdown_timeout().unwrap_or_else(|err| {
-                tracing::warn!("Invalid shutdown timeout: {err}. Using default: {RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT:?}");
-                Some(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT)
-            })
-        }).unwrap_or(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT);
         tracing::info!(
             "Shutdown initiated; waiting up to {shutdown_timeout:?} for connections to drain"
         );
@@ -2190,7 +2483,9 @@ impl Runtime {
         // Stop new Cayenne compaction-runtime passes as soon as shutdown begins.
         // In-flight passes remain counted and are drained below before the
         // dedicated compaction runtime itself can be dropped.
-        cayenne::begin_compaction_shutdown();
+        if let Some(engine) = &self.df.accelerator_engine {
+            engine.begin_shutdown();
+        }
 
         let start_time = Instant::now();
 
@@ -2233,10 +2528,19 @@ impl Runtime {
         // milliseconds. Waited on alongside the connection drain, under the same
         // timeout: a source that cannot finish in it costs a rebuild on the next
         // start, never a hung shutdown.
-        let (unfinished_sources, _) = tokio::join!(
+        //
+        // Snapshot writer leases are resigned alongside, so a replacement instance
+        // need not wait for them to lapse.
+        let (unfinished_sources, _, leases_released) = tokio::join!(
             data_components::cdc::drain_shutdown(shutdown_timeout),
             join_all(shutdown_futures),
+            tokio::time::timeout(shutdown_timeout, self.df.resign_snapshot_writer_leases()),
         );
+        if leases_released.is_err() {
+            tracing::warn!(
+                "Shutdown waited {shutdown_timeout:?} to release snapshot writer leases and gave up; another instance takes over those datasets' snapshots only after the leases lapse"
+            );
+        }
         if unfinished_sources > 0 {
             tracing::warn!(
                 "Shutdown waited {shutdown_timeout:?} for {unfinished_sources} change-data-capture source(s) to record how far their accelerations were advanced, and gave up; each dataset on those sources will be rebuilt from its source on the next start rather than resumed"
@@ -2246,21 +2550,43 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
-        let in_flight = cayenne::in_flight_compaction_tasks();
-        if in_flight > 0 {
-            let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
-            tracing::debug!(
-                in_flight,
-                ?compaction_timeout,
-                "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
-            );
-            if !cayenne::drain_compaction_tasks(compaction_timeout).await {
-                tracing::warn!(
-                    remaining = cayenne::in_flight_compaction_tasks(),
+        if let Some(engine) = &self.df.accelerator_engine {
+            let in_flight = engine.in_flight_tasks();
+            if in_flight > 0 {
+                let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
+                tracing::debug!(
+                    in_flight,
                     ?compaction_timeout,
-                    "Timed out waiting for Cayenne compaction passes during shutdown"
+                    "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
                 );
+                let outcome = engine.drain(compaction_timeout).await;
+                if !outcome.drained {
+                    tracing::warn!(
+                        remaining = outcome.remaining,
+                        ?compaction_timeout,
+                        "Timed out waiting for Cayenne compaction passes during shutdown"
+                    );
+                }
             }
+        }
+
+        // Every acceleration has closed and its pending work (a write's deferred
+        // deletes, a compaction) has landed under this instance's writer
+        // leases, so writing of shared accelerations is handed to the other
+        // instances now, each at a commit boundary: they resume ingesting at
+        // their next renewal instead of after a lease lapses. Handing over
+        // earlier would leave that work refused by the write gate and lost
+        // when the process exits.
+        if let Some(allowed) = hand_over_within(
+            start_time,
+            shutdown_timeout,
+            self.accelerator_engine_registry.release_writer_leases(),
+        )
+        .await
+        {
+            tracing::warn!(
+                "Shutdown gave up handing writing of shared accelerations to other instances after {allowed:?}, what remained of its {shutdown_timeout:?} wait once its accelerations had closed; the other instances take those datasets over only once their writer leases lapse"
+            );
         }
 
         // `dataconnector`, `catalogconnector`, and `document_parse` hold only
@@ -2351,7 +2677,12 @@ impl Runtime {
             && let Some(Tooling::Catalog { tools: catalog, .. }) = tools.get(&catalog_name)
             && let Some(tool) = catalog.get(&name).await
         {
-            return Some(tool);
+            // Under the name it is listed as, as `list_all_tools` returns it, so the tool is
+            // named the same in its errors and `task_history` whichever path called it.
+            return Some(with_name(
+                &tool,
+                encode_tool_name(&catalog_name, &name).as_str(),
+            ));
         }
         // Fall back to a direct (non-catalog) lookup — covers top-level tools
         // whose names legitimately contain the `__` catalog separator.
@@ -2384,5 +2715,81 @@ impl From<runtime_acceleration::AccelerationParseError> for Error {
         Error::InvalidAccelerationConfiguration {
             source: Box::new(err),
         }
+    }
+}
+
+/// Log each component a Spicepod dependency declared but may not load because
+/// `spicepod.yaml` does not trust it to run programs on the host. Each is
+/// logged once: `previous` is the app already loaded, whose refusals were
+/// logged when it loaded.
+pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
+    for refused in &app.refused_components {
+        if previous.is_some_and(|previous| previous.refused_components.contains(refused)) {
+            continue;
+        }
+        tracing::error!("{}", refused.message());
+    }
+}
+
+/// Hands writing of shared accelerations to other instances (`hand_over`),
+/// giving it only what remains of `shutdown_timeout` since `start`. Returns how
+/// long the hand-over was allowed if it did not finish in it.
+async fn hand_over_within(
+    start: Instant,
+    shutdown_timeout: Duration,
+    hand_over: impl Future<Output = ()>,
+) -> Option<Duration> {
+    let allowed = shutdown_timeout.saturating_sub(start.elapsed());
+    let gave_up = tokio::time::timeout(allowed, hand_over).await.is_err();
+    gave_up.then_some(allowed)
+}
+
+#[cfg(test)]
+mod shutdown_budget_tests {
+    use super::hand_over_within;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Spends `drain_for` on the rest of shutdown, then runs a hand-over that
+    /// never finishes, and returns the hand-over's reported allowance and the
+    /// shutdown's total time.
+    async fn run(drain_for: Duration) -> (Option<Duration>, Duration) {
+        let start = Instant::now();
+        tokio::time::sleep(drain_for).await;
+        let allowed = hand_over_within(start, TIMEOUT, std::future::pending()).await;
+        (allowed, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hand_over_gets_what_the_drain_left() {
+        let (allowed, total) = run(Duration::from_secs(10)).await;
+        assert_eq!(allowed, Some(Duration::from_secs(20)));
+        assert_eq!(total, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_that_spends_the_budget_leaves_the_hand_over_none() {
+        let (allowed, total) = run(TIMEOUT).await;
+        assert_eq!(allowed, Some(Duration::ZERO));
+        assert_eq!(total, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_over_budget_leaves_the_hand_over_none() {
+        let (allowed, total) = run(TIMEOUT + Duration::from_secs(5)).await;
+        assert_eq!(allowed, Some(Duration::ZERO));
+        assert_eq!(total, TIMEOUT + Duration::from_secs(5));
+    }
+
+    /// A hand-over that finishes at once still runs when the drain spent the
+    /// whole budget, and reports no give-up.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_hand_over_finishes_after_a_spent_budget() {
+        let start = Instant::now();
+        tokio::time::sleep(TIMEOUT).await;
+        let allowed = hand_over_within(start, TIMEOUT, async {}).await;
+        assert_eq!(allowed, None);
     }
 }

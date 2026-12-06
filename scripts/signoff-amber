@@ -1,0 +1,1695 @@
+#!/usr/bin/env bash
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# scripts/signoff-amber — run the sign-off checks in your own Amber boxes, then
+# attest from this machine.
+#
+#   this Mac                                   a box of your pool (labeled)
+#   ────────                                   ─────────────────────────────
+#   1. check HEAD is pushed
+#   2. choose the warmest free box ──────────▶ ~/spiceai-signoff  (one checkout
+#      (or add one to the pool)                  per box, target/ stays warm)
+#   3. start a detached run  ───────────────▶
+#                                              take the lease (flock), fetch,
+#                                              check out the pushed SHA,
+#                                              scripts/signoff verify --verdict-file
+#   4. follow the run's log  ◀─────────────── ~/.spiceai-signoff/runs/<id>/log
+#   5. copy the verdict back ◀─────────────── .../verdict
+#   6. scripts/signoff attest verdict --via amber   (this Mac's gh login posts
+#      the `signoff` status on the verified SHA and refreshes Attestation)
+#
+# The run is detached, so closing this terminal or losing the stream stops
+# nothing: `scripts/signoff-amber attach` follows it again and attests when it
+# ends. Only one run uses a box's checkout at a time. A run goes to the free box
+# whose last build is closest to its commit (fewest workspace packages to
+# rebuild), so a branch's next commit usually lands where its last one was
+# built; when every box is busy, the pool adds a box (two by default), or the
+# run waits for the warmest busy box (or, with --no-wait, refuses). Each box
+# keeps its target/ within its disk: before a build it evicts what the build
+# cannot reuse, and after a pass it prunes what the run did not read.
+#
+# The box holds no GitHub credentials: it clones the public repository, and the
+# status is posted here, by you, naming where the checks ran.
+#
+# Usage:
+#   scripts/signoff-amber [--targeted] [--no-wait] [--detach]
+#                                   Sign off on HEAD (or: make signoff-amber)
+#   scripts/signoff-amber attach [ID]
+#                                   Follow a run (default: the last one), then attest
+#   scripts/signoff-amber stop [ID] Stop a run; posts nothing
+#   scripts/signoff-amber status    The pool's boxes, who holds each lease, and the last run
+#   scripts/signoff-amber clear BOX Remove a box's build cache (target/) when no run holds it
+#
+# Environment:
+#   SIGNOFF_AMBER_BOX       One box to use for every run. Default: a pool of boxes
+#                           labeled role=spiceai-signoff (see SIGNOFF_AMBER_BOXES)
+#   SIGNOFF_AMBER_BOXES     How many boxes the pool uses, oldest first, and may
+#                           grow to. Default: auto, two, or fewer when the
+#                           account has fewer to spare
+#   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
+#                           claude-code-build-* template with the largest size)
+#   SIGNOFF_AMBER_TIMEOUT_MINUTES
+#                           Limit on one run, lease wait included (default: 600)
+#   SIGNOFF_REMOTE          Git remote the branch is pushed to (default: origin)
+#   AMBER_URL, AMBER_PIN, AMBER_ADDRESS, AMBER_KEY_FILE, AMBER_CLI
+#                           The Amber door, as `amber` reads them; ~/.amber/door
+#                           supplies any not set in the environment
+#
+# Requires: git, gh (logged in), jq, and amber-cli (~/.amber/bin/amber-cli).
+# Uses python3 and cargo to find the warmest box; without them, a box is chosen
+# by the branch's rendezvous order alone.
+
+set -euo pipefail
+
+readonly BOX_LABEL="role=spiceai-signoff"
+readonly BOX_NAME="spiceai-signoff"
+# The pool's default size: two runs at once, without taking every box the
+# account allows (each is a 126 GiB box, and its first run builds from cold).
+readonly DEFAULT_POOL_BOXES=2
+readonly TIMEOUT_MINUTES="${SIGNOFF_AMBER_TIMEOUT_MINUTES:-600}"
+readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
+readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
+# The run records in the box, relative to the box user's home (the checkout is ~/spiceai-signoff).
+readonly BOX_STATE=".spiceai-signoff"
+# GiB free on a box's home filesystem, as a box_sh script.
+readonly BOX_FREE_GIB='df -Pk "$HOME" | awk "NR==2 {print int(\$4 / 1048576)}"'
+# Reconnects in a row that bring no new output before the follow gives up (the
+# run keeps going). A reconnect that brings output resets the count, so a long
+# run is never cut off by it.
+readonly MAX_RECONNECTS=20
+# Amber closes an exec stream that has sent nothing for 120 s, and kills the
+# command with it. The follow writes a newline to stderr this often, which the
+# Mac discards, so a quiet build (one long crate) does not end the stream.
+# SIGNOFF_AMBER_KEEPALIVE_SECONDS is for the tests, which shorten it; it is not
+# a setting anyone needs to tune.
+readonly KEEPALIVE_SECONDS="${SIGNOFF_AMBER_KEEPALIVE_SECONDS:-30}"
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+info() { echo "$*" >&2; }
+fail() { echo "✗ $*" >&2; exit 1; }
+
+# --- the Amber door ----------------------------------------------------------
+
+# Load the door settings the way `amber` does: the environment wins, then
+# ~/.amber/door (NAME=VALUE lines). Parsed, never sourced.
+load_door() {
+  local door="${HOME}/.amber/door" line name value
+  if [[ -f "$door" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      name="${line%%=*}"; value="${line#*=}"
+      case "$name" in
+        AMBER_URL|AMBER_PIN|AMBER_ADDRESS|AMBER_KEY_FILE|AMBER_CLI)
+          [[ -n "${!name:-}" || -z "$value" ]] || export "$name=$value" ;;
+      esac
+    done <"$door"
+  fi
+  [[ -n "${AMBER_URL:-}" ]] \
+    || fail "no Amber door configured — set AMBER_URL (and AMBER_PIN) or create ~/.amber/door; see your Amber invite"
+  export AMBER_KEY_FILE="${AMBER_KEY_FILE:-$HOME/.amber/key}"
+  [[ -f "$AMBER_KEY_FILE" ]] || fail "no Amber key at ${AMBER_KEY_FILE} — run \`amber login --invite\`"
+  AMBER_CLI="${AMBER_CLI:-$HOME/.amber/bin/amber-cli}"
+  [[ -x "$AMBER_CLI" ]] || fail "amber-cli not found at ${AMBER_CLI} — set AMBER_CLI to its full path"
+}
+
+# amber-cli with a JSON answer on stdout. Never `amber` (the folder wrapper):
+# in a folder it creates a box per directory and copies the folder up.
+amber_json() { "$AMBER_CLI" --json "$@"; }
+# amber-cli with the command's own output streamed.
+amber_human() { "$AMBER_CLI" --human "$@"; }
+
+# A short command in the box; its stdout. Fails on a non-zero exit. Values go
+# in as arguments ($1…), never spliced into the script.
+box_sh() {
+  local box="$1" script="$2" answer
+  shift 2
+  answer=$(amber_json box exec "$box" --timeout 120 -- bash -c "$script" _ "$@") || true
+  if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" ]]; then
+    fail "amber: $(jq -r '.error.message // "no answer"' <<<"$answer" 2>/dev/null || echo "$answer")"
+  fi
+  local code
+  code=$(jq -r '.data.exit_code' <<<"$answer")
+  [[ "$code" == "0" ]] || fail "in the box, exit ${code}: $(jq -r '.data.stderr' <<<"$answer")"
+  jq -r '.data.stdout' <<<"$answer"
+}
+
+# The pool: the boxes labeled BOX_LABEL, as Amber's JSON listing.
+pool_listing() {
+  local answer
+  answer=$(amber_json box ls --label "$BOX_LABEL") || true
+  [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" == "true" ]] \
+    || fail "could not list Amber boxes: $(jq -r '.error.message // "no answer"' <<<"$answer" 2>/dev/null || echo "$answer")"
+  printf '%s\n' "$answer"
+}
+
+# The pool's box ids from LISTING, oldest first; with SIGNOFF_AMBER_BOXES=N,
+# only the oldest N, so a smaller pool keeps to the boxes that are warmest.
+pool_ids() {
+  local want="${SIGNOFF_AMBER_BOXES:-auto}" n=1000000
+  [[ ! "$want" =~ ^[1-9][0-9]*$ ]] || n="$want"
+  jq -r --argjson n "$n" '[.data.boxes[]?] | sort_by(.created_at // "") | .[:$n][] | .id' <<<"$1"
+}
+
+# The pool's boxes in this branch's rendezvous order: the tie-break between boxes
+# equally warm (or that cannot say), so branches spread evenly over the boxes
+# and adding a box moves only the branches that now prefer it.
+rank_boxes() {
+  local branch="$1" box
+  shift
+  for box in "$@"; do
+    printf '%s %s\n' "$(printf '%s\n%s' "$branch" "$box" | sha256 | cut -c1-16)" "$box"
+  done | sort -r | cut -d' ' -f2
+}
+sha256() { if command -v shasum >/dev/null; then shasum -a 256; else sha256sum; fi; }
+
+# The commit BOX's target/ was last built for: the one being built while a run
+# holds the box (what the box will hold when it is done), else the last one a
+# passing run built. Nothing when the box cannot say: it never ran under this
+# runner, its target/ was cleared, a failed run left it part-built, or it did
+# not answer.
+box_built() {
+  local answer
+  answer=$(amber_json box exec "$1" --timeout 60 -- bash -c '
+    s="$HOME/.spiceai-signoff"
+    # sha.building only while a run holds the lease: a killed run leaves it
+    # behind, naming a build the next run will partly discard.
+    if [ -e "$s/building-since" ] && [ -s "$s/sha.building" ] && [ -f "$s/lease" ] && ! flock -n "$s/lease" true; then
+      cat "$s/sha.building"
+    elif [ -s "$s/sha.built" ]; then cat "$s/sha.built"
+    fi') || true
+  jq -r 'select(.ok and .data.exit_code == 0) | .data.stdout' <<<"$answer" 2>/dev/null \
+    | grep -E '^[0-9a-f]{40}$' | head -n 1 || true
+}
+
+# For each BOX=BUILT pair, print "BOX N": how many workspace packages a build of
+# SHA rebuilds in a target/ last built for BUILT. A workspace package's units are
+# rebuilt in place, so what a box last built, not which branch ran there, is
+# what makes it warm: the packages whose files changed between the two
+# commits, those whose dependencies moved in Cargo.lock, and every workspace
+# package depending on one. A change to the root manifest, the toolchain or the
+# cargo config rebuilds them all. N is empty when it cannot be told (no commit
+# from the box, or one this checkout cannot fetch).
+rebuild_scores() {
+  local sha="$1"
+  shift
+  python3 - "$sha" "$REMOTE" "$@" <<'PY'
+import collections, json, os, re, subprocess, sys
+
+sha, remote, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+
+def packages(text):
+    """Cargo.lock's [[package]] tables. Its layout is cargo's own and fixed:
+    `key = "value"` lines, and a `dependencies = [...]` list of strings, so
+    this works without tomllib (Python 3.11), which macOS's python3 lacks."""
+    out, cur, deps = [], None, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "[[package]]":
+            cur = {}
+            out.append(cur)
+        elif cur is None or not line or line.startswith("#"):
+            continue
+        elif deps is not None:
+            if line.startswith("]"):
+                deps = None
+            else:
+                deps.append(line.strip(",").strip('"'))
+        elif line.startswith("dependencies = ["):
+            deps = cur["dependencies"] = re.findall(r'"([^"]*)"', line)
+            if line.endswith("]"):
+                deps = None
+        elif line.startswith("["):
+            cur = None
+        else:
+            m = re.match(r'([A-Za-z_-]+) = "(.*)"$', line)
+            if m:
+                cur[m.group(1)] = m.group(2)
+    return out
+
+
+def git(*a):
+    return subprocess.run(["git", *a], capture_output=True, text=True)
+
+
+meta = json.loads(subprocess.run(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline"],
+    capture_output=True, text=True, check=True).stdout)
+root = meta["workspace_root"]
+dirs = {p["name"]: os.path.relpath(os.path.dirname(p["manifest_path"]), root) for p in meta["packages"]}
+users = collections.defaultdict(set)
+for p in meta["packages"]:
+    for d in p["dependencies"]:
+        if d.get("path") and d["name"] in dirs:
+            users[d["name"]].add(p["name"])
+
+
+def lock(rev):
+    r = git("show", f"{rev}:Cargo.lock")
+    return packages(r.stdout) if r.returncode == 0 else None
+
+
+def score(built):
+    if git("cat-file", "-e", f"{built}^{{commit}}").returncode != 0 \
+            and git("fetch", "-q", "--no-tags", remote, built).returncode != 0:
+        return ""
+    diff = git("diff", "--name-only", built, sha)
+    if diff.returncode != 0:
+        return ""
+    files = diff.stdout.split()
+    if any(f in ("Cargo.toml", "rust-toolchain", "rust-toolchain.toml") or f.startswith(".cargo/") for f in files):
+        return str(len(dirs))
+    changed = set()
+    for f in files:
+        owner = max((n for n, d in dirs.items() if f.startswith(d + "/")), key=lambda n: len(dirs[n]), default=None)
+        if owner:
+            changed.add(owner)
+    if "Cargo.lock" in files:
+        old, new = lock(built), lock(sha)
+        if old is None or new is None:
+            return str(len(dirs))
+        key = lambda p: (p["name"], p.get("version"), p.get("source"), tuple(sorted(p.get("dependencies", []))))
+        moved = {k[0] for k in {key(p) for p in new} ^ {key(q) for q in old}}
+        rdeps = collections.defaultdict(set)
+        for p in new:
+            for d in p.get("dependencies", []):
+                rdeps[d.split(" ")[0]].add(p["name"])
+        stack = list(moved)
+        while stack:
+            for r in rdeps[stack.pop()]:
+                if r not in moved:
+                    moved.add(r)
+                    stack.append(r)
+        changed |= moved & dirs.keys()
+    stack = list(changed)
+    while stack:
+        for r in users[stack.pop()]:
+            if r not in changed:
+                changed.add(r)
+                stack.append(r)
+    return str(len(changed))
+
+
+for pair in pairs:
+    box, _, built = pair.partition("=")
+    print(box, score(built) if built else "")
+PY
+}
+
+# The pool's boxes in the order to try them for SHA on BRANCH: the fewest
+# packages to rebuild first (rebuild_scores), then a box that cannot say, and
+# within a tie this branch's rendezvous order (rank_boxes). Says which box is
+# warmest and why on stderr.
+order_boxes() {
+  local branch="$1" sha="$2" box built scores ranked i=0 best
+  shift 2
+  local -a pairs=()
+  local tmp err
+  # Every box at once: one that does not answer costs its timeout once.
+  tmp=$(mktemp -d) || return 1
+  for box in "$@"; do box_built "$box" >"${tmp}/${box}" & done
+  wait
+  for box in "$@"; do pairs+=("${box}=$(cat "${tmp}/${box}")"); done
+  # Best effort: without python3 or cargo here, the rendezvous order alone.
+  if ! scores=$(rebuild_scores "$sha" "${pairs[@]}" 2>"${tmp}/err"); then
+    err=$(tail -n 1 "${tmp}/err")
+    info "Could not tell which box is warmest (${err:-no reason given}); choosing by branch"
+    scores=""
+  fi
+  rm -rf "$tmp"
+  ranked=$(rank_boxes "$branch" "$@")
+  best=$(while IFS= read -r box; do
+      i=$((i + 1))
+      local n
+      n=$(awk -v b="$box" '$1 == b {print $2}' <<<"$scores")
+      printf '%s %s %s\n' "${n:-999999}" "$i" "$box"
+    done <<<"$ranked" | sort -n -k1,1 -k2,2)
+  local first_n first_box first_built
+  read -r first_n _ first_box <<<"$(head -n 1 <<<"$best")"
+  if [[ "$first_n" != 999999 ]]; then
+    first_built=$(printf '%s\n' "${pairs[@]}" | sed -n "s/^${first_box}=//p")
+    info "Warmest box for ${sha:0:12}: ${first_box}, last built ${first_built:0:12} (${first_n} workspace packages to rebuild)"
+  fi
+  cut -d' ' -f3 <<<"$best"
+}
+
+# Try to take BOX for launch ID. Prints "free" when this launch now holds the
+# box's reservation, "busy" when a run holds its lease or another launch has
+# just reserved it, or "unreachable" when Amber could not run the check.
+#
+# The reservation covers the seconds between choosing a box and the run taking
+# its lease (copying the runner in, starting it, its tool checks), so two
+# launches a moment apart do not both choose the same free box. The run drops
+# it when it takes the lease or ends; one left by a launch that died first
+# lapses after two minutes. A short flock makes the check and the claim one
+# step.
+box_lease() {
+  local answer
+  answer=$(amber_json box exec "$1" --timeout 120 -- bash -c '
+    s="$HOME/.spiceai-signoff"
+    mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
+    if [ -e "$s/lease" ] && ! flock -n "$s/lease" true; then echo busy; exit 0; fi
+    # Lapsed (its launch died before its run started), or copied from the box
+    # this one was forked from (it names that box).
+    if [ -d "$s/reserved" ] && { [ -n "$(find "$s/reserved" -maxdepth 0 -mmin +2)" ] \
+        || { [ -s "$s/reserved/box" ] && [ "$(cat "$s/reserved/box")" != "$2" ]; }; }; then rm -rf "$s/reserved"; fi
+    if mkdir "$s/reserved" 2>/dev/null; then printf %s "$1" >"$s/reserved/by"; printf %s "$2" >"$s/reserved/box"; echo free; else echo busy; fi' _ "$2" "$1") || true
+  if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" == "true" && "$(jq -r '.data.exit_code' <<<"$answer")" == "0" ]]; then
+    jq -r '.data.stdout' <<<"$answer"
+  else
+    info "could not reach sign-off box $1: $(jq -r '.error.message // .data.stderr // "no answer"' <<<"$answer" 2>/dev/null || echo "$answer")"
+    echo unreachable
+  fi
+}
+
+# How many boxes the pool may have: SIGNOFF_AMBER_BOXES, or by default (auto)
+# DEFAULT_POOL_BOXES, within the boxes the pool can reach: its own plus the
+# account's spare ones (its limit less every box it has), so the pool never
+# takes a box used for something else. A pool already larger keeps its boxes.
+pool_limit() {
+  local pool_size="$1" want="${SIGNOFF_AMBER_BOXES:-auto}" answer limit count reach
+  if [[ "$want" != auto ]]; then
+    [[ "$want" =~ ^[1-9][0-9]*$ ]] || fail "SIGNOFF_AMBER_BOXES must be a positive number or auto, not '${want}'"
+    echo "$want"
+    return
+  fi
+  answer=$(amber_json status) || true
+  limit=$(jq -r '.data.boxes.limit // empty' <<<"$answer" 2>/dev/null)
+  count=$(jq -r '.data.boxes.count // empty' <<<"$answer" 2>/dev/null)
+  if [[ "$limit" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]] && (( limit > count )); then
+    reach=$(( pool_size + limit - count ))
+  else
+    reach=$(( pool_size > 0 ? pool_size : 1 ))
+  fi
+  (( reach < DEFAULT_POOL_BOXES )) || reach=$DEFAULT_POOL_BOXES
+  echo $(( pool_size > reach ? pool_size : reach ))
+}
+
+# Add a box to the pool described by LISTING and print its id. It takes the
+# lowest number no pool box is named for (box 1 is "spiceai-signoff", box N
+# "spiceai-signoff-N").
+#
+# A pool that has a box grows by forking its oldest box: Amber copies the
+# box's disk on its server in seconds, so the new box starts with a warm
+# target/ (and the tools the runs installed) instead of a first run that builds
+# from cold for about 1¾ hours. Forking the same box every time also lets
+# racing launches agree on what to fork. The source is usually busy, since the
+# pool grows when every box is; its unfinished build is the runner's to discard
+# (see building-since). A fork Amber refuses falls back to a box from the
+# template.
+#
+# The idempotency key is the same on every machine that sees the same pool in
+# the same hour, so launches racing to add a box get one box; a box deleted
+# since cannot be handed back, because the pool it was added to differs, and
+# the answer is checked anyway. Returns 1 when Amber cannot add a box now, 2 on
+# a configuration error (already reported).
+create_pool_box() {
+  local listing="$1" template="${SIGNOFF_AMBER_TEMPLATE:-}" answer names n name key source id
+  names=$(jq -r '.data.boxes[]?.name // empty' <<<"$listing")
+  n=1
+  while :; do
+    name="$BOX_NAME"; (( n == 1 )) || name+="-${n}"
+    grep -qxF -- "$name" <<<"$names" || break
+    n=$((n + 1))
+  done
+  key="spiceai-signoff-$( { jq -r '[.data.boxes[]?.id] | sort | .[]' <<<"$listing"; echo "$name"; date -u +%Y%m%dT%H; } | sha256 | cut -c1-32)"
+
+  source=$(jq -r '[.data.boxes[]?] | sort_by(.created_at // "") | .[0].id // empty' <<<"$listing")
+  if [[ -n "$source" ]]; then
+    info "Adding sign-off box ${name}, a copy of ${source} (its build stays warm)…"
+    answer=$(amber_json box fork "$source" --name "$name" --label "$BOX_LABEL" --idempotency-key "${key}-fork") || true
+    if id=$(new_box_id "$name" "$listing" "$answer"); then
+      # In the copy, once per box (a launch racing this one gets the same box
+      # back from the idempotency key, and comes here too, maybe after a run
+      # there has started or finished; the marker names the box, so a copy of
+      # this box is prepared in turn):
+      # - when the source's run did not mark its build (a runner from before
+      #   building-since), mark it from the lease holder's start, so the
+      #   copy's first run still drops what that build left; a holder from an
+      #   earlier, finished run only makes it rebuild more;
+      # - drop a reservation that names no box (made by a launcher from before
+      #   reservations named theirs; one naming the source, box_lease drops).
+      local err
+      err=$(mktemp) || err=/dev/null
+      answer=$(amber_json box exec "$id" --timeout 120 -- bash -c '
+        s="$HOME/.spiceai-signoff"
+        mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 \
+          || { echo "the reservation lock was busy for 30 s" >&2; exit 3; }
+        [ ! -e "$s/prepared-$1" ] || exit 0
+        if [ ! -e "$s/building-since" ] && [ -f "$s/lease.holder" ]; then
+          since=$(sed -n "s/.* since \([0-9TZ:-]*\)$/\1/p" "$s/lease.holder")
+          [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since" || exit 1
+        fi
+        { [ ! -d "$s/reserved" ] || [ -s "$s/reserved/box" ] || rm -rf "$s/reserved"; } && touch "$s/prepared-$1"' _ "$id" 2>"$err") || true
+      if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" || "$(jq -r '.data.exit_code' <<<"$answer" 2>/dev/null)" != "0" ]]; then
+        local why
+        why=$(jq -r '.error.message // .data.stderr // empty' <<<"$answer" 2>/dev/null)
+        [[ -n "$why" ]] || why=$(tail -n 1 "$err" 2>/dev/null)
+        info "warning: could not prepare sign-off box ${id} after copying it (${why:-no answer}), so if the box it was copied from was building under an old runner, the copy's first run reuses that unfinished build as is"
+      fi
+      [[ "$err" == /dev/null ]] || rm -f "$err"
+      echo "$id"
+      return 0
+    fi
+    info "Adding sign-off box ${name} from a template instead"
+  fi
+
+  if [[ -z "$template" ]]; then
+    # The build templates differ by service and are named for their size
+    # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
+    answer=$(amber_json template ls) || true
+    template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
+      | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
+    if [[ -z "$template" ]]; then
+      info "✗ no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+      return 2
+    fi
+  fi
+  info "Adding sign-off box ${name} from template ${template}; its first run builds from cold…"
+  answer=$(amber_json box create --template "$template" --name "$name" --label "$BOX_LABEL" \
+    --network public --idempotency-key "$key") || true
+  new_box_id "$name" "$listing" "$answer"
+}
+
+# The id of the box Amber's ANSWER (to a create or a fork) made for NAME, when
+# it is a new box and not one already in LISTING. Else says why, and fails.
+new_box_id() {
+  local name="$1" listing="$2" answer="$3" id
+  if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" ]]; then
+    info "could not add sign-off box ${name}: $(jq -r '[.error.message, .error.fix] | map(select(. != null and . != "")) | join(" — ")' <<<"$answer" 2>/dev/null || echo "$answer")"
+    return 1
+  fi
+  id=$(jq -r '.data.id // empty' <<<"$answer")
+  if [[ -z "$id" ]] || jq -e --arg id "$id" '[.data.boxes[]?.id] | index($id)' <<<"$listing" >/dev/null; then
+    info "could not add sign-off box ${name}: Amber answered with box '${id}', which is not a new box"
+    return 1
+  fi
+  echo "$id"
+}
+
+# Reserve the box create_pool_box just returned for launch ID, and print it.
+# A launch racing this one may have been handed the same box (Amber's
+# idempotency key) and reserved it first; then this launch queues on it, as it
+# would on any busy box, and says so.
+claim_new_box() {
+  case "$(box_lease "$1" "$2")" in
+    free) ;;
+    busy) info "Sign-off box ${1} is already reserved by a launch that added it a moment ago; queueing on it." ;;
+    *) info "Queueing on new sign-off box ${1}, which did not answer just now." ;;
+  esac
+  echo "$1"
+}
+
+# The box to run launch ID of this branch's commit SHA in. SIGNOFF_AMBER_BOX
+# pins one. Otherwise, the free box warmest for SHA (order_boxes); if every box
+# answers busy, a new box while the pool may grow; else queue on the busy box
+# warmest for SHA. A box that does not answer is skipped, and the pool does not
+# grow past it: it may be back soon.
+choose_box() {
+  local branch="$1" id="$2" sha="$3" answer box rc
+  if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
+    answer=$(amber_json box get "$SIGNOFF_AMBER_BOX") || true
+    [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
+      || fail "SIGNOFF_AMBER_BOX=${SIGNOFF_AMBER_BOX}: $(jq -r '.error.message' <<<"$answer")"
+    echo "$SIGNOFF_AMBER_BOX"
+    return
+  fi
+  local -a pool=() ranked=() waiting=()
+  local listing ids ordered unreachable=0
+  # Read loops over here-strings: macOS ships bash 3.2 (no `mapfile`), and an
+  # Amber box has no /dev/fd (no `< <(…)`).
+  listing=$(pool_listing) || exit 1
+  ids=$(pool_ids "$listing")
+  while IFS= read -r box; do [[ -z "$box" ]] || pool+=("$box"); done <<<"$ids"
+  if (( ${#pool[@]} == 0 )); then
+    rc=0; box=$(create_pool_box "$listing") || rc=$?
+    (( rc == 0 )) || fail "could not create the sign-off box — reuse one you have with SIGNOFF_AMBER_BOX=<id> (list them with: ${AMBER_CLI} box ls)"
+    claim_new_box "$box" "$id"
+    return
+  fi
+  ordered=$(order_boxes "$branch" "$sha" "${pool[@]}")
+  while IFS= read -r box; do ranked+=("$box"); done <<<"$ordered"
+  for box in "${ranked[@]}"; do
+    case "$(box_lease "$box" "$id")" in
+      free) echo "$box"; return ;;
+      busy) waiting+=("$box") ;;
+      *) unreachable=$((unreachable + 1)) ;;
+    esac
+  done
+  (( ${#waiting[@]} > 0 )) \
+    || fail "could not reach any of the ${#pool[@]} sign-off boxes — check them with: ${AMBER_CLI} box ls"
+  if (( unreachable > 0 )); then
+    info "Every sign-off box that answered is busy, and ${unreachable} did not answer, so none is added; queueing on ${waiting[0]}, the warmest for this commit."
+    echo "${waiting[0]}"
+    return
+  fi
+  local limit
+  limit=$(pool_limit "${#pool[@]}")
+  if (( ${#pool[@]} < limit )); then
+    rc=0; box=$(create_pool_box "$listing") || rc=$?
+    (( rc != 2 )) || exit 1
+    if (( rc == 0 )); then
+      claim_new_box "$box" "$id"
+      return
+    fi
+    # create_pool_box said why (the account's limit, or no room on the server).
+    info "All ${#pool[@]} sign-off boxes are busy and no box could be added; queueing on ${waiting[0]}, the warmest for this commit."
+  else
+    info "All ${#pool[@]} sign-off boxes are busy (the pool is at its limit of ${limit}); queueing on ${waiting[0]}, the warmest for this commit."
+  fi
+  echo "${waiting[0]}"
+}
+
+# --- the run in the box ------------------------------------------------------
+
+# The script the box runs. Arguments: run id, clone URL, branch, SHA, and
+# "skip" (the default) or "" for --targeted. Writes, under ~/.spiceai-signoff/runs/<id>:
+# pid (first), log, verdict, exit (last).
+runner_script() {
+  cat <<'RUNNER'
+#!/usr/bin/env bash
+set -uo pipefail
+id="$1" url="$2" branch="$3" sha="$4" skip="$5"
+state="$HOME/.spiceai-signoff"
+run_dir="$state/runs/$id"
+checkout="$HOME/spiceai-signoff"
+mkdir -p "$state/runs"
+# Exclusive: two launches must never share a run's pid, log, verdict or exit.
+mkdir "$run_dir" || { echo "✗ run directory ${run_dir} already exists — not starting"; exit 1; }
+echo $$ >"$run_dir/pid"
+
+# The launch reserved this box for this run until it takes the lease; drop the
+# reservation then, or when the run ends first. Only this run's own.
+drop_reservation() {
+  # Under the launches' lock: a reservation that lapsed and was retaken by
+  # another launch between the check and the removal is not this run's.
+  (
+    flock -w 30 7 || exit 0
+    [[ "$(cat "$state/reserved/by" 2>/dev/null)" != "$id" ]] || rm -rf "$state/reserved"
+  ) 7>>"$state/reserve.lock"
+}
+trap drop_reservation EXIT
+
+# Download Debian packages as this user and unpack them under DEST, without
+# root: apt's lists and cache live under $HOME, and dpkg -x only extracts.
+unpack_debs() {
+  local dest="$1" pkg; shift
+  local apt_dir="$HOME/.cache/signoff-apt"
+  local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
+  mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs/$$" "$dest" || return 1
+  { apt-get -qq "${apt_opts[@]}" update \
+      && (cd "${apt_dir}/debs/$$" && apt-get -qq "${apt_opts[@]}" download "$@"); } >/dev/null 2>&1 || return 1
+  for pkg in "${apt_dir}/debs/$$"/*.deb; do dpkg -x "$pkg" "$dest" || return 1; done
+  rm -rf "${apt_dir:?}/debs/$$"
+}
+
+# The helper that keeps target/ within the disk, by cargo unit. A unit is
+# `<name>-<16 hex>` in <profile>/.fingerprint, with its outputs under deps/ and
+# build/ carrying the same hash (and hard links to them at the profile root).
+#
+#   evict TARGET NEW_LOCK NEW_FEATURES [OLD_LOCK OLD_FEATURES]...  Remove the
+#     units of every package whose Cargo.lock entry or resolved features differ
+#     between an old build and this one (present on either side only counts),
+#     and every unit built from one, along cargo's own dependency edges. A
+#     unit's hash covers its features and its dependencies' versions, sources
+#     and features, so the build would write those units again under new
+#     hashes, next to the old ones, and never read the old ones. By name, any
+#     version, any profile: a unit evicted that was still good only costs its
+#     rebuild. A FEATURES file may be empty (not known): Cargo.lock alone then.
+#   resolved-features  Read `cargo metadata` JSON on stdin; print each
+#     package's resolved features, one line each, for evict.
+#   build-inputs  Print the checkout's cargo profiles and config, which (with
+#     the toolchain) re-key every unit when they change.
+#   prune TARGET STAMP  Remove the units whose fingerprint files no one read
+#     since STAMP. The caller set those files' access times to the epoch before
+#     the build, so relatime records the first read even within a day.
+#
+# Prints `freed_gib=N` (and, for prune, `read_pct=N`) as its last lines. Deletes
+# a unit's fingerprint first: a unit cut short with its fingerprint gone is
+# rebuilt, never taken as fresh. A file it cannot delete fails the whole call
+# (exit status 1), so the caller never counts space that was not freed.
+upkeep_script() {
+  cat <<'PY'
+import collections, json, os, re, shutil, sys, tomllib
+
+HASH = re.compile(r"^(.*)-([0-9a-f]{16})(\..*)?$")
+G = 1 << 30
+
+
+def blocks(p):
+    try:
+        return os.lstat(p).st_blocks * 512
+    except FileNotFoundError:
+        return 0
+
+
+def tree_bytes(p):
+    if os.path.isdir(p) and not os.path.islink(p):
+        return sum(blocks(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs)
+    return blocks(p)
+
+
+def remove(p, inodes):
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p)
+    elif os.path.lexists(p):
+        s = os.lstat(p)
+        inodes.add((s.st_dev, s.st_ino))
+        os.unlink(p)
+
+
+def profiles(target):
+    for prof in sorted(os.listdir(target)):
+        pdir = os.path.join(target, prof)
+        if os.path.isdir(os.path.join(pdir, ".fingerprint")):
+            yield pdir
+
+
+def units(pdir):
+    """hash -> {"name", "fingerprint": path or None, "outputs": [paths]}"""
+    out = {}
+    fp = os.path.join(pdir, ".fingerprint")
+    for e in os.listdir(fp):
+        m = HASH.match(e)
+        if m:
+            out.setdefault(m.group(2), {"name": m.group(1), "fingerprint": None, "outputs": []})["fingerprint"] = os.path.join(fp, e)
+    for sub in ("deps", "build"):
+        sd = os.path.join(pdir, sub)
+        if not os.path.isdir(sd):
+            continue
+        for e in os.listdir(sd):
+            m = HASH.match(e)
+            if m:
+                out.setdefault(m.group(2), {"name": m.group(1), "fingerprint": None, "outputs": []})["outputs"].append(os.path.join(sd, e))
+    return out
+
+
+def drop(pdir, doomed):
+    """Remove the units in doomed (hash -> unit) and their links at the profile root."""
+    freed, inodes = 0, set()
+    for u in doomed.values():
+        for p in ([u["fingerprint"]] if u["fingerprint"] else []) + u["outputs"]:
+            freed += tree_bytes(p)
+            remove(p, inodes)
+    for e in os.listdir(pdir):
+        p = os.path.join(pdir, e)
+        if os.path.isfile(p) and not os.path.islink(p):
+            s = os.lstat(p)
+            if (s.st_dev, s.st_ino) in inodes:
+                os.unlink(p)
+    return freed
+
+
+def unit_graph(pdir):
+    """unit hash -> the unit hashes it was built from, from cargo's fingerprints.
+
+    A unit's fingerprint JSON lists each dependency's fingerprint, and that
+    dependency's hash file holds the same value (16 hex digits, little-endian),
+    so the edges are cargo's own: a build script's compile and run units are
+    their own nodes, as are host and target copies of one package.
+    """
+    fp = os.path.join(pdir, ".fingerprint")
+    own, needs, hashless = {}, collections.defaultdict(set), set()
+    named = collections.defaultdict(set)  # unit -> its dependencies' crate names
+    pkg = {}  # unit -> its package's name
+    for e in os.listdir(fp):
+        m = HASH.match(e)
+        d = os.path.join(fp, e)
+        if not m or not os.path.isdir(d):
+            continue
+        hashless.add(m.group(2))
+        pkg[m.group(2)] = m.group(1)
+        for f in os.listdir(d):
+            p = os.path.join(d, f)
+            try:
+                if f.endswith(".json"):
+                    for dep in json.load(open(p)).get("deps", []):
+                        v = int(dep[3]).to_bytes(8, "little").hex()
+                        needs[m.group(2)].add(v)
+                        named[m.group(2)].add((v, dep[1]))
+                elif not f.startswith(("dep-", "output-")) and "." not in f:
+                    v = open(p).read().strip()
+                    if re.fullmatch(r"[0-9a-f]{16}", v):
+                        own[v] = m.group(2)
+                        hashless.discard(m.group(2))
+            except (OSError, ValueError, TypeError, IndexError):
+                pass
+    graph = {h: {own[v] for v in vs if v in own} for h, vs in needs.items()}
+    # An edge whose value no unit holds (the dependency lost its hash file in a
+    # build cut short, or was rebuilt in place since): by crate name instead,
+    # to every unit of that crate.
+    by_crate = collections.defaultdict(set)
+    for e in os.listdir(fp):
+        m = HASH.match(e)
+        if m:
+            by_crate[m.group(1).replace("-", "_")].add(m.group(2))
+    for h, deps in named.items():
+        for v, crate in deps:
+            if v in own:
+                continue
+            # A build script is a dependency of its own package's units: link
+            # to that package's other units, whose fingerprint dirs share its name.
+            peers = by_crate[pkg[h].replace("-", "_")] if crate == "build_script_build" else by_crate[crate]
+            graph.setdefault(h, set()).update(peers - {h})
+    return graph, hashless
+
+
+def lock_keys(path):
+    # A package whose dependency list changed is re-keyed too (a unit's hash
+    # covers its dependencies), even when its own version did not move.
+    return {(p["name"], p.get("version"), p.get("source"), p.get("checksum"), tuple(sorted(p.get("dependencies", []))))
+            for p in tomllib.load(open(path, "rb"))["package"]}
+
+
+def feature_lines(path):
+    with open(path) as f:
+        return {l.rstrip("\n") for l in f if l.strip()}
+
+
+def evict(target, new_lock, new_features, olds):
+    new = lock_keys(new_lock)
+    new_f = feature_lines(new_features)
+    changed = set()
+    for old_lock, old_features in zip(olds[::2], olds[1::2]):
+        old = lock_keys(old_lock)
+        changed |= {k[0] for k in new ^ old}
+        old_f = feature_lines(old_features)
+        if old_f and new_f:
+            changed |= {l.split("\t", 1)[0] for l in new_f ^ old_f}
+    names = changed | {n.replace("-", "_") for n in changed}
+    # The fallback: the lockfile's package graph, which cannot tell a
+    # dev-dependency or a platform's dependency from one a unit was built with.
+    rdeps = collections.defaultdict(set)
+    for p in tomllib.load(open(new_lock, "rb"))["package"]:
+        for d in p.get("dependencies", []):
+            rdeps[d.split(" ")[0]].add(p["name"])
+    freed = n = 0
+    if os.path.isdir(target):
+        for pdir in profiles(target):
+            us = units(pdir)
+            graph, hashless = unit_graph(pdir)
+            # Seeds: every unit of a changed package (any version, any kind),
+            # and every unit with no hash file (a build cut short lost it):
+            # cargo rebuilds those anyway, and without their hash the edges
+            # through them cannot be followed. Then every unit built from a
+            # dead one, along cargo's own edges.
+            dead = {h for h, u in us.items() if u["fingerprint"] and u["name"] in names} | (hashless & us.keys())
+            users = collections.defaultdict(set)
+            if any(graph.values()):
+                for h, deps in graph.items():
+                    for d in deps:
+                        users[d].add(h)
+            else:
+                # No edges read: cargo's fingerprint format changed. Over-evict
+                # (a rebuild) rather than leave dead units on the disk.
+                print(f"{os.path.basename(pdir)}: no dependency edges in cargo's fingerprints; evicting by the Cargo.lock graph")
+                by_name = collections.defaultdict(set)
+                for h, u in us.items():
+                    by_name[u["name"]].add(h)
+                for h, u in us.items():
+                    for r in rdeps[u["name"]]:
+                        users[h] |= by_name[r] | by_name[r.replace("-", "_")]
+            stack = list(dead)
+            while stack:
+                for r in users[stack.pop()]:
+                    if r not in dead:
+                        dead.add(r)
+                        stack.append(r)
+            n += len(dead)
+            freed += drop(pdir, {h: us[h] for h in dead})
+    print(f"Cargo.lock and features: {len(changed)} changed packages; evicted {n} units built from them")
+    print(f"freed_gib={freed // G}")
+
+
+def resolved_features():
+    meta = json.load(sys.stdin)
+    names = {p["id"]: p["name"] for p in meta["packages"]}
+    for node in meta["resolve"]["nodes"]:
+        # Path packages by name: their id holds the checkout's path.
+        ident = node["id"] if not node["id"].startswith("path+") else names[node["id"]]
+        print(f"{names[node['id']]}\t{ident}\t{','.join(sorted(node.get('features', [])))}")
+
+
+def prune(target, stamp):
+    since = os.stat(stamp).st_mtime
+    total = read = freed = 0
+    plan = []
+    for pdir in profiles(target):
+        us = units(pdir)
+        doomed = {}
+        for h, u in us.items():
+            size = sum(tree_bytes(p) for p in ([u["fingerprint"]] if u["fingerprint"] else []) + u["outputs"])
+            total += size
+            fp = u["fingerprint"]
+            used = False
+            if fp and os.path.isdir(fp):
+                for f in os.listdir(fp):
+                    s = os.lstat(os.path.join(fp, f))
+                    if s.st_atime > since or s.st_mtime > since:
+                        used = True
+                        break
+            if used:
+                read += size
+            else:
+                doomed[h] = u
+        plan.append((pdir, doomed))
+    pct = 100 * read // total if total else 0
+    # A run that read little of target/ (verify found no Rust changes, or the
+    # filesystem does not record reads) says nothing about what the next run
+    # needs: keep it all.
+    if pct >= 50:
+        for pdir, doomed in plan:
+            freed += drop(pdir, doomed)
+    print(f"read_pct={pct}")
+    print(f"freed_gib={freed // G}")
+
+
+def build_inputs():
+    """What re-keys every unit at once, beside the toolchain: profiles and cargo config."""
+    print(repr(tomllib.load(open("Cargo.toml", "rb")).get("profile")))
+    for f in (".cargo/config.toml", ".cargo/config"):
+        if os.path.exists(f):
+            print(open(f).read())
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "build-inputs":
+        build_inputs()
+    elif sys.argv[1] == "evict":
+        evict(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:])
+    elif sys.argv[1] == "resolved-features":
+        resolved_features()
+    elif sys.argv[1] == "prune":
+        prune(sys.argv[2], sys.argv[3])
+    else:
+        sys.exit(f"unknown mode {sys.argv[1]}")
+PY
+}
+
+free_gib() { df -Pk "$HOME" | awk 'NR==2 {print int($4 / 1048576)}'; }
+
+# Empty target/, and forget which commit it held (the pool's chooser reads it).
+clear_target() { rm -rf target "$state/sha.built"; }
+
+# The resolved-features record beside lock.WHICH (built or building); an empty
+# file, read as "not known", when an earlier runner kept none.
+features_file() {
+  if [[ -f "$state/features.$1" ]]; then echo "$state/features.$1"; else echo /dev/null; fi
+}
+
+# Keep target/ warm and within the disk, before a build. One gate's target/ is
+# 72 GiB on a 126 GiB box, and a build writes the units it rebuilds under new
+# hashes beside the old ones: a Cargo.lock change re-keys the changed packages
+# and their dependents (a DataFusion pin move, ~58 GiB measured). So, in the
+# checkout, before the build:
+#   1. a toolchain, profile or cargo config change re-keys every unit: clear;
+#   2. else evict the units the lock change makes dead (upkeep_script evict);
+#   3. if what is free cannot take the rebuild of what was evicted plus a margin
+#      for what is new, clear target/; if a cold build still does not fit,
+#      refuse, with no verdict;
+#   4. set fingerprint access times to the epoch, for the prune after the run.
+# Argument: 1 when the last build in this checkout did not finish.
+keep_target_within_disk() {
+  local unfinished="$1" upkeep="$state/target-upkeep.py" out freed=0 reason=""
+  # Measured on a 126 GiB box: a warm run adds ~6 GiB beyond what it rebuilds,
+  # and a cold gate leaves a 72 GiB target/ with ~41 GiB free.
+  local margin=20 cold=85
+  upkeep_script >"$upkeep" || return 1
+  { rustc -vV && python3 "$upkeep" build-inputs; } >"$state/build-inputs.now" 2>&1 \
+    || { echo "✗ could not read the toolchain and cargo profiles: $(tail -n 1 "$state/build-inputs.now")"; return 1; }
+  # Each package's features as the gate resolves them: a feature change re-keys
+  # units as a version change does, and Cargo.lock does not show it. Not known
+  # (empty) when cargo cannot resolve the workspace, which the build will then
+  # report itself.
+  local gate_features
+  gate_features=$(make -s print-rust-gate-features 2>/dev/null) || gate_features=""
+  if ! cargo metadata -q --locked --format-version 1 ${gate_features:+--features "$gate_features"} 2>"$state/features.err" \
+      | python3 "$upkeep" resolved-features >"$state/features.now" 2>>"$state/features.err"; then
+    echo "Could not resolve the workspace's features ($(tail -n 1 "$state/features.err")); evicting by Cargo.lock alone"
+    : >"$state/features.now"
+  fi
+  if [[ -d target ]]; then
+    local -a old=()
+    [[ ! -f "$state/lock.built" ]] || old+=("$state/lock.built" "$(features_file built)")
+    # Features that cannot be compared (not resolved now, or no record from
+    # the last build): a feature change is then possible only through a
+    # manifest or the Makefile's gate features, so any such change since the
+    # commit target/ holds clears it.
+    if [[ ! -s "$state/features.now" || ! -s "$(features_file built)" ]]; then
+      local base
+      base=$(cat "$state/sha.built" 2>/dev/null || echo "$prev_head")
+      if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+        reason="the features target/ was built with are not known"
+      elif ! git diff --quiet "$base" HEAD -- Makefile ':(glob)**/Cargo.toml' 2>/dev/null; then
+        reason="the features target/ was built with are not known, and a manifest changed"
+      fi
+    fi
+    if [[ -f "$state/build-inputs.built" ]] && ! cmp -s "$state/build-inputs.built" "$state/build-inputs.now"; then
+      reason="the toolchain, a cargo profile or the cargo config changed"
+    fi
+    if (( unfinished )); then
+      [[ ! -f "$state/lock.building" ]] || old+=("$state/lock.building" "$(features_file building)")
+      if [[ -f "$state/build-inputs.building" ]] && ! cmp -s "$state/build-inputs.building" "$state/build-inputs.now"; then
+        reason="the toolchain, a cargo profile or the cargo config changed"
+      fi
+    fi
+    if [[ -n "$reason" ]]; then
+      echo "Clearing target/: ${reason} since it was built, so the build writes every unit again under a new hash"
+      clear_target
+    elif (( ${#old[@]} == 0 )); then
+      echo "No record of the Cargo.lock target/ was built against; nothing evicted"
+    elif out=$(python3 "$upkeep" evict target Cargo.lock "$state/features.now" "${old[@]}" 2>&1); then
+      grep -v '^freed_gib=' <<<"$out"
+      freed=$(sed -n 's/^freed_gib=//p' <<<"$out")
+      [[ "$freed" =~ ^[0-9]+$ ]] || freed=0
+      echo "Evicted ${freed} GiB from target/ that this build cannot reuse"
+      # target/ no longer holds what sha.built names; this run's build will
+      # say what it holds.
+      grep -q 'evicted 0 units' <<<"$out" || rm -f "$state/sha.built"
+    else
+      echo "Could not evict from target/ ($(tail -n 1 <<<"$out")); clearing it"
+      clear_target
+    fi
+  fi
+
+  local free need
+  free=$(free_gib)
+  if [[ -d target ]]; then need=$(( freed + margin )); else need=$cold; fi
+  if (( free < need )) && [[ -d target ]]; then
+    echo "Only ${free} GiB free, and this build may add ${need} GiB to target/; clearing it, so this run builds cold"
+    clear_target
+    free=$(free_gib)
+    need=$cold
+  fi
+  if (( free < need )); then
+    echo "✗ only ${free} GiB free on the box with target/ cleared, and a cold sign-off needs ${cold} GiB: something else fills the disk (see: du -xh -d 2 ~ | sort -h | tail)"
+    return 1
+  fi
+  echo "Disk: ${free} GiB free before the build$( [[ -d target ]] && echo ", target/ $(du -sh target 2>/dev/null | cut -f1)" )"
+
+  if [[ -d target ]]; then
+    find target -path '*/.fingerprint/*' -type f -exec touch -a -d @1 {} + \
+      || { echo "✗ could not reset the access times in ${checkout}/target"; return 1; }
+  fi
+  touch "$state/build-stamp"
+}
+
+# After a passing run: drop the units it did not read (upkeep_script prune).
+prune_unread_units() {
+  local out pct freed
+  [[ -d target && -f "$state/build-stamp" ]] || return 0
+  if ! out=$(python3 "$state/target-upkeep.py" prune target "$state/build-stamp" 2>&1); then
+    echo "Could not prune target/ ($(tail -n 1 <<<"$out")); left as it is"
+    return 0
+  fi
+  pct=$(sed -n 's/^read_pct=//p' <<<"$out")
+  freed=$(sed -n 's/^freed_gib=//p' <<<"$out")
+  [[ "$pct" =~ ^[0-9]+$ ]] || pct=0
+  if (( pct < 50 )); then
+    echo "Kept target/ whole: this run read ${pct}% of it, too little to tell what the next run needs"
+  else
+    echo "Removed ${freed} GiB of target/ this run did not read (it read ${pct}%)"
+  fi
+}
+
+run() {
+  # The box's environment carries the service's model-gateway settings
+  # (ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL) into every command. Nothing in the
+  # gate should run with a credential it was not given, and a test that keys
+  # live calls off an API key must see the same environment as on a laptop.
+  unset ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
+
+  # Nothing here needs root: some Amber services run commands with "no new
+  # privileges", so sudo cannot work at all.
+  local tool
+  for tool in git flock make cargo rustc python3 curl tar getent apt-get dpkg cmp; do
+    command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
+  done
+
+  # A full gate needs ~84 GiB on this filesystem (OS, toolchain, caches and a
+  # 72 GiB target/ measured on a 126 GiB box); a smaller disk fails hours in,
+  # in the last step. Refuse it now, with no verdict.
+  local disk_gib min_gib="${SIGNOFF_AMBER_MIN_DISK_GIB:-100}"
+  disk_gib=$(( $(df -Pk "$HOME" | awk 'NR==2 {print $2}') / 1048576 ))
+  if (( disk_gib < min_gib )); then
+    echo "✗ the box's disk is ${disk_gib} GiB; a full sign-off needs ${min_gib} GiB or more — use a larger box (SIGNOFF_AMBER_TEMPLATE / SIGNOFF_AMBER_BOX) or make signoff-remote"
+    return 1
+  fi
+
+  # The lease: one run at a time in the shared checkout. flock holds it on fd 9
+  # for as long as this process tree lives, so a run that dies or is stopped
+  # releases it without cleanup.
+  exec 9>>"$state/lease"
+  if ! flock -n 9; then
+    local holder
+    holder=$(cat "$state/lease.holder" 2>/dev/null || echo unknown)
+    [[ "${SIGNOFF_AMBER_NO_WAIT:-}" != "1" ]] || { echo "✗ the box is busy (--no-wait), held by: ${holder}"; return 75; }
+    echo "Waiting for the sign-off lease, held by: ${holder}"
+    flock 9
+  fi
+  printf 'run %s: %s @ %s since %s\n' "$id" "$branch" "${sha:0:12}" "$(date -u +%FT%TZ)" >"$state/lease.holder"
+  drop_reservation
+
+  # A build that did not finish in this checkout may have left outputs cargo
+  # would take as fresh: a run killed mid-build, or this box forked from one
+  # that was building (Amber copies the disk as it is at that moment). Drop the
+  # cargo fingerprints written since that build began, so whatever it touched
+  # rebuilds; what earlier runs built stays warm. building-since marks a build
+  # from its start until verify returns.
+  local unfinished=0 prev_head=""
+  if [[ -f "$state/building-since" ]]; then
+    local since
+    unfinished=1
+    since=$(cat "$state/building-since")
+    echo "The last build in this checkout did not finish (it began ${since}); rebuilding what it touched"
+    if [[ -d "$checkout/target" ]]; then
+      # Files only: a unit's directory may be newer than its older files.
+      find "$checkout/target" -path '*/.fingerprint/*' -type f -newermt "$since" -delete \
+        || { echo "✗ could not drop the unfinished build's fingerprints in ${checkout}/target"; return 1; }
+    fi
+  fi
+
+  echo "Box: $(nproc) vCPU, $(free -g | awk '/^Mem:/ {print $2}') GiB memory, $(df -h "$HOME" | awk 'NR==2 {print $4}') free"
+  if [[ ! -d "$checkout/.git" ]]; then
+    echo "Cloning ${url} (first run in this box)…"
+    git clone -q --no-tags "$url" "$checkout" || return 1
+  fi
+  cd "$checkout" || return 1
+  # The commit the last run checked out: target/'s best description when this
+  # box ran an earlier runner, which kept no records.
+  prev_head=$(git rev-parse -q --verify HEAD 2>/dev/null || true)
+  # target/ from a runner that kept no record of the lock it built against:
+  # the last checkout's is the best there is.
+  if [[ -d target && ! -f "$state/lock.built" ]]; then
+    git show HEAD:Cargo.lock >"$state/lock.built" 2>/dev/null || rm -f "$state/lock.built"
+  fi
+  git remote set-url origin "$url"
+  git fetch -q --no-tags origin \
+    "+refs/heads/trunk:refs/remotes/origin/trunk" \
+    "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+  git cat-file -e "${sha}^{commit}" 2>/dev/null || git fetch -q --no-tags origin "$sha" || {
+    echo "✗ ${sha} is not on ${url} — push it first"; return 1; }
+  # -ffd without -x: ignored files (target/) survive, so the build stays warm.
+  git checkout -q --detach --force "$sha" && git clean -ffdq || return 1
+  echo "Checked out $(git log --oneline -1)"
+
+  # The box has no /dev/fd, which bash process substitution (`<(…)`) needs.
+  # scripts/signoff stopped using it in the same change that added
+  # --verdict-file; an older commit's copy would die partway with a bare
+  # `/dev/fd/63` error, so refuse before verify, with no verdict.
+  # Uses only: a line whose `<(` comes before any `#` (comments may name it).
+  if [[ ! -e /dev/fd/0 ]] && grep -qE '^[^#]*<\(' scripts/signoff; then
+    echo "✗ this commit's scripts/signoff uses process substitution, which needs /dev/fd, and the box has none — merge trunk, then sign off again"
+    return 1
+  fi
+
+  keep_target_within_disk "$unfinished" || return 1
+
+  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
+  # Provisioned here, before verify starts: a missing tool must end the run with
+  # no verdict, never as a `failure` posted on the commit.
+  export PATH="$HOME/.local/bin:$PATH"
+  local want_nextest
+  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
+    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
+  if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest:-x}\b"; then
+    [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
+    echo "Installing cargo-nextest ${want_nextest}…"
+    mkdir -p "$HOME/.local/bin"
+    curl -fLsS "https://get.nexte.st/${want_nextest}/linux" | tar zxf - -C "$HOME/.local/bin" \
+      || { echo "✗ could not install cargo-nextest ${want_nextest}"; return 1; }
+  fi
+  echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
+    || { echo "✗ cargo-nextest is not runnable"; return 1; }
+
+  # The ODBC connector links libodbc (spiced's integration test binary needs
+  # it), and the box image has none. The packages the Linux CI build installs
+  # (.github/actions/build-release-binaries), unpacked under $HOME instead of
+  # installed, since there is no root: the linker finds them through
+  # LIBRARY_PATH, and the test binaries through LD_LIBRARY_PATH.
+  if ! ldconfig -p 2>/dev/null | grep -q 'libodbc\.so '; then
+    local odbc="$HOME/.local/odbc" odbc_lib
+    odbc_lib="$odbc/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+    if [[ ! -e "$odbc_lib/libodbc.so" || ! -e "$odbc_lib/libltdl.so.7" ]]; then
+      echo "Unpacking unixodbc into ${odbc}…"
+      unpack_debs "$odbc" libodbc2 unixodbc-dev libltdl7 \
+        || { echo "✗ could not download unixodbc (needed to link the ODBC connector)"; return 1; }
+    fi
+    [[ -e "$odbc_lib/libodbc.so" && -e "$odbc_lib/libltdl.so.7" ]] \
+      || { echo "✗ libodbc.so is not in ${odbc_lib} after unpacking"; return 1; }
+    export LIBRARY_PATH="${odbc_lib}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="${odbc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+
+  # Unit tests reach their local servers as `localhost.` (the fully qualified
+  # name). macOS and systemd-resolved answer it with loopback; in the box the
+  # resolver answers NXDOMAIN and glibc's /etc/hosts lookup does not match the
+  # trailing dot, so those tests fail for the box's reasons, not the branch's.
+  #
+  # /etc/hosts is not writable without root, so the checks run with
+  # nss_wrapper preloaded, reading hosts from a copy that adds `localhost.`;
+  # names not in it still go to the resolver. Not a user namespace: there, a
+  # root-owned file shows as owned by `nobody`, and tests that check ownership
+  # fail for the box's reasons.
+  local -a wrap=()
+  if ! getent ahosts localhost. >/dev/null 2>&1; then
+    local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
+    nss_lib=$(find "$nss" -name 'libnss_wrapper.so' 2>/dev/null | head -n 1)
+    if [[ -z "$nss_lib" ]]; then
+      unpack_debs "$nss" libnss-wrapper || { echo "✗ could not download nss_wrapper (needed to resolve localhost.)"; return 1; }
+      nss_lib=$(find "$nss" -name 'libnss_wrapper.so' | head -n 1)
+    fi
+    { cat /etc/hosts; printf '127.0.0.1 localhost.\n::1 localhost.\n'; } >"$hosts" || return 1
+    wrap=(env "LD_PRELOAD=${nss_lib}" "NSS_WRAPPER_HOSTS=${hosts}")
+    "${wrap[@]}" getent ahosts localhost. >/dev/null 2>&1 \
+      || { echo "✗ localhost. does not resolve in the box, even with nss_wrapper"; return 1; }
+  fi
+
+  # As the Remote Sign-off and PR workflows set it. Incremental caches are
+  # most of a gate's target dir (30 of 49 GB measured mid-gate), which the
+  # box's disk cannot hold, and a one-shot gate gains nothing from them.
+  export CARGO_INCREMENTAL=0
+
+  local -a args=(verify)
+  [[ "$skip" != "skip" ]] || args+=(--skip-targeted)
+  local has_verdict_file=0
+  if grep -q -- '--verdict-file' scripts/signoff; then
+    has_verdict_file=1
+    args+=(--verdict-file "$run_dir/verdict")
+  fi
+  local start=$SECONDS rc
+  # The checks inherit fd 9, so the lease stays held for as long as anything
+  # that can touch the checkout is alive: if this shell dies, a second run must
+  # still not check out over a build that is running. A process left behind
+  # holding it shows as the holder in `status`; `scripts/signoff-amber stop`
+  # ends the run and everything it started.
+  # What this build is built against, for the next run's eviction: .building
+  # until verify returns, .built after.
+  cp Cargo.lock "$state/lock.building" && cp "$state/build-inputs.now" "$state/build-inputs.building" \
+    && cp "$state/features.now" "$state/features.building" \
+    && echo "$sha" >"$state/sha.building" && date -u +%FT%TZ >"$state/building-since" || return 1
+  # The lowest free space while verify runs, sampled outside it: whether the
+  # disk filled is read from the disk, never from output a test could print.
+  # Kept in memory (/dev/shm) where it can, since the disk may be full; the
+  # sampler closes the lease's fd and stops with this shell.
+  local min_free_file="$run_dir/min-free-gib"
+  [[ ! -d /dev/shm || ! -w /dev/shm ]] || min_free_file="/dev/shm/signoff-min-free-${id}"
+  free_gib >"$min_free_file"
+  ( while kill -0 $$ 2>/dev/null; do
+      f=$(free_gib)
+      [[ ! "$f" =~ ^[0-9]+$ ]] || (( f >= $(cat "$min_free_file" 2>/dev/null || echo 999999) )) || echo "$f" >"$min_free_file"
+      sleep 2
+    done ) 9>&- &
+  local sampler=$!
+  "${wrap[@]}" scripts/signoff "${args[@]}"
+  rc=$?
+  kill "$sampler" 2>/dev/null
+  wait "$sampler" 2>/dev/null
+  # Unknown stays unknown: a sample after verify cannot vouch for the samples
+  # that were not kept.
+  local min_free last_free
+  min_free=$(cat "$min_free_file" 2>/dev/null)
+  last_free=$(free_gib)
+  if [[ "$min_free" =~ ^[0-9]+$ && "$last_free" =~ ^[0-9]+$ ]] && (( last_free < min_free )); then
+    min_free=$last_free
+  fi
+  # verify returned, so its build finished, passing or failing; cargo's own
+  # fingerprints describe it.
+  mv -f "$state/lock.building" "$state/lock.built"
+  mv -f "$state/build-inputs.building" "$state/build-inputs.built"
+  mv -f "$state/features.building" "$state/features.built"
+  # sha.built names the commit target/ holds, for the pool's chooser: this one
+  # after a pass that built something; unchanged when nothing was built (no
+  # Rust changes, or nothing to rebuild); unknown after a failure that built
+  # part of it.
+  if [[ -n "$(find target -path '*/.fingerprint/*' -type f -newer "$state/build-stamp" -print -quit 2>/dev/null)" ]]; then
+    if (( rc == 0 )); then mv -f "$state/sha.building" "$state/sha.built"; else rm -f "$state/sha.built"; fi
+  fi
+  rm -f "$state/sha.building"
+  rm -f "$state/building-since"
+  if (( ! has_verdict_file )); then
+    # A branch based before `verify --verdict-file` existed: take the verdict
+    # from the exit status. Anything but a clean pass or a signal is a failure,
+    # which is the safe direction to be wrong in.
+    local elapsed=$(( SECONDS - start )) verdict=failure desc="" line
+    if (( rc == 0 )); then
+      # The summary is the script's own ("no Rust changes (lint/test skipped)"
+      # is not "lint+test passed"). No such line, no success.
+      line=$(grep -E "^✓ Verified ${sha:0:12} — .* in [0-9]+s \(no status posted\)$" "$run_dir/log" | tail -n 1)
+      if [[ -n "$line" ]]; then
+        verdict=success
+        desc="${line#*— }"; desc="${desc% in *}"
+        elapsed="${line##* in }"; elapsed="${elapsed%%s *}"
+      else
+        verdict=incomplete
+        echo "✗ verify exited 0 but printed no verdict line for ${sha:0:12} — not attesting"
+      fi
+    elif (( rc >= 128 )); then verdict=incomplete
+    else desc="Sign-off checks failed after ${elapsed}s (triggered by ${SIGNOFF_ACTOR:-unknown})"; fi
+    printf 'sha=%s\nverdict=%s\nelapsed=%s\ndescription=%s\nmessage=\n' \
+      "$sha" "$verdict" "$elapsed" "$desc" >"$run_dir/verdict"
+  fi
+  # A failure while the disk was full is the box's, not the branch's: no
+  # verdict, so nothing is posted on the commit. Full: under 2 GiB free at a
+  # sample (taken every 2 s, and once more after verify; the linker deletes
+  # its partial output, so free space may be back by then). Or verify put the
+  # failure down to the disk (it greps the build's output for ENOSPC, which a
+  # test could also print) and the disk did run low: under 5 GiB at a sample
+  # (a fill undone between samples gives back at most the partial output of
+  # one link, 1.6 GiB for the largest test binary measured), or the samples
+  # could not be kept.
+  local disk_said=0
+  rm -f "/dev/shm/signoff-min-free-${id}"
+  grep -q '^description=.*Runner out of disk' "$run_dir/verdict" 2>/dev/null && disk_said=1
+  echo "Lowest free disk during the checks: ${min_free:-unknown} GiB"
+  if (( rc != 0 )) && { { [[ "$min_free" =~ ^[0-9]+$ ]] && (( min_free < 2 )); } \
+      || { (( disk_said )) && { [[ ! "$min_free" =~ ^[0-9]+$ ]] || (( min_free < 5 )); }; }; }; then
+    echo "✗ the box's disk filled during the run, so the checks reached no verdict and nothing will be posted. The next run clears space before it builds"
+    printf 'sha=%s\nverdict=incomplete\nelapsed=%s\ndescription=\nmessage=%s\n' \
+      "$sha" "$(( SECONDS - start ))" "the sign-off box's disk filled during the run — sign off again" >"$run_dir/verdict"
+  fi
+  # Only after a pass: a failed run may have stopped before building what the
+  # next run needs.
+  (( rc != 0 )) || prune_unread_units
+  echo "Box disk after the run: $(df -h "$HOME" | awk 'NR==2 {print $4}') free, target/ $(du -sh target 2>/dev/null | cut -f1)"
+  return "$rc"
+}
+
+# Straight to the file, which is what the Mac follows: no pipe for a leftover
+# daemon to hold open, so `exit` is written as soon as the run returns.
+run >>"$run_dir/log" 2>&1
+rc=$?
+echo "$rc" >"$run_dir/exit"
+exit "$rc"
+RUNNER
+}
+
+# --- local run records ---------------------------------------------------------
+
+record_dir() { echo "${STATE_DIR}/runs/$1"; }
+
+meta() { # meta ID KEY
+  local line
+  while IFS= read -r line; do
+    [[ "$line" == "$2="* ]] && { printf '%s' "${line#"$2="}"; return 0; }
+  done <"$(record_dir "$1")/meta"
+  return 1
+}
+
+# The run `attach`, `stop` and `status` act on when given no id: the newest run
+# started from this worktree, since several worktrees share one box and one
+# record directory. Outside a worktree, or with none from it, the newest run
+# on this machine.
+last_id() {
+  local purpose="${1:-}" root found
+  root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [[ -n "$root" ]]; then
+    # Run ids start with a UTC timestamp, so the last path in sort order is
+    # the newest run.
+    # `|| true`: no match is the ordinary case for a new worktree, and under
+    # pipefail grep's status would end the script here.
+    found=$({ grep -lxF "repo_root=${root}" "${STATE_DIR}"/runs/*/meta 2>/dev/null || true; } | sort | tail -n 1)
+    if [[ -n "$found" ]]; then
+      found="${found%/meta}"
+      echo "${found##*/}"
+      return 0
+    fi
+  fi
+  [[ -f "${STATE_DIR}/last" ]] || fail "no sign-off run recorded on this machine yet"
+  if [[ -n "$root" && "$purpose" == "act" ]]; then
+    # attach posts a verdict and stop ends a run: never on another worktree's
+    # run by default. Name it, and let the caller pass the id.
+    fail "no run started from ${root} — the last run on this machine is $(cat "${STATE_DIR}/last"); pass its id to act on it"
+  fi
+  cat "${STATE_DIR}/last"
+}
+
+# A worktree's newest run can be for a branch it no longer has checked out.
+warn_other_branch() {
+  local branch here
+  branch=$(meta "$1" branch 2>/dev/null || true)
+  here=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  [[ -z "$branch" || -z "$here" || "$branch" == "$here" ]] \
+    || info "note: run $1 is for ${branch}; this worktree is now on ${here}"
+}
+
+# --- following a run ---------------------------------------------------------
+
+# Copy the box log to the local record from where the local copy ends, until
+# the runner exits. Reconnects when the stream drops; the run never depends on
+# this. Returns 0 once the runner has written its exit file, 1 when the runner
+# ended without one, 2 when the box stayed unreachable.
+follow() {
+  local id="$1" box run_dir local_log stream_err pid offset attempt=0 waited=0 state
+  local cli sig last_sig quiet
+  box=$(meta "$id" box); run_dir=$(meta "$id" box_run_dir)
+  local_log="$(record_dir "$id")/log"
+  # The keepalives land here; the watchdog below reads its size.
+  stream_err="$(record_dir "$id")/stream.err"
+  touch "$local_log" "$stream_err"
+  while true; do
+    if ! state=$(box_sh "$box" '
+        d="$1"
+        if [ -f "$d/exit" ]; then echo done
+        elif [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; then echo "running $(cat "$d/pid")"
+        elif [ -f "$d/pid" ]; then echo gone
+        else echo starting; fi' "$run_dir"); then
+      attempt=$((attempt + 1))
+      (( attempt <= MAX_RECONNECTS )) || { info "Cannot reach box ${box}; the run continues. Follow it again with: scripts/signoff-amber attach ${id}"; return 2; }
+      sleep 10; continue
+    fi
+    offset=$(wc -c <"$local_log" | tr -d ' ')
+    case "$state" in
+      starting)
+        waited=$((waited + 1))
+        (( waited <= 60 )) || { info "✗ the run in ${box} never started (no ${run_dir}/pid after 2 minutes)"; return 1; }
+        sleep 2; continue ;;
+      done|gone)
+        # Catch up on whatever was written after the last follow ended.
+        amber_human box exec "$box" --timeout 600 -- \
+          tail -c "+$((offset + 1))" "${run_dir}/log" >>"$local_log" 2>>"$stream_err" || true
+        [[ "$state" == "done" ]] && return 0
+        info "✗ the run in ${box} ended without finishing (stopped, or the box restarted)"
+        return 1 ;;
+      running*)
+        pid="${state#running }"
+        # tail --pid ends when the runner does; the stream may also drop first.
+        # The keepalive goes to stderr (stream.err), so the log stays a
+        # byte-for-byte copy of the box's.
+        # amber-cli itself, not the amber_human function: `$!` must be the
+        # client, so the watchdog's kill reaches it rather than a subshell.
+        "$AMBER_CLI" --human box exec "$box" --timeout $((TIMEOUT_MINUTES * 60)) -- bash -c '
+            tail -c "+$1" --pid="$2" -F "$3" & t=$!
+            while kill -0 "$t" 2>/dev/null; do sleep "$4"; printf "\n" >&2; done
+            wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" \
+          >>"$local_log" 2>>"$stream_err" 8>&- &
+        cli=$!
+        FOLLOW_CLI=$cli
+        # Watchdog: a live stream brings log bytes or a keepalive at least
+        # every KEEPALIVE_SECONDS. The service can drop a stream without the
+        # client noticing (half-open), so when neither has moved for three
+        # keepalives, end the client and reconnect from the local offset.
+        last_sig="" quiet=0
+        local step=$(( KEEPALIVE_SECONDS < 10 ? KEEPALIVE_SECONDS : 10 ))
+        while kill -0 "$cli" 2>/dev/null; do
+          sleep "$step"
+          sig="$(wc -c <"$local_log" | tr -d ' ')/$(wc -c <"$stream_err" | tr -d ' ')"
+          if [[ "$sig" != "$last_sig" ]]; then
+            last_sig="$sig" quiet=0
+          else
+            quiet=$((quiet + step))
+            if (( quiet >= 3 * KEEPALIVE_SECONDS )); then
+              info "(no output or keepalive from the box for ${quiet}s — reconnecting)"
+              kill "$cli" 2>/dev/null || true
+              break
+            fi
+          fi
+        done
+        wait "$cli" 2>/dev/null || true
+        FOLLOW_CLI=""
+        if (( $(wc -c <"$local_log" | tr -d ' ') > offset )); then
+          attempt=0
+        else
+          attempt=$((attempt + 1))
+        fi
+        if (( attempt > MAX_RECONNECTS )); then
+          info "Lost the stream ${MAX_RECONNECTS} times in a row with no new output; the run continues in the box."
+          info "Follow it again with: scripts/signoff-amber attach ${id}"
+          return 2
+        fi ;;
+    esac
+  done
+}
+
+# Fetch the verdict and post it with the scripts/signoff saved at launch.
+attest() {
+  local id="$1" box run_dir rec repo_root
+  rec=$(record_dir "$id"); box=$(meta "$id" box); run_dir=$(meta "$id" box_run_dir)
+  repo_root=$(meta "$id" repo_root)
+  rm -f "$rec/verdict"
+  if ! amber_json box cp-out "$box" "${run_dir}/verdict" "$rec/verdict" >/dev/null 2>&1; then
+    grep -q "the box's disk filled during the run" "$rec/log" 2>/dev/null \
+      && fail "the box's disk filled during the run, and it wrote no verdict — nothing posted. Sign off again: the next run clears space first. Its log: ${rec}/log"
+    fail "the run wrote no verdict — nothing posted. Its log: ${rec}/log"
+  fi
+  local verdict_sha want_sha
+  verdict_sha=$(sed -n 's/^sha=//p' "$rec/verdict" | head -n 1)
+  want_sha=$(meta "$id" sha)
+  [[ "$verdict_sha" == "$want_sha" ]] \
+    || fail "the verdict names ${verdict_sha:-no commit}, but run ${id} was for ${want_sha} — nothing posted"
+  info ""
+  info "Log saved to ${rec}/log"
+  # From the repository the run was started in, so gh resolves the same repo
+  # even if this shell has moved.
+  (cd "$repo_root" && SIGNOFF_ACTOR="$(meta "$id" actor)" \
+    bash "$rec/signoff" attest "$rec/verdict" --via amber --note "run ${id}")
+}
+
+# --- commands ----------------------------------------------------------------
+
+cmd_run() {
+  # The targeted pre-lint and unit tests are off by default, as on the Remote
+  # Sign-off workflow. The full gate checks everything they check; they only
+  # surface a failure in the changed crates sooner, at the price of building
+  # those crates a second time under their own feature set, which in a shared
+  # box also costs disk (+0.8 GiB measured). --targeted turns them back on.
+  local skip=skip detach=0
+  export SIGNOFF_AMBER_NO_WAIT=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --targeted) skip=""; shift ;;
+      --no-wait) SIGNOFF_AMBER_NO_WAIT=1; shift ;;
+      --detach) detach=1; shift ;;
+      -h|--help) awk 'NR > 1 && /^set -euo pipefail/ { exit } NR > 1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      *) fail "unknown option: $1 (see: scripts/signoff-amber --help)" ;;
+    esac
+  done
+
+  command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
+  command -v gh >/dev/null || fail "GitHub CLI (gh) not found — the status is posted from this machine"
+  gh auth status >/dev/null 2>&1 || fail "not logged in to GitHub — run 'gh auth login'"
+  [[ -d "$(git rev-parse --git-dir 2>/dev/null)" ]] || fail "run this in a Git checkout of the repository (JJ is not supported yet)"
+
+  local repo_root branch sha remote_sha url actor
+  repo_root=$(git rev-parse --show-toplevel)
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  [[ "$branch" != "HEAD" ]] || fail "not on a named branch — check out the branch you pushed"
+  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ && "$branch" != -* && "$branch" != *..* ]] \
+    || fail "refusing an unusual branch name: '${branch}'"
+  sha=$(git rev-parse HEAD)
+  remote_sha=$(git ls-remote "$REMOTE" "refs/heads/${branch}" | cut -f1)
+  [[ -n "$remote_sha" ]] || fail "${branch} is not on ${REMOTE} — push it first"
+  [[ "$remote_sha" == "$sha" ]] \
+    || fail "${REMOTE}/${branch} is ${remote_sha:0:12} but HEAD is ${sha:0:12} — push (or pull) first; the box checks out what is pushed"
+  [[ -z "$(git status --porcelain)" ]] \
+    || info "note: uncommitted changes are not signed off — the box checks out ${sha:0:12} as pushed"
+  # As configured, not as this machine rewrites it (insteadOf): the box has
+  # none of this machine's Git configuration.
+  url=$(git config --get "remote.${REMOTE}.url" || true)
+  [[ -n "$url" ]] || fail "remote ${REMOTE} has no URL"
+  # The box has no GitHub credentials, so it clones over anonymous HTTPS.
+  case "$url" in
+    git@github.com:*) url="https://github.com/${url#git@github.com:}" ;;
+    ssh://git@github.com/*) url="https://github.com/${url#ssh://git@github.com/}" ;;
+  esac
+  [[ "$url" == https://github.com/* ]] || fail "unsupported remote URL for the box to clone: ${url}"
+  actor=$(gh api user --jq .login 2>/dev/null || true)
+  [[ "$actor" =~ ^[A-Za-z0-9-]{1,39}$ ]] || fail "could not read your GitHub login (gh api user)"
+
+  load_door
+  local box home id rec runner answer amber_run
+  # The random part keeps two launches in the same second, for the same
+  # commit, from sharing a record here or a run directory in the box.
+  id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  box=$(choose_box "$branch" "$id" "$sha")
+  home=$(box_sh "$box" 'mkdir -p "$HOME/.spiceai-signoff" && printf %s "$HOME"')
+  rec=$(record_dir "$id")
+  mkdir -p "${STATE_DIR}/runs"
+  mkdir "$rec" || fail "run record ${rec} already exists — not starting a second run under the same id"
+  # The attestation is posted by this checkout's scripts/signoff as it was at
+  # launch (it has `attest`; the commit under test may predate it), so a branch
+  # switch here during the run changes nothing.
+  cp "${script_dir}/signoff" "$rec/signoff"
+  runner="$rec/runner.sh"
+  runner_script >"$runner"
+  # In the box's state directory, not its shared /tmp: one file per run id.
+  local box_runner="${home}/${BOX_STATE}/runner-${id}.sh"
+  if ! amber_json box cp-in "$box" "$runner" "$box_runner" --mode 755 >/dev/null; then
+    local free
+    free=$(box_sh "$box" "$BOX_FREE_GIB" 2>/dev/null) || free=""
+    if [[ "$free" =~ ^[0-9]+$ ]] && (( free < 1 )); then
+      fail "box ${box}'s disk is full (${free} GiB free), so the run could not start. Clear its build cache, then sign off again: scripts/signoff-amber clear ${box}"
+    fi
+    fail "could not copy the runner into box ${box}${free:+ (${free} GiB free)}"
+  fi
+
+  answer=$(amber_json box exec "$box" --detach --timeout $((TIMEOUT_MINUTES * 60)) \
+    --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" -- \
+    bash "$box_runner" "$id" "$url" "$branch" "$sha" "$skip") || true
+  [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
+    || fail "could not start the run in ${box}: $(jq -r '.error.message' <<<"$answer")"
+  amber_run=$(jq -r '.data.run' <<<"$answer")
+
+  {
+    echo "box=${box}"
+    echo "amber_run=${amber_run}"
+    echo "box_run_dir=${home}/${BOX_STATE}/runs/${id}"
+    echo "branch=${branch}"
+    echo "sha=${sha}"
+    echo "actor=${actor}"
+    echo "repo_root=${repo_root}"
+    echo "started=$(date -u +%FT%TZ)"
+  } >"$rec/meta"
+  echo "$id" >"${STATE_DIR}/last"
+
+  echo "✓ Started sign-off run ${id} for ${branch} @ ${sha:0:12} in box ${box} (${amber_run})"
+  echo "  Follow it, and attest when it ends:  scripts/signoff-amber attach ${id}"
+  echo "  Stop it:                             scripts/signoff-amber stop ${id}"
+  (( detach )) && return 0
+  echo "  (Ctrl-C stops following; the run continues in the box.)"
+  echo
+  cmd_attach "$id"
+}
+
+# One follower per run, by a kernel lock (flock(2)) on the run's follow.flock,
+# held on fd 8 for as long as this process lives: the kernel releases it when
+# the follower exits or dies, so there is no stale lock to take over and no
+# check-then-unlink to race. perl takes it on the shell's own fd; macOS has no
+# flock(1). follow.pid only names the holder in the refusal.
+take_follow_lock() {
+  local lock="$1" id="$2" rc=0
+  exec 8>>"$lock.flock" || fail "could not open the follow lock ${lock}.flock"
+  perl -MFcntl=:flock -e 'open(my $fh, ">&=", 8) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || rc=$?
+  case "$rc" in
+    0) echo $$ >"$lock.pid" ;;
+    1) fail "run ${id} is already being followed (pid $(cat "$lock.pid" 2>/dev/null || echo unknown)) — one follower per run" ;;
+    *) fail "could not take the follow lock ${lock}.flock (perl exited ${rc})" ;;
+  esac
+}
+
+# Give the lock up before this process ends (it would go with it anyway).
+release_follow_lock() {
+  rm -f "$1.pid"
+  exec 8>&-
+}
+
+cmd_attach() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
+  [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
+  command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
+  load_door
+  # One follower per run: two would both resume from the same offset and
+  # append the same bytes to the local log.
+  local lock
+  lock="$(record_dir "$id")/follow"
+  take_follow_lock "$lock" "$id"
+  # Show the run as follow() copies it down: the last lines so far, then new ones.
+  local log display
+  log="$(record_dir "$id")/log"
+  touch "$log"
+  tail -n 20 -f "$log" 8>&- &
+  display=$!
+  # Ctrl-C, a closed terminal or a kill ends this machine's stream client and
+  # display, never the run.
+  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; release_follow_lock "'"$lock"'"; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
+  local rc=0
+  follow "$id" || rc=$?
+  trap - INT TERM HUP
+  sleep 1
+  kill "$display" 2>/dev/null || true
+  release_follow_lock "$lock"
+  # Only a run that finished (wrote its exit file) has a verdict to post. A
+  # stopped, timed-out or never-started run posts nothing, whatever a killed
+  # child may have left in the verdict file.
+  case "$rc" in
+    0) attest "$id" ;;
+    2) exit 2 ;;
+    *) fail "run ${id} did not finish — nothing posted. Its log: $(record_dir "$id")/log" ;;
+  esac
+}
+
+cmd_stop() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
+  [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
+  load_door
+  amber_human box stop "$(meta "$id" box)" "$(meta "$id" amber_run)"
+  echo "Stopped ${id}. No status was posted."
+}
+
+# Remove a box's target/ (its build cache), so a full disk takes runs again.
+# Under the box's lease, never while a run holds it.
+cmd_clear() {
+  local box="${1:-}" out
+  [[ -n "$box" ]] || fail "usage: scripts/signoff-amber clear BOX (the boxes: scripts/signoff-amber status)"
+  load_door
+  out=$(box_sh "$box" '
+    f="$HOME/.spiceai-signoff"
+    mkdir -p "$f" && exec 9>>"$f/lease" || exit 1
+    if ! flock -n 9; then echo "busy: $(cat "$f/lease.holder" 2>/dev/null)"; exit 0; fi
+    rm -rf "$HOME/spiceai-signoff/target" "$f/building-since" "$f/build-stamp" "$f/sha.built" || exit 1
+    echo "cleared"
+  ') || exit 1
+  case "$out" in
+    cleared) echo "✓ Cleared box ${box}'s target/: $(box_sh "$box" "$BOX_FREE_GIB") GiB free. Its next run builds cold." ;;
+    busy:*)  fail "box ${box} is running a sign-off (${out#busy: }); not clearing it" ;;
+    *)       fail "box ${box}: ${out}" ;;
+  esac
+}
+
+cmd_status() {
+  command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
+  load_door
+  local -a pool=()
+  local box holder answer free total=0
+  if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
+    pool=("$SIGNOFF_AMBER_BOX")
+  else
+    local listed
+    listed=$(pool_listing) || exit 1
+    total=$(jq '[.data.boxes[]?] | length' <<<"$listed")
+    listed=$(pool_ids "$listed")
+    while IFS= read -r box; do [[ -z "$box" ]] || pool+=("$box"); done <<<"$listed"
+  fi
+  if (( ${#pool[@]} == 0 )); then
+    echo "Boxes: none yet (the first sign-off creates one)"
+  else
+    if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
+      echo "Box (SIGNOFF_AMBER_BOX):"
+    elif (( total > ${#pool[@]} )); then
+      echo "Boxes: ${total}, using the oldest ${#pool[@]} (SIGNOFF_AMBER_BOXES=${SIGNOFF_AMBER_BOXES})"
+    else
+      echo "Boxes: ${#pool[@]} (up to $(pool_limit "${#pool[@]}"))"
+    fi
+    for box in "${pool[@]}"; do
+      # One box that does not answer must not hide the rest.
+      holder=$(box_sh "$box" 'f="$HOME/.spiceai-signoff"; if [ -f "$f/lease" ] && ! flock -n "$f/lease" true; then cat "$f/lease.holder"; else echo free; fi' 2>/dev/null) \
+        || holder="unknown (the box did not answer)"
+      free=$(box_sh "$box" "$BOX_FREE_GIB" 2>/dev/null) || free="?"
+      answer=$(amber_json box get "$box" 2>/dev/null) || true
+      echo "  ${box}: $(jq -r 'if .ok then .data | "\(.state), \(.vcpus) vCPU" else "unreachable" end' <<<"$answer" 2>/dev/null || echo unreachable), ${free} GiB free; lease: ${holder}"
+    done
+  fi
+  if [[ -f "${STATE_DIR}/last" ]]; then
+    local id where="this machine"
+    id=$(last_id)
+    [[ "$(meta "$id" repo_root 2>/dev/null)" != "$(git rev-parse --show-toplevel 2>/dev/null)" ]] || where="this worktree"
+    echo "Last run from ${where}: ${id} ($(meta "$id" branch) @ $(meta "$id" sha | cut -c1-12), in $(meta "$id" box), started $(meta "$id" started))"
+  fi
+}
+
+main() {
+  case "${1:-}" in
+    attach) shift; cmd_attach "$@" ;;
+    stop)   shift; cmd_stop "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    clear)  shift; cmd_clear "$@" ;;
+    run)    shift; cmd_run "$@" ;;
+    *)      cmd_run "$@" ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
+  main "$@"
+fi

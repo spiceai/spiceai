@@ -255,6 +255,7 @@ fn build_scalar_table_arg_udf(decl: &Function, body: &str) -> Result<Arc<ScalarU
         table_args,
         output_schema,
         body: body.to_string(),
+        table_type: super::table_type_for_volatility(decl.volatility),
     });
     let udf_impl = SqlScalarTableArgUdf {
         id: NEXT_UDF_ID.fetch_add(1, Ordering::Relaxed),
@@ -380,7 +381,11 @@ impl ScalarUDFImpl for SqlScalarUdf {
             .iter()
             .map(|cv| cv.to_array(n))
             .collect::<Result<Vec<_>, _>>()?;
-        let batch = RecordBatch::try_new(Arc::clone(&self.arrow_schema), arrays)?;
+        let batch = RecordBatch::try_new_with_options(
+            Arc::clone(&self.arrow_schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(n)),
+        )?;
         self.physical_expr.evaluate(&batch)
     }
 }
@@ -419,6 +424,7 @@ pub async fn build_table_udtf(decl: &Function, body: &str) -> Result<Arc<dyn Tab
         table_args,
         output_schema,
         body: body.to_string(),
+        table_type: super::table_type_for_volatility(decl.volatility),
     }))
 }
 
@@ -448,6 +454,8 @@ struct SqlTableFunc {
     table_args: Vec<TableArgSpec>,
     output_schema: SchemaRef,
     body: String,
+    /// See [`super::table_type_for_volatility`].
+    table_type: TableType,
 }
 
 impl Debug for SqlTableFunc {
@@ -462,6 +470,23 @@ impl Debug for SqlTableFunc {
 }
 
 impl TableFunctionImpl for SqlTableFunc {
+    /// Runs the function once for each row of a `LATERAL` input whose arguments read its
+    /// columns. A NULL argument is passed as NULL, as in a call with a NULL literal.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> DataFusionResult<Option<datafusion::physical_plan::table_function::TableFunctionBinding>>
+    {
+        crate::lateral::bind_per_row(
+            &self.name,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            crate::lateral::NullRows::Call,
+        )
+    }
+
     fn call(&self, exprs: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let (table_args, scalar_exprs) = split_table_and_scalar_exprs(
             &self.name,
@@ -477,6 +502,7 @@ impl TableFunctionImpl for SqlTableFunc {
             schema: Arc::clone(&self.output_schema),
             body: self.body.clone(),
             args,
+            table_type: self.table_type,
         }))
     }
 }
@@ -489,6 +515,7 @@ struct SqlTableProvider {
     schema: SchemaRef,
     body: String,
     args: Vec<ScalarValue>,
+    table_type: TableType,
 }
 
 #[async_trait::async_trait]
@@ -498,7 +525,7 @@ impl TableProvider for SqlTableProvider {
     }
 
     fn table_type(&self) -> TableType {
-        TableType::Base
+        self.table_type
     }
 
     async fn scan(
@@ -1093,6 +1120,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         }
     }
 
@@ -1128,6 +1156,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: false,
+            build: None,
         }
     }
 
@@ -1180,6 +1209,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: false,
+            build: None,
         }
     }
 
@@ -1581,6 +1611,29 @@ mod tests {
             .await
             .expect("projected query runs");
         assert_eq!(projected[0].num_columns(), 1);
+    }
+
+    #[tokio::test]
+    async fn sql_scalar_udf_without_arguments_returns_its_body() {
+        let d = decl("0.0825", vec![], "float64");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect("builds");
+
+        let ctx = SessionContext::new();
+        ctx.register_udf(udf.as_ref().clone());
+        let results = ctx
+            .sql("SELECT f() AS rate")
+            .await
+            .expect("sql compiles")
+            .collect()
+            .await
+            .expect("query runs");
+        let values = results[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("float64 values");
+        assert_eq!(values.len(), 1);
+        assert!((values.value(0) - 0.0825).abs() < f64::EPSILON);
     }
 
     #[tokio::test]

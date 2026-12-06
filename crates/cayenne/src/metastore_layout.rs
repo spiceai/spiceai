@@ -43,39 +43,151 @@ limitations under the License.
 
 use std::path::{Component, Path, PathBuf};
 
-/// Returns true if the path is a local filesystem path (not a remote object store).
-///
-/// Local paths include:
-/// - Absolute paths: `/data/cayenne`
-/// - Relative paths: `./data`
-/// - file:// URIs: `file:///data/cayenne`
-///
-/// Remote paths (S3, etc.) return false.
-#[must_use]
-pub fn is_local_path(path: &str) -> bool {
-    !path.contains("://") || path.starts_with("file://")
-}
+use util::spice_paths::{absolute_dir as absolute_fs_dir, is_local_path};
 
 /// Strip a `file:`/`file://` scheme (including an optional authority such as
-/// `localhost`) so on-disk storage detection receives a real filesystem path.
-///
-/// A configured Cayenne directory may be spelled as such a URI, and feeding
-/// `file:///x` or `file://localhost/x` into `Path::new` would make `Auto` storage
-/// detection misclassify it as `Unknown`. Returns a borrowed slice (no owned path), so
-/// callers can pass the result directly as `&str`.
+/// `localhost`) so on-disk storage detection receives a real filesystem path;
+/// shared with the Spicepod validation in `app` through `util`.
+pub use util::spice_paths::fs_probe_path;
+
+/// How long a data file of a dataset in the object-native location stays in
+/// storage after the commit that removed it, counted from when the sweep first
+/// observes the removal: a query on another instance that confirmed its head
+/// before the removal finds every file for this long. A dropped dataset's
+/// folder, and the folder `file_create` replaces, stay as long.
+pub const DATA_FILE_RETENTION: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Replaces [`DATA_FILE_RETENTION`], in seconds, for end-to-end tests that must
+/// see a scan outlive it within a test's run time. Every instance on one
+/// location must use the same value. Not a setting: the retention is fixed.
+const TEST_DATA_FILE_RETENTION_ENV: &str = "SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS";
+
+/// How long a query may read a dataset's data files after the state it reads
+/// was confirmed current, and how long a removed file stays in storage after
+/// the sweep first observes the removal: [`DATA_FILE_RETENTION`], unless an
+/// end-to-end test shortens it.
 #[must_use]
-pub fn fs_probe_path(path: &str) -> &str {
-    if let Some(rest) = path.strip_prefix("file://") {
-        // `rest` is either `/abs/path` (empty authority, e.g. `file:///x`) or
-        // `authority/abs/path` (e.g. `localhost/abs/path`); the filesystem path
-        // begins at the first '/'.
-        match rest.find('/') {
-            Some(slash) => &rest[slash..],
-            None => rest,
-        }
-    } else {
-        path.strip_prefix("file:").unwrap_or(path)
+pub fn data_file_retention() -> std::time::Duration {
+    static RETENTION: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+        std::env::var(TEST_DATA_FILE_RETENTION_ENV)
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .map_or(DATA_FILE_RETENTION, std::time::Duration::from_secs)
+    });
+    #[cfg(test)]
+    if let Some(retention) = test_retention::get() {
+        return retention;
     }
+    *RETENTION
+}
+
+/// Test-only override of [`data_file_retention`] on the current thread, so a
+/// unit test can see a scan outlive it within its run time.
+#[cfg(test)]
+pub(crate) mod test_retention {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// Restores the fixed retention on this thread when dropped.
+    pub(crate) struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Shorten the retention to `retention` on this thread.
+    pub(crate) fn set(retention: Duration) -> Restore {
+        OVERRIDE.with(|cell| cell.set(Some(retention)));
+        Restore
+    }
+
+    pub(super) fn get() -> Option<Duration> {
+        OVERRIDE.with(Cell::get)
+    }
+}
+
+/// How long the writer waits, after it first observes that a commit removed a
+/// file, before it deletes the file: the retention plus a twelfth of it. A
+/// query stops reading at the retention itself (see
+/// [`data_file_retention`]), so a read already in flight then, and a
+/// difference in clock rate between instances, never meet a deleted file.
+#[must_use]
+pub fn data_file_reclaim_after() -> std::time::Duration {
+    let retention = data_file_retention();
+    retention + retention / 12
+}
+
+/// How long a query that serves another instance's writes waits for its read
+/// of the dataset head, counted from when the read was sent. A query that does
+/// not have the head confirmed by then fails rather than answer from a state it
+/// could not confirm (S in `docs/design/object-native-metastore.md`, 1.10).
+pub const HEAD_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A duration for a user-facing message: whole hours, minutes or seconds, such
+/// as "1 hour", "90 minutes" or "15 seconds".
+#[must_use]
+pub fn describe_duration(duration: std::time::Duration) -> String {
+    let secs = duration.as_secs();
+    let (amount, unit) = if secs >= 3600 && secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    if amount == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{amount} {unit}s")
+    }
+}
+
+/// The state location (`runtime.state.location`) a dataset's data path in the
+/// object-native location is under, for messages: `s3://bucket/state` for
+/// `s3://bucket/state/cayenne/v1/datasets/<folder>/data`. Credentials and query
+/// parameters are removed. `None` for any other path.
+#[must_use]
+pub fn state_location_of(data_path: &str) -> Option<String> {
+    if !is_object_native_data_path(data_path) {
+        return None;
+    }
+    let mut url = url::Url::parse(data_path).ok()?;
+    let segments: Vec<String> = url
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .map(str::to_string)
+        .collect();
+    // `<location>/cayenne/v1/datasets/<folder>/data`.
+    let keep = segments.len().checked_sub(
+        if segments.len() >= 5 && segments[segments.len() - 5] == "cayenne" {
+            5
+        } else {
+            4
+        },
+    )?;
+    url.set_path(&format!("/{}", segments[..keep].join("/")));
+    url.set_query(None);
+    url.set_fragment(None);
+    // Fails only for a URL that cannot carry credentials, which then has none.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Configuration error for data outside the object-native state location.
+#[must_use]
+pub fn object_native_data_path_refusal(dataset: &str) -> String {
+    format!(
+        "Failed to load dataset '{dataset}' (cayenne): With `runtime.params.cayenne_vnext` enabled, its data must be in `runtime.state.location`. Remove `cayenne_file_path`, `cayenne_s3_zone_ids`, and `cayenne_datalake_location`, use a supported refresh mode (full, append, or changes), and set `runtime.state.location` to an S3 or local file location. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
 }
 
 /// How a configured directory string becomes the filesystem path it names.
@@ -104,20 +216,15 @@ pub enum PathSpelling {
 /// fails. A path this cannot place is a path whose overlap with the metastore is
 /// unknown, and every caller must refuse rather than assume.
 fn absolute_dir(path: &str, spelling: PathSpelling) -> std::io::Result<PathBuf> {
-    let raw = Path::new(match spelling {
+    absolute_fs_dir(match spelling {
         PathSpelling::Uri => fs_probe_path(path),
         PathSpelling::Verbatim => path,
-    });
-    if raw.is_absolute() {
-        Ok(raw.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(raw))
-    }
+    })
 }
 
 /// Make a configured Cayenne *data* directory absolute, or `Ok(None)` when it is an
 /// object-store location (`s3://…`) — which can never contain the metastore, since
-/// `SQLite`/Turso cannot run on object storage.
+/// `SQLite` cannot run on object storage.
 ///
 /// The exemption belongs to the data path alone, because it is the data path a
 /// recursive delete walks. It must not be applied to a metadata path: [`is_local_path`]
@@ -137,6 +244,22 @@ pub fn absolute_data_dir(path: &str) -> std::io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     absolute_dir(path, PathSpelling::Uri).map(Some)
+}
+
+/// A configured Cayenne *data* directory where a recursive delete would walk it: made
+/// absolute ([`absolute_data_dir`]), then resolved component by component in filesystem
+/// order, so a symlink or `..` leads where the filesystem leads it. A component that
+/// does not exist yet resolves to itself. `Ok(None)` for an object-store location.
+///
+/// # Errors
+///
+/// Returns an error when the path cannot be placed against the working directory, or
+/// when a component exists but cannot be resolved.
+pub async fn resolved_data_dir(path: &str) -> std::io::Result<Option<PathBuf>> {
+    let Some(absolute) = absolute_data_dir(path)? else {
+        return Ok(None);
+    };
+    resolve_in_filesystem_order(&absolute).await.map(Some)
 }
 
 /// Resolve `absolute` component by component, in the order the filesystem would.
@@ -304,7 +427,7 @@ async fn compare_against(
 
 #[cfg(test)]
 mod tests {
-    use super::{absolute_data_dir, fs_probe_path, is_local_path, overlapping_metastore_dir};
+    use super::{absolute_data_dir, overlapping_metastore_dir};
 
     /// The shape both configuration surfaces exist to refuse: the metastore sits
     /// beneath the directory a recursive delete would walk.
@@ -428,45 +551,92 @@ mod tests {
             None,
         );
     }
+}
+
+/// Whether `path` (a table's data path) is a dataset folder's `data` prefix in an
+/// object-native location: `s3://<bucket>/…/v1/datasets/<folder>/data`, or
+/// `file:///<directory>/…/v1/datasets/<folder>/data` for a local directory.
+///
+/// This is where Cayenne puts a dataset's data files when the dataset is created
+/// with its data in `runtime.state.location`, and the table path the metastore
+/// records for it is the record of that placement. Such a table's data files are
+/// the ones its commits name: scans read them from the committed state and never
+/// list the location, and each write records its files before it returns.
+#[must_use]
+pub fn is_object_native_data_path(path: &str) -> bool {
+    if !crate::is_object_store_path(path) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(path) else {
+        return false;
+    };
+    let segments: Vec<&str> = url.path().trim_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        [.., "v1", "datasets", folder, "data"] if !folder.is_empty()
+    )
+}
+
+#[cfg(test)]
+mod replica_read_message_tests {
+    use super::{describe_duration, state_location_of};
+    use std::time::Duration;
 
     #[test]
-    fn fs_probe_path_strips_every_file_scheme_spelling() {
+    fn the_state_location_is_the_data_path_without_the_dataset_folder() {
         assert_eq!(
-            fs_probe_path("file:///data/cayenne/metadata"),
-            "/data/cayenne/metadata"
+            state_location_of(
+                "s3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data"
+            )
+            .as_deref(),
+            Some("s3://bucket/state")
         );
-        assert_eq!(fs_probe_path("file:/data/cayenne"), "/data/cayenne");
-        // An explicit authority (e.g. localhost) is dropped down to the path.
         assert_eq!(
-            fs_probe_path("file://localhost/data/cayenne"),
-            "/data/cayenne"
+            state_location_of(
+                "s3://key:secret@bucket/state/cayenne/v1/datasets/orders-0190c2c4/data?sig=abc"
+            )
+            .as_deref(),
+            Some("s3://bucket/state")
         );
-        // Plain paths pass through unchanged.
         assert_eq!(
-            fs_probe_path("/data/cayenne/metadata"),
-            "/data/cayenne/metadata"
+            state_location_of("file:///var/spice/cayenne/v1/datasets/orders-0190c2c4/data")
+                .as_deref(),
+            Some("file:///var/spice")
         );
-        assert_eq!(fs_probe_path("relative/metadata"), "relative/metadata");
+        assert_eq!(state_location_of("s3://bucket/orders/data"), None);
     }
 
     #[test]
-    fn is_local_path_admits_local_spellings_and_refuses_object_stores() {
-        // Local absolute paths.
-        assert!(is_local_path("/data/cayenne"));
-        assert!(is_local_path("/var/spice/data"));
+    fn durations_read_in_whole_units() {
+        assert_eq!(describe_duration(Duration::from_hours(1)), "1 hour");
+        assert_eq!(describe_duration(Duration::from_mins(90)), "90 minutes");
+        assert_eq!(describe_duration(Duration::from_secs(15)), "15 seconds");
+        assert_eq!(describe_duration(Duration::from_secs(1)), "1 second");
+    }
+}
 
-        // Local relative paths.
-        assert!(is_local_path("./data"));
-        assert!(is_local_path("data/cayenne"));
+#[cfg(test)]
+mod object_native_data_path_tests {
+    use super::is_object_native_data_path;
 
-        // file:// URIs are local.
-        assert!(is_local_path("file:///data/cayenne"));
-        assert!(is_local_path("file://localhost/data"));
-
-        // Object stores are not — including a bucket whose name contains a dash run.
-        assert!(!is_local_path("s3://bucket/prefix"));
-        assert!(!is_local_path("s3://bucket-usw2-az1-x-s3/prefix"));
-        assert!(!is_local_path("gs://bucket/prefix"));
-        assert!(!is_local_path("az://container/blob"));
+    #[test]
+    fn recognizes_only_a_dataset_folder_data_prefix() {
+        assert!(is_object_native_data_path(
+            "s3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data"
+        ));
+        assert!(is_object_native_data_path(
+            "s3://bucket/cayenne/v1/datasets/orders-x/data/"
+        ));
+        assert!(!is_object_native_data_path("s3://bucket/cayenne/orders/"));
+        assert!(!is_object_native_data_path(
+            "s3://bucket/cayenne/v1/datasets/orders-x/head"
+        ));
+        assert!(!is_object_native_data_path("/var/spice/data/orders"));
+        assert!(is_object_native_data_path(
+            "file:///var/spice/state/cayenne/v1/datasets/orders-x/data"
+        ));
+        assert!(!is_object_native_data_path(
+            "file:///var/spice/data/orders/"
+        ));
     }
 }

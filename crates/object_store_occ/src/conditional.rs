@@ -56,11 +56,20 @@ impl Expected {
     }
 }
 
-/// Why a conditional write did not land.
+/// Why a conditional write did not land, or may not have.
 #[derive(Debug, Snafu)]
 pub enum ConditionalWriteError {
-    /// Another writer created or changed the object first. Re-read it and
-    /// retry the change against what is there now.
+    /// The store refused the write because the object is no longer in the
+    /// expected state. Re-read it and retry the change against what is there
+    /// now.
+    ///
+    /// Usually another writer created or changed the object first, but it can
+    /// be this write itself: the object store client retries a request the
+    /// store answered with 408, 429 or 5xx, and when the first try landed the
+    /// retry fails its condition. Re-reading tells the two apart only when the
+    /// object records evidence of this write, such as an ID it wrote; without
+    /// that, the outcome stays unknown, and a change that reapplies itself to
+    /// what it reads can apply twice.
     #[snafu(display("Another writer changed '{path}' first"))]
     Conflict { path: String },
 
@@ -76,6 +85,12 @@ pub enum ConditionalWriteError {
     },
 
     /// The write failed for another reason: network, permissions, and so on.
+    ///
+    /// The write may still have landed: when the connection drops or times out
+    /// after the request went out, the store may have applied it, and the
+    /// object store client does not retry a conditional write then. Re-reading
+    /// the object settles the outcome only when it records evidence of this
+    /// write, such as an ID it wrote; otherwise the outcome stays unknown.
     #[snafu(display("Failed to write '{path}': {source}"))]
     Store {
         path: String,
@@ -100,7 +115,9 @@ impl ConditionalWriteError {
 ///
 /// # Errors
 ///
-/// Returns [`ConditionalWriteError`] when the write did not land.
+/// Returns [`ConditionalWriteError`] when the write did not land or may not
+/// have. Neither [`ConditionalWriteError::Conflict`] nor
+/// [`ConditionalWriteError::Store`] proves the write did not land; see each.
 pub async fn conditional_put(
     store: &dyn ObjectStore,
     path: &Path,
@@ -112,28 +129,41 @@ pub async fn conditional_put(
         Expected::Version(version) => PutMode::Update(version.clone()),
     };
 
-    match store.put_opts(path, payload, PutOptions::from(mode)).await {
+    match store
+        .put_opts(path, payload, PutOptions::from(mode.clone()))
+        .await
+    {
         Ok(result) => Ok(result),
-        Err(err) => Err(classify(path, expected, err)),
+        Err(err) => Err(classify(path, &mode, err)),
     }
 }
 
+/// Whether a write with `mode` that failed with `err` was refused because
+/// another writer created or changed the object first.
+#[must_use]
+pub fn refused_as_conflict(mode: &PutMode, err: &ObjectStoreError) -> bool {
+    matches!(
+        (mode, err),
+        (PutMode::Create, ObjectStoreError::AlreadyExists { .. })
+            | (_, ObjectStoreError::Precondition { .. })
+            // An `If-Match` write to an object deleted since it was read: the
+            // version the writer read no longer exists.
+            | (PutMode::Update(_), ObjectStoreError::NotFound { .. })
+    )
+}
+
 /// Classifies the error a conditional write returned.
-fn classify(path: &Path, expected: &Expected, err: ObjectStoreError) -> ConditionalWriteError {
+fn classify(path: &Path, mode: &PutMode, err: ObjectStoreError) -> ConditionalWriteError {
     let path = path.to_string();
-    match (expected, err) {
-        (Expected::Absent, ObjectStoreError::AlreadyExists { .. })
-        | (_, ObjectStoreError::Precondition { .. })
-        // An `If-Match` write to an object deleted since it was read: the
-        // version the writer read no longer exists.
-        | (Expected::Version(_), ObjectStoreError::NotFound { .. }) => {
-            ConditionalWriteError::Conflict { path }
-        }
-        (_, source @ (ObjectStoreError::NotSupported { .. }
-        | ObjectStoreError::NotImplemented { .. })) => {
+    if refused_as_conflict(mode, &err) {
+        return ConditionalWriteError::Conflict { path };
+    }
+    match err {
+        source @ (ObjectStoreError::NotSupported { .. }
+        | ObjectStoreError::NotImplemented { .. }) => {
             ConditionalWriteError::Unsupported { path, source }
         }
-        (_, source) => ConditionalWriteError::Store { path, source },
+        source => ConditionalWriteError::Store { path, source },
     }
 }
 

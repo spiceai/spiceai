@@ -20,10 +20,12 @@ use types::{MessageCreateParams, validate_model_variant};
 
 mod chat;
 mod list_models;
+mod messages;
 mod types;
 mod types_stream;
 
 pub use list_models::AnthropicModelLister;
+pub use messages::AnthropicMessages;
 pub use types::AnthropicModelVariant;
 
 use crate::config::{GenericAuthMechanism, HostedModelConfig};
@@ -82,7 +84,7 @@ impl Anthropic {
             );
 
         Ok(Self {
-            client: Client::<HostedModelConfig>::with_config(cfg),
+            client: crate::provider::client_without_retry(cfg)?,
             model: variant,
             model_from_default,
             endpoint_from_default,
@@ -90,7 +92,58 @@ impl Anthropic {
     }
 }
 
+impl Anthropic {
+    /// Sends the `anthropic-workspace-id` header, which Anthropic requires for API keys that are
+    /// not scoped to a single workspace. `None` leaves the client unchanged.
+    pub fn with_workspace_id(mut self, workspace_id: Option<&str>) -> Result<Self, OpenAIError> {
+        let Some(workspace_id) = workspace_id else {
+            return Ok(self);
+        };
+        let value = HeaderValue::from_str(workspace_id)
+            .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?;
+        let cfg = self
+            .client
+            .config()
+            .clone()
+            .with_header_value("anthropic-workspace-id", value);
+        self.client = crate::provider::client_without_retry(cfg)?;
+        Ok(self)
+    }
+}
+
 const ANTHROPIC_DOCS: &str = "https://spiceai.org/docs/components/models/anthropic";
+
+/// The message for a `not_found_error` that Anthropic answered a request to `action` with: see
+/// [`explain_model_not_found`].
+fn model_not_found_message(
+    action: &str,
+    model: &str,
+    model_from_default: bool,
+    endpoint_from_default: bool,
+) -> String {
+    // Reads as a clause of the sentences below, so it carries its own leading comma.
+    let default_note = if model_from_default {
+        ", and that id is the built-in default used when no model id is configured"
+    } else {
+        ""
+    };
+
+    if endpoint_from_default {
+        format!(
+            "Failed to {action} with Anthropic model '{model}': Anthropic does not \
+             serve that model id{default_note}. Anthropic retires model ids over time — set \
+             `from: anthropic:<model_id>` to a model your Anthropic API key can reach. \
+             See: {ANTHROPIC_DOCS}"
+        )
+    } else {
+        format!(
+            "Failed to {action} with Anthropic model '{model}': the API at the \
+             configured `endpoint` reports no such model{default_note}. Check both \
+             `from: anthropic:<model_id>` and `endpoint` — an endpoint that does not route \
+             `/messages` answers with this same error. See: {ANTHROPIC_DOCS}"
+        )
+    }
+}
 
 /// Replaces the message of a `not_found_error` with one that names the model and the parameter to
 /// change. Anthropic sends `model: <id>` and nothing else, so the raw error says neither what went
@@ -119,28 +172,12 @@ fn explain_model_not_found(
         other => return other,
     };
 
-    // Reads as a clause of the sentences below, so it carries its own leading comma.
-    let default_note = if model_from_default {
-        ", and that id is the built-in default used when no model id is configured"
-    } else {
-        ""
-    };
-
-    api_error.message = if endpoint_from_default {
-        format!(
-            "Failed to run a chat completion with Anthropic model '{model}': Anthropic does not \
-             serve that model id{default_note}. Anthropic retires model ids over time — set \
-             `from: anthropic:<model_id>` to a model your Anthropic API key can reach. \
-             See: {ANTHROPIC_DOCS}"
-        )
-    } else {
-        format!(
-            "Failed to run a chat completion with Anthropic model '{model}': the API at the \
-             configured `endpoint` reports no such model{default_note}. Check both \
-             `from: anthropic:<model_id>` and `endpoint` — an endpoint that does not route \
-             `/messages` answers with this same error. See: {ANTHROPIC_DOCS}"
-        )
-    };
+    api_error.message = model_not_found_message(
+        "run a chat completion",
+        model,
+        model_from_default,
+        endpoint_from_default,
+    );
 
     OpenAIError::ApiError(api_error)
 }
@@ -223,10 +260,9 @@ fn explain_rejected_sampling_control(
          See: {ANTHROPIC_DOCS}",
         cause = api_error.message,
     );
-    // The model refused what the caller asked for, so it is the caller's request that is invalid:
-    // `openai_error_to_response` reads `code` to pick the status, and without one the refusal
-    // reports as a `500`. `param` names the control for a caller that reads fields rather than
-    // prose.
+    // The model refused what the caller asked for, so it is the caller's request that is invalid,
+    // which `ApiErrorKind::of` reads from `code` before `type`. `param` names the control for a
+    // caller that reads fields rather than prose.
     api_error.param = Some(control.to_string());
     api_error.code = Some("invalid_request_error".to_string());
 
@@ -525,7 +561,10 @@ mod tests {
     /// control per request: Claude 4 and later reject `temperature` and `top_p` set together.
     #[test]
     fn forwarded_sampling_controls_are_read_from_the_converted_request() {
-        assert!(forwarded_sampling_controls(&params_for(|_| {})).is_empty());
+        assert_eq!(
+            forwarded_sampling_controls(&params_for(|_| {})),
+            [] as [&str; 0]
+        );
         assert_eq!(
             forwarded_sampling_controls(&params_for(|r| r.temperature = Some(0.2))),
             ["temperature"]
@@ -600,9 +639,8 @@ mod tests {
         );
     }
 
-    /// The explanation keeps the error kind Anthropic sent, and adds what the HTTP layer needs:
-    /// `openai_error_to_response` reports an `ApiError` without a `code` as a `500`, which would
-    /// present the caller's own invalid request as a server fault.
+    /// The explanation keeps the error kind Anthropic sent, and names it in `code` too, so the
+    /// HTTP layer reports the caller's own invalid request as a client error.
     #[test]
     fn a_rejected_control_reports_as_a_client_error() {
         let OpenAIError::ApiError(api_error) = explain_rejected_sampling_control(

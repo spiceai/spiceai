@@ -44,11 +44,11 @@ limitations under the License.
 //! - HTTP/HTTPS: `https://example.com/data.parquet` (for publicly accessible files)
 //!
 //! ## Authentication
-//! Authentication is automatic via:
-//! - AWS IAM roles / instance profiles for S3
-//! - Azure Managed Identity for ABFS
-//! - Google Cloud default credentials for GCS
-//! - Environment variables (`AWS_ACCESS_KEY_ID`, `AZURE_STORAGE_ACCOUNT`, etc.)
+//! A URL table on `s3`, `abfs(s)` or `gs` reads with the credentials of the dataset whose
+//! configured `from` covers the URL (same store and bucket, path at or below the dataset's at a
+//! `/` boundary; the longest `from` wins), and only the objects that dataset reads. Any other
+//! URL is read without credentials, so public data works and the store refuses private data.
+//! The runtime's own cloud identity is never used for a location a query chose.
 //!
 //! ## Partition Inference
 //! Hive-style partitions are automatically inferred from paths:
@@ -57,7 +57,10 @@ limitations under the License.
 //! SELECT * FROM 's3://bucket/data/' WHERE year = '2024' AND month = '01'
 //! ```
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::error::Error as StdError;
+use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -68,9 +71,18 @@ use datafusion::datasource::listing::{
 };
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
+use datafusion::execution::object_store::ObjectStoreRegistry;
 use datafusion_catalog::UrlTableFactory;
 use parking_lot::RwLock;
-use url::Url;
+use runtime_object_store::ssrf::URL_TABLE_SCHEME_PREFIX;
+pub use runtime_object_store::ssrf::{
+    ALLOW_PRIVATE_HOSTS_ENV, allow_private_hosts, is_blocked_internal_hostname, is_internal_ip,
+};
+use runtime_object_store::url_table::{
+    DATASET_SCOPED_SCHEME_PREFIX, DatasetScope, ObjectLocation, OutsideDatasetScope, ScopedStore,
+    StoreFamily,
+};
+use url::{Url, form_urlencoded};
 
 /// Supported URL schemes for direct object store queries.
 const SUPPORTED_SCHEMES: &[&str] = &["s3", "abfs", "abfss", "http", "https", "gs", "gcs"];
@@ -137,82 +149,6 @@ fn validate_azure_url(url_str: &str) -> DFResult<()> {
     )))
 }
 
-/// Environment variable that, when set to a truthy value (`1`/`true`/`yes`/`on`),
-/// disables the SSRF guard on `http`/`https` URL tables, allowing them to target
-/// private, loopback, and link-local addresses. Off by default — intended only
-/// for operators who knowingly query an internal HTTP object store.
-const ALLOW_PRIVATE_HOSTS_ENV: &str = "SPICE_URL_TABLE_ALLOW_PRIVATE_HOSTS";
-
-/// Whether the SSRF guard is disabled via [`ALLOW_PRIVATE_HOSTS_ENV`].
-fn allow_private_hosts() -> bool {
-    std::env::var(ALLOW_PRIVATE_HOSTS_ENV).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-/// Returns `true` if `ip` is in a range that must not be reachable through a
-/// user-supplied `http`/`https` URL: loopback, private/RFC1918, link-local
-/// (incl. the `169.254.169.254` cloud-metadata endpoint), unique-local,
-/// CGNAT, unspecified, multicast, and other reserved ranges. Used to prevent
-/// SSRF — both by the URL-table guard below and by the HTTPS connector's
-/// redirect guard, so the two share one classifier and never diverge.
-#[must_use]
-pub fn is_internal_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_internal_ipv4(v4),
-        // Unwrap IPv4-mapped/-compatible addresses (e.g. `::ffff:169.254.169.254`)
-        // and re-check them as IPv4 so they can't bypass the v4 rules.
-        IpAddr::V6(v6) => match v6.to_ipv4() {
-            Some(v4) => is_internal_ipv4(v4),
-            None => is_internal_ipv6(v6),
-        },
-    }
-}
-
-fn is_internal_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    // Only the four oldest, universally-stable classifiers are used as methods;
-    // the rest are explicit prefix checks so behavior is obvious and portable.
-    ip.is_loopback()            // 127.0.0.0/8
-        || ip.is_private()      // 10/8, 172.16/12, 192.168/16
-        || ip.is_link_local()   // 169.254.0.0/16 (incl. 169.254.169.254 metadata)
-        || ip.is_unspecified()  // 0.0.0.0
-        || o[0] == 0                                 // 0.0.0.0/8 "this network"
-        || (o[0] == 100 && (o[1] & 0xc0) == 64)      // 100.64.0.0/10 CGNAT
-        || (o[0] == 198 && (o[1] & 0xfe) == 18)      // 198.18.0.0/15 benchmarking
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2)   // 192.0.2.0/24 TEST-NET-1
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
-        || o[0] >= 224 // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255 broadcast
-}
-
-fn is_internal_ipv6(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    ip.is_loopback()                  // ::1
-        || ip.is_unspecified()        // ::
-        || (first & 0xfe00) == 0xfc00 // fc00::/7 unique local
-        || (first & 0xffc0) == 0xfe80 // fe80::/10 link local
-        || (first & 0xff00) == 0xff00 // ff00::/8 multicast
-}
-
-/// Returns `true` for hostnames that never legitimately point at a remote
-/// endpoint and must be blocked without needing DNS resolution: `localhost`
-/// (and `*.localhost`, RFC 6761) and the well-known cloud-metadata names.
-/// Shared by the URL-table SSRF guard and the HTTPS connector's redirect guard
-/// (the latter runs in a synchronous closure where DNS resolution isn't
-/// available, so this literal-name check is its first line of defense).
-#[must_use]
-pub fn is_blocked_internal_hostname(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower == "metadata.google.internal"
-        || lower == "metadata.goog"
-}
-
 /// Upper bound on how long the SSRF guard waits for a host's DNS resolution.
 /// Caps the query-visible wait so a slow or hanging resolver can't stall the
 /// query indefinitely. `spawn_blocking` work can't be cancelled, so the
@@ -230,18 +166,107 @@ fn ssrf_blocked_error(url_str: &str) -> DataFusionError {
     ))
 }
 
+/// Fragment keys a URL table may set on an object-store URL (`s3`, `abfs`, `gs`, ...).
+///
+/// Every other key the object-store builders read — `endpoint`, `allow_http`, credentials,
+/// proxies, identity endpoints — would let a query choose where requests go or which
+/// credentials they carry, so those belong to a configured dataset.
+const OBJECT_STORE_FRAGMENT_KEYS: &[&str] =
+    &["account", "auth", "client_timeout", "region", "url_style"];
+
+/// The object-store builders format `region` and `account` into the provider's endpoint URL,
+/// so a value with URL syntax in it (`@`, `/`, `:`) could replace the host.
+fn is_valid_fragment_value(key: &str, value: &str) -> bool {
+    match key {
+        "region" => {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }
+        "account" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric()),
+        _ => true,
+    }
+}
+
+/// Rejects an object-store URL table whose fragment sets anything but
+/// [`OBJECT_STORE_FRAGMENT_KEYS`], so a query reaches only the provider's own endpoint.
+///
+/// The fragment is decoded as the object-store registry decodes it, so a percent-encoded key
+/// such as `%65ndpoint` is caught. This holds regardless of [`ALLOW_PRIVATE_HOSTS_ENV`].
+fn validate_object_store_fragment(url_str: &str) -> DFResult<()> {
+    let Ok(mut url) = Url::parse(url_str) else {
+        return Ok(());
+    };
+    if matches!(url.scheme(), "http" | "https") {
+        return Ok(());
+    }
+    let Some(fragment) = url.fragment().map(str::to_string) else {
+        return Ok(());
+    };
+    url.set_fragment(None);
+    let location = url.as_str();
+
+    for (key, value) in form_urlencoded::parse(fragment.as_bytes()) {
+        if !OBJECT_STORE_FRAGMENT_KEYS.contains(&key.as_ref()) {
+            return Err(DataFusionError::Plan(format!(
+                "URL table {location:?} sets `{}` in its URL fragment, which a query cannot set because it would choose the object store's endpoint or credentials. A URL table accepts only {}. To read this location, configure a dataset instead. See: https://spiceai.org/docs/components/data-connectors",
+                key.escape_debug(),
+                OBJECT_STORE_FRAGMENT_KEYS
+                    .iter()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if !is_valid_fragment_value(&key, &value) {
+            return Err(DataFusionError::Plan(format!(
+                "URL table {location:?} sets an invalid `{key}` in its URL fragment. A `region` contains only letters, digits, and hyphens, and an `account` only letters and digits."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Guards against SSRF for `http`/`https` URL tables by rejecting URLs whose
 /// host is (or resolves to) an internal address. Object-store schemes (`s3`,
-/// `gs`, `abfs`, ...) are not checked here because they reach a fixed cloud
-/// provider endpoint rather than an arbitrary host.
+/// `gs`, `abfs`, ...) reach the provider's own endpoint, because
+/// [`validate_object_store_fragment`] rejects every endpoint override.
 ///
-/// Note: this resolves DNS and checks the result, then hands the URL to the
-/// object-store HTTP client which resolves again — a determined attacker
-/// controlling DNS could rebind between the two lookups. Blocking literal
-/// internal IPs and resolved-internal hostnames still closes the common cases
-/// (direct metadata-IP access, `localhost`, and names that resolve to RFC1918).
+/// This check gives a clear planning error up front. The URL table's object
+/// store enforces the same classifier again on every address it resolves and
+/// every redirect it follows, which also covers a host whose DNS answer changes
+/// between the two lookups.
 async fn validate_http_url_not_internal(url_str: &str) -> DFResult<()> {
     validate_http_url_with_policy(url_str, allow_private_hosts()).await
+}
+
+/// URL the object-store registry should build for a SQL URL table.
+///
+/// `http://` gains `allow_http=true` in the fragment. An existing fragment is
+/// kept, and an explicit `allow_http` value is left as written. `https://` is
+/// unchanged, so a redirect from it cannot switch the fetch to plaintext.
+fn object_store_url_for_sql_table(url: &str) -> DFResult<Url> {
+    let mut parsed = Url::parse(url).map_err(|err| {
+        DataFusionError::Plan(format!("Failed to parse URL table '{url}': {err}"))
+    })?;
+    if parsed.scheme() == "http" {
+        let fragment = parsed.fragment().unwrap_or("");
+        // The registry parses the fragment with the form decoder, which
+        // percent-decodes keys. `%61llow_http` is `allow_http` there, and a
+        // later raw `allow_http=true` would override an explicit `false`.
+        let already_set =
+            url::form_urlencoded::parse(fragment.as_bytes()).any(|(key, _)| key == "allow_http");
+        if !already_set {
+            let mut next = fragment.to_string();
+            if !next.is_empty() {
+                next.push('&');
+            }
+            next.push_str("allow_http=true");
+            parsed.set_fragment(Some(&next));
+        }
+    }
+    Ok(parsed)
 }
 
 async fn validate_http_url_with_policy(url_str: &str, allow_private: bool) -> DFResult<()> {
@@ -325,6 +350,82 @@ async fn validate_http_url_with_policy(url_str: &str, allow_private: bool) -> DF
     Ok(())
 }
 
+/// Documentation for URL tables, named in their errors.
+const URL_TABLES_DOCS: &str = "https://spiceai.org/docs/features/query-federation/url-tables";
+
+/// A dataset configured on a cloud object store, as the Spicepod writes it.
+#[derive(Clone, Debug)]
+pub struct DatasetLocation {
+    /// The dataset's name.
+    pub name: String,
+    /// The dataset's `from`, as written.
+    pub from: String,
+    /// The location `from` addresses.
+    pub location: ObjectLocation,
+}
+
+/// The store a dataset reads with and the objects it reads, built from its configuration.
+#[derive(Clone, Debug)]
+pub struct DatasetStoreScope {
+    /// The dataset's object-store URL, with its settings and credentials in the fragment.
+    pub store_url: Url,
+    /// The suffix the dataset lists objects by; see
+    /// [`DatasetScope::new`](runtime_object_store::url_table::DatasetScope::new).
+    pub listing_suffix: String,
+}
+
+/// The datasets URL tables may borrow credentials from.
+#[async_trait]
+pub trait UrlTableDatasets: Send + Sync + fmt::Debug {
+    /// The object-store datasets the Spicepod configures, whatever their load state.
+    async fn locations(&self) -> Vec<DatasetLocation>;
+
+    /// The store and scope of `dataset`, built from its configuration with its secrets
+    /// resolved now.
+    async fn scope(
+        &self,
+        dataset: &str,
+    ) -> Result<DatasetStoreScope, Box<dyn StdError + Send + Sync>>;
+}
+
+/// The status an object store answered an unsigned URL-table read with, when it refused it.
+fn refused_status(error: &DataFusionError) -> Option<&'static str> {
+    std::iter::successors(Some(error as &(dyn StdError + 'static)), |e| (*e).source()).find_map(
+        |error| match error.downcast_ref::<object_store::Error>()? {
+            object_store::Error::PermissionDenied { .. } => Some("403 Forbidden"),
+            object_store::Error::Unauthenticated { .. } => Some("401 Unauthorized"),
+            object_store::Error::NotFound { .. } => Some("404 Not Found"),
+            _ => None,
+        },
+    )
+}
+
+/// The refusal behind `error` when a URL table asked for an object its covering dataset does
+/// not read.
+fn outside_dataset_scope(error: &DataFusionError) -> Option<&OutsideDatasetScope> {
+    std::iter::successors(Some(error as &(dyn StdError + 'static)), |e| (*e).source())
+        .find_map(|error| error.downcast_ref::<OutsideDatasetScope>())
+}
+
+/// `url` without its fragment, for messages.
+fn without_fragment(url: &Url) -> String {
+    let mut shown = url.clone();
+    shown.set_fragment(None);
+    shown.to_string()
+}
+
+/// How a URL table on an object store is read.
+enum ObjectStoreRead {
+    /// With the credentials of the dataset that covers it.
+    Dataset,
+    /// Without credentials. `nearest` is the dataset with the longest `from` on the same
+    /// bucket, for the error that names it.
+    Unsigned {
+        forced: bool,
+        nearest: Option<DatasetLocation>,
+    },
+}
+
 /// A factory that creates [`ListingTable`] providers from object store URLs.
 ///
 /// This enables queries like:
@@ -352,6 +453,12 @@ pub struct SpiceUrlTableFactory {
     /// Weak reference to the session state for schema inference.
     /// Uses `parking_lot::RwLock` because that's what `SessionContext` uses internally.
     state: RwLock<Option<Weak<RwLock<SessionState>>>>,
+    /// The session's object-store registry. An `http://` SQL URL registers a
+    /// plaintext store here without replacing one a dataset already configured.
+    registry: RwLock<Option<Arc<runtime_object_store::registry::SpiceObjectStoreRegistry>>>,
+    /// The datasets object-store URL tables may borrow credentials from. Without them, every
+    /// object-store URL table is read without credentials.
+    datasets: RwLock<Option<Arc<dyn UrlTableDatasets>>>,
 }
 
 impl Default for SpiceUrlTableFactory {
@@ -366,12 +473,27 @@ impl SpiceUrlTableFactory {
     pub fn new() -> Self {
         Self {
             state: RwLock::new(None),
+            registry: RwLock::new(None),
+            datasets: RwLock::new(None),
         }
     }
 
     /// Set the session state reference for schema inference.
     pub fn with_state(&self, state: Weak<RwLock<SessionState>>) {
         *self.state.write() = Some(state);
+    }
+
+    /// Borrow object-store credentials only from `datasets`.
+    pub fn with_datasets(&self, datasets: Arc<dyn UrlTableDatasets>) {
+        *self.datasets.write() = Some(datasets);
+    }
+
+    /// Use the same object-store registry the session queries with.
+    pub fn with_registry(
+        &self,
+        registry: Arc<runtime_object_store::registry::SpiceObjectStoreRegistry>,
+    ) {
+        *self.registry.write() = Some(registry);
     }
 }
 
@@ -386,13 +508,228 @@ impl UrlTableFactory for SpiceUrlTableFactory {
         // Validate Azure URLs have the required account name
         validate_azure_url(url)?;
 
-        // Prevent SSRF: http/https URL tables must not target internal addresses.
+        // Prevent SSRF: object-store URL tables must not choose their endpoint or
+        // credentials, and http/https URL tables must not target internal addresses.
+        validate_object_store_fragment(url)?;
         validate_http_url_not_internal(url).await?;
 
+        if let Some(parsed) = Url::parse(url)
+            .ok()
+            .filter(|parsed| StoreFamily::of_scheme(parsed.scheme()).is_some())
+        {
+            let (table_url, read) = self.object_store_table_url(&parsed).await?;
+            return self
+                .listing_table(url, table_url, Some((&parsed, &read)))
+                .await
+                .map(Some);
+        }
+
+        // An `http://` SQL URL is the operator asking for plaintext, the same
+        // way an `http://` dataset does. Register that store after the address
+        // check. An `https://` URL stays HTTPS-only, and a redirect to `http://`
+        // is still refused.
+        //
+        // Schema inference looks the store up with the full listing URL,
+        // fragment included. A fragment that differs from the one just
+        // registered — `client_timeout` without `allow_http`, for example —
+        // rebuilds an HTTPS-only store and replaces the selected one. The
+        // listing URL is therefore fragment-free, and that bare lookup reuses
+        // the store selected here.
+        let store_url = object_store_url_for_sql_table(url)?;
+        let plaintext = store_url.scheme() == "http";
+        let listing_url = if plaintext {
+            url.split_once('#')
+                .map_or(url, |(without_fragment, _)| without_fragment)
+        } else {
+            url
+        };
+
+        // While the SSRF guard is on, http/https URL tables read through their own
+        // guarded object store, never a dataset's store for the same host.
+        let (store_url, listing_url) =
+            if matches!(store_url.scheme(), "http" | "https") && !allow_private_hosts() {
+                let guarded = Url::parse(&format!("{URL_TABLE_SCHEME_PREFIX}{store_url}"))
+                    .map_err(|e| {
+                        DataFusionError::Plan(format!("Failed to parse URL table '{url}': {e}"))
+                    })?;
+                (guarded, format!("{URL_TABLE_SCHEME_PREFIX}{listing_url}"))
+            } else {
+                (store_url, listing_url.to_string())
+            };
+        if plaintext {
+            let registry = self.registry.read().clone();
+            let Some(registry) = registry else {
+                return Err(DataFusionError::Plan(format!(
+                    "Failed to read URL table '{url}'. Plaintext HTTP is not set up for this runtime."
+                )));
+            };
+            registry.ensure_plaintext_http_store(&store_url)?;
+        }
+
         // Parse the URL
-        let table_url = ListingTableUrl::parse(url).map_err(|e| {
+        let table_url = ListingTableUrl::parse(&listing_url).map_err(|e| {
             DataFusionError::Plan(format!("Failed to parse URL table '{url}': {e}"))
         })?;
+
+        self.listing_table(url, table_url, None).await.map(Some)
+    }
+}
+
+impl SpiceUrlTableFactory {
+    /// The listing URL an object-store URL table reads `parsed` through, after registering the
+    /// store it reads with: the covering dataset's store, limited to what that dataset reads,
+    /// or a store with no credentials.
+    async fn object_store_table_url(
+        &self,
+        parsed: &Url,
+    ) -> DFResult<(ListingTableUrl, ObjectStoreRead)> {
+        let shown = without_fragment(parsed);
+        let registry = self.registry.read().clone().ok_or_else(|| {
+            DataFusionError::Configuration(format!(
+                "Failed to read URL table '{shown}': object stores are not set up for this runtime"
+            ))
+        })?;
+        let fragment: std::collections::HashMap<String, String> =
+            form_urlencoded::parse(parsed.fragment().unwrap_or_default().as_bytes())
+                .into_owned()
+                .collect();
+        let forced = fragment
+            .get("auth")
+            .is_some_and(|auth| auth.eq_ignore_ascii_case("public"));
+        let location = ObjectLocation::parse(parsed, fragment.get("account").map(String::as_str))
+            .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "Failed to read URL table '{shown}': the URL names no bucket or container"
+            ))
+        })?;
+
+        let datasets = self.datasets.read().clone();
+        let locations = match &datasets {
+            Some(datasets) => datasets.locations().await,
+            None => Vec::new(),
+        };
+        // The longest `from` wins; the first in the Spicepod among equals.
+        let covering = locations
+            .iter()
+            .filter(|dataset| !forced && dataset.location.covers(&location))
+            .rev()
+            .max_by_key(|dataset| dataset.location.depth());
+
+        if let (Some(covering), Some(datasets)) = (covering, datasets.as_ref()) {
+            let scope = datasets.scope(&covering.name).await.map_err(|error| {
+                DataFusionError::Plan(format!(
+                    "Failed to read URL table '{shown}': dataset '{}' covers this location, and its credentials could not be loaded: {error}",
+                    covering.name
+                ))
+            })?;
+            let store = registry.build_store(&scope.store_url)?;
+            let scope = DatasetScope::new(&covering.name, &covering.from, &scope.listing_suffix)?;
+            let mut hasher = DefaultHasher::new();
+            covering.name.hash(&mut hasher);
+            let key = Url::parse(&format!(
+                "{DATASET_SCOPED_SCHEME_PREFIX}{}://d{:016x}",
+                parsed.scheme(),
+                hasher.finish()
+            ))
+            .map_err(|e| {
+                DataFusionError::Plan(format!("Failed to read URL table '{shown}': {e}"))
+            })?;
+            registry.register_store(&key, Arc::new(ScopedStore::new(store, scope)));
+            let mut listing = key;
+            listing.set_path(parsed.path());
+            let table_url = ListingTableUrl::parse(listing.as_str()).map_err(|e| {
+                DataFusionError::Plan(format!("Failed to parse URL table '{shown}': {e}"))
+            })?;
+            return Ok((table_url, ObjectStoreRead::Dataset));
+        }
+
+        // No dataset lends credentials: read without any. The store is built from the URL with
+        // the location in it and registered under a key of its own, so two containers of one
+        // Azure account, or two settings for one bucket, never share a store.
+        // The dataset on the same bucket whose `from` shares the most of the URL's path, then
+        // the longest; the first in the Spicepod among equals.
+        let nearest = locations
+            .iter()
+            .filter(|dataset| dataset.location.same_bucket(&location))
+            .rev()
+            .max_by_key(|dataset| {
+                (
+                    dataset.location.shared_depth(&location),
+                    dataset.location.depth(),
+                )
+            })
+            .cloned();
+        let mut target = parsed.clone();
+        target.set_path("");
+        let unsigned = Url::parse(&format!("{URL_TABLE_SCHEME_PREFIX}{target}")).map_err(|e| {
+            DataFusionError::Plan(format!("Failed to read URL table '{shown}': {e}"))
+        })?;
+        let store = registry.build_store(&unsigned)?;
+        let mut hasher = DefaultHasher::new();
+        unsigned.as_str().hash(&mut hasher);
+        let key = Url::parse(&format!(
+            "{DATASET_SCOPED_SCHEME_PREFIX}{}://u{:016x}",
+            parsed.scheme(),
+            hasher.finish()
+        ))
+        .map_err(|e| DataFusionError::Plan(format!("Failed to read URL table '{shown}': {e}")))?;
+        registry.register_store(&key, store);
+        let mut listing = key;
+        listing.set_path(parsed.path());
+        let table_url = ListingTableUrl::parse(listing.as_str()).map_err(|e| {
+            DataFusionError::Plan(format!("Failed to parse URL table '{shown}': {e}"))
+        })?;
+        Ok((table_url, ObjectStoreRead::Unsigned { forced, nearest }))
+    }
+
+    /// The error a failed object-store URL table read becomes, naming why it had or lacked
+    /// credentials.
+    fn object_store_read_error(
+        parsed: &Url,
+        read: &ObjectStoreRead,
+        error: &DataFusionError,
+    ) -> Option<DataFusionError> {
+        let shown = without_fragment(parsed);
+        if let Some(refused) = outside_dataset_scope(error) {
+            return Some(DataFusionError::Plan(format!(
+                "Failed to read URL table '{shown}': {refused}. Query the object through a dataset that reads it. See: {URL_TABLES_DOCS}"
+            )));
+        }
+        let ObjectStoreRead::Unsigned { forced, nearest } = read else {
+            return None;
+        };
+        let status = refused_status(error)?;
+        let message = if *forced {
+            format!(
+                "Failed to read URL table '{shown}': `auth=public` reads it without credentials, and the object store refused the request ({status}). Remove `auth=public` to read with the credentials of a dataset whose `from` covers this location. See: {URL_TABLES_DOCS}"
+            )
+        } else {
+            let near = nearest.as_ref().map_or_else(String::new, |dataset| {
+                format!(" (dataset '{}' covers '{}')", dataset.name, dataset.from)
+            });
+            format!(
+                "Failed to read URL table '{shown}': no dataset's `from` covers this location{near}, so it was read without credentials, and the object store refused the request ({status}). To query a private location, add a dataset whose `from` covers it. See: {URL_TABLES_DOCS}"
+            )
+        };
+        Some(DataFusionError::Plan(message))
+    }
+
+    /// The listing table for `table_url`, with its options, partitions and schema inferred.
+    /// `object_store` is the URL table's object-store URL and how it was read, for the errors
+    /// that explain a refused read.
+    async fn listing_table(
+        &self,
+        url: &str,
+        table_url: ListingTableUrl,
+        object_store: Option<(&Url, &ObjectStoreRead)>,
+    ) -> DFResult<Arc<dyn TableProvider>> {
+        let explain = |error: DataFusionError, fallback: String| {
+            object_store
+                .and_then(|(parsed, read)| Self::object_store_read_error(parsed, read, &error))
+                .unwrap_or_else(|| DataFusionError::Plan(fallback))
+        };
+        let url =
+            object_store.map_or_else(|| url.to_string(), |(parsed, _)| without_fragment(parsed));
 
         // Get the session state for schema inference
         // We need to clone it because we can't hold RwLockReadGuard across await points
@@ -417,9 +754,10 @@ impl UrlTableFactory for SpiceUrlTableFactory {
             .infer_options(&state)
             .await
             .map_err(|e| {
-                DataFusionError::Plan(format!(
+                let fallback = format!(
                     "Failed to access URL table '{url}': {e}. Verify the path exists and credentials are configured."
-                ))
+                );
+                explain(e, fallback)
             })?;
 
         // Infer partitions from the path (e.g., year=2023/month=01/)
@@ -427,16 +765,16 @@ impl UrlTableFactory for SpiceUrlTableFactory {
             .infer_partitions_from_path(&state)
             .await
             .map_err(|e| {
-                DataFusionError::Plan(format!(
-                    "Failed to infer partitions for URL table '{url}': {e}"
-                ))
+                let fallback = format!("Failed to infer partitions for URL table '{url}': {e}");
+                explain(e, fallback)
             })?;
 
         // Infer schema from the files
         let config = config.infer_schema(&state).await.map_err(|e| {
-            DataFusionError::Plan(format!(
+            let fallback = format!(
                 "Failed to infer schema for URL table '{url}': {e}. Verify the path contains valid data files."
-            ))
+            );
+            explain(e, fallback)
         })?;
 
         // Create the listing table
@@ -445,7 +783,7 @@ impl UrlTableFactory for SpiceUrlTableFactory {
         })?;
 
         tracing::debug!("Created ListingTable for URL: {url}");
-        Ok(Some(Arc::new(table) as Arc<dyn TableProvider>))
+        Ok(Arc::new(table) as Arc<dyn TableProvider>)
     }
 }
 
@@ -594,6 +932,11 @@ mod tests {
     use super::*;
     use datafusion::catalog::{MemoryCatalogProvider, MemoryCatalogProviderList};
 
+    /// `SPICE_URL_TABLE_ALLOW_PRIVATE_HOSTS` is process-global. These tests
+    /// set it, so they hold this lock across the awaits that read it. A tokio
+    /// mutex is the lock that can stay held across `.await`.
+    static HTTP_URL_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn test_is_url_like() {
         // S3 URLs
@@ -665,7 +1008,7 @@ mod tests {
 
         // Test that catalog_names works
         let names = dynamic_list.catalog_names();
-        assert!(names.is_empty());
+        assert_eq!(names, [] as [String; 0]);
 
         // Register a catalog
         let catalog = Arc::new(MemoryCatalogProvider::new());
@@ -863,85 +1206,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_is_internal_ip_blocks_dangerous_ranges() {
-        use std::str::FromStr;
-
-        // Must be blocked (SSRF targets).
-        for ip in [
-            "127.0.0.1",
-            "127.1.2.3",
-            "169.254.169.254", // AWS/GCP/Azure IMDS
-            "10.0.0.5",
-            "192.168.1.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "100.64.0.1", // CGNAT
-            "0.0.0.0",
-            "198.18.0.1", // benchmarking
-            "240.0.0.1",  // reserved
-            "255.255.255.255",
-        ] {
-            let addr = IpAddr::from_str(ip).expect("valid ip");
-            assert!(is_internal_ip(addr), "{ip} should be treated as internal");
-        }
-
-        // IPv6 internal ranges.
-        for ip in [
-            "::1",                    // loopback
-            "::",                     // unspecified
-            "fe80::1",                // link local
-            "fc00::1",                // unique local
-            "fd12:3456::1",           // unique local
-            "::ffff:169.254.169.254", // v4-mapped metadata
-            "::ffff:127.0.0.1",       // v4-mapped loopback
-            "ff02::1",                // multicast
-        ] {
-            let addr = IpAddr::from_str(ip).expect("valid ip");
-            assert!(is_internal_ip(addr), "{ip} should be treated as internal");
-        }
-
-        // Must be allowed (legitimate public addresses).
-        for ip in [
-            "8.8.8.8",
-            "1.1.1.1",
-            "93.184.216.34",        // example.com
-            "2606:4700:4700::1111", // Cloudflare DNS
-        ] {
-            let addr = IpAddr::from_str(ip).expect("valid ip");
-            assert!(!is_internal_ip(addr), "{ip} should be treated as public");
-        }
-    }
-
-    #[test]
-    fn test_is_blocked_internal_hostname() {
-        // Well-known internal names blocked without DNS (case-insensitive).
-        for host in [
-            "localhost",
-            "LOCALHOST",
-            "service.localhost",
-            "metadata.google.internal",
-            "metadata.goog",
-        ] {
-            assert!(
-                is_blocked_internal_hostname(host),
-                "{host} should be blocked"
-            );
-        }
-
-        // Legitimate public hostnames must pass (DNS resolution handles these).
-        for host in [
-            "example.com",
-            "localhost.example.com", // not the `.localhost` TLD
-            "metadata.google.com",   // not the metadata sentinel
-        ] {
-            assert!(
-                !is_blocked_internal_hostname(host),
-                "{host} should not be blocked by literal match"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn test_ssrf_guard_blocks_internal_http_urls() {
         // Direct internal IP literals and localhost are blocked (no DNS needed).
@@ -978,11 +1242,867 @@ mod tests {
         }
     }
 
+    const DATA_CONNECTORS_DOCS: &str = "https://spiceai.org/docs/components/data-connectors";
+
+    /// The factory has no session state, so an error other than the missing state can only
+    /// come from a check that runs before any object store is built or contacted.
+    async fn try_new_without_state(url: &str) -> String {
+        SpiceUrlTableFactory::new()
+            .try_new(url)
+            .await
+            .expect_err("a factory without session state cannot build a table")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn object_store_url_tables_reject_an_endpoint_override() {
+        for (url, location) in [
+            (
+                "s3://bucket/data.parquet#endpoint=http://10.0.0.1:9000",
+                "s3://bucket/data.parquet",
+            ),
+            (
+                "s3://bucket/data/#region=us-east-1&endpoint=http://172.30.0.2:18077&allow_http=true",
+                "s3://bucket/data/",
+            ),
+            (
+                "abfss://container@account.dfs.core.windows.net/data/#endpoint=http://10.0.0.1",
+                "abfss://container@account.dfs.core.windows.net/data/",
+            ),
+            (
+                "abfss://container/data/#account=myaccount&endpoint=http://10.0.0.1",
+                "abfss://container/data/",
+            ),
+            // Percent-encoded `endpoint`, which the object-store registry decodes.
+            (
+                "s3://bucket/data.parquet#%65ndpoint=http://10.0.0.1",
+                "s3://bucket/data.parquet",
+            ),
+        ] {
+            assert_eq!(
+                try_new_without_state(url).await,
+                format!(
+                    "Error during planning: URL table {location:?} sets `endpoint` in its URL fragment, which a query cannot set because it would choose the object store's endpoint or credentials. A URL table accepts only `account`, `auth`, `client_timeout`, `region`, `url_style`. To read this location, configure a dataset instead. See: {DATA_CONNECTORS_DOCS}"
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn object_store_url_tables_reject_credential_and_transport_overrides() {
+        for key in [
+            "key",
+            "secret",
+            "session_token",
+            "iam_role_source",
+            "allow_http",
+            "access_key",
+            "sas_string",
+            "bearer_token",
+            "use_emulator",
+            "msi_endpoint",
+            "authority_host",
+            "proxy_url",
+            "service_account_key",
+            "max_retries",
+        ] {
+            for scheme_url in ["s3://bucket/data.parquet", "gs://bucket/data.parquet"] {
+                let error = try_new_without_state(&format!("{scheme_url}#{key}=x")).await;
+                assert!(
+                    error.contains(&format!("sets `{key}` in its URL fragment")),
+                    "{scheme_url}#{key}: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn object_store_url_tables_reject_a_region_or_account_with_url_syntax() {
+        for (url, location, key) in [
+            (
+                "s3://bucket/data.parquet#region=x@10.0.0.1:9000/",
+                "s3://bucket/data.parquet",
+                "region",
+            ),
+            (
+                "s3://bucket/data.parquet#region=",
+                "s3://bucket/data.parquet",
+                "region",
+            ),
+            (
+                "abfss://container/data/#account=evil.example.com/",
+                "abfss://container/data/",
+                "account",
+            ),
+            (
+                "abfss://container/data/#account=x@10.0.0.1",
+                "abfss://container/data/",
+                "account",
+            ),
+        ] {
+            assert_eq!(
+                try_new_without_state(url).await,
+                format!(
+                    "Error during planning: URL table {location:?} sets an invalid `{key}` in its URL fragment. A `region` contains only letters, digits, and hyphens, and an `account` only letters and digits."
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    /// The allowed fragment keys pass validation: the URL gets as far as choosing its store,
+    /// which a factory with no object-store registry cannot do.
+    #[tokio::test]
+    async fn object_store_url_tables_accept_the_allowed_fragment_keys() {
+        for (url, shown) in [
+            ("s3://bucket/data.parquet", "s3://bucket/data.parquet"),
+            (
+                "s3://bucket/data/#region=us-east-1&auth=public&url_style=path&client_timeout=30s",
+                "s3://bucket/data/",
+            ),
+            (
+                "abfss://container/data/#account=myaccount",
+                "abfss://container/data/",
+            ),
+            ("gs://bucket/data/#client_timeout=10s", "gs://bucket/data/"),
+        ] {
+            assert_eq!(
+                try_new_without_state(url).await,
+                format!(
+                    "Invalid or Unsupported Configuration: Failed to read URL table '{shown}': object stores are not set up for this runtime"
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    /// Builds a session whose object store for `store_url` is an in-memory store holding a CSV
+    /// at `path`.
+    async fn session_with_csv(
+        store_url: &str,
+        path: &str,
+    ) -> (
+        datafusion::prelude::SessionContext,
+        Arc<runtime_object_store::registry::SpiceObjectStoreRegistry>,
+    ) {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::{ObjectStoreExt, PutPayload, memory::InMemory};
+        use runtime_object_store::registry::{SpiceObjectStoreRegistry, runtime_env_with_registry};
+
+        let store = Arc::new(InMemory::new());
+        store
+            .put(
+                &object_store::path::Path::from(path),
+                PutPayload::from_static(b"id,name\n1,a\n2,b\n"),
+            )
+            .await
+            .expect("the CSV is written");
+        let registry = Arc::new(SpiceObjectStoreRegistry::new(
+            tokio::runtime::Handle::current(),
+        ));
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            runtime_env_with_registry(Arc::clone(&registry)),
+        );
+        ctx.register_object_store(&Url::parse(store_url).expect("valid store URL"), store);
+        (ctx, registry)
+    }
+
+    async fn row_count(
+        ctx: &datafusion::prelude::SessionContext,
+        table: Arc<dyn TableProvider>,
+    ) -> usize {
+        let batches = ctx
+            .read_table(table)
+            .expect("the table reads")
+            .collect()
+            .await
+            .expect("the table scans");
+        batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum()
+    }
+
+    /// With the allowed fragment keys and `auth=public`, an S3 URL table reads through a store
+    /// of its own, built without credentials, and never through the session's store for the
+    /// same bucket, which a dataset may have registered with its credentials.
+    #[tokio::test]
+    async fn s3_url_table_with_allowed_fragment_reads_through_an_unsigned_store_of_its_own() {
+        let (ctx, registry) = session_with_csv("s3://bucket", "data/items.csv").await;
+        let factory = SpiceUrlTableFactory::new();
+        factory.with_registry(registry);
+        factory.with_state(ctx.state_weak_ref());
+
+        let parsed = Url::parse("s3://bucket/data/items.csv#region=us-east-1&auth=public")
+            .expect("valid URL");
+        let (table_url, read) = factory
+            .object_store_table_url(&parsed)
+            .await
+            .expect("the URL table's store is set up");
+
+        assert!(
+            matches!(
+                read,
+                ObjectStoreRead::Unsigned {
+                    forced: true,
+                    nearest: None
+                }
+            ),
+            "`auth=public` reads without credentials"
+        );
+        let store_url = table_url.object_store();
+        assert!(
+            store_url
+                .as_str()
+                .starts_with("spice-url-table-dataset+s3://u"),
+            "{store_url}"
+        );
+        assert_eq!(table_url.prefix().as_ref(), "data/items.csv");
+        let runtime_env = ctx.runtime_env();
+        let table_store = runtime_env
+            .object_store(&store_url)
+            .expect("the URL table's store is registered");
+        let session_store = runtime_env
+            .object_store(
+                datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")
+                    .expect("valid store URL"),
+            )
+            .expect("the session's store is registered");
+        assert!(!Arc::ptr_eq(&table_store, &session_store));
+    }
+
+    /// An `http` URL table reads through the store registered under the URL table scheme, not
+    /// the store a dataset for the same host would use.
+    #[tokio::test]
+    async fn http_url_table_reads_through_the_url_table_store() {
+        let _env_lock = HTTP_URL_ENV.lock().await;
+        assert!(
+            !allow_private_hosts(),
+            "this test needs {ALLOW_PRIVATE_HOSTS_ENV} unset"
+        );
+        let (ctx, registry) = session_with_csv(
+            &format!("{URL_TABLE_SCHEME_PREFIX}http://8.8.8.8"),
+            "items.csv",
+        )
+        .await;
+        let factory = SpiceUrlTableFactory::new();
+        factory.with_registry(registry);
+        factory.with_state(ctx.state_weak_ref());
+
+        let table = factory
+            .try_new("http://8.8.8.8/items.csv")
+            .await
+            .expect("the table builds")
+            .expect("the URL is a URL table");
+
+        assert_eq!(row_count(&ctx, table).await, 2);
+    }
+
     #[tokio::test]
     async fn test_ssrf_guard_can_be_disabled_by_policy() {
         // When the allow-private policy is on, internal hosts are permitted.
         validate_http_url_with_policy("http://127.0.0.1/data.parquet", true)
             .await
             .expect("internal host should be allowed when policy permits");
+    }
+
+    #[test]
+    fn http_sql_url_opts_into_plaintext_and_https_does_not() {
+        let http = object_store_url_for_sql_table("http://example.com/data.csv")
+            .expect("an http URL parses");
+        assert_eq!(http.fragment(), Some("allow_http=true"));
+
+        let with_auth =
+            object_store_url_for_sql_table("http://example.com/data.csv#basic_auth=tok")
+                .expect("an http URL with a fragment parses");
+        let fragment = with_auth.fragment().expect("the fragment is kept");
+        assert!(
+            fragment.split('&').any(|pair| pair == "basic_auth=tok"),
+            "{fragment}"
+        );
+        assert!(
+            fragment.split('&').any(|pair| pair == "allow_http=true"),
+            "{fragment}"
+        );
+
+        let explicit =
+            object_store_url_for_sql_table("http://example.com/data.csv#allow_http=false")
+                .expect("an explicit allow_http parses");
+        assert_eq!(explicit.fragment(), Some("allow_http=false"));
+
+        let https = object_store_url_for_sql_table("https://example.com/data.csv")
+            .expect("an https URL parses");
+        assert_eq!(https.fragment(), None);
+
+        // `%61` is `a`. The registry decodes the key, so this is an explicit
+        // `allow_http=false` and must not gain a second `allow_http=true`.
+        let encoded =
+            object_store_url_for_sql_table("http://example.com/data.csv#%61llow_http=false")
+                .expect("an encoded fragment parses");
+        let fragment = encoded.fragment().expect("the encoded fragment is kept");
+        let keys: Vec<String> = url::form_urlencoded::parse(fragment.as_bytes())
+            .map(|(key, _)| key.into_owned())
+            .filter(|key| key == "allow_http")
+            .collect();
+        assert_eq!(keys, ["allow_http".to_string()], "{fragment}");
+        assert!(
+            !fragment.split('&').any(|pair| pair == "allow_http=true"),
+            "{fragment}"
+        );
+    }
+
+    /// One CSV response for the SQL URL-table regression. `HEAD` reports the
+    /// length; `GET` returns the body, including a single byte range.
+    async fn serve_csv_once(
+        mut socket: tokio::net::TcpStream,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CSV: &[u8] = b"id\n1\n";
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = match socket.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") || buf.len() > 8192 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.split("\r\n");
+        let mut request = lines.next().unwrap_or("").split_whitespace();
+        let method = request.next().unwrap_or("").to_string();
+        let path = request.next().unwrap_or("").to_string();
+        seen.lock().push(format!("{method} {path}"));
+
+        let mut range: Option<(usize, usize)> = None;
+        for line in lines {
+            let Some(spec) = line.split_once(':') else {
+                continue;
+            };
+            if !spec.0.eq_ignore_ascii_case("range") {
+                continue;
+            }
+            let spec = spec.1.trim().strip_prefix("bytes=").unwrap_or("");
+            let Some((start_s, end_s)) = spec.split_once('-') else {
+                continue;
+            };
+            let Ok(start) = start_s.parse::<usize>() else {
+                continue;
+            };
+            let end = end_s
+                .parse::<usize>()
+                .unwrap_or(CSV.len().saturating_sub(1))
+                .min(CSV.len().saturating_sub(1));
+            if start < CSV.len() && start <= end {
+                range = Some((start, end));
+            }
+        }
+
+        let response = if method == "HEAD" {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                CSV.len()
+            )
+            .into_bytes()
+        } else if method == "GET" {
+            let (status, body) = if let Some((start, end)) = range {
+                let slice = &CSV[start..=end];
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: text/csv\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        CSV.len(),
+                        slice.len()
+                    ),
+                    slice,
+                )
+            } else {
+                (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        CSV.len()
+                    ),
+                    CSV,
+                )
+            };
+            let mut bytes = status.into_bytes();
+            bytes.extend_from_slice(body);
+            bytes
+        } else {
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        };
+        let _ = socket.write_all(&response).await;
+    }
+
+    #[tokio::test]
+    async fn http_sql_url_table_reaches_an_explicit_http_server() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use runtime_object_store::registry::{SpiceObjectStoreRegistry, runtime_env_with_registry};
+
+        struct ClearAllowPrivateHosts;
+        impl Drop for ClearAllowPrivateHosts {
+            fn drop(&mut self) {
+                // The variable is process-global; clear it even when the test fails.
+                unsafe { std::env::remove_var(ALLOW_PRIVATE_HOSTS_ENV) };
+            }
+        }
+        let _env_lock = HTTP_URL_ENV.lock().await;
+        unsafe { std::env::remove_var(ALLOW_PRIVATE_HOSTS_ENV) };
+        let _clear = ClearAllowPrivateHosts;
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the csv server binds");
+        let port = listener
+            .local_addr()
+            .expect("the csv server has a port")
+            .port();
+        let seen_server = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_server = Arc::clone(&seen_server);
+                tokio::spawn(serve_csv_once(socket, seen_server));
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/data.csv");
+        let registry = Arc::new(SpiceObjectStoreRegistry::new(
+            tokio::runtime::Handle::current(),
+        ));
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            runtime_env_with_registry(Arc::clone(&registry)),
+        );
+        let factory = SpiceUrlTableFactory::new();
+        factory.with_registry(Arc::clone(&registry));
+        factory.with_state(ctx.state_weak_ref());
+
+        let blocked = factory
+            .try_new(&url)
+            .await
+            .expect_err("an internal http URL is refused before any store is built");
+        assert!(
+            blocked
+                .to_string()
+                .contains("private, loopback, or link-local"),
+            "{blocked}"
+        );
+        assert!(
+            seen.lock().is_empty(),
+            "the refused URL still contacted the server: {blocked}"
+        );
+
+        unsafe { std::env::set_var(ALLOW_PRIVATE_HOSTS_ENV, "true") };
+        let table = factory
+            .try_new(&url)
+            .await
+            .unwrap_or_else(|err| panic!("an explicit http URL loads: {err}"))
+            .expect("the URL is a table");
+        let requests = seen.lock().clone();
+        assert!(
+            requests.iter().any(|request| request.contains("/data.csv")),
+            "the server saw {requests:?}"
+        );
+        assert!(
+            table
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "id"),
+            "schema: {:?}",
+            table.schema()
+        );
+    }
+
+    /// `client_timeout` is an object-store option. The listing lookup must not
+    /// treat that fragment as a new store and drop `allow_http`.
+    #[tokio::test]
+    async fn http_sql_url_fragment_keeps_the_plaintext_store() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use runtime_object_store::registry::{SpiceObjectStoreRegistry, runtime_env_with_registry};
+
+        struct ClearAllowPrivateHosts;
+        impl Drop for ClearAllowPrivateHosts {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var(ALLOW_PRIVATE_HOSTS_ENV) };
+            }
+        }
+        let _env_lock = HTTP_URL_ENV.lock().await;
+        unsafe { std::env::remove_var(ALLOW_PRIVATE_HOSTS_ENV) };
+        let _clear = ClearAllowPrivateHosts;
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the csv server binds");
+        let port = listener
+            .local_addr()
+            .expect("the csv server has a port")
+            .port();
+        let seen_server = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_server = Arc::clone(&seen_server);
+                tokio::spawn(serve_csv_once(socket, seen_server));
+            }
+        });
+
+        let registry = Arc::new(SpiceObjectStoreRegistry::new(
+            tokio::runtime::Handle::current(),
+        ));
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            runtime_env_with_registry(Arc::clone(&registry)),
+        );
+        let factory = SpiceUrlTableFactory::new();
+        factory.with_registry(Arc::clone(&registry));
+        factory.with_state(ctx.state_weak_ref());
+        unsafe { std::env::set_var(ALLOW_PRIVATE_HOSTS_ENV, "true") };
+
+        let fragment_url = format!("http://127.0.0.1:{port}/fragment.csv#client_timeout=5s");
+        let table = factory
+            .try_new(&fragment_url)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "a fragment-bearing http URL loads: {err}; requests={:?}",
+                    seen.lock()
+                )
+            })
+            .expect("the URL is a table");
+        let requests = seen.lock().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("/fragment.csv")),
+            "{requests:?}"
+        );
+        assert!(
+            table
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "id"),
+            "schema: {:?}",
+            table.schema()
+        );
+
+        seen.lock().clear();
+        let again = factory
+            .try_new(&format!("http://127.0.0.1:{port}/after.csv"))
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "a later bare http URL loads: {err}; requests={:?}",
+                    seen.lock()
+                )
+            })
+            .expect("the URL is a table");
+        let again_requests = seen.lock().clone();
+        assert!(
+            again_requests
+                .iter()
+                .any(|request| request.contains("/after.csv")),
+            "{again_requests:?}"
+        );
+        assert!(
+            again
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "id"),
+            "schema: {:?}",
+            again.schema()
+        );
+    }
+
+    /// A dataset store for this origin already carries `basic_auth`. The SQL
+    /// URL must keep that store. Replacing it with only `allow_http=true`
+    /// drops the credential, and the server answers 401.
+    #[tokio::test]
+    async fn http_sql_url_keeps_a_configured_store_credential() {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use runtime_object_store::registry::{SpiceObjectStoreRegistry, runtime_env_with_registry};
+
+        const EXPECTED_AUTH: &str = "Basic dXNlcjpwYXNz";
+
+        struct ClearAllowPrivateHosts;
+        impl Drop for ClearAllowPrivateHosts {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var(ALLOW_PRIVATE_HOSTS_ENV) };
+            }
+        }
+        let _env_lock = HTTP_URL_ENV.lock().await;
+        unsafe { std::env::remove_var(ALLOW_PRIVATE_HOSTS_ENV) };
+        let _clear = ClearAllowPrivateHosts;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the csv server binds");
+        let port = listener
+            .local_addr()
+            .expect("the csv server has a port")
+            .port();
+        let seen_server = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_server = Arc::clone(&seen_server);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    const CSV: &[u8] = b"id\n1\n";
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") || buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let mut lines = text.split("\r\n");
+                    let mut request = lines.next().unwrap_or("").split_whitespace();
+                    let method = request.next().unwrap_or("").to_string();
+                    let path = request.next().unwrap_or("").to_string();
+                    let auth = lines
+                        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                        .map_or_else(
+                            || "missing".to_string(),
+                            |line| {
+                                line.split_once(':')
+                                    .map_or("", |(_, value)| value.trim())
+                                    .to_string()
+                            },
+                        );
+                    seen_server.lock().push(format!("{method} {path} {auth}"));
+                    if auth != EXPECTED_AUTH {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let mut range: Option<(usize, usize)> = None;
+                    for line in lines {
+                        let Some(spec) = line.split_once(':') else {
+                            continue;
+                        };
+                        if !spec.0.eq_ignore_ascii_case("range") {
+                            continue;
+                        }
+                        let spec = spec.1.trim().strip_prefix("bytes=").unwrap_or("");
+                        let Some((start_s, end_s)) = spec.split_once('-') else {
+                            continue;
+                        };
+                        let Ok(start) = start_s.parse::<usize>() else {
+                            continue;
+                        };
+                        let end = end_s
+                            .parse::<usize>()
+                            .unwrap_or(CSV.len().saturating_sub(1))
+                            .min(CSV.len().saturating_sub(1));
+                        if start < CSV.len() && start <= end {
+                            range = Some((start, end));
+                        }
+                    }
+                    let response = if method == "HEAD" {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            CSV.len()
+                        )
+                        .into_bytes()
+                    } else if method == "GET" {
+                        let (status, body) = if let Some((start, end)) = range {
+                            let slice = &CSV[start..=end];
+                            (
+                                format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: text/csv\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    CSV.len(),
+                                    slice.len()
+                                ),
+                                slice,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    CSV.len()
+                                ),
+                                CSV,
+                            )
+                        };
+                        let mut bytes = status.into_bytes();
+                        bytes.extend_from_slice(body);
+                        bytes
+                    } else {
+                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    };
+                    let _ = socket.write_all(&response).await;
+                });
+            }
+        });
+
+        let registry = Arc::new(SpiceObjectStoreRegistry::new(
+            tokio::runtime::Handle::current(),
+        ));
+        let mut configured = Url::parse(&format!("http://127.0.0.1:{port}/data.csv"))
+            .expect("the configured URL parses");
+        let token = runtime_object_store::http_auth::register(
+            &configured,
+            "user",
+            secrecy::SecretString::from("pass"),
+        );
+        configured.set_fragment(Some(&format!(
+            "allow_http=true&{}={token}",
+            runtime_object_store::http_auth::FRAGMENT_KEY
+        )));
+        registry
+            .get_store(&configured)
+            .expect("the dataset store builds");
+
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            runtime_env_with_registry(Arc::clone(&registry)),
+        );
+        let factory = SpiceUrlTableFactory::new();
+        factory.with_registry(Arc::clone(&registry));
+        factory.with_state(ctx.state_weak_ref());
+        unsafe { std::env::set_var(ALLOW_PRIVATE_HOSTS_ENV, "true") };
+
+        let table = factory
+            .try_new(&format!("http://127.0.0.1:{port}/data.csv"))
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "configured http URL loads: {err}; requests={:?}",
+                    seen.lock()
+                )
+            })
+            .expect("the URL is a table");
+        let requests = seen.lock().clone();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.ends_with(EXPECTED_AUTH)),
+            "{requests:?}"
+        );
+        assert!(
+            table
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "id"),
+            "schema: {:?}",
+            table.schema()
+        );
+
+        // A different fragment on this origin must reuse the credentialed store.
+        // Building `client_timeout` on its own would replace that store.
+        seen.lock().clear();
+        let timed = factory
+            .try_new(&format!(
+                "http://127.0.0.1:{port}/timed.csv#client_timeout=5s"
+            ))
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "a fragment URL keeps the configured store: {err}; {:?}",
+                    seen.lock()
+                )
+            })
+            .expect("the URL is a table");
+        let timed_requests = seen.lock().clone();
+        assert!(
+            timed_requests
+                .iter()
+                .any(|request| request.contains("/timed.csv"))
+                && timed_requests
+                    .iter()
+                    .all(|request| request.ends_with(EXPECTED_AUTH)),
+            "{timed_requests:?}"
+        );
+        assert!(
+            timed
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "id"),
+            "schema: {:?}",
+            timed.schema()
+        );
+
+        // A later URL on this origin that sets `allow_http` to false must not
+        // reuse the plaintext store, including when the key is percent-encoded.
+        // The configured credential has to remain for a following plaintext URL.
+        seen.lock().clear();
+        for fragment in ["allow_http=false", "%61llow_http=false"] {
+            let url = format!("http://127.0.0.1:{port}/must-not-fetch.csv#{fragment}");
+            match factory.try_new(&url).await {
+                Ok(_) => panic!("`{fragment}` was fetched: {:?}", seen.lock()),
+                Err(err) => {
+                    let text = err.to_string();
+                    assert!(
+                        text.contains("`allow_http` is false") && !text.contains("builder error"),
+                        "{fragment}: {text}"
+                    );
+                }
+            }
+        }
+        assert!(
+            seen.lock()
+                .iter()
+                .all(|request| !request.contains("must-not-fetch")),
+            "{:?}",
+            seen.lock()
+        );
+
+        seen.lock().clear();
+        let again = factory
+            .try_new(&format!("http://127.0.0.1:{port}/again.csv"))
+            .await
+            .unwrap_or_else(|err| panic!("a later plaintext URL loads: {err}; {:?}", seen.lock()))
+            .expect("the URL is a table");
+        let again_requests = seen.lock().clone();
+        assert!(
+            again_requests
+                .iter()
+                .any(|request| request.contains("/again.csv"))
+                && again_requests
+                    .iter()
+                    .all(|request| request.ends_with(EXPECTED_AUTH)),
+            "{again_requests:?}"
+        );
+        assert!(
+            again
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "id"),
+            "schema: {:?}",
+            again.schema()
+        );
     }
 }

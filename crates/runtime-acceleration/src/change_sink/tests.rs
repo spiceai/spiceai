@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow::array::{
-    ArrayRef, Float32Array, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
+    ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
     StructArray,
 };
 use arrow::buffer::OffsetBuffer;
@@ -45,8 +45,9 @@ use super::provider::{ProviderChangeSinkBackend, refusal::is_before_mutation};
 use super::source_policy::{CdcPolicy, SchemaDecision};
 use super::{
     BackendWrite, ChangeBatch, ChangeCapabilities, ChangeSink, ChangeSinkBackend,
-    ChangeSinkContext, DurabilityObserver, ReplacementSupport, SchemaEvolutionSupport, SetKey,
-    StorageDurability, WriteOptions,
+    ChangeSinkContext, ChangeWrite, DurabilityObserver, Recovery, ReplacementSupport, Rows,
+    RowsWrite, SchemaEvolutionSupport, ScopeKind, ScopedRows, SetKey, StorageDurability,
+    WriteOptions,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -79,57 +80,61 @@ async fn validate_scopes(columns: Vec<usize>, inputs: Vec<(Expr, RecordBatch)>) 
         ),
     );
     let context = ChangeSinkContext::new(TableReference::bare("scoped"), table);
-    let mut merged: Option<ChangeBatch> = None;
+    let mut merged: Option<RowsWrite> = None;
     for (filter, batch) in inputs {
         let scope = SetKey::from_filters(Arc::clone(&schema), &[filter])?;
         let input = ChangeBatch::append_scoped(scope, Arc::clone(&schema), vec![batch])?;
         if let Some(merged) = &mut merged {
             assert!(
-                merged.merge_append(input).is_continue(),
+                merged.merge(input).is_continue(),
                 "scoped appends must merge"
             );
         } else {
-            merged = Some(input);
+            merged = Some(rows_write(input));
         }
     }
     ProviderChangeSinkBackend::new(context)
         .apply(
-            merged.expect("test needs at least one scope"),
+            merged.expect("test needs at least one scope").into(),
             WriteOptions::default(),
             &SessionContext::new(),
+            Vec::new(),
         )
         .await
         .map(|_| ())
 }
 
+fn rows_write(batch: ChangeBatch) -> RowsWrite {
+    let (ChangeWrite::Rows(write), _) = batch.into_parts() else {
+        panic!("a row write");
+    };
+    write
+}
+
 #[test]
 fn append_merge_preserves_unconsumed_replacement() {
     let schema = scope_schema();
-    let mut first = ChangeBatch::append(
-        Arc::clone(&schema),
-        vec![scope_row(&schema, "A", "west", 1)],
-    )
-    .expect("first append");
+    let mut first = rows_write(
+        ChangeBatch::append(
+            Arc::clone(&schema),
+            vec![scope_row(&schema, "A", "west", 1)],
+        )
+        .expect("first append"),
+    );
     let row = scope_row(&schema, "B", "east", 2);
     let scope = SetKey::from_filters(Arc::clone(&schema), &[col("tenant").eq(lit("B"))])
         .expect("replacement scope");
     let replacement =
         ChangeBatch::replace_set(scope.clone(), schema, vec![row.clone()]).expect("replacement");
-    let ControlFlow::Break(returned) = first.merge_append(replacement) else {
+    let ControlFlow::Break(returned) = first.merge(replacement) else {
         panic!("replacement must remain separate from the append");
     };
     assert_eq!(first.num_rows(), 1);
-    assert_eq!(
-        returned
-            .replacement_scope()
-            .expect("scope retained")
-            .filters(),
-        scope.filters()
-    );
-    let super::ChangePayload::Rows { batches, .. } = returned.payload() else {
-        panic!("replacement rows retained");
+    let ChangeBatch::Replace { rows, .. } = &returned else {
+        panic!("replacement retained");
     };
-    assert_eq!(batches, &[row]);
+    assert_eq!(rows.scope().filters(), scope.filters());
+    assert_eq!(rows.rows().batches(), &[row]);
 }
 
 fn two_input_limits() -> CoalescingLimits {
@@ -147,16 +152,17 @@ fn append_burst_returns_unconsumed_input_at_capacity() {
         &TableReference::bare("append"),
         two_input_limits(),
     ));
-    let input = |id| {
-        ChangeBatch::append(
+    let input = |id| ChangeBatch::Append {
+        rows: Rows::try_new(
             Arc::clone(&schema),
             vec![scope_row(&schema, "A", "west", id)],
         )
-        .expect("append")
-        .with_append_ingress(Arc::clone(&ingress))
-        .expect("append lane")
+        .expect("append"),
+        lane: Some(Arc::clone(&ingress)),
     };
-    let mut burst = AppendBurst::new(input(1), WriteOptions::default()).expect("burst");
+    let mut burst = AppendBurst::new(input(1), WriteOptions::default())
+        .continue_value()
+        .expect("burst");
     assert!(burst.push(input(2), WriteOptions::default()).is_continue());
     let ControlFlow::Break(returned) = burst.push(input(3), WriteOptions::default()) else {
         panic!("third input must remain outside the full burst");
@@ -166,10 +172,10 @@ fn append_burst_returns_unconsumed_input_at_capacity() {
         returned.append_ingress().expect("lane retained"),
         &ingress
     ));
-    let super::ChangePayload::Rows { batches, .. } = returned.payload() else {
+    let ChangeBatch::Append { rows, .. } = &returned else {
         panic!("append rows retained");
     };
-    assert_eq!(batches, &[scope_row(&schema, "A", "west", 3)]);
+    assert_eq!(rows.batches(), &[scope_row(&schema, "A", "west", 3)]);
     let (accepted, _) = burst.finish();
     assert_eq!(accepted.num_rows(), 2);
 }
@@ -227,7 +233,10 @@ fn cdc_burst_returns_unconsumed_input_at_capacity() {
             Arc::clone(&ingress),
         )
     };
-    let mut burst = CdcBurst::new(input(vec![1, 2]), WriteOptions::default()).expect("CDC burst");
+    let ChangeBatch::Cdc(first) = input(vec![1, 2]) else {
+        panic!("CDC input");
+    };
+    let mut burst = CdcBurst::new(first, WriteOptions::default());
     assert!(
         burst
             .push(input(vec![3, 4]), WriteOptions::default())
@@ -240,7 +249,7 @@ fn cdc_burst_returns_unconsumed_input_at_capacity() {
     };
     assert_eq!(burst.len(), 2);
     assert_eq!(returned.cdc_batch().expect("CDC retained").record, record);
-    let super::ChangePayload::Cdc(rows) = returned.payload() else {
+    let ChangeBatch::Cdc(rows) = &returned else {
         panic!("CDC payload retained");
     };
     assert!(Arc::ptr_eq(
@@ -325,6 +334,73 @@ async fn same_scope_preserves_duplicate_inputs() {
     )
     .await
     .expect("duplicates inside the same scope belong to the provider conflict policy");
+}
+
+/// A keyless `DoExchange` subscription sends every row with a null key list.
+/// Those rows have no keys, exactly like empty lists, so a snapshot batch must
+/// group into one write rather than one write per row.
+#[test]
+fn null_primary_key_lists_group_as_keyless_rows() {
+    use super::provider::cdc::{ChangeOperationType, group_into_sub_batches};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    let rows = 5;
+    let changes = SourceBatch::try_new(
+        RecordBatch::try_new(
+            Arc::new(changes_schema(&schema)),
+            vec![
+                Arc::new(StringArray::from(vec!["r"; rows])),
+                Arc::new(ListArray::new_null(
+                    Arc::new(Field::new("item", DataType::Utf8, false)),
+                    rows,
+                )),
+                Arc::new(StructArray::new(
+                    schema.fields().clone(),
+                    vec![Arc::new(Int64Array::from((0..5).collect::<Vec<i64>>())) as ArrayRef],
+                    None,
+                )),
+            ],
+        )
+        .expect("CDC rows"),
+    )
+    .expect("valid CDC batch");
+
+    let groups = group_into_sub_batches(&changes);
+    assert_eq!(
+        groups,
+        vec![(ChangeOperationType::Upsert, (0..rows).collect::<Vec<_>>())],
+        "null key lists are keyless rows and share one write"
+    );
+}
+
+/// The truncate that opens a `DoExchange` snapshot has no keys and a null data
+/// struct, whose non-nullable columns hold the row's null. It groups as a
+/// truncate without reading its data, which cannot be read as a batch.
+#[test]
+fn a_truncate_without_data_groups_over_non_nullable_columns() {
+    use super::provider::cdc::{ChangeOperationType, group_into_sub_batches};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let changes = SourceBatch::try_new(
+        RecordBatch::try_new(
+            Arc::new(changes_schema(&schema)),
+            vec![
+                Arc::new(StringArray::from(vec!["t"])),
+                Arc::new(ListArray::new_null(
+                    Arc::new(Field::new("item", DataType::Utf8, false)),
+                    1,
+                )),
+                arrow::array::new_null_array(&DataType::Struct(schema.fields().clone()), 1),
+            ],
+        )
+        .expect("the truncate a DoExchange snapshot opens with"),
+    )
+    .expect("valid CDC batch");
+
+    assert_eq!(
+        group_into_sub_batches(&changes),
+        vec![(ChangeOperationType::Truncate, vec![0])]
+    );
 }
 
 #[tokio::test]
@@ -413,7 +489,12 @@ async fn mixed_primary_key_lists_preserve_deletes() {
             table,
         ));
         backend
-            .apply(ChangeBatch::cdc(changes), WriteOptions::default(), &context)
+            .apply(
+                ChangeBatch::cdc(changes).into(),
+                WriteOptions::default(),
+                &context,
+                Vec::new(),
+            )
             .await
             .expect("mixed-key deletes must execute");
         let rows = context
@@ -487,9 +568,10 @@ async fn assert_float_primary_key_delete_rejected(values: ArrayRef) {
     ));
     let result = backend
         .apply(
-            ChangeBatch::cdc(changes),
+            ChangeBatch::cdc(changes).into(),
             WriteOptions::default(),
             &SessionContext::new(),
+            Vec::new(),
         )
         .await;
     let Err(DataFusionError::External(error)) = result else {
@@ -524,6 +606,9 @@ struct GatedBackend {
     release: Arc<Semaphore>,
     finalized: Arc<AtomicUsize>,
     flushed: AtomicUsize,
+    coalesces_while_publishing: bool,
+    /// Rows of each write the backend applied, in order.
+    applied_rows: parking_lot::Mutex<Vec<usize>>,
 }
 
 #[async_trait]
@@ -538,15 +623,21 @@ impl ChangeSinkBackend for GatedBackend {
             deferred_durability: false,
             deferred_deletes: false,
             schema_evolution: SchemaEvolutionSupport::Restart,
+            coalesces_while_publishing: self.coalesces_while_publishing,
         }
     }
 
     async fn apply(
         &self,
-        _batch: ChangeBatch,
+        write: ChangeWrite,
         _options: WriteOptions,
         _context: &SessionContext,
+        _positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
+        self.applied_rows.lock().push(match &write {
+            ChangeWrite::Rows(rows) => rows.num_rows(),
+            ChangeWrite::Cdc(_) => 0,
+        });
         let started = Arc::clone(&self.started);
         let release = Arc::clone(&self.release);
         let finalized = Arc::clone(&self.finalized);
@@ -579,14 +670,30 @@ impl ChangeSinkBackend for GatedBackend {
 }
 
 fn gated_sink() -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
+    gated_sink_coalescing(false, 2)
+}
+
+/// A gated sink whose backend reports `coalesces_while_publishing`, admitting
+/// up to `capacity` queued commands.
+fn gated_sink_coalescing(
+    coalesces_while_publishing: bool,
+    capacity: usize,
+) -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
     let backend = Arc::new(GatedBackend {
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         finalized: Arc::new(AtomicUsize::new(0)),
         flushed: AtomicUsize::new(0),
+        coalesces_while_publishing,
+        applied_rows: parking_lot::Mutex::new(Vec::new()),
     });
     let selected: Arc<dyn ChangeSinkBackend> = Arc::<GatedBackend>::clone(&backend);
-    let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 2);
+    let sink = ChangeSink::new(
+        selected,
+        SessionContext::new(),
+        &Handle::current(),
+        capacity,
+    );
     let schema = scope_schema();
     let batch = ChangeBatch::append(Arc::clone(&schema), vec![scope_row(&schema, "A", "B", 7)])
         .expect("valid append");
@@ -653,4 +760,546 @@ async fn callback_survives_cancelled_close_waiter() {
         .expect("drain must succeed");
     assert_eq!(backend.finalized.load(Ordering::SeqCst), 1);
     assert_eq!(backend.flushed.load(Ordering::SeqCst), 1);
+}
+
+/// A backend that commits one write at a time asks the owner to coalesce what
+/// arrives while the previous write publishes: two writes submitted while the
+/// first one's publication is held apply as one burst once it lands, even with
+/// no coalescing age, and every write is published.
+#[tokio::test]
+async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
+    // One queue slot: the third write can only be admitted once the owner has
+    // taken the second off the queue.
+    let (backend, sink, _) = gated_sink_coalescing(true, 1);
+    let schema = scope_schema();
+    let ingress = scoped_lane(Duration::ZERO);
+    let submit = |scope, id| {
+        let sink = &sink;
+        let batch = scoped_write(&schema, &ingress, scope, &[id], false);
+        async move {
+            sink.reserve()
+                .await
+                .expect("reserve")
+                .submit(batch, WriteOptions::default())
+                .expect("submit")
+        }
+    };
+    let first = submit(("A", "west"), 1).await;
+    tokio::time::timeout(WAIT, backend.started.notified())
+        .await
+        .expect("the first finalizer must start");
+    let second = submit(("B", "west"), 2).await;
+    // Admitted only after the owner dequeued the second write, which then had
+    // no queued input left: only waiting on the publication can join them. The
+    // test runtime is single-threaded, so the owner cannot also see the third
+    // write in the same drain.
+    let third = tokio::time::timeout(WAIT, submit(("C", "west"), 3))
+        .await
+        .expect("the owner must dequeue the second write while the first publishes");
+    // Neither has been applied behind the held publication.
+    assert_eq!(*backend.applied_rows.lock(), vec![1]);
+    // Enough for a commit per write, so a sink that does not coalesce still
+    // finishes and fails on the burst sizes below.
+    backend.release.add_permits(3);
+    for mut submission in [first, second, third] {
+        let receipt = tokio::time::timeout(WAIT, submission.wait())
+            .await
+            .expect("write must be received")
+            .expect("write must be accepted");
+        tokio::time::timeout(WAIT, receipt.published())
+            .await
+            .expect("write must publish in time")
+            .expect("write must publish");
+    }
+    assert_eq!(
+        *backend.applied_rows.lock(),
+        vec![1, 2],
+        "the writes that arrived during the first publication apply as one burst"
+    );
+    assert_eq!(backend.finalized.load(Ordering::SeqCst), 2);
+}
+
+fn scoped_lane(max_age: Duration) -> Arc<AppendIngress> {
+    Arc::new(AppendIngress::new(
+        &TableReference::bare("scoped"),
+        CoalescingLimits {
+            max_inputs: 64,
+            max_bytes: usize::MAX,
+            max_age,
+        },
+    ))
+}
+
+fn scoped_write(
+    schema: &SchemaRef,
+    ingress: &Arc<AppendIngress>,
+    (tenant, region): (&str, &str),
+    ids: &[i64],
+    replaces: bool,
+) -> ChangeBatch {
+    let scope = SetKey::from_filters(
+        Arc::clone(schema),
+        &[col("tenant").eq(lit(tenant)), col("region").eq(lit(region))],
+    )
+    .expect("scope");
+    let rows = ids
+        .iter()
+        .map(|&id| scope_row(schema, tenant, region, id))
+        .collect();
+    let rows = ScopedRows::try_new(scope, Arc::clone(schema), rows).expect("scoped write");
+    let lane = Some(Arc::clone(ingress));
+    if replaces {
+        ChangeBatch::Replace { rows, lane }
+    } else {
+        ChangeBatch::AppendScoped { rows, lane }
+    }
+}
+
+async fn id_keyed_table(rows: Vec<RecordBatch>) -> Arc<dyn TableProvider> {
+    Arc::new(
+        data_components::arrow::write::MemTable::try_new(scope_schema(), vec![rows])
+            .expect("Arrow accelerator")
+            .try_with_constraints(Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                vec![2],
+            )]))
+            .await
+            .expect("primary key on id"),
+    )
+}
+
+async fn stored_rows(table: &Arc<dyn TableProvider>) -> Vec<(String, String, i64)> {
+    let batches = SessionContext::new()
+        .read_table(Arc::clone(table))
+        .expect("read table")
+        .collect()
+        .await
+        .expect("collect table");
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let tenant = batch.column(0).as_string::<i32>();
+        let region = batch.column(1).as_string::<i32>();
+        let id = batch
+            .column(2)
+            .as_primitive::<arrow::datatypes::Int64Type>();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                tenant.value(row).to_string(),
+                region.value(row).to_string(),
+                id.value(row),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+#[test]
+fn append_burst_admits_only_scopes_no_replacement_can_overlap() {
+    let schema = scope_schema();
+    let ingress = scoped_lane(Duration::ZERO);
+    let options = WriteOptions::default();
+    let write = |scope, replaces| scoped_write(&schema, &ingress, scope, &[1], replaces);
+    let mut burst = AppendBurst::new(write(("A", "west"), true), options)
+        .continue_value()
+        .expect("burst");
+    assert!(
+        burst
+            .push(write(("B", "west"), false), options)
+            .is_continue(),
+        "an append to a disjoint scope joins"
+    );
+    assert!(
+        burst
+            .push(write(("C", "west"), true), options)
+            .is_continue(),
+        "a disjoint replacement joins"
+    );
+    for (scope, replaces, why) in [
+        (
+            ("A", "west"),
+            true,
+            "a second replacement of a replaced scope",
+        ),
+        (("C", "west"), false, "an append into a replaced scope"),
+        (("B", "west"), true, "a replacement of an appended scope"),
+    ] {
+        assert!(
+            burst.push(write(scope, replaces), options).is_break(),
+            "{why} must start the next burst"
+        );
+    }
+    let tenant_only =
+        SetKey::from_filters(Arc::clone(&schema), &[col("tenant").eq(lit("D"))]).expect("scope");
+    let wider = ChangeBatch::Replace {
+        rows: ScopedRows::try_new(
+            tenant_only,
+            Arc::clone(&schema),
+            vec![scope_row(&schema, "D", "east", 1)],
+        )
+        .expect("replacement"),
+        lane: Some(Arc::clone(&ingress)),
+    };
+    assert!(
+        burst.push(wider, options).is_break(),
+        "a replacement over other grouping columns may overlap the burst"
+    );
+    let (batch, _) = burst.finish();
+    let members = batch
+        .scoped_inputs()
+        .iter()
+        .map(|input| (input.batch_range(), input.kind() == ScopeKind::Replace))
+        .collect::<Vec<_>>();
+    assert_eq!(members, vec![(0..1, true), (1..2, false), (2..3, true)]);
+}
+
+/// Forwards to a provider backend and records how writes were grouped.
+struct CountingBackend {
+    inner: ProviderChangeSinkBackend,
+    applies: AtomicUsize,
+    most_replaced: AtomicUsize,
+}
+
+#[async_trait]
+impl ChangeSinkBackend for CountingBackend {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn capabilities(&self) -> ChangeCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn apply(
+        &self,
+        write: ChangeWrite,
+        options: WriteOptions,
+        context: &SessionContext,
+        positions: Vec<super::PositionWrite>,
+    ) -> Result<BackendWrite> {
+        self.applies.fetch_add(1, Ordering::SeqCst);
+        self.most_replaced
+            .fetch_max(write.replaced_scopes().count(), Ordering::SeqCst);
+        self.inner.apply(write, options, context, positions).await
+    }
+
+    fn set_durability_observer(&self, observer: Arc<dyn DurabilityObserver>) {
+        self.inner.set_durability_observer(observer);
+    }
+
+    async fn flush(&self) -> Result<()> {
+        self.inner.flush().await
+    }
+
+    async fn evolve_schema(&self, plan: &WideningPlan) -> Result<()> {
+        self.inner.evolve_schema(plan).await
+    }
+}
+
+/// Seeded xorshift, so a failing history can be replayed from its seed.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn below(&mut self, bound: usize) -> usize {
+        let mut state = self.0;
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        self.0 = state;
+        usize::try_from(state % u64::try_from(bound).expect("bound fits u64"))
+            .expect("remainder fits usize")
+    }
+}
+
+/// Differential: random histories of scoped appends and replacements go
+/// through a real owner, which coalesces them, and both each write's outcome and
+/// the stored rows must equal the same history applied one write at a time to
+/// an in-memory model. Some writes reuse a key another scope holds, which the
+/// model refuses exactly when that scope still holds it at the write's turn.
+#[tokio::test]
+async fn coalesced_scoped_writes_match_writes_applied_in_order() {
+    const TENANTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    const REGIONS: [&str; 8] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+    const WRITES: usize = 300;
+    let mut refused_total = 0;
+    for seed in 1..=16_u64 {
+        let schema = scope_schema();
+        let table = id_keyed_table(Vec::new()).await;
+        let backend = Arc::new(CountingBackend {
+            inner: ProviderChangeSinkBackend::new(ChangeSinkContext::new(
+                TableReference::bare("model"),
+                Arc::clone(&table),
+            ))
+            .with_ordered_replacement(),
+            applies: AtomicUsize::new(0),
+            most_replaced: AtomicUsize::new(0),
+        });
+        let selected: Arc<dyn ChangeSinkBackend> = Arc::<CountingBackend>::clone(&backend);
+        let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 1024);
+        let ingress = scoped_lane(Duration::from_millis(50));
+        let mut random = Xorshift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut model: std::collections::BTreeMap<(usize, usize), Vec<i64>> =
+            std::collections::BTreeMap::new();
+        let mut expected_outcomes = Vec::with_capacity(WRITES);
+        let mut next_id = 0_i64;
+        let (done, mut completions) = tokio::sync::mpsc::unbounded_channel();
+        for index in 0..WRITES {
+            let scope = (random.below(TENANTS.len()), random.below(REGIONS.len()));
+            let held = model.get(&scope).cloned().unwrap_or_default();
+            // A scope is appended only while it holds nothing, as a proven-fresh fill is.
+            let replaces = !held.is_empty() || random.below(3) == 0;
+            let mut ids = held
+                .iter()
+                .copied()
+                .filter(|_| replaces && random.below(2) == 0)
+                .collect::<Vec<_>>();
+            for _ in 0..random.below(3) + usize::from(!replaces) {
+                next_id += 1;
+                ids.push(next_id);
+            }
+            // Sometimes reuse a key held by another scope.
+            if random.below(6) == 0
+                && let Some(foreign) = model
+                    .iter()
+                    .filter(|(other, _)| **other != scope)
+                    .flat_map(|(_, held)| held.iter().copied())
+                    .nth(random.below(4))
+            {
+                ids.push(foreign);
+            }
+            let conflicts = model
+                .iter()
+                .any(|(other, held)| *other != scope && held.iter().any(|id| ids.contains(id)));
+            expected_outcomes.push(!conflicts);
+            if !conflicts {
+                if ids.is_empty() {
+                    model.remove(&scope);
+                } else {
+                    model.insert(scope, ids.clone());
+                }
+            }
+            let write = scoped_write(
+                &schema,
+                &ingress,
+                (TENANTS[scope.0], REGIONS[scope.1]),
+                &ids,
+                replaces,
+            );
+            let done = done.clone();
+            sink.enqueue(
+                write,
+                WriteOptions {
+                    recovery: Recovery::Rebuildable,
+                    ..WriteOptions::default()
+                },
+                Box::new(move |result| {
+                    let _ = done.send((index, result.map_err(|error| error.to_string())));
+                }),
+            )
+            .await
+            .expect("admitted");
+        }
+        sink.flush().await.expect("flush");
+        let mut outcomes = vec![None; WRITES];
+        for _ in 0..WRITES {
+            let (index, result) = tokio::time::timeout(WAIT, completions.recv())
+                .await
+                .expect("every write completes")
+                .expect("completion delivered");
+            if let Err(error) = &result {
+                assert!(
+                    error.contains("conflicts with a row outside the declared scope")
+                        || error.contains("Unique key conflicts between scoped appends"),
+                    "seed {seed}: write {index} failed for another reason: {error}"
+                );
+            }
+            outcomes[index] = Some(result.is_ok());
+        }
+        let outcomes = outcomes
+            .into_iter()
+            .map(|outcome| outcome.expect("each write completes once"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes, expected_outcomes,
+            "seed {seed}: per-write outcomes"
+        );
+        refused_total += expected_outcomes
+            .iter()
+            .filter(|applied| !**applied)
+            .count();
+        let mut expected = model
+            .iter()
+            .flat_map(|(&(tenant, region), ids)| {
+                ids.iter()
+                    .map(move |&id| (TENANTS[tenant].to_string(), REGIONS[region].to_string(), id))
+            })
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(stored_rows(&table).await, expected, "seed {seed}");
+        let applies = backend.applies.load(Ordering::SeqCst);
+        assert!(
+            applies <= WRITES / 2,
+            "seed {seed}: {applies} applies for {WRITES} writes; writes did not coalesce"
+        );
+        assert!(
+            backend.most_replaced.load(Ordering::SeqCst) >= 2,
+            "seed {seed}: no apply coalesced two replacements"
+        );
+    }
+    assert!(refused_total > 0, "no history exercised a refused write");
+}
+
+#[tokio::test]
+async fn coalesced_probe_exempts_only_keys_in_replaced_scopes() {
+    let schema = scope_schema();
+    let table = id_keyed_table(vec![scope_row(&schema, "A", "west", 1)]).await;
+    let backend = ProviderChangeSinkBackend::new(ChangeSinkContext::new(
+        TableReference::bare("probe"),
+        Arc::clone(&table),
+    ))
+    .with_ordered_replacement();
+    let ingress = scoped_lane(Duration::ZERO);
+    let options = WriteOptions::default();
+
+    let Err(error) = backend
+        .apply(
+            scoped_write(&schema, &ingress, ("B", "west"), &[1], false).into(),
+            options,
+            &SessionContext::new(),
+            Vec::new(),
+        )
+        .await
+    else {
+        panic!("a key held by an untouched scope conflicts");
+    };
+    assert!(is_before_mutation(&error), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("incoming unique key (id) conflicts with a row outside the declared scope"),
+        "{error}"
+    );
+    assert_eq!(
+        stored_rows(&table).await,
+        vec![("A".to_string(), "west".to_string(), 1)]
+    );
+
+    let mut burst = AppendBurst::new(
+        scoped_write(&schema, &ingress, ("A", "west"), &[], true),
+        options,
+    )
+    .continue_value()
+    .expect("burst");
+    assert!(
+        burst
+            .push(
+                scoped_write(&schema, &ingress, ("B", "west"), &[1], false),
+                options
+            )
+            .is_continue()
+    );
+    let (write, options) = burst.finish();
+    backend
+        .apply(write.into(), options, &SessionContext::new(), Vec::new())
+        .await
+        .expect("the held row is deleted before the append");
+    assert_eq!(
+        stored_rows(&table).await,
+        vec![("B".to_string(), "west".to_string(), 1)]
+    );
+}
+
+/// One ordering of two coalesced writes and how it must end.
+struct ArrivalOrderCase {
+    initial: Vec<(&'static str, i64)>,
+    /// Each write's tenant, ids and whether it replaces its scope.
+    writes: Vec<(&'static str, Vec<i64>, bool)>,
+    outcomes: Vec<bool>,
+    rows: Vec<(&'static str, i64)>,
+}
+
+/// Two writes the owner coalesces must end as they would applied in arrival
+/// order: a key held by a scope replaced only later still conflicts, and that
+/// conflict refuses only its own write.
+#[tokio::test]
+async fn coalesced_burst_keeps_arrival_order_outcomes() {
+    let cases = [
+        ArrivalOrderCase {
+            initial: vec![("A", 1), ("B", 2)],
+            writes: vec![("B", vec![1], true), ("A", vec![], true)],
+            outcomes: vec![false, true],
+            rows: vec![("B", 2)],
+        },
+        ArrivalOrderCase {
+            initial: vec![("A", 1), ("C", 2)],
+            writes: vec![("A", vec![], true), ("B", vec![2], true)],
+            outcomes: vec![true, false],
+            rows: vec![("C", 2)],
+        },
+    ];
+    for ArrivalOrderCase {
+        initial,
+        writes,
+        outcomes: expected_outcomes,
+        rows: expected_rows,
+    } in cases
+    {
+        let schema = scope_schema();
+        let table = id_keyed_table(
+            initial
+                .iter()
+                .map(|&(tenant, id)| scope_row(&schema, tenant, "west", id))
+                .collect(),
+        )
+        .await;
+        let backend = Arc::new(CountingBackend {
+            inner: ProviderChangeSinkBackend::new(ChangeSinkContext::new(
+                TableReference::bare("order"),
+                Arc::clone(&table),
+            ))
+            .with_ordered_replacement(),
+            applies: AtomicUsize::new(0),
+            most_replaced: AtomicUsize::new(0),
+        });
+        let selected: Arc<dyn ChangeSinkBackend> = Arc::<CountingBackend>::clone(&backend);
+        let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 16);
+        let ingress = scoped_lane(Duration::from_millis(200));
+        let mut completions = Vec::new();
+        for (tenant, ids, replaces) in &writes {
+            let (done, completion) = oneshot::channel();
+            sink.enqueue(
+                scoped_write(&schema, &ingress, (tenant, "west"), ids, *replaces),
+                WriteOptions {
+                    recovery: Recovery::Rebuildable,
+                    ..WriteOptions::default()
+                },
+                Box::new(move |result| {
+                    let _ = done.send(result.is_ok());
+                }),
+            )
+            .await
+            .expect("admitted");
+            completions.push(completion);
+        }
+        sink.flush().await.expect("flush");
+        let mut outcomes = Vec::new();
+        for completion in completions {
+            outcomes.push(
+                tokio::time::timeout(WAIT, completion)
+                    .await
+                    .expect("completes")
+                    .expect("delivered"),
+            );
+        }
+        assert_eq!(
+            backend.most_replaced.load(Ordering::SeqCst),
+            2,
+            "both replacements must reach the backend as one write"
+        );
+        assert_eq!(outcomes, expected_outcomes, "writes {writes:?}");
+        let expected = expected_rows
+            .iter()
+            .map(|&(tenant, id)| (tenant.to_string(), "west".to_string(), id))
+            .collect::<Vec<_>>();
+        assert_eq!(stored_rows(&table).await, expected, "writes {writes:?}");
+    }
 }

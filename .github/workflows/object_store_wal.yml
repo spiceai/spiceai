@@ -4,7 +4,12 @@ on:
   pull_request:
     paths:
       - 'crates/object_store_occ/**'
+      # headlog_replay links the model crate.
+      - 'crates/cayenne-metastore-model/**'
       - 'test/object_store_occ/**'
+      # ci_store.sh downloads the store servers through these.
+      - '.github/ci-cache/pins.json'
+      - '.github/scripts/cached_fetch.sh'
       - '.github/workflows/object_store_wal.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -19,23 +24,138 @@ concurrency:
   group: object-store-wal-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The CI cache's anonymous read URL (.github/ci-cache/README.md). setup-rust and
+  # install-cargo-deny read pinned downloads from it, falling back to the source; empty
+  # where the repository has no CI object store, which turns the cache off.
+  CI_CACHE_URL: ${{ vars.TEST_MINIO_ENDPOINT && format('{0}/ci-cache', vars.TEST_MINIO_ENDPOINT) || '' }}
+
 jobs:
+  plan:
+    name: Plan WAL E2E legs
+    # Every leg runs the change's code on persistent self-hosted runners in a
+    # public repository, so a pull request from a fork or from Dependabot runs
+    # none before review. The merge queue runs them once a maintainer queues it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: spiceai-dev-runners
+    environment: ci
+    # A merge group's checkout takes the full history, sized for a cold runner
+    # cloning from scratch.
+    timeout-minutes: 45
+    outputs:
+      legs: ${{ steps.legs.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and its base parent suffice for its diff.
+          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 2 }}
+      # A merge group cannot be filtered by path, and every leg holds a
+      # self-hosted runner, so a queue entry that touches none of the
+      # pull_request paths above runs no leg. Keep the two lists equal.
+      - name: Check the merge group for WAL changes
+        id: changes
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/check-code-changes
+        with:
+          filters: |
+            code_changes:
+              - 'crates/object_store_occ/**'
+              - 'crates/cayenne-metastore-model/**'
+              - 'test/object_store_occ/**'
+              - '.github/ci-cache/pins.json'
+              - '.github/scripts/cached_fetch.sh'
+              - '.github/workflows/object_store_wal.yml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+      # spiceio keeps a lock record on the shared NAS for every key ever written
+      # under a strict prefix, and nothing may remove one, so every run of its leg
+      # leaves about a thousand behind. Most runs here come from dependency
+      # changes, which the MinIO and RustFS legs cover. The spiceio leg runs for
+      # changes to the WAL, its harness, or this workflow, which pins spiceio.
+      - name: Check for changes the spiceio leg covers
+        id: spiceio
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: |
+          set -euo pipefail
+          # In a merge group, diff from the merge-base with the target branch rather
+          # than `merge_group.base_sha`, which is the previous queue entry's commit:
+          # the queue merges the entries below one that passes, so this run has to
+          # cover all of them (see .github/actions/check-code-changes).
+          if [ -n "$BASE_REF" ]; then
+            base=$(git merge-base "refs/remotes/origin/${BASE_REF#refs/heads/}" HEAD)
+          else
+            base=HEAD^1
+          fi
+          changed=$(git diff --name-only "$base" HEAD -- crates/object_store_occ test/object_store_occ .github/workflows/object_store_wal.yml)
+          echo "relevant=$([ -n "$changed" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Choose legs
+        id: legs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RELEVANT: ${{ github.event_name != 'merge_group' || steps.changes.outputs.relevant_changes == 'true' }}
+          SPICEIO_RELEVANT: ${{ github.event_name == 'workflow_dispatch' || steps.spiceio.outputs.relevant == 'true' }}
+          HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}
+        with:
+          script: |
+            // One leg per OS: each holds one runner, builds once, and runs
+            // every store on it in turn, so a run waits for two runners
+            // rather than one per store. The disk store qualifies the local
+            // conditional-write emulation on each platform's filesystem; the
+            // others run the same histories through the S3 client against
+            // each service. spiceio fronts an SMB share through macOS
+            // CommonCrypto, so it has no Linux store.
+            //
+            // The macOS leg takes whichever Mac is free first in either
+            // self-hosted pool, `spiceai-macos` or `spiceai-macos-large`. The
+            // pools are separate runner groups, and `runs-on` cannot name
+            // either of two labels, so the leg asks for the labels every
+            // self-hosted Apple Silicon runner registers with by default.
+            const mac = ['self-hosted', 'macOS', 'ARM64'];
+            const legs = [
+              { os: 'Linux', runner: 'spiceai-dev-runners', stores: ['disk', 'minio', 'rustfs'] },
+              { os: 'macOS', runner: mac, stores: ['disk', 'minio', 'rustfs', 'spiceio'] },
+            ];
+            const withoutSpiceio = () => legs.map((leg) => ({ ...leg, stores: leg.stores.filter((store) => store !== 'spiceio') }));
+            if (process.env.RELEVANT !== 'true') {
+              core.notice('This merge group changes nothing the WAL E2E suite covers, so no leg runs.');
+              return [];
+            }
+            if (process.env.SPICEIO_RELEVANT !== 'true') {
+              core.notice('This change leaves the WAL crate, its harness and this workflow untouched, so spiceio is not tested. Dispatch the workflow to test it anyway.');
+              return withoutSpiceio();
+            }
+            if (process.env.HAS_SPICEIO_SECRET !== 'true') {
+              core.warning('SMB_PASSWORD is not available to this run, so spiceio is not tested. It is tested on branches of spiceai/spiceai and in the merge queue.');
+              return withoutSpiceio();
+            }
+            return legs;
+
   qualify:
-    name: WAL E2E differential (${{ matrix.os }})
+    name: WAL E2E (${{ matrix.os }})
+    needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.legs != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            redis-image: redis:7.4.11-bookworm
-          - os: macos-latest
-            redis-image: ''
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+        include: ${{ fromJson(needs.plan.outputs.legs) }}
+    runs-on: ${{ matrix.runner }}
+    environment: ci
+    # One build, the in-process suites, then every store in turn; spiceio alone
+    # takes about six minutes.
+    timeout-minutes: 90
     services:
       redis:
-        # GitHub service containers require Linux. An empty image skips macOS.
-        image: ${{ matrix.redis-image }}
+        # GitHub service containers require Linux. An empty image skips macOS. A service
+        # starts before any step can log in, so it pulls from ECR Public, not Docker Hub.
+        image: ${{ matrix.os == 'Linux' && 'public.ecr.aws/docker/library/redis:7.4.11-bookworm' || '' }}
         ports:
           - 6379/tcp
         options: >-
@@ -48,35 +168,116 @@ jobs:
       RUSTC_WRAPPER: ''
       RUSTC_WORKSPACE_WRAPPER: ''
       SLATEDB_UNIFFI_RUNTIME_THREADS: 2
+      # The S3 client settings for every object-store run; ci_store.sh adds
+      # AWS_ENDPOINT for each store. The keys belong to the MinIO and RustFS
+      # servers it starts on loopback; spiceio does not check them.
+      AWS_ALLOW_HTTP: 'true'
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: spice-wal
+      AWS_SECRET_ACCESS_KEY: spice-wal-secret
+      WAL_BUCKET: wal
+      # Unique per attempt: a WAL namespace is never reused, and spiceio's share
+      # outlives the job. ci_store.sh adds the store to the prefix.
+      WAL_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: $/.github/actions/setup-rust
+      # The dev runner image has no C toolchain, and rustc links through cc. The
+      # Macs already have one.
+      - uses: $/.github/actions/setup-cc
+        if: runner.os == 'Linux'
+      # The dev runner image has python3 but no pip. The macOS runners carry
+      # Homebrew interpreters, and installing one through setup-python needs sudo.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'Linux'
         with:
           python-version: '3.12'
       - name: Install the independent test oracles
+        id: oracles
         run: |
-          python -m pip install --only-binary=:all: -r test/object_store_occ/requirements.txt
-      - name: Test state protocol and cancellation
-        run: cargo test --locked --profile dev -p object_store_occ --lib --test state_store --test transactional_wal --test local_cancellation -- --nocapture
+          set -euo pipefail
+          # SlateDB 0.17.0 needs Python 3.10 or newer; a macOS python3 can be 3.9.
+          python=''
+          for candidate in python3.12 python3.13 python3.14 python3.11 python3.10; do
+            if python=$(command -v "$candidate"); then
+              break
+            fi
+          done
+          : "${python:?The independent oracles need Python 3.10 or newer on PATH}"
+          "$python" -m venv "$RUNNER_TEMP/wal-oracle"
+          "$RUNNER_TEMP/wal-oracle/bin/python" -m pip install --require-hashes --only-binary=:all: -r test/object_store_occ/requirements.txt
+          echo "$RUNNER_TEMP/wal-oracle/bin" >> "$GITHUB_PATH"
+      # Every store-independent test binary; this also builds the integration
+      # binary whose s3_integration tests each object store runs below.
+      - name: Test state protocol, cancellation, faults and model replays
+        # The test-name filters select integration modules; the library's own
+        # tests run unfiltered in the first command.
+        run: |
+          set -euo pipefail
+          cargo test --locked --profile dev -p object_store_occ --lib -- --nocapture
+          cargo test --locked --profile dev -p object_store_occ --test integration -- --nocapture state_store:: transactional_wal:: local_cancellation:: fault:: headlog:: headlog_replay:: lease_replay:: data_file_replay:: prefix_listing:: local_root_overlap::
       - name: Build the process worker
+        id: driver
+        if: ${{ !cancelled() }}
         run: cargo build --locked --profile dev -p object_store_occ --example wal_test_driver
-      - name: Run process histories against SlateDB and Redis
-        if: runner.os == 'Linux'
+
+      # One step per store, each run whether or not an earlier store failed, so a
+      # run reports every store. ci_store.sh starts and stops the store itself;
+      # `exec` makes it the step's process, so a cancelled step signals it
+      # rather than a wrapper shell that would leave it running.
+      - name: Run the WAL suite against disk
+        if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'disk') }}
+        timeout-minutes: 30
         env:
           REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
-        run: |
-          python test/object_store_occ/e2e.py --driver target/debug/examples/wal_test_driver --artifacts wal-e2e-artifacts --slatedb --redis-url "redis://127.0.0.1:${REDIS_PORT:?Redis service port missing}/0"
-      - name: Run process histories against SlateDB
-        if: runner.os == 'macOS'
-        run: python test/object_store_occ/e2e.py --driver target/debug/examples/wal_test_driver --artifacts wal-e2e-artifacts --slatedb
+        run: exec bash test/object_store_occ/ci_store.sh disk
+      - name: Run the WAL suite against minio
+        if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'minio') }}
+        timeout-minutes: 30
+        env:
+          REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+          # On a self-hosted Mac, ci_store.sh keeps downloads and the MinIO build
+          # on the host for the next job.
+          RUNNER_ENV: ${{ runner.environment }}
+        run: exec bash test/object_store_occ/ci_store.sh minio
+      - name: Run the WAL suite against rustfs
+        if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'rustfs') }}
+        timeout-minutes: 30
+        env:
+          REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+          # On a self-hosted Mac, ci_store.sh keeps downloads and the MinIO build
+          # on the host for the next job.
+          RUNNER_ENV: ${{ runner.environment }}
+        run: exec bash test/object_store_occ/ci_store.sh rustfs
+      - name: Run the WAL suite against spiceio
+        if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'spiceio') }}
+        timeout-minutes: 30
+        env:
+          SPICEIO_SMB_SERVER: 192.168.3.148
+          SPICEIO_SMB_USER: runner
+          SPICEIO_SMB_PASS: ${{ secrets.SMB_PASSWORD }}
+          SPICEIO_SMB_SHARE: ai_platform_dev
+        run: exec bash test/object_store_occ/ci_store.sh spiceio
+      # The WAL keeps no garbage collector, and the share is shared. The spiceio
+      # step purges its own objects; this removes them when that step was
+      # cancelled or timed out first, and does nothing otherwise.
+      - name: Remove this run's objects from the spiceio share
+        if: ${{ always() && steps.driver.outcome == 'success' && contains(matrix.stores, 'spiceio') }}
+        timeout-minutes: 10
+        env:
+          SPICEIO_SMB_SERVER: 192.168.3.148
+          SPICEIO_SMB_USER: runner
+          SPICEIO_SMB_PASS: ${{ secrets.SMB_PASSWORD }}
+          SPICEIO_SMB_SHARE: ai_platform_dev
+        run: exec bash test/object_store_occ/ci_store.sh spiceio-purge
+
       # Pull request and merge-queue checks keep no artifacts. To keep a failed
       # history, dispatch this workflow on the branch.
       - name: Retain histories and backing stores
         if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wal-e2e-${{ matrix.os }}
           path: wal-e2e-artifacts/

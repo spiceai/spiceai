@@ -14,12 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//! The table owner: public sink handles and the single task that applies
+//! writes in order.
+//!
+//! `ChangeSink` admits commands into a bounded queue. The private `Owner`
+//! task dequeues them, coalesces compatible inputs, calls the backend, and
+//! runs finalizers. Producers observe results through `Submission`,
+//! `WriteReceipt` and `Publication`.
+
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_tools::schema_evolution::WideningPlan;
+use datafusion::common::TableReference;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionContext;
 use tokio::runtime::Handle;
@@ -28,17 +37,24 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::batching::{AppendBurst, ApplyingGuard, CdcBurst, CdcIngress, CoalescingBurst};
 use super::source_policy::SchemaDecision;
 use super::{
-    BackendWrite, ChangeBatch, ChangeCapabilities, ChangePayload, ChangeSinkBackend,
-    DurabilityObserver, Recovery, SchemaEvolutionSupport, StorageDurability, WriteOptions,
+    BackendWrite, CdcRows, ChangeBatch, ChangeCapabilities, ChangeSinkBackend, ChangeWrite,
+    DurabilityObserver, PositionWrite, Recovery, RowsWrite, SchemaEvolutionSupport, ScopedWrite,
+    StorageDurability, WriteOptions,
 };
 
 type SharedResult = std::result::Result<(), Arc<DataFusionError>>;
 type Completion = Box<dyn FnOnce(Result<()>) + Send + 'static>;
 
 /// Query-visible completion. Waiting observes work already owned by the sink.
+///
+/// Found in `WriteReceipt::publication` and returned by
+/// `ChangeSink::begin_close`, where it reports the end of the drain.
 #[derive(Clone)]
 pub enum Publication {
+    /// Complete when the receipt was made. The backend had no finalizer.
     Ready,
+    /// A finalizer or drain that had not ended when this value was made. The
+    /// value becomes `Some` with its result when it ends.
     Pending(watch::Receiver<Option<SharedResult>>),
 }
 
@@ -70,9 +86,15 @@ impl Publication {
 }
 
 /// Completion milestones for one accepted logical operation.
+///
+/// The owner sends one to each `Submission` after the backend accepts the
+/// write. Inputs coalesced into one write get the same milestones. The
+/// producer uses it to decide when to acknowledge its source.
 #[derive(Clone)]
 pub struct WriteReceipt {
+    /// The write changed table contents.
     pub changed: bool,
+    /// When the write becomes visible to queries.
     pub publication: Publication,
     /// The storage guarantee after successful publication, not at admission.
     pub durability: StorageDurability,
@@ -91,6 +113,9 @@ impl WriteReceipt {
 }
 
 /// A result observer, not the owner of accepted data or execution.
+///
+/// Returned by `ChangePermit::submit` and `submit_with_position`. Call `wait`
+/// to get the `WriteReceipt` or the error that refused the write.
 pub struct Submission {
     result: oneshot::Receiver<Result<WriteReceipt>>,
     outcome: Option<std::result::Result<WriteReceipt, Arc<DataFusionError>>>,
@@ -117,6 +142,8 @@ impl Submission {
 struct Reply {
     result: Option<oneshot::Sender<Result<WriteReceipt>>>,
     completion: Option<Completion>,
+    /// The input's source position, for a backend that commits it with the write.
+    position: Option<PositionWrite>,
 }
 
 impl Reply {
@@ -184,6 +211,9 @@ struct Inner {
 
 /// Reserved queue capacity. No input has been transferred yet. Dropping a
 /// reservation releases capacity; submitting is synchronous and ordered with close.
+///
+/// Returned by `ChangeSink::reserve`. A producer can wait for capacity with
+/// no input at risk, then call `submit` without an await.
 pub struct ChangePermit {
     permit: mpsc::OwnedPermit<Command>,
     inner: Arc<Inner>,
@@ -196,6 +226,20 @@ impl ChangePermit {
     /// # Errors
     /// Returns an error if admission closed after the capacity was reserved.
     pub fn submit(self, batch: ChangeBatch, options: WriteOptions) -> Result<Submission> {
+        self.submit_with_position(batch, options, None)
+    }
+
+    /// [`Self::submit`], with the input's source position: a backend that
+    /// commits it in the same record as the write runs it there.
+    ///
+    /// # Errors
+    /// Returns an error if admission closed after the capacity was reserved.
+    pub fn submit_with_position(
+        self,
+        batch: ChangeBatch,
+        options: WriteOptions,
+        position: Option<PositionWrite>,
+    ) -> Result<Submission> {
         let (result, receiver) = oneshot::channel();
         self.send(
             batch,
@@ -203,6 +247,7 @@ impl ChangePermit {
             Reply {
                 result: Some(result),
                 completion: None,
+                position,
             },
         )?;
         Ok(Submission {
@@ -216,8 +261,8 @@ impl ChangePermit {
         if closing.is_some() {
             return Err(stopped());
         }
-        let charge = match batch.payload() {
-            ChangePayload::Cdc(rows) => rows.ingress().map(|ingress| {
+        let charge = match &batch {
+            ChangeBatch::Cdc(rows) => rows.ingress().map(|ingress| {
                 let bytes = batch.estimated_bytes();
                 let capacity = self.inner.sender.max_capacity();
                 ingress.record_send_wait(self.admission_wait);
@@ -228,7 +273,9 @@ impl ChangePermit {
                     capacity,
                 }
             }),
-            ChangePayload::Rows { .. } => None,
+            ChangeBatch::Append { .. }
+            | ChangeBatch::AppendScoped { .. }
+            | ChangeBatch::Replace { .. } => None,
         };
         self.permit.send(Command::Apply(Box::new(ApplyCommand {
             batch,
@@ -242,6 +289,11 @@ impl ChangePermit {
 }
 
 /// Cloneable handle to one table-generation owner. Cloning never starts a worker.
+///
+/// There is one sink for each generation of an accelerated table. The refresh
+/// task and the caching-mode writer share clones of it. The runtime's
+/// generation lifecycle drains a sink with `begin_close` before a new
+/// generation can own the same table.
 #[derive(Clone)]
 pub struct ChangeSink {
     inner: Arc<Inner>,
@@ -284,11 +336,13 @@ impl ChangeSink {
         }
     }
 
+    /// What the bound backend can do.
     #[must_use]
     pub fn capabilities(&self) -> ChangeCapabilities {
         self.inner.backend.capabilities()
     }
 
+    /// Register the source that receives `Deferred` durability fences.
     pub fn set_durability_observer(&self, observer: Arc<dyn DurabilityObserver>) {
         self.inner.backend.set_durability_observer(observer);
     }
@@ -353,6 +407,7 @@ impl ChangeSink {
             Reply {
                 result: None,
                 completion: Some(completion),
+                position: None,
             },
         )
     }
@@ -419,6 +474,10 @@ impl ChangeSink {
                 )
             })?
     }
+}
+
+fn scoped(write: ScopedWrite) -> ChangeWrite {
+    ChangeWrite::Rows(write.into())
 }
 
 fn stopped() -> DataFusionError {
@@ -513,17 +572,28 @@ impl Owner {
             command.received();
             match command {
                 Command::Apply(input) => {
+                    let ApplyCommand {
+                        batch,
+                        options,
+                        reply,
+                        admitted_at,
+                        ..
+                    } = *input;
                     if let Some(error) = &self.failure {
-                        input.reply.refuse(error);
-                    } else if matches!(input.batch.payload(), ChangePayload::Cdc(_)) {
-                        self.apply_cdc(*input).await;
-                    } else if input.batch.append_ingress().is_some() {
-                        self.apply_append(*input).await;
+                        reply.refuse(error);
+                    } else if let ChangeBatch::Cdc(rows) = batch {
+                        self.apply_cdc(rows, options, reply, admitted_at).await;
                     } else {
-                        // A row vector is one operation. Its scope and chunk
-                        // boundaries are not CDC coalescing boundaries.
-                        self.apply(input.batch, input.options, vec![input.reply])
-                            .await;
+                        match AppendBurst::new(batch, options) {
+                            ControlFlow::Continue(burst) => {
+                                self.apply_append(burst, reply, admitted_at).await;
+                            }
+                            // A row vector without a lane is one operation. Its
+                            // scope and chunk boundaries are not coalescing boundaries.
+                            ControlFlow::Break(batch) => {
+                                self.apply(batch.into(), options, vec![reply]).await;
+                            }
+                        }
                     }
                 }
                 Command::Flush(reply) => {
@@ -565,6 +635,15 @@ impl Owner {
                 .checked_add(limits.max_age)
         });
         let mut linger = None;
+        // A backend that commits one write at a time asks for this
+        // (`ChangeCapabilities::coalesces_while_publishing`): while the previous
+        // write's publication is in flight, a burst applied now would only wait
+        // to commit on its own, so inputs that arrive meanwhile join this burst
+        // and commit together once the previous one lands. That wait is not
+        // linger: no coalescing window is running.
+        let mut in_flight = self.pending.clone().filter(|publication| {
+            !publication.is_ready() && self.backend.capabilities().coalesces_while_publishing
+        });
         let reason = loop {
             if burst.is_full() {
                 break if limits.is_some_and(|limits| burst.len() >= limits.max_inputs.max(1)) {
@@ -582,24 +661,40 @@ impl Owner {
                     if *self.closing.borrow() {
                         break "shutdown";
                     }
-                    if limits.is_none_or(|limits| limits.max_age.is_zero()) {
-                        break "buffer_drained";
-                    }
-                    let Some(deadline) = deadline else {
-                        break "deadline";
-                    };
-                    if Instant::now() >= deadline {
-                        break "deadline";
-                    }
-                    linger.get_or_insert_with(Instant::now);
-                    tokio::select! {
-                        biased;
-                        _ = self.closing.changed() => break "shutdown",
-                        () = tokio::time::sleep_until(deadline.into()) => break "deadline",
-                        command = self.receiver.recv() => match command {
-                            Some(command) => command,
-                            None => break "channel_closed",
-                        },
+                    if let Some(publication) = in_flight.clone() {
+                        tokio::select! {
+                            biased;
+                            _ = self.closing.changed() => break "shutdown",
+                            // Its result is the settle's to report.
+                            _ = publication.wait() => {
+                                in_flight = None;
+                                continue;
+                            }
+                            command = self.receiver.recv() => match command {
+                                Some(command) => command,
+                                None => break "channel_closed",
+                            },
+                        }
+                    } else {
+                        if limits.is_none_or(|limits| limits.max_age.is_zero()) {
+                            break "buffer_drained";
+                        }
+                        let Some(deadline) = deadline else {
+                            break "deadline";
+                        };
+                        if Instant::now() >= deadline {
+                            break "deadline";
+                        }
+                        linger.get_or_insert_with(Instant::now);
+                        tokio::select! {
+                            biased;
+                            _ = self.closing.changed() => break "shutdown",
+                            () = tokio::time::sleep_until(deadline.into()) => break "deadline",
+                            command = self.receiver.recv() => match command {
+                                Some(command) => command,
+                                None => break "channel_closed",
+                            },
+                        }
                     }
                 }
             };
@@ -647,25 +742,8 @@ impl Owner {
         reason
     }
 
-    async fn apply_append(&mut self, input: ApplyCommand) {
-        let ApplyCommand {
-            batch,
-            options,
-            reply,
-            admitted_at,
-            ..
-        } = input;
+    async fn apply_append(&mut self, mut burst: AppendBurst, reply: Reply, admitted_at: Instant) {
         let mut replies = VecDeque::from([reply]);
-        let mut burst = match AppendBurst::new(batch, options) {
-            Ok(burst) => burst,
-            Err(error) => {
-                let error = self.fail(error);
-                for reply in replies {
-                    reply.refuse(&error);
-                }
-                return;
-            }
-        };
         let reason = self
             .drain(
                 &mut burst,
@@ -679,30 +757,128 @@ impl Owner {
             dataset = %burst.dataset(), inputs = burst.len(), bytes = burst.bytes(),
             close_reason = reason, "Applying coalesced Rows append"
         );
-        let (batch, options) = burst.finish();
-        self.apply(batch, options, replies.into_iter().collect())
-            .await;
+        let burst_dataset = burst.dataset().clone();
+        let (write, options) = burst.finish();
+        let replies = replies.into_iter().collect::<Vec<_>>();
+        match write {
+            // Each member's own write, kept to retry one at a time if the
+            // backend refuses the coalesced write before changing anything.
+            RowsWrite::Scoped(write)
+                if replies.len() > 1 && write.inputs().len() == replies.len() =>
+            {
+                let members = write.members();
+                self.apply_members(&burst_dataset, write, members, options, replies)
+                    .await;
+            }
+            write => {
+                self.apply(write.into(), options, replies).await;
+            }
+        }
     }
 
-    async fn apply_cdc(&mut self, input: ApplyCommand) {
-        let ApplyCommand {
-            batch,
-            options,
-            reply,
-            admitted_at,
-            ..
-        } = input;
-        let mut replies = VecDeque::from([reply]);
-        let mut burst = match CdcBurst::new(batch, options) {
-            Ok(burst) => burst,
-            Err(error) => {
-                let error = self.fail(error);
-                for reply in replies {
-                    reply.refuse(&error);
+    /// Apply a coalesced Rows burst so that one member's refusal refuses only
+    /// that member. When the backend refuses the burst before mutation and names
+    /// the first member that would be refused on its own, the members before it
+    /// are applied together, that member is refused, and the rest coalesce
+    /// again. In arrival order, every member meets exactly the state it would
+    /// have met had the burst never coalesced.
+    async fn apply_members(
+        &mut self,
+        dataset: &TableReference,
+        mut write: ScopedWrite,
+        mut members: Vec<ScopedWrite>,
+        options: WriteOptions,
+        mut replies: Vec<Reply>,
+    ) {
+        loop {
+            let Err((error, returned)) = self
+                .apply_unless_refused(scoped(write), options, replies)
+                .await
+            else {
+                return;
+            };
+            replies = returned;
+            if !super::provider::refusal::is_before_mutation(&error) {
+                self.refuse(error, options, replies);
+                return;
+            }
+            let Some(position) = super::provider::refusal::refused_member(&error)
+                .filter(|&position| position < members.len())
+            else {
+                tracing::debug!(
+                    dataset = %dataset, members = replies.len(), %error,
+                    "Retrying a refused coalesced Rows burst one member at a time"
+                );
+                self.apply_one_by_one(members, options, replies).await;
+                return;
+            };
+            let mut rest_members = members.split_off(position);
+            let mut rest_replies = replies.split_off(position);
+            rest_members.remove(0);
+            let refused = rest_replies.remove(0);
+            if !members.is_empty() {
+                self.apply_together(members, options, replies).await;
+            }
+            self.refuse(error, options, vec![refused]);
+            if let Some(failure) = &self.failure {
+                for reply in rest_replies {
+                    reply.refuse(failure);
                 }
                 return;
             }
-        };
+            if rest_members.is_empty() {
+                return;
+            }
+            let Some(rest) = ScopedWrite::coalesce(&rest_members) else {
+                self.apply_one_by_one(rest_members, options, rest_replies)
+                    .await;
+                return;
+            };
+            write = rest;
+            members = rest_members;
+            replies = rest_replies;
+        }
+    }
+
+    /// Apply members already known to pass in order as one write.
+    async fn apply_together(
+        &mut self,
+        members: Vec<ScopedWrite>,
+        options: WriteOptions,
+        replies: Vec<Reply>,
+    ) {
+        match ScopedWrite::coalesce(&members) {
+            Some(write) => {
+                self.apply(scoped(write), options, replies).await;
+            }
+            None => self.apply_one_by_one(members, options, replies).await,
+        }
+    }
+
+    async fn apply_one_by_one(
+        &mut self,
+        members: Vec<ScopedWrite>,
+        options: WriteOptions,
+        replies: Vec<Reply>,
+    ) {
+        for (member, reply) in members.into_iter().zip(replies) {
+            if let Some(failure) = &self.failure {
+                reply.refuse(failure);
+            } else {
+                self.apply(scoped(member), options, vec![reply]).await;
+            }
+        }
+    }
+
+    async fn apply_cdc(
+        &mut self,
+        rows: CdcRows,
+        options: WriteOptions,
+        reply: Reply,
+        admitted_at: Instant,
+    ) {
+        let mut replies = VecDeque::from([reply]);
+        let mut burst = CdcBurst::new(rows, options);
         let reason = self
             .drain(&mut burst, &mut replies, admitted_at, self.previous_cycle)
             .await;
@@ -797,7 +973,9 @@ impl Owner {
                 }
             }
             let observers = replies.drain(..group.input_count).collect();
-            if self.apply(group.batch, group.options, observers).await
+            if self
+                .apply(group.batch.into(), group.options, observers)
+                .await
                 && let Some(ingress) = &group.ingress
             {
                 ingress.record_applied(group.rows);
@@ -807,10 +985,24 @@ impl Owner {
 
     async fn apply(
         &mut self,
-        batch: ChangeBatch,
+        write: ChangeWrite,
+        options: WriteOptions,
+        replies: Vec<Reply>,
+    ) -> bool {
+        match self.apply_unless_refused(write, options, replies).await {
+            Ok(applied) => applied,
+            Err((error, replies)) => self.refuse(error, options, replies),
+        }
+    }
+
+    /// Apply one write. A backend error returns the observers unrefused so the
+    /// caller can decide whether the write is retried in parts.
+    async fn apply_unless_refused(
+        &mut self,
+        batch: ChangeWrite,
         options: WriteOptions,
         mut replies: Vec<Reply>,
-    ) -> bool {
+    ) -> std::result::Result<bool, (DataFusionError, Vec<Reply>)> {
         // Only decoded, preflighted CDC upserts may overlap a previous finalizer.
         let must_settle = self
             .pending
@@ -820,9 +1012,17 @@ impl Owner {
             for reply in replies {
                 reply.refuse(&error);
             }
-            return false;
+            return Ok(false);
         }
-        match self.backend.apply(batch, options, &self.context).await {
+        let positions = replies
+            .iter_mut()
+            .filter_map(|reply| reply.position.take())
+            .collect();
+        match self
+            .backend
+            .apply(batch, options, &self.context, positions)
+            .await
+        {
             Ok(write) => {
                 // Staging may overlap, but finalization cannot cross a failed
                 // predecessor. Dropping observers never drops this ownership.
@@ -831,7 +1031,7 @@ impl Owner {
                     for reply in replies {
                         reply.refuse(&error);
                     }
-                    return false;
+                    return Ok(false);
                 }
                 let completions = replies
                     .iter_mut()
@@ -849,22 +1049,31 @@ impl Owner {
                         let _ = result.send(Ok(member));
                     }
                 }
-                true
+                Ok(true)
             }
-            Err(error) => {
-                let can_continue = options.recovery == Recovery::Rebuildable
-                    && super::provider::refusal::is_before_mutation(&error);
-                let error = if can_continue {
-                    Arc::new(error)
-                } else {
-                    self.fail(error)
-                };
-                for reply in replies {
-                    reply.refuse(&error);
-                }
-                false
-            }
+            Err(error) => Err((error, replies)),
         }
+    }
+
+    /// Refuse every observer of a failed write. Only a rebuildable write
+    /// refused before mutation leaves the owner accepting work.
+    fn refuse(
+        &mut self,
+        error: DataFusionError,
+        options: WriteOptions,
+        replies: Vec<Reply>,
+    ) -> bool {
+        let can_continue = options.recovery == Recovery::Rebuildable
+            && super::provider::refusal::is_before_mutation(&error);
+        let error = if can_continue {
+            Arc::new(error)
+        } else {
+            self.fail(error)
+        };
+        for reply in replies {
+            reply.refuse(&error);
+        }
+        false
     }
 }
 

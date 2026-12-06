@@ -36,6 +36,7 @@ use secrecy::ExposeSecret;
 use snafu::ResultExt;
 use std::{
     collections::HashMap,
+    process::Stdio,
     sync::{
         Arc, LazyLock, Mutex as StdMutex, RwLock as StdRwLock,
         atomic::{AtomicU64, Ordering},
@@ -43,31 +44,38 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    process::Command,
+    io::{AsyncBufReadExt, BufReader},
+    process::{ChildStderr, Command},
     sync::RwLock,
     time::{MissedTickBehavior, interval},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::SpiceToolCatalog;
 use tools::SpiceModelTool;
 
 use super::{
-    Error, MCPConfig, Result, UnderlyingTransportSnafu,
+    Error, MAX_TOOL_RESULT_SIZE, MCP_CALL_TOOL_TIMEOUT, MCP_HANDSHAKE_TIMEOUT, MCP_REQUEST_TIMEOUT,
+    MCPConfig, Result, UnderlyingTransportSnafu,
+    http_client::BoundedHttpClient,
     server::{McpSchemaSnapshot, apply_listed_catalog_cache},
     tool::McpToolWrapper,
 };
 
 const HEARTBEAT_INTERVAL_SECONDS: u64 = 30; // 30 seconds
 
-/// Glob patterns for detecting dangerous path components
+/// Glob patterns for detecting dangerous path components.
+/// Absolute paths (e.g. `/opt/homebrew/bin/uvx`, `C:\tools\uvx.exe`) are allowed.
 const DANGEROUS_PATH_PATTERNS: &[&str] = &[
-    "*/..*",  // Unix parent directory traversal (anywhere in path)
-    "..*",    // Parent at start (Unix) - matches paths starting with ..
-    "*\\..*", // Windows parent directory traversal (backslash-dot-dot)
-    "*\\\\*", // Windows UNC path or backslash (absolute paths)
-    "/*",     // Unix absolute path (starts with /)
-    "?:*",    // Windows drive letter (C:, D:, etc.)
+    "*/..*",     // Unix parent directory traversal (anywhere in path)
+    "..*",       // Parent at start (Unix) - matches paths starting with ..
+    "*\\..*",    // Windows parent directory traversal (backslash-dot-dot)
+    "\\\\\\\\*", // Windows UNC path (remote executable)
 ];
+
+/// Parent variables a stdio MCP server inherits; Spicepod `env` adds to these.
+/// Matches the MCP Python SDK so secrets in the `spiced` environment do not leak.
+const INHERITED_STDIO_ENV_VARS: &[&str] = &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
 
 /// Pre-compiled glob set for path validation
 static DANGEROUS_PATH_GLOB_SET: LazyLock<GlobSet> = LazyLock::new(|| {
@@ -83,12 +91,14 @@ static DANGEROUS_PATH_GLOB_SET: LazyLock<GlobSet> = LazyLock::new(|| {
     })
 });
 
-/// Check if a hostname is localhost
-fn is_localhost(host: &str) -> bool {
-    matches!(
-        host,
-        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0"
-    )
+/// Log each line the MCP server writes to stderr at debug level, tagged with the tool name.
+fn forward_stderr(tool_name: String, stderr: ChildStderr) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::debug!(tool = %tool_name, "MCP server stderr: {line}");
+        }
+    });
 }
 
 pub(crate) struct McpToolCatalog {
@@ -96,6 +106,7 @@ pub(crate) struct McpToolCatalog {
 
     /// Spicepod defined name & description, not from underlying MCP.
     name: String,
+    description: Option<String>,
     heartbeat_task: tokio::task::JoinHandle<()>,
     /// Schemas from the last successful `tools/list` / `tools/get`, used by
     /// [`SpiceToolCatalog::try_get`] so Streamable HTTP can validate `Mcp-Param-*`
@@ -110,6 +121,59 @@ pub(crate) struct McpToolCatalog {
     /// fetch must not overwrite a later successful publish when
     /// `ttlMs` is 0 and every `all`/`get` refetches.
     refresh: Arc<ListRefresh>,
+    reconnector: Arc<Reconnector>,
+}
+
+/// Replaces a dead client and republishes its tool list. Shared by the
+/// heartbeat and by tool calls that fail on a closed transport.
+pub(crate) struct Reconnector {
+    cfg: MCPConfig,
+    name: String,
+    client: Arc<RwLock<McpClient>>,
+    tool_cache: Arc<StdRwLock<ToolListCache>>,
+    schemas: Arc<StdRwLock<Option<Arc<McpSchemaSnapshot>>>>,
+    refresh: Arc<ListRefresh>,
+}
+
+impl Reconnector {
+    /// Returns whether a new client is now installed.
+    pub(crate) async fn reconnect(&self) -> bool {
+        let new_client = match McpToolCatalog::create_client(&self.cfg, &self.name).await {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::warn!("Failed to reconnect MCP client for {}: {e}", self.name);
+                return false;
+            }
+        };
+        // List from the new client *before* taking the write
+        // lock. Holding `client.write()` across that await
+        // stalls every concurrent `client.read()` (tool call)
+        // for the full upstream RTT. Reserve the generation
+        // only while swapping, after those readers drain.
+        let listed = list_tools_from_client(&new_client).await;
+        let my_gen = self
+            .refresh
+            .swap_and_reserve(&self.client, new_client)
+            .await;
+        // Keep the last successful cache on list failure.
+        // Clearing it would make `try_get` miss and let rmcp
+        // cache `get_tool == None` for that name forever.
+        if let Ok((listed, complete, ttl_ms)) = listed {
+            self.refresh.publish_listed(
+                my_gen,
+                &ListedPublish {
+                    tool_cache: &self.tool_cache,
+                    schemas: &self.schemas,
+                    catalog_name: &self.name,
+                    tools: &listed,
+                    replace: complete,
+                    ttl_ms,
+                },
+            );
+        }
+        tracing::info!("Successfully reconnected MCP client for {}", self.name);
+        true
+    }
 }
 
 /// Serializes listed-cache publishes and discards superseded fetches.
@@ -312,12 +376,11 @@ impl Drop for McpToolCatalog {
 }
 
 impl McpToolCatalog {
-    pub async fn try_new(cfg: MCPConfig, name: &str) -> Result<Self> {
-        let client = Self::create_client(&cfg).await?;
+    pub async fn try_new(cfg: MCPConfig, name: &str, description: Option<String>) -> Result<Self> {
+        let client = Self::create_client(&cfg, name).await?;
         let client = Arc::new(RwLock::new(client));
 
         let client_clone = Arc::clone(&client);
-        let cfg_clone = cfg.clone();
         let name_clone = name.to_string();
         let tool_cache = Arc::new(StdRwLock::new(ToolListCache::default()));
         let tool_cache_clone = Arc::clone(&tool_cache);
@@ -329,6 +392,15 @@ impl McpToolCatalog {
             publish: StdMutex::new(()),
         });
         let refresh_clone = Arc::clone(&refresh);
+        let reconnector = Arc::new(Reconnector {
+            cfg,
+            name: name.to_string(),
+            client: Arc::clone(&client),
+            tool_cache: Arc::clone(&tool_cache),
+            schemas: Arc::clone(&schemas),
+            refresh: Arc::clone(&refresh),
+        });
+        let reconnector_clone = Arc::clone(&reconnector);
 
         let heartbeat_task = tokio::spawn(async move {
             let mut interval = interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECONDS));
@@ -349,42 +421,17 @@ impl McpToolCatalog {
                 // The read lock is held during the heartbeat call. The underlying
                 // McpClient wraps a RunningService which is not Clone, so we cannot
                 // clone the client to release the lock before the network call.
-                // This is acceptable because the call timeout is bounded.
+                // This is acceptable because `MCP_REQUEST_TIMEOUT` bounds each probe.
                 let heartbeat_result = {
                     let client_guard = client_clone.read().await;
                     client_guard.heartbeat().await
                 };
                 if let Err(ref e) = heartbeat_result {
-                    tracing::warn!("MCP client heartbeat failed, attempting reconnection");
-                    tracing::debug!("MCP client heartbeat failed with error: {e}");
-                    if let Ok(new_client) = Self::create_client(&cfg_clone).await {
-                        // List from the new client *before* taking the write
-                        // lock. Holding `client.write()` across that await
-                        // stalls every concurrent `client.read()` (tool call)
-                        // for the full upstream RTT. Reserve the generation
-                        // only while swapping, after those readers drain.
-                        let listed = list_tools_from_client(&new_client).await;
-                        let my_gen = refresh_clone
-                            .swap_and_reserve(&client_clone, new_client)
-                            .await;
-                        // Keep the last successful cache on list failure.
-                        // Clearing it would make `try_get` miss and let rmcp
-                        // cache `get_tool == None` for that name forever.
-                        if let Ok((listed, complete, ttl_ms)) = listed {
-                            refresh_clone.publish_listed(
-                                my_gen,
-                                &ListedPublish {
-                                    tool_cache: &tool_cache_clone,
-                                    schemas: &schemas_clone,
-                                    catalog_name: &name_clone,
-                                    tools: &listed,
-                                    replace: complete,
-                                    ttl_ms,
-                                },
-                            );
-                        }
-                        tracing::info!("Successfully reconnected MCP client for {}", name_clone);
-                    }
+                    tracing::warn!(
+                        "MCP client heartbeat failed for tool '{name_clone}', attempting reconnection"
+                    );
+                    tracing::debug!("MCP client heartbeat failed for '{name_clone}': {e}");
+                    reconnector_clone.reconnect().await;
                 } else if listed_cache_is_stale(&tool_cache_clone) {
                     // `try_get` will not serve an expired page. Republish
                     // before the next Streamable HTTP `Mcp-Param-*` check
@@ -408,10 +455,12 @@ impl McpToolCatalog {
         let catalog = Self {
             client,
             name: name.to_string(),
+            description,
             heartbeat_task,
             tool_cache,
             schemas,
             refresh,
+            reconnector,
         };
         // Fill the sync schema cache before the catalog is registered so
         // Streamable HTTP `get_tool` can validate `Mcp-Param-*` on the first
@@ -469,7 +518,33 @@ impl McpToolCatalog {
             .unwrap_or_default()
     }
 
-    async fn create_client(cfg: &MCPConfig) -> Result<McpClient> {
+    /// Prefixes the Spicepod description to the upstream tool description.
+    fn with_spicepod_description(&self, mut tool: rmcp::model::Tool) -> rmcp::model::Tool {
+        let Some(prefix) = self.description.as_deref().filter(|d| !d.is_empty()) else {
+            return tool;
+        };
+        tool.description = Some(match tool.description.take() {
+            Some(upstream) => format!("{prefix}\n\n{upstream}").into(),
+            None => prefix.to_string().into(),
+        });
+        tool
+    }
+
+    async fn create_client(cfg: &MCPConfig, tool_name: &str) -> Result<McpClient> {
+        // An attempt that ends without a client (its handshake timed out or failed, or the load
+        // was stopped) cancels `abandoned`, which ends the requests its handshake left open.
+        let abandoned = CancellationToken::new();
+        let release_on_drop = abandoned.clone().drop_guard();
+        let client = Self::connect_client(cfg, tool_name, &abandoned).await?;
+        release_on_drop.disarm();
+        Ok(client)
+    }
+
+    async fn connect_client(
+        cfg: &MCPConfig,
+        tool_name: &str,
+        abandoned: &CancellationToken,
+    ) -> Result<McpClient> {
         match cfg {
             MCPConfig::Stdio { command, args, env } => {
                 // Security constants
@@ -510,18 +585,35 @@ impl McpToolCatalog {
                     }
                 }
 
-                let transport =
-                    TokioChildProcess::new(Command::new(command.as_str()).configure(|c| {
-                        c.envs(env).args(args);
+                let (transport, stderr) =
+                    TokioChildProcess::builder(Command::new(command.as_str()).configure(|c| {
+                        c.env_clear()
+                            .envs(
+                                INHERITED_STDIO_ENV_VARS.iter().filter_map(|key| {
+                                    std::env::var_os(key).map(|value| (*key, value))
+                                }),
+                            )
+                            .envs(env)
+                            .args(args);
                     }))
-                    .boxed()
-                    .context(UnderlyingTransportSnafu)?;
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| Error::CouldNotConstructTool {
+                        name: "mcp_stdio".to_string(),
+                        e: format!("Failed to start MCP command '{command}': {e}"),
+                    })?;
+                if let Some(stderr) = stderr {
+                    forward_stderr(tool_name.to_string(), stderr);
+                }
 
                 Ok(McpClient::Stdio(
-                    ().serve_with_lifecycle(transport, client_lifecycle())
-                        .await
-                        .boxed()
-                        .context(UnderlyingTransportSnafu)?,
+                    handshake(
+                        tool_name,
+                        ().serve_with_lifecycle(transport, client_lifecycle()),
+                    )
+                    .await?
+                    .boxed()
+                    .context(UnderlyingTransportSnafu)?,
                 ))
             }
             MCPConfig::StreamableHttp {
@@ -529,7 +621,8 @@ impl McpToolCatalog {
                 auth_token,
                 headers,
             } => {
-                // Security: Validate URL scheme (only https allowed, http for localhost testing)
+                // `MCPConfig::from_type` has already refused plaintext to a host that is not
+                // loopback unless the tool allows it; only the scheme is left to check.
                 if url.scheme() != "https" && url.scheme() != "http" {
                     return Err(Error::CouldNotConstructTool {
                         name: "mcp_streamable_http".to_string(),
@@ -540,23 +633,25 @@ impl McpToolCatalog {
                     });
                 }
 
-                // Security: Warn if using http (unencrypted) for non-localhost
-                let host = url.host_str().unwrap_or("<unknown>");
-                if url.scheme() == "http" && !is_localhost(host) {
-                    tracing::warn!(
-                        "MCP HTTPS client using unencrypted HTTP connection to non-localhost host '{}': {}. This is insecure.",
-                        host,
-                        url
-                    );
-                }
-
+                let http_client =
+                    BoundedHttpClient::new(tool_name, abandoned.clone()).map_err(|e| {
+                        Error::CouldNotConstructTool {
+                            name: "mcp_streamable_http".to_string(),
+                            e: format!(
+                                "Failed to create the HTTP client for '{}': {e}",
+                                redact::redact_url_credentials(url.as_str())
+                            ),
+                        }
+                    })?;
                 let mut transport_config =
                     StreamableHttpClientTransportConfig::with_uri(url.to_string())
-                        .custom_headers(headers.clone());
+                        .custom_headers(headers.clone())
+                        .max_sse_event_size(MAX_TOOL_RESULT_SIZE);
                 if let Some(auth_token) = auth_token {
                     transport_config = transport_config.auth_header(auth_token.expose_secret());
                 }
-                let transport = StreamableHttpClientTransport::from_config(transport_config);
+                let transport =
+                    StreamableHttpClientTransport::with_client(http_client, transport_config);
 
                 let client_info = InitializeRequestParams::new(
                     ClientCapabilities::default(),
@@ -565,11 +660,13 @@ impl McpToolCatalog {
                 .with_protocol_version(ProtocolVersion::V_2026_07_28);
 
                 Ok(McpClient::Http(
-                    client_info
-                        .serve_with_lifecycle(transport, client_lifecycle())
-                        .await
-                        .boxed()
-                        .context(UnderlyingTransportSnafu)?,
+                    handshake(
+                        tool_name,
+                        client_info.serve_with_lifecycle(transport, client_lifecycle()),
+                    )
+                    .await?
+                    .boxed()
+                    .context(UnderlyingTransportSnafu)?,
                 ))
             }
         }
@@ -606,16 +703,33 @@ impl McpToolCatalog {
 
     #[cfg(test)]
     fn for_test(name: &str, cache: ToolListCache, client: McpClient) -> Self {
+        let client = Arc::new(RwLock::new(client));
+        let tool_cache = Arc::new(StdRwLock::new(cache));
+        let schemas = Arc::new(StdRwLock::new(None));
+        let refresh = Arc::new(ListRefresh {
+            generation: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            publish: StdMutex::new(()),
+        });
         Self {
-            client: Arc::new(RwLock::new(client)),
+            client: Arc::clone(&client),
             name: name.to_string(),
+            description: None,
             heartbeat_task: tokio::spawn(async {}),
-            tool_cache: Arc::new(StdRwLock::new(cache)),
-            schemas: Arc::new(StdRwLock::new(None)),
-            refresh: Arc::new(ListRefresh {
-                generation: AtomicU64::new(0),
-                published: AtomicU64::new(0),
-                publish: StdMutex::new(()),
+            tool_cache: Arc::clone(&tool_cache),
+            schemas: Arc::clone(&schemas),
+            refresh: Arc::clone(&refresh),
+            reconnector: Arc::new(Reconnector {
+                cfg: MCPConfig::Stdio {
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                },
+                name: name.to_string(),
+                client,
+                tool_cache,
+                schemas,
+                refresh,
             }),
         }
     }
@@ -832,6 +946,30 @@ fn client_lifecycle() -> ClientLifecycleMode {
     }
 }
 
+/// Waits at most `timeout` for an MCP request. On timeout the request future is dropped.
+async fn bounded<T>(
+    timeout: Duration,
+    request: impl Future<Output = std::result::Result<T, ServiceError>>,
+) -> std::result::Result<T, ServiceError> {
+    tokio::time::timeout(timeout, request)
+        .await
+        .unwrap_or(Err(ServiceError::Timeout { timeout }))
+}
+
+/// Waits at most [`MCP_HANDSHAKE_TIMEOUT`] for an MCP client to start. Dropping the start
+/// future on timeout drops its transport, which stops a stdio server's child process.
+async fn handshake<T>(tool_name: &str, start: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(MCP_HANDSHAKE_TIMEOUT, start)
+        .await
+        .map_err(|_| Error::CouldNotConstructTool {
+            name: tool_name.to_string(),
+            e: format!(
+                "The MCP server did not complete its handshake within {} seconds",
+                MCP_HANDSHAKE_TIMEOUT.as_secs()
+            ),
+        })
+}
+
 pub enum McpClient {
     Stdio(RunningService<RoleClient, ()>),
     Http(RunningService<RoleClient, InitializeRequestParams>),
@@ -855,8 +993,8 @@ impl McpClient {
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, ServiceError> {
         match self {
-            McpClient::Stdio(s) => s.list_tools(params).await,
-            McpClient::Http(s) => s.list_tools(params).await,
+            McpClient::Stdio(s) => bounded(MCP_REQUEST_TIMEOUT, s.list_tools(params)).await,
+            McpClient::Http(s) => bounded(MCP_REQUEST_TIMEOUT, s.list_tools(params)).await,
             #[cfg(test)]
             McpClient::Scripted(scripted) => {
                 scripted.list_calls.fetch_add(1, Ordering::SeqCst);
@@ -873,8 +1011,8 @@ impl McpClient {
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, ServiceError> {
         match self {
-            McpClient::Stdio(s) => s.call_tool(params).await,
-            McpClient::Http(s) => s.call_tool(params).await,
+            McpClient::Stdio(s) => bounded(MCP_CALL_TOOL_TIMEOUT, s.call_tool(params)).await,
+            McpClient::Http(s) => bounded(MCP_CALL_TOOL_TIMEOUT, s.call_tool(params)).await,
             #[cfg(test)]
             McpClient::Scripted(_) => Err(ServiceError::UnexpectedResponse),
         }
@@ -890,8 +1028,8 @@ impl McpClient {
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse, ServiceError> {
         match self {
-            McpClient::Stdio(s) => s.call_tool_once(params).await,
-            McpClient::Http(s) => s.call_tool_once(params).await,
+            McpClient::Stdio(s) => bounded(MCP_CALL_TOOL_TIMEOUT, s.call_tool_once(params)).await,
+            McpClient::Http(s) => bounded(MCP_CALL_TOOL_TIMEOUT, s.call_tool_once(params)).await,
             #[cfg(test)]
             McpClient::Scripted(_) => Err(ServiceError::UnexpectedResponse),
         }
@@ -900,14 +1038,20 @@ impl McpClient {
     pub async fn ping(&self) -> Result<(), ServiceError> {
         let result = match self {
             McpClient::Stdio(s) => {
-                s.peer()
-                    .send_request(ClientRequest::PingRequest(PingRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::PingRequest(PingRequest::default())),
+                )
+                .await?
             }
             McpClient::Http(s) => {
-                s.peer()
-                    .send_request(ClientRequest::PingRequest(PingRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::PingRequest(PingRequest::default())),
+                )
+                .await?
             }
             #[cfg(test)]
             McpClient::Scripted(_) => return Err(ServiceError::UnexpectedResponse),
@@ -943,14 +1087,20 @@ impl McpClient {
     async fn list_tools_uncached(&self) -> Result<ListToolsResult, ServiceError> {
         let result = match self {
             McpClient::Stdio(s) => {
-                s.peer()
-                    .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default())),
+                )
+                .await?
             }
             McpClient::Http(s) => {
-                s.peer()
-                    .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default())),
+                )
+                .await?
             }
             #[cfg(test)]
             McpClient::Scripted(scripted) => {
@@ -993,8 +1143,9 @@ impl SpiceToolCatalog for McpToolCatalog {
             .map(|t| {
                 Arc::new(McpToolWrapper::new(
                     Arc::clone(&self.client),
-                    t,
+                    self.with_spicepod_description(t),
                     self.name.clone(),
+                    Arc::clone(&self.reconnector),
                 )) as Arc<dyn SpiceModelTool>
             })
             .collect()
@@ -1004,18 +1155,21 @@ impl SpiceToolCatalog for McpToolCatalog {
         let tools = self.list_tools().await.unwrap_or_default();
         tools
             .into_iter()
-            .map(|t| ChatCompletionTool {
-                function: FunctionObject {
-                    strict: None,
-                    name: t.name.to_string(),
-                    description: t.description.as_deref().map(ToString::to_string),
-                    parameters: Some(serde_json::Value::Object(
-                        t.input_schema
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                    )),
-                },
+            .map(|t| {
+                let t = self.with_spicepod_description(t);
+                ChatCompletionTool {
+                    function: FunctionObject {
+                        strict: None,
+                        name: t.name.to_string(),
+                        description: t.description.as_deref().map(ToString::to_string),
+                        parameters: Some(serde_json::Value::Object(
+                            t.input_schema
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        )),
+                    },
+                }
             })
             .collect()
     }
@@ -1028,8 +1182,9 @@ impl SpiceToolCatalog for McpToolCatalog {
 
         Some(Arc::new(McpToolWrapper::new(
             Arc::clone(&self.client),
-            tool,
+            self.with_spicepod_description(tool),
             self.name.clone(),
+            Arc::clone(&self.reconnector),
         )))
     }
 
@@ -1045,8 +1200,9 @@ impl SpiceToolCatalog for McpToolCatalog {
         };
         Some(Arc::new(McpToolWrapper::new(
             Arc::clone(&self.client),
-            spec,
+            self.with_spicepod_description(spec),
             self.name.clone(),
+            Arc::clone(&self.reconnector),
         )))
     }
 
@@ -1060,8 +1216,9 @@ impl SpiceToolCatalog for McpToolCatalog {
             .map(|spec| {
                 Arc::new(McpToolWrapper::new(
                     Arc::clone(&self.client),
-                    spec.clone(),
+                    self.with_spicepod_description(spec.clone()),
                     self.name.clone(),
+                    Arc::clone(&self.reconnector),
                 )) as Arc<dyn SpiceModelTool>
             })
             .collect()
@@ -1072,6 +1229,57 @@ impl SpiceToolCatalog for McpToolCatalog {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// A connection attempt that is given up on closes its connection. `handshake()` gives up at
+    /// `MCP_HANDSHAKE_TIMEOUT` by dropping the attempt; this drops it the same way, once its first
+    /// request has reached the server. rmcp sends that request outside its own cancellation, so
+    /// without that each retry against a server that never answers would leave one more
+    /// connection, and the task waiting on it, open.
+    #[tokio::test]
+    async fn test_abandoned_handshake_closes_its_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept the handshake");
+            // Read the request and never answer. A read of 0 bytes is the client closing.
+            let mut buf = [0_u8; 4096];
+            if socket.read(&mut buf).await.is_ok_and(|read| read > 0) {
+                let _ = requested_tx.send(());
+                while socket.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+            }
+            let _ = closed_tx.send(());
+        });
+        let cfg = MCPConfig::StreamableHttp {
+            url: url::Url::parse(&format!("http://{addr}/mcp")).expect("valid url"),
+            auth_token: None,
+            headers: HashMap::new(),
+        };
+
+        // Give up only once the request is in flight, however long a loaded host takes to send
+        // it: an attempt given up before it connects has no connection to close.
+        let mut attempt = Box::pin(McpToolCatalog::create_client(&cfg, "silent"));
+        tokio::select! {
+            _ = &mut attempt => panic!("an unresponsive server must not connect"),
+            requested = tokio::time::timeout(Duration::from_secs(60), requested_rx) => assert!(
+                matches!(requested, Ok(Ok(()))),
+                "the handshake request never reached the server"
+            ),
+        }
+        drop(attempt);
+
+        let closed = tokio::time::timeout(Duration::from_secs(30), closed_rx).await;
+        server.abort();
+        assert!(
+            matches!(closed, Ok(Ok(()))),
+            "the abandoned handshake left its connection open"
+        );
+    }
 
     #[test]
     fn test_dangerous_patterns_reject_parent_traversal() {
@@ -1090,17 +1298,19 @@ mod tests {
     }
 
     #[test]
-    fn test_dangerous_patterns_reject_absolute_paths() {
+    fn test_dangerous_patterns_allow_absolute_paths() {
         // Unix absolute paths
-        assert!(DANGEROUS_PATH_GLOB_SET.is_match("/etc/passwd"));
-        assert!(DANGEROUS_PATH_GLOB_SET.is_match("/var/log/secrets"));
+        assert!(!DANGEROUS_PATH_GLOB_SET.is_match("/opt/homebrew/bin/uvx"));
+        assert!(!DANGEROUS_PATH_GLOB_SET.is_match("/usr/local/bin/node"));
+        // Traversal is still rejected inside an absolute path
+        assert!(DANGEROUS_PATH_GLOB_SET.is_match("/opt/../etc/passwd"));
     }
 
     #[test]
-    fn test_dangerous_patterns_reject_windows_absolute_paths() {
+    fn test_dangerous_patterns_allow_windows_drive_paths_but_reject_unc() {
         // Windows drive letters
-        assert!(DANGEROUS_PATH_GLOB_SET.is_match("C:\\Windows\\System32"));
-        assert!(DANGEROUS_PATH_GLOB_SET.is_match("D:\\secrets"));
+        assert!(!DANGEROUS_PATH_GLOB_SET.is_match("C:\\Windows\\System32"));
+        assert!(!DANGEROUS_PATH_GLOB_SET.is_match("D:\\tools\\uvx.exe"));
 
         // Windows UNC paths
         assert!(DANGEROUS_PATH_GLOB_SET.is_match("\\\\server\\share"));
@@ -1148,23 +1358,6 @@ mod tests {
             !DANGEROUS_PATH_GLOB_SET.is_match("./script.sh"),
             "./script.sh should be allowed"
         );
-    }
-
-    #[test]
-    fn test_is_localhost_ipv4() {
-        assert!(is_localhost("127.0.0.1"));
-        assert!(is_localhost("localhost"));
-        assert!(is_localhost("0.0.0.0"));
-        assert!(!is_localhost("192.168.1.1"));
-        assert!(!is_localhost("example.com"));
-    }
-
-    #[test]
-    fn test_is_localhost_ipv6() {
-        assert!(is_localhost("::1"));
-        assert!(is_localhost("[::1]"));
-        assert!(!is_localhost("::2"));
-        assert!(!is_localhost("2001:db8::1"));
     }
 
     fn sample_listed_tool(name: &'static str) -> rmcp::model::Tool {

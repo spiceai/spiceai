@@ -1,0 +1,8 @@
+# s3[parquet]-cayenne[file].yaml on `cayenne_vnext` (bench only).
+tests:
+  bench:
+    spicepod_path: accelerated/s3[parquet]-cayenne[file]-vnext.yaml
+    query_set: clickbench
+    runner_type: spiceai-dev-large-runners
+    ready_wait: 1800
+    validate_results: true

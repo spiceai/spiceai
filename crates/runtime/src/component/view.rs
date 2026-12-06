@@ -16,25 +16,43 @@ limitations under the License.
 
 use app::App;
 use datafusion::common::TableReference;
-use snafu::prelude::*;
-use spicepod::{component::view as spicepod_view, vector::VectorStore};
 use std::ops::{Deref, DerefMut};
-use std::{collections::HashMap, fs, sync::Arc};
+use std::sync::Arc;
 
 use crate::{Runtime, dataaccelerator::AccelerationSource};
 
-use super::{
-    dataset::{
-        Dataset, ReadyState,
-        acceleration::{self, Acceleration},
-    },
-    validate_identifier,
-};
-use spicepod::semantic::Column;
+use super::dataset::acceleration::{self, Acceleration};
 
-// Config-only spec lives in `runtime-component`; re-export for path
-// compatibility (`crate::component::view::ViewSpec`).
-pub use runtime_component::view::ViewSpec;
+// Config-only spec and its builder live in `runtime-component`; re-export for
+// path compatibility (`crate::component::view::{ViewBuilder, ViewSpec}`).
+pub use runtime_component::view::{Error, ViewBuilder, ViewSpec};
+
+impl From<Error> for crate::Error {
+    /// Maps each view parse error to the runtime error that reported it before the
+    /// builder moved, so the user-facing messages do not change.
+    fn from(err: Error) -> Self {
+        match err {
+            Error::InvalidViewName { source } => crate::Error::ComponentError { source },
+            Error::ViewNameIncludesCatalog { catalog, name } => {
+                crate::Error::DatasetNameIncludesCatalog { catalog, name }
+            }
+            Error::UnableToLoadSqlFile { file, source } => {
+                crate::Error::UnableToLoadSqlFile { file, source }
+            }
+            Error::NeedToSpecifySQLView { name } => crate::Error::NeedToSpecifySQLView { name },
+            Error::InvalidAccelerationConfiguration { source } => source.into(),
+            Error::VectorEngineRemoved { view_name } => {
+                crate::Error::ViewVectorEngineRemoved { view_name }
+            }
+            Error::AccelerationEngineRemoved { view_name, engine } => {
+                crate::Error::AcceleratedViewEngineRemoved { view_name, engine }
+            }
+            Error::AcceleratedViewInvalidConfiguration { view_name, reason } => {
+                crate::Error::AcceleratedViewInvalidConfiguration { view_name, reason }
+            }
+        }
+    }
+}
 
 /// `Arc<Runtime>`-bound wrapper over a [`ViewSpec`]. Derefs to the spec so
 /// `view.acceleration`, `view.columns`, `view.is_accelerated()`, etc. keep
@@ -82,10 +100,10 @@ impl std::fmt::Debug for View {
 }
 
 impl View {
-    fn load_sql_ref(sql_ref: &str) -> crate::Result<String> {
-        let sql = fs::read_to_string(sql_ref)
-            .context(crate::UnableToLoadSqlFileSnafu { file: sql_ref })?;
-        Ok(sql)
+    /// Attaches the runtime handles to a parsed [`ViewSpec`].
+    #[must_use]
+    pub fn new(spec: ViewSpec, runtime: Arc<Runtime>, app: Arc<App>) -> Self {
+        Self { spec, runtime, app }
     }
 
     #[must_use]
@@ -105,90 +123,120 @@ impl View {
 
         false
     }
-}
 
-pub struct ViewBuilder {
-    pub name: TableReference,
-    pub sql: String,
-    pub metadata: HashMap<String, String>,
-    pub columns: Vec<Column>,
-    pub acceleration: Option<acceleration::Acceleration>,
-    pub ready_state: ReadyState,
-    pub vectors: Option<VectorStore>,
-    pub params: HashMap<String, String>,
-}
-
-impl TryFrom<spicepod_view::View> for ViewBuilder {
-    type Error = crate::Error;
-
-    fn try_from(view: spicepod_view::View) -> Result<Self, Self::Error> {
-        validate_identifier(&view.name).context(crate::ComponentSnafu)?;
-
-        let table_reference = Dataset::parse_table_reference(&view.name)?;
-
-        let sql = if let Some(view_sql) = &view.sql {
-            view_sql.clone()
-        } else if let Some(sql_ref) = &view.sql_ref {
-            View::load_sql_ref(sql_ref)?
-        } else {
-            return Err(crate::Error::NeedToSpecifySQLView {
-                name: table_reference.to_string(),
-            });
-        };
-
-        let metadata = view.metadata();
-
-        // `acceleration.ready_state` is a legitimate member of the acceleration block, so it
-        // parses cleanly on a view as well as on a dataset. A dataset reads it out of the block
-        // and applies it; resolve it the same way here so the key means one thing wherever it is
-        // written, rather than being accepted and dropped on one of the two components. See
-        // `DatasetBuilder::try_from` for the dataset side. The deprecation is reported by the
-        // load path (`init::dataset::warn_about_acceleration_block`), not from this
-        // conversion, which read-only callers run too.
-        #[expect(deprecated)]
-        let ready_state = match view.acceleration.as_ref().map(|a| a.ready_state) {
-            Some(Some(ready_state)) => ReadyState::from(ready_state),
-            _ => ReadyState::from(view.ready_state),
-        };
-
-        let acceleration = view
-            .acceleration
-            .map(acceleration::Acceleration::try_from)
-            .transpose()?;
-
-        // verify that the acceleration configuration is fully supported
-        if let Some(acc) = &acceleration {
-            if acc.refresh_mode.is_some()
-                && acc.refresh_mode != Some(acceleration::RefreshMode::Full)
-            {
-                return Err(crate::Error::AcceleratedViewInvalidConfiguration {
-                    view_name: view.name,
-                    reason: "Only 'refresh_mode: full' is supported".to_string(),
-                });
-            }
-
-            if acc.refresh_sql.is_some() {
-                return Err(crate::Error::AcceleratedViewInvalidConfiguration {
-                    view_name: view.name,
-                    reason: "'refresh_sql' is not supported".to_string(),
-                });
-            }
+    /// The schema this view's acceleration was checkpointed with, when the view can
+    /// be served from that acceleration before the tables it reads have loaded, as an
+    /// accelerated dataset is served before its source answers.
+    ///
+    /// Only `mode: file` qualifies (`file_create` starts empty by design), and not a
+    /// view with embedding or full-text search columns, whose indexes wrap the view's
+    /// own plan. A checkpoint that does not record the acceleration's primary key
+    /// (written by an earlier version) does not count either.
+    pub(crate) async fn existing_acceleration_schema(&self) -> Option<arrow_schema::SchemaRef> {
+        let acceleration = self.acceleration.as_ref().filter(|a| a.enabled)?;
+        if !matches!(acceleration.mode, acceleration::Mode::File)
+            || self.has_embeddings()
+            || self.has_full_text_column()
+        {
+            return None;
         }
+        let schema = crate::dataconnector::sink::recorded_acceleration_checkpoint_schema(
+            self,
+            self.runtime.accelerator_engine_registry(),
+        )
+        .await?;
+        runtime_table::accelerated::checkpoint_primary_key::records_acceleration_primary_key(
+            &schema,
+        )
+        .then_some(schema)
+    }
+}
 
-        Ok(ViewBuilder {
-            name: table_reference,
-            sql,
-            metadata,
-            columns: view.columns,
-            acceleration,
-            ready_state,
-            vectors: view.vectors,
-            params: view
-                .params
-                .as_ref()
-                .map(spicepod::param::Params::as_string_map)
-                .unwrap_or_default(),
+/// How deep a view's definition follows views it reads. Views cannot read each
+/// other in a cycle, so this only bounds a misconfiguration.
+const MAX_VIEW_DEPTH: usize = 16;
+
+/// `view`'s source: the source of each dataset and view its SQL reads, so two
+/// views over different sources differ. The SQL itself shapes the rows of those
+/// sources, as `refresh_sql` does a dataset's, and applies in place.
+fn view_definition(
+    view: &View,
+    depth: usize,
+) -> futures::future::BoxFuture<
+    '_,
+    Result<runtime_acceleration::SourceDefinition, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    Box::pin(async move {
+        let mut reads = Vec::new();
+        let names = read_table_names(&view.sql);
+        let datasets = if names.is_empty() {
+            Vec::new()
+        } else {
+            Arc::clone(&view.runtime).get_valid_datasets(&view.app, crate::LogErrors(false))
+        };
+        for name in names {
+            let read = if let Some(dataset) = datasets.iter().find(|ds| same_table(&ds.name, &name))
+            {
+                dataset.definition().await?
+            } else if let Some(spec) = view
+                .app
+                .views
+                .iter()
+                .find(|spec| same_table(&TableReference::from(spec.name.as_str()), &name))
+                && depth < MAX_VIEW_DEPTH
+            {
+                let builder = super::view::ViewBuilder::try_from(spec.clone())
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+                let read = View::new(
+                    builder.build(),
+                    Arc::clone(&view.runtime),
+                    Arc::clone(&view.app),
+                );
+                Some(view_definition(&read, depth + 1).await?)
+            } else {
+                // A table the Spicepod does not define (a catalog's): its name.
+                None
+            };
+            reads.push((
+                name.to_string(),
+                read.unwrap_or_else(|| runtime_acceleration::SourceDefinition {
+                    from: name.to_string(),
+                    ..Default::default()
+                }),
+            ));
+        }
+        reads.sort_by(|a, b| a.0.cmp(&b.0));
+        reads.dedup_by(|a, b| a.0 == b.0);
+        Ok(runtime_acceleration::SourceDefinition {
+            from: String::new(),
+            connection: Vec::new(),
+            reads,
         })
+    })
+}
+
+/// The tables `sql` reads, or none when it does not parse (the view then fails
+/// to register on its own).
+/// Whether `a` and `b` name one table: a reference the SQL qualifies
+/// (`spice.public.orders`, `public.orders`) names the dataset the Spicepod calls
+/// `orders`, as the query planner resolves it.
+fn same_table(a: &TableReference, b: &TableReference) -> bool {
+    use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
+    a.clone()
+        .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+        == b.clone()
+            .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+}
+
+fn read_table_names(sql: &str) -> Vec<TableReference> {
+    use datafusion::sql::{parser::DFParser, sqlparser::dialect::PostgreSqlDialect};
+    match DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}) {
+        Ok(statements) if statements.len() == 1 => {
+            statements.front().map_or_else(Vec::new, |statement| {
+                runtime_datafusion::dependent_tables::get_dependent_table_names(statement)
+            })
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -199,9 +247,6 @@ impl AccelerationSource for View {
 
     fn is_file_accelerated(&self) -> bool {
         if let Some(acceleration) = &self.acceleration {
-            if acceleration.engine == acceleration::Engine::PostgreSQL {
-                return false;
-            }
             return acceleration.enabled
                 && matches!(
                     acceleration.mode,
@@ -239,6 +284,10 @@ impl AccelerationSource for View {
         // rejects every refresh mode except `full`, which is the fallback a `None`
         // resolves to.
         None
+    }
+
+    fn definition(&self) -> runtime_acceleration::DefinitionFuture<'_> {
+        Box::pin(async move { view_definition(self, 0).await.map(Some) })
     }
 
     fn on_schema_change(&self) -> Option<runtime_acceleration::OnSchemaChange> {
@@ -281,18 +330,6 @@ impl AccelerationSource for View {
                     .into_iter()
                     .map(|ds| ds as Arc<dyn runtime_acceleration::AccelerationSource>)
                     .collect();
-            #[cfg(feature = "duckdb")]
-            {
-                let views: Vec<Arc<dyn runtime_acceleration::AccelerationSource>> =
-                    Arc::clone(&runtime)
-                        .get_initialized_views(&app, crate::LogErrors(false))
-                        .await
-                        .into_iter()
-                        .map(|v| v as Arc<dyn runtime_acceleration::AccelerationSource>)
-                        .collect();
-                datasets.into_iter().chain(views).collect()
-            }
-            #[cfg(not(feature = "duckdb"))]
             datasets
         })
     }
@@ -309,158 +346,30 @@ impl AccelerationSource for View {
     }
 }
 
-impl ViewBuilder {
-    #[must_use]
-    pub fn new(name: TableReference, sql: String) -> Self {
-        Self {
-            name,
-            sql,
-            metadata: HashMap::default(),
-            columns: vec![],
-            acceleration: None,
-            ready_state: ReadyState::default(),
-            vectors: None,
-            params: HashMap::default(),
-        }
-    }
-
-    #[must_use]
-    pub fn build_with(self, runtime: Arc<Runtime>, app: Arc<App>) -> View {
-        View {
-            spec: ViewSpec {
-                name: self.name,
-                sql: Arc::from(self.sql),
-                metadata: self.metadata,
-                columns: self.columns,
-                acceleration: self.acceleration,
-                ready_state: self.ready_state,
-                vectors: self.vectors,
-                params: self.params,
-            },
-            runtime,
-            app,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ReadyState, ViewBuilder};
+    use super::ViewBuilder;
     use crate::component::{AcceleratedComponent, deprecated_ready_state_warning};
     use spicepod::component::view as spicepod_view;
 
-    /// Resolves a view from its Spicepod YAML, so the test covers the same parse that a
-    /// `spicepod.yaml` goes through rather than a hand-built struct that could disagree with it.
-    fn ready_state_of(view_yaml: &str) -> ReadyState {
-        let view: spicepod_view::View = yaml::from_str(view_yaml).expect("view yaml parses");
-        ViewBuilder::try_from(view)
-            .expect("view builds")
-            .ready_state
-    }
-
-    /// Regression test for #13615. The key parses on a view whether or not anything reads it, so
-    /// assert the value the built view carries rather than that the Spicepod was accepted.
+    /// A view that still selects the removed `duckdb` vector engine fails to load with the
+    /// line the runtime logs for it, naming the view and the Cayenne fix.
     #[test]
-    fn acceleration_ready_state_is_applied_to_a_view() {
-        let ready_state = ready_state_of(
-            r"
-name: daily_totals
-sql: SELECT 1
-acceleration:
-  enabled: true
-  ready_state: on_registration
-",
-        );
+    fn a_view_selecting_the_duckdb_vector_engine_fails_to_load() {
+        let view: spicepod_view::View = yaml::from_str(
+            "name: daily_docs\nsql: SELECT 1\nvectors:\n  enabled: true\n  engine: duckdb\n",
+        )
+        .expect("yaml parses");
 
-        assert_eq!(
-            ready_state,
-            ReadyState::OnRegistration,
-            "a view's `acceleration.ready_state` must reach the built view"
+        let Err(err) = ViewBuilder::try_from(view) else {
+            panic!("a view selecting the duckdb vector engine must fail to load");
+        };
+        let err = crate::Error::from(err);
+        assert!(
+            matches!(err, crate::Error::ViewVectorEngineRemoved { .. }),
+            "unexpected error: {err}"
         );
-    }
-
-    /// The block being switched off does not discard the setting, matching the dataset. That is
-    /// what `spicepod`'s `CONSUMED_WHEN_DISABLED` relies on when it leaves `ready_state` out of
-    /// the "discarded because `enabled: false`" warning.
-    #[test]
-    fn acceleration_ready_state_is_applied_even_when_acceleration_is_disabled() {
-        let ready_state = ready_state_of(
-            r"
-name: daily_totals
-sql: SELECT 1
-acceleration:
-  enabled: false
-  ready_state: on_schema_resolved
-",
-        );
-
-        assert_eq!(ready_state, ReadyState::OnSchemaResolved);
-    }
-
-    /// The deprecated key wins over the view's own field, the same precedence `DatasetBuilder`
-    /// applies, so the two components cannot resolve the same pair of settings differently.
-    ///
-    /// Both values are non-default and differ from each other. `on_load` would be useless on
-    /// either side: it is the `#[default]`, so a written-out `ready_state: on_load` is
-    /// indistinguishable from an omitted one, and the assertion would hold for an implementation
-    /// that ignored one of the two fields entirely.
-    #[test]
-    fn acceleration_ready_state_takes_precedence_over_the_views_own_field() {
-        let ready_state = ready_state_of(
-            r"
-name: daily_totals
-sql: SELECT 1
-ready_state: on_schema_resolved
-acceleration:
-  enabled: true
-  ready_state: on_registration
-",
-        );
-
-        assert_eq!(
-            ready_state,
-            ReadyState::OnRegistration,
-            "the acceleration block's value must win over the view's own"
-        );
-    }
-
-    #[test]
-    fn the_views_own_ready_state_is_used_when_the_acceleration_block_omits_it() {
-        let ready_state = ready_state_of(
-            r"
-name: daily_totals
-sql: SELECT 1
-ready_state: on_registration
-acceleration:
-  enabled: true
-",
-        );
-
-        assert_eq!(ready_state, ReadyState::OnRegistration);
-    }
-
-    #[test]
-    fn a_view_with_no_acceleration_block_uses_its_own_ready_state() {
-        assert_eq!(
-            ready_state_of(
-                r"
-name: daily_totals
-sql: SELECT 1
-ready_state: on_schema_resolved
-"
-            ),
-            ReadyState::OnSchemaResolved
-        );
-        assert_eq!(
-            ready_state_of(
-                r"
-name: daily_totals
-sql: SELECT 1
-"
-            ),
-            ReadyState::OnLoad,
-            "an unset `ready_state` keeps the default"
-        );
+        insta::assert_snapshot!("view_duckdb_vector_engine_removed", err.to_string());
     }
 
     /// The wording itself is asserted beside the shared builder in `component::tests`. What is
@@ -492,5 +401,49 @@ sql: SELECT 1
             message.contains("WARN forged"),
             "the name is still reported in full, only escaped: {message:?}"
         );
+    }
+
+    /// The definition of a view over `sql`, in an app whose dataset `orders` reads `from`.
+    async fn view_definition_over(sql: &str, from: &str) -> runtime_acceleration::SourceDefinition {
+        let view: spicepod_view::View =
+            yaml::from_str(&format!("name: recent_orders\nsql: {sql:?}\n")).expect("yaml parses");
+        let app = std::sync::Arc::new(
+            app::AppBuilder::new("view_definition_test")
+                .with_dataset(spicepod::component::dataset::Dataset::new(from, "orders"))
+                .with_view(view.clone())
+                .build(),
+        );
+        let runtime = std::sync::Arc::new(
+            crate::Runtime::builder()
+                .with_app(app::App::clone(&app))
+                .build()
+                .await,
+        );
+        let spec = ViewBuilder::try_from(view).expect("view builds").build();
+        super::view_definition(&super::View::new(spec, runtime, app), 0)
+            .await
+            .expect("the view's definition resolves")
+    }
+
+    /// A view that names its dataset by a qualified reference reads that dataset, so its
+    /// definition carries the dataset's source: two views over datasets of different sources
+    /// are different definitions however the SQL spells the name.
+    #[tokio::test]
+    async fn a_qualified_reference_resolves_to_the_dataset_it_names() {
+        for sql in [
+            "SELECT * FROM orders",
+            "SELECT * FROM public.orders",
+            "SELECT * FROM spice.public.orders",
+        ] {
+            for from in ["s3://bucket-a/orders/", "s3://bucket-b/orders/"] {
+                let definition = view_definition_over(sql, from).await;
+                let froms = definition
+                    .reads
+                    .iter()
+                    .map(|(_, read)| read.from.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(froms, vec![from], "`{sql}` must read the dataset `orders`");
+            }
+        }
     }
 }

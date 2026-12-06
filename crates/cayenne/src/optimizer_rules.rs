@@ -865,6 +865,9 @@ fn try_rewrite_oversized_join(
         // HashJoinInputs cannot spill and are what OOMed Q97 at SF-100 after
         // the Cayenne side had already become `SortMergeJoinExec`.
         if *hash_join.join_type() == JoinType::Full && input_is_aggregate(hash_join.left()) {
+            if join_touches_cayenne(hash_join) {
+                return partitioned_sort_merge_rewrite(hash_join);
+            }
             return finish_sort_merge_rewrite(hash_join, true);
         }
         if !join_touches_cayenne(hash_join) {
@@ -930,7 +933,7 @@ fn try_rewrite_oversized_join(
             if !should_spill_unknown_size_join(hash_join) {
                 return Ok(None);
             }
-            return finish_sort_merge_rewrite(hash_join, true);
+            return partitioned_sort_merge_rewrite(hash_join);
         };
         fire
     } else {
@@ -1121,6 +1124,21 @@ fn finish_sort_merge_rewrite(
     );
 
     Ok(Some(join))
+}
+
+/// Sort-merge `hash_join` with each input partition sorted on its own thread,
+/// for an aggregate build that reads Cayenne. Coalescing would sort each whole
+/// side on one thread (TPC-DS Q51's `FULL JOIN` and Q78's `ss`/`ws` join, and
+/// TPC-H Q18's `HAVING` build). Applies only where the coalesced rewrite does,
+/// so the set of joins that spill is the same either way.
+fn partitioned_sort_merge_rewrite(
+    hash_join: &HashJoinExec,
+) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
+    let coalesced = finish_sort_merge_rewrite(hash_join, true)?;
+    if coalesced.is_none() {
+        return Ok(None);
+    }
+    Ok(finish_sort_merge_rewrite(hash_join, false)?.or(coalesced))
 }
 
 /// `filter` with its columns reordered so every left-side column precedes every
@@ -4656,6 +4674,163 @@ mod tests {
         );
     }
 
+    /// The `SortExec` inputs of the sort-merge join `plan` rewrote to, through
+    /// the partition-restoring wrapper a coalesced rewrite adds.
+    fn sort_merge_sort_inputs(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+        let smj = if plan.is::<SortMergeJoinExec>() {
+            Arc::clone(plan)
+        } else {
+            Arc::clone(plan.children().first().expect("wrapper must have a child"))
+        };
+        assert!(
+            smj.is::<SortMergeJoinExec>(),
+            "expected a sort-merge join, got:\n{}",
+            displayable(plan.as_ref()).indent(true)
+        );
+        smj.children()
+            .iter()
+            .map(|sort| {
+                assert!(sort.is::<SortExec>(), "sort-merge inputs must be SortExec");
+                Arc::clone(
+                    sort.children()
+                        .first()
+                        .expect("SortExec must have an input"),
+                )
+            })
+            .collect()
+    }
+
+    /// TPC-H Q18's build side, hash-partitioned 8 ways: the `l_orderkey`
+    /// groups, and the same groups under `HAVING sum(l_quantity) > 300`.
+    fn q18_aggregate_builds() -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
+        let lineitem_schema = channel_schema("l_orderkey", "l_quantity");
+        let grouped = hash_repartition(
+            grouped_count_over(
+                cayenne_file_exec_with_num_rows(
+                    &lineitem_schema,
+                    "lineitem.vortex",
+                    Precision::Absent,
+                ),
+                "l_orderkey",
+            ),
+            "l_orderkey",
+            8,
+        );
+        let having = Arc::new(
+            datafusion_physical_plan::filter::FilterExec::try_new(
+                datafusion_physical_expr::expressions::binary(
+                    col("cnt", grouped.schema().as_ref()).expect("count column"),
+                    datafusion::logical_expr::Operator::Gt,
+                    lit(300_i64),
+                    grouped.schema().as_ref(),
+                )
+                .expect("having predicate"),
+                Arc::clone(&grouped),
+            )
+            .expect("having filter"),
+        ) as Arc<dyn ExecutionPlan>;
+        (grouped, having)
+    }
+
+    /// `orders` RightSemi-joined to `build` on the order key, Partitioned 8 ways,
+    /// with an optional embedded output projection.
+    fn q18_semi_join(
+        build: Arc<dyn ExecutionPlan>,
+        projection: Option<Vec<usize>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let orders = hash_repartition(
+            cayenne_file_exec_with_num_rows(
+                &channel_schema("o_orderkey", "o_custkey"),
+                "orders.vortex",
+                Precision::Absent,
+            ),
+            "o_orderkey",
+            8,
+        );
+        let on = vec![(
+            col("l_orderkey", &build.schema()).expect("build key"),
+            col("o_orderkey", &orders.schema()).expect("probe key"),
+        )];
+        Arc::new(
+            HashJoinExec::try_new(
+                build,
+                orders,
+                on,
+                None,
+                &JoinType::RightSemi,
+                projection,
+                PartitionMode::Partitioned,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .expect("hash join should be valid"),
+        )
+    }
+
+    #[test]
+    fn aggregate_build_sort_merges_without_coalescing() {
+        // The build can still be large, so it spills, but sorting each side on
+        // one thread made TPC-H Q18 (HAVING build) and TPC-DS Q78 (unfiltered
+        // build) slow.
+        let (grouped, having) = q18_aggregate_builds();
+        let config =
+            config_with_cayenne_optimizer(None, Some(0.125), Some(107 * 1024 * 1024 * 1024));
+
+        let optimized =
+            optimize_anti_join_sort_merge_with_config(q18_semi_join(having, None), &config);
+        assert!(
+            optimized.is::<SortMergeJoinExec>(),
+            "a HAVING-filtered aggregate build must sort-merge in place, got:\n{}",
+            displayable(optimized.as_ref()).indent(true)
+        );
+        assert_eq!(optimized.output_partitioning().partition_count(), 8);
+        for input in sort_merge_sort_inputs(&optimized) {
+            assert!(
+                input.is::<RepartitionExec>()
+                    || input.is::<datafusion_physical_plan::filter::FilterExec>(),
+                "a HAVING-filtered build must sort each partition, got:\n{}",
+                displayable(optimized.as_ref()).indent(true)
+            );
+        }
+
+        let optimized =
+            optimize_anti_join_sort_merge_with_config(q18_semi_join(grouped, None), &config);
+        assert!(
+            optimized.is::<SortMergeJoinExec>(),
+            "an unfiltered aggregate build must sort-merge in place, got:\n{}",
+            displayable(optimized.as_ref()).indent(true)
+        );
+        assert_eq!(optimized.output_partitioning().partition_count(), 8);
+        for input in sort_merge_sort_inputs(&optimized) {
+            assert!(
+                input.is::<RepartitionExec>(),
+                "an unfiltered aggregate build must sort each partition, got:\n{}",
+                displayable(optimized.as_ref()).indent(true)
+            );
+        }
+    }
+
+    #[test]
+    fn having_filtered_aggregate_build_stays_hash_join_where_coalesced_rewrite_declines() {
+        // Projecting away the probe key leaves the coalesced rewrite no
+        // partitioning to restore, so the join stays a hash join. Skipping the
+        // coalesce for a HAVING build must not start spilling it (TPC-DS
+        // Q23/Q34/Q47/Q57/Q73).
+        let (_, having) = q18_aggregate_builds();
+        let config =
+            config_with_cayenne_optimizer(None, Some(0.125), Some(107 * 1024 * 1024 * 1024));
+
+        let optimized = optimize_anti_join_sort_merge_with_config(
+            q18_semi_join(having, Some(vec![1])),
+            &config,
+        );
+        assert!(
+            optimized.is::<HashJoinExec>(),
+            "got:\n{}",
+            displayable(optimized.as_ref()).indent(true)
+        );
+    }
+
     #[test]
     fn does_not_rewrite_absent_stats_same_schema_self_join() {
         let schema = order_line_schema();
@@ -5399,70 +5574,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_size_sort_merge_coalesces_partitioned_inputs() {
-        // TPC-DS Q78 at SF-100: 20 partitioned ExternalSorters exhausted the
-        // greedy 107.5 GB pool. Unknown-size aggregate joins must coalesce
-        // to one partition before the spillable sort.
-        let left_schema = channel_schema("cs_item_sk", "cs_qty");
-        let right_schema = channel_schema("ss_item_sk", "ss_qty");
-        let left = hash_repartition(
-            grouped_count_over(
-                cayenne_file_exec_with_num_rows(&left_schema, "cs.vortex", Precision::Absent),
-                "cs_item_sk",
-            ),
-            "cs_item_sk",
-            8,
-        );
+    /// TPC-DS Q51 shape: `FULL JOIN` of two aggregates over Cayenne,
+    /// hash-partitioned 8 ways.
+    fn q51_full_join(
+        left_leaf: Arc<dyn ExecutionPlan>,
+        right_leaf: Arc<dyn ExecutionPlan>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let left = hash_repartition(grouped_count_over(left_leaf, "ws_item_sk"), "ws_item_sk", 8);
         let right = hash_repartition(
-            grouped_count_over(
-                cayenne_file_exec_with_num_rows(&right_schema, "ss.vortex", Precision::Absent),
-                "ss_item_sk",
-            ),
+            grouped_count_over(right_leaf, "ss_item_sk"),
             "ss_item_sk",
             8,
         );
-        let join = Arc::new(hash_join_with_join_type(
+        Arc::new(hash_join_with_join_type(
             left,
             right,
-            "cs_item_sk",
+            "ws_item_sk",
             "ss_item_sk",
-            JoinType::Inner,
+            JoinType::Full,
             NullEquality::NullEqualsNothing,
-        ));
+        ))
+    }
+
+    #[test]
+    fn full_outer_aggregate_join_sorts_each_partition_only_over_cayenne() {
+        // Coalescing made TPC-DS Q51 sort both sides on one thread. The
+        // `--validate` oracle of the same join reads no Cayenne and keeps
+        // coalescing.
+        let left_schema = channel_schema("ws_item_sk", "ws_qty");
+        let right_schema = channel_schema("ss_item_sk", "ss_qty");
         let config =
             config_with_cayenne_optimizer(None, Some(0.125), Some(107 * 1024 * 1024 * 1024));
 
-        let optimized = optimize_anti_join_sort_merge_with_config(join, &config);
-        assert_eq!(
-            optimized.output_partitioning().partition_count(),
-            8,
-            "coalesced sort-merge must restore the original partition count"
+        let optimized = optimize_anti_join_sort_merge_with_config(
+            q51_full_join(
+                cayenne_file_exec_with_num_rows(&left_schema, "ws.vortex", Precision::Absent),
+                cayenne_file_exec_with_num_rows(&right_schema, "ss.vortex", Precision::Absent),
+            ),
+            &config,
         );
-        let wrapper_children = optimized.children();
-        let smj_node = if optimized.is::<SortMergeJoinExec>() {
-            Arc::clone(&optimized)
-        } else {
-            Arc::clone(
-                wrapper_children
-                    .first()
-                    .expect("repartition wrapper must have a child"),
-            )
-        };
-        let smj = smj_node
-            .downcast_ref::<SortMergeJoinExec>()
-            .expect("unknown-size aggregate join must become sort-merge");
-        for (side, child) in smj.children().iter().enumerate() {
-            let sort = child
-                .downcast_ref::<SortExec>()
-                .unwrap_or_else(|| panic!("sort-merge input {side} must be SortExec"));
-            let sort_children = sort.children();
-            let sort_input = sort_children
-                .first()
-                .unwrap_or_else(|| panic!("SortExec {side} must have an input"));
+        assert!(
+            optimized.is::<SortMergeJoinExec>(),
+            "got:\n{}",
+            displayable(optimized.as_ref()).indent(true)
+        );
+        assert_eq!(optimized.output_partitioning().partition_count(), 8);
+        for input in sort_merge_sort_inputs(&optimized) {
             assert!(
-                sort_input.is::<CoalescePartitionsExec>(),
-                "sort-merge input {side} must coalesce before sorting"
+                input.is::<RepartitionExec>(),
+                "a Cayenne full-outer aggregate join must sort each partition, got:\n{}",
+                displayable(optimized.as_ref()).indent(true)
+            );
+        }
+
+        let optimized = optimize_anti_join_sort_merge_with_config(
+            q51_full_join(inlined_exec(&left_schema), inlined_exec(&right_schema)),
+            &config,
+        );
+        for input in sort_merge_sort_inputs(&optimized) {
+            assert!(
+                input.is::<CoalescePartitionsExec>(),
+                "the oracle full-outer aggregate join must coalesce, got:\n{}",
+                displayable(optimized.as_ref()).indent(true)
             );
         }
     }
@@ -6274,6 +6447,245 @@ mod tests {
             assert!(
                 child.is::<SortMergeJoinExec>(),
                 "each concurrent inner join should be rewritten to sort-merge under fair-share"
+            );
+        }
+    }
+
+    /// Guard for the fork patch that estimates an `IN` list or an
+    /// OR-of-equalities from NDV (`docs/dev/fork_patches.md`).
+    ///
+    /// Without it neither spelling is analyzable by interval arithmetic, so both
+    /// take `FilterExec`'s flat 20% default: a key lookup on a 150M-row
+    /// accelerated table advertises 30M rows.
+    ///
+    /// The seam that matters to this crate is which input `JoinSelection`
+    /// collects. The estimate exists so a key lookup over a large accelerated
+    /// table reads as smaller than the table opposite it; when it does not, the
+    /// unfiltered side is collected instead, and because that side is a scan
+    /// with an *exact* row count it is what the oversized-join memory gate then
+    /// reads before rewriting the join into a sort-merge.
+    ///
+    /// The gate cannot serve as the guard itself: `build_input_row_estimate`
+    /// accepts only `Precision::Exact`, and a `FilterExec` is always `Inexact`,
+    /// so the gate never reads this estimate directly. Hence the tests below
+    /// run `JoinSelection` and assert which side it collects, with the row-count
+    /// assertions kept only as fast diagnostics.
+    mod in_list_row_estimate {
+        use super::*;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_optimizer::join_selection::JoinSelection;
+        use datafusion_physical_expr::expressions::{binary, in_list};
+        use datafusion_physical_plan::filter::FilterExec;
+        use datafusion_physical_plan::{StatisticsArgs, StatisticsContext};
+
+        const ROWS: usize = 150_000_000;
+        /// 20% of `ROWS` — where the estimate lands without the fork patch.
+        const DEFAULT_SELECTIVITY_ROWS: usize = ROWS / 5;
+        fn key_schema() -> Arc<Schema> {
+            Arc::new(Schema::new(vec![
+                Field::new("o_orderkey", DataType::Int64, false),
+                Field::new("o_custkey", DataType::Int64, false),
+            ]))
+        }
+
+        fn keys(n: usize) -> Vec<Arc<dyn PhysicalExpr>> {
+            (0..n)
+                .map(|i| lit(i64::try_from(i).expect("key index should fit in i64")))
+                .collect()
+        }
+
+        /// `o_orderkey IN (0, .., n-1)`, the spelling the planner builds for
+        /// n >= 4.
+        fn key_in_list(n: usize) -> Arc<dyn PhysicalExpr> {
+            let schema = key_schema();
+            in_list(
+                col("o_orderkey", schema.as_ref()).expect("key column"),
+                keys(n),
+                &false,
+                schema.as_ref(),
+            )
+            .expect("IN list should build")
+        }
+
+        /// `o_orderkey = 0 OR .. OR o_orderkey = n-1`, the spelling the
+        /// optimizer rewrites to below a list length of three.
+        fn key_or_chain(n: usize) -> Arc<dyn PhysicalExpr> {
+            let schema = key_schema();
+            keys(n)
+                .into_iter()
+                .map(|key| {
+                    binary(
+                        col("o_orderkey", schema.as_ref()).expect("key column"),
+                        Operator::Eq,
+                        key,
+                        schema.as_ref(),
+                    )
+                    .expect("equality should build")
+                })
+                .reduce(|left, right| {
+                    binary(left, Operator::Or, right, schema.as_ref())
+                        .expect("disjunction should build")
+                })
+                .expect("at least one key")
+        }
+
+        /// A scan of `ROWS` rows whose key column reports `ndv` distinct values.
+        fn scan_with_key_ndv(ndv: Precision<usize>) -> Arc<dyn ExecutionPlan> {
+            let schema = key_schema();
+            let mut statistics =
+                Statistics::new_unknown(&schema).with_num_rows(Precision::Exact(ROWS));
+            statistics.total_byte_size = Precision::Exact(ROWS * 16);
+            statistics.column_statistics[0].distinct_count = ndv;
+            // Wrapped, because the gate declines any join that does not touch
+            // Cayenne — an unwrapped scan would make the rewrite tests below
+            // pass without ever reaching the code they exist to guard.
+            Arc::new(CayenneAccelerationExec::new(file_exec_with_statistics(
+                &schema,
+                "orders.vortex",
+                None,
+                statistics,
+            )))
+        }
+
+        fn rows_under(predicate: Arc<dyn PhysicalExpr>, ndv: Precision<usize>) -> Precision<usize> {
+            let filter = FilterExec::try_new(predicate, scan_with_key_ndv(ndv))
+                .expect("filter over a key predicate should build");
+            StatisticsContext::new()
+                .compute(&filter, &StatisticsArgs::new())
+                .expect("filter statistics should be available")
+                .num_rows
+        }
+
+        /// A smaller unfiltered table to join the key lookup against — the role
+        /// `customer` plays opposite a filtered `orders`.
+        fn other_side(rows: usize) -> Arc<dyn ExecutionPlan> {
+            let schema = key_schema();
+            let mut statistics =
+                Statistics::new_unknown(&schema).with_num_rows(Precision::Exact(rows));
+            statistics.total_byte_size = Precision::Exact(rows * 16);
+            Arc::new(CayenneAccelerationExec::new(file_exec_with_statistics(
+                &schema,
+                "customer.vortex",
+                None,
+                statistics,
+            )))
+        }
+
+        /// The smaller table on the build side and the key lookup on the probe
+        /// side — the arrangement the row estimate has to overturn.
+        fn lookup_join(ndv: Precision<usize>, other_rows: usize) -> Arc<dyn ExecutionPlan> {
+            let lookup = Arc::new(
+                FilterExec::try_new(key_in_list(128), scan_with_key_ndv(ndv))
+                    .expect("filter over a key predicate should build"),
+            ) as Arc<dyn ExecutionPlan>;
+            Arc::new(hash_join_with_join_type(
+                other_side(other_rows),
+                lookup,
+                "o_custkey",
+                "o_custkey",
+                JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+            ))
+        }
+
+        /// The rows reported by the build side of the first hash join in `plan`.
+        fn hash_join_build_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<Precision<usize>> {
+            if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+                return StatisticsContext::new()
+                    .compute(join.left().as_ref(), &StatisticsArgs::new())
+                    .ok()
+                    .map(|statistics| statistics.num_rows);
+            }
+            plan.children().into_iter().find_map(hash_join_build_rows)
+        }
+
+        /// The number of rows the chosen build side of `plan` reports, after
+        /// `JoinSelection` has had its say.
+        fn build_side_rows(plan: Arc<dyn ExecutionPlan>) -> Precision<usize> {
+            let optimized = JoinSelection::new()
+                .optimize(plan, &ConfigOptions::default())
+                .expect("join selection should succeed");
+            // A swap re-orders the join's output, so `JoinSelection` puts a
+            // projection over it to restore the original column order — the
+            // hash join is no longer the root once the swap it exists to make
+            // has happened.
+            hash_join_build_rows(&optimized).expect("the plan contains a hash join")
+        }
+
+        // The seam. `JoinSelection` sizes the two inputs from their statistics,
+        // and the key lookup only reads as the smaller one if the estimate
+        // narrows it — otherwise a fifth of a 150M-row table looks bigger than
+        // the 15M-row table opposite it, and the wrong side is collected.
+        #[test]
+        fn the_key_lookup_is_chosen_as_the_build_side() {
+            assert_eq!(
+                build_side_rows(lookup_join(Precision::Inexact(ROWS), 15_000_000)),
+                Precision::Inexact(128),
+                "the 128-row lookup is the smaller input and must be collected"
+            );
+        }
+
+        // The control. Same plan, same rule, no NDV to estimate from — the
+        // lookup reads as {DEFAULT_SELECTIVITY_ROWS} rows, the 15M-row table
+        // looks smaller, and it is collected instead. Without this the test
+        // above could pass because `JoinSelection` never swapped anything.
+        #[test]
+        fn without_the_estimate_the_larger_side_is_chosen_instead() {
+            assert_eq!(
+                build_side_rows(lookup_join(Precision::Absent, 15_000_000)),
+                Precision::Exact(15_000_000),
+                "with no NDV the lookup reads as a fifth of the table, so the \
+                 unfiltered 15M-row side is mistaken for the smaller one"
+            );
+        }
+
+        // A fast diagnostic for the two tests above: when one of them goes red,
+        // this says whether the estimate or the gate moved.
+        #[test]
+        fn an_in_list_over_a_unique_key_estimates_the_list_length() {
+            assert_eq!(
+                rows_under(key_in_list(128), Precision::Inexact(ROWS)),
+                Precision::Inexact(128),
+                "128 keys over a unique column reach at most 128 rows; \
+                 {DEFAULT_SELECTIVITY_ROWS} means the fork patch is missing"
+            );
+        }
+
+        // Both spellings, separately: the optimizer rewrites between them around
+        // a list length of three, so a re-cut carrying only one would leave the
+        // other estimated at the default.
+        #[test]
+        fn an_or_chain_estimates_the_same_as_the_in_list_it_rewrites_to() {
+            assert_eq!(
+                rows_under(key_or_chain(2), Precision::Inexact(ROWS)),
+                Precision::Inexact(2),
+                "an OR chain of two equalities reaches at most two rows"
+            );
+            assert_eq!(
+                rows_under(key_in_list(2), Precision::Inexact(ROWS)),
+                Precision::Inexact(2),
+                "and the IN list it rewrites to must agree"
+            );
+        }
+
+        // The estimate is distinctness-driven, not a claim that the column is
+        // unique: 150M rows over 1.5M values is 100 rows per value.
+        #[test]
+        fn a_non_unique_key_scales_by_rows_per_value() {
+            assert_eq!(
+                rows_under(key_in_list(4), Precision::Inexact(1_500_000)),
+                Precision::Inexact(400)
+            );
+        }
+
+        // The control against a re-cut that over-applies the estimate rather
+        // than losing it: with no distinct count there is nothing to estimate
+        // from, and the default has to stand.
+        #[test]
+        fn without_an_ndv_the_estimate_stays_at_the_default() {
+            assert_eq!(
+                rows_under(key_in_list(128), Precision::Absent),
+                Precision::Inexact(DEFAULT_SELECTIVITY_ROWS)
             );
         }
     }

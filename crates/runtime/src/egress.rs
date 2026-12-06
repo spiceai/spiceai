@@ -23,9 +23,12 @@ limitations under the License.
 //! [`MemoryPool`] the query executed under and applies light back-pressure when
 //! the pool is under real pressure.
 
-use std::sync::Arc;
+use std::{borrow::Borrow, sync::Arc};
 
+use arrow::array::RecordBatch;
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use futures::{Stream, StreamExt};
 
 /// Cooperative yields [`EgressAccount::reserve`] makes while the pool is full
 /// before it over-commits, so it never blocks egress waiting for pool space.
@@ -102,4 +105,37 @@ impl EgressAccount {
         let to_free = bytes.min(self.reservation.size());
         self.reservation.shrink(to_free);
     }
+}
+
+/// Why [`collect_reserved`] stopped before the end of its stream.
+#[derive(Debug)]
+pub(crate) enum CollectError {
+    /// The stream failed: the query itself, which can also run out of memory.
+    Stream(DataFusionError),
+    /// The reservation refused a batch: the complete result does not fit in the
+    /// pool.
+    Refused(DataFusionError),
+}
+
+/// Collects a result that is sent only once complete, growing `reservation` by
+/// each batch's size. Hold `reservation` for as long as the batches live.
+pub(crate) async fn collect_reserved<S, B>(
+    batches: S,
+    reservation: &MemoryReservation,
+) -> Result<Vec<RecordBatch>, CollectError>
+where
+    S: Stream<Item = Result<B, DataFusionError>>,
+    B: Borrow<RecordBatch>,
+{
+    let mut batches = std::pin::pin!(batches);
+    let mut data = Vec::new();
+    while let Some(batch) = batches.next().await {
+        let batch = batch.map_err(CollectError::Stream)?;
+        let batch: &RecordBatch = batch.borrow();
+        reservation
+            .try_grow(batch.get_array_memory_size())
+            .map_err(CollectError::Refused)?;
+        data.push(batch.clone());
+    }
+    Ok(data)
 }

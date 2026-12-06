@@ -211,6 +211,11 @@ impl FederatedTable {
             // Either this is not an accelerated table or the checkpoint does not exist.
             return Self::new_unchecked(table_provider);
         };
+        // A schema recorded for an acceleration no refresh loads is not a load to keep
+        // serving: the source's schema is the one a refresh will load.
+        if !checkpoint.exists().await {
+            return Self::new_unchecked(table_provider);
+        }
         let Ok(Some(accelerated_schema)) = checkpoint.get_schema().await else {
             // The checkpoint exists but the schema is not available.
             return Self::new_unchecked(table_provider);
@@ -463,6 +468,14 @@ impl FederatedTable {
     #[must_use]
     pub fn awaits_source(&self) -> bool {
         matches!(self, Self::Deferred(deferred) if deferred.awaits_source)
+    }
+
+    /// Whether this table is deferred because the source it reached has a schema the
+    /// dataset's `on_schema_change` policy holds back, so the existing acceleration keeps
+    /// being served on the schema it was built with until that change is resolved.
+    #[must_use]
+    pub fn holds_schema_change(&self) -> bool {
+        matches!(self, Self::Deferred(deferred) if !deferred.awaits_source)
     }
 
     /// The source's constraints. While the source is unreachable (a deferred

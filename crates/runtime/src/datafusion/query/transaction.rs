@@ -30,7 +30,7 @@ limitations under the License.
 //! 1. [`prepare_transaction`] resolves every table the body reads or writes to
 //!    its underlying Cayenne provider, captures each participant's
 //!    optimistic-concurrency token **before** the gate read, and installs a
-//!    [`CayenneTransaction`] on the request context.
+//!    engine transaction on the request context.
 //! 2. Every statement runs through [`QueryBuilder`] with the results cache
 //!    bypassed (gate reads must see live committed state). Each write's sink
 //!    detects the active transaction and *stages* its rows off-lock instead of
@@ -43,12 +43,14 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use cache::result::CacheStatus;
-use cayenne::{CayenneTableProvider, CayenneTransaction};
+use data_accelerator_api::{AcceleratedStore, EngineTransaction, TransactionCommitError};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
 use datafusion::sql::sqlparser::{ast::Statement as SqlStatement, dialect::PostgreSqlDialect};
+use runtime_datafusion::table_function_params::bind_table_function_args;
 use runtime_request_context::{AsyncMarker, RequestContext};
 
 use super::{Error as QueryError, QueryBuilder, ResultsCacheMode};
@@ -57,11 +59,14 @@ use crate::accelerated::{
     write::{CayenneWriteTarget, dual_write::extract_cayenne_write_target},
 };
 use crate::datafusion::DataFusion;
+use crate::egress::{CollectError, collect_reserved};
 
 /// The result of a committed transaction: the final statement's batches and
 /// cache status, or `None` for a body that produced no result (bare COMMIT).
 pub struct TransactionOutcome {
     pub result: Option<(Vec<RecordBatch>, CacheStatus)>,
+    /// The query memory pool's reservation for `result`'s batches.
+    pub reservation: MemoryReservation,
 }
 
 /// A transaction failure, carrying enough to let each transport pick its own
@@ -77,6 +82,8 @@ pub enum TransactionError {
     Query(QueryError),
     /// A statement's result stream errored while draining.
     Stream(DataFusionError),
+    /// The query memory pool refused to hold the final statement's result.
+    ResultTooLarge(DataFusionError),
     /// An optimistic-concurrency conflict on `table` — retryable at the newest
     /// committed state.
     Conflict { table: String },
@@ -128,6 +135,11 @@ pub fn transaction_statements(sql: &str) -> Option<Vec<String>> {
 /// [`transaction_statements`] without the leading-word check: parses `sql` in
 /// full to find out.
 fn parse_transaction_statements(sql: &str) -> Option<Vec<String>> {
+    crate::datafusion::sql_depth_guard::ensure_data_types_within_depth_limit(
+        sql,
+        &PostgreSqlDialect {},
+    )
+    .ok()?;
     let statements: Vec<DFStatement> = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {})
         .ok()?
         .into_iter()
@@ -179,22 +191,27 @@ pub fn schema_statement(sql: &str) -> String {
 /// # Errors
 ///
 /// Returns a [`TransactionError`] if the body is not a valid v1 transaction, a
-/// statement fails to plan or execute, the optimistic-concurrency re-check
-/// loses (retryable [`TransactionError::Conflict`]), or the staged writes fail
-/// to publish.
+/// statement fails to plan or execute, the final result (plus the
+/// `render_bytes` the caller needs to encode it) cannot be reserved from the
+/// query memory pool, the optimistic-concurrency re-check loses (retryable
+/// [`TransactionError::Conflict`]), or the staged writes fail to publish. Every
+/// one of these is raised before anything is published.
 pub async fn run_transaction(
     df: &Arc<DataFusion>,
     statements: &[String],
     parameters: Option<ParamValues>,
     read_only: bool,
+    render_bytes: impl Fn(&[RecordBatch]) -> usize + Send,
 ) -> Result<TransactionOutcome, TransactionError> {
     // Prepare the transaction: identify every participant table, validate the
     // write targets, capture their begin tokens, and install the transaction on
     // the request context. A body with no write is a plain read-only transaction.
-    let handle = prepare_transaction(df, statements).await?;
-
     let parameters = normalize_transaction_parameters(parameters);
+    let handle = prepare_transaction(df, statements, parameters.as_ref()).await?;
+
     let mut last: Option<(Vec<RecordBatch>, CacheStatus)> = None;
+    let reservation =
+        MemoryConsumer::new("transaction_result").register(&df.ctx.runtime_env().memory_pool);
     let statement_count = statements.len();
     for (index, statement) in statements.iter().enumerate() {
         let query_res =
@@ -215,15 +232,20 @@ pub async fn run_transaction(
         // here and returned after commit. Intermediate statements (the gate,
         // earlier writes) are drained without keeping their batches.
         let consume = if index + 1 == statement_count {
-            query_res.collect_batches().await.map(|batches| {
-                last = Some((batches, cache_status));
-            })
+            match collect_reserved(query_res.into_record_batch_stream(), &reservation).await {
+                Ok(batches) => reservation
+                    .try_grow(render_bytes(&batches))
+                    .map(|()| last = Some((batches, cache_status)))
+                    .map_err(TransactionError::ResultTooLarge),
+                Err(CollectError::Refused(e)) => Err(TransactionError::ResultTooLarge(e)),
+                Err(CollectError::Stream(e)) => Err(TransactionError::Stream(e)),
+            }
         } else {
-            query_res.drain().await
+            query_res.drain().await.map_err(TransactionError::Stream)
         };
         if let Err(e) = consume {
             abort_transaction(handle.as_ref()).await;
-            return Err(TransactionError::Stream(e));
+            return Err(e);
         }
     }
 
@@ -231,12 +253,12 @@ pub async fn run_transaction(
     // atomically; the orchestrator rolls back internally on a conflict or error.
     if let Some(handle) = &handle {
         match handle.txn.commit().await {
-            Ok(_summary) => {}
-            Err(cayenne::provider::Error::WriteConflict { table }) => {
+            Ok(()) => {}
+            Err(TransactionCommitError::WriteConflict { table }) => {
                 return Err(TransactionError::Conflict { table });
             }
-            Err(e) => {
-                return Err(TransactionError::Publish(e.to_string()));
+            Err(TransactionCommitError::Publish(message)) => {
+                return Err(TransactionError::Publish(message));
             }
         }
         // Each write's plan-time cache invalidation ran before the rows were
@@ -251,7 +273,10 @@ pub async fn run_transaction(
         }
     }
 
-    Ok(TransactionOutcome { result: last })
+    Ok(TransactionOutcome {
+        result: last,
+        reservation,
+    })
 }
 
 /// Makes positional parameters reusable across transaction statements.
@@ -290,19 +315,19 @@ async fn run_transaction_statement(
         .await
 }
 
-/// A prepared transaction: the installed [`CayenneTransaction`] plus each
+/// A prepared transaction: the installed engine transaction plus each
 /// written table's [`TableReference`] (for the post-commit results-cache
 /// invalidation).
 struct TransactionHandle {
     /// The transaction shared with the write path via the request context.
-    txn: CayenneTransaction,
+    txn: Arc<dyn EngineTransaction>,
     /// `(table_id, table_ref)` for every written table, invalidated after commit.
     written: Vec<(String, TableReference)>,
 }
 
 /// Identify every table the body reads or writes, validate each write target as
 /// a non-partitioned accelerator-only Cayenne table, capture each participant's
-/// begin token, and install the [`CayenneTransaction`] on the current request
+/// begin token, and install the engine transaction on the current request
 /// context.
 ///
 /// Returns `Ok(None)` for a body with no write (a read-only transaction), or a
@@ -310,13 +335,23 @@ struct TransactionHandle {
 async fn prepare_transaction(
     df: &Arc<DataFusion>,
     inner_sqls: &[String],
+    parameters: Option<&ParamValues>,
 ) -> Result<Option<TransactionHandle>, TransactionError> {
     let session = df.ctx.state();
     let mut write_refs: Vec<TableReference> = Vec::new();
     let mut read_refs: Vec<TableReference> = Vec::new();
+    let dialect = session.config().options().sql_parser.dialect;
     for stmt_sql in inner_sqls {
+        // Table functions run during planning, so substitute their parameters first.
+        let mut statement = session
+            .sql_to_statement(stmt_sql, &dialect)
+            .map_err(TransactionError::Plan)?;
+        crate::datafusion::sql_depth_guard::ensure_statement_within_depth_limits(&statement)
+            .map_err(TransactionError::Plan)?;
+        let _ =
+            bind_table_function_args(&mut statement, parameters).map_err(TransactionError::Plan)?;
         let plan = session
-            .create_logical_plan(stmt_sql)
+            .statement_to_plan(statement)
             .await
             .map_err(TransactionError::Plan)?;
         // A read-only body (`None`) contributes no write ref; a write target
@@ -348,7 +383,12 @@ async fn prepare_transaction(
         return Ok(None);
     }
 
-    let txn = CayenneTransaction::new();
+    let Some(engine) = df.accelerator_engine.as_ref() else {
+        return Err(TransactionError::Rejected(
+            data_accelerator_api::planning::engine_unavailable("run the transaction").to_string(),
+        ));
+    };
+    let txn = engine.begin_transaction();
     let mut written: Vec<(String, TableReference)> = Vec::new();
 
     // Register every write target. It must be an accelerator-only, non-partitioned
@@ -359,12 +399,13 @@ async fn prepare_transaction(
         let table_name = table_ref.table();
         let Some(provider) = resolve_cayenne_staged(df, table_name).await else {
             return Err(TransactionError::Rejected(format!(
-                "transaction target '{table_name}' must be an accelerator-only, non-partitioned Cayenne dataset (configure on_conflict without CDC); other modes route writes to the federated source"
+                "transaction target '{table_name}' must be a non-partitioned Cayenne dataset with 'acceleration.write_mode: acceleration', or 'write_mode: write_back' with 'refresh_mode: changes'; other modes route writes to the federated source"
             )));
         };
-        let token = provider.transaction_write_token().await;
-        let table_id = provider.table_id().to_string();
-        txn.register(table_id.clone(), token, provider);
+        let table_id = txn
+            .register(provider)
+            .await
+            .map_err(TransactionError::Plan)?;
         written.push((table_id, table_ref.clone()));
     }
 
@@ -374,15 +415,13 @@ async fn prepare_transaction(
     // marks the transaction for a fail-closed abort.
     for table_ref in &read_refs {
         if let Some(provider) = resolve_cayenne_staged(df, table_ref.table()).await {
-            let table_id = provider.table_id().to_string();
-            if !txn.is_participant(&table_id) {
-                let token = provider.transaction_write_token().await;
-                txn.register(table_id, token, provider);
-            }
+            txn.register_read(provider)
+                .await
+                .map_err(TransactionError::Plan)?;
         }
     }
 
-    RequestContext::current(AsyncMarker::new().await).insert_extension(txn.clone());
+    txn.install(&RequestContext::current(AsyncMarker::new().await));
     Ok(Some(TransactionHandle { txn, written }))
 }
 
@@ -392,7 +431,7 @@ async fn prepare_transaction(
 async fn resolve_cayenne_staged(
     df: &Arc<DataFusion>,
     table_name: &str,
-) -> Option<CayenneTableProvider> {
+) -> Option<Arc<dyn AcceleratedStore>> {
     let provider = df.get_accelerated_table_provider(table_name).await.ok()?;
     let accel = spice_table::find_layer::<AcceleratedTable>(
         provider.as_ref(),
@@ -406,7 +445,7 @@ async fn resolve_cayenne_staged(
         return None;
     }
     match extract_cayenne_write_target(&accel.get_accelerator()) {
-        Some(CayenneWriteTarget::Staged(cayenne)) => Some(*cayenne),
+        Some(CayenneWriteTarget::Staged(store)) => Some(store),
         _ => None,
     }
 }

@@ -79,6 +79,34 @@ pub fn begin_shutdown() {
     CDC_SHUTDOWN_EPOCH.send_modify(|epoch| *epoch += 1);
 }
 
+/// Datasets that stop consuming their change source on purpose, by name: another
+/// Spice instance writes them now (see [`release_dataset`]).
+static RELEASED_DATASETS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Dataset `dataset` stops consuming its change source on purpose, because
+/// another Spice instance writes its acceleration now: the stream the runtime is
+/// about to stop is a departure, not a stalled consumer. Called just before the
+/// stream is stopped; the source consumes the mark when it sees the stream go
+/// ([`take_released_dataset`]), and a dataset that joins its source again
+/// clears it ([`clear_released_dataset`]).
+pub fn release_dataset(dataset: &str) {
+    RELEASED_DATASETS.lock().insert(dataset.to_string());
+}
+
+/// Whether `dataset` was released with [`release_dataset`] since it last
+/// joined its source, consuming the mark.
+#[must_use]
+pub fn take_released_dataset(dataset: &str) -> bool {
+    RELEASED_DATASETS.lock().remove(dataset)
+}
+
+/// `dataset` consumes its change source again: a mark left by
+/// [`release_dataset`] no longer describes it.
+pub fn clear_released_dataset(dataset: &str) {
+    RELEASED_DATASETS.lock().remove(dataset);
+}
+
 /// The current shutdown epoch. Long-running CDC sources capture this at
 /// stream start and stop once it changes.
 #[must_use]
@@ -325,6 +353,12 @@ pub enum ChangeBatchError {
     DeferredBatchConsumed,
     #[snafu(display("Failed to build deferred change batch: {message}"))]
     DeferredBuild { message: String },
+    #[snafu(display(
+        "Cannot project change batch for index maintenance: unknown change operation '{op}'. \
+         An index cannot tell whether to add or remove the row, so it is not applied. This is a \
+         connector bug — the change stream emitted an operation code outside c/u/d/r/t"
+    ))]
+    UnknownOperation { op: String },
 }
 
 #[derive(Debug)]
@@ -338,8 +372,14 @@ pub enum StreamError {
     Flight(String),
     /// Error from the Arrow library, such as failure during batch processing or manipulation.
     Arrow(String),
-    /// External error not originating from `ChangesStream` core logic, such as index processing failure.
+    /// External error not originating from `ChangesStream` core logic.
     External(String),
+    /// A change that could not be prepared for the dataset's indexes (its rows could
+    /// not be built, or an index refused them), that its source does not deliver again:
+    /// a change from a source whose later commits move past every earlier change, or any
+    /// rebuild. The change is not applied, so the consumer stops the stream rather than
+    /// read past it.
+    Index(String),
     /// Error surfaced by a data-source connector's change stream: the connector
     /// names itself (`connector`) and attaches its own concrete error as the boxed
     /// `source` cause, keeping this CDC contract connector-agnostic.
@@ -374,6 +414,19 @@ impl From<ChangeBatchError> for StreamError {
     }
 }
 
+/// Stands in for a source value in a decode error, showing only its length.
+///
+/// Change-stream rows can hold credentials, and stream errors are logged
+/// verbatim, so decode errors name the column and the kind of failure but
+/// never quote the value. Format it with `{:?}`.
+pub struct RedactedValue(pub usize);
+
+impl std::fmt::Debug for RedactedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{}-byte value not shown>", self.0)
+    }
+}
+
 impl std::fmt::Display for StreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -383,6 +436,7 @@ impl std::fmt::Display for StreamError {
             StreamError::Flight(e) => write!(f, "Arrow Flight error: {e}"),
             StreamError::Arrow(e) => write!(f, "Arrow error: {e}"),
             StreamError::External(e) => write!(f, "External error: {e}"),
+            StreamError::Index(e) => write!(f, "Change not applied: {e}"),
             StreamError::Connector { connector, source } => {
                 write!(f, "{connector} error: {source}")
             }
@@ -404,6 +458,15 @@ pub trait CommitChange {
     /// deferral on this returning `true`, or a crash could lose data that the
     /// source can no longer re-stream.
     fn supports_deferral(&self) -> bool {
+        false
+    }
+
+    /// Whether the source delivers this change again, or reports it to the writer that
+    /// sent it, when the committer is dropped without running: each change is
+    /// acknowledged on its own, so a later commit cannot move past it. Defaults to
+    /// `false`: a source with a position (a log sequence number, an offset) commits past
+    /// every earlier change.
+    fn redelivered_when_dropped(&self) -> bool {
         false
     }
 
@@ -438,6 +501,18 @@ pub trait CommitChange {
     /// override this to `true`.
     fn is_no_op(&self) -> bool {
         false
+    }
+
+    /// Write the source position this commit acknowledges to the dataset's
+    /// position store, without acknowledging the source. An accelerator whose
+    /// metastore commits the position in the same record as the data it covers
+    /// runs the returned future inside that commit, before [`Self::commit`].
+    /// `None` when the source keeps no such position. The future owns what it
+    /// needs, so no lock is held while it runs.
+    fn record_position(
+        &self,
+    ) -> Option<futures::future::BoxFuture<'static, Result<(), CommitError>>> {
+        None
     }
 }
 
@@ -581,6 +656,9 @@ fn reported_again(error: &ChangeBatchError) -> ChangeBatchError {
         ChangeBatchError::DeferredBuild { message } => ChangeBatchError::DeferredBuild {
             message: message.clone(),
         },
+        ChangeBatchError::UnknownOperation { op } => {
+            ChangeBatchError::UnknownOperation { op: op.clone() }
+        }
         ChangeBatchError::Arrow { .. } => ChangeBatchError::DeferredBuild {
             message: error.to_string(),
         },
@@ -790,9 +868,19 @@ pub struct ChangeEnvelope {
     change_batch: LazyChangeBatch,
     is_dataset_ready: bool,
     history_unavailable: bool,
+    snapshot_rows: bool,
 }
 
 impl ChangeEnvelope {
+    /// Whether the source delivers this change again, or reports it to its writer, if
+    /// it is dropped unapplied (see [`CommitChange::redelivered_when_dropped`]). Never for a
+    /// change sent after the source lost its history (a rebuild): the source's record of
+    /// what it applied no longer describes the table, so it must not be read past.
+    #[must_use]
+    pub fn redelivered_when_dropped(&self) -> bool {
+        !self.history_unavailable && self.change_committer.redelivered_when_dropped()
+    }
+
     #[must_use]
     pub fn new(
         change_committer: Box<dyn CommitChange + Send + Sync>,
@@ -804,6 +892,7 @@ impl ChangeEnvelope {
             change_batch: LazyChangeBatch::ready(change_batch),
             is_dataset_ready,
             history_unavailable: false,
+            snapshot_rows: false,
         }
     }
 
@@ -826,6 +915,7 @@ impl ChangeEnvelope {
             change_batch: LazyChangeBatch::from_rows(rows),
             is_dataset_ready,
             history_unavailable: false,
+            snapshot_rows: false,
         }
     }
 
@@ -895,7 +985,7 @@ impl ChangeEnvelope {
     }
 
     /// Separate source acknowledgement and control from row storage without
-    /// decoding. The source retains the committer and both control flags.
+    /// decoding. The source retains the committer and all control flags.
     #[must_use]
     pub fn into_lazy_parts(self) -> LazyChangeEnvelopeParts {
         (
@@ -903,6 +993,7 @@ impl ChangeEnvelope {
             self.change_batch,
             self.is_dataset_ready,
             self.history_unavailable,
+            self.snapshot_rows,
         )
     }
 
@@ -919,6 +1010,7 @@ impl ChangeEnvelope {
             batch,
             self.is_dataset_ready,
             self.history_unavailable,
+            self.snapshot_rows,
         ))
     }
 
@@ -952,13 +1044,31 @@ impl ChangeEnvelope {
         change_batch: ChangeBatch,
         is_dataset_ready: bool,
         history_unavailable: bool,
+        snapshot_rows: bool,
     ) -> Self {
         Self {
             change_committer,
             change_batch: LazyChangeBatch::ready(change_batch),
             is_dataset_ready,
             history_unavailable,
+            snapshot_rows,
         }
+    }
+
+    /// Mark rows from a consistent snapshot of a table with a primary key.
+    /// Every operation must be an insert, keys must be distinct across the whole
+    /// snapshot, and the committer must acknowledge no source position. The
+    /// source publishes its position in a separate, unmarked boundary envelope.
+    #[must_use]
+    pub fn with_snapshot_rows(mut self) -> Self {
+        self.snapshot_rows = true;
+        self
+    }
+
+    /// Whether these rows satisfy the snapshot contract in [`Self::with_snapshot_rows`].
+    #[must_use]
+    pub fn is_snapshot_rows(&self) -> bool {
+        self.snapshot_rows
     }
 
     /// Whether the accelerator must be rebuilt from the source before this
@@ -1023,19 +1133,26 @@ impl ChangeEnvelope {
 }
 
 /// The parts of a consumed [`ChangeEnvelope`]: committer, built change batch,
-/// dataset-ready flag, and rebuild-required flag.
+/// dataset-ready flag, rebuild-required flag, and snapshot-rows flag.
 ///
 /// Every field is carried explicitly rather than defaulted on reconstruction:
 /// a consumer that decomposes an envelope and rebuilds it (indexing, embedding,
 /// full-text wrapping) must forward the flags, and dropping one is a silent
 /// correctness bug rather than a compile error if the tuple hides it. See
 /// [`ChangeEnvelope::history_unavailable`].
-pub type ChangeEnvelopeParts = (Box<dyn CommitChange + Send + Sync>, ChangeBatch, bool, bool);
+pub type ChangeEnvelopeParts = (
+    Box<dyn CommitChange + Send + Sync>,
+    ChangeBatch,
+    bool,
+    bool,
+    bool,
+);
 
-/// Source acknowledgement, lazy row payload, readiness, and rebuild control.
+/// Source acknowledgement, lazy rows, readiness, rebuild, and snapshot controls.
 pub type LazyChangeEnvelopeParts = (
     Box<dyn CommitChange + Send + Sync>,
     LazyChangeBatch,
+    bool,
     bool,
     bool,
 );
@@ -1330,19 +1447,20 @@ pub fn build_ready_signal_envelope(schema: &SchemaRef) -> Result<ChangeEnvelope,
 /// happened, so the next start finds the same unusable position and re-reads the
 /// whole table again — on every restart of a dataset whose source is quiet. A
 /// source with a position to record should build the envelope itself around its
-/// own committer (`ChangeEnvelope::from_parts(committer, batch, false, true)`),
+/// own committer (`ChangeEnvelope::from_parts(committer, batch, false, true, false)`),
 /// which also keeps it out of the consumer's zero-row heartbeat stripping. Use
 /// this only when there is genuinely no position to persist.
 pub fn build_history_unavailable_envelope(
     schema: &SchemaRef,
 ) -> Result<ChangeEnvelope, ChangeBatchError> {
-    let (committer, batch, is_dataset_ready, _) =
+    let (committer, batch, is_dataset_ready, _, _) =
         build_heartbeat_envelope(schema, None, false)?.into_parts()?;
     Ok(ChangeEnvelope::from_parts(
         committer,
         batch,
         is_dataset_ready,
         true,
+        false,
     ))
 }
 
@@ -1780,6 +1898,49 @@ impl ChangeBatch {
         Some(record_batch)
     }
 
+    /// Project this change batch into the operations an [`spice_table::Index`]
+    /// maintains: the upsert rows (create/update/read), the delete rows, and
+    /// whether the batch truncates — in original row order.
+    ///
+    /// `op` is the sole authority on what a row is (see [`Self::before_batch`]);
+    /// an unknown op is a typed error rather than a guess, because misclassifying
+    /// it would index a row that should be deleted, or the reverse.
+    ///
+    /// Rows are not coalesced per key: the upsert and delete rows keep their
+    /// original positions so the caller can materialize the upsert data and the
+    /// delete keys, and scatter the augmented output back into the full change
+    /// batch for the accelerator.
+    ///
+    /// # Errors
+    /// Returns [`ChangeBatchError::UnknownOperation`] for an op outside c/u/d/r/t.
+    pub fn index_change_set(&self) -> Result<IndexChangeSet, ChangeBatchError> {
+        let num_rows = self.record.num_rows();
+
+        let pk_columns: Arc<[String]> = if num_rows == 0 {
+            Arc::from(Vec::<String>::new())
+        } else {
+            Arc::from(self.primary_keys(0))
+        };
+
+        let mut truncated = false;
+        let mut upsert_rows: Vec<usize> = Vec::new();
+        let mut delete_rows: Vec<usize> = Vec::new();
+        for row in 0..num_rows {
+            match classify_op(&self.op(row))? {
+                RowClass::Upsert => upsert_rows.push(row),
+                RowClass::Delete => delete_rows.push(row),
+                RowClass::Truncate => truncated = true,
+            }
+        }
+
+        Ok(IndexChangeSet::new(
+            pk_columns,
+            Arc::from(upsert_rows),
+            Arc::from(delete_rows),
+            truncated,
+        ))
+    }
+
     /// Accepts both the base [`changes_schema`] and the before-image-carrying
     /// [`changes_schema_with_before`], so a source that gains before-images does
     /// not break consumers (or sources) that never had them.
@@ -1814,6 +1975,102 @@ impl ChangeBatch {
         }
 
         Ok(())
+    }
+}
+
+/// A CDC change batch split into the operations an `spice_table::Index`
+/// maintains: which rows to (re)index, which rows to delete, and whether to
+/// truncate.
+///
+/// It is pure *metadata*: the row positions of the upserts and the deletes, the
+/// primary-key columns, and the truncate flag. It holds no row data — the caller
+/// owns the change batch and materializes the upsert data and the delete keys
+/// from these indices, so there is one materialization site and upserts and
+/// deletes are described the same way.
+///
+/// Rows are partitioned by `op` — create/update/read are upserts, delete is a
+/// delete, truncate sets the flag — in the change batch's original row order,
+/// *not* coalesced per key: the upsert rows keep their positions so the augmented
+/// output can be scattered back into the full change batch for the accelerator.
+#[derive(Clone, Debug)]
+pub struct IndexChangeSet {
+    primary_key_columns: Arc<[String]>,
+    upsert_rows: Arc<[usize]>,
+    delete_rows: Arc<[usize]>,
+    truncated: bool,
+}
+
+impl IndexChangeSet {
+    /// Construct a change set from already-partitioned parts.
+    /// [`ChangeBatch::index_change_set`] is the sole caller.
+    #[must_use]
+    pub fn new(
+        primary_key_columns: Arc<[String]>,
+        upsert_rows: Arc<[usize]>,
+        delete_rows: Arc<[usize]>,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            primary_key_columns,
+            upsert_rows,
+            delete_rows,
+            truncated,
+        }
+    }
+
+    /// The primary-key column names (uniform for the batch), for projecting the
+    /// delete rows down to the keys `Index::delete_by_keys` expects.
+    #[must_use]
+    pub fn primary_key_columns(&self) -> &Arc<[String]> {
+        &self.primary_key_columns
+    }
+
+    /// Original row indices of the upsert rows. The caller seeds the augmentation
+    /// accumulator by taking these rows from the change batch's data, and scatters
+    /// the augmented result back to these same positions.
+    #[must_use]
+    pub fn upsert_rows(&self) -> &Arc<[usize]> {
+        &self.upsert_rows
+    }
+
+    /// Original row indices of the delete rows. The caller takes these rows,
+    /// projected to [`Self::primary_key_columns`], as the delete keys.
+    #[must_use]
+    pub fn delete_rows(&self) -> &Arc<[usize]> {
+        &self.delete_rows
+    }
+
+    /// Whether the batch truncated the table (clear the index first).
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Whether this change set carries no index work at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.truncated && self.upsert_rows.is_empty() && self.delete_rows.is_empty()
+    }
+}
+
+/// How a change row maps onto the operation classes an index maintains.
+enum RowClass {
+    /// Create / Update / Read (snapshot): the after-image must be (re)indexed.
+    Upsert,
+    /// Delete: the key must be removed from the index.
+    Delete,
+    /// Truncate: the whole index must be cleared.
+    Truncate,
+}
+
+fn classify_op(op: &ChangeOperation) -> Result<RowClass, ChangeBatchError> {
+    match op {
+        ChangeOperation::Create | ChangeOperation::Update | ChangeOperation::Read => {
+            Ok(RowClass::Upsert)
+        }
+        ChangeOperation::Delete => Ok(RowClass::Delete),
+        ChangeOperation::Truncate => Ok(RowClass::Truncate),
+        ChangeOperation::Unknown(op) => UnknownOperationSnafu { op: op.clone() }.fail(),
     }
 }
 
@@ -1898,6 +2155,41 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Fields, Schema};
     use arrow_array::{Int32Array, StringArray};
     use std::sync::Arc;
+
+    struct Redelivered;
+
+    #[async_trait]
+    impl CommitChange for Redelivered {
+        async fn commit(&self) -> std::result::Result<(), CommitError> {
+            Ok(())
+        }
+
+        fn redelivered_when_dropped(&self) -> bool {
+            true
+        }
+    }
+
+    /// A rebuild is read past by no consumer, even when its source delivers changes again.
+    #[test]
+    fn a_rebuild_is_not_redelivered_when_dropped() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let data = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .expect("batch builds");
+        let change = || wrap_data_as_change_batch(&schema, &data).expect("rows wrap");
+        let create = ChangeEnvelope::new(Box::new(Redelivered), change(), false);
+        let rebuild = ChangeEnvelope::from_parts(
+            Box::new(Redelivered),
+            change().with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+        assert!(create.redelivered_when_dropped());
+        assert!(!rebuild.redelivered_when_dropped());
+    }
 
     fn before_image_test_schema() -> Schema {
         Schema::new(vec![
@@ -2338,6 +2630,90 @@ mod tests {
         assert_eq!(data_column.len(), 3);
         assert_eq!(data_column.num_columns(), 2);
     }
+
+    /// A base-schema change batch whose single `id` column is both the primary
+    /// key and the data, one row per `(op, id)`.
+    fn keyed_change_batch(rows: &[(&str, i32)]) -> ChangeBatch {
+        use arrow_array::StructArray;
+        use arrow_array::builder::{ListBuilder, StringBuilder};
+
+        let table = Schema::new(vec![Field::new("id", DataType::Int32, true)]);
+        let wrapper = changes_schema(&table);
+
+        let data = StructArray::from(vec![(
+            Arc::new(Field::new("id", DataType::Int32, true)),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+            )) as arrow_array::ArrayRef,
+        )]);
+
+        let mut pk_builder = ListBuilder::new(StringBuilder::new())
+            .with_field(Arc::new(Field::new("item", DataType::Utf8, false)));
+        for _ in rows {
+            pk_builder.values().append_value("id");
+            pk_builder.append(true);
+        }
+
+        let record = RecordBatch::try_new(
+            Arc::new(wrapper),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+                )),
+                Arc::new(pk_builder.finish()) as arrow_array::ArrayRef,
+                Arc::new(data),
+            ],
+        )
+        .expect("keyed change batch must match the base wrapper schema");
+        ChangeBatch::try_new(record).expect("keyed change batch should validate")
+    }
+
+    #[test]
+    fn index_change_set_splits_ops_by_operation() {
+        // create id=1, update id=2, delete id=3, create id=1 again.
+        let batch = keyed_change_batch(&[("c", 1), ("u", 2), ("d", 3), ("c", 1)]);
+        let cs = batch.index_change_set().expect("projection succeeds");
+
+        assert_eq!(
+            cs.primary_key_columns().as_ref(),
+            &["id".to_string()],
+            "primary key columns come from the change batch"
+        );
+
+        // Rows keep their original positions — not coalesced — so the
+        // create/update/create rows are the upserts and the delete row (index 2)
+        // is the delete. The caller materializes data and keys from these indices.
+        assert_eq!(cs.upsert_rows().as_ref(), &[0usize, 1, 3]);
+        assert_eq!(
+            cs.delete_rows().as_ref(),
+            &[2usize],
+            "only id=3 (row 2) deletes"
+        );
+        assert!(!cs.truncated());
+    }
+
+    #[test]
+    fn index_change_set_rejects_unknown_operation() {
+        let batch = keyed_change_batch(&[("x", 1)]);
+        let err = batch
+            .index_change_set()
+            .expect_err("an unknown op cannot be classified");
+        assert!(
+            matches!(err, ChangeBatchError::UnknownOperation { .. }),
+            "unknown op must be a typed error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn index_change_set_projects_before_image_batches() {
+        // `before_image_batch`: row 0 create (id=1), row 1 update (id=2). Both are
+        // upserts; the before-image column does not change the projection.
+        let batch = before_image_batch();
+        let cs = batch.index_change_set().expect("projection succeeds");
+
+        assert_eq!(cs.upsert_rows().as_ref(), &[0usize, 1]);
+        assert!(cs.delete_rows().is_empty(), "no deletes in the batch");
+    }
 }
 
 #[cfg(test)]
@@ -2461,7 +2837,7 @@ mod deferred_tests {
             },
             true,
         );
-        let (_committer, batch, ready, _) = env.into_parts().expect("into_parts builds ok");
+        let (_committer, batch, ready, _, _) = env.into_parts().expect("into_parts builds ok");
         assert_eq!(batch.record.num_rows(), 1);
         assert!(ready);
         assert_eq!(builds.load(Ordering::SeqCst), 1);
@@ -2534,7 +2910,7 @@ mod deferred_tests {
         assert_eq!(
             parts
                 .iter()
-                .map(|(_, batch, _, _)| batch.record.num_rows())
+                .map(|(_, batch, _, _, _)| batch.record.num_rows())
                 .collect::<Vec<_>>(),
             vec![1, 2, 3],
             "burst order must be preserved — committers pair with their batches"
@@ -2559,7 +2935,7 @@ mod deferred_tests {
         assert_eq!(
             parts
                 .iter()
-                .map(|(_, batch, ready, _)| (batch.record.num_rows(), *ready))
+                .map(|(_, batch, ready, _, _)| (batch.record.num_rows(), *ready))
                 .collect::<Vec<_>>(),
             vec![(2, false), (4, true)]
         );
@@ -2662,7 +3038,7 @@ mod deferred_tests {
         assert_eq!(
             parts
                 .iter()
-                .map(|(_, batch, _, _)| batch.record.num_rows())
+                .map(|(_, batch, _, _, _)| batch.record.num_rows())
                 .collect::<Vec<_>>(),
             vec![1, 2, 3],
             "group order must be preserved — committers pair with their batches"
@@ -3082,7 +3458,7 @@ mod deferred_tests {
         // snapshot-boundary pattern) must NOT be treated as a heartbeat: its
         // commit persists source progress and needs durability-then-commit
         // ordering.
-        let (_, boundary_batch, _, _) = build_heartbeat_envelope(&schema, None, false)
+        let (_, boundary_batch, _, _, _) = build_heartbeat_envelope(&schema, None, false)
             .expect("boundary batch builds")
             .into_parts()
             .expect("already built");

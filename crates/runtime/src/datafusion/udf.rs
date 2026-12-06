@@ -39,10 +39,9 @@ use runtime_datafusion_udfs::{ai::Ai, embed};
 use runtime_datafusion_udfs::{ai::AI_UDF_NAME, embed::EMBED_UDF_NAME};
 use runtime_query_engine::query_engine::QueryEngine;
 use runtime_search::full_text_udtf::TextSearchTableFunc;
-use runtime_search::rerank::{RERANK_UDTF_NAME, RerankTableFunc};
+use runtime_search::rerank::{RERANK_UDTF_NAME, RerankModelStores, RerankTableFunc};
 use runtime_search::rrf;
 use runtime_search::rrf::RRF_UDF_NAME;
-use runtime_search::search_engine::parse_explicit_primary_keys;
 use runtime_search::udtf::{TEXT_SEARCH_UDTF_NAME, VECTOR_SEARCH_UDTF_NAME};
 use runtime_secrets::{ExposeSecret, get_params_with_secrets};
 #[cfg(not(feature = "models"))]
@@ -89,7 +88,8 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
         Arc::new(ExecutorTableFunc::new(Arc::downgrade(&runtime.df))),
     );
 
-    let explicit_pks = parse_explicit_primary_keys(runtime.app()).await;
+    let explicit_pks = runtime.search_primary_keys.clone();
+    explicit_pks.update(runtime.app()).await;
     ctx.register_udf(
         VectorSearchTableFunc::new(Arc::downgrade(&runtime.df), explicit_pks.clone()).into(),
     );
@@ -114,21 +114,18 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
     // actual `FROM rerank(...)` implementation).
     let weak_df: std::sync::Weak<dyn runtime_query_engine::query_engine::QueryEngine> =
         Arc::downgrade(&runtime.df) as _;
+    let rerank_models = RerankModelStores {
+        rerankers: runtime.rerankers(),
+        chat_models: runtime.completion_llms(),
+        evaluate_models: runtime.evaluate_models(),
+        capabilities: runtime.model_capabilities(),
+    };
     ctx.register_udf(
-        RerankTableFunc::new(
-            std::sync::Weak::clone(&weak_df),
-            runtime.rerankers(),
-            runtime.completion_llms(),
-        )
-        .into(),
+        RerankTableFunc::new(std::sync::Weak::clone(&weak_df), rerank_models.clone()).into(),
     );
     ctx.register_udtf(
         RERANK_UDTF_NAME,
-        Arc::new(RerankTableFunc::new(
-            weak_df,
-            runtime.rerankers(),
-            runtime.completion_llms(),
-        )),
+        Arc::new(RerankTableFunc::new(weak_df, rerank_models)),
     );
 
     // `flatten_json_properties` / `flatten_json` / `json_tree` — JSON-Schema
@@ -148,12 +145,18 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
     ctx.register_udtf(JSON_TREE_UDTF_NAME, Arc::new(JsonTreeTableFunc::new()));
     ctx.register_udf(JsonTreeScalar::new().into());
 
+    // OTLP metrics store time-series aggregates (#15060).
+    ctx.register_udaf(runtime_datafusion_udfs::timeseries::HistogramQuantile::new().into());
+    ctx.register_udaf(runtime_datafusion_udfs::timeseries::CounterGrowth::increase().into());
+    ctx.register_udaf(runtime_datafusion_udfs::timeseries::CounterGrowth::rate().into());
+
     #[cfg(feature = "models")]
     {
         ctx.register_udf(embed::Embed::new(runtime.embeds()).into());
         ctx.register_udf(
             Ai::new(
                 runtime.completion_llms(),
+                runtime.model_capabilities(),
                 runtime.model_rate_controllers(),
                 runtime.status(),
             )
@@ -161,6 +164,23 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
             .into_scalar_udf(),
         );
     }
+
+    // `ai_if`, `ai_probability`, `ai_classify`, `ai_score` and `ai_decide`, answered by
+    // the decision and chat models in the evaluation store, with the planner rules that
+    // place their model calls. Registered once per runtime, so the rules are appended
+    // once.
+    runtime_decide::DecisionFunctions::new(
+        runtime.evaluate_models(),
+        runtime.model_capabilities(),
+        runtime.status(),
+    )
+    .register(ctx);
+
+    // Places the remaining async calls (`ai`, async user functions). Runs after the
+    // decision rule, which places decision calls itself.
+    ctx.add_optimizer_rule(Arc::new(
+        runtime_datafusion_udfs::async_placement::AsyncCallPlacement,
+    ));
 
     in_tracing_context_async(register_user_functions(runtime, ctx)).await;
 }
@@ -197,7 +217,8 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
 
     warn_beta_once();
 
-    let enabled_functions = enabled_function_declarations(&app.functions);
+    let enabled_functions =
+        refuse_sidecar_code_functions(runtime, enabled_function_declarations(&app.functions));
     if enabled_functions.is_empty() {
         return;
     }
@@ -230,7 +251,7 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
                 upsert_user_function_info(info_from_decl(&decl));
                 tracing::info!(
                     name = %decl.name,
-                    from = %decl.from,
+                    from = %user_function_display_from(&decl),
                     "Registered user function"
                 );
                 functions_to_expose_as_tools.push(decl);
@@ -252,7 +273,7 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
                 upsert_user_function_info(info_from_decl(&decl));
                 tracing::info!(
                     name = %decl.name,
-                    from = %decl.from,
+                    from = %user_function_display_from(&decl),
                     "Registered user table function"
                 );
                 if decl.as_tool {
@@ -346,13 +367,51 @@ pub fn registered_table_udf_name(ctx: &SessionContext, name: &str) -> Option<Str
         .cloned()
 }
 
-fn function_executes_code(decl: &Function) -> bool {
-    let scheme = decl
-        .from
+/// The `from` scheme of a function declaration, lowercased: `sql`, `http`, `wasm`, ...
+fn function_scheme(decl: &Function) -> String {
+    decl.from
         .split_once(':')
         .map_or(decl.from.as_str(), |(scheme, _)| scheme)
-        .to_ascii_lowercase();
-    matches!(scheme.as_str(), "http" | "https")
+        .to_ascii_lowercase()
+}
+
+fn function_executes_code(decl: &Function) -> bool {
+    matches!(function_scheme(decl).as_str(), "http" | "https")
+}
+
+/// Whether a sidecar refuses this declaration. HTTP and WebAssembly functions
+/// run code or make requests from inside the sidecar, which guards its
+/// application's access to the cluster. SQL functions are queries over the
+/// sidecar's own catalog and are kept.
+fn sidecar_refuses_function(decl: &Function) -> bool {
+    matches!(function_scheme(decl).as_str(), "http" | "https" | "wasm")
+}
+
+/// The error logged for each function a sidecar refuses to register.
+fn sidecar_refused_function_message(name: &str) -> String {
+    format!(
+        "Function '{name}' was not registered, so queries that call it fail: a sidecar does not run \
+         HTTP or WebAssembly functions. Remove it from the sidecar's Spicepod, or start Spice \
+         without `--role sidecar`."
+    )
+}
+
+/// On a sidecar, drops the declarations [`sidecar_refuses_function`] refuses,
+/// logging each; on any other role, returns `functions` unchanged.
+fn refuse_sidecar_code_functions(
+    runtime: &crate::Runtime,
+    mut functions: Vec<Function>,
+) -> Vec<Function> {
+    if runtime.role() == crate::config::Role::Sidecar {
+        functions.retain(|decl| {
+            let refused = sidecar_refuses_function(decl);
+            if refused {
+                tracing::error!("{}", sidecar_refused_function_message(&decl.name));
+            }
+            !refused
+        });
+    }
+    functions
 }
 
 fn enabled_function_declarations(functions: &[Function]) -> Vec<Function> {
@@ -397,12 +456,27 @@ pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static st
     }
 }
 
+/// A function's `from` as the runtime reports it: in its registration log line,
+/// `list_udfs()`, `/v1/functions` and the schema context NSQL sends a model.
+///
+/// An HTTP function's endpoint URL can carry a credential — `user:password@` or a
+/// signed or keyed query parameter (`?token=`, `?sig=`) — and every one of those
+/// readers is wider than the operator who wrote the Spicepod: a read-only API key, a
+/// log pipeline, a model provider. So the URL is reported the way `/v1/datasets`
+/// reports a dataset's `from`, through
+/// [`redact_source_credentials`](crate::http::v1::redact_source_credentials): the
+/// userinfo removed and secret query values replaced, everything else as written. The
+/// request still goes to the URL as written.
+pub(crate) fn user_function_display_from(decl: &Function) -> String {
+    crate::http::v1::redact_source_credentials(&decl.from)
+}
+
 fn info_from_decl(decl: &Function) -> UserFunctionInfo {
     UserFunctionInfo {
         name: decl.name.clone(),
         kind: decl.kind.as_str().to_string(),
         volatility: effective_user_function_volatility(decl).to_string(),
-        from: decl.from.clone(),
+        from: user_function_display_from(decl),
         description: decl.description.clone(),
     }
 }
@@ -415,13 +489,19 @@ fn info_from_decl(decl: &Function) -> UserFunctionInfo {
 /// keeps evaluating a dropped or redefined function's own body no matter
 /// what the session context now holds for that name. Dataset and view
 /// registration already discard them for the same reason.
+///
+/// Discards the cached query results too. A result is keyed by its query, not
+/// by the definitions of the functions it called, and a `cache_key_type: sql`
+/// hit is served before the query is planned, so a result computed with the
+/// old definition (or while a now-`volatile` function was `immutable`) would
+/// otherwise keep being served until it expires.
 pub async fn apply_function_diff(
     runtime: &crate::Runtime,
     current_app: &Arc<app::App>,
     new_app: &Arc<app::App>,
 ) {
     if apply_function_diff_inner(runtime, current_app, new_app).await {
-        runtime.df.clear_cached_plans().await;
+        runtime.df.clear_cached_plans_and_results().await;
     }
 }
 
@@ -505,6 +585,7 @@ async fn apply_function_diff_inner(
         })
         .cloned()
         .collect::<Vec<_>>();
+    let functions_to_register = refuse_sidecar_code_functions(runtime, functions_to_register);
     let functions_to_register =
         resolve_function_params(runtime.secrets(), &functions_to_register).await;
     let (built, errors) =
@@ -533,7 +614,7 @@ async fn apply_function_diff_inner(
                     add_code_executing_function(&next.name);
                 }
                 upsert_user_function_info(info_from_decl(&next));
-                tracing::info!(name = %next.name, from = %next.from, "Registered user function");
+                tracing::info!(name = %next.name, from = %user_function_display_from(&next), "Registered user function");
                 functions_to_expose_as_tools.push(next);
             }
             runtime_datafusion_udfs::user_functions::BuiltFunction::Table(udtf) => {
@@ -552,7 +633,7 @@ async fn apply_function_diff_inner(
                     add_code_executing_function(&next.name);
                 }
                 upsert_user_function_info(info_from_decl(&next));
-                tracing::info!(name = %next.name, from = %next.from, "Registered user table function");
+                tracing::info!(name = %next.name, from = %user_function_display_from(&next), "Registered user table function");
                 if next.as_tool {
                     tracing::warn!(name = %next.name, "User table functions cannot be exposed as tools; skipping tool exposure");
                 }
@@ -581,6 +662,7 @@ pub struct UserFunctionInfo {
     pub name: String,
     pub kind: String,
     pub volatility: String,
+    /// The declaration's `from` without credentials; see [`user_function_display_from`].
     pub from: String,
     pub description: Option<String>,
 }
@@ -682,6 +764,7 @@ mod deny_list_registration_tests {
         inner_product::INNER_PRODUCT_UDF_NAME,
         l2_distance::{L2_DISTANCE_UDF_NAME, L2_SQUARED_DISTANCE_UDF_NAME},
         l2_norm::L2_NORM_UDF_NAME,
+        timeseries::{HISTOGRAM_QUANTILE_UDAF_NAME, INCREASE_UDAF_NAME, RATE_UDAF_NAME},
         truncate::TRUNCATE_SCALAR_UDF_NAME,
     };
     use runtime_datafusion_udfs::{
@@ -711,6 +794,9 @@ mod deny_list_registration_tests {
             L2_SQUARED_DISTANCE_UDF_NAME,
             L2_NORM_UDF_NAME,
             TRUNCATE_SCALAR_UDF_NAME,
+            HISTOGRAM_QUANTILE_UDAF_NAME,
+            INCREASE_UDAF_NAME,
+            RATE_UDAF_NAME,
             OBJ_DESCRIPTION_UDF_NAME,
             COL_DESCRIPTION_UDF_NAME,
             EMBED_UDF_NAME,
@@ -721,6 +807,16 @@ mod deny_list_registration_tests {
             FLATTEN_JSON_UDTF_NAME,
             JSON_TREE_UDTF_NAME,
             RERANK_UDTF_NAME,
+            runtime_decide::AI_IF_NAME,
+            runtime_decide::AI_PROBABILITY_NAME,
+            runtime_decide::AI_CLASSIFY_NAME,
+            runtime_decide::AI_SCORE_NAME,
+            runtime_decide::AI_DECIDE_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_ADD_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_SUB_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_MUL_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_SUM_PLUS_COUNT_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_SUM_WIDEN_UDF_NAME,
         ]
         .iter()
         .map(ToString::to_string)
@@ -845,7 +941,33 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         }
+    }
+
+    /// A sidecar refuses the function schemes that run code or make requests,
+    /// and keeps SQL functions. The message names the function and the fix.
+    #[test]
+    fn sidecar_refuses_http_and_wasm_functions() {
+        for (from, refused) in [
+            ("sql", false),
+            ("SQL", false),
+            ("http://functions.internal/score", true),
+            ("https://functions.internal/score", true),
+            ("HTTPS://functions.internal/score", true),
+            ("wasm", true),
+            ("wasm:module", true),
+        ] {
+            let mut decl = test_user_function("f", true);
+            decl.from = from.to_string();
+            assert_eq!(sidecar_refuses_function(&decl), refused, "{from}");
+        }
+        assert_eq!(
+            sidecar_refused_function_message("score"),
+            "Function 'score' was not registered, so queries that call it fail: a sidecar does not \
+             run HTTP or WebAssembly functions. Remove it from the sidecar's Spicepod, or start \
+             Spice without `--role sidecar`."
+        );
     }
 
     #[test]
@@ -996,6 +1118,23 @@ mod tests {
     /// The no-arg probe, for a name answered by name alone.
     fn make_named_expr(name: &str) -> Expr {
         make_named_call(name, vec![])
+    }
+
+    #[test]
+    fn deny_list_blocks_checked_integer_helpers() {
+        let support = deny_spice_specific_functions();
+        for name in [
+            runtime_datafusion::checked_arithmetic::CHECKED_ADD_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_SUB_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_MUL_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_SUM_PLUS_COUNT_UDF_NAME,
+            runtime_datafusion::checked_arithmetic::CHECKED_SUM_WIDEN_UDF_NAME,
+        ] {
+            assert!(
+                !support.supports(&make_named_expr(name), None),
+                "{name} must stay local; remotes do not implement the checked kernels"
+            );
+        }
     }
 
     #[test]
@@ -1164,8 +1303,10 @@ mod tests {
                 !support.supports(&make_named_expr(json_name.as_str()), None),
                 "{json_name} must stay denied for {backend}"
             );
+            // `upper` is a SQLite extra (ASCII-only case folding). `abs` is
+            // still a function both backends evaluate the same way.
             assert!(
-                support.supports(&make_named_expr("upper"), None),
+                support.supports(&make_named_expr("abs"), None),
                 "an ordinary function must still federate to {backend}"
             );
         }
@@ -1450,7 +1591,7 @@ body: \"{body}\"
         // Any hasher works — the key only has to be the same on every lookup.
         let key = cache::key::CacheKey::Query(sql, None)
             .as_raw_key(Box::new(std::hash::DefaultHasher::new()));
-        df.get_or_create_logical_plan(&df.ctx.state(), Some(&key), sql)
+        df.get_or_create_logical_plan(&df.ctx.state(), Some(&key), sql, None)
             .await
             .expect("the query over myscale should plan");
         plans.checkpoint().await;
@@ -1480,7 +1621,7 @@ body: \"{body}\"
         let (runtime, df, plans, key) = runtime_with_cached_plan(&doubling, SQL).await;
 
         let cached = df
-            .get_or_create_logical_plan(&df.ctx.state(), Some(&key), SQL)
+            .get_or_create_logical_plan(&df.ctx.state(), Some(&key), SQL, None)
             .await
             .expect("the cached plan should come back");
         assert_eq!(
@@ -1502,7 +1643,7 @@ body: \"{body}\"
         );
 
         let replanned = df
-            .get_or_create_logical_plan(&df.ctx.state(), Some(&key), SQL)
+            .get_or_create_logical_plan(&df.ctx.state(), Some(&key), SQL, None)
             .await
             .expect("the same SQL should re-plan after the reload");
         assert_eq!(
@@ -1542,7 +1683,7 @@ body: \"{body}\"
         // outcome: the user removed the function. The point is that the query
         // no longer silently answers from the copy the cached plan held.
         let err = df
-            .get_or_create_logical_plan(&df.ctx.state(), Some(&key), SQL)
+            .get_or_create_logical_plan(&df.ctx.state(), Some(&key), SQL, None)
             .await
             .expect_err("the removed function must not resolve after the reload");
         assert!(
@@ -1570,6 +1711,128 @@ body: \"{body}\"
             1,
             "an unchanged function set must not discard cached plans"
         );
+    }
+
+    /// [`app_with_body`]'s function, declared with `volatility`, in an app whose
+    /// SQL results cache is keyed by the query text (`cache_key_type: sql`):
+    /// such a hit is answered before the query is planned.
+    fn app_with_sql_keyed_results_cache(body: &str, volatility: &str) -> Arc<app::App> {
+        let function: Function = yaml::from_str(&format!(
+            "
+name: myscale
+from: sql
+kind: scalar
+volatility: {volatility}
+signature:
+  args: [{{ name: x, type: int64 }}]
+  returns: int64
+body: \"{body}\"
+"
+        ))
+        .expect("the function declaration should parse");
+
+        Arc::new(
+            app::AppBuilder::new("results_cache_function_diff")
+                .with_function(function)
+                .with_runtime(spicepod::component::runtime::Runtime {
+                    functions: spicepod::component::runtime::Functions::enabled(),
+                    caching: spicepod::component::caching::Caching {
+                        sql_results: Some(spicepod::component::caching::SQLResultsCacheConfig {
+                            item_ttl: Some("10m".to_string()),
+                            cache_key_type: spicepod::component::caching::CacheKeyType::Sql,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .build(),
+        )
+    }
+
+    /// Runs `sql` through the query path, results cache included, as a request
+    /// keyed by its SQL text (`cache_key_type: sql`), whose hit is answered before
+    /// the query is planned. Returns the cache status with the single `Int64`
+    /// value it answered.
+    async fn run_through_results_cache(
+        df: &Arc<crate::datafusion::DataFusion>,
+        sql: &str,
+    ) -> (cache::result::CacheStatus, i64) {
+        use runtime_request_context::{CacheControl, CacheKeyType, Protocol, RequestContext};
+
+        let request_context = Arc::new(
+            RequestContext::builder(Protocol::Internal)
+                .with_cache_control(CacheControl::Cache(CacheKeyType::Raw))
+                .build(),
+        );
+        let query = df.query_builder(sql).build();
+        request_context
+            .scope(async move {
+                let result = query.run().await.expect("the query should run");
+                let status = result.cache_status;
+                let batches = result
+                    .collect_batches()
+                    .await
+                    .expect("the query should return rows");
+                let value = batches[0]
+                    .column(0)
+                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                    .value(0);
+                (status, value)
+            })
+            .await
+    }
+
+    /// A cached result is keyed by its query, not by the definitions of the
+    /// functions it called, and a `cache_key_type: sql` hit is answered before
+    /// planning, where the volatility check runs. So a reload that redefines a
+    /// function must discard the cached results, or the old definition's answer
+    /// is replayed until the entry expires, even after the function became
+    /// `volatile`.
+    #[tokio::test]
+    async fn function_diff_discards_cached_results_so_a_redefined_function_is_not_replayed() {
+        use cache::result::CacheStatus;
+        static SQL: &str = "SELECT myscale(21) AS v";
+
+        let doubling = app_with_sql_keyed_results_cache("x * 2", "immutable");
+        let runtime = crate::Runtime::builder()
+            .with_app_opt(Some(Arc::clone(&doubling)))
+            .build()
+            .await;
+        let df = Arc::clone(&runtime.df);
+        assert_eq!(
+            run_through_results_cache(&df, SQL).await,
+            (CacheStatus::CacheMiss, 42)
+        );
+        assert_eq!(
+            run_through_results_cache(&df, SQL).await,
+            (CacheStatus::CacheHit, 42),
+            "precondition: the result must be cached, or the test cannot observe a replay"
+        );
+
+        // Redefined, still `immutable`: the next run computes the new body.
+        let tripling = app_with_sql_keyed_results_cache("x * 3", "immutable");
+        apply_function_diff(&runtime, &doubling, &tripling).await;
+        assert_eq!(
+            run_through_results_cache(&df, SQL).await,
+            (CacheStatus::CacheMiss, 63),
+            "a HIT with 42 replays the result the replaced body computed"
+        );
+        assert_eq!(
+            run_through_results_cache(&df, SQL).await,
+            (CacheStatus::CacheHit, 63)
+        );
+
+        // Now `volatile`: no result may be served from the cache for it.
+        let volatile = app_with_sql_keyed_results_cache("x * 4", "volatile");
+        apply_function_diff(&runtime, &tripling, &volatile).await;
+        for run in 1..=2 {
+            assert_eq!(
+                run_through_results_cache(&df, SQL).await,
+                (CacheStatus::CacheDisabled, 84),
+                "run {run}: a volatile function's results must not be served from the cache"
+            );
+        }
     }
 
     /// Execute a planned query expected to yield a single `Int64` value.

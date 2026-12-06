@@ -158,10 +158,21 @@ impl Default for TransactionBuffer {
 ///     `BinlogValue → Value` conversion itself).
 ///   - A signed `MEDIUMINT` arrives zero-extended from three bytes → its
 ///     negative value (see `sign_extend_mediumint`).
+///   - An `UNSIGNED` integer read as signed, because the table map carried no
+///     signedness → its unsigned value (see `zero_extend_unsigned`).
 ///
 /// Everything else passes through unchanged.
-pub fn normalize_binlog_value(column: &SourceColumn, value: BinlogValue<'_>) -> Result<Value> {
+pub fn normalize_binlog_value(
+    column: &SourceColumn,
+    value: BinlogValue<'_>,
+    signedness: TableMapSignedness,
+) -> Result<Value> {
     if let Some(value) = sign_extend_mediumint(column, &value) {
+        return Ok(value);
+    }
+    if signedness == TableMapSignedness::Absent
+        && let Some(value) = zero_extend_unsigned(column, &value)
+    {
         return Ok(value);
     }
 
@@ -223,15 +234,26 @@ pub fn normalize_binlog_value(column: &SourceColumn, value: BinlogValue<'_>) -> 
     })
 }
 
+/// Whether a table map marks its numeric columns signed or unsigned.
+///
+/// The marks are optional metadata. `MariaDB` writes none by default
+/// (`binlog_row_metadata = NO_LOG`), and neither does `MySQL` 5.7. Without
+/// them, every integer in the table's row images is read as signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableMapSignedness {
+    Present,
+    Absent,
+}
+
 /// Recover the sign of a `MEDIUMINT` row-image value, or `None` when `column`
 /// is not a signed `MEDIUMINT`.
 ///
 /// `MEDIUMINT` is stored in three bytes, and the row-image parser widens those
 /// to 64 bits without sign extension, so `-8000000` arrives as `2^24 - 8000000`.
 /// Signedness is only recoverable from the source column definition: the table
-/// map carries it in optional metadata that `binlog_row_metadata = MINIMAL`
-/// (the default) omits. A signed `MEDIUMINT` cannot exceed `2^23 - 1`, so any
-/// value at or above `2^23` is a negative one that lost its sign.
+/// map carries it in optional metadata that a source can omit. A signed
+/// `MEDIUMINT` cannot exceed `2^23 - 1`, so any value at or above `2^23` is a
+/// negative one that lost its sign.
 fn sign_extend_mediumint(column: &SourceColumn, value: &BinlogValue<'_>) -> Option<Value> {
     const SIGN_BIT: i64 = 1 << 23;
     const WIDTH: i64 = 1 << 24;
@@ -253,6 +275,50 @@ fn sign_extend_mediumint(column: &SourceColumn, value: &BinlogValue<'_>) -> Opti
     (SIGN_BIT..WIDTH)
         .contains(&raw)
         .then(|| Value::Int(raw - WIDTH))
+}
+
+/// Recover the value of an `UNSIGNED` integer column from a table map without
+/// signedness, or `None` when `column` is not an unsigned integer or the value
+/// is not one its type's signed reading produces.
+///
+/// The row-image parser then reads every integer as signed, so a value at or
+/// above the signed maximum arrives negative: `TINYINT UNSIGNED` 250 as -6. An
+/// unsigned column holds no negative value, so a negative one is the same bits
+/// read with the wrong sign. Only a table map without signedness may take this
+/// path: one that marks the column signed sends a negative value that is one.
+fn zero_extend_unsigned(column: &SourceColumn, value: &BinlogValue<'_>) -> Option<Value> {
+    const UNSIGNED: &str = "unsigned";
+
+    let BinlogValue::Value(Value::Int(raw)) = value else {
+        return None;
+    };
+    if *raw >= 0 {
+        return None;
+    }
+    let ty = column.column_type.as_str();
+    let name_len = ty
+        .bytes()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(ty.len());
+    let bits = match ty.get(..name_len) {
+        Some(name) if name.eq_ignore_ascii_case("tinyint") => 8,
+        Some(name) if name.eq_ignore_ascii_case("smallint") => 16,
+        Some(name) if name.eq_ignore_ascii_case("mediumint") => 24,
+        Some(name) if name.eq_ignore_ascii_case("int") => 32,
+        Some(name) if name.eq_ignore_ascii_case("bigint") => 64,
+        _ => return None,
+    };
+    if !contains_ignore_ascii_case(ty, UNSIGNED) || (bits < 64 && *raw < -(1 << (bits - 1))) {
+        return None;
+    }
+    // Two's complement: the low `bits` bits of the signed value are the
+    // unsigned value's bits.
+    let unsigned = raw.cast_unsigned();
+    Some(Value::UInt(if bits == 64 {
+        unsigned
+    } else {
+        unsigned & ((1 << bits) - 1)
+    }))
 }
 
 /// ASCII-case-insensitive substring test. `COLUMN_TYPE` casing is not
@@ -293,9 +359,9 @@ pub fn build_change_batch(
 
 /// A dataset's schema with the two schemas every one of its change batches is
 /// built with: its fields all made nullable (see [`build_change_batch`]), and
-/// the `op` / `primary_keys` / `data` wrapper around them. A dataset's schema is
-/// fixed for the life of its replication member, so these are derived once per
-/// member rather than once per batch — the streaming path builds a batch for
+/// the `op` / `primary_keys` / `data` wrapper around them. A member's schema
+/// changes only when an `ALTER` widens a column, so these are derived once per
+/// schema rather than once per batch — the streaming path builds a batch for
 /// every committed source transaction that touches the table.
 pub(super) struct ChangeBatchSchemas {
     dataset: SchemaRef,
@@ -770,6 +836,8 @@ fn value_to_string(value: &Value) -> Result<std::borrow::Cow<'_, str>> {
     }
 }
 
+use crate::cdc::RedactedValue;
+
 fn value_to_bytes(value: &Value) -> Result<&[u8]> {
     match value {
         Value::Bytes(bytes) => Ok(bytes),
@@ -788,7 +856,7 @@ fn value_to_bool(value: &Value) -> Result<bool> {
             Ok("0" | "false" | "FALSE") => Ok(false),
             Ok("1" | "true" | "TRUE") => Ok(true),
             _ => DecodeSnafu {
-                message: format!("cannot interpret {value:?} as boolean"),
+                message: format!("cannot interpret {:?} as boolean", RedactedValue(b.len())),
             }
             .fail(),
         },
@@ -801,23 +869,18 @@ fn value_to_bool(value: &Value) -> Result<bool> {
 
 fn value_to_signed<T>(value: &Value, target: &str) -> Result<T>
 where
-    T: TryFrom<i64> + TryFrom<u64> + std::str::FromStr,
+    T: TryFrom<i64> + TryFrom<u64> + TryFrom<i128> + std::str::FromStr,
 {
-    let out_of_range = |v: &dyn std::fmt::Debug| Error::Decode {
-        message: format!(
-            "value {v:?} does not fit dataset column type {target}. UNSIGNED source columns \
-             map to signed Arrow types on this connector; values above the signed maximum \
-             cannot be represented — widen the dataset column via `columns:` or alter the \
-             source column."
-        ),
-    };
     match value {
-        Value::Int(v) => T::try_from(*v).map_err(|_| out_of_range(v)),
-        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v)),
+        Value::Int(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
+        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
         Value::Bytes(b) => std::str::from_utf8(b)
             .ok()
             .and_then(|s| s.trim().parse::<T>().ok())
-            .ok_or_else(|| out_of_range(&String::from_utf8_lossy(b).into_owned())),
+            .ok_or_else(|| out_of_range(&RedactedValue(b.len()), target)),
+        Value::Float(_) | Value::Double(_) => {
+            exact_integer(value).ok_or_else(|| not_exact(value, target))
+        }
         other => DecodeSnafu {
             message: format!("cannot interpret {other:?} as {target}"),
         }
@@ -825,19 +888,74 @@ where
     }
 }
 
+/// The integer a `FLOAT` or `DOUBLE` value equals exactly, as `T`, or `None`
+/// when it has a fraction, is not finite, or is outside `T`'s range. `-0.0`
+/// becomes `0`, as every SQL cast to an integer does.
+///
+/// An integer column receives a float value when the source column's type
+/// changed and the column kept its type (a primary key, or a policy that does
+/// not evolve). A value it holds exactly is stored as that integer; any other
+/// is refused, never rounded.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the float is integral and below 2^127 in magnitude, so `as i128` is exact"
+)]
+fn exact_integer<T: TryFrom<i128>>(value: &Value) -> Option<T> {
+    let v = match value {
+        Value::Float(v) => f64::from(*v),
+        Value::Double(v) => *v,
+        _ => return None,
+    };
+    if !(v.is_finite() && v.fract() == 0.0 && v.abs() < 2f64.powi(127)) {
+        return None;
+    }
+    T::try_from(v as i128).ok()
+}
+
+fn not_exact(value: &Value, target: &str) -> Error {
+    Error::Decode {
+        message: format!(
+            "value {value:?} cannot be stored exactly in dataset column type {target}, so the \
+             change is refused rather than rounded. The source column's type changed to one \
+             this column cannot hold: set `on_schema_change: sync_all_columns` and restart \
+             Spice to register the new type. See: \
+             https://spiceai.org/docs/features/data-acceleration"
+        ),
+    }
+}
+
+/// A value the dataset column's type cannot hold. The column was typed from the
+/// source column, so the source column's type has changed since, and the
+/// dataset keeps the type it registered.
+fn out_of_range(value: &dyn std::fmt::Debug, target: &str) -> Error {
+    Error::Decode {
+        message: format!(
+            "value {value:?} does not fit dataset column type {target}: the source column's \
+             type changed after the acceleration was built, and the dataset keeps the type it \
+             registered. To load the dataset with the new column type, remove the dataset's \
+             acceleration data, including its saved binlog position, and restart Spice. A \
+             dataset with `mysql_replication_initial_snapshot: disabled` or acceleration \
+             snapshots needs a setting changed for that restart. See: \
+             https://spiceai.org/docs/features/cdc/mysql-replication#column-type-changes"
+        ),
+    }
+}
+
 fn value_to_unsigned<T>(value: &Value, target: &str) -> Result<T>
 where
-    T: TryFrom<u64> + std::fmt::Debug,
+    T: TryFrom<u64> + TryFrom<i128> + std::fmt::Debug,
 {
-    let out_of_range = |v: &dyn std::fmt::Debug| Error::Decode {
-        message: format!("value {v:?} does not fit dataset column type {target}"),
-    };
     match value {
-        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v)),
-        Value::Int(v) => u64::try_from(*v)
-            .ok()
-            .and_then(|v| T::try_from(v).ok())
-            .ok_or_else(|| out_of_range(v)),
+        Value::UInt(v) => T::try_from(*v).map_err(|_| out_of_range(v, target)),
+        // A negative value for an unsigned column can also be an UNSIGNED value
+        // decoded without the binlog's signedness metadata, so it names no cause.
+        Value::Int(v) => match u64::try_from(*v) {
+            Ok(unsigned) => T::try_from(unsigned).map_err(|_| out_of_range(v, target)),
+            Err(_) => DecodeSnafu {
+                message: format!("value {v:?} does not fit dataset column type {target}"),
+            }
+            .fail(),
+        },
         // BIT(n) values arrive as raw big-endian bytes (up to 8).
         Value::Bytes(bytes) => {
             if bytes.len() > 8 {
@@ -850,7 +968,10 @@ where
             for b in bytes {
                 acc = (acc << 8) | u64::from(*b);
             }
-            T::try_from(acc).map_err(|_| out_of_range(&acc))
+            T::try_from(acc).map_err(|_| out_of_range(&acc, target))
+        }
+        Value::Float(_) | Value::Double(_) => {
+            exact_integer(value).ok_or_else(|| not_exact(value, target))
         }
         other => DecodeSnafu {
             message: format!("cannot interpret {other:?} as {target}"),
@@ -874,10 +995,7 @@ fn value_to_f64(value: &Value) -> Result<f64> {
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .ok_or_else(|| Error::Decode {
-                message: format!(
-                    "cannot parse {:?} as a float",
-                    String::from_utf8_lossy(b).into_owned()
-                ),
+                message: format!("cannot parse {:?} as a float", RedactedValue(b.len())),
             }),
         other => DecodeSnafu {
             message: format!("cannot interpret {other:?} as a float"),
@@ -903,7 +1021,7 @@ fn value_to_date32(value: &Value) -> Result<Option<i32>> {
             })?;
             let date = chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|e| {
                 Error::Decode {
-                    message: format!("DATE parse '{s}': {e}"),
+                    message: format!("DATE parse of {:?}: {e}", RedactedValue(s.len())),
                 }
             })?;
             Ok(Some(days_since_epoch(date)))
@@ -944,7 +1062,7 @@ fn value_to_time_nanos(value: &Value) -> Result<i64> {
             })?;
             let t = chrono::NaiveTime::parse_from_str(s.trim(), "%H:%M:%S%.f").map_err(|e| {
                 Error::Decode {
-                    message: format!("TIME parse '{s}': {e}"),
+                    message: format!("TIME parse of {:?}: {e}", RedactedValue(s.len())),
                 }
             })?;
             Ok(
@@ -1000,7 +1118,7 @@ fn value_to_timestamp_micros(value: &Value) -> Result<Option<i64>> {
                 // Formatted datetime fallback.
                 let dt = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").map_err(
                     |e| Error::Decode {
-                        message: format!("TIMESTAMP parse '{s}': {e}"),
+                        message: format!("TIMESTAMP parse of {:?}: {e}", RedactedValue(s.len())),
                     },
                 )?;
                 return Ok(Some(dt.and_utc().timestamp_micros()));
@@ -1011,7 +1129,10 @@ fn value_to_timestamp_micros(value: &Value) -> Result<Option<i64>> {
                 None => (s, ""),
             };
             let secs: i64 = secs_str.parse().map_err(|e| Error::Decode {
-                message: format!("TIMESTAMP unix-seconds parse '{s}': {e}"),
+                message: format!(
+                    "TIMESTAMP unix-seconds parse of {:?}: {e}",
+                    RedactedValue(s.len())
+                ),
             })?;
             if secs == 0 && frac_str.is_empty() {
                 // Zero-timestamp sentinel ('0000-00-00 00:00:00' stores as 0).
@@ -1083,7 +1204,7 @@ fn decimal_digits_at_scale(s: &str, precision: u8, scale: i8) -> Result<String> 
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
     {
         return DecodeSnafu {
-            message: format!("non-numeric decimal value '{s}'"),
+            message: format!("non-numeric decimal value {:?}", RedactedValue(s.len())),
         }
         .fail();
     }
@@ -1121,6 +1242,30 @@ mod tests {
     use super::*;
     use arrow::array::Array;
 
+    /// A text value that fails to decode is never quoted in the error: row
+    /// values can hold credentials, and binlog decode errors are logged.
+    #[test]
+    fn decode_errors_never_show_text_values() {
+        const FAKE_SECRET: &str = "FAKE-api-key-do-not-log-0000";
+        let text = Value::Bytes(FAKE_SECRET.as_bytes().to_vec());
+        let errors = [
+            value_to_bool(&text).expect_err("not a boolean"),
+            value_to_signed::<i64>(&text, "Int64").expect_err("not an integer"),
+            value_to_f64(&text).expect_err("not a float"),
+            value_to_date32(&text).expect_err("not a date"),
+            value_to_time_nanos(&text).expect_err("not a time"),
+            value_to_timestamp_micros(&text).expect_err("not a timestamp"),
+            value_to_timestamp_micros(&Value::Bytes(b"2026-FAKE-api-key".to_vec()))
+                .expect_err("not a formatted timestamp"),
+            parse_decimal_to_i128(FAKE_SECRET, 10, 2).expect_err("not a decimal"),
+        ];
+        for err in errors {
+            for rendered in [err.to_string(), format!("{err:?}")] {
+                assert!(!rendered.contains("FAKE"), "value leaked: {rendered}");
+            }
+        }
+    }
+
     fn source_column(name: &str) -> SourceColumn {
         SourceColumn {
             name: name.to_string(),
@@ -1132,20 +1277,129 @@ mod tests {
     }
 
     #[test]
+    fn an_integer_column_takes_a_float_value_only_when_it_is_exact() {
+        assert_eq!(
+            value_to_signed::<i32>(&Value::Double(2.0), "Int32").ok(),
+            Some(2)
+        );
+        assert_eq!(
+            value_to_signed::<i32>(&Value::Double(-0.0), "Int32").ok(),
+            Some(0)
+        );
+        assert_eq!(
+            value_to_signed::<i8>(&Value::Float(-128.0), "Int8").ok(),
+            Some(-128)
+        );
+        assert_eq!(
+            value_to_signed::<i64>(&Value::Double(-9_223_372_036_854_775_808.0), "Int64").ok(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            value_to_unsigned::<u16>(&Value::Double(65_535.0), "UInt16").ok(),
+            Some(65_535)
+        );
+        for refused in [
+            Value::Double(1.5),
+            Value::Double(f64::NAN),
+            Value::Double(f64::INFINITY),
+            Value::Double(3e9),
+            Value::Double(9_223_372_036_854_775_808.0),
+        ] {
+            let error = value_to_signed::<i32>(&refused, "Int32")
+                .expect_err("a value Int32 cannot hold exactly is refused");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "binlog decode error: value {refused:?} cannot be stored exactly in dataset \
+                     column type Int32, so the change is refused rather than rounded. The source \
+                     column's type changed to one this column cannot hold: set `on_schema_change: \
+                     sync_all_columns` and restart Spice to register the new type. See: \
+                     https://spiceai.org/docs/features/data-acceleration"
+                )
+            );
+        }
+        assert_eq!(
+            value_to_unsigned::<u32>(&Value::Double(-1.0), "UInt32").ok(),
+            None
+        );
+        assert_eq!(
+            value_to_unsigned::<u64>(&Value::Double(9_223_372_036_854_775_808.0), "UInt64").ok(),
+            Some(1 << 63)
+        );
+    }
+
+    /// A value outside its dataset column's type comes from a source column whose
+    /// type changed, and the error names the reload that applies the new type.
+    #[test]
+    fn a_value_outside_its_column_type_names_the_reload() {
+        for (column, value, change) in [
+            (DataType::Int32, Value::Int(5_000_000_000), "INT to BIGINT"),
+            (
+                DataType::Int8,
+                Value::UInt(200),
+                "an UNSIGNED value in a signed column",
+            ),
+            (
+                DataType::UInt32,
+                Value::UInt(5_000_000_000),
+                "INT UNSIGNED to BIGINT UNSIGNED",
+            ),
+            (
+                DataType::UInt32,
+                Value::Int(5_000_000_000),
+                "INT UNSIGNED to BIGINT",
+            ),
+        ] {
+            let message = FieldBuilder::new(&column)
+                .expect("builder")
+                .append(&value)
+                .expect_err(change)
+                .to_string();
+            assert!(
+                message.contains("the source column's type changed")
+                    && message.contains("remove the dataset's acceleration data"),
+                "{change}: {message}"
+            );
+            assert!(!message.contains("UNSIGNED"), "{change}: {message}");
+        }
+
+        // A negative value for an unsigned column can be an UNSIGNED value read
+        // without signedness metadata, so it names no type change.
+        let message = FieldBuilder::new(&DataType::UInt32)
+            .expect("builder")
+            .append(&Value::Int(-1))
+            .expect_err("a negative value in an unsigned column")
+            .to_string();
+        assert!(!message.contains("type changed"), "{message}");
+    }
+
+    #[test]
     fn normalizes_enum_index_to_label() {
         let mut col = source_column("size");
         col.enum_variants = Some(Arc::from(vec!["small".to_string(), "medium".to_string()]));
-        let normalized =
-            normalize_binlog_value(&col, BinlogValue::Value(Value::Int(2))).expect("valid index");
+        let normalized = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Int(2)),
+            TableMapSignedness::Present,
+        )
+        .expect("valid index");
         assert_eq!(normalized, Value::Bytes(b"medium".to_vec()));
 
         // Index 0 is MySQL's invalid-enum sentinel — the empty string.
-        let sentinel =
-            normalize_binlog_value(&col, BinlogValue::Value(Value::Int(0))).expect("sentinel");
+        let sentinel = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Int(0)),
+            TableMapSignedness::Present,
+        )
+        .expect("sentinel");
         assert_eq!(sentinel, Value::Bytes(Vec::new()));
 
-        let err = normalize_binlog_value(&col, BinlogValue::Value(Value::Int(3)))
-            .expect_err("out of range index must error");
+        let err = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Int(3)),
+            TableMapSignedness::Present,
+        )
+        .expect_err("out of range index must error");
         assert!(err.to_string().contains("out of range"), "got: {err}");
     }
 
@@ -1158,23 +1412,21 @@ mod tests {
             "c".to_string(),
         ]));
         // bit 0 (a) + bit 2 (c)
-        let normalized =
-            normalize_binlog_value(&col, BinlogValue::Value(Value::Bytes(vec![0b101])))
-                .expect("valid mask");
+        let normalized = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Bytes(vec![0b101])),
+            TableMapSignedness::Present,
+        )
+        .expect("valid mask");
         assert_eq!(normalized, Value::Bytes(b"a,c".to_vec()));
 
-        let empty = normalize_binlog_value(&col, BinlogValue::Value(Value::Bytes(vec![0])))
-            .expect("empty mask");
+        let empty = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Bytes(vec![0])),
+            TableMapSignedness::Present,
+        )
+        .expect("empty mask");
         assert_eq!(empty, Value::Bytes(Vec::new()));
-    }
-
-    #[test]
-    fn signed_builder_rejects_overflow_with_actionable_message() {
-        let mut b = FieldBuilder::new(&DataType::Int8).expect("builder");
-        let err = b
-            .append(&Value::UInt(200))
-            .expect_err("200 does not fit i8");
-        assert!(err.to_string().contains("UNSIGNED"), "got: {err}");
     }
 
     #[test]
@@ -1265,34 +1517,120 @@ mod tests {
             (8_388_608, -8_388_608),
             (16_777_215, -1),
         ] {
-            let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(raw)))
-                .expect("normalizes");
+            let got = normalize_binlog_value(
+                &column,
+                BinlogValue::Value(Value::Int(raw)),
+                TableMapSignedness::Present,
+            )
+            .expect("normalizes");
             assert_eq!(got, Value::Int(expected), "raw {raw}");
         }
 
         // Positives are already correct, and an unsigned column owns the whole
         // 24-bit range — neither may be rewritten.
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(8_388_607)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(8_388_607)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(8_388_607));
 
         column.column_type = "mediumint(8) unsigned".to_string();
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(16_777_215)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(16_777_215)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(16_777_215));
 
         // COLUMN_TYPE casing is not guaranteed. Missing the type would restore
         // the corruption; missing `unsigned` would invent it on a column that
         // legitimately owns the whole 24-bit range.
         column.column_type = "MEDIUMINT(9)".to_string();
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(8_777_216)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(8_777_216)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(-8_000_000));
 
         column.column_type = "MEDIUMINT(8) UNSIGNED".to_string();
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(16_777_215)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(16_777_215)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(16_777_215));
+    }
+
+    #[test]
+    fn an_unsigned_integer_read_as_signed_recovers_its_value() {
+        // From a table map without signedness, a value at or above its type's
+        // signed maximum can arrive negative.
+        let mut column = source_column("c_unsigned");
+        let normalize = |column: &SourceColumn, value: Value, signedness| {
+            normalize_binlog_value(column, BinlogValue::Value(value), signedness)
+                .expect("normalizes")
+        };
+        for (column_type, raw, expected) in [
+            ("tinyint(3) unsigned", -6, 250),
+            ("tinyint unsigned", -128, 128),
+            ("smallint unsigned", -536, 65_000),
+            ("mediumint(8) unsigned", -777_216, 16_000_000),
+            ("int(10) unsigned", -294_967_296, 4_000_000_000),
+            ("INT UNSIGNED ZEROFILL", -1, 4_294_967_295),
+            (
+                "bigint(20) unsigned",
+                -446_744_073_709_551_616,
+                18_000_000_000_000_000_000,
+            ),
+            ("bigint unsigned", i64::MIN, 9_223_372_036_854_775_808),
+        ] {
+            column.column_type = column_type.to_string();
+            let got = normalize(&column, Value::Int(raw), TableMapSignedness::Absent);
+            assert_eq!(got, Value::UInt(expected), "{column_type} raw {raw}");
+        }
+        column.column_type = "tinyint(3) unsigned".to_string();
+        let value = normalize(&column, Value::Int(-6), TableMapSignedness::Absent);
+        assert_eq!(value_to_unsigned::<u8>(&value, "UInt8").ok(), Some(250));
+
+        // Unchanged: a table map that marks signedness (its negative values
+        // are negative), a signed or non-integer column, a value already
+        // read as unsigned or below the signed maximum, and a negative value
+        // outside the type's signed range.
+        for (column_type, value, signedness) in [
+            (
+                "tinyint(3) unsigned",
+                Value::Int(-6),
+                TableMapSignedness::Present,
+            ),
+            ("int(11)", Value::Int(-5), TableMapSignedness::Absent),
+            ("bigint", Value::Int(i64::MIN), TableMapSignedness::Absent),
+            (
+                "decimal(10,0) unsigned",
+                Value::Int(-5),
+                TableMapSignedness::Absent,
+            ),
+            ("int unsigned", Value::Int(5), TableMapSignedness::Absent),
+            (
+                "bigint unsigned",
+                Value::UInt(u64::MAX),
+                TableMapSignedness::Absent,
+            ),
+            (
+                "tinyint unsigned",
+                Value::Int(-129),
+                TableMapSignedness::Absent,
+            ),
+        ] {
+            column.column_type = column_type.to_string();
+            let got = normalize(&column, value.clone(), signedness);
+            assert_eq!(got, value, "{column_type} {signedness:?}");
+        }
     }
 
     #[test]

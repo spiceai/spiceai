@@ -77,6 +77,13 @@ impl DataConnector for DeferredConnector {
         None
     }
 
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> super::DataConnectorResult<Option<data_connector_api::ObjectStoreScope>> {
+        self.inner.object_store_scope(dataset).await
+    }
+
     async fn register_object_stores(
         &self,
         dataset: &DatasetSpec,
@@ -95,6 +102,10 @@ impl DataConnector for DeferredConnector {
     }
 
     fn supports_changes_stream(&self) -> bool {
+        false
+    }
+
+    fn supports_partitioned_changes(&self) -> bool {
         false
     }
 
@@ -169,6 +180,10 @@ impl DataConnector for DeferredConnector {
 
     fn initialization(&self) -> ComponentInitialization {
         ComponentInitialization::OnTrigger
+    }
+
+    fn user_token_client_id(&self) -> Option<&str> {
+        self.inner.user_token_client_id()
     }
 
     fn initialization_for_dataset(&self, _dataset: &DatasetSpec) -> ComponentInitialization {

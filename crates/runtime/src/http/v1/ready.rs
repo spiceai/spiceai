@@ -18,13 +18,13 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::cluster::ExecutorRegistry;
-use crate::status::RuntimeStatus;
 use axum::{
     Extension,
     extract::Query,
     http::status,
     response::{IntoResponse, Response},
 };
+use runtime_status::RuntimeStatus;
 use serde::{Deserialize, Serialize};
 
 /// Optional gates layered on top of the default readiness check.
@@ -48,6 +48,17 @@ pub struct ReadyQuery {
     /// supplying a non-zero value outside scheduler role returns `400`.
     #[serde(default)]
     pub min_ready_executors_percent: Option<u8>,
+
+    /// When `true`, a component that failed to load does not hold readiness back: the runtime
+    /// reports ready once every other component has loaded, so the healthy datasets can be served
+    /// while the failed one reports its error. A component still on its first load
+    /// (`Initializing`, or `Refreshing` before any failure) still blocks. After a component has
+    /// failed at least once without ever becoming ready, retry passes through `Refreshing` /
+    /// `Initializing` keep it unhealthy until the first successful load. A runtime whose datasets
+    /// have all failed, or are retrying after such a failure, stays not ready. Defaults to
+    /// `false`, where every component must have loaded.
+    #[serde(default)]
+    pub allow_unhealthy: bool,
 
     /// When `true`, the response body becomes a multi-line diagnostic listing the result of each
     /// gate. The HTTP status code is unchanged. Useful for `kubectl describe` / curl debugging.
@@ -88,6 +99,16 @@ impl ReadyQuery {
 /// readinessProbe:
 ///  httpGet:
 ///    path: /v1/ready
+///    port: 8090
+/// ```
+///
+/// To route traffic to the healthy datasets of a runtime where one dataset failed to load, while
+/// still waiting for every dataset to finish its first attempt (retries after a failure do not
+/// flip the probe back to not ready):
+/// ```yaml
+/// readinessProbe:
+///  httpGet:
+///    path: /v1/ready?allow_unhealthy=true
 ///    port: 8090
 /// ```
 ///
@@ -135,7 +156,11 @@ pub(crate) async fn get(
             .into_response();
     }
 
-    let components_ok = status.is_ready();
+    let components_ok = if query.allow_unhealthy {
+        status.is_ready_allowing_unhealthy()
+    } else {
+        status.is_ready()
+    };
 
     // We may not need executor counts; only fetch them when a gate is active. The 400 above
     // ensures we only reach this branch with a registry in hand when a gate is active.
@@ -327,17 +352,22 @@ mod tests {
         assert!(ready <= connected);
         for i in 0..connected {
             let (tx, _rx) = mpsc::channel(1);
-            registry.register(format!("e{i}"), tx).await;
+            registry.register(format!("e{i}"), "", None, tx).await;
         }
         for i in 0..ready {
             registry
-                .insert_flight_sql_client(format!("e{i}"), dummy_flight_sql_client())
+                .insert_flight_sql_client(
+                    format!("e{i}"),
+                    format!("127.0.0.1:{}", 50_100 + i),
+                    "",
+                    dummy_flight_sql_client(),
+                )
                 .await;
         }
     }
 
     fn status_ready() -> Arc<RuntimeStatus> {
-        use crate::status::{ComponentStatus, RuntimeReadyState};
+        use runtime_status::{ComponentStatus, RuntimeReadyState};
         let status = RuntimeStatus::new();
         status.set_ready_state(RuntimeReadyState::OnRegistration);
         status.update_component_status("test:probe", ComponentStatus::Ready);
@@ -377,6 +407,7 @@ mod tests {
                 min_ready_executors: Some(1),
                 min_ready_executors_percent: None,
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -395,6 +426,7 @@ mod tests {
                 min_ready_executors: Some(3),
                 min_ready_executors_percent: None,
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -414,6 +446,7 @@ mod tests {
                 min_ready_executors: Some(3),
                 min_ready_executors_percent: None,
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -431,6 +464,7 @@ mod tests {
                 min_ready_executors: Some(0),
                 min_ready_executors_percent: None,
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -447,6 +481,7 @@ mod tests {
                 min_ready_executors: None,
                 min_ready_executors_percent: Some(20),
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -465,6 +500,7 @@ mod tests {
                 min_ready_executors: None,
                 min_ready_executors_percent: Some(20),
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -480,6 +516,7 @@ mod tests {
                 min_ready_executors: None,
                 min_ready_executors_percent: Some(20),
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -498,6 +535,7 @@ mod tests {
                 min_ready_executors: Some(3),
                 min_ready_executors_percent: Some(20),
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -513,6 +551,7 @@ mod tests {
                 min_ready_executors: None,
                 min_ready_executors_percent: Some(150),
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -528,6 +567,7 @@ mod tests {
                 min_ready_executors: Some(1),
                 min_ready_executors_percent: None,
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -545,6 +585,7 @@ mod tests {
                 min_ready_executors: Some(0),
                 min_ready_executors_percent: Some(0),
                 verbose: false,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -563,6 +604,7 @@ mod tests {
                 min_ready_executors: Some(3),
                 min_ready_executors_percent: Some(80),
                 verbose: true,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -588,6 +630,7 @@ mod tests {
                 min_ready_executors: Some(3),
                 min_ready_executors_percent: None,
                 verbose: true,
+                allow_unhealthy: false,
             }),
         )
         .await;
@@ -597,5 +640,164 @@ mod tests {
         assert!(body.contains("[+]"), "body: {body}");
         assert!(body.trim_end().ends_with("ready"), "body: {body}");
         assert!(!body.trim_end().ends_with("not ready"), "body: {body}");
+    }
+
+    fn status_settled_with_one_failed_dataset() -> Arc<RuntimeStatus> {
+        use datafusion::common::TableReference;
+        use runtime_status::{ComponentStatus, RuntimeReadyState};
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        status.update_dataset(&TableReference::bare("nation"), ComponentStatus::Ready);
+        status.update_dataset(
+            &TableReference::bare("region_missing"),
+            ComponentStatus::error_with_message("secret not found"),
+        );
+        status
+    }
+
+    #[tokio::test]
+    async fn allow_unhealthy_reports_ready_when_only_failed_datasets_remain() {
+        let response = get(
+            Extension(status_settled_with_one_failed_dataset()),
+            Extension(None),
+            Query(ReadyQuery::default()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let response = get(
+            Extension(status_settled_with_one_failed_dataset()),
+            Extension(None),
+            Query(ReadyQuery {
+                allow_unhealthy: true,
+                ..ReadyQuery::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_string(response).await, "ready");
+    }
+
+    #[tokio::test]
+    async fn allow_unhealthy_stays_not_ready_when_every_dataset_failed() {
+        use datafusion::common::TableReference;
+        use runtime_status::{ComponentStatus, RuntimeReadyState};
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        status.update_dataset(
+            &TableReference::bare("region_missing"),
+            ComponentStatus::error_with_message("secret not found"),
+        );
+        let response = get(
+            Extension(status),
+            Extension(None),
+            Query(ReadyQuery {
+                allow_unhealthy: true,
+                ..ReadyQuery::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    async fn ready_http_codes(status: Arc<RuntimeStatus>) -> (StatusCode, StatusCode) {
+        let plain = get(
+            Extension(Arc::clone(&status)),
+            Extension(None),
+            Query(ReadyQuery::default()),
+        )
+        .await;
+        let allow = get(
+            Extension(status),
+            Extension(None),
+            Query(ReadyQuery {
+                allow_unhealthy: true,
+                ..ReadyQuery::default()
+            }),
+        )
+        .await;
+        (plain.status(), allow.status())
+    }
+
+    #[tokio::test]
+    async fn allow_unhealthy_holds_ready_while_a_failed_dataset_retries() {
+        use datafusion::common::TableReference;
+        use runtime_status::{ComponentStatus, RuntimeReadyState};
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        status.update_dataset(&TableReference::bare("nation"), ComponentStatus::Ready);
+        let missing = TableReference::bare("region_missing");
+        status.update_dataset(
+            &missing,
+            ComponentStatus::error_with_message("bucket not found"),
+        );
+
+        let (plain, allow) = ready_http_codes(Arc::clone(&status)).await;
+        assert_eq!(plain, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(allow, StatusCode::OK);
+
+        for _ in 0..3 {
+            status.update_dataset(&missing, ComponentStatus::Refreshing);
+            assert_eq!(
+                status.get_dataset_status(&missing),
+                Some(ComponentStatus::Refreshing)
+            );
+            let (plain, allow) = ready_http_codes(Arc::clone(&status)).await;
+            assert_eq!(plain, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(allow, StatusCode::OK);
+
+            status.update_dataset(
+                &missing,
+                ComponentStatus::error_with_message("bucket not found"),
+            );
+            let (plain, allow) = ready_http_codes(Arc::clone(&status)).await;
+            assert_eq!(plain, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(allow, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_unhealthy_stays_not_ready_on_first_attempt_refreshing() {
+        use datafusion::common::TableReference;
+        use runtime_status::{ComponentStatus, RuntimeReadyState};
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        status.update_dataset(&TableReference::bare("nation"), ComponentStatus::Ready);
+        status.update_dataset(&TableReference::bare("slow"), ComponentStatus::Refreshing);
+
+        let (plain, allow) = ready_http_codes(status).await;
+        assert_eq!(plain, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(allow, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn allow_unhealthy_resumes_normal_refresh_after_first_ready() {
+        use datafusion::common::TableReference;
+        use runtime_status::{ComponentStatus, RuntimeReadyState};
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        let nation = TableReference::bare("nation");
+        let missing = TableReference::bare("region_missing");
+        status.update_dataset(&nation, ComponentStatus::Ready);
+        status.update_dataset(
+            &missing,
+            ComponentStatus::error_with_message("bucket not found"),
+        );
+        status.update_dataset(&missing, ComponentStatus::Refreshing);
+        status.update_dataset(&missing, ComponentStatus::Ready);
+
+        let (plain, allow) = ready_http_codes(Arc::clone(&status)).await;
+        assert_eq!(plain, StatusCode::OK);
+        assert_eq!(allow, StatusCode::OK);
+
+        status.update_dataset(&nation, ComponentStatus::Disabled);
+        status.update_dataset(&missing, ComponentStatus::Refreshing);
+        assert_eq!(
+            status.get_dataset_status(&missing),
+            Some(ComponentStatus::Refreshing)
+        );
+        let (plain, allow) = ready_http_codes(status).await;
+        assert_eq!(plain, StatusCode::OK);
+        assert_eq!(allow, StatusCode::OK);
     }
 }

@@ -27,8 +27,8 @@ limitations under the License.
 //! sidecar (its connection plus the dataset name) and hands back the stores; the
 //! runtime asks the engine for a sidecar and never learns which engine answered. That
 //! is what keeps the engines off the runtime's dependency graph: without this seam the
-//! runtime has to name `DuckDBAccelerator`/`SqliteAccelerator`/`TursoAccelerator` to
-//! borrow their connection pools.
+//! runtime has to name the engine's accelerator type to borrow its connection
+//! pool.
 //!
 //! The store traits themselves live in `runtime-checkpoint-api`, which is deliberately
 //! dependency-free so a connector can call one without naming an accelerator. This
@@ -37,19 +37,18 @@ limitations under the License.
 //!
 //! # Not every engine hosts every store
 //!
-//! `caching_engine` is `DuckDB`-only, and the in-memory engines (`arrow`,
-//! `partitioned_arrow`) host nothing at all. A store an engine cannot provide is
-//! reported as [`CheckpointError::Store`] rather than skipped, so a connector that
+//! A store an engine cannot provide is reported as [`CheckpointError::Store`] rather than skipped, so a connector that
 //! needs one fails loudly at registration instead of silently running stateless and
 //! re-bootstrapping on every restart.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use runtime_checkpoint_api::{
     BlobCheckpointStore, CheckpointError, debezium::DebeziumCheckpointStore,
     kafka::KafkaCheckpointStore, mongodb::MongoCheckpointStore, mysql_binlog::MySqlBinlogStore,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{dataset_checkpoint::DatasetCheckpointer, snapshot::SnapshotBehavior};
 
@@ -65,15 +64,45 @@ pub enum OpenOption {
     OpenExisting,
 }
 
+/// A dataset's source positions in its sidecar — what each connector resumes from —
+/// by sidecar table: every table but the dataset checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourcePositions {
+    pub tables: BTreeMap<String, PositionRows>,
+}
+
+/// One sidecar table's rows for a dataset, by column name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PositionRows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<PositionValue>>,
+}
+
+/// One value of a [`PositionRows`] row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+pub enum PositionValue {
+    #[serde(rename = "n")]
+    Null,
+    #[serde(rename = "i")]
+    Integer(i64),
+    #[serde(rename = "r")]
+    Real(f64),
+    #[serde(rename = "s")]
+    Text(String),
+    #[serde(rename = "x")]
+    Blob(Vec<u8>),
+}
+
 /// One dataset's sidecar tables inside one accelerator engine.
 ///
 /// Obtained from `DataAccelerator::sidecar`, already bound to the dataset and to the
 /// engine's connection, so every method below is a pure lookup rather than another
 /// round of resolution.
 ///
-/// Implemented once per engine in the `runtime-checkpoint-{duckdb,sqlite,turso,postgres}`
-/// crates. **Every method must be answered explicitly** — an engine that cannot host a
-/// store returns [`CheckpointError::Store`] naming itself, so adding a store to this
+/// Implemented once per engine that hosts the stores (Cayenne, through
+/// `runtime-checkpoint-sqlite`). **Every method must be answered explicitly** — an
+/// engine that cannot host a store returns [`CheckpointError::Store`] naming itself, so adding a store to this
 /// trait cannot silently no-op on an engine that forgot to implement it.
 #[async_trait]
 pub trait AcceleratorSidecar: Send + Sync {
@@ -139,16 +168,35 @@ pub trait AcceleratorSidecar: Send + Sync {
         snapshot_behavior: SnapshotBehavior,
     ) -> Result<Arc<dyn DatasetCheckpointer>, CheckpointError>;
 
-    /// Records that the caching engine fetched this dataset just now.
-    ///
-    /// `DuckDB`-only: it is the only engine Spice serves cached results from, so every
-    /// other engine reports it cannot.
+    /// Deletes the dataset's source positions and keeps its dataset checkpoint. For a
+    /// table created empty: a connector that resumed from a kept position would skip
+    /// every row the table no longer has.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Store`] when the marker cannot be written, or when
-    /// this engine does not serve cached results.
-    async fn update_caching_engine_fetched_at(&self) -> Result<(), CheckpointError>;
+    /// Returns [`CheckpointError::Store`] when the sidecar cannot be read or written.
+    async fn clear_source_positions(&self) -> Result<(), CheckpointError>;
+
+    /// The dataset's source positions, for a snapshot to carry with the rows it
+    /// captures, or `None` when this engine's snapshots do not carry them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Store`] when the sidecar cannot be read.
+    async fn export_source_positions(&self) -> Result<Option<SourcePositions>, CheckpointError>;
+
+    /// Replaces the dataset's source positions with those a restored snapshot carried
+    /// with its rows. An engine can skip a carried position that its source may no
+    /// longer keep. `None`, a snapshot that carried none, clears them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Store`] when the sidecar cannot be written, or a
+    /// position does not fit this sidecar's tables.
+    async fn import_source_positions(
+        &self,
+        positions: Option<&SourcePositions>,
+    ) -> Result<(), CheckpointError>;
 }
 
 /// Reports that `engine` does not host the `store` sidecar.
@@ -157,9 +205,9 @@ pub trait AcceleratorSidecar: Send + Sync {
 /// caller sees when it asks an in-memory accelerator for a CDC checkpoint.
 #[must_use]
 pub fn unsupported_sidecar(engine: &str, store: &str) -> CheckpointError {
-    CheckpointError::Store {
+    CheckpointError::Unsupported {
         source: format!(
-            "The {engine} accelerator does not store {store} state. Accelerate this dataset with an engine that does (duckdb, sqlite, turso, or postgres), or remove the setting that needs it. See: https://spiceai.org/docs/components/data-accelerators"
+            "The {engine} accelerator does not store {store} state. Accelerate this dataset with `engine: cayenne`, or remove the setting that needs it. See: https://spiceai.org/docs/components/data-accelerators"
         )
         .into(),
     }

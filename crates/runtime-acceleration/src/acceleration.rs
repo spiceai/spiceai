@@ -55,6 +55,9 @@ pub enum ParseError {
     #[snafu(display("Unknown acceleration engine '{name}'"))]
     AcceleratorEngineNotAvailable { name: String },
 
+    #[snafu(display("{}", crate::removed_engine_message(name)))]
+    AcceleratorEngineRemoved { name: &'static str },
+
     #[snafu(display("Invalid acceleration configuration: {detail}"))]
     InvalidAccelerationConfiguration { detail: String },
 
@@ -156,6 +159,97 @@ pub fn unset_refresh_mode_for_connector(connector: &str) -> RefreshMode {
     }
 }
 
+/// The change-source consumer `dataset` reads through when other datasets may
+/// share it, named so every instance running the same Spicepod computes the
+/// same name: a PostgreSQL replication slot named by `pg_replication_slot`,
+/// which every dataset naming it on one connection reads through one
+/// replication connection. `None` for a dataset that reads through a consumer
+/// of its own, or none.
+///
+/// Datasets on one consumer must be written by one instance. The name is the
+/// slot alone, whatever the connection: two datasets naming one slot on
+/// different databases are then written together too, which is coarser than
+/// needed but never splits a consumer.
+///
+/// The slot is the value the connector reads: `${ store:key }` references are
+/// resolved through `secrets` as the connector resolves them, so a literal
+/// slot and a reference resolving to the same name share one consumer. A
+/// reference that does not resolve is an error rather than a guess, because
+/// grouping on anything but the resolved name could split one slot across
+/// instances.
+///
+/// Only a dataset the object-native Cayenne metastore holds is named: a
+/// `cayenne` acceleration in a file mode without `partition_by`. A dataset
+/// accelerated elsewhere never opens in that metastore, so a write unit
+/// waiting for it would never open its writes.
+///
+/// # Errors
+///
+/// Returns [`UnresolvedReplicationSlot`] when the slot names a secret or
+/// environment reference that does not resolve.
+pub async fn shared_change_consumer(
+    dataset: &spicepod::component::dataset::Dataset,
+    secrets: &Arc<tokio::sync::RwLock<runtime_secrets::Secrets>>,
+) -> Result<Option<String>, UnresolvedReplicationSlot> {
+    use secrecy::ExposeSecret;
+    use snafu::ResultExt;
+
+    let in_object_native_metastore = dataset.acceleration.as_ref().is_some_and(|acceleration| {
+        acceleration.enabled
+            && matches!(
+                Engine::try_from(acceleration.engine_name()),
+                Ok(Engine::Cayenne)
+            )
+            && !matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
+            && acceleration.partition_by.is_empty()
+    });
+    if !in_object_native_metastore
+        || dataset.from.split_once(':').map(|(connector, _)| connector) != Some("postgres")
+    {
+        return Ok(None);
+    }
+    let Some(slot) = dataset
+        .params
+        .as_ref()
+        .and_then(|params| params.data.get(REPLICATION_SLOT_PARAM))
+    else {
+        return Ok(None);
+    };
+    let template = HashMap::from([(REPLICATION_SLOT_PARAM.to_string(), slot.as_string())]);
+    let resolved = runtime_secrets::try_get_params_with_secrets(Arc::clone(secrets), &template)
+        .await
+        .context(UnresolvedReplicationSlotSnafu {
+            dataset: dataset.name.clone(),
+        })?;
+    let slot = resolved
+        .get(REPLICATION_SLOT_PARAM)
+        .map(|slot| slot.expose_secret().trim().to_string())
+        .unwrap_or_default();
+    Ok((!slot.is_empty()).then(|| slot_change_consumer(&slot)))
+}
+
+/// The change source consumer that reads `PostgreSQL` replication slot `slot`:
+/// what [`shared_change_consumer`] names a dataset's by, and what a catalog
+/// names its tables' by, so every dataset on one slot shares one consumer.
+#[must_use]
+pub fn slot_change_consumer(slot: &str) -> String {
+    format!("postgres slot {slot}")
+}
+
+/// The PostgreSQL connector parameter that names a shareable replication slot.
+const REPLICATION_SLOT_PARAM: &str = "pg_replication_slot";
+
+/// A dataset's `pg_replication_slot` names a reference that does not resolve,
+/// so the instance that writes its slot cannot be decided.
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "Failed to resolve `pg_replication_slot` of dataset '{dataset}' (postgres), so no instance can be chosen to write the datasets on its replication slot and file-mode Cayenne accelerations will not load. Cause: {source}"
+))]
+pub struct UnresolvedReplicationSlot {
+    dataset: String,
+    source: runtime_secrets::UnresolvedSecretsError,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Mode {
     #[default]
@@ -213,6 +307,26 @@ impl Display for Mode {
             Mode::FileUpdate => write!(f, "file_update"),
         }
     }
+}
+
+/// Whether a registration may rebuild an existing acceleration whose stored table was
+/// built with settings it cannot adopt in place
+/// ([`Acceleration::rebuilds_on_settings_change`]). Runtime state, never configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsRebuild {
+    /// The storage and refresh modes decide.
+    #[default]
+    Allowed,
+    /// The source cannot be read on the schema the existing acceleration was built with
+    /// — it is unreachable, or the dataset's `on_schema_change` policy holds back its
+    /// schema change — so the runtime keeps serving that acceleration. A rebuilt table
+    /// could not reload until the source can be read again, so the stored settings are
+    /// kept meanwhile.
+    HeldUntilSourceReadable,
+    /// The caller has no way to rebuild the acceleration (an Iceberg DDL table, whose
+    /// acceleration its `CREATE TABLE` creates), so a stored table keeps the settings it
+    /// was built with, as under a refresh mode a reload cannot restore.
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -569,9 +683,12 @@ pub struct Acceleration {
 
     pub snapshots_compaction: SnapshotsCompaction,
 
-    pub snapshots_reset_expiry_on_load_enabled: bool,
-
     pub snapshots_creation_policy: SnapshotsCreationPolicy,
+
+    /// Whether this registration may rebuild the existing acceleration for changed
+    /// settings. Runtime state set for a single registration, never configured; see
+    /// [`SettingsRebuild`].
+    pub settings_rebuild: SettingsRebuild,
 }
 
 /// What durable write-back has to deliver on, given a primary key's columns.
@@ -630,6 +747,37 @@ impl Acceleration {
             .filter(|location| !location.is_empty())
     }
 
+    /// Whether an existing acceleration whose stored table was built with settings it
+    /// cannot adopt in place — a different primary key or partitioning, for example — may
+    /// be rebuilt from the source with the current settings, rather than kept with the
+    /// settings it was built with, judged from the storage and refresh modes alone. A
+    /// source's own answer also depends on its connector:
+    /// [`crate::acceleration_source::rebuilds_on_settings_change`].
+    ///
+    /// `refresh_mode` is the mode the dataset runs with
+    /// ([`crate::acceleration_source::resolved_refresh_mode`]), not the raw field.
+    ///
+    /// Only `refresh_mode: full`, in a storage mode that keeps a table across restarts
+    /// (`file` or `file_update`), with `write_mode: write_through`, qualifies: every full
+    /// refresh rewrites every row from the source, and every acknowledged write is in the
+    /// source too, so dropping the stored rows loses nothing a reload does not bring back.
+    /// Every other refresh mode can hold rows a reload would not bring back — an append
+    /// window, or a change stream that resumes from a position recorded outside the table
+    /// and so never re-delivers what was dropped — as can `write_mode: acceleration`, whose
+    /// writes never reach the source, and `write_mode: write_back`, whose writes reach it
+    /// only once delivered. `mode: memory` and `mode: file_create` keep no table across a
+    /// restart.
+    ///
+    /// A registration that cannot read its source on the acceleration's schema never
+    /// rebuilds ([`SettingsRebuild::HeldUntilSourceReadable`]).
+    #[must_use]
+    pub fn rebuilds_on_settings_change(&self, refresh_mode: RefreshMode) -> bool {
+        self.settings_rebuild == SettingsRebuild::Allowed
+            && matches!(self.mode, Mode::File | Mode::FileUpdate)
+            && refresh_mode == RefreshMode::Full
+            && self.write_mode == spicepod_acceleration::WriteMode::WriteThrough
+    }
+
     #[must_use]
     pub fn with_primary_key(mut self, primary_key: ColumnReference) -> Self {
         self.primary_key = Some(primary_key);
@@ -646,8 +794,13 @@ impl Acceleration {
     }
 
     /// Returns whether this configuration resolves to durable federated
-    /// write-back: a Cayenne `write_mode: write_back` dataset that declares an
-    /// `on_conflict` key and is CDC-fed (`refresh_mode: changes`).
+    /// write-back: a Cayenne `write_mode: write_back` dataset that is CDC-fed
+    /// (`refresh_mode: changes`).
+    ///
+    /// `on_conflict` plays no part: Cayenne keeps one row per primary key
+    /// whatever it says, and a transactional commit records its markers from the
+    /// keys it validated against that primary key. The key itself is judged at
+    /// registration over the declared `primary_key`.
     ///
     /// Such a dataset marks every committed write's primary keys so a delivery
     /// worker can reconcile them to the federated source. Delivery mutates the
@@ -672,12 +825,9 @@ impl Acceleration {
     /// cannot come to mean one thing to the check and another to what the user is
     /// told to add. Naming the settings only — the sentence around them belongs to
     /// the error that renders it.
-    fn durable_write_back_gaps(&self) -> [Option<&'static str>; 3] {
+    fn durable_write_back_gaps(&self) -> [Option<&'static str>; 2] {
         [
             (self.engine != Engine::Cayenne).then_some("acceleration.engine: cayenne"),
-            self.on_conflict
-                .is_empty()
-                .then_some("an 'acceleration.on_conflict' upsert on the primary key"),
             (self.refresh_mode != Some(RefreshMode::Changes))
                 .then_some("acceleration.refresh_mode: changes"),
         ]
@@ -716,16 +866,6 @@ impl Acceleration {
             Some(primary_key) => classify_durable_write_back_key(&primary_key.columns),
             None => DurableWriteBackKey::Undeclared,
         }
-    }
-
-    /// Returns whether Arrow `hash_index` is enabled for primary key upserts or indexes.
-    #[must_use]
-    pub fn is_hash_index_enabled(&self) -> bool {
-        matches!(self.engine, Engine::Arrow | Engine::PartitionedArrow)
-            && self.enabled
-            && (!self.indexes.is_empty()
-                || (self.primary_key.is_some()
-                    && !matches!(self.refresh_mode, Some(RefreshMode::Caching))))
     }
 
     // ── Constraints methods ───────────────────────────────────────────────────
@@ -1009,47 +1149,16 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             .engine
             .as_deref()
             .unwrap_or(spicepod_acceleration::DEFAULT_ENGINE);
-        let engine = match Engine::try_from(engine_str).map_err(|_| {
-            ParseError::AcceleratorEngineNotAvailable {
-                name: engine_str.to_string(),
+        let engine = Engine::try_from(engine_str).map_err(|err| match err {
+            crate::Error::AcceleratorEngineRemoved { name } => {
+                ParseError::AcceleratorEngineRemoved { name }
             }
-        })? {
-            Engine::Arrow if !acceleration.partition_by.is_empty() => Engine::PartitionedArrow,
-            engine => engine,
-        };
-
-        if matches!(engine, Engine::Arrow | Engine::PartitionedArrow)
-            && let Some(params) = &mut params
-            && params.data.remove("hash_index").is_some()
-        {
-            tracing::warn!(
-                "The hash_index acceleration parameter is ignored for Arrow acceleration; hash_index alone no longer enables indexing. Hash indexes are automatically enabled only when primary_key or indexes are configured."
-            );
-        }
-        // Note: The warning for hash_index being experimental is logged once
-        // at dataset registration time in init/dataset.rs, not during parsing.
-        if matches!(engine, Engine::Arrow | Engine::PartitionedArrow)
-            && !on_conflict.is_empty()
-            && primary_key.is_none()
-        {
-            tracing::warn!(
-                "Conflict resolution for Arrow engine acceleration requires primary_key. Ignoring on_conflict."
-            );
-        }
-
-        if matches!(
-            acceleration.snapshots_reset_expiry_on_load,
-            spicepod_acceleration::SnapshotsResetExpiryOnLoad::Enabled
-        ) && (engine != Engine::DuckDB
-            || !matches!(
-                acceleration.refresh_mode,
-                Some(spicepod_acceleration::RefreshMode::Caching)
-            ))
-        {
-            tracing::warn!(
-                "Resetting expiry on load is only supported for DuckDB engine acceleration with caching refresh mode. Ignoring snapshots_reset_expiry_on_load."
-            );
-        }
+            crate::Error::AcceleratorEngineNotAvailable { .. } => {
+                ParseError::AcceleratorEngineNotAvailable {
+                    name: engine_str.to_string(),
+                }
+            }
+        })?;
 
         let disable_federation = parse_is_query_federation_disabled(&mut params)?;
 
@@ -1121,12 +1230,9 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             snapshot_behavior: SnapshotBehavior::disabled(),
             snapshots_trigger: acceleration.snapshots_trigger,
             snapshots_trigger_threshold: acceleration.snapshots_trigger_threshold,
-            snapshots_compaction: acceleration.snapshots_compaction,
-            snapshots_reset_expiry_on_load_enabled: matches!(
-                acceleration.snapshots_reset_expiry_on_load,
-                spicepod_acceleration::SnapshotsResetExpiryOnLoad::Enabled
-            ),
-            snapshots_creation_policy: acceleration.snapshots_creation_policy,
+            snapshots_compaction: acceleration.snapshots_compaction.unwrap_or_default(),
+            snapshots_creation_policy: acceleration.snapshots_creation_policy.unwrap_or_default(),
+            settings_rebuild: SettingsRebuild::default(),
         })
     }
 }
@@ -1171,8 +1277,8 @@ impl Default for Acceleration {
             snapshots_trigger: None,
             snapshots_trigger_threshold: None,
             snapshots_compaction: SnapshotsCompaction::Disabled,
-            snapshots_reset_expiry_on_load_enabled: false,
             snapshots_creation_policy: SnapshotsCreationPolicy::default(),
+            settings_rebuild: SettingsRebuild::default(),
         }
     }
 }
@@ -1422,6 +1528,133 @@ mod tests {
     use spicepod::param::ParamValue;
     use std::sync::Arc;
 
+    fn slot_dataset(acceleration: &serde_json::Value) -> spicepod::component::dataset::Dataset {
+        serde_json::from_value(serde_json::json!({
+            "from": "postgres:public.orders",
+            "name": "orders",
+            "params": { "pg_replication_slot": "orders_slot" },
+            "acceleration": acceleration,
+        }))
+        .expect("parse the dataset")
+    }
+
+    /// A secret store holding `PG_SLOT = orders_slot`, registered as `env`.
+    struct SlotStore;
+
+    #[async_trait::async_trait]
+    impl runtime_secrets::SecretStore for SlotStore {
+        async fn get_secret(
+            &self,
+            key: &str,
+        ) -> runtime_secrets::AnyErrorResult<Option<secrecy::SecretString>> {
+            Ok((key == "PG_SLOT").then(|| secrecy::SecretString::from("orders_slot")))
+        }
+    }
+
+    fn slot_secrets() -> Arc<tokio::sync::RwLock<runtime_secrets::Secrets>> {
+        let mut secrets = runtime_secrets::Secrets::new();
+        secrets.register_store("env", Arc::new(SlotStore));
+        Arc::new(tokio::sync::RwLock::new(secrets))
+    }
+
+    /// Only a dataset the object-native Cayenne metastore holds is grouped
+    /// on its replication slot: a unit waiting for any other would never open.
+    #[tokio::test]
+    async fn only_an_object_native_cayenne_dataset_shares_its_slot_consumer() {
+        let cases = [
+            (serde_json::json!({ "enabled": true, "mode": "file" }), true),
+            (
+                serde_json::json!({ "enabled": true, "engine": "cayenne", "mode": "file_create" }),
+                true,
+            ),
+            (
+                serde_json::json!({ "enabled": true, "engine": "cayenne", "mode": "memory" }),
+                false,
+            ),
+            (
+                serde_json::json!({ "enabled": true, "engine": "arrow", "mode": "file" }),
+                false,
+            ),
+            (
+                serde_json::json!({ "enabled": false, "engine": "cayenne", "mode": "file" }),
+                false,
+            ),
+            (
+                serde_json::json!({ "enabled": true, "engine": "cayenne", "mode": "file", "partition_by": ["bucket(4, id)"] }),
+                false,
+            ),
+        ];
+        let secrets = slot_secrets();
+        for (acceleration, grouped) in cases {
+            let expected = grouped.then(|| "postgres slot orders_slot".to_string());
+            assert_eq!(
+                shared_change_consumer(&slot_dataset(&acceleration), &secrets)
+                    .await
+                    .expect("a literal slot resolves"),
+                expected,
+                "{acceleration}"
+            );
+        }
+    }
+
+    fn slot_dataset_named(name: &str, slot: &str) -> spicepod::component::dataset::Dataset {
+        serde_json::from_value(serde_json::json!({
+            "from": "postgres:public.orders",
+            "name": name,
+            "params": { "pg_replication_slot": slot },
+            "acceleration": { "enabled": true, "engine": "cayenne", "mode": "file" },
+        }))
+        .expect("parse the dataset")
+    }
+
+    /// A literal slot and a reference that resolves to the same name are one
+    /// consumer, so they form one write unit: grouping on the unresolved
+    /// template would let two instances each write half of one slot.
+    #[tokio::test]
+    async fn a_slot_named_through_an_env_reference_shares_the_literal_slots_consumer() {
+        let secrets = slot_secrets();
+        let mut units = std::collections::BTreeSet::new();
+        for dataset in [
+            slot_dataset_named("orders", "orders_slot"),
+            slot_dataset_named("orders_copy", "${ env:PG_SLOT }"),
+        ] {
+            let consumer = shared_change_consumer(&dataset, &secrets)
+                .await
+                .expect("both slots resolve");
+            assert_eq!(
+                consumer.as_deref(),
+                Some("postgres slot orders_slot"),
+                "{}",
+                dataset.name
+            );
+            units.extend(consumer);
+        }
+        assert_eq!(units.len(), 1, "{units:?}");
+    }
+
+    /// A reference that does not resolve cannot be grouped, so it fails
+    /// naming the dataset instead of grouping on the template.
+    #[tokio::test]
+    async fn an_unresolved_slot_reference_is_a_configuration_error() {
+        let error = shared_change_consumer(
+            &slot_dataset_named("orders_copy", "${ env:MISSING_SLOT }"),
+            &slot_secrets(),
+        )
+        .await
+        .expect_err("an unresolved reference cannot be grouped");
+        let message = error.to_string();
+        assert!(
+            message.starts_with(
+                "Failed to resolve `pg_replication_slot` of dataset 'orders_copy' (postgres), so no instance can be chosen to write the datasets on its replication slot and file-mode Cayenne accelerations will not load. Cause: Unable to resolve secret reference(s): parameter `pg_replication_slot`:"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("Docs: https://spiceai.org/docs/components/secret-stores"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn only_a_cayenne_acceleration_with_a_datalake_location_uses_the_datalake() {
         let mut acceleration = Acceleration {
@@ -1446,12 +1679,6 @@ mod tests {
             "s3://lake/prefix".to_string(),
         );
         assert!(acceleration.uses_cayenne_datalake());
-
-        acceleration.engine = Engine::Arrow;
-        assert!(
-            !acceleration.uses_cayenne_datalake(),
-            "only Cayenne has a datalake tier"
-        );
     }
 
     /// The three connectors that override `DataConnector::resolve_refresh_mode`, plus
@@ -1874,14 +2101,10 @@ mod tests {
         let parsed = Acceleration::try_from(spicepod_acceleration::Acceleration::default())
             .expect("acceleration should parse");
         assert_eq!(parsed.engine, Engine::default());
-        #[cfg(not(windows))]
         assert_eq!(parsed.engine, Engine::Cayenne);
-        #[cfg(windows)]
-        assert_eq!(parsed.engine, Engine::Arrow);
     }
 
     #[test]
-    #[cfg(not(windows))]
     fn a_partitioned_acceleration_without_an_engine_uses_cayenne() {
         let acceleration = spicepod_acceleration::Acceleration {
             partition_by: vec![PartitionedBy {
@@ -1893,22 +2116,6 @@ mod tests {
 
         let parsed = Acceleration::try_from(acceleration).expect("acceleration should parse");
         assert_eq!(parsed.engine, Engine::Cayenne);
-    }
-
-    #[test]
-    fn test_hash_index_param_is_ignored() {
-        let acceleration = spicepod_acceleration::Acceleration {
-            engine: Some("arrow".to_string()),
-            params: Some(Params::from_string_map(HashMap::from([(
-                "hash_index".to_string(),
-                "enabled".to_string(),
-            )]))),
-            ..Default::default()
-        };
-
-        let parsed = Acceleration::try_from(acceleration).expect("acceleration should parse");
-        assert!(!parsed.params.contains_key("hash_index"));
-        assert!(!parsed.is_hash_index_enabled());
     }
 
     #[test]
@@ -2109,15 +2316,9 @@ mod tests {
 
     /// The exact configuration that turns durable federated write-back on.
     fn durable_write_back_acceleration() -> Acceleration {
-        let mut on_conflict = HashMap::new();
-        on_conflict.insert(
-            ColumnReference::try_from("id").expect("valid column reference"),
-            OnConflictBehavior::Upsert(UpsertOptions::default()),
-        );
         Acceleration {
             engine: Engine::Cayenne,
             write_mode: spicepod_acceleration::WriteMode::WriteBack,
-            on_conflict,
             refresh_mode: Some(RefreshMode::Changes),
             ..Acceleration::default()
         }
@@ -2149,20 +2350,34 @@ mod tests {
         assert!(durable_write_back_acceleration().resolves_to_durable_write_back());
     }
 
+    /// Regression test for #14886: Cayenne keeps one row per primary key without
+    /// `on_conflict`, so write-back must neither require it nor change its answer
+    /// when it is set.
+    #[test]
+    fn durable_write_back_does_not_depend_on_on_conflict() {
+        let without = durable_write_back_acceleration();
+        assert!(without.on_conflict.is_empty());
+        assert!(without.resolves_to_durable_write_back());
+        assert_eq!(without.unmet_durable_write_back_prerequisites(), None);
+
+        let mut on_conflict = HashMap::new();
+        on_conflict.insert(
+            ColumnReference::try_from("id").expect("valid column reference"),
+            OnConflictBehavior::Upsert(UpsertOptions::default()),
+        );
+        let with = Acceleration {
+            on_conflict,
+            ..durable_write_back_acceleration()
+        };
+        assert!(with.resolves_to_durable_write_back());
+        assert_eq!(with.unmet_durable_write_back_prerequisites(), None);
+    }
+
     /// Every conjunct must be load-bearing: if dropping one still reports
     /// durable write-back, the registration gate would fire on datasets that
     /// never mark keys (or, worse, stay silent on ones that do).
     #[test]
     fn every_condition_is_required_for_durable_write_back() {
-        let not_cayenne = Acceleration {
-            engine: Engine::DuckDB,
-            ..durable_write_back_acceleration()
-        };
-        assert!(
-            !not_cayenne.resolves_to_durable_write_back(),
-            "only the Cayenne provider marks dirty keys for delivery"
-        );
-
         let not_write_back = Acceleration {
             write_mode: spicepod_acceleration::WriteMode::WriteThrough,
             ..durable_write_back_acceleration()
@@ -2170,15 +2385,6 @@ mod tests {
         assert!(
             !not_write_back.resolves_to_durable_write_back(),
             "write-through commits to the source directly, with no delivery worker"
-        );
-
-        let no_on_conflict = Acceleration {
-            on_conflict: HashMap::new(),
-            ..durable_write_back_acceleration()
-        };
-        assert!(
-            !no_on_conflict.resolves_to_durable_write_back(),
-            "without on_conflict there is no key to reconcile"
         );
 
         for refresh_mode in [
@@ -2214,5 +2420,72 @@ mod tests {
             !Acceleration::default().resolves_to_durable_write_back(),
             "the gate must not fire on ordinary datasets"
         );
+    }
+
+    /// Every storage mode against every refresh mode. A `true` where a reload cannot
+    /// bring every stored row back drops rows that exist nowhere else, so the table is
+    /// exhaustive rather than sampled.
+    #[test]
+    fn rebuilds_on_settings_change_only_where_a_reload_restores_every_row() {
+        let refresh_modes = [
+            RefreshMode::Disabled,
+            RefreshMode::Full,
+            RefreshMode::Append,
+            RefreshMode::Changes,
+            RefreshMode::Caching,
+            RefreshMode::Snapshot,
+        ];
+        let cases = [
+            (Mode::Memory, [false, false, false, false, false, false]),
+            (Mode::FileCreate, [false, false, false, false, false, false]),
+            (Mode::File, [false, true, false, false, false, false]),
+            (Mode::FileUpdate, [false, true, false, false, false, false]),
+        ];
+        for (mode, expected) in cases {
+            let acceleration = Acceleration {
+                mode,
+                ..Acceleration::default()
+            };
+            let held = Acceleration {
+                settings_rebuild: SettingsRebuild::HeldUntilSourceReadable,
+                ..acceleration.clone()
+            };
+            let unsupported = Acceleration {
+                settings_rebuild: SettingsRebuild::Unsupported,
+                ..acceleration.clone()
+            };
+            // Writes that only the acceleration holds, for good or until delivered, are
+            // rows no reload brings back, whatever the refresh mode.
+            let writes_only_here = [
+                spicepod_acceleration::WriteMode::Acceleration,
+                spicepod_acceleration::WriteMode::WriteBack,
+            ]
+            .map(|write_mode| Acceleration {
+                write_mode,
+                ..acceleration.clone()
+            });
+            for (refresh_mode, expected) in refresh_modes.iter().zip(expected) {
+                assert_eq!(
+                    acceleration.rebuilds_on_settings_change(*refresh_mode),
+                    expected,
+                    "mode: {mode}, refresh_mode: {refresh_mode:?}"
+                );
+                assert!(
+                    !held.rebuilds_on_settings_change(*refresh_mode),
+                    "a source that cannot be read holds the rebuild: mode: {mode}, refresh_mode: {refresh_mode:?}"
+                );
+                assert!(
+                    !unsupported.rebuilds_on_settings_change(*refresh_mode),
+                    "a caller with no rebuild path keeps the stored settings: mode: {mode}, refresh_mode: {refresh_mode:?}"
+                );
+                for writes in &writes_only_here {
+                    assert!(
+                        !writes.rebuilds_on_settings_change(*refresh_mode),
+                        "write_mode: {:?} keeps writes a reload would not bring back: mode: {mode}, refresh_mode: {refresh_mode:?}",
+                        writes.write_mode
+                    );
+                }
+            }
+        }
     }
 }

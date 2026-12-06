@@ -22,11 +22,13 @@ pub use opentelemetry::{
 pub use std::sync::LazyLock;
 
 pub mod acceleration;
+pub mod async_queries;
 pub mod catalogs;
 pub mod cluster;
 pub mod component;
 pub mod components;
 pub mod datasets;
+pub mod drasi;
 pub mod embeddings;
 pub mod http;
 pub mod llms;

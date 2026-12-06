@@ -39,9 +39,12 @@ use spec::{SpicepodDefinition, SpicepodVersion};
 
 pub mod acceleration;
 pub mod component;
+pub mod dependency;
 pub mod drasi;
 pub mod extension;
+mod field_path;
 pub mod fts;
+pub mod host_program;
 mod keywords;
 mod metadata;
 pub mod metric;
@@ -129,9 +132,26 @@ pub enum Error {
         "The name '{keyword}' is reserved and cannot be used as a name for a dataset. Change the name in the Spicepod and try again."
     ))]
     UseOfReservedKeyword { keyword: String },
+
+    #[snafu(display(
+        "Tool '{name}' has `from: {from}`, which needs a command or URL: `mcp:<command>` or `mcp:https://<host>/<path>`."
+    ))]
+    MissingMcpTarget { name: String, from: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Parses a Spicepod definition from an in-memory YAML value. A type error names
+/// the failing field path, e.g. `datasets[0].acceleration.enabled: Invalid type ...`.
+///
+/// # Errors
+///
+/// Returns the deserialization error when `value` does not match the Spicepod schema.
+pub fn parse_definition_value(
+    value: yaml::Value,
+) -> std::result::Result<SpicepodDefinition, yaml::Error> {
+    field_path::from_value(value)
+}
 
 impl Error {
     /// Whether the Spicepod file is absent, as opposed to present but
@@ -169,7 +189,7 @@ pub struct Spicepod {
 
     pub models: Vec<Model>,
 
-    pub dependencies: Vec<String>,
+    pub dependencies: Vec<dependency::Dependency>,
 
     pub embeddings: Vec<Embeddings>,
 
@@ -240,6 +260,23 @@ fn check_for_reserved_keywords(components: &[Dataset]) -> Result<()> {
     Ok(())
 }
 
+/// A bare `from: mcp` (or `mcp:` with nothing after it) names no server to connect to.
+fn check_mcp_tools_have_target(tools: &[Tool]) -> Result<()> {
+    for tool in tools {
+        let target = tool
+            .from
+            .strip_prefix("mcp")
+            .map(|rest| rest.strip_prefix(':').unwrap_or(rest));
+        if target.is_some_and(|t| t.trim().is_empty()) {
+            return Err(Error::MissingMcpTarget {
+                name: tool.name.clone(),
+                from: tool.from.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl Spicepod {
     pub async fn load(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -297,7 +334,7 @@ impl Spicepod {
         validate_spicepod_header(&raw, &path)?;
 
         let spicepod_definition: SpicepodDefinition =
-            yaml::from_value(raw).context(UnableToParseSpicepodSnafu)?;
+            field_path::from_value(raw).context(UnableToParseSpicepodSnafu)?;
 
         let resolved_datasets = component::resolve_component_references(
             fs,
@@ -383,6 +420,7 @@ impl Spicepod {
         detect_duplicate_component_names("function", &resolved_functions[..])?;
 
         check_for_reserved_keywords(&resolved_datasets[..])?;
+        check_mcp_tools_have_target(&resolved_tools[..])?;
 
         Ok(from_definition(
             spicepod_definition,
@@ -408,6 +446,24 @@ impl Spicepod {
             .context(UnableToOpenSpicepodSnafu { path: path.clone() })?;
 
         Self::load_from_rdr(&fs, spicepod_rdr, path).await
+    }
+
+    /// Parse a manifest that has already been read into memory, resolving
+    /// component references relative to `base_path`.
+    ///
+    /// For a caller that has verified the bytes it read: parsing them, rather
+    /// than reopening the file by name, means the manifest that is built is the
+    /// one that was checked, whatever happens to the name afterwards.
+    pub async fn load_from_bytes(
+        bytes: Vec<u8>,
+        base_path: impl Into<PathBuf>,
+    ) -> Result<Spicepod> {
+        Self::load_from_rdr(
+            &reader::StdFileSystem,
+            Box::new(std::io::Cursor::new(bytes)),
+            base_path,
+        )
+        .await
     }
 
     pub async fn load_from(
@@ -455,8 +511,10 @@ impl Spicepod {
             .context(UnableToOpenSpicepodSnafu { path: path.clone() })?
             .context(SpicepodNotFoundSnafu { path: path.clone() })?;
 
-        let spicepod_definition: SpicepodDefinition =
+        let raw: yaml::Value =
             yaml::from_reader(spicepod_rdr).context(UnableToParseSpicepodSnafu)?;
+        let spicepod_definition: SpicepodDefinition =
+            field_path::from_value(raw).context(UnableToParseSpicepodSnafu)?;
 
         Ok(spicepod_definition)
     }
@@ -653,7 +711,7 @@ mod version_tests {
     use crate::component::{
         access::AccessMode,
         caching::{CacheEngine, CacheKeyType, CachingPolicy, Encoding, HashingAlgorithm},
-        runtime::{FlightBatchSize, FlightIpcCompression, RuntimeReadyState},
+        runtime::{FlightBatchSize, FlightIpcCompression, RuntimeReadyState, StateSource},
     };
 
     // ========================================================================
@@ -1283,13 +1341,16 @@ mod version_tests {
         let state = runtime.state.as_ref().expect("state section should exist");
         assert_eq!(state.location, "s3://my-bucket/spice-state");
         assert!(state.params.is_some());
-        let scheduler = runtime
-            .resolved_scheduler()
-            .expect("runtime.state should fill scheduler state");
-        assert_eq!(
-            scheduler.state_location.as_deref(),
-            Some("s3://my-bucket/spice-state")
+        assert!(
+            runtime.resolved_scheduler().is_some(),
+            "runtime.state alone configures a scheduler"
         );
+        let scheduler_state = runtime
+            .scheduler_state()
+            .expect("runtime.state should give the scheduler a state location");
+        assert_eq!(scheduler_state.location, "s3://my-bucket/spice-state");
+        assert_eq!(scheduler_state.params, state.params);
+        assert_eq!(scheduler_state.source, StateSource::RuntimeState);
     }
 
     #[test]
@@ -1301,13 +1362,11 @@ mod version_tests {
               state_location: s3://cluster/scheduler-state
         ";
         let runtime: Runtime = yaml::from_str(yaml).expect("Should parse Runtime");
-        let scheduler = runtime
-            .resolved_scheduler()
+        let scheduler_state = runtime
+            .scheduler_state()
             .expect("scheduler section should exist");
-        assert_eq!(
-            scheduler.state_location.as_deref(),
-            Some("s3://cluster/scheduler-state")
-        );
+        assert_eq!(scheduler_state.location, "s3://cluster/scheduler-state");
+        assert_eq!(scheduler_state.source, StateSource::FeatureSetting);
     }
 
     #[test]
@@ -1325,17 +1384,24 @@ mod version_tests {
         let scheduler = runtime
             .resolved_scheduler()
             .expect("scheduler section should exist");
-        assert_eq!(
-            scheduler.state_location.as_deref(),
-            Some("s3://shared/spice-state"),
-            "omitted scheduler.state_location must fall back to runtime.state.location"
-        );
         assert_eq!(scheduler.partition_assignment_interval, "15s");
         assert_eq!(scheduler.max_partitions_per_executor, 42);
-        assert!(
-            scheduler.params.is_some(),
+        let scheduler_state = runtime
+            .scheduler_state()
+            .expect("runtime.state should give the scheduler a state location");
+        assert_eq!(
+            scheduler_state.location, "s3://shared/spice-state",
+            "omitted scheduler.state_location must fall back to runtime.state.location"
+        );
+        assert_eq!(
+            scheduler_state.params,
+            runtime
+                .state
+                .as_ref()
+                .and_then(|state| state.params.clone()),
             "omitted scheduler.params must fall back to runtime.state.params"
         );
+        assert_eq!(scheduler_state.source, StateSource::RuntimeState);
     }
 
     /// `read_write_create` access mode deserializes.

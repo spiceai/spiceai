@@ -24,6 +24,7 @@ use crate::{
     Runtime,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::ConnectorParams,
+    parameters::Parameters,
 };
 use async_trait::async_trait;
 use data_components::RefreshableCatalogProvider;
@@ -119,6 +120,10 @@ impl CatalogConnector for SnowflakeCatalog {
         self
     }
 
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params.parameters)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         _runtime: Arc<Runtime>,
@@ -198,6 +203,10 @@ impl CatalogConnector for SnowflakeCatalog {
 /// This mirrors the Snowflake *dataset* connector's
 /// `build_snowflake_table_factory`; see issues #10703 and #13664.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "installs `deny_spice_specific_functions()` with `with_function_support`"
+)]
 fn build_table_factory(
     pool: Arc<dyn DbConnectionPool<Arc<SnowflakeApi>, &'static dyn Sync> + Send + Sync>,
 ) -> SnowflakeTableFactory {

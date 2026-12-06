@@ -24,8 +24,9 @@ limitations under the License.
 //!   transport (so Kubernetes liveness/readiness probes work) but the
 //!   HTTP route layer still 401s non-probe routes that arrived
 //!   without a verified client cert.
-//! - The metrics port (`/health`, `/metrics`) is always reachable over
-//!   TLS without a client cert when `client_auth: required` is set.
+//! - Under `client_auth: required`, the metrics port's `/health` is
+//!   reachable over TLS without a client cert, and `/metrics` answers the
+//!   same JSON 401 as the HTTP API until the client presents one.
 //! - The Flight listener stays strict: no-cert and foreign-CA cert
 //!   handshakes are rejected at the TLS layer.
 //! - mTLS-as-identity mode ([`IdentitySource::Channel`]): a verified
@@ -44,9 +45,9 @@ use std::{
 
 use crate::{init_tracing, utils::test_request_context};
 use arrow_flight::{
-    FlightDescriptor,
+    FlightData, FlightDescriptor,
     flight_service_client::FlightServiceClient,
-    sql::{CommandStatementQuery, ProstMessageExt},
+    sql::{CommandStatementQuery, CommandStatementUpdate, ProstMessageExt},
 };
 use prost::Message;
 use rand::RngExt;
@@ -55,7 +56,7 @@ use rcgen::{
 };
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_auth::IdentitySource;
-use runtime_tls::TlsConfig;
+use runtime_tls::{ClientTrustPem, TlsConfig};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -154,12 +155,20 @@ async fn start_runtime_with_mtls(
     let tls_config = TlsConfig::try_new_with_client_auth_mode(
         pki.server_cert_pem.as_bytes(),
         pki.server_key_pem.as_bytes(),
-        Some(pki.ca_pem.as_bytes()),
+        Some(ClientTrustPem::ca_only(pki.ca_pem.as_bytes())),
         enforcement,
     )
     .expect("valid TlsConfig with client auth");
 
+    // One known series, so a scrape that reaches the registry has an exact
+    // line to look for.
     let registry = prometheus::Registry::new();
+    let probe = prometheus::IntCounter::new(SCRAPE_PROBE, "Scrape probe for the mTLS tests")
+        .expect("valid counter");
+    probe.inc();
+    registry
+        .register(Box::new(probe))
+        .expect("register the scrape probe");
     let app = app::AppBuilder::new("test_app").build();
 
     let rt = Arc::new(
@@ -229,6 +238,54 @@ async fn flight_show_tables(
     let req = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
     let _ = client.get_flight_info(req).await?;
     Ok(())
+}
+
+/// Runs `sql` as a Flight SQL statement update, which `DoPut` refuses
+/// without an authenticated principal.
+async fn flight_statement_update(
+    client: &mut FlightServiceClient<Channel>,
+    sql: &str,
+) -> Result<(), tonic::Status> {
+    let cmd = CommandStatementUpdate {
+        query: sql.to_string(),
+        transaction_id: None,
+    };
+    let message = FlightData {
+        flight_descriptor: Some(FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec())),
+        ..Default::default()
+    };
+    let mut results = client
+        .do_put(futures::stream::iter([message]))
+        .await?
+        .into_inner();
+    while results.message().await?.is_some() {}
+    Ok(())
+}
+
+/// The one series the test registry holds.
+const SCRAPE_PROBE: &str = "mtls_public_scrape_probe";
+
+/// The `error` of the 401 that the HTTP and metrics listeners answer under
+/// `client_auth: required` to a request whose connection has no client cert.
+const CLIENT_CERTIFICATE_REQUIRED: &str = "This endpoint requires a client certificate signed by the configured client CA (`runtime.tls.client_auth_ca_file` or `client_auth_ca`), because `runtime.tls.client_auth_mode` is `required`. Configure the client's certificate and key; for Prometheus, set `tls_config.cert_file` and `key_file`. See https://docs.spice.ai/docs/enterprise";
+
+/// Asserts that `resp` is the JSON 401 naming the missing client certificate.
+async fn assert_client_certificate_required(resp: reqwest::Response, what: &str) {
+    assert_eq!(resp.status().as_u16(), 401, "{what} must be 401");
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json"),
+        "{what} must answer JSON"
+    );
+    let text = resp.text().await.expect("an error body");
+    let body: serde_json::Value = serde_json::from_str(&text).expect("a JSON error body");
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": CLIENT_CERTIFICATE_REQUIRED }),
+        "{what}"
+    );
 }
 
 /// Wait for `f` to return `Ok(())`, retrying for up to `timeout`. Useful
@@ -345,12 +402,11 @@ async fn test_public_mtls_required_channel_mode() -> Result<(), anyhow::Error> {
                 .send()
                 .await
                 .expect("no-cert /v1/sql must complete the TLS handshake");
-            assert_eq!(
-                sql_resp.status().as_u16(),
-                401,
-                "no-cert /v1/sql must be 401 under client_auth: required, got {}",
-                sql_resp.status()
-            );
+            assert_client_certificate_required(
+                sql_resp,
+                "no-cert /v1/sql under client_auth: required",
+            )
+            .await;
             tracing::info!("no-cert HTTPS /v1/sql correctly 401d by route gate");
 
             // 3. Client cert signed by a *different* CA → handshake
@@ -379,6 +435,13 @@ async fn test_public_mtls_required_channel_mode() -> Result<(), anyhow::Error> {
                 .await
                 .expect("flight show tables under valid cert");
             tracing::info!("Flight get_flight_info OK with valid client cert");
+
+            // No API key is on the wire, so only the certificate can be the
+            // principal that `DoPut` requires.
+            flight_statement_update(&mut flight_client, "SELECT 1")
+                .await
+                .expect("a statement update under a valid client cert is authenticated");
+            tracing::info!("Flight DoPut authenticated by the client cert");
 
             // 5. Flight: no client cert. tonic's `Channel::connect()`
             //    may complete the TCP connect before the TLS
@@ -481,38 +544,58 @@ async fn test_public_mtls_required_anonymous_mode() -> Result<(), anyhow::Error>
                 .send()
                 .await
                 .expect("no-cert /v1/sql must complete the handshake");
-            assert_eq!(
-                sql_resp.status().as_u16(),
-                401,
-                "no-cert /v1/sql in anonymous mode must be 401, got {}",
-                sql_resp.status()
-            );
+            assert_client_certificate_required(sql_resp, "no-cert /v1/sql in anonymous mode").await;
             tracing::info!("anonymous-mode no-cert: /health 200, /v1/sql 401");
 
-            // The metrics port reuses the lax HTTP `ServerConfig` and
-            // has no application-layer client-auth gate, so /health
-            // and /metrics are reachable over TLS with no client cert.
+            // The metrics port admits the same no-cert handshake, so a probe
+            // reaches /health, and every other path answers the HTTP API's 401.
             let metrics_health = no_cert
                 .get(format!("https://localhost:{metrics_port}/health"))
                 .send()
                 .await
                 .expect("no-cert metrics /health");
-            assert!(
-                metrics_health.status().is_success(),
-                "no-cert metrics /health must succeed, got {}",
-                metrics_health.status()
+            assert_eq!(
+                metrics_health.status().as_u16(),
+                200,
+                "no-cert metrics /health must succeed"
             );
-            let metrics_body = no_cert
+            for path in ["/metrics", "/metrics?scope=cluster", "/not-a-path"] {
+                let resp = no_cert
+                    .get(format!("https://localhost:{metrics_port}{path}"))
+                    .send()
+                    .await
+                    .expect("no-cert metrics request completes the handshake");
+                assert_client_certificate_required(resp, &format!("no-cert metrics {path}")).await;
+            }
+
+            // Refused requests do not use the scrape rate limit (100 per
+            // minute): a client with a cert still scrapes after more than
+            // 100 of them.
+            for _ in 0..110 {
+                let resp = no_cert
+                    .get(format!("https://localhost:{metrics_port}/metrics"))
+                    .send()
+                    .await
+                    .expect("no-cert metrics request completes the handshake");
+                assert_eq!(resp.status().as_u16(), 401, "no-cert metrics /metrics");
+            }
+            let scrape = http
                 .get(format!("https://localhost:{metrics_port}/metrics"))
                 .send()
                 .await
-                .expect("no-cert metrics /metrics");
-            assert!(
-                metrics_body.status().is_success(),
-                "no-cert metrics /metrics must succeed, got {}",
-                metrics_body.status()
+                .expect("metrics /metrics with a valid client cert");
+            assert_eq!(
+                scrape.status().as_u16(),
+                200,
+                "metrics /metrics with a valid client cert must succeed"
             );
-            tracing::info!("metrics endpoints reachable over TLS without client cert");
+            let text = scrape.text().await.expect("a metrics body");
+            let expected = format!("# TYPE {SCRAPE_PROBE} counter\n{SCRAPE_PROBE} 1\n");
+            assert!(
+                text.contains(&expected),
+                "the scrape must return the registry's series {expected:?}, got: {text}"
+            );
+            tracing::info!("metrics: no-cert /health 200, /metrics 401; valid cert /metrics 200");
 
             Ok::<_, anyhow::Error>(())
         })
@@ -621,7 +704,17 @@ async fn test_public_mtls_request_mode() -> Result<(), anyhow::Error> {
                 .await
                 .expect("flight show tables with valid cert under request mode");
 
-            let _ = metrics_port; // metrics port behavior is covered by anonymous-mode test
+            // 6. `request` does not gate the metrics port.
+            let metrics_resp = no_cert_http
+                .get(format!("https://localhost:{metrics_port}/metrics"))
+                .send()
+                .await
+                .expect("no-cert metrics /metrics under request mode");
+            assert_eq!(
+                metrics_resp.status().as_u16(),
+                200,
+                "request-mode no-cert metrics /metrics must succeed"
+            );
             Ok::<_, anyhow::Error>(())
         })
         .await

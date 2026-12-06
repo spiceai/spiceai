@@ -16,7 +16,7 @@ limitations under the License.
 
 use super::{RowCounts, get_dataset_app_and_start_request, load_app};
 use crate::{
-    args::{DatasetTestArgs, SourceType},
+    args::{DatasetTestArgs, Runs, SourceType},
     health::HealthMonitor,
     spiced_metrics::MetricsScraper,
 };
@@ -36,10 +36,7 @@ use test_framework::{
     snapshot::SnapshotMode,
     spiced::SpicedInstance,
     spicepod::acceleration::Mode,
-    spicetest::{
-        SpiceTest,
-        datasets::{EndCondition, NotStarted},
-    },
+    spicetest::{SpiceTest, datasets::NotStarted},
     tokio_util::sync::CancellationToken,
     utils::{observe_memory, recursively_get_dir_size},
 };
@@ -53,7 +50,7 @@ pub(crate) fn emit_acceleration_size_if_applicable(
         ds.acceleration.as_ref().is_some_and(|accel| {
             matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
                 && accel.enabled
-                && matches!(accel.engine_name(), "sqlite" | "duckdb" | "cayenne")
+                && accel.engine_name() == "cayenne"
         })
     }) {
         return Ok(());
@@ -70,8 +67,9 @@ pub(crate) fn emit_acceleration_size_if_applicable(
     Ok(())
 }
 
-pub(crate) async fn run(args: &DatasetTestArgs) -> anyhow::Result<RowCounts> {
+pub(crate) async fn run(args: &DatasetTestArgs, runs: Runs) -> anyhow::Result<RowCounts> {
     super::ensure_shared_client_connections(args, "bench")?;
+    super::ensure_layout_applies(args)?;
     // Two SUT acquisition paths: when a system adapter is configured, delegate
     // setup() to it over JSON-RPC; otherwise spawn a local `spiced` as before.
     // The rest of the benchmark flow is identical apart from a few
@@ -100,7 +98,7 @@ pub(crate) async fn run(args: &DatasetTestArgs) -> anyhow::Result<RowCounts> {
     // From here on, we may early-return on errors but must still run adapter
     // teardown if one was opened. Wrap the rest of the run in an inner helper
     // whose `Result` we hold onto, run teardown unconditionally, then return.
-    let result = run_inner(args, app, spiced_instance).await;
+    let result = run_inner(args, runs, app, spiced_instance).await;
 
     if let Some(session) = system_adapter_session {
         session.teardown().await;
@@ -111,6 +109,7 @@ pub(crate) async fn run(args: &DatasetTestArgs) -> anyhow::Result<RowCounts> {
 
 async fn run_inner(
     args: &DatasetTestArgs,
+    runs: Runs,
     app: App,
     mut spiced_instance: SpicedInstance,
 ) -> anyhow::Result<RowCounts> {
@@ -160,7 +159,7 @@ async fn run_inner(
     // Create telemetry with resource upfront, before any metrics calls
     let telemetry = super::create_telemetry_with_resource(&args.common, benchmark_resource);
 
-    let health_monitor = HealthMonitor::spawn()?;
+    let health_monitor = HealthMonitor::spawn(spiced_instance.http_base_url())?;
 
     // Start metrics scraper if enabled
     let metrics_scraper = if args.common.scrape_spiced_metrics {
@@ -170,7 +169,10 @@ async fn run_inner(
     };
 
     // baseline run
-    println!("Running benchmark test");
+    println!(
+        "Running benchmark test: {runs:?}, {} concurrent client(s)",
+        args.concurrency
+    );
 
     // Create the appropriate query executor based on args
     let executor = super::create_query_executor(args, &spiced_instance).await?;
@@ -179,8 +181,8 @@ async fn run_inner(
         args,
         &app,
         NotStarted::new()
-            .with_parallel_count(1)
-            .with_end_condition(EndCondition::QuerySetCompleted(5))
+            .with_parallel_count(args.concurrency)
+            .with_end_condition(runs.into())
             .with_validate(args.validate)
             .with_scale_factor(args.scale_factor.unwrap_or(1.0))
             .with_query_executor(executor),
@@ -189,9 +191,17 @@ async fn run_inner(
 
     let benchmark_test = SpiceTest::new(app.name.clone(), test_builder)
         .with_spiced_instance(spiced_instance)
-        .with_results_snapshot(snapshot_predicate)
-        .with_progress_bars(!args.common.disable_progress_bars)
-        .with_explain_plan_snapshot();
+        .with_progress_bars(!args.common.disable_progress_bars);
+    // A layout run's answers are checked by `--validate` against the unaccelerated
+    // oracle, and its plans legitimately differ from the default layout's (index
+    // lookups, sorts), so it records no result or explain-plan snapshots.
+    let benchmark_test = if args.layout.is_some() || !args.snapshots {
+        benchmark_test
+    } else {
+        benchmark_test
+            .with_results_snapshot(snapshot_predicate)
+            .with_explain_plan_snapshot()
+    };
 
     let benchmark_test = benchmark_test.start()?;
 
@@ -347,19 +357,7 @@ const IGNORED_SNAPSHOT_RESULT_QUERIES: &[(&str, &[&str])] = {
     &[
         // This scenario has refresh_sql with limit - which makes these queries non-deterministic
         (
-            "s3[parquet]-arrow-partitioned",
-            &[
-                "clickbench_q2",
-                "clickbench_q5",
-                "clickbench_q6",
-                "clickbench_q21",
-                "clickbench_q26",
-                "clickbench_q30",
-            ],
-        ),
-        // This scenario has refresh_sql with limit - which makes these queries non-deterministic
-        (
-            "s3[parquet]-postgres",
+            "s3[parquet]-cayenne[file]-partitioned",
             &[
                 "clickbench_q2",
                 "clickbench_q5",
@@ -591,9 +589,8 @@ mod tests {
     #[test]
     fn float_source_scenarios_round_their_float_columns() {
         for scenario in [
-            "dynamodb-arrow",
             "dynamodb-federated",
-            "dynamodb-duckdb[file]",
+            "dynamodb-cayenne[file]",
             "dynamodb-scylladb-alternator-federated",
             "glue[csv]-federated",
             "iceberg[hadoop]-federated",
@@ -607,7 +604,7 @@ mod tests {
         }
         // The deny-list still wins over rounding.
         assert_eq!(
-            snapshot_predicate("dynamodb-arrow", "tpcds_q77"),
+            snapshot_predicate("dynamodb-cayenne[file]", "tpcds_q77"),
             SnapshotMode::Skip
         );
     }
@@ -620,8 +617,8 @@ mod tests {
             "glue[parquet]-federated",
             "glue[catalog]-federated",
             "iceberg[catalog]-federated",
-            "iceberg-duckdb[file]",
-            "s3[parquet]-duckdb[file]",
+            "iceberg-cayenne[file]",
+            "s3[parquet]-cayenne[file]",
         ] {
             assert_eq!(
                 snapshot_predicate(scenario, "tpch_q1"),

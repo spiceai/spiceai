@@ -110,6 +110,18 @@ impl ComponentErrorType {
             return ComponentErrorType::Timeout;
         }
 
+        // S3 403 InvalidAccessKeyId embeds "does not exist in our records" and
+        // "403 Forbidden"; SignatureDoesNotMatch is also a 403. Classify those
+        // as auth before the not-found / permission checks.
+        if message.contains("invalidaccesskeyid")
+            || message.contains("signaturedoesnotmatch")
+            || message.contains("unauthorized")
+            || message.contains(" 401 ")
+            || message.contains("401 unauthorized")
+        {
+            return ComponentErrorType::Auth;
+        }
+
         if message.contains("not found") || message.contains("does not exist") {
             return ComponentErrorType::NotFound;
         }
@@ -117,12 +129,12 @@ impl ComponentErrorType {
         if message.contains("forbidden")
             || message.contains("permission")
             || message.contains("access denied")
+            || message.contains("accessdenied")
         {
             return ComponentErrorType::Permission;
         }
 
         if message.contains("auth")
-            || message.contains("unauthorized")
             || message.contains("invalid api key")
             || message.contains("invalid_api_key")
             || message.contains("credential")
@@ -424,5 +436,49 @@ mod tests {
             ComponentErrorType::Permission,
             "Permission keywords should take precedence over auth keywords"
         );
+    }
+
+    #[test]
+    fn s3_403_invalid_access_key_id_classifies_as_auth_not_not_found() {
+        let msg = concat!(
+            "Cannot connect to the dataset nation (s3). ",
+            "Generic { store: S3 }: Server returned non-2xx status code: 403 Forbidden: ",
+            "<Error><Code>InvalidAccessKeyId</Code>",
+            "<Message>The AWS Access Key Id you provided does not exist in our records.</Message>",
+            "<AWSAccessKeyId>***</AWSAccessKeyId></Error>"
+        );
+        let error = ComponentError::from_status_message(ComponentErrorCategory::Dataset, Some(msg));
+        assert_eq!(
+            error.error_type,
+            ComponentErrorType::Auth,
+            "S3 InvalidAccessKeyId must not classify as not_found: {msg}"
+        );
+        assert_eq!(error.code, "dataset.auth");
+    }
+
+    #[test]
+    fn s3_403_signature_does_not_match_classifies_as_auth() {
+        let msg = concat!(
+            "Server returned non-2xx status code: 403 Forbidden: ",
+            "<Error><Code>SignatureDoesNotMatch</Code>",
+            "<Message>The request signature we calculated does not match the signature you provided.</Message>",
+            "</Error>"
+        );
+        assert_eq!(
+            ComponentErrorType::from_message(Some(msg)),
+            ComponentErrorType::Auth
+        );
+    }
+
+    #[test]
+    fn s3_403_access_denied_classifies_as_permission() {
+        let msg = concat!(
+            "Server returned non-2xx status code: 403 Forbidden: ",
+            "<Error><Code>AccessDenied</Code>",
+            "<Message>Access Denied</Message></Error>"
+        );
+        let error = ComponentError::from_status_message(ComponentErrorCategory::Dataset, Some(msg));
+        assert_eq!(error.error_type, ComponentErrorType::Permission);
+        assert_eq!(error.code, "dataset.permission");
     }
 }

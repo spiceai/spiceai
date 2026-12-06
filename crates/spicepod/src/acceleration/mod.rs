@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 use crate::{
-    component::dataset::ReadyState,
+    component::{dataset::ReadyState, snapshot::BootstrapOnFailureBehavior},
     metric::Metrics,
     param::Params,
     partitioning::{PartitionedBy, deserialize_partition_by, serialize_partition_by},
@@ -33,9 +33,9 @@ pub enum RefreshMode {
     Append,
     Changes,
     Caching,
-    /// Refresh exclusively by reloading newer snapshots from the configured
-    /// snapshot location. The federated source is never queried for refreshes.
-    /// Requires `snapshots` to be enabled and a snapshot-supporting engine.
+    /// Deprecated: acceleration snapshots are disabled, so a dataset with this
+    /// refresh mode fails to load when its acceleration is enabled.
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     Snapshot,
 }
 
@@ -268,21 +268,6 @@ pub enum SnapshotsCreationPolicy {
 #[expect(clippy::trivially_copy_pass_by_ref)]
 fn is_default_snapshot_behavior(b: &SnapshotBehavior) -> bool {
     *b == SnapshotBehavior::default()
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_default_snapshot_compaction(c: &SnapshotsCompaction) -> bool {
-    *c == SnapshotsCompaction::default()
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_default_snapshots_reset_expiry_on_load(c: &SnapshotsResetExpiryOnLoad) -> bool {
-    *c == SnapshotsResetExpiryOnLoad::default()
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_default_snapshots_creation_policy(c: &SnapshotsCreationPolicy) -> bool {
-    *c == SnapshotsCreationPolicy::default()
 }
 
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
@@ -525,6 +510,14 @@ pub struct Acceleration {
 
     /// The acceleration engine. Defaults to `cayenne`, or to `arrow` on Windows, where
     /// Cayenne is not available.
+    ///
+    /// Every engine other than `cayenne` (`arrow`) is
+    /// deprecated in v2.4 and will be removed in v2.5; a Spicepod that uses one logs a
+    /// warning at startup and on hot reload. Set `engine: cayenne`, or leave `engine`
+    /// unset, then delete the old engine's acceleration files and snapshots. On Windows,
+    /// run Spice in Docker or WSL to use Cayenne. `duckdb`, `postgres`, `sqlite` and
+    /// `turso` were removed in v2.5: a dataset or view that sets one fails to load. See
+    /// <https://spiceai.org/docs/components/data-accelerators/cayenne/migration>.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
 
@@ -631,38 +624,54 @@ pub struct Acceleration {
     )]
     pub partition_by: Vec<PartitionedBy>,
 
-    /// Enables snapshots for this dataset, requires the top-level config `snapshots` to be defined.
-    ///
-    /// Options: `enabled` / `disabled` / `bootstrap_only` / `create_only`.
-    ///
-    /// `disabled` (default) will turn off snapshots for this dataset.
-    /// `enabled` will enable both creating and bootstrapping from snapshots.
-    /// `bootstrap_only` will only bootstrap on startup, it won't attempt to write new snapshots.
-    /// `create_only` will only create snapshots, it won't attempt to bootstrap from one.
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "is_default_snapshot_behavior")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots: SnapshotBehavior,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_trigger: Option<SnapshotsTrigger>,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_string_or_number"
     )]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_trigger_threshold: Option<String>,
 
-    #[serde(default, skip_serializing_if = "is_default_snapshot_compaction")]
-    pub snapshots_compaction: SnapshotsCompaction,
+    /// Deprecated and ignored: acceleration snapshots are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub snapshots_compaction: Option<SnapshotsCompaction>,
 
-    #[serde(
-        default,
-        skip_serializing_if = "is_default_snapshots_reset_expiry_on_load"
-    )]
-    pub snapshots_reset_expiry_on_load: SnapshotsResetExpiryOnLoad,
+    /// Deprecated and ignored: acceleration snapshots are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub snapshots_reset_expiry_on_load: Option<SnapshotsResetExpiryOnLoad>,
 
-    #[serde(default, skip_serializing_if = "is_default_snapshots_creation_policy")]
-    pub snapshots_creation_policy: SnapshotsCreationPolicy,
+    /// Deprecated and ignored: acceleration snapshots are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub snapshots_creation_policy: Option<SnapshotsCreationPolicy>,
+
+    /// Deprecated and ignored: acceleration snapshots are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub snapshots_location: Option<String>,
+
+    /// Deprecated and ignored: acceleration snapshots are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub snapshots_params: Option<Params>,
+
+    /// Deprecated and ignored: acceleration snapshots are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
+    pub snapshots_bootstrap_on_failure_behavior: Option<BootstrapOnFailureBehavior>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref)]
@@ -688,9 +697,8 @@ const fn default_true() -> bool {
     true
 }
 
-/// The engine an acceleration uses when it does not set `engine`. Cayenne is not built
-/// on Windows, so Windows uses Arrow.
-pub const DEFAULT_ENGINE: &str = if cfg!(windows) { "arrow" } else { "cayenne" };
+/// The engine an acceleration uses when it does not set `engine`.
+pub const DEFAULT_ENGINE: &str = "cayenne";
 
 /// Fields an `enabled: false` block does not discard *because it is disabled*,
 /// and so must not be named by a warning whose remedy is "remove
@@ -757,6 +765,22 @@ impl Acceleration {
         ignored.sort();
         ignored
     }
+
+    /// Whether this block sets an `acceleration.snapshots*` setting other than
+    /// `snapshots: disabled`, even to its default value. Acceleration snapshots are
+    /// disabled, so each one is ignored.
+    #[must_use]
+    pub fn sets_snapshot_settings(&self) -> bool {
+        self.snapshots != SnapshotBehavior::default()
+            || self.snapshots_trigger.is_some()
+            || self.snapshots_trigger_threshold.is_some()
+            || self.snapshots_compaction.is_some()
+            || self.snapshots_reset_expiry_on_load.is_some()
+            || self.snapshots_creation_policy.is_some()
+            || self.snapshots_location.is_some()
+            || self.snapshots_params.is_some()
+            || self.snapshots_bootstrap_on_failure_behavior.is_some()
+    }
 }
 
 impl Default for Acceleration {
@@ -795,9 +819,12 @@ impl Default for Acceleration {
             snapshots: SnapshotBehavior::Disabled,
             snapshots_trigger: None,
             snapshots_trigger_threshold: None,
-            snapshots_compaction: SnapshotsCompaction::Disabled,
-            snapshots_reset_expiry_on_load: SnapshotsResetExpiryOnLoad::Disabled,
-            snapshots_creation_policy: SnapshotsCreationPolicy::default(),
+            snapshots_compaction: None,
+            snapshots_reset_expiry_on_load: None,
+            snapshots_creation_policy: None,
+            snapshots_location: None,
+            snapshots_params: None,
+            snapshots_bootstrap_on_failure_behavior: None,
         }
     }
 }
@@ -845,7 +872,10 @@ mod tests {
         // `enabled: false` alone is a complete, deliberate configuration and
         // must stay silent, or every dataset that turns acceleration off warns.
         let acceleration = acceleration_from_yaml("enabled: false");
-        assert!(acceleration.fields_ignored_when_disabled().is_empty());
+        assert_eq!(
+            acceleration.fields_ignored_when_disabled(),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -858,7 +888,10 @@ mod tests {
                 mode: memory
             ",
         );
-        assert!(acceleration.fields_ignored_when_disabled().is_empty());
+        assert_eq!(
+            acceleration.fields_ignored_when_disabled(),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -873,7 +906,10 @@ mod tests {
             ",
         );
         assert!(acceleration.enabled, "enabled defaults to true");
-        assert!(acceleration.fields_ignored_when_disabled().is_empty());
+        assert_eq!(
+            acceleration.fields_ignored_when_disabled(),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -889,7 +925,10 @@ mod tests {
                 ready_state: on_load
             ",
         );
-        assert!(acceleration.fields_ignored_when_disabled().is_empty());
+        assert_eq!(
+            acceleration.fields_ignored_when_disabled(),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -1085,12 +1124,7 @@ mod tests {
             yaml::from_str("{}").expect("Failed to parse Acceleration");
 
         assert!(!acceleration.maintained_aggregates.is_enabled());
-        assert!(
-            acceleration
-                .maintained_aggregates
-                .enabled_aggregates()
-                .is_empty()
-        );
+        assert_eq!(acceleration.maintained_aggregates.enabled_aggregates(), []);
     }
 
     #[test]
@@ -1107,12 +1141,7 @@ mod tests {
 
         assert!(!acceleration.maintained_aggregates.is_enabled());
         assert_eq!(acceleration.maintained_aggregates.len(), 1);
-        assert!(
-            acceleration
-                .maintained_aggregates
-                .enabled_aggregates()
-                .is_empty()
-        );
+        assert_eq!(acceleration.maintained_aggregates.enabled_aggregates(), []);
     }
 
     #[test]
@@ -1270,6 +1299,44 @@ mod tests {
             assert_eq!(
                 accel.storage_profile, storage,
                 "round-trip failed for '{s}'"
+            );
+        }
+    }
+
+    #[test]
+    fn every_snapshot_key_is_a_snapshot_setting_even_at_its_default() {
+        // Each key a Spicepod can set, at its default value where it has one: the
+        // Enhancement warns for every `acceleration.snapshots*` setting but
+        // `snapshots: disabled`.
+        for spec in [
+            "snapshots: enabled",
+            "snapshots: bootstrap_only",
+            "snapshots: create_only",
+            "snapshots_trigger: refresh_complete",
+            "snapshots_trigger_threshold: 10",
+            "snapshots_compaction: disabled",
+            "snapshots_compaction: enabled",
+            "snapshots_reset_expiry_on_load: disabled",
+            "snapshots_reset_expiry_on_load: enabled",
+            "snapshots_creation_policy: on_change",
+            "snapshots_creation_policy: always",
+            "snapshots_location: s3://bucket/snapshots/",
+            "snapshots_params: { key: value }",
+            "snapshots_bootstrap_on_failure_behavior: warn",
+        ] {
+            assert!(
+                acceleration_from_yaml(spec).sets_snapshot_settings(),
+                "`{spec}` is a snapshot setting"
+            );
+        }
+    }
+
+    #[test]
+    fn no_snapshot_key_or_snapshots_disabled_is_no_snapshot_setting() {
+        for spec in ["enabled: true", "snapshots: disabled", "refresh_mode: full"] {
+            assert!(
+                !acceleration_from_yaml(spec).sets_snapshot_settings(),
+                "`{spec}` sets no snapshot setting"
             );
         }
     }

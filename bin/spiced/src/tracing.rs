@@ -44,6 +44,8 @@ use tracing_subscriber::{EnvFilter, filter, fmt, layer::Layer, prelude::*, regis
 
 #[path = "tracing/dependency_log.rs"]
 mod dependency_log;
+#[path = "tracing/otel_logs.rs"]
+pub mod otel_logs;
 
 #[derive(PartialEq, Debug)]
 pub enum LogVerbosity {
@@ -87,11 +89,17 @@ const INTERNAL_COMPONENTS: &[&str] = &[
     "runtime",
     "secrets",
     "data_components",
+    "connector_graphql",
+    // Which identity signs a GitHub App's JWTs when its private key is in a key service.
+    "connector_github",
     "cayenne",
     "cache",
     "extensions",
     "spice_cloud",
     "llms",
+    // Downloads from the Hugging Face Hub: what is downloaded, its progress, and a load that
+    // falls back to the cache.
+    "huggingface_hub",
     "tpc_extension",
     "workers",
     "search",
@@ -101,7 +109,7 @@ const INTERNAL_COMPONENTS: &[&str] = &[
 ];
 
 const OFF_FILTERS: &str = "reqwest_retry::middleware=off,opentelemetry=warn,opentelemetry_sdk=off,delta_kernel::log_segment=off,delta_kernel::listed_log_files=off,aws_config::imds::region=off,aws_config::meta::credentials::chain=off,tower::buffer=off,h2::codec=off";
-const OFF_UNLESS_VERY_VERBOSE_FILTERS: &str = "datafusion_datasource::source=off,datafusion_optimizer::utils=off,datafusion_optimizer::optimizer=off,datafusion::physical_planner=off,tantivy=warn,text_embeddings_backend_candle=error";
+const OFF_UNLESS_VERY_VERBOSE_FILTERS: &str = "datafusion_datasource::source=off,datafusion_optimizer::utils=off,datafusion_optimizer::optimizer=off,datafusion::physical_planner=off,tantivy=warn,text_embeddings_backend_candle=error,rmcp::service=error";
 
 fn specific_env_filter(filter: &str) -> String {
     format!("{OFF_FILTERS},{filter}")
@@ -331,6 +339,7 @@ pub(crate) async fn init_tracing(
     verbosity: LogVerbosity,
     cloud_connect_configured: bool,
     service_log_dir: Option<&std::path::Path>,
+    otel_logs: Option<otel_logs::LogsSink>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let include_otel_location = should_include_otel_location(!cfg!(debug_assertions), &verbosity);
     let filter: EnvFilter = verbosity.into();
@@ -367,7 +376,8 @@ pub(crate) async fn init_tracing(
                     .display()
             )
         })?)
-        .with(cloud_connect_log_capture_layer(cloud_connect_configured));
+        .with(cloud_connect_log_capture_layer(cloud_connect_configured))
+        .with(otel_logs.map(otel_logs::layer));
 
     tracing::subscriber::set_global_default(subscriber)?;
     // Routes `log` records — which most of the dependency graph, DataFusion
@@ -457,19 +467,11 @@ where
     // a Zipkin export pays for them.
     let track_inactivity = zipkin_exporter.is_some();
 
-    let exporter = OtelExportMultiplexer::new(task_history_exporter, zipkin_exporter);
-
     let service_name = app_name
         .as_ref()
         .map_or_else(|| "Spice.ai".to_string(), Clone::clone);
 
-    let processor =
-        BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
-
-    let provider = SdkTracerProvider::builder()
-        .with_span_processor(processor)
-        .with_resource(Resource::builder().with_service_name(service_name).build())
-        .build();
+    let provider = tracer_provider(task_history_exporter, zipkin_exporter, service_name, None);
     let scope = InstrumentationScope::builder("task_history")
         .with_version(env!("CARGO_PKG_VERSION"))
         .build();
@@ -513,9 +515,11 @@ async fn zipkin_task_history_otel_exporter(
         ZipkinExporter::builder()
             .with_collector_endpoint(collector_endpoint)
             .with_http_client(
+                // Under the batch processor's 30 s export timeout, so a collector
+                // that stops answering fails the request and is logged.
                 Client::builder()
                     .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(30))
+                    .timeout(Duration::from_secs(20))
                     .build()?,
             )
             .build()?,
@@ -539,70 +543,101 @@ async fn is_zipkin_endpoint_reachable(endpoint: &str) -> bool {
     }
 }
 
-#[derive(Debug)]
-struct OtelExportMultiplexer {
-    task_history: task_history::otel_exporter::TaskHistoryExporter,
-    zipkin: Option<ZipkinExporter>,
+/// Task history and Zipkin each get their own batch processor, queue and worker,
+/// so a slow or unresponsive Zipkin collector never holds a task-history write.
+/// `timing`, when set, replaces the processors' default delay between exports
+/// and export timeout.
+fn tracer_provider<T, Z>(
+    task_history: T,
+    zipkin: Option<Z>,
+    service_name: String,
+    timing: Option<(Duration, Duration)>,
+) -> SdkTracerProvider
+where
+    T: SpanExporter + 'static,
+    Z: SpanExporter + 'static,
+{
+    let batch_config = || {
+        let builder = opentelemetry_sdk::trace::BatchConfigBuilder::default();
+        match timing {
+            Some((delay, timeout)) => builder
+                .with_scheduled_delay(delay)
+                .with_max_export_timeout(timeout),
+            None => builder,
+        }
+        .build()
+    };
+    let mut provider = SdkTracerProvider::builder().with_span_processor(
+        BatchSpanProcessor::builder(
+            LoggedExporter {
+                exporter: task_history,
+                failure: "Failed to write to task history",
+            },
+            opentelemetry_sdk::runtime::Tokio,
+        )
+        .with_batch_config(batch_config())
+        .build(),
+    );
+    if let Some(zipkin) = zipkin {
+        provider = provider.with_span_processor(
+            BatchSpanProcessor::builder(
+                LoggedExporter {
+                    exporter: zipkin,
+                    failure: "Failed to send traces to Zipkin",
+                },
+                opentelemetry_sdk::runtime::Tokio,
+            )
+            .with_batch_config(batch_config())
+            .build(),
+        );
+    }
+    provider
+        .with_resource(Resource::builder().with_service_name(service_name).build())
+        .build()
 }
 
-impl OtelExportMultiplexer {
-    pub fn new(
-        task_history: task_history::otel_exporter::TaskHistoryExporter,
-        zipkin: Option<ZipkinExporter>,
-    ) -> Self {
-        Self {
-            task_history,
-            zipkin,
-        }
+/// A span exporter that logs a failed export: the batch processor's own logging
+/// is off.
+struct LoggedExporter<E> {
+    exporter: E,
+    failure: &'static str,
+}
+
+impl<E: SpanExporter> std::fmt::Debug for LoggedExporter<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoggedExporter")
+            .field("failure", &self.failure)
+            .finish_non_exhaustive()
     }
 }
 
-impl SpanExporter for OtelExportMultiplexer {
+impl<E: SpanExporter> SpanExporter for LoggedExporter<E> {
     fn export(&self, batch: Vec<SpanData>) -> impl futures::Future<Output = OTelSdkResult> + Send {
-        let history_future = self.task_history.export(batch.clone());
-        let zipkin_future = self.zipkin.as_ref().map(|exporter| exporter.export(batch));
-
+        let export = self.exporter.export(batch);
+        let failure = self.failure;
         async move {
-            if let Some(zipkin_future) = zipkin_future
-                && let Err(e) = zipkin_future.await
-            {
-                tracing::warn!("Failed to send traces to Zipkin: {e}");
+            let result = export.await;
+            if let Err(e) = &result {
+                tracing::warn!("{failure}: {e}");
             }
-
-            if let Err(e) = history_future.await {
-                tracing::warn!("Failed to write to task history: {e}");
-            }
-
-            Ok(())
+            result
         }
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.exporter.shutdown_with_timeout(timeout)
     }
 
     fn shutdown(&self) -> OTelSdkResult {
-        if let Some(exporter) = self.zipkin.as_ref() {
-            let _ = exporter.shutdown();
-        }
-
-        let _ = self.task_history.shutdown();
-
-        Ok(())
+        self.exporter.shutdown()
     }
 
     fn force_flush(&self) -> OTelSdkResult {
-        if let Some(exporter) = self.zipkin.as_ref() {
-            let _ = exporter.force_flush();
-        }
-
-        let _ = self.task_history.force_flush();
-
-        Ok(())
+        self.exporter.force_flush()
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        if let Some(exporter) = &mut self.zipkin {
-            exporter.set_resource(resource);
-        }
-
-        self.task_history.set_resource(resource);
+        self.exporter.set_resource(resource);
     }
 }
 
@@ -612,6 +647,96 @@ mod tests {
     use futures::StreamExt as _;
     use std::sync::Mutex;
     use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Debug, Clone, Default)]
+    struct Recording(Arc<Mutex<usize>>);
+
+    impl SpanExporter for Recording {
+        fn export(
+            &self,
+            batch: Vec<SpanData>,
+        ) -> impl futures::Future<Output = OTelSdkResult> + Send {
+            let count = Arc::clone(&self.0);
+            async move {
+                *count.lock().expect("lock") += batch.len();
+                Ok(())
+            }
+        }
+    }
+
+    /// A Zipkin collector that does not answer until `release` is set; counts the
+    /// exports that started.
+    #[derive(Debug, Clone)]
+    struct Hanging {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl SpanExporter for Hanging {
+        fn export(
+            &self,
+            _batch: Vec<SpanData>,
+        ) -> impl futures::Future<Output = OTelSdkResult> + Send {
+            let started = Arc::clone(&self.started);
+            let mut release = self.release.clone();
+            async move {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = release.wait_for(|released| *released).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Task history keeps receiving batches while a Zipkin export never finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_history_keeps_writing_while_zipkin_hangs() {
+        use opentelemetry::trace::{Span as _, Tracer as _};
+        let recorded = Recording::default();
+        let (release, release_rx) = tokio::sync::watch::channel(false);
+        let zipkin = Hanging {
+            started: Arc::default(),
+            release: release_rx,
+        };
+        // The Zipkin export hangs until the end of the test, longer than a round's
+        // 5 s, so a round fails unless task history has its own processor.
+        let provider = tracer_provider(
+            recorded.clone(),
+            Some(zipkin.clone()),
+            "test".to_string(),
+            Some((Duration::from_millis(50), Duration::from_secs(30))),
+        );
+        let tracer = provider.tracer("test");
+        // Bound after `tracer`, so it drops first when an assertion fails: the
+        // hung export then ends and the provider shuts down at once.
+        let release = release;
+        for round in 1..=3 {
+            for _ in 0..2 {
+                tracer.start("span").end();
+            }
+            let want = round * 2;
+            // The two processors export on their own schedules; wait for both.
+            for _ in 0..100 {
+                if *recorded.0.lock().expect("lock") >= want
+                    && zipkin.started.load(std::sync::atomic::Ordering::SeqCst) >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                *recorded.0.lock().expect("lock"),
+                want,
+                "round {round}: task history must not wait for the Zipkin export"
+            );
+            assert!(
+                zipkin.started.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "round {round}: the spans also went to the Zipkin exporter"
+            );
+        }
+        // Let the hung export finish, so the provider shuts down at once.
+        release.send(true).expect("release");
+        drop(provider);
+    }
 
     /// Sink for a probe subscriber's console output, so a test can assert on
     /// what the `fmt` layer actually wrote.
@@ -924,6 +1049,63 @@ mod tests {
         assert!(env_filter_string(&LogVerbosity::Default).contains("tantivy=warn"));
         assert!(env_filter_string(&LogVerbosity::Verbose).contains("tantivy=warn"));
         assert!(!env_filter_string(&LogVerbosity::VeryVerbose).contains("tantivy=warn"));
+    }
+
+    #[test]
+    fn default_filter_shows_graphql_retry_info_and_hides_debug() {
+        let probe = ProbeWriter::default();
+        let env_filter: EnvFilter = LogVerbosity::Default.into();
+        let subscriber = tracing_subscriber::registry()
+            .with(env_filter)
+            .with(console_layer(false, probe.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "connector_graphql::graphql::client",
+                "Page fetch failed, will retry: example"
+            );
+            tracing::debug!(
+                target: "connector_graphql::graphql::client",
+                "graphql debug detail that stays hidden"
+            );
+        });
+
+        let output = probe.contents();
+        assert!(
+            output.contains("Page fetch failed, will retry: example"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("graphql debug detail that stays hidden"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn default_filter_shows_the_github_connectors_authentication_line() {
+        let probe = ProbeWriter::default();
+        let env_filter: EnvFilter = LogVerbosity::Default.into();
+        let subscriber = tracing_subscriber::registry()
+            .with(env_filter)
+            .with(console_layer(false, probe.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "connector_github",
+                "Authenticated dataset 'issues' (github) as a GitHub App"
+            );
+            tracing::debug!(target: "connector_github", "github debug detail that stays hidden");
+        });
+
+        let output = probe.contents();
+        assert!(
+            output.contains("Authenticated dataset 'issues' (github) as a GitHub App"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("github debug detail that stays hidden"),
+            "{output}"
+        );
     }
 
     fn app_with_task_history(enabled: bool) -> Arc<App> {

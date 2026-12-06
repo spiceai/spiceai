@@ -27,12 +27,9 @@ use crate::{
     parameters::Parameters,
 };
 use async_trait::async_trait;
-use cayenne::{CayenneCatalogProvider, CayenneCatalogProviderConfig};
-use data_components::RefreshableCatalogProvider as _;
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
-
-pub mod provider;
 
 /// Catalog connector prefix for Cayenne catalogs.
 pub static PREFIX: &str = "cayenne";
@@ -78,19 +75,34 @@ pub const PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec::component("inline_flush_max_bytes")
         .description("Maximum inline IPC bytes before checkpointing inline data to Vortex. Default: 8388608.")
         .default("8388608"),
-    ParameterSpec::component("tuning")
-        .description("Auto-tuning mode. 'auto' (default): use static, hardware-derived defaults. 'adaptive': additionally run a per-table closed-feedback controller that measures the live CDC ingest rate AND the runtime's whole-system response (apply latency vs offered load, read amplification, cgroup-aware memory pressure) and adjusts the inline-memtable flush caps, compaction cadence/trigger, and write concurrency over time, within a hardware-derived [floor, ceiling]. The controller's bounds anchor to the seeded knob values, which are derived from the detected host (cores + cgroup-aware memory + storage class) — no schema inference is needed on the catalog path. An explicit per-knob value (e.g. cayenne_inline_flush_max_bytes) overrides the seed and is pinned under 'adaptive'.")
-        .one_of(&["auto", "adaptive"])
-        .default("auto"),
+    // Retired: tuning and the goals moved to the runtime (`runtime.adaptive_tuning`, `runtime.params.target_*`). Listed only so `Parameters` drops
+    // it without a second, generic warning; left out of the published schema.
+    ParameterSpec::component("tuning").moved_to("runtime.adaptive_tuning"),
+    ParameterSpec::component("goal_replication_lag")
+        .moved_to("runtime.params.target_replication_lag"),
+    ParameterSpec::component("goal_freshness").moved_to("runtime.params.target_freshness"),
+    ParameterSpec::component("goal_query_latency")
+        .moved_to("runtime.params.target_query_latency"),
+    ParameterSpec::component("goal_convergence_window")
+        .moved_to("runtime.params.target_convergence_window"),
+    ParameterSpec::component("goal_qph").moved_to("runtime.params.target_qph"),
 ];
 
-/// A catalog connector for Cayenne lakehouse catalogs.
-///
-/// Cayenne catalogs provide a high-performance lakehouse format combining:
-/// - `SQLite` for transactional metadata management (stored locally)
-/// - Vortex columnar files for data (stored locally)
-///
-/// Used as `from: cayenne` in the spicepod. Does not support a catalog ID.
+/// The catalog's params keyed by unprefixed name, as the engine reads them.
+fn engine_params(params: &Parameters) -> HashMap<String, String> {
+    PARAMETERS
+        .iter()
+        .filter_map(|spec| {
+            params
+                .get(spec.name)
+                .expose()
+                .ok()
+                .map(|value| (spec.name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// A catalog connector for Cayenne lakehouse catalogs (`from: cayenne`).
 #[derive(Clone)]
 pub struct CayenneCatalogConnector {
     params: Parameters,
@@ -104,259 +116,16 @@ impl CayenneCatalogConnector {
             params: params.parameters,
         })
     }
-
-    async fn parse_provider_config(
-        &self,
-        catalog_name: Option<&str>,
-    ) -> CayenneCatalogProviderConfig {
-        // Parse a numeric catalog parameter, warning (and ignoring) on a value
-        // that does not parse, so a typo surfaces instead of being silently
-        // dropped — matching the acceleration-param path's behavior.
-        fn parse_num_param<T: std::str::FromStr>(value: &str, key: &str) -> Option<T> {
-            if let Ok(parsed) = value.parse::<T>() {
-                Some(parsed)
-            } else {
-                tracing::warn!(
-                    "Invalid Cayenne catalog parameter `{key}` value `{value}`; expected a number, ignoring it. See https://spiceai.org/docs/components/catalogs/cayenne"
-                );
-                None
-            }
-        }
-        let data_dir = self
-            .params
-            .get("data_dir")
-            .expose()
-            .ok()
-            .map(ToOwned::to_owned);
-        let metadata_dir = self
-            .params
-            .get("metadata_dir")
-            .expose()
-            .ok()
-            .map(ToOwned::to_owned);
-
-        // The segment cache is process-wide, so a per-catalog size has nothing to
-        // size. Report it the same way the per-dataset parameter is reported,
-        // rather than discarding it silently — a catalog that set `0` to disable
-        // caching would otherwise be given a cache with no indication why.
-        let segment_cache_mb = self
-            .params
-            .get("segment_cache_mb")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "segment_cache_mb"));
-        if self.params.get("segment_cache_mb").expose().ok().is_some() {
-            tracing::warn!(
-                "catalog.params.cayenne_segment_cache_mb is ignored. The Vortex segment cache is now a single budget shared by every Cayenne table instead of one cache per catalog. To control it, set runtime.params.cayenne_segment_cache_mb (in MB; 0 disables caching). See: https://spiceai.org/docs/components/catalogs/cayenne"
-            );
-        }
-        let target_file_size_mb = self
-            .params
-            .get("target_file_size_mb")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "target_file_size_mb"));
-        let compression_strategy = self
-            .params
-            .get("compression_strategy")
-            .expose()
-            .ok()
-            .and_then(|v| match v.to_lowercase().as_str() {
-                "zstd" => Some(cayenne::metadata::CompressionStrategy::Zstd),
-                "btrblocks" => Some(cayenne::metadata::CompressionStrategy::Btrblocks),
-                other => {
-                    tracing::warn!(
-                        "Invalid Cayenne catalog parameter `compression_strategy` value `{other}`; expected `zstd` or `btrblocks`, ignoring it."
-                    );
-                    None
-                }
-            });
-        let pk_conflict_detection = self
-            .params
-            .get("pk_conflict_detection")
-            .expose()
-            .ok()
-            .and_then(|v| {
-                cayenne::metadata::PkConflictDetection::parse(v).or_else(|| {
-                    tracing::warn!(
-                        "Invalid Cayenne catalog parameter `pk_conflict_detection` value `{v}`; expected `auto` or `none`, ignoring it."
-                    );
-                    None
-                })
-            });
-        let upload_concurrency = self
-            .params
-            .get("upload_concurrency")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "upload_concurrency"))
-            .map(|v| v.max(1));
-        let write_concurrency = self
-            .params
-            .get("write_concurrency")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "write_concurrency"))
-            .map(|v| v.max(1));
-        let inline_max_rows = self
-            .params
-            .get("inline_max_rows")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "inline_max_rows"));
-        let inline_max_bytes = self
-            .params
-            .get("inline_max_bytes")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "inline_max_bytes"));
-        let inline_max_buffer_bytes = self
-            .params
-            .get("inline_max_buffer_bytes")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<usize>(v, "inline_max_buffer_bytes"));
-        let inline_flush_max_rows = self
-            .params
-            .get("inline_flush_max_rows")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<i64>(v, "inline_flush_max_rows"))
-            .map(|v| v.max(0));
-        let inline_flush_max_segments = self
-            .params
-            .get("inline_flush_max_segments")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<i64>(v, "inline_flush_max_segments"))
-            .map(|v| v.max(0));
-        let inline_flush_max_bytes = self
-            .params
-            .get("inline_flush_max_bytes")
-            .expose()
-            .ok()
-            .and_then(|v| parse_num_param::<i64>(v, "inline_flush_max_bytes"))
-            .map(|v| v.max(0));
-
-        // Tuning mode (`cayenne_tuning`): `auto` (default) keeps the static,
-        // hardware-derived knobs; `adaptive` additionally runs the closed-loop
-        // controller in `cayenne::provider::context`. Unlike the accelerator
-        // path, the catalog path has no schema inference, so `adaptive` is seeded
-        // purely from the detected `HardwareProfile` — the controller's bounds
-        // anchor to `[floor, 4×seed]`, so a host-appropriate seed is essential.
-        let raw_tuning = self.params.get("tuning").expose().ok();
-
-        // Probe under the resolved data/metadata dirs, falling back to the data base path.
-        let base = crate::spice_data_base_path();
-        let data_path = data_dir.clone().unwrap_or_else(|| base.clone());
-        let metastore_path = metadata_dir.clone().unwrap_or(base);
-
-        // The engine owns both the `tuning` vocabulary and the hardware probe: a catalog
-        // has no schema inference, so the seed comes from the host alone, and the
-        // controller anchors its bounds to `[floor, 4x seed]` — a seed that ignored the
-        // host would leave it riding the wrong window. Asked through the registration
-        // slice rather than by naming the engine crate.
-        let tuning = data_accelerator_api::DATA_ACCELERATOR_REGISTRATIONS
-            .iter()
-            .find(|registration| registration.engine == runtime_acceleration::Engine::Cayenne)
-            // Built only to ask for tuning seeds, which are derived from the host rather
-            // than from any runtime-level setting.
-            .and_then(data_accelerator_api::AcceleratorRegistration::build_with_defaults);
-        let outcome = if let Some(engine) = tuning {
-            engine
-                .adaptive_tuning_seeds(raw_tuning, &data_path, &metastore_path)
-                .await
-        } else {
-            // This catalog builds its provider from the `cayenne` library, so it works in a
-            // binary that links no Cayenne *accelerator* — but only the engine can seed the
-            // controller, so `adaptive` cannot be honoured here. Say so rather than quietly
-            // serving a statically-tuned catalog, which is the same configuration an
-            // operator would get by asking for `auto`.
-            //
-            // The engine owns the `tuning` vocabulary; the two names are recognized here
-            // only to decide which warning a build that cannot ask should emit, so that a
-            // typo is still reported rather than passing as a valid mode.
-            let value = raw_tuning.map(str::trim).unwrap_or_default();
-            if value.eq_ignore_ascii_case("adaptive") {
-                tracing::warn!(
-                    "Cayenne catalog parameter `tuning` is 'adaptive', but this build links no Cayenne accelerator to size the controller, so the catalog runs with static tuning ('auto') instead. Link the `accelerator-cayenne` crate to enable adaptive tuning. See: https://spiceai.org/docs/components/catalogs/cayenne"
-                );
-            }
-            data_accelerator_api::AdaptiveTuningOutcome {
-                tuning_value_invalid: !value.is_empty()
-                    && !value.eq_ignore_ascii_case("auto")
-                    && !value.eq_ignore_ascii_case("adaptive"),
-                seeds: None,
-            }
-        };
-
-        if outcome.tuning_value_invalid {
-            tracing::warn!(
-                "Invalid Cayenne catalog parameter `tuning` value `{}`; expected `auto` or `adaptive`, defaulting to `auto`",
-                raw_tuning.unwrap_or_default().trim()
-            );
-        }
-        let dynamic_tuning = outcome.seeds.is_some();
-
-        let (
-            seed_compaction_background_interval_ms,
-            seed_compaction_trigger_files,
-            seed_inline_flush_max_rows,
-            seed_inline_flush_max_segments,
-            seed_inline_flush_max_bytes,
-            seed_write_concurrency,
-        ) = match outcome.seeds {
-            Some(seeds) => (
-                Some(seeds.compaction_background_interval_ms),
-                Some(seeds.compaction_trigger_files),
-                Some(seeds.inline_flush_max_rows),
-                Some(seeds.inline_flush_max_segments),
-                Some(seeds.inline_flush_max_bytes),
-                Some(seeds.write_concurrency),
-            ),
-            None => (None, None, None, None, None, None),
-        };
-
-        // The seed only applies where the operator did not set the knob; an
-        // explicit catalog param always wins.
-        let inline_flush_max_rows = inline_flush_max_rows.or(seed_inline_flush_max_rows);
-        let inline_flush_max_segments =
-            inline_flush_max_segments.or(seed_inline_flush_max_segments);
-        let inline_flush_max_bytes = inline_flush_max_bytes.or(seed_inline_flush_max_bytes);
-        let write_concurrency = write_concurrency.or(seed_write_concurrency);
-
-        CayenneCatalogProviderConfig {
-            data_dir,
-            metadata_dir,
-            spice_data_base_path: crate::spice_data_base_path(),
-            catalog_name: catalog_name.map(ToOwned::to_owned),
-            footer_cache_mb: None,
-            segment_cache_mb,
-            target_file_size_mb,
-            compression_strategy,
-            pk_conflict_detection,
-            upload_concurrency,
-            write_concurrency,
-            inline_max_rows,
-            inline_max_bytes,
-            inline_max_buffer_bytes,
-            inline_flush_max_rows,
-            inline_flush_max_segments,
-            inline_flush_max_bytes,
-            dynamic_tuning,
-            compaction_background_interval_ms: seed_compaction_background_interval_ms,
-            compaction_trigger_files: seed_compaction_trigger_files,
-            // The catalog path keeps the engine default (50_000) as the bake-trigger
-            // anchor; the adaptive controller can still move it within its bounds.
-            bake_deletion_index_trigger: None,
-        }
-    }
 }
 
 #[async_trait]
 impl CatalogConnector for CayenneCatalogConnector {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params)
     }
 
     async fn refreshable_catalog_provider(
@@ -377,20 +146,48 @@ impl CatalogConnector for CayenneCatalogConnector {
             });
         }
 
-        let runtime_env = runtime.datafusion().ctx.runtime_env();
-        let provider_config = self
-            .parse_provider_config(Some(catalog.name.as_str()))
-            .await;
-        let refreshable_provider = Arc::new(
-            CayenneCatalogProvider::try_new(provider_config, runtime_env, table_selector(catalog))
-                .await
-                .map_err(|e| super::Error::UnableToGetCatalogProvider {
-                    connector: PREFIX.to_string(),
-                    connector_component: ConnectorComponent::from(catalog),
-                    source: Box::new(e),
-                })?,
-        );
+        for warning in spicepod::component::runtime::retired_tuning_param_warnings(
+            "catalog",
+            &catalog.name,
+            &catalog.params,
+            spicepod::component::runtime::RETIRED_CATALOG_TUNING_PARAMS,
+        ) {
+            tracing::warn!("{warning}");
+        }
 
+        let (adaptive_tuning, runtime_params) = runtime
+            .app()
+            .read()
+            .await
+            .as_ref()
+            .map(|app| (app.runtime.adaptive_tuning, app.runtime.params.clone()))
+            .unwrap_or_default();
+        let runtime_env = runtime.datafusion().ctx.runtime_env();
+        let Some(engine) = runtime.datafusion().accelerator_engine.clone() else {
+            return Err(super::Error::UnableToGetCatalogProvider {
+                connector: PREFIX.to_string(),
+                connector_component: ConnectorComponent::from(catalog),
+                source: Box::new(data_accelerator_api::planning::engine_unavailable(
+                    "open the Cayenne catalog",
+                )),
+            });
+        };
+        let params = engine_params(&self.params);
+        let refreshable_provider = engine
+            .catalog_provider(data_accelerator_api::catalog::CatalogProviderRequest {
+                catalog_name: Some(catalog.name.clone()),
+                params,
+                adaptive_tuning,
+                runtime_params,
+                runtime_env,
+                table_selector: table_selector(catalog),
+            })
+            .await
+            .map_err(|source| super::Error::UnableToGetCatalogProvider {
+                connector: PREFIX.to_string(),
+                connector_component: ConnectorComponent::from(catalog),
+                source,
+            })?;
         refreshable_provider.refresh().await.map_err(|source| {
             super::Error::UnableToGetCatalogProvider {
                 connector: PREFIX.to_string(),
@@ -432,7 +229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_provider_config_uses_normalized_catalog_params() {
+    async fn engine_params_are_keyed_by_unprefixed_name() {
         let params = Parameters::try_new(
             "connector cayenne",
             vec![
@@ -467,21 +264,92 @@ mod tests {
         )
         .await
         .expect("single-prefixed Cayenne catalog params should validate");
-        let connector = CayenneCatalogConnector { params };
+        let map = engine_params(&params);
 
-        let config = connector.parse_provider_config(Some("warehouse")).await;
-
-        // Carried for diagnostics only — the storage paths stay keyed on the constant, so
-        // a rename must not relocate anybody's data.
-        assert_eq!(config.catalog_name.as_deref(), Some("warehouse"));
-        assert_eq!(config.data_dir.as_deref(), Some("/tmp/cayenne-data"));
-        assert_eq!(config.upload_concurrency, Some(1));
-        assert_eq!(config.write_concurrency, Some(8));
-        assert_eq!(config.inline_max_rows, Some(0));
-        assert_eq!(config.inline_flush_max_bytes, Some(2_097_152));
-        assert_eq!(
-            config.pk_conflict_detection,
-            Some(cayenne::metadata::PkConflictDetection::None)
+        // The engine reads params by unprefixed name: each declared default from
+        // the spec, overridden by what the catalog sets, passed through untouched
+        // so the engine owns every parse and clamp.
+        let mut expected: HashMap<String, String> = PARAMETERS
+            .iter()
+            .filter_map(|spec| {
+                spec.default
+                    .map(|default| (spec.name.to_string(), default.to_string()))
+            })
+            .collect();
+        expected.extend(
+            [
+                ("data_dir", "/tmp/cayenne-data"),
+                ("upload_concurrency", "0"),
+                ("write_concurrency", "8"),
+                ("inline_max_rows", "0"),
+                ("inline_flush_max_bytes", "2097152"),
+                ("pk_conflict_detection", "none"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())),
         );
+        assert_eq!(map, expected);
+    }
+
+    #[tokio::test]
+    async fn retired_catalog_tuning_param_is_not_applied() {
+        let params = Parameters::try_new(
+            "connector cayenne",
+            vec![(
+                "cayenne_tuning".to_string(),
+                SecretString::new("enabled".to_string().into()),
+            )],
+            PREFIX,
+            Arc::new(RwLock::new(Secrets::new())),
+            PARAMETERS,
+        )
+        .await
+        .expect("a retired parameter must not fail validation");
+        assert!(
+            !params.to_secret_map().contains_key("tuning"),
+            "`cayenne_tuning` must be dropped, not carried into the catalog config"
+        );
+    }
+
+    #[test]
+    fn retired_catalog_params_are_listed_so_they_are_dropped_silently() {
+        for name in [
+            "tuning",
+            "goal_replication_lag",
+            "goal_freshness",
+            "goal_query_latency",
+            "goal_convergence_window",
+            "goal_qph",
+        ] {
+            let spec = PARAMETERS
+                .iter()
+                .find(|p| p.name == name)
+                .expect("a retired catalog parameter must stay listed so it is dropped silently");
+            assert!(spec.is_retired(), "`{name}` must be retired");
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_catalog_goal_params_are_not_applied() {
+        let params = Parameters::try_new(
+            "connector cayenne",
+            vec![
+                (
+                    "cayenne_goal_freshness".to_string(),
+                    SecretString::new("5s".to_string().into()),
+                ),
+                (
+                    "goal_qph".to_string(),
+                    SecretString::new("100".to_string().into()),
+                ),
+            ],
+            PREFIX,
+            Arc::new(RwLock::new(Secrets::new())),
+            PARAMETERS,
+        )
+        .await
+        .expect("a retired parameter must not fail validation");
+        let map = params.to_secret_map();
+        assert!(!map.contains_key("goal_freshness") && !map.contains_key("goal_qph"));
     }
 }

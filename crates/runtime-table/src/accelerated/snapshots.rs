@@ -165,6 +165,7 @@ pub struct SnapshotCreationConfig {
 impl SnapshotCreationConfig {
     #[must_use]
     pub fn new(manager: Arc<SnapshotManager>, create_trigger: SnapshotCreateTrigger) -> Self {
+        snapshot_metrics::publish_snapshot_failure_count_at_zero(manager.dataset_name());
         Self {
             manager,
             create_trigger,
@@ -538,6 +539,15 @@ enum SnapshotAttemptError {
         dataset: TableReference,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// Before step 1: writing Cayenne's in-memory CDC changes to data files, so the
+    /// archive holds every change the snapshot's timestamp counts.
+    #[snafu(display(
+        "Failed to write the in-memory changes of dataset {dataset} to its data files, so no snapshot was created; the next snapshot retries. Cause: {source}"
+    ))]
+    MemTierCheckpoint {
+        dataset: TableReference,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// Step 2: archiving the acceleration and uploading it to the snapshot store.
     #[snafu(display("{source}"))]
     Upload { source: SnapshotUploadError },
@@ -546,7 +556,7 @@ enum SnapshotAttemptError {
 impl SnapshotAttemptError {
     fn is_retriable(&self) -> bool {
         match self {
-            Self::Checkpoint { .. } => true,
+            Self::Checkpoint { .. } | Self::MemTierCheckpoint { .. } => true,
             Self::Upload { source } => source.is_retriable(),
         }
     }
@@ -601,7 +611,14 @@ pub async fn create_checkpoint_and_snapshot(
         Err(e) if is_shutdown_cancellation(&e) => {
             tracing::debug!(dataset = %dataset_name, error = %e, "Did not create snapshot: the runtime is shutting down");
         }
-        Err(e @ SnapshotAttemptError::Checkpoint { .. }) => tracing::warn!("{e}"),
+        // Without a snapshot manager this is a plain checkpoint, which is no snapshot
+        // to count as failed.
+        Err(e @ SnapshotAttemptError::Checkpoint { .. }) => {
+            if snapshot_manager.is_some() {
+                snapshot_metrics::record_snapshot_failure(&dataset_name.to_string());
+            }
+            tracing::warn!("{e}");
+        }
         Err(e) => {
             snapshot_metrics::record_snapshot_failure(&dataset_name.to_string());
             tracing::warn!(dataset = %dataset_name, error = %e, "Failed to create snapshot");
@@ -622,11 +639,37 @@ async fn create_checkpoint_and_snapshot_once(
     federated_schema: Option<&Arc<Schema>>,
     refresh_sql: Option<&str>,
 ) -> Result<(), SnapshotAttemptError> {
+    let cayenne_table = match accelerator.and_then(extract_cayenne_write_target) {
+        Some(CayenneWriteTarget::Staged(table)) => Some(table),
+        _ => None,
+    };
+    let load_updated_at = || match last_updated_at.load(Ordering::Acquire) {
+        0 => None,
+        i => Some(i),
+    };
+    // CDC changes sit in the in-memory tier until a checkpoint writes them to data
+    // files, and the archive holds only files. The timestamp is read first, so every
+    // change it counts is in the archive and `on_change` never skips a snapshot that
+    // still misses one. Runs before the write lock: CDC applies do not take it, and the
+    // checkpoint acknowledges the source. `mode: memory` tables have no files to add.
+    let mut updated_at_before_checkpoint = None;
+    if snapshot_manager.is_some()
+        && let Some(table) = &cayenne_table
+        && table.snapshot_needs_in_memory_checkpoint()
+    {
+        updated_at_before_checkpoint = Some(load_updated_at());
+        table
+            .checkpoint_in_memory_changes()
+            .await
+            .context(MemTierCheckpointSnafu {
+                dataset: dataset_name.clone(),
+            })?;
+    }
     // Keeps Cayenne maintenance from deleting files until the archive is written.
     // Taken before the write lock, so writers never wait on a sweep batch.
-    let file_deletion_hold = match accelerator.and_then(extract_cayenne_write_target) {
-        Some(CayenneWriteTarget::Staged(table)) => Some(table.hold_file_deletions().await),
-        _ => None,
+    let file_deletion_hold = match &cayenne_table {
+        Some(table) => Some(table.hold_file_deletions().await),
+        None => None,
     };
     let lock_guard = Arc::clone(accelerator_write_mutex).lock_owned().await;
     // Re-derive the checkpoint schema from the LIVE accelerator schema when both
@@ -653,20 +696,25 @@ async fn create_checkpoint_and_snapshot_once(
     let Some(snapshot_manager) = snapshot_manager else {
         return Ok(());
     };
-    let updated_at = match last_updated_at.load(Ordering::Acquire) {
-        0 => None,
-        i => Some(i),
-    };
+    // Otherwise read under the write lock, so it describes the archived data.
+    let updated_at = updated_at_before_checkpoint.unwrap_or_else(load_updated_at);
     // Counted under the write lock so it describes the archived data.
     let row_count = if let Some(accelerator) = accelerator {
         get_row_count(accelerator, dataset_name).await
     } else {
         None
     };
+    // The secondary index runs of the writes just made persist in the
+    // background; written here, under the write lock, so the archive carries
+    // runs that cover its files and a restored table need not index them again.
+    let index_hold = match &cayenne_table {
+        Some(table) => Some(table.persist_lookup_index_for_snapshot().await),
+        None => None,
+    };
     snapshot_manager
         .create_snapshot(
             checkpoint_schema,
-            SnapshotLockGuard::from(lock_guard).with(file_deletion_hold),
+            SnapshotLockGuard::from(lock_guard).with((file_deletion_hold, index_hold)),
             updated_at,
             row_count,
             force_create,
@@ -930,6 +978,9 @@ mod tests {
             Ok(None)
         }
         async fn set_schema(&self, _: &SchemaRef) -> CheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _: &SchemaRef) -> CheckpointResult<()> {
             Ok(())
         }
         async fn delete(&self) -> CheckpointResult<()> {

@@ -26,7 +26,7 @@ limitations under the License.
 //!     the source is `gtid_mode = ON`, GTID auto-positioning from an executed
 //!     set (failover-safe),
 //!   - [`buffer_rows_event`] to decode a rows event into a [`TransactionBuffer`],
-//!   - [`readiness_heartbeat`] / [`record_watermark`] / [`commit_ts_ms`] for
+//!   - [`readiness_heartbeat`] / [`record_watermark`] / [`transaction_commit_ts_ms`] for
 //!     lag-based readiness and freshness metrics,
 //!   - [`adopt_current_layout`] + [`compute_pk_source_indexes`] for compatible
 //!     mid-stream `ALTER` adoption, and [`layout_event_mismatch`] to check an
@@ -42,10 +42,13 @@ limitations under the License.
 //! A crash replays at most `checkpoint_interval` of already-applied changes,
 //! which the accelerator's PK upsert absorbs idempotently (at-least-once).
 
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use arrow_tools::schema_evolution::is_widening_cast;
 use bitvec::slice::BitSlice;
+use datafusion_table_providers::sql::arrow_sql_gen::mysql::map_column_to_data_type;
 use mysql_async::binlog::events::{OptionalMetaExtractor, RowsEventData, TableMapEvent};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
@@ -53,12 +56,17 @@ use mysql_async::consts::ColumnType;
 use mysql_async::{BinlogStream, BinlogStreamRequest, Conn, Value};
 use mysql_common::io::ParseBuf;
 
+use super::ColumnTypeChanges;
+use super::changes::MemberLayout;
 use super::config::{BinlogPosition, ReplicationParams};
 use super::gtid::GtidSet;
 use super::metrics::MetricsCollector;
-use super::rows::{TransactionBuffer, normalize_binlog_value};
+use super::rows::{TableMapSignedness, TransactionBuffer, normalize_binlog_value};
 use super::setup::TableLayout;
-use super::{Error, Result};
+use super::{
+    Error, Result, RetypeNotFollowedSnafu, RetypeRefusal, RetypeRefusalReason,
+    source_retype_keeps_every_value,
+};
 use crate::cdc::{ChangeEnvelope, StreamError, build_heartbeat_envelope};
 
 /// Binlog events start at offset 4 (after the magic header); positions below
@@ -111,6 +119,84 @@ fn net_write_timeout_left_alone_warning(connection: &str, reason: &str) -> Strin
     )
 }
 
+/// Heartbeat interval requested from the source for an idle dump: half the
+/// checkpoint interval, at least 500ms.
+fn dump_heartbeat_period(checkpoint_interval: Duration) -> Duration {
+    (checkpoint_interval / 2).max(Duration::from_millis(500))
+}
+
+/// How long a dump may receive nothing, not even a heartbeat, before it is
+/// reopened.
+///
+/// A dump client never writes, so if the source closes the connection during a
+/// network partition, or a proxy stops relaying it, the client may never see an
+/// error.
+fn dump_silence_limit(checkpoint_interval: Duration) -> Duration {
+    dump_heartbeat_period(checkpoint_interval)
+        .saturating_mul(3)
+        .max(Duration::from_secs(10))
+}
+
+/// MySQL caps a binlog event at 1 GiB (`max_allowed_packet`,
+/// `replica_max_allowed_packet`), which arrives within this limit on a link
+/// faster than about 4.3 MiB/s.
+const MAX_SILENCE_LIMIT: Duration = Duration::from_secs(240);
+
+/// Decides when a silent dump is reopened.
+///
+/// An event is read only once it arrives whole, so a large one on a slow link
+/// looks like silence. The limit doubles after each reopen that delivered no
+/// commit, and returns to its base on the next commit.
+pub(super) struct DumpSilence {
+    base: Duration,
+    limit: Duration,
+    since: Option<Instant>,
+    committed: bool,
+}
+
+impl DumpSilence {
+    pub(super) fn new(checkpoint_interval: Duration) -> Self {
+        let base = dump_silence_limit(checkpoint_interval);
+        Self {
+            base,
+            limit: base,
+            since: None,
+            committed: false,
+        }
+    }
+
+    pub(super) fn on_open(&mut self) {
+        self.since = None;
+        self.committed = false;
+    }
+
+    pub(super) fn on_event(&mut self) {
+        self.since = None;
+    }
+
+    pub(super) fn on_commit(&mut self) {
+        self.committed = true;
+        self.limit = self.base;
+    }
+
+    /// Records an idle wait that began at `waited_from`. Returns how long the
+    /// dump has been silent once that reaches the limit, doubling the limit
+    /// first if the dump delivered no commit.
+    pub(super) fn expired(&mut self, waited_from: Instant) -> Option<Duration> {
+        let silent_for = self.since.get_or_insert(waited_from).elapsed();
+        if silent_for < self.limit {
+            return None;
+        }
+        if !self.committed {
+            self.limit = self.limit.saturating_mul(2).min(MAX_SILENCE_LIMIT);
+        }
+        Some(silent_for)
+    }
+}
+
+/// Bounds opening the dump, so a reconnect during a partition cannot hang.
+const DUMP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// One statement issued on the dump connection before `COM_BINLOG_DUMP`.
 struct PreDumpStatement {
     sql: String,
@@ -134,14 +220,10 @@ fn pre_dump_session_statements(
     checkpoint_interval: Duration,
     inherited_net_write_timeout: Option<u32>,
 ) -> Vec<PreDumpStatement> {
-    // Ask the source to send heartbeat events while idle so the stream can
-    // detect dead connections and advance its checkpoint. Half the
-    // checkpoint interval (min 500ms) keeps idle persists within ~1.5×
-    // the interval. The session variable is in nanoseconds; MySQL 8.4
-    // renamed the replica-facing vocabulary, so set both spellings (unknown
-    // user variables are inert).
-    let heartbeat_nanos = (checkpoint_interval / 2)
-        .max(Duration::from_millis(500))
+    // The session variable is in nanoseconds; MySQL 8.4 renamed the
+    // replica-facing vocabulary, so set both spellings (unknown user variables
+    // are inert).
+    let heartbeat_nanos = dump_heartbeat_period(checkpoint_interval)
         .as_nanos()
         .min(u128::from(u64::MAX));
     // Two separate statements: if a server rejects one spelling, the other
@@ -154,39 +236,54 @@ fn pre_dump_session_statements(
                 rejection_warning: None,
             })
             .collect();
-    // `net_write_timeout` is a system variable, so it needs the `SESSION`
-    // form — the `SET @net_write_timeout` spelling the heartbeats use would
-    // define an unrelated user variable and leave the server default in place.
-    // Its value has to be an integer literal: `MySQL` 8.x answers a function
-    // expression there with `ER_WRONG_TYPE_FOR_VAR` (1232) and keeps the
-    // inherited value, so the floor is resolved against the value read from
-    // this connection rather than by a server-side `GREATEST`.
-    //
-    // Nothing is issued for a session already at or above the floor — there is
-    // nothing to raise — and nothing is issued when the inherited value could
-    // not be read, since assigning the floor blind is what would clamp an
-    // operator's higher setting down. [`open_binlog_stream`] warns in that case.
-    if inherited_net_write_timeout.is_some_and(|inherited| inherited < DUMP_NET_WRITE_TIMEOUT_SECS)
+    // [`open_binlog_stream`] warns when the inherited value could not be read.
+    if let Some(sql) =
+        net_write_timeout_floor_statement(inherited_net_write_timeout, DUMP_NET_WRITE_TIMEOUT_SECS)
     {
         statements.push(PreDumpStatement {
-            sql: format!("SET SESSION net_write_timeout = {DUMP_NET_WRITE_TIMEOUT_SECS}"),
+            sql,
             rejection_warning: Some(NET_WRITE_TIMEOUT_NOT_RAISED),
         });
     }
     statements
 }
 
-/// The `net_write_timeout`, in seconds, this dump connection has inherited.
+/// The statement that raises a session's `net_write_timeout` to `floor`, or
+/// `None` when nothing may be assigned to it.
+///
+/// `net_write_timeout` is a system variable, so it needs the `SESSION` form —
+/// the `SET @net_write_timeout` spelling the heartbeats use would define an
+/// unrelated user variable and leave the server default in place. Its value has
+/// to be an integer literal: `MySQL` 8.x answers a function expression there
+/// with `ER_WRONG_TYPE_FOR_VAR` (1232) and keeps the inherited value, so the
+/// floor is resolved against the value read from the connection rather than by
+/// a server-side `GREATEST`.
+///
+/// Nothing is issued for a session already at or above the floor — there is
+/// nothing to raise — and nothing is issued when the inherited value could not
+/// be read, since assigning the floor blind is what would clamp an operator's
+/// higher setting down.
+pub(super) fn net_write_timeout_floor_statement(
+    inherited_net_write_timeout: Option<u32>,
+    floor: u32,
+) -> Option<String> {
+    inherited_net_write_timeout
+        .is_some_and(|inherited| inherited < floor)
+        .then(|| format!("SET SESSION net_write_timeout = {floor}"))
+}
+
+/// The `net_write_timeout`, in seconds, this connection has inherited.
 ///
 /// Read on the connection because the floor cannot be resolved server-side: see
-/// [`pre_dump_session_statements`] for why the assignment has to be a literal.
+/// [`net_write_timeout_floor_statement`] for why the assignment has to be a
+/// literal.
 ///
 /// `Ok(None)` is a server that answered with SQL `NULL`, which is a different
 /// thing from a read that failed and leads to the same floor being skipped for a
 /// different reason — so the error is returned rather than flattened into the
 /// `None`, and the caller says which one happened. Typed as `Option<u32>`
 /// internally so a `NULL` answer decodes instead of panicking in `FromRow`.
-async fn inherited_net_write_timeout(
+pub(super) async fn inherited_net_write_timeout(
     conn: &mut Conn,
 ) -> std::result::Result<Option<u32>, mysql_async::Error> {
     Ok(
@@ -203,6 +300,27 @@ async fn inherited_net_write_timeout(
 /// serves every `refresh_mode: changes` dataset on the source, so anything this
 /// function reports is about the connection they share.
 pub(super) async fn open_binlog_stream(
+    params: &ReplicationParams,
+    resume: &BinlogPosition,
+    connection: &str,
+    use_gtid: bool,
+    gtid: &GtidSet,
+) -> std::result::Result<BinlogStream, mysql_async::Error> {
+    let open = open_dump(params, resume, connection, use_gtid, gtid);
+    tokio::time::timeout(DUMP_OPEN_TIMEOUT, open)
+        .await
+        .unwrap_or_else(|_| {
+            // An I/O error, so the open is retried as transient.
+            Err(mysql_async::Error::Io(mysql_async::IoError::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no answer within {}s", DUMP_OPEN_TIMEOUT.as_secs()),
+                ),
+            )))
+        })
+}
+
+async fn open_dump(
     params: &ReplicationParams,
     resume: &BinlogPosition,
     connection: &str,
@@ -303,13 +421,19 @@ pub fn buffer_rows_event(
         }
     };
 
+    // A table map whose optional metadata does not parse is treated as marking
+    // signedness, so no value is reinterpreted on a guess.
+    let signedness = OptionalMetaExtractor::new(tme.iter_optional_meta())
+        .map_or(TableMapSignedness::Present, |extractor| {
+            table_map_signedness(&extractor)
+        });
     // `RowsEventData::rows` unifies the V1/V2 event variants.
     for row in rows_data.rows(tme) {
         let (before, after) = row.map_err(row_io_error)?;
         match op {
             RowOp::Insert => {
                 let after = required_image(after, "write", "after")?;
-                buffer.push_insert(binlog_row_to_values(after, layout)?);
+                buffer.push_insert(binlog_row_to_values(after, layout, signedness)?);
                 metrics.inc_insert();
             }
             RowOp::Update => {
@@ -317,14 +441,14 @@ pub fn buffer_rows_event(
                 let after = required_image(after, "update", "after")?;
                 buffer.push_update(
                     pk_source_indexes,
-                    binlog_row_to_values(before, layout)?,
-                    binlog_row_to_values(after, layout)?,
+                    binlog_row_to_values(before, layout, signedness)?,
+                    binlog_row_to_values(after, layout, signedness)?,
                 );
                 metrics.inc_update();
             }
             RowOp::Delete => {
                 let before = required_image(before, "delete", "before")?;
-                buffer.push_delete(binlog_row_to_values(before, layout)?);
+                buffer.push_delete(binlog_row_to_values(before, layout, signedness)?);
                 metrics.inc_delete();
             }
         }
@@ -344,6 +468,7 @@ pub fn buffer_rows_event(
 pub struct TableMapRowDecoder {
     /// Per source column: (binlog type, owned column metadata, unsigned).
     cols: Vec<(ColumnType, Vec<u8>, bool)>,
+    signedness: TableMapSignedness,
 }
 
 impl TableMapRowDecoder {
@@ -355,6 +480,7 @@ impl TableMapRowDecoder {
         let extractor = OptionalMetaExtractor::new(tme.iter_optional_meta())
             .map_err(|e| decode_err(format!("table-map optional metadata: {e}")))?;
         let mut signedness = extractor.iter_signedness();
+        let table_signedness = table_map_signedness(&extractor);
         let n = usize::try_from(tme.columns_count())
             .map_err(|_| decode_err("column count exceeds usize".to_string()))?;
         let mut cols = Vec::with_capacity(n);
@@ -371,7 +497,10 @@ impl TableMapRowDecoder {
                 .unwrap_or_default();
             cols.push((ty, meta, unsigned));
         }
-        Ok(Self { cols })
+        Ok(Self {
+            cols,
+            signedness: table_signedness,
+        })
     }
 
     /// Decode one row image off `buf`. Spice requires `binlog_row_image = FULL`
@@ -415,7 +544,7 @@ impl TableMapRowDecoder {
                             message: format!("column #{idx} (`{}`) value parse: {e}", column.name),
                         })?
                 };
-            out.push(normalize_binlog_value(column, value)?);
+            out.push(normalize_binlog_value(column, value, self.signedness)?);
         }
         Ok(out)
     }
@@ -515,8 +644,22 @@ fn required_image(image: Option<BinlogRow>, op: &str, side: &str) -> Result<Binl
     })
 }
 
+/// Whether the table map's optional metadata marks numeric columns signed or
+/// unsigned. A table without numeric columns has nothing to mark.
+fn table_map_signedness(extractor: &OptionalMetaExtractor<'_>) -> TableMapSignedness {
+    if extractor.iter_signedness().next().is_some() {
+        TableMapSignedness::Present
+    } else {
+        TableMapSignedness::Absent
+    }
+}
+
 /// Convert a full binlog row image into per-source-column [`Value`]s.
-fn binlog_row_to_values(mut row: BinlogRow, layout: &TableLayout) -> Result<Vec<Value>> {
+fn binlog_row_to_values(
+    mut row: BinlogRow,
+    layout: &TableLayout,
+    signedness: TableMapSignedness,
+) -> Result<Vec<Value>> {
     if row.len() != layout.columns.len() {
         return Err(Error::Decode {
             message: format!(
@@ -536,7 +679,7 @@ fn binlog_row_to_values(mut row: BinlogRow, layout: &TableLayout) -> Result<Vec<
                     layout.columns[idx].name
                 ),
             })?;
-            normalize_binlog_value(&layout.columns[idx], value)
+            normalize_binlog_value(&layout.columns[idx], value, signedness)
         })
         .collect()
 }
@@ -571,15 +714,39 @@ pub(super) fn readiness_heartbeat(
     })
 }
 
-pub(super) fn record_watermark(metrics: &MetricsCollector, event_timestamp: u32) {
-    if event_timestamp > 0 {
-        metrics.record_commit_watermark(
-            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(event_timestamp)),
-        );
+pub(super) fn record_watermark(metrics: &MetricsCollector, commit_ts_ms: Option<i64>) {
+    if let Some(ms) = commit_ts_ms
+        .and_then(|ms| u64::try_from(ms).ok())
+        .filter(|&ms| ms > 0)
+    {
+        metrics.record_commit_watermark(SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
     }
 }
 
-pub(super) fn commit_ts_ms(event_timestamp: u32) -> Option<i64> {
+/// The commit time of a transaction, in milliseconds since the epoch: its GTID event's
+/// commit time when the server wrote one, else its event header's.
+///
+/// `MySQL` 8.0.1 and later write the commit time, in microseconds, into every
+/// transaction's GTID event, anonymous or not. An event header carries whole seconds
+/// only, so a commit time read from one is up to a second old; it is the fallback for a
+/// server that writes no commit time, such as `MariaDB`.
+pub(super) fn transaction_commit_ts_ms(
+    immediate_commit_ts_ms: Option<i64>,
+    event_timestamp: u32,
+) -> Option<i64> {
+    immediate_commit_ts_ms.or_else(|| commit_ts_ms(event_timestamp))
+}
+
+/// A GTID event's `immediate_commit_timestamp`, in microseconds since the epoch, as
+/// milliseconds; `None` when the server wrote none, which it records as zero.
+pub(super) fn immediate_commit_ts_ms(immediate_commit_timestamp_us: u64) -> Option<i64> {
+    if immediate_commit_timestamp_us == 0 {
+        return None;
+    }
+    i64::try_from(immediate_commit_timestamp_us / 1000).ok()
+}
+
+fn commit_ts_ms(event_timestamp: u32) -> Option<i64> {
     (event_timestamp > 0).then(|| i64::from(event_timestamp) * 1000)
 }
 
@@ -609,6 +776,11 @@ pub(super) struct AdoptedLayout {
     pub(super) layout: TableLayout,
     pub(super) column_map: Vec<usize>,
     pub(super) pk_source_indexes: Vec<usize>,
+    /// The schema the member's change batches are built with from here on, when
+    /// the member widens column types and a column's source type widened
+    /// losslessly (see [`widen_to_source_types`]); `None` when every column keeps
+    /// its type.
+    pub(super) widened_schema: Option<SchemaRef>,
 }
 
 /// Re-fetch the source table's layout and reconcile it against the dataset
@@ -621,11 +793,13 @@ pub(super) async fn adopt_current_layout(
     params: &ReplicationParams,
     database: &str,
     table: &str,
-    schema: &SchemaRef,
-    old_layout: &TableLayout,
+    old: &MemberLayout,
     primary_keys: &[String],
     dataset_name: &str,
+    column_type_changes: ColumnTypeChanges,
 ) -> Result<AdoptedLayout> {
+    let schema = old.change_schemas.dataset();
+    let old_layout = &old.layout;
     let mut conn = super::setup::connect(params).await?;
     let layout = super::setup::fetch_table_layout(&mut conn, database, table).await?;
     if let Err(e) = conn.disconnect().await {
@@ -633,6 +807,23 @@ pub(super) async fn adopt_current_layout(
     }
 
     let column_map = layout.column_map(schema, database, table)?;
+    if let Some(refusal) = lossy_retype(schema, old_layout, &layout, &column_map) {
+        return RetypeNotFollowedSnafu { refusal }.fail();
+    }
+    let widened_schema = match column_type_changes {
+        ColumnTypeChanges::Keep => None,
+        ColumnTypeChanges::Widen => {
+            widen_to_source_types(schema, &layout, &column_map, primary_keys)
+        }
+    };
+    if let Some(refusal) = unfollowable_retype(
+        widened_schema.as_ref().unwrap_or(schema),
+        old_layout,
+        &layout,
+        &column_map,
+    ) {
+        return RetypeNotFollowedSnafu { refusal }.fail();
+    }
     let pk_source_indexes = compute_pk_source_indexes(schema, primary_keys, &column_map);
 
     let old_names: std::collections::HashSet<&str> =
@@ -662,7 +853,204 @@ pub(super) async fn adopt_current_layout(
         layout,
         column_map,
         pk_source_indexes,
+        widened_schema,
     })
+}
+
+/// The Arrow type the `MySQL` table provider infers for a numeric
+/// `information_schema.COLUMNS.COLUMN_TYPE`, or `None` for any other type, so a
+/// type adopted mid-stream is the type a restart would register.
+fn numeric_arrow_type(column_type: &str) -> Option<DataType> {
+    let lower = column_type.trim().to_ascii_lowercase();
+    let wire_type = match type_base_name(&lower).as_str() {
+        "tinyint" => ColumnType::MYSQL_TYPE_TINY,
+        "smallint" => ColumnType::MYSQL_TYPE_SHORT,
+        "mediumint" => ColumnType::MYSQL_TYPE_INT24,
+        "int" | "integer" => ColumnType::MYSQL_TYPE_LONG,
+        "bigint" => ColumnType::MYSQL_TYPE_LONGLONG,
+        "float" => ColumnType::MYSQL_TYPE_FLOAT,
+        "double" => ColumnType::MYSQL_TYPE_DOUBLE,
+        "decimal" | "numeric" => ColumnType::MYSQL_TYPE_NEWDECIMAL,
+        _ => return None,
+    };
+    let (precision, scale) = if wire_type == ColumnType::MYSQL_TYPE_NEWDECIMAL {
+        let (precision, scale) = decimal_precision_and_scale(&lower)?;
+        (Some(precision), Some(scale))
+    } else {
+        (None, None)
+    };
+    map_column_to_data_type(
+        wire_type,
+        false,
+        false,
+        lower.contains("unsigned"),
+        false,
+        precision,
+        scale,
+    )
+}
+
+/// `(precision, scale)` of a `decimal(p[,s])` column type. `MySQL` always
+/// reports both in `COLUMN_TYPE`; a bare `decimal` is `decimal(10,0)`.
+pub(super) fn decimal_precision_and_scale(column_type: &str) -> Option<(u8, i8)> {
+    let Some(open) = column_type.find('(') else {
+        return Some((10, 0));
+    };
+    let close = column_type[open..].find(')')? + open;
+    let mut parts = column_type[open + 1..close].split(',').map(str::trim);
+    let precision = parts.next()?.parse().ok()?;
+    let scale = parts.next().map_or(Some(0), |s| s.parse().ok())?;
+    Some((precision, scale))
+}
+
+/// The lowercase type name a `COLUMN_TYPE` starts with (`int` for
+/// `int(11) unsigned`).
+pub(super) fn type_base_name(column_type: &str) -> String {
+    column_type
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Why a replicated column's new source type cannot be followed, or `None`
+/// when every replicated column's new type holds each value of its old one.
+///
+/// An `ALTER` that changes a column to a type that does not hold every value of
+/// its old one (`BIGINT` to `DOUBLE`, `DOUBLE` to `INT`) rewrites the stored
+/// values in place, with no row event: `9007199254740993` becomes
+/// `9007199254740992`. The acceleration still holds the old values, and no
+/// later change can repair a row it does not touch; on a key column, a change
+/// matched by a rewritten key misses the row the acceleration holds.
+///
+/// The old and new types are both the source's, and are compared by the values
+/// each holds ([`source_retype_keeps_every_value`]), never by the Arrow types
+/// they map to: a dataset whose `columns` declare their own types is judged by
+/// what the `ALTER` did to the source, and `DECIMAL(18,0)` to `BIGINT` loses
+/// nothing though no Arrow widening turns a decimal into an integer.
+fn lossy_retype(
+    schema: &SchemaRef,
+    old_layout: &TableLayout,
+    layout: &TableLayout,
+    column_map: &[usize],
+) -> Option<RetypeRefusal> {
+    schema
+        .fields()
+        .iter()
+        .zip(column_map)
+        .find_map(|(field, &source_index)| {
+            let column = layout.columns.get(source_index)?;
+            let old_column = old_layout.columns.iter().find(|c| c.name == column.name)?;
+            (source_retype_keeps_every_value(&old_column.column_type, &column.column_type)
+                == Some(false))
+            .then(|| {
+                RetypeRefusal::new(
+                    field.name(),
+                    &old_column.column_type,
+                    &column.column_type,
+                    RetypeRefusalReason::SourceRewroteValues,
+                )
+            })
+        })
+}
+
+/// Why a replicated column's new source type, though it loses no stored value,
+/// cannot be followed by the member's change batches, or `None` when every
+/// retyped column can be. `schema` is the one the batches are built with after
+/// adoption: the dataset schema, or its widening under `sync_all_columns`.
+///
+/// - An integer column that becomes a `DECIMAL` with a scale keeps its integer
+///   type, since no accelerator widens an integer to a decimal, so the first
+///   fractional value the source sends would fail to decode. A scale of `0`
+///   holds only integers, which decode exactly into the integer type. The
+///   column's built type counts as well as its old source type: one followed
+///   from `INT` to `DECIMAL(10,0)` is still built as an integer, so a scale its
+///   `DECIMAL` gains later is refused too.
+/// - A column still built as `Float32` (under `block`, or a primary key under
+///   `sync_all_columns`) whose source is no longer `FLOAT` would have its new
+///   values rounded to `f32` with nothing to say so.
+/// - A column still built as an unsigned integer whose source becomes a
+///   `DECIMAL` receives each value as decimal text, which the unsigned decode
+///   reads as the raw bytes of a `BIT` value: `42` would be stored as `13362`.
+fn unfollowable_retype(
+    schema: &SchemaRef,
+    old_layout: &TableLayout,
+    layout: &TableLayout,
+    column_map: &[usize],
+) -> Option<RetypeRefusal> {
+    schema
+        .fields()
+        .iter()
+        .zip(column_map)
+        .find_map(|(field, &source_index)| {
+            let column = layout.columns.get(source_index)?;
+            let old_column = old_layout.columns.iter().find(|c| c.name == column.name)?;
+            let from = numeric_arrow_type(&old_column.column_type)?;
+            let to = numeric_arrow_type(&column.column_type)?;
+            if from == to {
+                return None;
+            }
+            let reason = if (from.is_integer() || field.data_type().is_integer())
+                && matches!(
+                    to,
+                    DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) if scale > 0
+                ) {
+                RetypeRefusalReason::FractionIntoInteger
+            } else if *field.data_type() == DataType::Float32 {
+                RetypeRefusalReason::StaysFloat32
+            } else if field.data_type().is_unsigned_integer()
+                && matches!(to, DataType::Decimal128(..) | DataType::Decimal256(..))
+            {
+                RetypeRefusalReason::DecimalIntoUnsignedInteger
+            } else {
+                return None;
+            };
+            Some(RetypeRefusal::new(
+                field.name(),
+                &old_column.column_type,
+                &column.column_type,
+                reason,
+            ))
+        })
+}
+
+/// `schema` with each column whose source type is now a lossless widening of
+/// its current type (`INT` to `DOUBLE`, `DECIMAL(10,2)` to `DECIMAL(12,2)`)
+/// retyped to the source's type, so the values the source now sends decode
+/// as what they are and reach `on_schema_change` as a schema change, rather
+/// than failing to decode as the old type.
+///
+/// Primary-key columns keep their type: a key's typed encoding must not change
+/// under the rows already stored by it. Any other change keeps the current type
+/// too, and a value that type cannot hold fails to decode.
+fn widen_to_source_types(
+    schema: &SchemaRef,
+    layout: &TableLayout,
+    column_map: &[usize],
+    primary_keys: &[String],
+) -> Option<SchemaRef> {
+    let mut changed = false;
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .zip(column_map)
+        .map(|(field, &source_index)| {
+            let widened = layout
+                .columns
+                .get(source_index)
+                .filter(|_| !primary_keys.iter().any(|pk| pk == field.name()))
+                .and_then(|column| numeric_arrow_type(&column.column_type))
+                .filter(|to| is_widening_cast(field.data_type(), to));
+            match widened {
+                Some(to) => {
+                    changed = true;
+                    Arc::new(field.as_ref().clone().with_data_type(to))
+                }
+                None => Arc::clone(field),
+            }
+        })
+        .collect();
+    changed.then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
 /// A coarse binlog column-type class, used to compare a layout fetched from
@@ -702,12 +1090,7 @@ enum BinlogTypeClass {
 /// 5.6), `TEXT` / `BLOB` (all sent as `MYSQL_TYPE_BLOB`, distinguished only by
 /// a length byte in the metadata), and `REAL` (`REAL_AS_FLOAT` `sql_mode`).
 fn source_type_class(column_type: &str) -> Option<BinlogTypeClass> {
-    let base: String = column_type
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    match base.as_str() {
+    match type_base_name(column_type).as_str() {
         "tinyint" => Some(BinlogTypeClass::Int8),
         "smallint" => Some(BinlogTypeClass::Int16),
         "mediumint" => Some(BinlogTypeClass::Int24),
@@ -1094,7 +1477,152 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::mysql_replication::rows::{ChangeOp, DecodedChange};
     use crate::mysql_replication::setup::SourceColumn;
+
+    /// Decodes every rows event of a whole binlog file through both row-image decoders,
+    /// requiring them to agree and each table map to have `signedness`.
+    fn decode_binlog_file(
+        binlog: &[u8],
+        layout: &TableLayout,
+        signedness: TableMapSignedness,
+    ) -> Vec<DecodedChange> {
+        use mysql_async::binlog::BinlogVersion;
+        use mysql_async::binlog::events::{Event, EventData, FormatDescriptionEvent};
+
+        const FILE_HEADER_LEN: usize = 4;
+        const EVENT_SIZE_OFFSET: usize = 9;
+        let metrics = MetricsCollector::new();
+        let mut fde = FormatDescriptionEvent::new(BinlogVersion::Version4);
+        let mut table_map: Option<TableMapEvent<'static>> = None;
+        let mut changes = Vec::new();
+        let mut pos = FILE_HEADER_LEN;
+        while pos < binlog.len() {
+            let size_bytes: [u8; 4] = binlog[pos + EVENT_SIZE_OFFSET..pos + EVENT_SIZE_OFFSET + 4]
+                .try_into()
+                .expect("event size");
+            let size = usize::try_from(u32::from_le_bytes(size_bytes)).expect("event size");
+            let event = Event::read(&fde, &binlog[pos..pos + size]).expect("binlog event");
+            pos += size;
+            match event.read_data().expect("event data") {
+                Some(EventData::FormatDescriptionEvent(new)) => {
+                    fde = new.into_owned().with_footer(event.footer());
+                }
+                Some(EventData::TableMapEvent(tme)) => table_map = Some(tme.into_owned()),
+                Some(EventData::RowsEvent(rows)) => {
+                    let tme = table_map.as_ref().expect("a table map precedes its rows");
+                    let decoder = TableMapRowDecoder::try_new(tme).expect("decoder builds");
+                    assert_eq!(decoder.signedness, signedness, "table map signedness");
+                    let mut walk = TransactionBuffer::new();
+                    buffer_rows_event(&rows, tme, layout, &[0], &mut walk, &metrics)
+                        .expect("the walk decodes");
+                    let mut fast = TransactionBuffer::new();
+                    buffer_rows_event_fast(&rows, &decoder, layout, &[0], &mut fast, &metrics)
+                        .expect("the prepared decoder decodes");
+                    assert_eq!(fast.changes, walk.changes, "the decoders disagree");
+                    changes.extend(walk.changes);
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+
+    /// `MariaDB` writes no column signedness by default (`binlog_row_metadata = NO_LOG`). Its
+    /// binlog of an insert, an update and a delete of UNSIGNED values above each signed
+    /// maximum decodes as the one written with signedness (`MINIMAL`) does. Both files are
+    /// from `MariaDB` 11.4.
+    #[test]
+    fn unsigned_values_decode_with_and_without_binlog_signedness() {
+        let layout = TableLayout {
+            columns: [
+                ("id", "int(11)"),
+                ("ti", "tinyint(3) unsigned"),
+                ("si", "smallint(5) unsigned"),
+                ("mi", "mediumint(8) unsigned"),
+                ("n", "int(10) unsigned"),
+                ("b", "bigint(20) unsigned"),
+            ]
+            .into_iter()
+            .map(|(name, column_type)| SourceColumn {
+                name: name.to_string(),
+                column_type: column_type.to_string(),
+                enum_variants: None,
+                set_variants: None,
+                is_primary_key: name == "id",
+            })
+            .collect(),
+        };
+        // A decoder may read a value as `Int` or `UInt`; the number is what must match.
+        let numbers = |changes: Vec<DecodedChange>| {
+            changes
+                .into_iter()
+                .map(|change| {
+                    let row = change.row.iter().map(|value| match value {
+                        Value::Int(v) => i128::from(*v),
+                        Value::UInt(v) => i128::from(*v),
+                        other => panic!("not an integer: {other:?}"),
+                    });
+                    (change.op, row.collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        let inserted = vec![
+            1,
+            250,
+            65_000,
+            16_000_000,
+            4_000_000_000,
+            18_000_000_000_000_000_000,
+        ];
+        let mut updated = inserted.clone();
+        updated[4] = i128::from(u32::MAX);
+        updated[5] = i128::from(u64::MAX);
+        let expected = vec![
+            (ChangeOp::Create, inserted),
+            (ChangeOp::Update, updated.clone()),
+            (ChangeOp::Delete, updated),
+        ];
+        for (name, binlog, signedness) in [
+            (
+                "NO_LOG",
+                &include_bytes!("testdata/mariadb-11.4-NO_LOG.binlog")[..],
+                TableMapSignedness::Absent,
+            ),
+            (
+                "MINIMAL",
+                &include_bytes!("testdata/mariadb-11.4-MINIMAL.binlog")[..],
+                TableMapSignedness::Present,
+            ),
+        ] {
+            let changes = decode_binlog_file(binlog, &layout, signedness);
+            assert_eq!(numbers(changes), expected, "{name}");
+        }
+    }
+
+    /// A transaction's commit time comes from its GTID event, to the millisecond, and
+    /// from its event header's whole seconds only when the server wrote no commit time.
+    #[test]
+    fn a_commit_time_is_the_gtid_events_and_falls_back_to_the_header() {
+        // 2026-10-15T15:20:26.123456Z, as a GTID event records it.
+        let immediate_us = 1_792_077_626_123_456_u64;
+        assert_eq!(
+            immediate_commit_ts_ms(immediate_us),
+            Some(1_792_077_626_123)
+        );
+        assert_eq!(
+            transaction_commit_ts_ms(immediate_commit_ts_ms(immediate_us), 1_792_077_626),
+            Some(1_792_077_626_123)
+        );
+        // No commit time in the GTID event: the header's whole second.
+        assert_eq!(immediate_commit_ts_ms(0), None);
+        assert_eq!(
+            transaction_commit_ts_ms(immediate_commit_ts_ms(0), 1_792_077_626),
+            Some(1_792_077_626_000)
+        );
+        // Neither: no commit time at all.
+        assert_eq!(transaction_commit_ts_ms(None, 0), None);
+    }
 
     /// `MySQL`'s documented default for `net_write_timeout`, which is what aborts
     /// a dump whose socket the pump stopped draining (#12527).
@@ -1299,6 +1827,38 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_dump_waits_longer_after_each_reopen_without_a_commit() {
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .expect("the clock is past five minutes")
+        };
+        // A 10 s checkpoint interval gives a 15 s base limit.
+        let mut silence = DumpSilence::new(Duration::from_secs(10));
+        assert_eq!(silence.expired(ago(14)), None);
+        silence.on_event();
+        assert_eq!(silence.expired(ago(16)).map(|s| s.as_secs()), Some(16));
+        let limits: Vec<u64> = (0..5)
+            .map(|_| {
+                silence.on_open();
+                silence.on_event();
+                silence.expired(ago(300));
+                silence.limit.as_secs()
+            })
+            .collect();
+        assert_eq!(limits, [60, 120, 240, 240, 240]);
+        silence.on_commit();
+        assert_eq!(silence.limit, Duration::from_secs(15));
+        silence.on_event();
+        assert_eq!(silence.expired(ago(16)).map(|s| s.as_secs()), Some(16));
+        assert_eq!(
+            silence.limit,
+            Duration::from_secs(15),
+            "a dump that committed keeps its limit"
+        );
+    }
+
+    #[test]
     fn a_tiny_checkpoint_interval_floors_the_heartbeat_at_500ms() {
         // A sub-second interval would otherwise ask the source to heartbeat
         // continuously.
@@ -1332,6 +1892,252 @@ mod tests {
         layout_mismatch_against(&layout_of(columns), |ordinal| {
             event.get(ordinal).copied().flatten()
         })
+    }
+
+    #[test]
+    fn numeric_column_types_map_like_the_table_provider() {
+        for (column_type, expected) in [
+            ("tinyint", Some(DataType::Int8)),
+            ("tinyint(3) unsigned", Some(DataType::UInt8)),
+            ("smallint", Some(DataType::Int16)),
+            ("mediumint", Some(DataType::Int32)),
+            ("int", Some(DataType::Int32)),
+            ("INT UNSIGNED", Some(DataType::UInt32)),
+            ("bigint", Some(DataType::Int64)),
+            ("bigint unsigned", Some(DataType::UInt64)),
+            ("float", Some(DataType::Float32)),
+            ("double", Some(DataType::Float64)),
+            ("decimal(12,2)", Some(DataType::Decimal128(12, 2))),
+            ("decimal(65,30)", Some(DataType::Decimal256(65, 30))),
+            ("decimal", Some(DataType::Decimal128(10, 0))),
+            ("varchar(20)", None),
+            ("datetime(6)", None),
+        ] {
+            assert_eq!(numeric_arrow_type(column_type), expected, "{column_type}");
+        }
+    }
+
+    fn schema_of(fields: &[(&str, DataType)]) -> SchemaRef {
+        Arc::new(Schema::new(
+            fields
+                .iter()
+                .map(|(name, data_type)| {
+                    arrow::datatypes::Field::new(*name, data_type.clone(), true)
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    #[test]
+    fn a_widened_source_type_retypes_the_column_and_nothing_else() {
+        let schema = schema_of(&[
+            ("id", DataType::Int64),
+            ("k", DataType::Int32),
+            ("price", DataType::Decimal128(10, 2)),
+            ("ratio", DataType::Float64),
+            ("name", DataType::Utf8),
+        ]);
+        // `id` widens too, but a key keeps its type; `ratio` narrows to INT,
+        // which is not a widening; `name` is not numeric.
+        let layout = layout_of(&[
+            ("id", "double"),
+            ("k", "double"),
+            ("price", "decimal(12,2)"),
+            ("ratio", "int"),
+            ("name", "varchar(20)"),
+        ]);
+        let widened =
+            widen_to_source_types(&schema, &layout, &[0, 1, 2, 3, 4], &["id".to_string()])
+                .expect("k and price widen");
+        let types: Vec<_> = widened
+            .fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                DataType::Int64,
+                DataType::Float64,
+                DataType::Decimal128(12, 2),
+                DataType::Float64,
+                DataType::Utf8,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_column_retyped_to_a_type_that_loses_values_is_refused() {
+        let schema = schema_of(&[("id", DataType::Int64), ("k", DataType::Int64)]);
+        let old = layout_of(&[("id", "bigint"), ("k", "bigint")]);
+        let retyped = |id: &str, k: &str| {
+            lossy_retype(&schema, &old, &layout_of(&[("id", id), ("k", k)]), &[0, 1])
+        };
+        let rewrote = RetypeRefusalReason::SourceRewroteValues;
+        assert_eq!(
+            retyped("bigint", "double"),
+            Some(RetypeRefusal::new("k", "bigint", "double", rewrote))
+        );
+        assert_eq!(
+            retyped("double", "bigint"),
+            Some(RetypeRefusal::new("id", "bigint", "double", rewrote))
+        );
+        // `DECIMAL(18,0)` holds 18 integer digits; a `BIGINT` can have 19.
+        assert_eq!(
+            retyped("bigint", "decimal(18,0)"),
+            Some(RetypeRefusal::new("k", "bigint", "decimal(18,0)", rewrote))
+        );
+        // Types that hold every old value, and non-numeric types, are followed.
+        assert_eq!(retyped("bigint", "decimal(19,0)"), None);
+        assert_eq!(retyped("bigint", "bigint"), None);
+        assert_eq!(retyped("bigint", "varchar(40)"), None);
+    }
+
+    /// Regression test for a lossless `ALTER` the stream refused: every
+    /// `DECIMAL(18,0)` value is a `BIGINT`, though no Arrow widening turns a
+    /// decimal into an integer.
+    #[test]
+    fn a_zero_scale_decimal_retyped_to_an_integer_that_holds_it_is_followed() {
+        let schema = schema_of(&[("id", DataType::Int64), ("k", DataType::Decimal128(18, 0))]);
+        let old = layout_of(&[("id", "bigint"), ("k", "decimal(18,0)")]);
+        let retyped = |k: &str| {
+            let layout = layout_of(&[("id", "bigint"), ("k", k)]);
+            (
+                lossy_retype(&schema, &old, &layout, &[0, 1]),
+                unfollowable_retype(&schema, &old, &layout, &[0, 1]),
+            )
+        };
+        assert_eq!(retyped("bigint"), (None, None));
+        assert_eq!(
+            retyped("bigint unsigned"),
+            (
+                Some(RetypeRefusal::new(
+                    "k",
+                    "decimal(18,0)",
+                    "bigint unsigned",
+                    RetypeRefusalReason::SourceRewroteValues
+                )),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn a_retype_the_change_batches_cannot_follow_is_refused() {
+        let old = layout_of(&[("id", "bigint"), ("k", "int"), ("f", "float")]);
+        let layout = |k: &str, f: &str| layout_of(&[("id", "bigint"), ("k", k), ("f", f)]);
+        let refused = |schema: &SchemaRef, k: &str, f: &str| {
+            unfollowable_retype(schema, &old, &layout(k, f), &[0, 1, 2])
+        };
+        let registered = schema_of(&[
+            ("id", DataType::Int64),
+            ("k", DataType::Int32),
+            ("f", DataType::Float32),
+        ]);
+        assert_eq!(
+            refused(&registered, "decimal(12,2)", "float"),
+            Some(RetypeRefusal::new(
+                "k",
+                "int",
+                "decimal(12,2)",
+                RetypeRefusalReason::FractionIntoInteger
+            ))
+        );
+        // `block` keeps the registered `Float32`.
+        assert_eq!(
+            refused(&registered, "int", "double"),
+            Some(RetypeRefusal::new(
+                "f",
+                "float",
+                "double",
+                RetypeRefusalReason::StaysFloat32
+            ))
+        );
+        // `sync_all_columns` widens a non-key `FLOAT` to `Float64`, which follows,
+        // but keeps a primary key's type.
+        let widened = |primary_keys: &[String]| {
+            widen_to_source_types(
+                &registered,
+                &layout("int", "double"),
+                &[0, 1, 2],
+                primary_keys,
+            )
+            .unwrap_or_else(|| Arc::clone(&registered))
+        };
+        assert_eq!(
+            refused(&widened(&["id".to_string()]), "int", "double"),
+            None
+        );
+        assert!(refused(&widened(&["f".to_string()]), "int", "double").is_some());
+        // Retypes the batches decode exactly are followed.
+        assert_eq!(refused(&registered, "decimal(10,0)", "float"), None);
+        assert_eq!(refused(&registered, "bigint", "float"), None);
+        assert_eq!(refused(&registered, "int", "float"), None);
+        // A column followed from `INT` to `DECIMAL(10,0)` is still built as
+        // `Int32`, so a scale its `DECIMAL` gains later is refused as well.
+        assert_eq!(
+            unfollowable_retype(
+                &registered,
+                &layout("decimal(10,0)", "float"),
+                &layout("decimal(12,2)", "float"),
+                &[0, 1, 2]
+            ),
+            Some(RetypeRefusal::new(
+                "k",
+                "decimal(10,0)",
+                "decimal(12,2)",
+                RetypeRefusalReason::FractionIntoInteger
+            ))
+        );
+
+        // An unsigned integer column reads decimal text as `BIT` bytes, so a
+        // `DECIMAL` source is refused at any scale; a signed one parses it.
+        let unsigned_old = layout_of(&[("id", "bigint"), ("k", "int unsigned")]);
+        let unsigned = schema_of(&[("id", DataType::Int64), ("k", DataType::UInt32)]);
+        let unsigned_retype = |k: &str| {
+            unfollowable_retype(
+                &unsigned,
+                &unsigned_old,
+                &layout_of(&[("id", "bigint"), ("k", k)]),
+                &[0, 1],
+            )
+        };
+        assert_eq!(
+            unsigned_retype("decimal(10,0)"),
+            Some(RetypeRefusal::new(
+                "k",
+                "int unsigned",
+                "decimal(10,0)",
+                RetypeRefusalReason::DecimalIntoUnsignedInteger
+            ))
+        );
+        assert_eq!(unsigned_retype("bigint"), None);
+    }
+
+    #[test]
+    fn a_column_typed_by_the_dataset_is_judged_by_its_source_types() {
+        // The dataset declares `k` as text; an `INT` to `BIGINT` change on the
+        // source loses nothing, whatever the dataset's own type.
+        let schema = schema_of(&[("id", DataType::Int64), ("k", DataType::Utf8)]);
+        assert_eq!(
+            lossy_retype(
+                &schema,
+                &layout_of(&[("id", "bigint"), ("k", "int")]),
+                &layout_of(&[("id", "bigint"), ("k", "bigint")]),
+                &[0, 1]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unchanged_layout_keeps_the_same_schema() {
+        let schema = schema_of(&[("id", DataType::Int64), ("k", DataType::Int32)]);
+        let layout = layout_of(&[("id", "bigint"), ("k", "int")]);
+        assert_eq!(
+            widen_to_source_types(&schema, &layout, &[0, 1], &["id".to_string()]),
+            None
+        );
     }
 
     #[test]

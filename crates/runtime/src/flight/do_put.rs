@@ -24,7 +24,9 @@ use arrow_flight::{
 };
 use arrow_ipc::convert::try_schema_from_flatbuffer_bytes;
 use arrow_schema::SchemaRef;
-use arrow_tools::ipc::{declares_ipc_data, declares_record_batch};
+use arrow_tools::ipc::{
+    check_declared_decompressed_size, declares_ipc_data, declares_record_batch,
+};
 use arrow_tools::map_entries::{self, MapEntriesNormalizer};
 use arrow_tools::schema::verify_schema;
 use datafusion::{
@@ -41,6 +43,7 @@ use tonic::{Request, Response, Status, Streaming};
 use async_stream::stream;
 
 use crate::{
+    accelerated::AcceleratedTable,
     cluster::partition,
     config::ClusterRole,
     datafusion::{DataFusion, request_context_extension::get_current_datafusion},
@@ -96,6 +99,13 @@ pub(crate) async fn handle(
                 .await;
             }
             Command::CommandStatementUpdate(cmd) => {
+                if let Some(rate_limit_check) = rate_limit_check_fn.as_ref()
+                    && let Err(status) = rate_limit_check()
+                {
+                    let _start =
+                        metrics::track_flight_request("do_put", Some("statement_update")).await;
+                    return Err(status);
+                }
                 return flightsql::statement_update::do_put(cmd).await;
             }
             Command::CommandStatementIngest(ingest_cmd) => {
@@ -164,10 +174,8 @@ pub(crate) async fn handle(
             }
         }
         None => {
-            if allow_scheduler_trusted_executor_write(&datafusion) {
-                tracing::debug!(
-                    "Allowing unauthenticated DoPut on executor in mTLS scheduler-trusted mode"
-                );
+            if crate::cluster::peer::is_from_scheduler(&context) {
+                tracing::debug!("Accepting a DoPut the scheduler forwarded to this executor");
             } else {
                 let _start = metrics::track_flight_request("do_put", None).await;
                 return Err(Status::unauthenticated(
@@ -218,16 +226,34 @@ pub(crate) async fn handle(
         )));
     }
 
-    // Fast path: for scheduler -> executor Cayenne writes, split by partition
-    // and forward to each executor.
-    if let Some(executor_registry) = datafusion.executor_registry()
+    let table = datafusion.get_table(&path).await;
+    let accelerated = table.as_deref().and_then(|table| {
+        spice_table::find_layer::<AcceleratedTable>(table, spice_table::LayerWalk::Read)
+    });
+
+    // The forwarding below assigns partition values apart from the assignments that reads
+    // of an accelerated dataset use, so a write that goes only to the acceleration is
+    // refused, as it is for SQL.
+    if let Some(refusal) =
+        accelerated.and_then(|accelerated| accelerated.scheduler_write_refusal("DoPut"))
+    {
+        return Err(Status::failed_precondition(refusal));
+    }
+
+    let on_scheduler = matches!(
+        datafusion.cluster_config.effective_role(),
+        Some(ClusterRole::Scheduler)
+    );
+
+    // Fast path: a scheduler splits by partition and forwards to each executor the
+    // writes it forwards for an INSERT, to Cayenne catalog and dual-write tables.
+    if on_scheduler
+        && let Some(executor_registry) = datafusion.executor_registry()
+        && crate::datafusion::planner::is_distributed_insert_table(&datafusion.ctx.state(), &path)
+            .await
         && let Some(partition_expression) = datafusion.get_table_partition_expr(&path).await.map_err(|e| Status::internal(format!(
             "Failed to resolve partition expression for table `{path}` in distributed Cayenne write via Flight: {e}"
         )))?
-        && matches!(
-            datafusion.cluster_config.effective_role(),
-            Some(ClusterRole::Scheduler)
-        )
     {
         if !executor_registry.has_flight_sql_clients().await {
             return Err(Status::unavailable(
@@ -259,14 +285,10 @@ pub(crate) async fn handle(
         return response.map_err(Into::into);
     }
 
-    // In distributed mode, the scheduler must NEVER write data locally.
-    // Writes should always be forwarded to executors via the partitioned write path above.
-    // If we reached this point on the scheduler, the table is either not partitioned
-    // or partition resolution failed — reject the write to prevent silent data misrouting.
-    if matches!(
-        datafusion.cluster_config.effective_role(),
-        Some(ClusterRole::Scheduler)
-    ) {
+    // A scheduler writes no data locally: a write it does not forward above is refused
+    // to prevent silent data misrouting, unless it goes to a write-through dataset's
+    // source, as an INSERT's does.
+    if on_scheduler && !accelerated.is_some_and(AcceleratedTable::is_write_through) {
         return Err(Status::failed_precondition(format!(
             "Cannot write data to table `{path}` on the scheduler. Ensure the table has a partition expression configured for distributed writes.",
         )));
@@ -279,6 +301,14 @@ pub(crate) async fn handle(
     // One stream carries one schema, so what its batches need is resolved once — and the dataset is
     // checked against the shape that will actually be written. See [`MapEntriesGuard`].
     let guard = MapEntriesGuard::for_declared(&schema);
+
+    // A `sink` dataset has no table until its first write registers one with that write's
+    // schema. Register it before the lookup below, and after the refusals above, so a node
+    // that refuses the write (such as a scheduler) registers nothing.
+    datafusion
+        .ensure_sink_dataset(path.clone(), Arc::clone(guard.write_schema()))
+        .await
+        .map_err(|e| Status::internal(format!("Failed to register sink dataset `{path}`: {e}")))?;
 
     let target_schema = datafusion
         .get_arrow_schema(path.clone())
@@ -305,11 +335,6 @@ pub(crate) async fn handle(
     let timed_stream = TimedStream::new(response_stream, move || start);
 
     Ok(Response::new(Box::pin(timed_stream)))
-}
-
-fn allow_scheduler_trusted_executor_write(datafusion: &DataFusion) -> bool {
-    datafusion.cluster_config.effective_role() == Some(ClusterRole::Executor)
-        && datafusion.cluster_config.tls_config().is_some()
 }
 
 /// What draining the inbound stream after an early write completion found.
@@ -435,6 +460,14 @@ impl MapEntriesGuard {
             return Ok(None);
         }
 
+        check_declared_decompressed_size(&message.data_header, &message.data_body).map_err(
+            |e| {
+                let message = decode_failure_message(path, &e);
+                tracing::error!(dataset = %path, "{message}");
+                Status::invalid_argument(message)
+            },
+        )?;
+
         let batch = arrow_flight::utils::flight_data_to_arrow_batch(
             message,
             Arc::clone(self.normalizer.decode_schema()),
@@ -551,6 +584,26 @@ fn create_response_stream(
                         Some(Ok(message)) => {
                             // Reset the idle timeout on each received message
                             deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+
+                            if message.app_metadata.as_ref() == crate::flight::ABANDON_APP_METADATA {
+                                let message = format!("The writer abandoned the write to dataset '{path}'.");
+                                tracing::warn!(dataset = %path, "{message}");
+                                // The write fails through its input and is driven until it has
+                                // discarded what it received, with no time limit, so the abandon is
+                                // reported only once nothing of the write can still commit.
+                                let failed = batch_tx.send(Err(DataFusionError::Execution(message.clone())));
+                                let mut abandoned = std::pin::pin!(futures::future::join(failed, &mut write_future));
+                                let abandon_start = std::time::Instant::now();
+                                while tokio::time::timeout(std::time::Duration::from_secs(30), &mut abandoned).await.is_err() {
+                                    tracing::warn!(
+                                        dataset = %path,
+                                        waited_s = abandon_start.elapsed().as_secs(),
+                                        "DoPut abandoned write still pending",
+                                    );
+                                }
+                                yield Err(Status::aborted(message));
+                                break;
+                            }
 
                             // Skip keepalive messages — these are heartbeats from
                             // write-through forwarding to prevent the idle timeout.

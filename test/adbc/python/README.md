@@ -22,7 +22,7 @@ pip install uv
 Then install the required Python packages:
 
 ```bash
-uv pip install adbc-driver-flightsql pyarrow
+uv pip install --require-hashes -r requirements.txt
 ```
 
 ### Using pip (Alternative)
@@ -30,7 +30,7 @@ uv pip install adbc-driver-flightsql pyarrow
 If you prefer traditional pip:
 
 ```bash
-pip install adbc-driver-flightsql pyarrow
+pip install --require-hashes -r requirements.txt
 ```
 
 Or using a virtual environment:
@@ -38,7 +38,7 @@ Or using a virtual environment:
 ```bash
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install adbc-driver-flightsql pyarrow
+pip install --require-hashes -r requirements.txt
 ```
 
 ## Running the Tests
@@ -153,8 +153,8 @@ If you get a "Connection refused" error:
 
 If you get import errors:
 
-- Make sure you've installed the required packages: `uv pip install adbc-driver-flightsql pyarrow` or `pip install -r requirements.txt`
-- Verify you're using Python 3.7 or later
+- Make sure you've installed the required packages: `uv pip install --require-hashes -r requirements.txt` or `pip install --require-hashes -r requirements.txt`
+- Verify you're using Python 3.10 or later
 - If using uv, ensure it's properly installed: `uv --version`
 
 ### Authentication Errors

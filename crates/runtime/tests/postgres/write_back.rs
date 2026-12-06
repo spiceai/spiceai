@@ -14,12 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#![expect(
-    clippy::expect_used,
-    clippy::clone_on_ref_ptr,
-    reason = "test code clones Arcs and asserts with expect rather than propagating"
-)]
-
 //! End-to-end durable write-back against a Postgres source.
 //!
 //! The write is driven through a `BEGIN … COMMIT` transaction because that is
@@ -35,7 +29,7 @@ use crate::cayenne::transaction::{describe, run_txn};
 use crate::postgres::common;
 use anyhow::anyhow;
 use app::AppBuilder;
-use cayenne::CayenneTableProvider;
+use data_accelerator_api::AcceleratedStore;
 use runtime::Runtime;
 use runtime_table::accelerated::AcceleratedTable;
 use runtime_table::accelerated::write::dual_write::{
@@ -43,7 +37,7 @@ use runtime_table::accelerated::write::dual_write::{
 };
 use secrecy::ExposeSecret;
 use spice_table::LayerWalk;
-use spicepod::acceleration::{Acceleration, Mode, OnConflictBehavior, RefreshMode, WriteMode};
+use spicepod::acceleration::{Acceleration, Mode, RefreshMode, WriteMode};
 use spicepod::component::access::AccessMode;
 use spicepod::component::dataset::{Dataset, replication::Replication};
 use spicepod::param::Params;
@@ -97,7 +91,7 @@ async fn source_value(client: &tokio_postgres::Client) -> Result<Option<i64>, an
     Ok(rows.first().map(|row| row.get::<_, i64>(0)))
 }
 
-async fn write_back_provider(rt: &Runtime) -> Result<Box<CayenneTableProvider>, anyhow::Error> {
+async fn write_back_provider(rt: &Runtime) -> Result<Arc<dyn AcceleratedStore>, anyhow::Error> {
     let provider = rt
         .datafusion()
         .get_accelerated_table_provider("wb_counter")
@@ -114,7 +108,7 @@ async fn write_back_provider(rt: &Runtime) -> Result<Box<CayenneTableProvider>, 
     }
 }
 
-async fn backlog_display(provider: &CayenneTableProvider) -> String {
+async fn backlog_display(provider: &Arc<dyn AcceleratedStore>) -> String {
     provider
         .dirty_key_count()
         .await
@@ -173,9 +167,6 @@ async fn bigint_primary_key_write_back_reaches_the_source() -> Result<(), anyhow
                 refresh_mode: Some(RefreshMode::Changes),
                 write_mode: WriteMode::WriteBack,
                 primary_key: Some("id".to_string()),
-                on_conflict: [("id".to_string(), OnConflictBehavior::Upsert)]
-                    .into_iter()
-                    .collect(),
                 params: Some(Params::from_string_map(accel_params)),
                 ..Acceleration::default()
             });
@@ -195,7 +186,10 @@ async fn bigint_primary_key_write_back_reaches_the_source() -> Result<(), anyhow
             runtime_ready_check_with_timeout(&rt, RUNTIME_READY_TIMEOUT).await;
             let provider = write_back_provider(&rt).await?;
             assert_eq!(
-                provider.dirty_key_count().await?,
+                provider
+                    .dirty_key_count()
+                    .await
+                    .map_err(|e| anyhow!("reading the pending-marker backlog: {e}"))?,
                 0,
                 "a fresh write-back dataset must start with no pending markers"
             );

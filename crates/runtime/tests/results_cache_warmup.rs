@@ -39,7 +39,7 @@ fn lookup_dataset(dir: &std::path::Path) -> Dataset {
     let mut dataset = Dataset::new(format!("file://{}", csv.display()), "lookup");
     dataset.acceleration = Some(Acceleration {
         enabled: true,
-        engine: Some("arrow".to_string()),
+        engine: Some("cayenne".to_string()),
         mode: Mode::Memory,
         refresh_mode: Some(RefreshMode::Full),
         ..Acceleration::default()
@@ -76,7 +76,6 @@ async fn wait_ready(rt: &Arc<Runtime>) {
 }
 
 #[tokio::test]
-#[expect(clippy::expect_used)]
 async fn warmup_record_persist_restart_refresh_ready_cache_hit() {
     let request_context = Arc::new(
         RequestContext::builder(Protocol::Internal)
@@ -129,30 +128,15 @@ async fn warmup_record_persist_restart_refresh_ready_cache_hit() {
                 let miss = run_query(&rt, "SELECT id FROM lookup WHERE id = 1").await;
                 assert_eq!(miss, CacheStatus::CacheMiss, "first query records a plan");
 
-                // Wait for async persist into runtime.state.
-                let warmup_key = state_dir.join("results_cache_warmup.json");
+                // Wait for async persist into the results-cache folder of runtime.state.
+                let warmup_key = state_dir.join("results-cache/results_cache_warmup.json");
                 tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        if warmup_key.is_file() {
-                            break;
-                        }
-                        // ObjectState may nest under a prefix; search the state dir.
-                        if std::fs::read_dir(&state_dir)
-                            .is_ok_and(|entries| {
-                                entries.filter_map(Result::ok).any(|e| {
-                                    e.file_name()
-                                        .to_string_lossy()
-                                        .contains("results_cache_warmup")
-                                })
-                            })
-                        {
-                            break;
-                        }
+                    while !warmup_key.is_file() {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 })
                 .await
-                .expect("warmup catalog should persist under runtime.state");
+                .expect("warmup catalog should persist under runtime.state/results-cache");
 
                 rt.shutdown().await;
                 // Drop runtime before restarting.

@@ -45,15 +45,21 @@ use tracing_futures::Instrument;
 
 use crate::streaming_utils::generate_stream_id;
 
+pub mod model_info;
 pub mod streaming_utils;
+pub mod wire;
 
 #[derive(Debug, Snafu)]
 // Selectors are `pub`: provider crates construct e.g. `FailedToRunModelSnafu` across the
 // crate boundary, which the in-crate definition never had to allow.
 #[snafu(visibility(pub))]
 pub enum Error {
+    /// The provider's error can quote the request URL, built from the model's `endpoint`,
+    /// so URL credentials are removed from it: the message is logged and reported by
+    /// `/v1/models`.
     #[snafu(display(
-        "Failed to check the status of the model. An error occurred: {source} Verify the model configuration."
+        "Failed to check the status of the model. An error occurred: {} Verify the model configuration.",
+        redact::redact_message_credentials(&source.to_string())
     ))]
     HealthCheckError {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -88,12 +94,34 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// The model's provider refused, or could not be reached for, the exchange that gives the
+    /// model its access token. The source names the provider, its reason and where to look, so it
+    /// is the whole message.
+    #[snafu(display("{source}"))]
+    FailedToAuthenticate {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// Downloading the model's files failed. The source names the file, the repository, the
+    /// cause and the fix, so it is the whole message.
+    #[snafu(display("{source}"))]
+    FailedToDownloadModel {
+        source: Box<dyn std::error::Error + Send + Sync>,
+        /// Whether only a Spicepod change clears it (see [`Error::is_configuration_error`]).
+        configuration: bool,
+    },
+
     #[snafu(display(
         "Unsupported value for `model_type` parameter. {source}  Verify the `model_type` parameter, and try again"
     ))]
     UnsupportedModelType {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    #[snafu(display(
+        "Architecture '{architecture}' in {file} is not supported by this Spice release. Upgrade Spice, or use a GGUF of a supported architecture: https://spiceai.org/docs/components/models#gguf-architectures"
+    ))]
+    UnsupportedArchitecture { architecture: String, file: String },
 
     #[snafu(display(
         "The specified model identifier '{model}' is not valid for the source '{model_source}'. Verify the model exists, and try again."
@@ -112,8 +140,12 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// `from` is shown without the credentials a URL in it can carry: the message is logged
+    /// and reported by `/v1/models`. It is redacted as a whole source, so a secret with a
+    /// space in it goes too.
     #[snafu(display(
-        "An unsupported model source was specified in the 'from' parameter: '{from}'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/models"
+        "An unsupported model source was specified in the 'from' parameter: '{}'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/models",
+        redact::redact_source_credentials(from)
     ))]
     UnknownModelSource { from: String },
 
@@ -123,7 +155,7 @@ pub enum Error {
     UnsupportedTaskForModel { from: String, task: String },
 
     #[snafu(display(
-        "Model '{model}' is an evaluation model and does not support chat completions. Use POST /v1/evaluate with `state` and typed `questions` instead. See: https://spiceai.org/docs/components/models"
+        "Model '{model}' is a decision model and does not support chat completions. Use POST /v1/decisions, or the SQL decision functions such as ai_if, instead. See: https://spiceai.org/docs/components/models"
     ))]
     EvaluateOnlyModel { model: String },
 
@@ -168,9 +200,129 @@ pub enum Error {
         "The tool '{tool}' was not found. Verify the Spicepod configuration, and view the tools documentation at https://spiceai.org/docs/components/tools"
     ))]
     ToolNotFound { tool: String },
+
+    #[snafu(display(
+        "Model '{model}' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node's GPU server can use that GPU."
+    ))]
+    InsecureConnectionsNotAllowed { model: String },
+
+    /// A model split across nodes that each load its weights named no quantization in `files`,
+    /// and the Hub's listing was not read, so this node chose among what its own cache holds.
+    /// `reason` says why only the cache was read, as a clause, and `pinned` is the `files`
+    /// entries that load `quantization`.
+    #[snafu(display(
+        "Model '{model}' is split across nodes by mistral.rs, which has each node load the weights itself, and {reason}, so this node chose quantization {quantization} among what its Hugging Face cache holds, and another node's cache need not hold the same. Name the quantization in the model's `files`, so that every node loads the same quantization: `files: [{pinned}]`. See: https://spiceai.org/docs/components/models/huggingface"
+    ))]
+    SplitModelChoseFromCache {
+        model: String,
+        quantization: String,
+        pinned: String,
+        reason: String,
+        /// Whether a retry cannot clear it: `HF_HUB_OFFLINE` or `TRANSFORMERS_OFFLINE` is set,
+        /// so only the `files` it names or a restart without them can. With the Hub out of reach
+        /// instead, a later load can read its listing.
+        configuration: bool,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// Whether the error is a mistake in the model's Spicepod configuration, or in how spiced
+    /// was started, which only a change to either can clear. A refusal from the provider is not
+    /// one: a missing model, a bad key or an exhausted quota can be fixed on the provider's side.
+    #[must_use]
+    pub fn is_configuration_error(&self) -> bool {
+        match self {
+            Self::LocalModelNotFound { .. }
+            | Self::LocalModelConfigNotFound { .. }
+            | Self::LocalTokenizerNotFound { .. }
+            | Self::UnsupportedModelType { .. }
+            | Self::UnsupportedArchitecture { .. }
+            | Self::ModelNotProvided { .. }
+            | Self::UnknownModelSource { .. }
+            | Self::UnsupportedTaskForModel { .. }
+            | Self::EvaluateOnlyModel { .. }
+            | Self::InvalidParamValueError { .. }
+            | Self::MissingParamError { .. }
+            | Self::ModelMissingWeights { .. }
+            | Self::UnsafePickleWeight { .. }
+            | Self::ModelParameterFailed { .. }
+            | Self::ResponsesNotSupported { .. }
+            // Only restarting spiced with `--allow-insecure-connections` clears it.
+            | Self::InsecureConnectionsNotAllowed { .. } => true,
+            Self::FailedToDownloadModel { configuration, .. }
+            | Self::SplitModelChoseFromCache { configuration, .. } => *configuration,
+            // A loader can wrap a configuration error, such as rejected pickle weights.
+            Self::FailedToLoadModel { source } => source
+                .downcast_ref::<Self>()
+                .is_some_and(Self::is_configuration_error),
+            Self::HealthCheckError { .. }
+            | Self::FailedToRunModel { .. }
+            | Self::ModelNotFound { .. }
+            | Self::FailedToLoadTokenizer { .. }
+            | Self::ModelFileMissing { .. }
+            | Self::FailedToAuthenticate { .. }
+            | Self::ToolNotFound { .. } => false,
+        }
+    }
+}
+
+/// The kind of failure a provider's [`ApiError`] reports.
+///
+/// Providers put the kind in either field: `OpenAI` sends `type: invalid_request_error`
+/// with a more specific `code` such as `missing_required_parameter` or `invalid_api_key`,
+/// and Anthropic sends a `type` alone. `code` is the more specific of the two, so it is
+/// read first, and `type` only when `code` names no kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiErrorKind {
+    /// The request was refused as invalid.
+    InvalidRequest,
+    /// The provider did not accept the model's credentials.
+    Authentication,
+    /// The credentials were accepted but may not do what was asked.
+    PermissionDenied,
+    /// The requested resource, for example a model or a stored response, does not exist.
+    NotFound,
+    /// The provider is throttling requests.
+    RateLimited,
+    /// The account has no quota left.
+    InsufficientQuota,
+}
+
+impl ApiErrorKind {
+    /// The kind `error` reports, or `None` when neither its `code` nor its `type` names one.
+    #[must_use]
+    pub fn of(error: &ApiError) -> Option<Self> {
+        Self::named(error.code.as_deref()).or_else(|| Self::named(error.r#type.as_deref()))
+    }
+
+    /// The error `type` that [`Self::of`] reads back as `self`, for a provider whose own
+    /// errors do not have the `OpenAI` shape.
+    #[must_use]
+    pub fn error_type(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request_error",
+            Self::Authentication => "authentication_error",
+            Self::PermissionDenied => "permission_error",
+            Self::NotFound => "not_found_error",
+            Self::RateLimited => "rate_limit_error",
+            Self::InsufficientQuota => "insufficient_quota",
+        }
+    }
+
+    fn named(name: Option<&str>) -> Option<Self> {
+        match name? {
+            "invalid_request_error" => Some(Self::InvalidRequest),
+            "invalid_api_key" | "authentication_error" => Some(Self::Authentication),
+            "permission_error" => Some(Self::PermissionDenied),
+            "not_found_error" => Some(Self::NotFound),
+            "rate_limit_exceeded" | "rate_limit_error" => Some(Self::RateLimited),
+            "insufficient_quota" => Some(Self::InsufficientQuota),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct QueryGenerationContext {
@@ -489,6 +641,31 @@ pub trait Chat: Sync + Send {
             service_tier: None,
         })
     }
+
+    /// The model's token limits, as far as it reports them: a local model's context size,
+    /// or what a hosted model's provider reports in its model metadata. Each limit is `None`
+    /// when it is not known — never an estimate, since a client sizes its context management
+    /// and its answers by them.
+    ///
+    /// Asked when the model loads and each time `/v1/models` lists it. A hosted model reads
+    /// its provider's model metadata once per endpoint and keeps it, so only the first call
+    /// may wait on the provider.
+    ///
+    /// A type that wraps another `Chat` must forward this to the model it wraps: the default
+    /// answers no limits, which would hide the inner model's.
+    async fn token_limits(&self) -> TokenLimits {
+        TokenLimits::default()
+    }
+}
+
+/// A model's token limits. Each is `None` when the model or its provider does not report it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenLimits {
+    /// The most tokens one request can hold, prompt and answer together.
+    pub context_window: Option<u64>,
+    /// The most tokens one answer can hold, where the provider or engine enforces such a
+    /// cap. Never derived from the context window.
+    pub max_output_tokens: Option<u64>,
 }
 
 #[cfg(test)]
@@ -500,7 +677,94 @@ mod tests {
         ChatCompletionRequestUserMessageContent, CreateChatCompletionRequest, FunctionCall,
     };
 
-    use super::{Chat, Error, Result, SqlGeneration, message_to_content};
+    use super::{ApiErrorKind, Chat, Error, Result, SqlGeneration, message_to_content};
+    use async_openai::error::ApiError;
+
+    /// A provider error quoting the request URL keeps the URL, without its credentials, and
+    /// the `)` that closes it.
+    #[test]
+    fn health_check_message_leaves_out_url_credentials() {
+        let error = Error::HealthCheckError {
+            source: "http error: error sending request for url (http://127.0.0.1:1/v1?api_key=abc123/chat/completions)".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to check the status of the model. An error occurred: http error: error sending request for url (http://127.0.0.1:1/v1?api_key=***) Verify the model configuration."
+        );
+    }
+
+    /// The message is logged and reported by `/v1/models`, so a credential in the URL a
+    /// model's `from` names stays out of it, and the rest of the source stays in.
+    #[test]
+    fn unknown_model_source_message_leaves_out_url_credentials() {
+        let error = Error::UnknownModelSource {
+            from: "https://alice:hunter2@models.example.com/v1?api_key=abc123&region=us"
+                .to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "An unsupported model source was specified in the 'from' parameter: 'https://models.example.com/v1?api_key=***&region=us'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/models"
+        );
+    }
+
+    /// `from` is a whole source, so the URL in it runs to its end: a password, token or
+    /// query value with a space in it stays out of the message, after a connector prefix
+    /// too.
+    #[test]
+    fn unknown_model_source_message_leaves_out_credentials_with_spaces() {
+        let cases = [
+            (
+                "openai:https://alice:MY PASSWORD@models.example.invalid/v1",
+                "openai:https://models.example.invalid/v1",
+            ),
+            (
+                "custom:https://models.example.invalid/v1?api_key=MY KEY&region=us",
+                "custom:https://models.example.invalid/v1?api_key=***&region=us",
+            ),
+            (
+                "https://MY TOKEN@models.example.invalid/v1",
+                "https://models.example.invalid/v1",
+            ),
+        ];
+        let messages: Vec<String> = cases
+            .iter()
+            .map(|(from, _)| {
+                Error::UnknownModelSource {
+                    from: (*from).to_string(),
+                }
+                .to_string()
+            })
+            .collect();
+        let expected: Vec<String> = cases
+            .iter()
+            .map(|(_, shown)| {
+                format!(
+                    "An unsupported model source was specified in the 'from' parameter: '{shown}'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/models"
+                )
+            })
+            .collect();
+        assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn each_error_type_reads_back_as_its_kind() {
+        for kind in [
+            ApiErrorKind::InvalidRequest,
+            ApiErrorKind::Authentication,
+            ApiErrorKind::PermissionDenied,
+            ApiErrorKind::NotFound,
+            ApiErrorKind::RateLimited,
+            ApiErrorKind::InsufficientQuota,
+        ] {
+            let error = ApiError {
+                message: String::new(),
+                r#type: Some(kind.error_type().to_string()),
+                param: None,
+                code: None,
+            };
+            assert_eq!(ApiErrorKind::of(&error), Some(kind));
+        }
+    }
 
     /// A tool-call-only assistant turn, in the shape a client replays one.
     #[expect(deprecated)]
@@ -627,7 +891,7 @@ mod tests {
         }
         .to_string();
         assert!(message.contains("'jev'"), "{message}");
-        assert!(message.contains("POST /v1/evaluate"), "{message}");
+        assert!(message.contains("POST /v1/decisions"), "{message}");
         assert!(
             message.contains("does not support chat completions"),
             "{message}"

@@ -74,7 +74,9 @@ limitations under the License.
 pub(crate) mod append_commit;
 pub(crate) mod append_stage;
 pub(crate) mod clustering;
+mod cold_file_stats;
 pub(crate) mod cold_partition;
+pub(crate) mod cold_pk_prune;
 pub(crate) mod column_stats;
 pub(crate) mod compaction;
 pub(crate) mod compaction_writer;
@@ -83,10 +85,12 @@ pub(crate) mod context;
 pub(crate) mod delete;
 pub mod deletion_index;
 pub(crate) mod deletion_strategy;
-pub(crate) mod delta_encoding;
+pub(crate) mod deletion_yield;
+pub mod delta_encoding;
 pub(crate) mod fadvise_tier;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
+mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
@@ -100,9 +104,11 @@ pub(crate) mod mem_tier_index;
 pub(crate) mod memory_account;
 pub(crate) mod mutation_writer;
 pub(crate) mod on_conflict;
+pub mod orphan_sweep;
 pub(crate) mod overwrite;
 pub(crate) mod overwrite_postpass;
 pub mod partitioned_wal;
+pub(crate) mod pk_deletion_mode;
 pub(crate) mod pk_index;
 pub(crate) mod pk_keyset_budget;
 pub(crate) mod pk_validation;
@@ -112,6 +118,9 @@ pub(crate) mod query_admission;
 pub(crate) mod retention;
 pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
+pub(crate) mod scan_file_statistics;
+#[cfg(test)]
+mod seq_shift_bench;
 pub(crate) mod sink;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
@@ -122,11 +131,14 @@ pub(crate) mod transaction;
 pub(crate) mod tuning;
 #[cfg(test)]
 mod tuning_sim;
+pub(crate) mod uncommitted_files;
+pub(crate) mod update_exec;
 pub(crate) mod update_keys;
 pub(crate) mod utils;
 pub(crate) mod vortex_format;
 pub(crate) mod wal_checksum;
 pub(crate) mod write_budget;
+pub(crate) mod write_lock_held;
 pub(crate) mod write_recovery;
 
 pub use write_recovery::RebuildableWrite;
@@ -148,6 +160,10 @@ pub use mem_tier_budget::{
 pub use on_conflict::PreparedOnConflictDeletionPublish;
 pub use overwrite::PreparedOverwrite;
 pub use partitioned_wal::{PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry};
+pub use pk_deletion_mode::{
+    AutoKeyDeletesReason, AutoKeyTableKind, DeletionModeChoice, TableStorage,
+    auto_keeps_small_tables_compacted, auto_key_deletes_reason,
+};
 pub use pk_keyset_budget::{
     force_reserve_keyset_bytes, global_pk_keyset_total, global_pk_keyset_used,
     release_keyset_bytes, set_global_pk_keyset_bytes, try_reserve_keyset_bytes,
@@ -155,11 +171,13 @@ pub use pk_keyset_budget::{
 pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
+pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, LastSmallFileCompactPath, PreparedAppendSnapshotPublish, ScanViewReuse,
+    IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
+    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -187,6 +205,13 @@ pub enum Error {
     /// Catalog operation failed (DB commit, sequence increment, partition ops).
     #[snafu(display("{source}"))]
     Catalog { source: CatalogError },
+
+    /// A query of a dataset in the object-native location could not read its
+    /// state or files (see [`crate::dataset_storage::QueryReadError`]).
+    #[snafu(display("{source}"))]
+    QueryRead {
+        source: crate::dataset_storage::QueryReadError,
+    },
 
     /// `DataFusion` plan/execution error (scan, sort, insert, listing table ops).
     #[snafu(transparent)]
@@ -267,16 +292,30 @@ pub enum Error {
     #[snafu(display("Internal error in table '{table}': {message}"))]
     Internal { table: String, message: String },
 
+    /// The process reached its open file limit. Client connections and every other
+    /// open file count against the same limit, so the message names it and keeps
+    /// the operating system's error rather than blaming acceleration files alone.
     #[snafu(display(
-        "Unable to open Cayenne acceleration file ({file_path}). Too many Cayenne acceleration files are open. Try increasing your system's maximum open file count, or increase the size of generated Cayenne files with the parameter \"cayenne_target_file_size_mb\". For more details, visit: https://spiceai.org/docs/components/data-accelerators/cayenne#params"
+        "Failed to open Cayenne acceleration file '{file_path}' because the process reached its open file limit{}, which client connections and all other open files also count against. Raise the limit where spiced is started (`ulimit -n`, or the container's `nofile` limit), or write fewer, larger acceleration files with `cayenne_target_file_size_mb`. See: https://spiceai.org/docs/components/data-accelerators/cayenne#params. Cause: {message}",
+        open_file_limit.map_or_else(String::new, |limit| format!(" of {limit}"))
     ))]
-    TooManyOpenFiles { file_path: String },
+    TooManyOpenFiles {
+        file_path: String,
+        open_file_limit: Option<u64>,
+        message: String,
+    },
 
     /// A previous write was interrupted, leaving the table in a potentially
     /// inconsistent state. The staging WAL file must be resolved before the
     /// table can be used.
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
+
+    /// A transaction across datasets whose outcome Spice could not learn: it
+    /// committed on all of them or on none. The message names the datasets,
+    /// what each refuses until Spice learns the outcome, and the cause.
+    #[snafu(display("{message}"))]
+    TransactionOutcomeUnknown { message: String },
 
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]
@@ -458,16 +497,6 @@ mod tests {
         test_concurrent_reads_impl(&connection_string).await;
     }
 
-    #[cfg(feature = "turso")]
-    #[tokio::test]
-    async fn test_concurrent_reads_turso() {
-        let temp_dir = TempDir::new()
-            .expect("Failed to create temporary directory for concurrent reads test (Turso)");
-        let db_path = temp_dir.path().join("cayenne_concurrent_test.db");
-        let connection_string = format!("libsql://{}", db_path.to_string_lossy());
-        test_concurrent_reads_impl(&connection_string).await;
-    }
-
     /// Core concurrent read test implementation
     async fn test_concurrent_reads_impl(connection_string: &str) {
         let ctx = SessionContext::new();
@@ -554,16 +583,6 @@ mod tests {
         test_concurrent_reads_with_filters_impl(&connection_string).await;
     }
 
-    #[cfg(feature = "turso")]
-    #[tokio::test]
-    async fn test_concurrent_reads_with_filters_turso() {
-        let temp_dir =
-            TempDir::new().expect("Failed to create temporary directory for filter test (Turso)");
-        let db_path = temp_dir.path().join("cayenne_filter_test.db");
-        let connection_string = format!("libsql://{}", db_path.to_string_lossy());
-        test_concurrent_reads_with_filters_impl(&connection_string).await;
-    }
-
     /// Test concurrent reads with various filter conditions
     async fn test_concurrent_reads_with_filters_impl(connection_string: &str) {
         let ctx = SessionContext::new();
@@ -646,16 +665,6 @@ mod tests {
         test_concurrent_reads_with_projections_impl(&connection_string).await;
     }
 
-    #[cfg(feature = "turso")]
-    #[tokio::test]
-    async fn test_concurrent_reads_with_projections_turso() {
-        let temp_dir = TempDir::new()
-            .expect("Failed to create temporary directory for projection test (Turso)");
-        let db_path = temp_dir.path().join("cayenne_projection_test.db");
-        let connection_string = format!("libsql://{}", db_path.to_string_lossy());
-        test_concurrent_reads_with_projections_impl(&connection_string).await;
-    }
-
     /// Test concurrent reads with different column projections
     async fn test_concurrent_reads_with_projections_impl(connection_string: &str) {
         let ctx = SessionContext::new();
@@ -729,17 +738,6 @@ mod tests {
             .expect("Failed to create temporary directory for high concurrency stress test");
         let db_path = temp_dir.path().join("cayenne_stress_test.db");
         let connection_string = format!("sqlite://{}", db_path.to_string_lossy());
-        test_high_concurrency_stress_impl(&connection_string).await;
-    }
-
-    #[cfg(feature = "turso")]
-    #[tokio::test]
-    async fn test_high_concurrency_stress_turso() {
-        let temp_dir = TempDir::new().expect(
-            "Failed to create temporary directory for high concurrency stress test (Turso)",
-        );
-        let db_path = temp_dir.path().join("cayenne_stress_test.db");
-        let connection_string = format!("libsql://{}", db_path.to_string_lossy());
         test_high_concurrency_stress_impl(&connection_string).await;
     }
 
@@ -877,13 +875,16 @@ mod tests {
             .await
             .expect("Failed to insert data");
 
-        // Ordinary writes are intentionally unsorted for throughput.
-        // Compaction (sort_and_rewrite_data) sorts the data and flushes inline
-        // rows to Vortex files with tight zone-map bounds.
-        table
-            .sort_and_rewrite_data(128 * 1024 * 1024)
-            .await
-            .expect("Failed to sort and rewrite data");
+        // Ordinary writes are intentionally unsorted for throughput. The full
+        // compaction sorts the data and flushes inline rows to Vortex files with
+        // tight zone-map bounds.
+        assert!(
+            table
+                .force_full_compaction()
+                .await
+                .expect("Failed to run the full compaction"),
+            "the full compaction must commit"
+        );
 
         // Verify data is sorted by timestamp, then by id
         let ctx = SessionContext::new();
@@ -1823,8 +1824,8 @@ mod tests {
             "PK type widening must classify Incompatible and pin the stored schema"
         );
 
-        // Non-schema config differences must keep today's behavior even when
-        // the schema also widened (schema must be the ONLY difference).
+        // A difference in a setting that defines the stored rows keeps the stored
+        // settings wholesale, schema included, even when the schema also widened.
         let table = "t_mixed_diff";
         catalog
             .create_table(options_for(
@@ -1835,7 +1836,7 @@ mod tests {
             .await
             .expect("create");
         let mut mixed = options_for(table, &widened_schema, SchemaEvolutionMode::Widen);
-        mixed.vortex_config.sort_columns = vec!["id".to_string()];
+        mixed.primary_key = vec!["id".to_string(), "v".to_string()];
         catalog
             .create_table(mixed)
             .await
@@ -1843,8 +1844,32 @@ mod tests {
         assert_eq!(
             catalog.get_table(table).await.expect("get").schema.as_ref(),
             stored_schema.as_ref(),
-            "a non-schema config difference must keep the legacy pin path"
+            "a primary key difference must keep the stored schema pinned"
         );
+
+        // A layout difference is applied in place and does not stop the widening.
+        let table = "t_layout_diff";
+        catalog
+            .create_table(options_for(
+                table,
+                &stored_schema,
+                SchemaEvolutionMode::Widen,
+            ))
+            .await
+            .expect("create");
+        let mut sorted = options_for(table, &widened_schema, SchemaEvolutionMode::Widen);
+        sorted.vortex_config.sort_columns = vec!["id".to_string()];
+        catalog
+            .create_table(sorted)
+            .await
+            .expect("re-create with a layout change + schema widening");
+        let evolved = catalog.get_table(table).await.expect("get");
+        assert_eq!(
+            evolved.schema.as_ref(),
+            widened_schema.as_ref(),
+            "a layout difference must not stop the widening"
+        );
+        assert_eq!(evolved.vortex_config.sort_columns, vec!["id".to_string()]);
     }
 
     /// Repairing the stored declaration rewrites no file, so a table that already holds rows
@@ -2445,6 +2470,7 @@ mod tests {
                 .expect("warm new-schema statistics");
             assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
         }
+        provider.wait_for_scan_file_statistics_persistence().await;
         let before_release = catalog
             .get_snapshot_file_statistics(&metadata.table_id, &metadata.current_snapshot_id, &path)
             .await
@@ -2488,6 +2514,7 @@ mod tests {
             assert_eq!(old_values, vec![(1, 12_345_i128), (2, 67_890_i128)]);
         }
         eprintln!("DECIMAL_FILE_OLD_SCAN {old_values:?}");
+        provider.wait_for_scan_file_statistics_persistence().await;
         let persisted = catalog
             .get_snapshot_file_statistics(&metadata.table_id, &metadata.current_snapshot_id, &path)
             .await
@@ -2727,11 +2754,11 @@ mod tests {
         if let Some((release, scan)) = parked {
             release.send(()).expect("release captured cold scan");
             let batches = scan.await.expect("old cold task");
-            let (precision, scale, first, second) = if park_refill {
-                (14, 4, 1_234_500_i128, 6_789_000_i128)
-            } else {
-                (10, 2, 12_345_i128, 67_890_i128)
-            };
+            // Both scans entered `scan` at the old schema. One parked on the
+            // manifest refill captures its view after the evolution, at the
+            // evolved schema, and is conformed back to the schema it was
+            // planned against; one parked after capturing reads the old one.
+            let (precision, scale, first, second) = (10, 2, 12_345_i128, 67_890_i128);
             let mut values = Vec::new();
             for batch in batches {
                 assert_eq!(batch.column(0).null_count(), 0);

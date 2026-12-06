@@ -16,33 +16,111 @@ limitations under the License.
 
 //! Compatible CDC burst preparation for the table owner. Source acknowledgement
 //! and source control remain outside this module.
+//!
+//! The owner task drains queued inputs into a burst (`CdcBurst` or
+//! `AppendBurst`) until a limit or a compatibility boundary ends it. For CDC,
+//! `CdcBurst::prepare` then decodes and checks every input, and splits the
+//! burst into `PreparedCdc` groups, before any input mutates storage. Producers
+//! opt in with a `CdcIngress` or `AppendIngress` lane handle.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow::datatypes::SchemaRef;
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch};
+use arrow::compute::kernels::cmp::not_distinct;
+use arrow::compute::{cast, filter_record_batch};
+use arrow::datatypes::{DataType, Float64Type, SchemaRef};
+use arrow::util::display::array_value_to_string;
 use data_components::cdc::{self, ChangeOperation};
-use datafusion::common::TableReference;
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
 use opentelemetry::KeyValue;
 use runtime_metrics::acceleration as metrics;
 
 use super::source_policy::{CdcPolicy, SchemaDecision};
 use super::{
-    ChangeBatch, ChangeCapabilities, ChangePayload, Recovery, SchemaEvolutionSupport, WriteOptions,
+    CdcRows, ChangeBatch, ChangeCapabilities, Recovery, RowsWrite, SchemaEvolutionSupport,
+    ScopeKind, SetKey, WriteOptions,
 };
 
+/// Refuse a change whose numeric values the accelerated table's column types
+/// cannot hold exactly.
+///
+/// A change proceeds without evolving the table when the source schema widened
+/// but the policy or the engine does not evolve it mid-stream, and it is then
+/// cast to the table's current types. A cast that rounds or overflows (`1.5` into
+/// an `Int32` column) would store a value the source does not hold and
+/// acknowledge the change. Refusing keeps the source position instead, so the
+/// change is applied once the table is evolved, at the next restart.
+///
+/// Each numeric column whose type differs from the target's is cast to the
+/// target type and back; every value must come back unchanged. `-0.0` stored as
+/// `0` counts as unchanged, as in every SQL cast to an integer.
+fn ensure_numbers_cast_exactly(data: &RecordBatch, target: &SchemaRef) -> Result<()> {
+    for (index, field) in data.schema().fields().iter().enumerate() {
+        let Ok(target_field) = target.field_with_name(field.name()) else {
+            continue;
+        };
+        let (from, to) = (field.data_type(), target_field.data_type());
+        if from == to || !from.is_numeric() || !to.is_numeric() {
+            continue;
+        }
+        let column = data.column(index);
+        let restored = cast(&cast(column, to)?, from)?;
+        let unchanged = not_distinct(column, &restored)?;
+        if unchanged.true_count() == unchanged.len() {
+            continue;
+        }
+        // `not_distinct` orders floats totally, so `-0.0` restored as `0.0`
+        // reads as changed; it is the one difference an integer cast may make.
+        let is_zero = |array: &ArrayRef, row: usize| -> Result<bool> {
+            let value = cast(&array.slice(row, 1), &DataType::Float64)?;
+            let value = value.as_primitive::<Float64Type>();
+            Ok(value.is_valid(0) && value.value(0) == 0.0)
+        };
+        let zero_kept = |row: usize| -> Result<bool> {
+            Ok(from.is_floating() && is_zero(column, row)? && is_zero(&restored, row)?)
+        };
+        for row in (0..unchanged.len()).filter(|&row| !unchanged.value(row)) {
+            if zero_kept(row)? {
+                continue;
+            }
+            let value = array_value_to_string(column, row)?;
+            return Err(DataFusionError::Execution(format!(
+                "Failed to apply a change to column '{}': its value {value} ({from}) cannot be stored in the accelerated column's type {to} without loss, so the change is refused rather than stored rounded. The source column's type changed and the acceleration has not adopted it: with `on_schema_change: sync_all_columns`, restart Spice to apply the schema change. See: https://spiceai.org/docs/features/data-acceleration",
+                field.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Bounds for one coalesced burst, set by the producer on its lane. A burst
+/// ends when any bound is reached, or when the queue is empty and `max_age`
+/// is zero. It also ends at an input that cannot join, at a flush, evolve or
+/// close command, and when the sink starts to close.
 #[derive(Clone, Copy, Debug)]
 pub struct CoalescingLimits {
+    /// Maximum number of submitted inputs in one burst.
     pub max_inputs: usize,
+    /// Maximum estimated bytes in one burst. A single input can exceed it.
     pub max_bytes: usize,
+    /// How long the owner waits on an empty queue for more input. The deadline
+    /// is `max_age` after the earlier of the first input's admission and the
+    /// start of the previous apply of the same kind (CDC or rows), or the
+    /// sink's start if there is none.
     pub max_age: Duration,
 }
 
 /// Opt-in append batching for one producer lane. It contains no row queue,
 /// source acknowledgement, or replacement policy.
+///
+/// The caching-mode writer sets one as the `lane` of each `ChangeBatch` it
+/// submits, so that many small cache fills, appends and replacements, become
+/// one write.
 #[derive(Debug)]
 pub struct AppendIngress {
     pub limits: CoalescingLimits,
@@ -61,41 +139,122 @@ impl AppendIngress {
 
 /// The owner's single admission drain uses the same limits and boundary rules
 /// for CDC and opted-in appends. An active burst is not another data queue.
+///
+/// Implemented by `CdcBurst` and `AppendBurst`; used by the owner's drain loop.
 pub(crate) trait CoalescingBurst: Send {
+    /// The lane's limits. `None` means the burst does not wait for more input.
     fn limits(&self) -> Option<CoalescingLimits>;
+    /// Number of inputs in the burst.
     fn len(&self) -> usize;
+    /// Estimated bytes in the burst.
     fn bytes(&self) -> usize;
+    /// The burst accepts no more input.
     fn is_full(&self) -> bool;
     /// Returns `Break` with the unconsumed input when this burst must end.
     fn push(&mut self, next: ChangeBatch, options: WriteOptions) -> ControlFlow<ChangeBatch>;
+    /// The CDC lane that receives drain metrics. `None` for appends.
     fn cdc_metrics(&self) -> Option<&Arc<CdcIngress>>;
 }
 
 pub(crate) struct AppendBurst {
-    batch: ChangeBatch,
+    write: RowsWrite,
     options: WriteOptions,
     ingress: Arc<AppendIngress>,
     count: usize,
     bytes: usize,
+    scopes: BurstScopes,
+}
+
+/// The scopes of one coalesced Rows burst. The backend deletes every replaced
+/// scope before it appends any row, which equals applying the members in
+/// arrival order only while no replaced scope can hold another member's rows.
+/// A member that could overlap a replaced scope starts the next burst instead.
+#[derive(Default)]
+struct BurstScopes {
+    /// The column set shared by every indexed scope.
+    columns: Option<Vec<usize>>,
+    appended: HashSet<Vec<ScalarValue>>,
+    replaced: HashSet<Vec<ScalarValue>>,
+    /// An append scope that cannot be indexed may overlap a later replacement.
+    unindexed_append: bool,
+    /// A replacement that cannot be indexed admits no later member.
+    closed: bool,
+}
+
+impl BurstScopes {
+    /// Admit the scope of `batch`, if it has one, and record it.
+    fn admit(&mut self, batch: &ChangeBatch) -> bool {
+        let Some((scope, kind)) = batch.scoped_input() else {
+            return !self.closed;
+        };
+        if self.closed || !self.permits(scope, kind) {
+            return false;
+        }
+        self.record(scope, kind);
+        true
+    }
+
+    fn permits(&self, scope: &SetKey, kind: ScopeKind) -> bool {
+        let values = self.indexed_values(scope);
+        if kind == ScopeKind::Replace {
+            values.is_some_and(|values| {
+                !self.unindexed_append
+                    && !self.appended.contains(&values)
+                    && !self.replaced.contains(&values)
+            })
+        } else {
+            self.replaced.is_empty()
+                || values.is_some_and(|values| !self.replaced.contains(&values))
+        }
+    }
+
+    /// The scope's values when it hashes exactly and shares the burst's columns.
+    fn indexed_values(&self, scope: &SetKey) -> Option<Vec<ScalarValue>> {
+        let (columns, values) = scope.hash_identity()?;
+        self.columns
+            .as_ref()
+            .is_none_or(|shared| *shared == columns)
+            .then_some(values)
+    }
+
+    fn record(&mut self, scope: &SetKey, kind: ScopeKind) {
+        match scope.hash_identity() {
+            Some((columns, values))
+                if self
+                    .columns
+                    .as_ref()
+                    .is_none_or(|shared| *shared == columns) =>
+            {
+                self.columns.get_or_insert(columns);
+                if kind == ScopeKind::Replace {
+                    self.replaced.insert(values);
+                } else {
+                    self.appended.insert(values);
+                }
+            }
+            _ if kind == ScopeKind::Replace => self.closed = true,
+            _ => self.unindexed_append = true,
+        }
+    }
 }
 
 impl AppendBurst {
-    pub(crate) fn new(batch: ChangeBatch, options: WriteOptions) -> Result<Self> {
-        let ingress = batch.append_ingress().cloned().ok_or_else(|| {
-            DataFusionError::Internal("Append batching requires a producer lane".into())
-        })?;
-        if !batch.can_merge_append(&batch) {
-            return Err(DataFusionError::Internal(
-                "Only Rows appends can enter an append burst".into(),
-            ));
-        }
+    /// Start a burst with a row write on a lane. As `push` does, returns
+    /// `Break` with the unchanged input when it is CDC or has no lane.
+    pub(crate) fn new(batch: ChangeBatch, options: WriteOptions) -> ControlFlow<ChangeBatch, Self> {
         let bytes = batch.estimated_bytes();
-        Ok(Self {
-            batch,
+        let (write, ingress) = batch.into_laned_rows()?;
+        let mut scopes = BurstScopes::default();
+        for input in write.scoped_inputs() {
+            scopes.record(input.scope(), input.kind());
+        }
+        ControlFlow::Continue(Self {
+            write,
             options,
             ingress,
             count: 1,
             bytes,
+            scopes,
         })
     }
 
@@ -103,8 +262,8 @@ impl AppendBurst {
         &self.ingress.dataset
     }
 
-    pub(crate) fn finish(self) -> (ChangeBatch, WriteOptions) {
-        (self.batch, self.options)
+    pub(crate) fn finish(self) -> (RowsWrite, WriteOptions) {
+        (self.write, self.options)
     }
 }
 
@@ -135,10 +294,12 @@ impl CoalescingBurst for AppendBurst {
                 .append_ingress()
                 .is_some_and(|ingress| Arc::ptr_eq(&self.ingress, ingress))
             || self.bytes.saturating_add(bytes) > self.ingress.limits.max_bytes.max(1)
+            || !self.write.accepts(&next)
+            || !self.scopes.admit(&next)
         {
             return ControlFlow::Break(next);
         }
-        self.batch.merge_append(next)?;
+        self.write.merge(next)?;
         self.count += 1;
         self.bytes = self.bytes.saturating_add(bytes);
         ControlFlow::Continue(())
@@ -151,8 +312,14 @@ impl CoalescingBurst for AppendBurst {
 
 /// One source lane's policy, limits, and owner-maintained queue accounting.
 /// Identity is a coalescing boundary; independent sources need distinct handles.
+///
+/// The CDC refresh task creates one for each stream and attaches it to every
+/// input with `ChangeBatch::cdc_rows`. Only inputs that share this handle
+/// coalesce. It also records the CDC queue and apply metrics.
 pub struct CdcIngress {
+    /// Schema policy the owner uses when it prepares a burst.
     pub policy: Arc<dyn CdcPolicy>,
+    /// Burst limits for this lane.
     pub limits: CoalescingLimits,
     labels: [KeyValue; 1],
     queued: parking_lot::Mutex<(usize, usize)>,
@@ -281,19 +448,35 @@ impl Drop for ApplyingGuard {
 
 /// A group applied once and fanned out to `input_count` result observers. Each
 /// observer must receive the same publication and durability milestones.
+///
+/// Produced by `CdcBurst::prepare`. A burst splits into groups at barriers
+/// (truncate, empty input) and, when the policy asks, at schema changes.
 pub struct PreparedCdc {
+    /// The concatenated, decoded CDC rows of the group.
     pub batch: ChangeBatch,
+    /// Options for the group. Set to `Recovery::Durable` when the group has
+    /// an operation that the backend cannot defer.
     pub options: WriteOptions,
+    /// Number of submitted inputs in the group.
     pub input_count: usize,
+    /// Number of CDC rows in the group, for metrics.
     pub rows: usize,
+    /// The lane of the inputs, if any.
     pub ingress: Option<Arc<CdcIngress>>,
+    /// Apply the group as is, or evolve the table schema first.
     pub schema: SchemaDecision,
 }
 
 /// Row data drained out of the owner's admission queue. This is an active
 /// execution batch, not another producer queue.
+///
+/// Inputs join only if they share the first input's `CdcIngress`, its
+/// `delete_batch_size` and its `Rebuildable` status, and fit the limits. A
+/// decoded barrier never joins, and a burst that starts with one admits
+/// nothing. An input not yet decoded can be a barrier; `prepare` then splits
+/// the burst at it.
 pub struct CdcBurst {
-    inputs: Vec<ChangeBatch>,
+    inputs: Vec<CdcRows>,
     options: WriteOptions,
     ingress: Option<Arc<CdcIngress>>,
     bytes: usize,
@@ -302,25 +485,18 @@ pub struct CdcBurst {
 
 impl CdcBurst {
     /// Start a burst with one CDC input.
-    ///
-    /// # Errors
-    /// Returns an error if the first input is not CDC data.
-    pub fn new(first: ChangeBatch, options: WriteOptions) -> Result<Self> {
-        let ChangePayload::Cdc(rows) = first.payload() else {
-            return Err(DataFusionError::Internal(
-                "A CDC burst requires CDC input".into(),
-            ));
-        };
-        let ingress = rows.ingress().cloned();
-        let barrier = is_barrier(&first);
+    #[must_use]
+    pub fn new(first: CdcRows, options: WriteOptions) -> Self {
+        let ingress = first.ingress().cloned();
+        let barrier = first.as_built().is_some_and(cdc_barrier);
         let bytes = first.estimated_bytes();
-        Ok(Self {
+        Self {
             inputs: vec![first],
             options,
             ingress,
             bytes,
             barrier,
-        })
+        }
     }
 
     #[must_use]
@@ -363,7 +539,7 @@ impl CdcBurst {
         {
             return false;
         }
-        let (Some(ingress), ChangePayload::Cdc(rows)) = (&self.ingress, next.payload()) else {
+        let (Some(ingress), ChangeBatch::Cdc(rows)) = (&self.ingress, next) else {
             return false;
         };
         if !rows
@@ -386,11 +562,15 @@ impl CdcBurst {
         if !self.accepts(&next, options) {
             return ControlFlow::Break(next);
         }
-        self.bytes = self.bytes.saturating_add(next.estimated_bytes());
+        let rows = match next {
+            ChangeBatch::Cdc(rows) => rows,
+            other => return ControlFlow::Break(other),
+        };
+        self.bytes = self.bytes.saturating_add(rows.estimated_bytes());
         if options.recovery == Recovery::Durable {
             self.options.recovery = Recovery::Durable;
         }
-        self.inputs.push(next);
+        self.inputs.push(rows);
         ControlFlow::Continue(())
     }
 
@@ -407,19 +587,12 @@ impl CdcBurst {
         capabilities: ChangeCapabilities,
     ) -> Result<Vec<PreparedCdc>> {
         let decode_start = Instant::now();
-        let materialized = self.inputs.iter().all(
-            |batch| matches!(batch.payload(), ChangePayload::Cdc(rows) if rows.is_materialized()),
-        );
+        let materialized = self.inputs.iter().all(CdcRows::is_materialized);
         let inputs = self.inputs;
         let decode = move || -> Result<Vec<cdc::ChangeBatch>> {
             inputs
                 .into_iter()
-                .map(|batch| {
-                    let (ChangePayload::Cdc(rows), None) = batch.into_parts() else {
-                        return Err(DataFusionError::Internal(
-                            "Non-CDC input in a CDC burst".into(),
-                        ));
-                    };
+                .map(|rows| {
                     rows.into_lazy_parts()
                         .0
                         .into_built()
@@ -507,6 +680,35 @@ impl CdcBurst {
             {
                 target = Arc::clone(&plan.evolved_schema);
             }
+            if upserts
+                && matches!(schema, SchemaDecision::Proceed)
+                && !batch
+                    .data_schema()
+                    .fields()
+                    .iter()
+                    .zip(target.fields().iter())
+                    .all(|(incoming, current)| {
+                        incoming.name() == current.name()
+                            && incoming.data_type() == current.data_type()
+                    })
+            {
+                // A delete applies by primary key, which is never widened in
+                // place, so only the rows that write their values are checked.
+                let writes: BooleanArray = (0..batch.record.num_rows())
+                    .map(|row| {
+                        Some(matches!(
+                            batch.op(row),
+                            ChangeOperation::Create
+                                | ChangeOperation::Update
+                                | ChangeOperation::Read
+                        ))
+                    })
+                    .collect();
+                ensure_numbers_cast_exactly(
+                    &filter_record_batch(&batch.data_batch(), &writes)?,
+                    &target,
+                )?;
+            }
             let mut options = self.options;
             if requires_durable_path(&batch, capabilities.deferred_deletes) {
                 options.recovery = Recovery::Durable;
@@ -557,9 +759,11 @@ impl CoalescingBurst for CdcBurst {
 }
 
 fn is_barrier(batch: &ChangeBatch) -> bool {
-    match batch.payload() {
-        ChangePayload::Rows { .. } => true,
-        ChangePayload::Cdc(rows) => rows.as_built().is_some_and(cdc_barrier),
+    match batch {
+        ChangeBatch::Append { .. }
+        | ChangeBatch::AppendScoped { .. }
+        | ChangeBatch::Replace { .. } => true,
+        ChangeBatch::Cdc(rows) => rows.as_built().is_some_and(cdc_barrier),
     }
 }
 
@@ -605,4 +809,112 @@ fn concat(mut batches: Vec<cdc::ChangeBatch>) -> Result<cdc::ChangeBatch> {
 
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Decimal128Array, Float64Array, Int32Array, Int64Array};
+    use arrow::datatypes::{Field, Schema};
+
+    use super::*;
+
+    fn check(source: ArrayRef, target: DataType) -> Result<(), String> {
+        let data = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "k",
+                source.data_type().clone(),
+                true,
+            )])),
+            vec![source],
+        )
+        .expect("batch");
+        let target = Arc::new(Schema::new(vec![Field::new("k", target, true)]));
+        ensure_numbers_cast_exactly(&data, &target).map_err(|e| e.to_string())
+    }
+
+    /// Regression test for #14718: a change cast to a narrower accelerated
+    /// column type is refused when the cast would change a value.
+    #[test]
+    fn a_change_proceeds_only_when_every_value_casts_exactly() {
+        let f64s = |v: Vec<Option<f64>>| -> ArrayRef { Arc::new(Float64Array::from(v)) };
+        assert_eq!(
+            check(
+                f64s(vec![Some(2.0), None, Some(-0.0), Some(-7.0)]),
+                DataType::Int32
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                Arc::new(Int64Array::from(vec![i64::from(i32::MIN)])),
+                DataType::Int32
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(Arc::new(Int32Array::from(vec![1, -1])), DataType::Int64),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                Arc::new(Int64Array::from(vec![12_345])),
+                DataType::Decimal128(10, 2)
+            ),
+            Ok(())
+        );
+
+        for (source, target, value, from) in [
+            (
+                f64s(vec![Some(2.0), Some(1.5)]),
+                DataType::Int32,
+                "1.5",
+                "Float64",
+            ),
+            (
+                f64s(vec![Some(f64::NAN)]),
+                DataType::Int32,
+                "NaN",
+                "Float64",
+            ),
+            (
+                f64s(vec![Some(f64::INFINITY)]),
+                DataType::Int64,
+                "inf",
+                "Float64",
+            ),
+            (
+                Arc::new(Int64Array::from(vec![i64::from(i32::MAX) + 1])) as ArrayRef,
+                DataType::Int32,
+                "2147483648",
+                "Int64",
+            ),
+            (
+                Arc::new(Int64Array::from(vec![9_007_199_254_740_993])) as ArrayRef,
+                DataType::Float64,
+                "9007199254740993",
+                "Int64",
+            ),
+            (
+                Arc::new(
+                    Decimal128Array::from(vec![12_345])
+                        .with_precision_and_scale(10, 2)
+                        .expect("decimal"),
+                ) as ArrayRef,
+                DataType::Decimal128(10, 1),
+                "123.45",
+                "Decimal128(10, 2)",
+            ),
+        ] {
+            let to = target.to_string();
+            let message = check(source, target).expect_err("lossy cast is refused");
+            assert!(
+                message.contains(&format!(
+                    "Failed to apply a change to column 'k': its value {value} ({from}) cannot be stored in the accelerated column's type {to} without loss"
+                )),
+                "{message}"
+            );
+        }
+    }
 }

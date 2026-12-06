@@ -24,6 +24,46 @@ use tokio::sync::RwLock;
 pub type InitializedSourcesFuture<'a> =
     Pin<Box<dyn Future<Output = Vec<Arc<dyn AccelerationSource>>> + Send + 'a>>;
 
+/// Which source an acceleration's rows come from. An engine that keeps the
+/// acceleration as a copy in a shared state location records it with the copy,
+/// and never serves an instance a copy of another source.
+///
+/// Settings that shape the rows of one source (`refresh_sql`, refresh frequency,
+/// retention, credentials, tuning) are not part of it: they apply to the stored
+/// acceleration in place, as on a single instance.
+#[derive(Clone, Debug, Default)]
+pub struct SourceDefinition {
+    /// A dataset's `from`; empty for a view, whose source is what it reads.
+    pub from: String,
+    /// The connection settings that say which source the connector reads: those
+    /// its connector names (`DataConnectorFactory::source_identity`), or every
+    /// setting the Spicepod sets for a connector that names none.
+    pub connection: Vec<ConnectionSetting>,
+    /// For a view, the source of each dataset or view its SQL reads, by name.
+    pub reads: Vec<(String, SourceDefinition)>,
+}
+
+/// One connection setting of a source, as its connector reads it.
+#[derive(Clone, Debug)]
+pub struct ConnectionSetting {
+    /// The name the Spicepod gives the setting (`pg_host`).
+    pub name: String,
+    pub value: secrecy::SecretString,
+    /// Whether the connector declares the setting secret. A secret is recorded
+    /// only together with the other settings, never on its own.
+    pub secret: bool,
+}
+
+/// What [`AccelerationSource::definition`] returns.
+pub type DefinitionFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<Option<SourceDefinition>, Box<dyn std::error::Error + Send + Sync>>,
+            > + Send
+            + 'a,
+    >,
+>;
+
 /// Represents an acceleration source component, such as a dataset or a view.
 /// Provides additional information about the source, such as its name and associated metadata.
 pub trait AccelerationSource: Send + Sync {
@@ -79,6 +119,14 @@ pub trait AccelerationSource: Send + Sync {
     /// somebody else's schema-change policy.
     fn on_schema_change(&self) -> Option<OnSchemaChange>;
 
+    /// The settings in this source's Spicepod that define the rows its acceleration
+    /// stores, or `None` for a source no Spicepod defines (a table created by DDL, an
+    /// internal table).
+    ///
+    /// Deliberately has NO default implementation: a source that silently answered
+    /// `None` would let an engine serve it another definition's copy.
+    fn definition(&self) -> DefinitionFuture<'_>;
+
     /// Whether rows can reach this source through anything other than its refresh path
     /// — `access: read_write` on a dataset, or DML against a DDL-created table.
     ///
@@ -126,6 +174,28 @@ pub trait AccelerationSource: Send + Sync {
     ) -> crate::dataset_checkpoint::DatasetCheckpointerFactory;
 }
 
+/// Whether `source`'s existing acceleration is rebuilt from the source when its stored
+/// table was built with settings it cannot adopt in place, rather than kept with the
+/// settings it was built with.
+///
+/// [`Acceleration::rebuilds_on_settings_change`] for the mode `source` actually runs
+/// with, except for a `sink:` dataset: its rows arrive only by writes to the
+/// acceleration, so whatever its refresh mode, nothing reloads them.
+#[must_use]
+pub fn rebuilds_on_settings_change(source: &dyn AccelerationSource) -> bool {
+    source
+        .acceleration()
+        .is_some_and(|acceleration| rebuilds_for_connector(acceleration, source.connector_name()))
+}
+
+/// [`rebuilds_on_settings_change`] for `acceleration` read from the connector named
+/// `connector_name`.
+fn rebuilds_for_connector(acceleration: &Acceleration, connector_name: Option<&str>) -> bool {
+    connector_name != Some("sink")
+        && acceleration
+            .rebuilds_on_settings_change(refresh_mode_for_connector(acceleration, connector_name))
+}
+
 /// The refresh mode `source` actually runs with, applying the connector's fill-in for an
 /// unset `refresh_mode`.
 ///
@@ -142,10 +212,55 @@ pub fn resolved_refresh_mode(
     source: &dyn AccelerationSource,
     acceleration: &Acceleration,
 ) -> crate::acceleration::RefreshMode {
+    refresh_mode_for_connector(acceleration, source.connector_name())
+}
+
+/// [`resolved_refresh_mode`] for `acceleration` read from the connector named
+/// `connector_name`.
+fn refresh_mode_for_connector(
+    acceleration: &Acceleration,
+    connector_name: Option<&str>,
+) -> crate::acceleration::RefreshMode {
     acceleration.refresh_mode.unwrap_or_else(|| {
-        source.connector_name().map_or(
+        connector_name.map_or(
             crate::acceleration::RefreshMode::Full,
             crate::acceleration::unset_refresh_mode_for_connector,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Acceleration, rebuilds_for_connector};
+    use crate::acceleration::{Mode, RefreshMode};
+
+    fn file_acceleration(refresh_mode: Option<RefreshMode>) -> Acceleration {
+        Acceleration {
+            mode: Mode::File,
+            refresh_mode,
+            ..Acceleration::default()
+        }
+    }
+
+    /// A `sink:` dataset holds only rows written to its acceleration, so even an explicit
+    /// `refresh_mode: full` must never rebuild it; the same acceleration over a source is.
+    #[test]
+    fn a_sink_is_never_rebuilt_for_changed_settings() {
+        let full = file_acceleration(Some(RefreshMode::Full));
+        assert!(rebuilds_for_connector(&full, Some("postgres")));
+        assert!(rebuilds_for_connector(&full, None));
+        assert!(!rebuilds_for_connector(&full, Some("sink")));
+    }
+
+    /// An unset refresh mode is the connector's: `full` for most, `changes` for a CDC
+    /// stream, which resumes from a recorded position and so must not be rebuilt.
+    #[test]
+    fn an_unset_refresh_mode_is_judged_as_the_connector_resolves_it() {
+        let unset = file_acceleration(None);
+        assert!(rebuilds_for_connector(&unset, Some("postgres")));
+        assert!(rebuilds_for_connector(&unset, None));
+        assert!(!rebuilds_for_connector(&unset, Some("debezium")));
+        assert!(!rebuilds_for_connector(&unset, Some("cdc")));
+        assert!(!rebuilds_for_connector(&unset, Some("sink")));
+    }
 }

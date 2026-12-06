@@ -33,8 +33,8 @@ use super::{
     CompoundReadMode, CompoundVectorIndex, Error, compound_delete_by_keys,
     compound_delete_by_predicate, compound_delete_group_remainder, compound_group_pruning,
     compound_on_write_complete, compound_on_write_start, compound_required_columns,
-    compound_resolve_delete_keys, compound_write, fallback::fallback_on_empty_plan,
-    validate_compatibility,
+    compound_resolve_delete_keys, compound_truncate, compound_write,
+    fallback::fallback_on_empty_plan, validate_compatibility,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::prelude::Expr;
@@ -123,6 +123,10 @@ impl Index for CompoundSearchIndex {
         compound_on_write_complete(self.primary.as_ref(), self.secondary.as_ref()).await
     }
 
+    async fn truncate(&self) -> DataFusionResult<()> {
+        compound_truncate(self.primary.as_ref(), self.secondary.as_ref()).await
+    }
+
     async fn delete_by_keys(&self, keys: RecordBatch) -> DataFusionResult<()> {
         compound_delete_by_keys(self.primary.as_ref(), self.secondary.as_ref(), keys).await
     }
@@ -182,6 +186,12 @@ impl Index for CompoundSearchIndex {
 
     fn write_complete_failure_is_fatal(&self) -> bool {
         COMPOUND_WRITE_COMPLETE_FAILURE_IS_FATAL
+    }
+
+    fn requires_rebuild(&self) -> bool {
+        // A rebuild replays rows through `compute_index`, which writes both halves, so the
+        // compound needs one whenever either half does.
+        self.primary.requires_rebuild() || self.secondary.requires_rebuild()
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -29,27 +29,35 @@ use datafusion_table_providers::{
 use crate::{init_tracing, utils::test_request_context};
 
 #[cfg(feature = "postgres")]
+pub mod aggregate_clause_pushdown;
+#[cfg(feature = "postgres")]
 pub mod catalog;
 #[cfg(feature = "postgres")]
 pub mod catalog_changes;
-#[cfg(all(feature = "postgres", feature = "duckdb"))]
+#[cfg(feature = "postgres")]
 pub mod comments;
 pub mod common;
 #[cfg(feature = "postgres")]
 pub mod dml;
 #[cfg(feature = "postgres")]
+pub mod federation_differential;
+#[cfg(feature = "postgres")]
 pub mod numeric_scale;
+#[cfg(feature = "postgres")]
+pub mod previous_slot;
 #[cfg(feature = "postgres")]
 pub mod replication;
 #[cfg(feature = "postgres")]
 pub mod replication_shared;
-#[cfg(all(feature = "postgres", feature = "duckdb"))]
+#[cfg(feature = "postgres")]
 pub mod replication_tpch;
-#[cfg(all(feature = "postgres", feature = "duckdb"))]
+#[cfg(feature = "postgres")]
+pub mod replication_type_change;
+#[cfg(feature = "postgres")]
 pub mod schema_inference;
-#[cfg(all(feature = "postgres", feature = "sqlite", not(windows)))]
+#[cfg(feature = "postgres")]
 pub mod write_back;
-#[cfg(all(feature = "postgres", not(target_os = "windows")))]
+#[cfg(feature = "postgres")]
 pub mod write_back_delivery;
 
 #[tokio::test]
@@ -86,6 +94,10 @@ async fn test_postgres_types() -> Result<(), anyhow::Error> {
             )
             .await.expect("inserted data");
         let sqltable_pool: Arc<DynPostgresConnectionPool> = Arc::new(pool);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the type round trip is what this test exercises, and its query names no function"
+        )]
         let table = SqlTable::new("postgres", &sqltable_pool, "test", None)
             .await
             .expect("table can be created");
@@ -129,7 +141,7 @@ async fn test_postgres_types() -> Result<(), anyhow::Error> {
                 .value(0)
         );
 
-        running_container.remove().await?;
+        running_container.cleanup().await;
 
         Ok(())
     }).await
@@ -167,6 +179,10 @@ CREATE TABLE test_jsonb (
                 .expect("table is created");
 
             let sqltable_pool: Arc<DynPostgresConnectionPool> = Arc::new(pool);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the type round trip is what this test exercises, and its query names no function"
+            )]
             let table = SqlTable::new("postgres", &sqltable_pool, "test_jsonb", None)
                 .await
                 .expect("table can be created");
@@ -184,7 +200,7 @@ CREATE TABLE test_jsonb (
                 .sum::<usize>();
             assert_eq!(num_rows, 0);
 
-            running_container.remove().await?;
+            running_container.cleanup().await;
 
             Ok(())
         })

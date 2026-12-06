@@ -55,11 +55,11 @@ use crate::{
 /// and `read_provider` fails instead.
 ///
 /// It can also be slow (building its connector waits `build_delay_ms` first, and every
-/// `read_provider` waits `read_delay_ms`), counts every build and read it is asked
-/// for, and can report a primary key on `id`, the way `DynamoDB` reports its key
-/// schema.
-struct UnreachableSource {
-    prefix: &'static str,
+/// `read_provider` waits `read_delay_ms`; with [`Self::read_lazily`], every scan waits
+/// `scan_delay_ms`), counts every build, read and lazy scan it is asked for, and can
+/// report a primary key on `id`, the way `DynamoDB` reports its key schema.
+pub(crate) struct UnreachableSource {
+    pub(crate) prefix: &'static str,
     up: AtomicBool,
     refuse_reads: AtomicBool,
     connect_attempts: AtomicUsize,
@@ -75,10 +75,12 @@ struct UnreachableSource {
     dynamic_reads: AtomicBool,
     fail_scans: AtomicBool,
     failed_scans: AtomicUsize,
+    scan_delay_ms: AtomicU64,
+    scans: AtomicUsize,
 }
 
 impl UnreachableSource {
-    fn new(prefix: &'static str, value: usize) -> Arc<Self> {
+    pub(crate) fn new(prefix: &'static str, value: usize) -> Arc<Self> {
         Arc::new(Self {
             prefix,
             up: AtomicBool::new(false),
@@ -96,6 +98,8 @@ impl UnreachableSource {
             dynamic_reads: AtomicBool::new(false),
             fail_scans: AtomicBool::new(false),
             failed_scans: AtomicUsize::new(0),
+            scan_delay_ms: AtomicU64::new(0),
+            scans: AtomicUsize::new(0),
         })
     }
 
@@ -126,15 +130,15 @@ impl UnreachableSource {
         })
     }
 
-    fn bring_up(&self) {
+    pub(crate) fn bring_up(&self) {
         self.up.store(true, Ordering::SeqCst);
     }
 
-    fn take_down(&self) {
+    pub(crate) fn take_down(&self) {
         self.up.store(false, Ordering::SeqCst);
     }
 
-    fn set_value(&self, value: usize) {
+    pub(crate) fn set_value(&self, value: usize) {
         self.value.store(value, Ordering::SeqCst);
     }
 
@@ -150,6 +154,18 @@ impl UnreachableSource {
             u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             Ordering::SeqCst,
         );
+    }
+
+    fn set_scan_delay(&self, delay: Duration) {
+        self.scan_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// How many times a lazily read provider was scanned (counted as each scan starts).
+    fn scans(&self) -> usize {
+        self.scans.load(Ordering::SeqCst)
     }
 
     /// How many times a connector was built (counted as each build starts).
@@ -168,8 +184,25 @@ impl UnreachableSource {
     }
 
     /// Adds a column `w` to the source's schema, as a source-side schema change.
-    fn add_column(&self) {
+    pub(crate) fn add_column(&self) {
         self.extra_column.store(true, Ordering::SeqCst);
+    }
+
+    /// Builds each read provider without reading the source, the way a connector with a
+    /// lazily connecting pool does, so only a scan finds out whether the source answers.
+    pub(crate) fn read_lazily(&self) {
+        self.dynamic_reads.store(true, Ordering::SeqCst);
+    }
+
+    /// Fails every scan of a lazily built read provider ([`Self::read_lazily`]) while
+    /// `failing` is set.
+    pub(crate) fn set_scans_failing(&self, failing: bool) {
+        self.fail_scans.store(failing, Ordering::SeqCst);
+    }
+
+    /// How many scans failed because [`Self::set_scans_failing`] was set.
+    pub(crate) fn failed_scans(&self) -> usize {
+        self.failed_scans.load(Ordering::SeqCst)
     }
 
     fn report_primary_key(&self) {
@@ -213,7 +246,7 @@ impl UnreachableSource {
         })
     }
 
-    async fn register(self: &Arc<Self>) {
+    pub(crate) async fn register(self: &Arc<Self>) {
         dataconnector::register_connector_factory(
             self.prefix,
             Arc::new(UnreachableSourceFactory {
@@ -252,6 +285,11 @@ impl TableProvider for DynamicSourceTable {
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.source.scans.fetch_add(1, Ordering::SeqCst);
+        let delay = self.source.scan_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         if self.source.fail_scans.load(Ordering::SeqCst) {
             self.source.failed_scans.fetch_add(1, Ordering::SeqCst);
             return Err(datafusion::error::DataFusionError::Execution(
@@ -380,7 +418,7 @@ impl DataConnectorFactory for UnreachableSourceFactory {
     }
 }
 
-fn dataset_status(rt: &Runtime, name: &str) -> Option<ComponentStatus> {
+pub(crate) fn dataset_status(rt: &Runtime, name: &str) -> Option<ComponentStatus> {
     rt.status().get_component_status(&format!("dataset:{name}"))
 }
 
@@ -584,19 +622,152 @@ async fn a_dataset_whose_source_refuses_reads_at_startup_loads_once_the_source_i
     .await
 }
 
+/// A Spicepod change to an accelerated dataset whose source is down cannot load the
+/// new configuration. The dataset loads it once the source is reachable again.
+#[tokio::test]
+async fn a_dataset_changed_while_its_source_is_down_loads_once_the_source_is_reachable()
+-> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let source = UnreachableSource::new("changed-while-down", 7);
+    source.refuse_reads_instead_of_connecting();
+    source.register().await;
+    source.bring_up();
+
+    let app = |refresh_check_interval: &str| {
+        let mut dataset = SpicepodDataset::new(format!("{}://orders", source.prefix), "orders");
+        dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+            enabled: true,
+            engine: Some("cayenne".to_string()),
+            mode: spicepod::acceleration::Mode::Memory,
+            refresh_check_interval: Some(refresh_check_interval.to_string()),
+            ..Default::default()
+        });
+        AppBuilder::new("source_unavailable")
+            .with_dataset(dataset)
+            .build()
+    };
+    configure_test_datafusion();
+    let rt = Arc::new(Runtime::builder().with_app(app("30s")).build().await);
+    let loader = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move { rt.load_components().await }
+    });
+    let ready = wait_until_true(Duration::from_secs(30), || async {
+        run_query(&rt, "SELECT COUNT(*) FROM orders").await.is_ok()
+    })
+    .await;
+    assert!(ready, "the dataset must load while its source is up");
+
+    source.take_down();
+    assert!(Arc::clone(&rt).apply_app(Arc::new(app("60s"))).await);
+    assert!(
+        run_query(&rt, "SELECT COUNT(*) FROM orders").await.is_err(),
+        "the new configuration cannot load while the source is down"
+    );
+
+    source.bring_up();
+    let queryable = wait_until_true(Duration::from_secs(30), || async {
+        run_query(&rt, "SELECT COUNT(*) FROM orders").await.is_ok()
+    })
+    .await;
+    assert!(
+        queryable,
+        "the dataset must load once its source is reachable; status {:?}",
+        dataset_status(&rt, "orders")
+    );
+
+    loader.abort();
+    rt.shutdown().await;
+    Ok(())
+}
+
+/// A `refresh_cron` removed while the dataset's initial load runs stays removed: the load
+/// that the reload replaced must not create a schedule from the earlier definition.
+#[tokio::test]
+async fn a_refresh_cron_removed_during_the_initial_load_stays_removed() -> Result<(), anyhow::Error>
+{
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let source = UnreachableSource::new("cron-removed-during-load", 3);
+    source.read_lazily();
+    source.set_scan_delay(Duration::from_secs(2));
+    source.register().await;
+    source.bring_up();
+
+    let app = |refresh_cron: Option<&str>| {
+        let mut dataset = SpicepodDataset::new(format!("{}://orders", source.prefix), "orders");
+        dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+            enabled: true,
+            engine: Some("cayenne".to_string()),
+            mode: spicepod::acceleration::Mode::Memory,
+            refresh_cron: refresh_cron.map(str::to_string),
+            ..Default::default()
+        });
+        AppBuilder::new("source_unavailable")
+            .with_dataset(dataset)
+            .build()
+    };
+    configure_test_datafusion();
+    let rt = Arc::new(
+        Runtime::builder()
+            .with_app(app(Some("* * * * * *")))
+            .build()
+            .await,
+    );
+    let loader = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move { rt.load_components().await }
+    });
+    let loading = wait_until_true(Duration::from_secs(10), || async { source.scans() > 0 }).await;
+    assert!(loading, "the initial load must start");
+
+    // The replaced load ends while the reload's own load still runs, so only the removal
+    // at the start of the reload can stop the replaced load from creating its schedule.
+    source.set_scan_delay(Duration::from_secs(4));
+    assert!(Arc::clone(&rt).apply_app(Arc::new(app(None))).await);
+    let reloaded = wait_until_true(Duration::from_secs(30), || async {
+        source.scans() >= 2 && matches!(dataset_status(&rt, "orders"), Some(ComponentStatus::Ready))
+    })
+    .await;
+    assert!(
+        reloaded,
+        "the reloaded dataset must load; status {:?}",
+        dataset_status(&rt, "orders")
+    );
+    let scans_after_reload = source.scans();
+    // Longer than a scan plus a cron tick: a schedule of the replaced definition would
+    // start another refresh in this time.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        source.scans(),
+        scans_after_reload,
+        "no scheduled refresh may run after `refresh_cron` is removed; status {:?}",
+        dataset_status(&rt, "orders")
+    );
+
+    loader.abort();
+    rt.shutdown().await;
+    Ok(())
+}
+
 /// Accelerated datasets whose acceleration is already on disk when the runtime
 /// starts with the source down or slow (#14610).
-#[cfg(feature = "duckdb")]
 mod served_from_acceleration {
     use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
     use app::AppBuilder;
     use arrow::array::Int64Array;
     use arrow_tools::metadata_keys::ACCELERATION_PRIMARY_KEY_METADATA_KEY;
+    use cache::result::CacheStatus;
+    use futures::TryStreamExt;
     use runtime::{Runtime, status::ComponentStatus};
+    use spicepod::component::{
+        caching::{Caching, SQLResultsCacheConfig},
+        runtime::Runtime as SpicepodRuntime,
+    };
     use spicepod::{
         acceleration::{Acceleration, Mode, RefreshMode},
         component::dataset::{Dataset as SpicepodDataset, ReadyState},
+        component::view::View,
         param::Params,
         semantic::Column,
     };
@@ -608,21 +779,39 @@ mod served_from_acceleration {
         utils::{run_query, wait_until_true},
     };
 
-    /// A `DuckDB` file acceleration that refreshes every second, so a refresh is due
+    /// Cayenne file-mode params keeping the data under `data_dir` and the metastore
+    /// beside it. A process keeps one Cayenne metastore, so every acceleration in a
+    /// test shares the one in its fixture directory; leaving it at the default would
+    /// share one metastore between tests that run at the same time.
+    fn cayenne_params(data_dir: &Path) -> Params {
+        let metadata_dir = data_dir
+            .parent()
+            .expect("an acceleration directory sits inside the fixture directory")
+            .join("cayenne_metadata");
+        Params::from_string_map(HashMap::from([
+            (
+                "cayenne_file_path".to_string(),
+                data_dir.to_string_lossy().to_string(),
+            ),
+            (
+                "cayenne_metadata_dir".to_string(),
+                metadata_dir.to_string_lossy().to_string(),
+            ),
+        ]))
+    }
+
+    /// A `Cayenne` file acceleration that refreshes every second, so a refresh is due
     /// as soon as the runtime restarts.
-    fn dataset(prefix: &str, duckdb_file: &Path, ready_state: ReadyState) -> SpicepodDataset {
+    fn dataset(prefix: &str, data_dir: &Path, ready_state: ReadyState) -> SpicepodDataset {
         let mut dataset = SpicepodDataset::new(format!("{prefix}://orders"), "orders");
         dataset.ready_state = ready_state;
         dataset.acceleration = Some(Acceleration {
             enabled: true,
-            engine: Some("duckdb".to_string()),
+            engine: Some("cayenne".to_string()),
             mode: Mode::File,
             refresh_mode: Some(RefreshMode::Full),
             refresh_check_interval: Some("1s".to_string()),
-            params: Some(Params::from_string_map(HashMap::from([(
-                "duckdb_file".to_string(),
-                duckdb_file.to_string_lossy().to_string(),
-            )]))),
+            params: Some(cayenne_params(data_dir)),
             ..Default::default()
         });
         dataset
@@ -707,15 +896,51 @@ mod served_from_acceleration {
         fn dataset(&self, ready_state: ReadyState) -> SpicepodDataset {
             dataset(
                 self.source.prefix,
-                &self.dir.path().join("orders.duckdb"),
+                &self.dir.path().join("orders"),
                 ready_state,
             )
         }
     }
 
     async fn start(dataset: SpicepodDataset) -> (Arc<Runtime>, tokio::task::JoinHandle<()>) {
+        start_app(
+            AppBuilder::new("source_unavailable")
+                .with_dataset(dataset)
+                .build(),
+        )
+        .await
+    }
+
+    async fn start_app(app: app::App) -> (Arc<Runtime>, tokio::task::JoinHandle<()>) {
+        configure_test_datafusion();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        let loader = tokio::spawn({
+            let rt = Arc::clone(&rt);
+            async move { rt.load_components().await }
+        });
+        (rt, loader)
+    }
+
+    /// [`start`] with the SQL results cache on, entries fresh for `item_ttl` and
+    /// served stale for a further `stale_while_revalidate_ttl`.
+    async fn start_with_results_cache(
+        dataset: SpicepodDataset,
+        item_ttl: &str,
+        stale_while_revalidate_ttl: Option<&str>,
+    ) -> (Arc<Runtime>, tokio::task::JoinHandle<()>) {
         let app = AppBuilder::new("source_unavailable")
             .with_dataset(dataset)
+            .with_runtime(SpicepodRuntime {
+                caching: Caching {
+                    sql_results: Some(SQLResultsCacheConfig {
+                        item_ttl: Some(item_ttl.to_string()),
+                        stale_while_revalidate_ttl: stale_while_revalidate_ttl.map(str::to_string),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
             .build();
         configure_test_datafusion();
         let rt = Arc::new(Runtime::builder().with_app(app).build().await);
@@ -724,6 +949,36 @@ mod served_from_acceleration {
             async move { rt.load_components().await }
         });
         (rt, loader)
+    }
+
+    /// How the results cache answered `sql`, and its `(SUM(v), COUNT(*))`.
+    async fn cached_sum_and_count(
+        rt: &Arc<Runtime>,
+        sql: &str,
+    ) -> Result<(CacheStatus, (i64, i64)), String> {
+        let result = rt
+            .datafusion()
+            .query_builder(sql)
+            .build()
+            .run()
+            .await
+            .map_err(|err| err.to_string())?;
+        let status = result.cache_status;
+        let batches: Vec<_> = result
+            .data
+            .try_collect()
+            .await
+            .map_err(|err| err.to_string())?;
+        let batch = batches.first().ok_or("no batches")?;
+        let column = |index: usize| {
+            batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(|values| values.value(0))
+                .ok_or_else(|| format!("column {index} is not Int64"))
+        };
+        Ok((status, (column(0)?, column(1)?)))
     }
 
     async fn stop(rt: Arc<Runtime>, loader: tokio::task::JoinHandle<()>) {
@@ -745,7 +1000,15 @@ mod served_from_acceleration {
         rt: &Arc<Runtime>,
         table: &str,
     ) -> Result<(i64, i64), String> {
-        let sql = format!("SELECT CAST(SUM(v) AS BIGINT) AS s, COUNT(*) AS n FROM {table}");
+        query_column_sum_and_count(rt, table, "v").await
+    }
+
+    async fn query_column_sum_and_count(
+        rt: &Arc<Runtime>,
+        table: &str,
+        column: &str,
+    ) -> Result<(i64, i64), String> {
+        let sql = format!("SELECT CAST(SUM({column}) AS BIGINT) AS s, COUNT(*) AS n FROM {table}");
         let batches = run_query(rt, &sql).await.map_err(|err| err.to_string())?;
         let batch = batches.first().ok_or("no batches")?;
         let sum = batch
@@ -865,6 +1128,252 @@ mod served_from_acceleration {
             ),
             "the Error clears once the source is reached ({:?})",
             dataset_status(&rt, "orders")
+        );
+        stop(rt, loader).await;
+        Ok(())
+    }
+
+    /// `orders_view` reading `orders` with `sql`, accelerated in `Cayenne` under
+    /// `data_dir` and refreshed every second.
+    fn accelerated_orders_view(data_dir: &Path, sql: &str) -> View {
+        let mut view = View::new("orders_view".to_string());
+        view.sql = Some(sql.to_string());
+        view.acceleration = Some(Acceleration {
+            enabled: true,
+            engine: Some("cayenne".to_string()),
+            mode: Mode::File,
+            refresh_check_interval: Some("1s".to_string()),
+            params: Some(cayenne_params(data_dir)),
+            ..Default::default()
+        });
+        view
+    }
+
+    /// `orders` federated from `prefix`, and [`accelerated_orders_view`].
+    fn federated_orders_and_accelerated_view(prefix: &str, data_dir: &Path, sql: &str) -> app::App {
+        AppBuilder::new("source_unavailable")
+            .with_dataset(SpicepodDataset::new(format!("{prefix}://orders"), "orders"))
+            .with_view(accelerated_orders_view(data_dir, sql))
+            .build()
+    }
+
+    /// Builds `orders_view`'s acceleration from the source (three rows, `v = 1`) with
+    /// `app`, and stops the runtime once the view answers from it.
+    async fn seed_view(
+        source: &Arc<UnreachableSource>,
+        app: app::App,
+    ) -> Result<(), anyhow::Error> {
+        source.bring_up();
+        let (rt, loader) = start_app(app).await;
+        let seeded = wait_until_true(Duration::from_secs(30), || async {
+            query_table_sum_and_count(&rt, "orders_view").await == Ok((3, 3))
+        })
+        .await;
+        let observed = query_table_sum_and_count(&rt, "orders_view").await;
+        stop(rt, loader).await;
+        anyhow::ensure!(seeded, "seeding the view's acceleration, got {observed:?}");
+        Ok(())
+    }
+
+    fn view_status(rt: &Runtime) -> Option<ComponentStatus> {
+        rt.status().get_component_status("view:orders_view")
+    }
+
+    /// An accelerated view whose source is down at startup is served from its
+    /// existing acceleration, as an accelerated dataset is, instead of staying
+    /// unregistered until the dataset it reads loads; once the source is back the
+    /// refresh brings the view up to date.
+    #[tokio::test]
+    async fn an_accelerated_view_is_served_while_the_dataset_it_reads_is_down()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("view-served-while-down").await?;
+        let source = &fixture.source;
+        let app = || {
+            federated_orders_and_accelerated_view(
+                source.prefix,
+                &fixture.dir.path().join("orders_view"),
+                "SELECT id, v FROM orders",
+            )
+        };
+        let view_sum_and_count =
+            |rt: Arc<Runtime>| async move { query_table_sum_and_count(&rt, "orders_view").await };
+
+        source.bring_up();
+        let (rt, loader) = start_app(app()).await;
+        let seeded = wait_until_true(Duration::from_secs(30), || async {
+            view_sum_and_count(Arc::clone(&rt)).await == Ok((3, 3))
+                && view_status(&rt) == Some(ComponentStatus::Ready)
+        })
+        .await;
+        let observed = view_sum_and_count(Arc::clone(&rt)).await;
+        stop(rt, loader).await;
+        anyhow::ensure!(seeded, "seeding the view's acceleration, got {observed:?}");
+
+        source.take_down();
+        source.set_value(2);
+        let (rt, loader) = start_app(app()).await;
+        let served = wait_until_true(Duration::from_secs(10), || async {
+            view_sum_and_count(Arc::clone(&rt)).await == Ok((3, 3))
+        })
+        .await;
+        assert!(
+            served,
+            "the view must be served from its existing acceleration, got {:?} ({:?})",
+            view_sum_and_count(Arc::clone(&rt)).await,
+            view_status(&rt)
+        );
+        assert_eq!(
+            view_status(&rt),
+            Some(ComponentStatus::Ready),
+            "a view served from its acceleration is ready"
+        );
+
+        source.bring_up();
+        let refreshed = wait_until_true(Duration::from_secs(60), || async {
+            view_sum_and_count(Arc::clone(&rt)).await == Ok((6, 3))
+        })
+        .await;
+        assert!(
+            refreshed,
+            "the refresh must bring the view up to date once its source is back, got {:?} ({:?})",
+            view_sum_and_count(Arc::clone(&rt)).await,
+            view_status(&rt)
+        );
+        // Refreshed every second, the view is `Refreshing` part of the time.
+        let ready = wait_until_true(Duration::from_secs(10), || async {
+            view_status(&rt) == Some(ComponentStatus::Ready)
+        })
+        .await;
+        assert!(ready, "the view reports Ready ({:?})", view_status(&rt));
+        assert_eq!(
+            dataset_status(&rt, "orders_view"),
+            None,
+            "the view's refreshes report its status as a view's, not a dataset's"
+        );
+        stop(rt, loader).await;
+        Ok(())
+    }
+
+    // A view whose SQL changes between restarts, and the views reading it, should answer
+    // from the new definition. A Cayenne file acceleration keeps the schema it was built
+    // with instead (#16111);
+    // `test/spicescript/known-failing/schema-evolution/view-redefined-after-restart.yaml`
+    // guards that until it is fixed.
+
+    /// A view removed by a Spicepod change while it was served, redefined, from its
+    /// acceleration stays removed once the source returns.
+    #[tokio::test]
+    async fn a_view_removed_while_served_redefined_stays_removed() -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("view-redefined-removed").await?;
+        let source = &fixture.source;
+        let file = fixture.dir.path().join("orders_view");
+        seed_view(
+            source,
+            federated_orders_and_accelerated_view(source.prefix, &file, "SELECT id, v FROM orders"),
+        )
+        .await?;
+
+        source.take_down();
+        let (rt, loader) = start_app(federated_orders_and_accelerated_view(
+            source.prefix,
+            &file,
+            "SELECT id, v, v * 10 AS w FROM orders",
+        ))
+        .await;
+        let served = wait_until_true(Duration::from_secs(10), || async {
+            query_table_sum_and_count(&rt, "orders_view").await == Ok((3, 3))
+        })
+        .await;
+        assert!(
+            served,
+            "the view must be served from its existing acceleration, got {:?}",
+            query_table_sum_and_count(&rt, "orders_view").await
+        );
+
+        let without_view = AppBuilder::new("source_unavailable")
+            .with_dataset(SpicepodDataset::new(
+                format!("{}://orders", source.prefix),
+                "orders",
+            ))
+            .build();
+        assert!(Arc::clone(&rt).apply_app(Arc::new(without_view)).await);
+        assert!(
+            query_table_sum_and_count(&rt, "orders_view").await.is_err(),
+            "the removed view must not answer"
+        );
+
+        source.bring_up();
+        let source_back = wait_until_true(Duration::from_secs(30), || async {
+            query_table_sum_and_count(&rt, "orders").await == Ok((3, 3))
+        })
+        .await;
+        assert!(source_back, "the source must answer again");
+        let resurrected = wait_until_true(Duration::from_secs(10), || async {
+            query_table_sum_and_count(&rt, "orders_view").await.is_ok()
+        })
+        .await;
+        assert!(
+            !resurrected,
+            "the removed view must stay removed once its source is back"
+        );
+        stop(rt, loader).await;
+        Ok(())
+    }
+
+    /// With one load at a time, an accelerated view served from its acceleration does
+    /// not take the load slot while it waits for the dataset it reads, whose own load
+    /// needs that slot.
+    #[tokio::test]
+    async fn a_served_view_waiting_for_what_it_reads_leaves_it_a_load_slot()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("view-load-slot").await?;
+        let source = &fixture.source;
+        let file = fixture.dir.path().join("orders_view");
+        let app = || {
+            let mut orders = SpicepodDataset::new(format!("{}://orders", source.prefix), "orders");
+            orders.acceleration = Some(Acceleration {
+                enabled: true,
+                engine: Some("cayenne".to_string()),
+                mode: Mode::Memory,
+                ..Default::default()
+            });
+            AppBuilder::new("source_unavailable")
+                .with_dataset(orders)
+                .with_view(accelerated_orders_view(&file, "SELECT id, v FROM orders"))
+                .with_runtime(SpicepodRuntime {
+                    dataset_load_parallelism: Some(1),
+                    ..Default::default()
+                })
+                .build()
+        };
+        seed_view(source, app()).await?;
+
+        source.take_down();
+        source.set_value(2);
+        let (rt, loader) = start_app(app()).await;
+        let served = wait_until_true(Duration::from_secs(10), || async {
+            query_table_sum_and_count(&rt, "orders_view").await == Ok((3, 3))
+        })
+        .await;
+        assert!(
+            served,
+            "the view must be served from its existing acceleration, got {:?}",
+            query_table_sum_and_count(&rt, "orders_view").await
+        );
+
+        source.bring_up();
+        let refreshed = wait_until_true(Duration::from_secs(30), || async {
+            query_table_sum_and_count(&rt, "orders_view").await == Ok((6, 3))
+        })
+        .await;
+        assert!(
+            refreshed,
+            "the dataset must load and the view refresh from it, got {:?} (orders: {:?})",
+            query_table_sum_and_count(&rt, "orders_view").await,
+            query_sum_and_count(&rt).await
         );
         stop(rt, loader).await;
         Ok(())
@@ -1278,7 +1787,8 @@ mod served_from_acceleration {
         Ok(())
     }
 
-    /// Missed cron occurrences are skipped unless a refresh has already been triggered.
+    /// Missed cron occurrences are skipped unless a refresh has already been triggered,
+    /// and a triggered refresh due after the next cron time shows the cron time.
     #[tokio::test]
     async fn cron_freshness_skips_missed_occurrences_and_retains_pending_refresh()
     -> Result<(), anyhow::Error> {
@@ -1315,6 +1825,10 @@ mod served_from_acceleration {
         };
         let pending: chrono::DateTime<chrono::Utc> = pending.into();
         assert_eq!(next_refresh.timestamp(), pending.timestamp());
+        // A refresh waiting out a long jitter; the next cron tick starts it first.
+        rt.status()
+            .record_dataset_next_refresh(&name, now + Duration::from_hours(2 * 8760));
+        assert_eq!(freshness(&rt).await.1, Some(expected));
         rt.status().clear_dataset_next_refresh(&name);
         assert_eq!(freshness(&rt).await.1, Some(expected));
         stop(rt, loader).await;
@@ -1460,6 +1974,48 @@ mod served_from_acceleration {
         Ok(())
     }
 
+    /// A cron-scheduled dataset whose first load fails is still refreshed on its schedule,
+    /// so it loads once the source answers again.
+    #[tokio::test]
+    async fn a_cron_scheduled_dataset_whose_first_load_failed_loads_on_schedule()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("cron-after-failed-load").await?;
+        let source = &fixture.source;
+        source.bring_up();
+        source.read_lazily();
+        source.set_scans_failing(true);
+        let mut dataset = with_refresh_cron(fixture.dataset(ReadyState::OnLoad), "*/2 * * * * *");
+        if let Some(acceleration) = dataset.acceleration.as_mut() {
+            acceleration.refresh_jitter_enabled = false;
+            acceleration.refresh_retry_enabled = false;
+        }
+        let (rt, loader) = start(dataset).await;
+        let failed = wait_until_true(Duration::from_secs(15), || async {
+            source.failed_scans() > 0
+                && matches!(
+                    dataset_status(&rt, "orders"),
+                    Some(ComponentStatus::Error(_))
+                )
+        })
+        .await;
+
+        source.set_scans_failing(false);
+        let recovered = wait_until_true(Duration::from_secs(15), || async {
+            sum_and_count(&rt).await == Some((3, 3))
+                && dataset_status(&rt, "orders") == Some(ComponentStatus::Ready)
+        })
+        .await;
+        let observed = (sum_and_count(&rt).await, dataset_status(&rt, "orders"));
+        stop(rt, loader).await;
+        assert!(failed, "the first load fails while scans fail");
+        assert!(
+            recovered,
+            "a scheduled refresh loads the dataset once scans succeed, got {observed:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn synchronized_child_uses_parent_refresh_deadline() -> Result<(), anyhow::Error> {
         assert_synchronized_deadline("sync-child-deadline", false, Some("10m")).await
@@ -1498,7 +2054,8 @@ mod served_from_acceleration {
         let mut child = SpicepodDataset::new("localpod:orders", "child");
         child.acceleration = Some(Acceleration {
             enabled: true,
-            engine: Some("arrow".to_string()),
+            engine: Some("cayenne".to_string()),
+            mode: spicepod::acceleration::Mode::Memory,
             refresh_mode: Some(RefreshMode::Full),
             refresh_check_interval: child_interval.map(str::to_string),
             refresh_jitter_enabled: false,
@@ -1629,7 +2186,8 @@ mod served_from_acceleration {
                 );
                 dataset.acceleration = Some(Acceleration {
                     enabled: true,
-                    engine: Some("arrow".to_string()),
+                    engine: Some("cayenne".to_string()),
+                    mode: spicepod::acceleration::Mode::Memory,
                     refresh_check_interval: Some("1h".to_string()),
                     ..Acceleration::default()
                 });
@@ -2140,6 +2698,113 @@ mod served_from_acceleration {
             "escalated configuration error must bypass the transient warning throttle"
         );
         assert_eq!(rows, Some((3, 3)));
+        Ok(())
+    }
+
+    /// A results-cache miss on an accelerated dataset is answered from the
+    /// acceleration while its source is down, including the miss after an entry
+    /// ages past `item_ttl`. The source holds `v = 2` and refuses every connection,
+    /// so a miss that reached it would fail or return `(6, 3)`.
+    #[tokio::test]
+    async fn results_cache_misses_are_answered_from_the_acceleration_while_the_source_is_down()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("cache-miss-while-down").await?;
+        let source = &fixture.source;
+        seed(source, fixture.dataset(ReadyState::OnLoad)).await?;
+
+        source.take_down();
+        source.set_value(2);
+        let (rt, loader) =
+            start_with_results_cache(fixture.dataset(ReadyState::OnLoad), "1s", None).await;
+        assert!(
+            served_from_acceleration(&rt, Duration::from_secs(10)).await,
+            "queries must be answered from the existing acceleration, got {:?} ({:?})",
+            sum_and_count(&rt).await,
+            dataset_status(&rt, "orders")
+        );
+
+        let sql = "SELECT CAST(SUM(v) AS BIGINT) AS s, COUNT(*) AS n FROM orders WHERE id >= 0";
+        assert_eq!(
+            cached_sum_and_count(&rt, sql).await,
+            Ok((CacheStatus::CacheMiss, (3, 3))),
+            "the first query is a miss answered from the acceleration"
+        );
+        assert_eq!(
+            cached_sum_and_count(&rt, sql).await,
+            Ok((CacheStatus::CacheHit, (3, 3))),
+            "the second query is served from the results cache"
+        );
+        // The entry's age is what is under test: wait out `item_ttl`.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(
+            cached_sum_and_count(&rt, sql).await,
+            Ok((CacheStatus::CacheMiss, (3, 3))),
+            "an expired entry is a miss answered from the acceleration, not the source"
+        );
+        assert!(
+            reports_served_error(&rt).await,
+            "the source must still be down for the misses above to prove anything ({:?})",
+            dataset_status(&rt, "orders")
+        );
+        stop(rt, loader).await;
+        Ok(())
+    }
+
+    /// With `stale_while_revalidate_ttl`, an entry past `item_ttl` is served stale
+    /// while the source is down, and its background revalidation runs against the
+    /// acceleration and replaces it.
+    #[tokio::test]
+    async fn stale_results_are_revalidated_from_the_acceleration_while_the_source_is_down()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("cache-revalidate-while-down").await?;
+        let source = &fixture.source;
+        seed(source, fixture.dataset(ReadyState::OnLoad)).await?;
+
+        source.take_down();
+        source.set_value(2);
+        let (rt, loader) =
+            start_with_results_cache(fixture.dataset(ReadyState::OnLoad), "1s", Some("30s")).await;
+        assert!(
+            served_from_acceleration(&rt, Duration::from_secs(10)).await,
+            "queries must be answered from the existing acceleration, got {:?} ({:?})",
+            sum_and_count(&rt).await,
+            dataset_status(&rt, "orders")
+        );
+
+        let sql = "SELECT CAST(SUM(v) AS BIGINT) AS s, COUNT(*) AS n FROM orders WHERE id >= 0";
+        assert_eq!(
+            cached_sum_and_count(&rt, sql).await,
+            Ok((CacheStatus::CacheMiss, (3, 3))),
+            "the first query is a miss answered from the acceleration"
+        );
+        // The entry's age is what is under test: wait out `item_ttl`.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(
+            cached_sum_and_count(&rt, sql).await,
+            Ok((CacheStatus::CacheStaleWhileRevalidate, (3, 3))),
+            "an entry past item_ttl is served stale while it is revalidated"
+        );
+        let last = std::sync::Mutex::new(None);
+        let revalidated = wait_until_true(Duration::from_secs(10), || async {
+            let observed = cached_sum_and_count(&rt, sql).await;
+            let done = observed == Ok((CacheStatus::CacheHit, (3, 3)));
+            *last.lock().expect("last observation lock") = Some(observed);
+            done
+        })
+        .await;
+        assert!(
+            revalidated,
+            "the revalidation must store a fresh entry read from the acceleration, last saw {:?}",
+            last.lock().expect("last observation lock")
+        );
+        assert!(
+            reports_served_error(&rt).await,
+            "the source must still be down for the revalidation above to prove anything ({:?})",
+            dataset_status(&rt, "orders")
+        );
+        stop(rt, loader).await;
         Ok(())
     }
 }

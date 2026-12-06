@@ -465,6 +465,21 @@ pub(crate) struct WorkloadProfile {
     /// index, and sort metadata are useful adaptive warm-start signals even when
     /// rough sizing is unavailable.
     pub inferred_metadata: InferredMetadata,
+    /// Where the table's data and commits are.
+    pub placement: DataPlacement,
+}
+
+/// Where a table's data and commits are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DataPlacement {
+    /// At its data path, with the SQLite metastore.
+    #[default]
+    DataPath,
+    /// In `runtime.state.location`, with the object-native metastore. There a
+    /// CDC row becomes visible when its commit lands in the location, on the
+    /// writer as on every replica, so the table never holds uncommitted rows in
+    /// the in-memory CDC tier.
+    StateLocation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -521,7 +536,15 @@ impl WorkloadProfile {
             row_count: inferred.row_count,
             table_bytes: inferred.table_bytes,
             inferred_metadata: InferredMetadata::from_schema(inferred),
+            placement: DataPlacement::DataPath,
         }
+    }
+
+    /// This profile for a table whose data and commits are at `placement`.
+    #[must_use]
+    pub fn with_placement(mut self, placement: DataPlacement) -> Self {
+        self.placement = placement;
+        self
     }
 
     /// Average source row width in bytes (`table_bytes / row_count`) when both are
@@ -532,47 +555,6 @@ impl WorkloadProfile {
             (Some(bytes), Some(rows)) if rows > 0 => Some((bytes / rows).max(1)),
             _ => None,
         }
-    }
-}
-
-/// The `cayenne_tuning` mode: how the knobs this module derives get their values.
-///
-/// [`Self::Adaptive`] is selected only by an explicit `adaptive`. Unset, `auto`,
-/// and anything unrecognized are all [`Self::Auto`], so no other signal — and no
-/// typo — can land a table in the closed loop. Shared by the accelerator and the
-/// catalog connector, which accept the same parameter and must agree on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum TuningMode {
-    /// Derive the knobs statically from the detected environment and, where
-    /// available, the inferred schema. No closed loop.
-    #[default]
-    Auto,
-    /// The static derivation as a warm start, plus the per-table closed-feedback
-    /// controller that moves the knobs within the derived bounds (preview).
-    Adaptive,
-}
-
-impl TuningMode {
-    /// Resolve a raw parameter value, ignoring case and surrounding whitespace.
-    ///
-    /// Returns the mode and whether the value was unrecognized, so a caller can
-    /// warn once about a typo while still running on the safe default rather than
-    /// failing the dataset over a tuning hint.
-    #[must_use]
-    pub(crate) fn parse(raw: Option<&str>) -> (Self, bool) {
-        let Some(mode) = raw.map(str::trim) else {
-            return (Self::Auto, false);
-        };
-        if mode.eq_ignore_ascii_case("adaptive") {
-            (Self::Adaptive, false)
-        } else {
-            (Self::Auto, !mode.eq_ignore_ascii_case("auto"))
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn is_adaptive(self) -> bool {
-        matches!(self, Self::Adaptive)
     }
 }
 
@@ -679,26 +661,6 @@ mod tests {
 
     fn profile(cores: usize, mem: u64, storage: ResolvedAccelerationStorage) -> HardwareProfile {
         HardwareProfile::new(cores, mem, storage, storage)
-    }
-
-    // ---- TuningMode -------------------------------------------------------
-
-    #[test]
-    fn only_an_explicit_adaptive_value_enables_the_closed_loop() {
-        // Unset and `auto` are the same answer, and neither is flagged invalid.
-        assert_eq!(TuningMode::parse(None), (TuningMode::Auto, false));
-        assert_eq!(TuningMode::parse(Some("auto")), (TuningMode::Auto, false));
-        // `adaptive` matches case-insensitively, ignoring surrounding whitespace.
-        assert_eq!(
-            TuningMode::parse(Some("  Adaptive ")),
-            (TuningMode::Adaptive, false)
-        );
-        // An unrecognized value is reported, and can NEVER enable adaptive.
-        assert_eq!(
-            TuningMode::parse(Some("nonsense")),
-            (TuningMode::Auto, true)
-        );
-        assert!(!TuningMode::default().is_adaptive());
     }
 
     // ---- read_knob / auto_or_* --------------------------------------------
@@ -843,6 +805,7 @@ mod tests {
             row_count: Some(rows),
             table_bytes: None,
             inferred_metadata: InferredMetadata::Present,
+            placement: DataPlacement::DataPath,
         };
 
         // A small upsert table sizes the keyset DOWN to what it needs (saving
@@ -1152,6 +1115,7 @@ mod tests {
                 row_count: Some(5_000_000_000),
                 table_bytes: Some(2_000_000_000_000),
                 inferred_metadata: InferredMetadata::Present,
+                placement: DataPlacement::DataPath,
             },
         ];
 

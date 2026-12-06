@@ -55,6 +55,13 @@ pub enum WriteWindow {
     /// live inside the accelerated table row must clear itself for this window, or it keeps
     /// entries for rows the source dropped.
     ReplaceAll,
+    /// The index is being filled from the rows the accelerator already holds, before any
+    /// change or append stream attaches. As with [`WriteWindow::Append`], existing entries are
+    /// preserved. Nothing else writes to the index while this window is open, so an index that
+    /// otherwise commits every write as it arrives (because a stream shares its writer) can
+    /// stage the whole window and commit it once — a replay that fails part-way then leaves the
+    /// index as empty as it started, and the next startup replays it again.
+    Rebuild,
 }
 
 impl From<InsertOp> for WriteWindow {
@@ -114,10 +121,28 @@ pub trait Index: Debug + Send + Sync + 'static {
     /// Columns that are required for the index to be computed.
     fn required_columns(&self) -> Vec<String>;
 
-    /// Compute the index - if the index data is represented in the batch itself (i.e. a vector
-    /// "*_embedding" column) then modify the provided batches to include the computed column.
+    /// (Re)index a batch of rows: if the index data lives in the batch itself (e.g. a vector
+    /// `*_embedding` column) modify the batch to include the computed column, and write the rows
+    /// into any store the index keeps of its own.
+    ///
+    /// This is the write primitive shared by every path that adds rows — full refresh, append,
+    /// and a CDC upsert — so its single embedding computation fans out to both the returned
+    /// augmentation column and the index's own store; it is never computed twice. It carries no
+    /// operation information: callers hand it only the rows that should be (re)indexed (a refresh
+    /// is all rows; a CDC batch is the upsert rows).
     async fn compute_index(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
         Ok(batches)
+    }
+
+    /// Remove every entry from this index's own store (a CDC truncate).
+    ///
+    /// Default is a no-op — correct for a co-located index, whose entries are cleared when the
+    /// accelerator truncates the table. An index that keeps its own store must override this to
+    /// empty it; otherwise a truncated table keeps serving rows that no longer exist.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap.
+    async fn truncate(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Called before data is written via the `TableSink` path (full refresh or append).
@@ -323,6 +348,26 @@ pub trait Index: Debug + Send + Sync + 'static {
     /// Wrapper implementations MUST forward this to the index they wrap — inheriting
     /// the default silently downgrades a fatal inner index to best-effort.
     fn write_complete_failure_is_fatal(&self) -> bool {
+        false
+    }
+
+    /// Whether this index holds none of its table's rows, so the rows an accelerator already
+    /// holds at startup must be replayed through [`Index::compute_index`] before the index can
+    /// answer for them.
+    ///
+    /// An index whose entries live outside the accelerated table is filled only by the
+    /// acceleration write path. An accelerator that keeps its rows across a restart is refreshed
+    /// with only what it is missing — or not at all — so without a replay such an index would
+    /// answer every query from nothing. An in-memory full-text index starts every process
+    /// empty; a file-backed one is empty when its directory did not survive (a snapshot
+    /// bootstrap restores the accelerator, not the index).
+    ///
+    /// Defaults to `false`: correct for an index whose entries live in the accelerated table row
+    /// itself, or in a store that outlives the process.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap — inheriting the default
+    /// silently leaves an empty inner index empty.
+    fn requires_rebuild(&self) -> bool {
         false
     }
 

@@ -130,7 +130,7 @@ pub enum UserFunctionError {
     },
 
     #[cfg(feature = "wasm-functions")]
-    #[snafu(display("Failed to register function {name}: {source}"))]
+    #[snafu(display("Failed to load function '{name}' (wasm): {source}"))]
     Wasm {
         name: String,
         source: wasm::WasmBuildError,
@@ -149,6 +149,24 @@ pub fn supported_schemes() -> &'static str {
         (true, false) => "`sql`, `http://`, `https://`",
         (false, true) => "`sql`, `wasm`",
         (false, false) => "`sql`",
+    }
+}
+
+/// The [`TableType`](datafusion::datasource::TableType) a declared table
+/// function's provider reports. A call lowers to a `TableScan` of that
+/// provider, which carries no function volatility, and a SQL body is only
+/// planned inside `scan`, so the SQL results cache cannot see what the
+/// function calls. It refuses every `Temporary` scan instead, so only an
+/// `immutable` declaration reports `Base` and stays cacheable.
+pub(crate) fn table_type_for_volatility(
+    volatility: spicepod::component::function::Volatility,
+) -> datafusion::datasource::TableType {
+    use datafusion::datasource::TableType;
+    use spicepod::component::function::Volatility;
+
+    match volatility {
+        Volatility::Immutable => TableType::Base,
+        Volatility::Stable | Volatility::Volatile => TableType::Temporary,
     }
 }
 
@@ -533,6 +551,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         }
     }
 
@@ -794,6 +813,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         };
         let built = build_function(&decl).await.expect("builds");
 

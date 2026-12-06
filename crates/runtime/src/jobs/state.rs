@@ -171,9 +171,17 @@ pub struct JobState {
     /// Query parameters if any
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<serde_json::Value>,
-    /// Node that is scheduling this job
+    /// The scheduler run driving this job: the id its scheduler took when it
+    /// started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduler_node: Option<String>,
+    /// The generation under which `scheduler_node` drives the job. Starting
+    /// the job takes generation 1 and every takeover the next one, so a
+    /// driver that another scheduler took the job from no longer matches.
+    /// `None` when a version that does not record it wrote the job last; no
+    /// driver holds `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     /// Error details if status is Failed
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JobError>,
@@ -209,6 +217,18 @@ pub struct JobState {
     /// submitted before the upgrade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Where the scheduler that accepted this job placed it among its submissions: microseconds
+    /// since the Unix epoch at admission, strictly increasing on that scheduler. A scheduler that
+    /// takes over the queued jobs of one that stopped starts them in this order, so jobs
+    /// submitted within the same millisecond keep their submission order.
+    ///
+    /// A scheduler that takes a queued job over gives it a new order, so the record follows the
+    /// job's place in that scheduler's queue.
+    ///
+    /// `None` for jobs persisted before this field existed, or rewritten by a release that does
+    /// not know it; those order by `created_at_ms`, as before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_order: Option<u64>,
     /// Object store version for conditional writes (e-tag tracking).
     /// This is not serialized - it's set after reading from object store.
     #[serde(skip)]
@@ -227,6 +247,7 @@ impl JobState {
             sql,
             parameters,
             scheduler_node: None,
+            generation: None,
             error: None,
             result: None,
             created_at_ms: now_ms,
@@ -237,6 +258,7 @@ impl JobState {
             maximum_size: None,
             read_only: false,
             owner: None,
+            submission_order: None,
             version: None,
         }
     }
@@ -248,6 +270,22 @@ impl JobState {
         self.owner.as_deref().unwrap_or(PUBLIC_JOB_OWNER)
     }
 
+    /// Records where the accepting scheduler placed this job among its submissions.
+    #[must_use]
+    pub(crate) fn with_submission_order(mut self, submission_order: Option<u64>) -> Self {
+        self.submission_order = submission_order;
+        self
+    }
+
+    /// The key a scheduler taking over queued jobs starts them in: the accepting scheduler's
+    /// [`Self::submission_order`], or, for a job persisted before it existed, its creation time
+    /// in the same unit.
+    #[must_use]
+    pub(crate) fn takeover_order(&self) -> u64 {
+        self.submission_order
+            .unwrap_or_else(|| self.created_at_ms.saturating_mul(1_000))
+    }
+
     /// Whether `caller` — the storage id of the requesting principal's cache
     /// namespace — submitted this job and may therefore read or cancel it.
     #[must_use]
@@ -255,11 +293,31 @@ impl JobState {
         self.owner_scope() == caller
     }
 
-    /// Transitions job to running state.
-    pub fn set_running(&mut self, executor_node: String) {
+    /// Transitions job to running state, driven by `scheduler_node` under the
+    /// generation after the job's current one.
+    pub fn set_running(&mut self, scheduler_node: String) {
         self.status = JobStatus::Running;
-        self.scheduler_node = Some(executor_node);
+        self.scheduler_node = Some(scheduler_node);
+        self.generation = Some(object_store_occ::lease::next_generation(
+            self.generation.unwrap_or(0),
+        ));
         self.started_at_ms = Some(now_ms_or_zero());
+    }
+
+    /// The driver this state names, if it names one.
+    #[must_use]
+    pub fn driver(&self) -> Option<JobDriver> {
+        Some(JobDriver {
+            node: self.scheduler_node.clone()?,
+            generation: self.generation?,
+        })
+    }
+
+    /// Whether `driver` still drives this job: no other scheduler took it over.
+    #[must_use]
+    pub fn is_driven_by(&self, driver: &JobDriver) -> bool {
+        self.scheduler_node.as_deref() == Some(driver.node.as_str())
+            && self.generation == Some(driver.generation)
     }
 
     /// Transitions job to succeeded state with results.
@@ -298,6 +356,23 @@ impl JobState {
         }
     }
 
+    /// Whether cleanup may delete this job and its result chunks at `now_ms`: its
+    /// results expired, or it failed or was cancelled at least `retention` ago.
+    #[must_use]
+    pub fn is_reclaimable(&self, now_ms: u64, retention: Duration) -> bool {
+        if self
+            .expires_at_ms
+            .is_some_and(|expires_at| now_ms >= expires_at)
+        {
+            return true;
+        }
+        let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
+        matches!(self.status, JobStatus::Failed | JobStatus::Cancelled)
+            && self
+                .completed_at_ms
+                .is_some_and(|completed_at| now_ms >= completed_at.saturating_add(retention_ms))
+    }
+
     /// Checks if the job is in a terminal state.
     #[must_use]
     pub fn is_terminal(&self) -> bool {
@@ -331,9 +406,30 @@ impl JobState {
     }
 }
 
+/// The process that drives a running job and the generation it drives it
+/// under. Every write the driver makes for the job checks both, so a driver
+/// that another scheduler took the job from is refused at its next write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobDriver {
+    node: String,
+    generation: u64,
+}
+
+/// Gets the current Unix timestamp in microseconds, logging a warning if the system clock is
+/// before the Unix epoch and returning 0 as a fallback.
+pub(crate) fn now_us_or_zero() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => u64::try_from(d.as_micros()).unwrap_or(u64::MAX),
+        Err(e) => {
+            tracing::warn!(error = %e, "System time is before Unix epoch, using 0 for timestamp");
+            0
+        }
+    }
+}
+
 /// Gets the current Unix timestamp in milliseconds, logging a warning if the system
 /// clock is before the Unix epoch and returning 0 as a fallback.
-fn now_ms_or_zero() -> u64 {
+pub(crate) fn now_ms_or_zero() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
         Err(e) => {

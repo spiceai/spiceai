@@ -165,7 +165,7 @@ async fn micro_and_sqllancer_parity_vs_chdb() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tpch_full_result_parity_vs_chdb() {
     use support::chdb_engine::ChdbOracle;
-    use support::oracle_lane::run_fixture_suite;
+    use support::oracle_lane::run_fixture_suite_with_layouts;
     use support::{LoadMode, TPCH_TABLES};
     use test_framework::queries::get_tpch_test_queries;
 
@@ -176,13 +176,17 @@ async fn tpch_full_result_parity_vs_chdb() {
 
     let chdb = ChdbOracle::new();
     chdb.load_parquet_dir(&parquet_dir, TPCH_TABLES);
-    let results = run_fixture_suite(
+    let results = run_fixture_suite_with_layouts(
         &chdb,
         &parquet_dir,
         TPCH_TABLES,
         "tpch",
         &get_tpch_test_queries(None),
         &[LoadMode::Full],
+        &support::with_layouts(
+            &test_framework::queries::QuerySet::Tpch,
+            support::KEYED_LAYOUTS,
+        ),
         Clone::clone,
     )
     .await;
@@ -200,20 +204,24 @@ async fn tpch_full_result_parity_vs_chdb() {
 async fn clickbench_full_result_parity_vs_chdb() {
     use support::LoadMode;
     use support::chdb_engine::ChdbOracle;
-    use support::oracle_lane::run_fixture_suite;
+    use support::oracle_lane::run_fixture_suite_with_layouts;
     use test_framework::queries::get_clickbench_test_queries;
 
     let _session = CHDB_SESSION.lock().await;
     let hits_dir = support::clickbench_data::hits_fixture_dir();
     let chdb = ChdbOracle::new();
     chdb.load_parquet_dir(hits_dir.path(), &["hits"]);
-    let results = run_fixture_suite(
+    let results = run_fixture_suite_with_layouts(
         &chdb,
         hits_dir.path(),
         &["hits"],
         "clickbench",
         &get_clickbench_test_queries(None),
         &[LoadMode::Full],
+        &support::with_layouts(
+            &test_framework::queries::QuerySet::Clickbench,
+            support::UNKEYED_LAYOUTS,
+        ),
         Clone::clone,
     )
     .await;
@@ -322,7 +330,8 @@ async fn micro_bench_shapes_full_result_parity_vs_chdb_inner() {
     log.push('\n');
     std::fs::write(&log_path, &log).expect("write chdb log");
 
-    let coverage_path = scratch.join("parity_coverage_chdb.md");
+    // One report per lane: `cargo test` runs these lanes on concurrent threads.
+    let coverage_path = scratch.join("parity_coverage_chdb_micro.md");
     write_coverage_report(&coverage_path, &results).expect("coverage");
     eprintln!("{}", summary_line(&results));
 
@@ -542,7 +551,7 @@ async fn sqllancer_corpus_parity_vs_chdb_inner() {
     log.push_str(&summary_line(&results));
     log.push('\n');
     std::fs::write(&log_path, &log).expect("write chdb sqllancer log");
-    write_coverage_report(&scratch.join("parity_coverage_chdb.md"), &results).ok();
+    write_coverage_report(&scratch.join("parity_coverage_chdb_sqllancer.md"), &results).ok();
     eprintln!("{}", summary_line(&results));
 
     let sqllancer: Vec<RunResult> = results
@@ -562,7 +571,7 @@ async fn sqllancer_corpus_parity_vs_chdb_inner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tpcds_full_result_parity_vs_chdb() {
     use support::chdb_engine::ChdbOracle;
-    use support::oracle_lane::run_fixture_suite;
+    use support::oracle_lane::run_fixture_suite_with_layouts;
     use support::tpcds_data::{TPCDS_TABLES, ensure_tpcds_fixture};
     use test_framework::queries::get_tpcds_test_queries;
 
@@ -572,13 +581,17 @@ async fn tpcds_full_result_parity_vs_chdb() {
     ensure_tpcds_fixture(&dir, sf);
     let chdb = ChdbOracle::new();
     chdb.load_parquet_dir(&dir, TPCDS_TABLES);
-    let results = run_fixture_suite(
+    let results = run_fixture_suite_with_layouts(
         &chdb,
         &dir,
         TPCDS_TABLES,
         "tpcds",
         &get_tpcds_test_queries(None, Some(1.0)),
         &[support::LoadMode::Full],
+        &support::with_layouts(
+            &test_framework::queries::QuerySet::Tpcds,
+            support::KEYED_LAYOUTS,
+        ),
         Clone::clone,
     )
     .await;
@@ -597,7 +610,7 @@ async fn chbench_load_mode_matrix_vs_chdb() {
         CHBENCH_TABLES, chbench_sql_for_datafusion, ensure_chbench_fixture,
     };
     use support::chdb_engine::ChdbOracle;
-    use support::oracle_lane::run_fixture_suite;
+    use support::oracle_lane::run_fixture_suite_with_layouts;
     use test_framework::queries::get_chbench_test_queries;
 
     let _session = CHDB_SESSION.lock().await;
@@ -606,13 +619,17 @@ async fn chbench_load_mode_matrix_vs_chdb() {
     ensure_chbench_fixture(&dir, warehouses);
     let chdb = ChdbOracle::new();
     chdb.load_parquet_dir(&dir, CHBENCH_TABLES);
-    let results = run_fixture_suite(
+    let results = run_fixture_suite_with_layouts(
         &chdb,
         &dir,
         CHBENCH_TABLES,
         "chbench",
         &get_chbench_test_queries(None),
         support::LoadMode::all(),
+        &support::with_layouts(
+            &test_framework::queries::QuerySet::ChBench,
+            support::KEYED_LAYOUTS,
+        ),
         |q| {
             Query::new(
                 Arc::clone(&q.name),
@@ -626,6 +643,8 @@ async fn chbench_load_mode_matrix_vs_chdb() {
         &results,
         &[],
         "cayenne_chdb_chbench_parity.log",
-        &format!("CH-benCHmark SF={warehouses} full|append|changes Cayenne vs chDB"),
+        &format!(
+            "CH-benCHmark SF={warehouses} full|append|changes x default and keyed layouts Cayenne vs chDB"
+        ),
     );
 }

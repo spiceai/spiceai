@@ -18,14 +18,44 @@ limitations under the License.
 // (the runtime's Cayenne catalog connector) can seed the adaptive-tuning knobs from
 // the same hardware-derived profile this accelerator path uses.
 pub(crate) mod autotune;
+mod catalog;
+pub mod cayenne_ddl;
 mod change_sink;
+mod hooks;
 mod imds;
+mod metastore;
+mod planning;
+pub mod store;
+use metastore::{
+    effective_state_location, location_datasets_url, object_native_data_unsupported,
+    object_native_location,
+};
+mod native_sidecar;
 pub mod partitioned_insert_strategy;
 pub mod s3;
 pub mod snapshot_engine;
+#[cfg(test)]
+mod table_create_tests;
+
+use cayenne::CayenneCteMaterializationPlanner;
+use data_accelerator_api::{CayenneOptimizerRules, LocalMergePlanInput};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::optimizer::OptimizerRule;
+use planning::{
+    CayennePhysicalCodec, insert_cayenne_cross_join_reassociation_rule,
+    insert_cayenne_cte_materialization, insert_cayenne_filter_propagation_rule,
+    insert_cayenne_inlist_to_range_rewrite, insert_cayenne_push_down_semi_join,
+};
+
+use cayenne::optimizer_rules::{
+    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
+    CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter,
+};
+use datafusion::common::TableReference;
+use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -37,7 +67,9 @@ use cayenne::{CayennePartitionCreator, ScanViewReuse};
 // connector, so both configuration surfaces refuse the same overlap. The delete-path
 // half — a metastore on disk that no parameter names — stays in this file, beside the
 // teardown it guards.
-use cayenne::metastore_layout::{fs_probe_path, is_local_path, overlapping_metastore_dir};
+use cayenne::metastore_layout::{
+    absolute_data_dir, fs_probe_path, overlapping_metastore_dir, resolved_data_dir,
+};
 use data_components::poly::PolyTableProvider;
 use datafusion::common::arrow::datatypes::SchemaRef;
 use datafusion::datasource::TableProvider;
@@ -50,7 +82,9 @@ use runtime_table_partition::provider::PartitionTableProvider;
 use snafu::prelude::*;
 use tokio::sync::OnceCell;
 use util::concat_arrays;
+use util::spice_paths::{absolute_dir, is_local_path};
 
+use crate::metastore::METASTORE_DB_FILE;
 use crate::s3::{S3_PARAMETERS, S3_PARAMS_LEN};
 use data_accelerator_api::FilePathError;
 use data_accelerator_api::snapshots::{
@@ -58,20 +92,20 @@ use data_accelerator_api::snapshots::{
 };
 use data_accelerator_api::spice_data_base_path;
 use data_accelerator_api::{
-    AccelerationSource, AcceleratorEngineRegistry, BootstrapStatus, DataAccelerator,
-    get_primary_keys_from_constraints,
+    AccelerationSource, BootstrapStatus, DataAccelerator, get_primary_keys_from_constraints,
 };
 use runtime_acceleration::Engine;
 use runtime_acceleration::OnSchemaChange;
-use runtime_acceleration::acceleration::{Acceleration, Mode, RefreshMode};
-use runtime_acceleration::acceleration_source::resolved_refresh_mode;
+use runtime_acceleration::acceleration::{Acceleration, Mode, RefreshMode, SettingsRebuild};
+use runtime_acceleration::acceleration_source::{
+    rebuilds_on_settings_change, resolved_refresh_mode,
+};
 use runtime_acceleration::sidecar::{AcceleratorSidecar, OpenOption};
 use runtime_acceleration::snapshot::{AccelerationEngine, AccelerationLayout};
 use runtime_checkpoint_api::CheckpointError;
-use runtime_checkpoint_sqlite::SqliteSidecar;
 use runtime_parameters::ParameterSpec;
 use search::index::native_vector::NativeVectorIndex;
-use spice_table::{Index, IndexLayer};
+use spice_table::{Index, IndexLayer, LayerWalk, find_concrete};
 use spicepod::acceleration as spicepod_acceleration;
 
 /// Metadata key to identify the accelerator type in the schema metadata.
@@ -114,6 +148,83 @@ pub enum Error {
         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     ))]
     PartitionedEvolutionUnsupported { dataset: Arc<str> },
+
+    #[snafu(display(
+        "Failed to load dataset {dataset} (cayenne): its acceleration data was written {}, but the dataset now sets {}. \
+        Cayenne does not re-partition existing acceleration data. \
+        To keep using the existing data, {}. \
+        To apply the new 'partition_by' instead, stop Spice, delete the acceleration data directory '{data_dir}' and the Cayenne metastore directory '{metadata_dir}', then start Spice to reload the dataset from the source. \
+        Other Cayenne datasets that use this metastore also reload from their sources. \
+        See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        stored_partitioning(stored),
+        configured_partition_by(configured),
+        restore_partition_by(stored)
+    ))]
+    PartitionByChanged {
+        dataset: Arc<str>,
+        /// The partition columns the stored data was written with; empty when it is unpartitioned.
+        stored: Vec<String>,
+        /// The dataset's `partition_by` expressions.
+        configured: Vec<String>,
+        data_dir: String,
+        metadata_dir: String,
+    },
+
+    /// [`Self::PartitionByChanged`] for a dataset the runtime would rebuild, but holds
+    /// until its source can be read (`SettingsRebuild::HeldUntilSourceReadable`): the
+    /// stored rows cannot be served under the new partitioning meanwhile.
+    #[snafu(display(
+        "Failed to load dataset {dataset} (cayenne): its acceleration data was written {}, but the dataset now sets {}. \
+        Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet. \
+        To keep using the existing data, {}. \
+        To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). \
+        See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        stored_partitioning(stored),
+        configured_partition_by(configured),
+        restore_partition_by(stored)
+    ))]
+    PartitionByChangeHeld {
+        dataset: Arc<str>,
+        /// The partition columns the stored data was written with; empty when it is unpartitioned.
+        stored: Vec<String>,
+        /// The dataset's `partition_by` expressions.
+        configured: Vec<String>,
+    },
+
+    /// The dataset's stored table was built with settings it cannot adopt in place, or
+    /// its data files no longer match the metastore, and its settings let it be rebuilt
+    /// from the source (`acceleration_source::rebuilds_on_settings_change`). Displays as
+    /// the catalog's cause clause, which the runtime's rebuild message embeds.
+    #[snafu(display("{source}"))]
+    SettingsChangeRequiresRebuild { source: cayenne::CatalogError },
+
+    /// The dataset's stored acceleration was written under a partitioning its
+    /// `partition_by` no longer has, and its settings let it be rebuilt from the source
+    /// (`acceleration_source::rebuilds_on_settings_change`). Worded as the cause clause the
+    /// runtime's rebuild message embeds, like the catalog's
+    /// `SettingsChangeRequiresRebuild`.
+    #[snafu(display(
+        "the existing acceleration of dataset '{dataset}' was built with settings it cannot adopt in place (`partition_by`: {} -> {})",
+        partitioning_setting_value(stored),
+        partitioning_setting_value(configured)
+    ))]
+    PartitionByChangeRequiresRebuild {
+        dataset: Arc<str>,
+        stored: Vec<String>,
+        configured: Vec<String>,
+    },
+
+    #[snafu(display(
+        "Failed to configure dataset {table_name} (cayenne): The acceleration data directory '{data_dir}' contains `runtime.state.location` '{state_dir}', which holds the Cayenne metastore. \
+        Recreating this dataset deletes its data directory, which would take the metastore — the catalog for every Cayenne dataset in this instance — with it. \
+        Set `runtime.state.location` to a directory outside every dataset's data directory, or set 'cayenne_file_path' for this dataset elsewhere. \
+        See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    StateLocationInsideDataDir {
+        table_name: String,
+        data_dir: String,
+        state_dir: String,
+    },
 
     #[snafu(display(
         "Failed to configure dataset {table_name} (cayenne): The acceleration data directory '{data_dir}' contains the Cayenne metastore directory '{metadata_dir}'. \
@@ -174,6 +285,53 @@ pub enum Error {
         table_name: String,
         data_dir: String,
         source: std::io::Error,
+    },
+
+    /// [`Self::AccelerationDataDirRemovalFailed`] for a previous acceleration stored
+    /// somewhere other than the configured location, whose files a recreate removes before
+    /// its rows, so the rows are still in the metastore.
+    #[snafu(display(
+        "Failed to recreate dataset '{table_name}' (cayenne): Could not delete the data directory '{data_dir}' of its previous acceleration ({source}). \
+        The Cayenne metastore still records that acceleration and '{data_dir}' may be partly deleted, so the dataset serves no accelerated data until a recreate completes — retrying it is safe and resumes from here. \
+        Check that Spice can write to '{data_dir}' and that nothing else is holding files open in it. \
+        See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    PreviousAccelerationDataDirRemovalFailed {
+        table_name: String,
+        data_dir: String,
+        source: std::io::Error,
+    },
+
+    /// The Cayenne metastore on disk was written by the Turso metastore. The metastore
+    /// is shared by every file-mode Cayenne dataset in the instance, so recovering means
+    /// rebuilding all of them.
+    #[snafu(display(
+        "Failed to load dataset '{dataset}' (cayenne): the Cayenne metastore '{metastore_path}' was written by the Turso metastore, which is no longer supported, so it cannot be opened. \
+        Stop Spice, remove `cayenne_metastore` from every dataset that sets it, delete the Cayenne metastore directory '{metadata_dir}', then start Spice to reload the datasets from their sources. \
+        Every Cayenne dataset that uses this metastore also reloads from its source. \
+        See: {CAYENNE_MIGRATION_DOCS}"
+    ))]
+    TursoMetastoreOnDisk {
+        dataset: Arc<str>,
+        metastore_path: String,
+        metadata_dir: String,
+    },
+
+    /// An object-store data path (an `s3://` `cayenne_file_path`, or
+    /// `cayenne_s3_zone_ids`) with `runtime.params.cayenne_vnext` off.
+    #[snafu(display("{}", object_store_data_path_refusal(dataset, path.as_deref())))]
+    ObjectStoreDataPathRefused {
+        dataset: Arc<str>,
+        /// The `cayenne_file_path` value; `None` when only `cayenne_s3_zone_ids` is set.
+        path: Option<String>,
+    },
+
+    /// A setting that data in the object-native location does not support yet, on
+    /// a file-mode dataset with `runtime.params.cayenne_vnext` enabled.
+    #[snafu(display("{}", setting_under_vnext_refusal(dataset, *setting)))]
+    SettingUnderVnextRefused {
+        dataset: Arc<str>,
+        setting: UnsupportedSetting,
     },
 
     #[snafu(display(
@@ -384,8 +542,26 @@ pub(crate) fn transform_schema_for_vortex(
     }
 }
 
+type FileCatalogCell = Arc<OnceCell<Arc<dyn cayenne::MetadataCatalog>>>;
+
 pub struct CayenneAccelerator {
-    catalog: Arc<OnceCell<Arc<dyn cayenne::MetadataCatalog>>>,
+    /// File-mode catalogs keyed by SQLite connection string (the metadata
+    /// directory). One accelerator may open more than one directory; each
+    /// directory is its own catalog so tables of the same name in different
+    /// directories do not collide.
+    catalogs: parking_lot::Mutex<HashMap<String, FileCatalogCell>>,
+    /// The object-native catalog, beside [`Self::catalogs`]: with
+    /// `runtime.params.cayenne_vnext: enabled`, new datasets go here while
+    /// datasets already in the SQL metastore stay there.
+    native_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    /// This instance's own object-native catalog, which no other instance reads:
+    /// under `runtime.params.cayenne_vnext`, `refresh_mode: caching` populations
+    /// live here, in `.spice/data/.instance/`, rather than in the shared location
+    /// (see [`metastore::object_native_location`]).
+    instance_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
+    /// the line is logged once per dataset, not on every metastore lookup.
+    vnext_notices: parking_lot::Mutex<HashSet<String>>,
     /// Separate catalog for `mode: memory` (in-RAM) tables, backed by an in-memory
     /// `SQLite` `memdb` metastore. File-mode and memory-mode tables cannot share one
     /// metastore (memory-mode data must never touch disk), so memory tables use this.
@@ -394,7 +570,15 @@ pub struct CayenneAccelerator {
     /// `memdb` metastore so separate instances (e.g. per-test runtimes) never share
     /// one in-memory database.
     instance_id: u64,
+    /// Local directories this instance has claimed in [`LOCAL_DIR_OWNERS`], so
+    /// [`Drop`] can release them. Keyed by the configured path; value is the
+    /// directory actually used (the configured path, or an instance-suffixed
+    /// sibling when another instance already owned it).
+    isolated_dirs: parking_lot::Mutex<HashMap<String, String>>,
     footer_cache_mb: Option<usize>,
+    /// The cluster membership of this process. A scheduler or executor keeps the
+    /// SQLite metastore under `cayenne_vnext` (see [`Self::metastore_type_for`]).
+    cluster_role: Option<runtime_component::ClusterRole>,
     /// The process-wide semaphore that bounds concurrent per-table background
     /// compactions, held here so the registration path can hand it to each
     /// table. Sized at `cpu_budget().cayenne_compaction_permits()` so a fleet of
@@ -402,6 +586,36 @@ pub struct CayenneAccelerator {
     /// on this one budget, including those created by `CREATE TABLE …
     /// PARTITIONED BY`, which belong to no accelerator.
     compaction_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Pins a snapshot reload hands from the replaced provider to the one the
+    /// factory creates, keyed by dataset. An entry lives only for that one
+    /// create: inserted before the factory runs, removed when the reload
+    /// completes or is dropped (`InheritedPinsEntry`).
+    inherited_snapshot_dir_pins:
+        parking_lot::Mutex<HashMap<datafusion::common::TableReference, cayenne::SnapshotDirPins>>,
+    /// The provider serving each dataset's restored snapshot, which the snapshot
+    /// engine quiesces before extracting a newer one.
+    serving_snapshot_providers: Arc<crate::snapshot_engine::ServingProviders>,
+}
+
+/// Removes a dataset's hand-off entry when dropped, so a reload the refresh
+/// runner cancels mid-create leaves no pins for a later create to inherit.
+struct InheritedPinsEntry<'a> {
+    slot: &'a parking_lot::Mutex<
+        HashMap<datafusion::common::TableReference, cayenne::SnapshotDirPins>,
+    >,
+    dataset: datafusion::common::TableReference,
+}
+
+impl Drop for InheritedPinsEntry<'_> {
+    fn drop(&mut self) {
+        self.slot.lock().remove(&self.dataset);
+    }
+}
+
+impl Drop for CayenneAccelerator {
+    fn drop(&mut self) {
+        self.release_local_dirs();
+    }
 }
 
 /// `(available, total)` permits of the fleet-wide compaction budget.
@@ -437,6 +651,25 @@ pub fn register_cayenne_telemetry() {
     // installed, because the cache must exist before any table is registered —
     // well before the real meter provider replaces the startup noop one.
     vortex_datafusion::register_segment_cache_metrics();
+
+    // --- Replicas: how far each dataset served from another instance's
+    // writes is behind them. Only a replica reports a dataset, so the series
+    // is absent on the instance that writes it.
+    let _ = meter
+        .u64_observable_gauge("dataset_acceleration_replica_lag_ms")
+        .with_description(
+            "On an instance that serves a dataset another instance writes: how long ago that instance published the oldest commit this one does not serve yet, or 0 when it serves every commit it has read. Absent on the writer.",
+        )
+        .with_unit("ms")
+        .with_callback(|obs| {
+            for (dataset, lag) in cayenne::replica_lags() {
+                obs.observe(
+                    u64::try_from(lag.as_millis()).unwrap_or(u64::MAX),
+                    &[opentelemetry::KeyValue::new("dataset", dataset)],
+                );
+            }
+        })
+        .build();
 
     // --- Process-global encode-concurrency budget ---
     let _ = meter
@@ -554,6 +787,40 @@ pub fn register_cayenne_telemetry() {
         .build();
 }
 
+const CAYENNE_METASTORE_CACHE_MB_PARAM: &str = "cayenne_metastore_cache_mb";
+const CAYENNE_METASTORE_MMAP_MB_PARAM: &str = "cayenne_metastore_mmap_mb";
+const CAYENNE_METASTORE_BUSY_TIMEOUT_MS_PARAM: &str = "cayenne_metastore_busy_timeout_ms";
+const CAYENNE_METASTORE_WAL_AUTOCHECKPOINT_PAGES_PARAM: &str =
+    "cayenne_metastore_wal_autocheckpoint_pages";
+const CAYENNE_METASTORE_WAL_TRUNCATE_THRESHOLD_MB_PARAM: &str =
+    "cayenne_metastore_wal_truncate_threshold_mb";
+const CAYENNE_METASTORE_AUTO_VACUUM_PARAM: &str = "cayenne_metastore_auto_vacuum";
+const CAYENNE_METASTORE_INCREMENTAL_VACUUM_PAGES_PARAM: &str =
+    "cayenne_metastore_incremental_vacuum_pages";
+
+fn log_applied_cayenne_param<V: std::fmt::Display>(key: &str, value: Option<V>) {
+    if let Some(value) = value {
+        tracing::info!(target: "runtime::builder", "Cayenne runtime tunable applied: runtime.params.{key}={value}");
+    }
+}
+
+fn parse_usize_runtime_param(params: &HashMap<String, String>, key: &str) -> Option<usize> {
+    let raw = params.get(key)?;
+    if raw.eq_ignore_ascii_case("usize::MAX") || raw.eq_ignore_ascii_case("max") {
+        return Some(usize::MAX);
+    }
+
+    match raw.parse::<usize>() {
+        Ok(value) => Some(value),
+        Err(e) => {
+            tracing::warn!(target: "runtime::builder",
+                "runtime.params.{key}={raw:?} is not a valid usize ({e}); using default"
+            );
+            None
+        }
+    }
+}
+
 impl Default for CayenneAccelerator {
     fn default() -> Self {
         Self::new()
@@ -564,22 +831,6 @@ impl Default for CayenneAccelerator {
 /// `fundu` for consistency with the other Spice duration knobs (e.g.
 /// `retention_period`). `None` when unset; a warning + `None` when present but
 /// unparseable.
-/// Resolve a `cayenne_goal_*` setpoint's raw string with global+override
-/// semantics: a per-dataset (`acceleration.params`) value OVERRIDES the
-/// runtime-level (`runtime.params`) global default. `None` when neither sets it —
-/// the legacy "no goal" case, where the controller stays on its signal-driven path.
-fn resolve_goal_raw<'a>(
-    acceleration: &'a Acceleration,
-    runtime_params: &'a std::collections::HashMap<String, String>,
-    key: &str,
-) -> Option<&'a str> {
-    acceleration
-        .params
-        .get(key)
-        .or_else(|| runtime_params.get(key))
-        .map(String::as_str)
-}
-
 /// Parse a goal duration setpoint (`5s`/`1m`/`250ms`) from its already-resolved
 /// raw value. `None` when unset; a warning + `None` when present but unparseable.
 /// `source_desc` names where the value applies, for the diagnostic.
@@ -612,6 +863,48 @@ fn parse_goal_f64(raw: Option<&str>, key: &str, source_desc: &str) -> Option<f64
             None
         }
     }
+}
+
+/// Resolve the runtime-wide `target_*` setpoints from `runtime.params`. Times are duration
+/// strings (`5s`/`1m`/`250ms`) and QPH is a number; an invalid value warns and is ignored.
+/// Query latency is stored in ms. QPH is a system-wide metric: a query (e.g. a join)
+/// spans datasets and is counted once globally. The convergence window paces how the
+/// loop chases the SLOs rather than declaring an outcome.
+fn parse_tuning_targets(
+    runtime_params: &std::collections::HashMap<String, String>,
+) -> data_accelerator_api::TuningTargets {
+    let duration = |key: &str| {
+        parse_goal_duration_secs(
+            runtime_params.get(key).map(String::as_str),
+            key,
+            "runtime.params",
+        )
+    };
+    data_accelerator_api::TuningTargets {
+        replication_lag_secs: duration("target_replication_lag"),
+        freshness_secs: duration("target_freshness"),
+        query_latency_ms: duration("target_query_latency").map(|secs| secs * 1000.0),
+        convergence_window_secs: duration("target_convergence_window"),
+        qph: parse_goal_f64(
+            runtime_params.get("target_qph").map(String::as_str),
+            "target_qph",
+            "runtime.params",
+        ),
+    }
+}
+
+/// The warning for a dataset that asked for adaptive tuning while background compaction is
+/// off. `targets_set` appends that the `target_*` targets are ignored too, so one message
+/// covers both.
+fn compaction_fallback_warning(table_name: &str, targets_set: bool) -> String {
+    let targets = if targets_set {
+        " The `runtime.params.target_*` targets are ignored too."
+    } else {
+        ""
+    };
+    format!(
+        "Dataset '{table_name}' cannot use adaptive tuning because `cayenne_compaction_background_interval_ms` is 0 and the tuner runs on the background compaction tick, so it uses static tuning even though `runtime.adaptive_tuning` is `enabled`.{targets} Set `cayenne_compaction_background_interval_ms` to a non-zero value to enable adaptive tuning for it."
+    )
 }
 
 const SMALL_WRITE_COMPACTION_TRIGGER_FILES: usize = 4;
@@ -767,46 +1060,109 @@ fn auto_tuned_config_is_newly_resolved(table_name: &str, fingerprint: u64) -> bo
     true
 }
 
+/// The retired-parameter warnings for `table_name` that have not been emitted yet: once per
+/// table per retired key, however often the table is re-resolved by an init retry or a hot
+/// reload, and again for a key a reload newly adds.
+fn unreported_retired_param_warnings<S: std::hash::BuildHasher>(
+    table_name: &str,
+    params: &HashMap<String, String, S>,
+) -> Vec<String> {
+    static REPORTED: LazyLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+        LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    spicepod::component::runtime::RETIRED_DATASET_TUNING_PARAMS
+        .iter()
+        .filter(|key| params.contains_key(**key))
+        .filter(|key| reported.insert((table_name.to_string(), (**key).to_string())))
+        .flat_map(|key| {
+            let only_this_key = HashMap::from([((*key).to_string(), String::new())]);
+            spicepod::component::runtime::retired_tuning_param_warnings(
+                "dataset",
+                table_name,
+                &only_this_key,
+                &[key],
+            )
+        })
+        .collect()
+}
+
 /// Default `WithinLag` for `refresh_mode: changes`, in milliseconds.
 const DEFAULT_CHANGES_SCAN_VIEW_LAG_MS: u64 = 1000;
 
-/// Process-wide `WithinLag` for **read-only** `refresh_mode: changes`, from
-/// `CAYENNE_SCAN_VIEW_FRESHNESS_MS` (default [`DEFAULT_CHANGES_SCAN_VIEW_LAG_MS`];
-/// `0` recaptures every scan). Cached so the env var is parsed — and an invalid
-/// value warned — once per process. Writable `changes` datasets (write-back)
-/// do not use this lag — see [`scan_view_reuse_for`].
-fn changes_scan_view_lag() -> Duration {
-    static CHANGES_SCAN_VIEW_LAG: LazyLock<Duration> = LazyLock::new(|| {
-        let ms = match std::env::var("CAYENNE_SCAN_VIEW_FRESHNESS_MS") {
-            Err(_) => DEFAULT_CHANGES_SCAN_VIEW_LAG_MS,
-            // A set-but-invalid value is a misconfiguration; warn (don't silently
-            // swallow it) before falling back, mirroring `parse_env_u64`. `{raw:?}`
-            // escapes control characters so untrusted input cannot inject log lines.
-            Ok(raw) => raw.trim().parse::<u64>().unwrap_or_else(|_| {
-                tracing::warn!("Ignoring invalid CAYENNE_SCAN_VIEW_FRESHNESS_MS={raw:?}: expected a non-negative integer (milliseconds); using default {DEFAULT_CHANGES_SCAN_VIEW_LAG_MS} ms.");
-                DEFAULT_CHANGES_SCAN_VIEW_LAG_MS
-            }),
-        };
-        Duration::from_millis(ms)
+/// The share of a freshness goal a reused scan view may lag by: the rest of the
+/// goal is the source's replication lag, the apply, and the query itself.
+const FRESHNESS_GOAL_SCAN_VIEW_SHARE: f64 = 1.0 / 8.0;
+
+/// `CAYENNE_SCAN_VIEW_FRESHNESS_MS` when set (`0` recaptures every scan),
+/// parsed — and an invalid value warned — once per process.
+fn configured_changes_scan_view_lag() -> Option<Duration> {
+    static CONFIGURED: LazyLock<Option<Duration>> = LazyLock::new(|| {
+        let raw = std::env::var("CAYENNE_SCAN_VIEW_FRESHNESS_MS").ok()?;
+        // A set-but-invalid value is a misconfiguration; warn (don't silently
+        // swallow it) before falling back, mirroring `parse_env_u64`. `{raw:?}`
+        // escapes control characters so untrusted input cannot inject log lines.
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            Some(Duration::from_millis(ms))
+        } else {
+            tracing::warn!(
+                "Ignoring invalid CAYENNE_SCAN_VIEW_FRESHNESS_MS={raw:?}: expected a non-negative integer (milliseconds); using the default bound ({DEFAULT_CHANGES_SCAN_VIEW_LAG_MS} ms, or an eighth of the freshness goal when adaptive tuning runs toward one, whichever is shorter)."
+            );
+            None
+        }
     });
-    *CHANGES_SCAN_VIEW_LAG
+    *CONFIGURED
+}
+
+/// `WithinLag` for **read-only** `refresh_mode: changes`: the configured
+/// `CAYENNE_SCAN_VIEW_FRESHNESS_MS`, else [`DEFAULT_CHANGES_SCAN_VIEW_LAG_MS`],
+/// tightened to [`FRESHNESS_GOAL_SCAN_VIEW_SHARE`] of the freshness goal the
+/// closed-loop tuner runs toward (`runtime.params.target_freshness`) when one
+/// is set. A query reads rows only as fresh as its reused view, so a fixed
+/// one-second lag spends half of a two-second goal before the data is even
+/// applied. Writable `changes` datasets (write-back) do not use this lag — see
+/// [`scan_view_reuse_for`].
+fn changes_scan_view_lag(freshness_goal_secs: Option<f64>) -> Duration {
+    if let Some(configured) = configured_changes_scan_view_lag() {
+        return configured;
+    }
+    let default = Duration::from_millis(DEFAULT_CHANGES_SCAN_VIEW_LAG_MS);
+    freshness_goal_secs
+        .filter(|secs| *secs > 0.0)
+        .and_then(|secs| Duration::try_from_secs_f64(secs * FRESHNESS_GOAL_SCAN_VIEW_SHARE).ok())
+        .map_or(default, |share| default.min(share))
 }
 
 /// `WithinLag` only for **read-only** `refresh_mode: changes` (analytical CDC
 /// replicas that batch applies). Everything else — `full` / `append` /
 /// `snapshot` / `caching`, and **writable** `changes` (write-back UPDATE/DML)
 /// — is [`ScanViewReuse::UntilInvalidated`], so a mutation cannot read a
-/// lag-cached view of its own table.
-fn scan_view_reuse_for(source: &dyn AccelerationSource) -> ScanViewReuse {
+/// lag-cached view of its own table. `freshness_goal_secs` is the goal the
+/// table's closed-loop tuner runs toward, `None` when it runs toward none.
+fn scan_view_reuse_for(
+    source: &dyn AccelerationSource,
+    freshness_goal_secs: Option<f64>,
+) -> ScanViewReuse {
     let is_readonly_changes = !source.allows_write()
         && source.acceleration().is_some_and(|acceleration| {
             resolved_refresh_mode(source, acceleration) == RefreshMode::Changes
         });
     if is_readonly_changes {
-        ScanViewReuse::WithinLag(changes_scan_view_lag())
+        ScanViewReuse::WithinLag(changes_scan_view_lag(freshness_goal_secs))
     } else {
         ScanViewReuse::UntilInvalidated
     }
+}
+
+/// The freshness goal a table's closed-loop tuner runs toward: none unless the
+/// tuner runs for it (a target alone never enables it).
+fn tuner_freshness_goal_secs(config: &cayenne::metadata::VortexConfig) -> Option<f64> {
+    config
+        .dynamic_tuning
+        .then_some(config.goal_freshness_secs)
+        .flatten()
 }
 
 /// How a dataset's refresh mode writes to its Cayenne table. The three shapes want
@@ -1004,7 +1360,7 @@ fn refresh_write_profile(
 /// `cdc_durability: memory`) are for. It is also exactly the set of tables that can
 /// reach the off-pool in-memory CDC tier, so the runtime builder gates the tier's
 /// aggregate byte budget — and the reduced query-pool default that leaves room for
-/// it — on a pod containing one (see `builder::CayenneWorkload`).
+/// it — on a pod containing one (see `runtime_acceleration::CayenneWorkload`).
 fn uses_small_write_refresh_profile(
     source: &dyn AccelerationSource,
     acceleration: &Acceleration,
@@ -1052,9 +1408,161 @@ fn build_workload_profile(
     )
 }
 
-/// The `SQLite`/Turso database a Cayenne metastore lives in, inside its metadata
-/// directory. Every metastore connection string in this file ends in this name.
-const METASTORE_DB_FILE: &str = "cayenne.db";
+/// Whether opening the dataset's stored table reported settings it cannot adopt in
+/// place for a dataset that is rebuilt rather than kept. The catalog error arrives
+/// wrapped by the table-provider build, so the whole chain is searched.
+/// The error of removing a previous acceleration's files before its rows
+/// ([`CayenneAccelerator::drop_table`] for a table stored elsewhere): a failed removal
+/// leaves the rows in the metastore, which [`Error::PreviousAccelerationDataDirRemovalFailed`]
+/// says, where [`Error::AccelerationDataDirRemovalFailed`] says they are gone.
+fn previous_acceleration_still_recorded(
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    match error.downcast::<Error>() {
+        Ok(error) => match *error {
+            Error::AccelerationDataDirRemovalFailed {
+                table_name,
+                data_dir,
+                source,
+            } => Box::new(Error::PreviousAccelerationDataDirRemovalFailed {
+                table_name,
+                data_dir,
+                source,
+            }),
+            other => Box::new(other),
+        },
+        Err(error) => error,
+    }
+}
+
+fn requires_rebuild(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<Error>(),
+            Some(
+                Error::SettingsChangeRequiresRebuild { .. }
+                    | Error::PartitionByChangeRequiresRebuild { .. }
+            )
+        ) || matches!(
+            error.downcast_ref::<cayenne::CatalogError>(),
+            Some(
+                cayenne::CatalogError::SettingsChangeRequiresRebuild { .. }
+                    | cayenne::CatalogError::StoredDataFilesRequireRebuild { .. }
+            )
+        )
+    })
+}
+
+/// The source `declared` describes, for app `app`: its `from`, the connection
+/// settings that identify it, and the source of each table it reads.
+fn source_definition(
+    app: &str,
+    declared: &runtime_acceleration::SourceDefinition,
+) -> cayenne::DatasetDefinition {
+    use secrecy::ExposeSecret;
+    let mut definition = cayenne::DatasetDefinition::new(app)
+        .with_setting("from", &declared.from)
+        .with_connection(declared.connection.iter().map(|setting| {
+            (
+                setting.name.as_str(),
+                setting.value.expose_secret(),
+                setting.secret,
+            )
+        }));
+    for (table, read) in &declared.reads {
+        definition = definition.with_read(table, &source_definition(app, read));
+    }
+    definition
+}
+
+/// Whether opening the dataset's stored table failed on a setting the table
+/// cannot change, which no retry with the same Spicepod can clear. The catalog
+/// error arrives wrapped by the table-provider build, so the whole chain is
+/// searched.
+fn rejects_stored_table(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<cayenne::CatalogError>(),
+            Some(
+                cayenne::CatalogError::PkConflictDetectionEnabledOnExistingTable { .. }
+                    | cayenne::CatalogError::PkConflictDetectionChangeHeld { .. }
+                    | cayenne::CatalogError::DefinitionChanged { .. }
+            )
+        )
+    })
+}
+
+/// The object-store prefixes holding a stored table's files: the table's own, and each
+/// of its partitions' child tables', which write under `{path}/{table_id}/`. Read before
+/// the table is dropped, while the catalog still has the child tables.
+///
+/// # Errors
+///
+/// Any catalog read that fails, other than a child table name that is not there: the
+/// caller drops nothing then, so the prefixes can still be read when it is retried.
+async fn object_store_table_prefixes(
+    catalog: &dyn cayenne::MetadataCatalog,
+    table_name: &str,
+    table: &cayenne::metadata::TableMetadata,
+) -> std::result::Result<Vec<String>, cayenne::CatalogError> {
+    let prefix = |path: &str, table_id: &str| format!("{}/{table_id}/", path.trim_end_matches('/'));
+    let mut prefixes = vec![prefix(&table.path, &table.table_id)];
+    for partition in catalog.get_partitions(&table.table_id).await? {
+        for child_name in [
+            cayenne::partition_naming::partition_child_table_name(
+                table_name,
+                &partition.composite_key(),
+            ),
+            cayenne::partition_naming::legacy_partition_child_table_name(
+                table_name,
+                &partition.partition_values,
+            ),
+        ] {
+            match catalog.get_table(&child_name).await {
+                Ok(child) if child.path == partition.path => {
+                    prefixes.push(prefix(&child.path, &child.table_id));
+                    break;
+                }
+                Ok(_) | Err(cayenne::CatalogError::TableNotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(prefixes)
+}
+
+/// The warning an operator reads when a dataset's acceleration was recreated, and the
+/// files of the previous one, in an object store, are left in place under `prefixes`.
+fn previous_acceleration_left_in_place_warning(table_name: &str, prefixes: &[String]) -> String {
+    format!(
+        "Dataset '{table_name}' recreated its acceleration, and the files of the previous one were not removed from the object store, so they keep using storage. Delete the objects under {}, and under the same paths in any other S3 Express One Zone bucket the dataset replicates to, to reclaim it.",
+        prefixes
+            .iter()
+            .map(|prefix| format!("'{prefix}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Whether the runtime holds this registration's rebuild for changed settings until its
+/// source can be read ([`SettingsRebuild::HeldUntilSourceReadable`]).
+fn rebuild_held(acceleration: Option<&Acceleration>) -> bool {
+    acceleration.is_some_and(|acceleration| {
+        acceleration.settings_rebuild == SettingsRebuild::HeldUntilSourceReadable
+    })
+}
+
+/// The lock at the root of a local conditional-write store, where the
+/// object-native metastore keeps its log.
+const OBJECT_STORE_ROOT_LOCK: &str = ".spice-object-store-occ.lock";
+
+/// The directory, under the object-native metastore's prefix in a local state
+/// location, that holds its catalog and datasets (`<prefix>/v1/`).
+const OBJECT_NATIVE_STORE_DIR: &str = "v1";
+
+/// Where a user with a Turso-written Cayenne metastore learns how to move off it.
+const CAYENNE_MIGRATION_DOCS: &str =
+    "https://spiceai.org/docs/components/data-accelerators/cayenne/migration";
 
 /// True for the metastore database or one of the sidecars `SQLite` keeps beside it
 /// (`-wal`, `-shm`, `-journal`). Any of them means a catalog lives in this directory:
@@ -1063,7 +1571,14 @@ const METASTORE_DB_FILE: &str = "cayenne.db";
 ///
 /// The suffix must start with `-`, so a dataset directory that happens to be named
 /// `cayenne.db.backup` is not mistaken for one.
-fn is_metastore_file(file_name: &std::ffi::OsStr) -> bool {
+///
+/// With `object_native` (`runtime.params.cayenne_vnext` enabled), the lock at the root
+/// of a local conditional-write store marks one too: the object-native metastore keeps
+/// its log there. With the flag off nothing reads that log, so it is not a metastore.
+fn is_metastore_file(file_name: &std::ffi::OsStr, object_native: bool) -> bool {
+    if object_native && file_name == OBJECT_STORE_ROOT_LOCK {
+        return true;
+    }
     match file_name.to_string_lossy().strip_prefix(METASTORE_DB_FILE) {
         Some(sidecar) => sidecar.is_empty() || sidecar.starts_with('-'),
         None => false,
@@ -1100,7 +1615,10 @@ fn is_metastore_file(file_name: &std::ffi::OsStr) -> bool {
 /// The walk is linear in the entries under `data_dir` — the work the `remove_dir_all`
 /// immediately after it was going to do regardless. A missing `data_dir` is not an error
 /// here, so the removal is left to report it.
-async fn metastore_file_under(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+async fn metastore_file_under(
+    data_dir: &Path,
+    object_native: bool,
+) -> std::io::Result<Option<PathBuf>> {
     let root = match tokio::fs::symlink_metadata(data_dir).await {
         // A `data_dir` that is itself a link is dereferenced once and then walked. The
         // teardown unlinks the link and the caller recreates a real, empty directory in
@@ -1145,7 +1663,7 @@ async fn metastore_file_under(data_dir: &Path) -> std::io::Result<Option<PathBuf
 
             if file_type.is_dir() {
                 pending.push(entry.path());
-            } else if is_metastore_file(&entry.file_name()) {
+            } else if is_metastore_file(&entry.file_name(), object_native) {
                 // Classified by name before the link check, because the name is what a
                 // `cayenne_metadata_dir` points at: SQLite opens the database through a
                 // link occupying it just as it does a file, and the teardown unlinks the
@@ -1154,7 +1672,7 @@ async fn metastore_file_under(data_dir: &Path) -> std::io::Result<Option<PathBuf
                 // helper's subject being a link to a metadata *directory*.
                 return Ok(Some(entry.path()));
             } else if file_type.is_symlink()
-                && let Some(aliased) = catalog_directly_inside(&entry.path()).await?
+                && let Some(aliased) = catalog_directly_inside(&entry.path(), object_native).await?
             {
                 return Ok(Some(aliased));
             }
@@ -1171,7 +1689,10 @@ async fn metastore_file_under(data_dir: &Path) -> std::io::Result<Option<PathBuf
 /// [`metastore_file_under`]: this answers only "is this link an alias for a metadata
 /// directory", the shape that costs a catalog its name when the link is unlinked. A link
 /// resolving to a file, to nothing, or to a directory with no catalog in it is not one.
-async fn catalog_directly_inside(link: &Path) -> std::io::Result<Option<PathBuf>> {
+async fn catalog_directly_inside(
+    link: &Path,
+    object_native: bool,
+) -> std::io::Result<Option<PathBuf>> {
     match tokio::fs::metadata(link).await {
         Ok(metadata) if metadata.is_dir() => {}
         // A dangling link, or one naming a file, aliases no metadata directory.
@@ -1186,7 +1707,7 @@ async fn catalog_directly_inside(link: &Path) -> std::io::Result<Option<PathBuf>
         Err(error) => return Err(error),
     };
     while let Some(entry) = entries.next_entry().await? {
-        if !is_metastore_file(&entry.file_name()) {
+        if !is_metastore_file(&entry.file_name(), object_native) {
             continue;
         }
         // Reports on the entry itself, as the main walk's does; an entry that vanished
@@ -1208,11 +1729,46 @@ async fn catalog_directly_inside(link: &Path) -> std::io::Result<Option<PathBuf>
     Ok(None)
 }
 
-/// Async equivalent of [`Path::exists`]: `true` only when the path is present.
-/// I/O errors (including permission denied) are `false`, matching `Path::exists`,
-/// so converting the accelerator's existence gates does not change who proceeds.
+/// Removes everything under `dir` but `kept`, a path inside it, and the
+/// directories on the way to it.
+async fn remove_all_but(dir: &Path, kept: &Path) -> std::io::Result<()> {
+    let dir = tokio::fs::canonicalize(dir).await?;
+    let mut entries = tokio::fs::read_dir(&dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path == kept {
+            continue;
+        }
+        let file_type = entry.file_type().await?;
+        if file_type.is_dir() && kept.starts_with(&path) {
+            Box::pin(remove_all_but(&path, kept)).await?;
+        } else if file_type.is_dir() {
+            tokio::fs::remove_dir_all(&path).await?;
+        } else {
+            tokio::fs::remove_file(&path).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn path_exists(path: impl AsRef<Path>) -> bool {
     matches!(tokio::fs::try_exists(path).await, Ok(true))
+}
+
+/// Whether the local directory `inner` lies inside the local directory `outer` as the
+/// filesystem resolves them ([`resolved_data_dir`]): through a symlink that aliases
+/// `outer` too. Paths compare component by component, so `/data/orders2` is not inside
+/// `/data/orders`. An object-store location lies inside nothing local.
+async fn lies_inside(inner: &str, outer: &str) -> std::io::Result<bool> {
+    Ok(
+        match (
+            resolved_data_dir(inner).await?,
+            resolved_data_dir(outer).await?,
+        ) {
+            (Some(inner), Some(outer)) => inner.starts_with(outer),
+            _ => false,
+        },
+    )
 }
 
 /// Process-wide counter giving each [`CayenneAccelerator`] instance a unique id,
@@ -1220,6 +1776,26 @@ async fn path_exists(path: impl AsRef<Path>) -> bool {
 /// share one in-memory database.
 static CAYENNE_ACCELERATOR_INSTANCE_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Which accelerator instance currently owns each local Cayenne directory in
+/// this process. Two instances that would otherwise open the same `cayenne.db`
+/// (the default `.spice/data/metadata`, or a `cayenne_file_path` copied to every
+/// in-process cluster executor) must not share a catalog: tables are unique on
+/// name, so the second instance would serve the first's rows.
+static LOCAL_DIR_OWNERS: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// A stable key for a local directory: absolute, with a `file://` scheme
+/// stripped and no trailing slash. Directories that do not exist yet compare
+/// lexically; existing ones are not canonicalized so a symlink stays as
+/// configured (the same rule [`absolute_dir`] uses).
+fn local_dir_key(dir: &str) -> String {
+    let probed = fs_probe_path(dir);
+    absolute_dir(probed).map_or_else(
+        |_| probed.trim_end_matches('/').to_string(),
+        |path| path.to_string_lossy().trim_end_matches('/').to_string(),
+    )
+}
 
 impl CayenneAccelerator {
     /// Builds the engine with no footer cache configured.
@@ -1234,7 +1810,9 @@ impl CayenneAccelerator {
     /// by the time they reach here there is nothing left to reject.
     #[must_use]
     pub fn from_runtime_config(config: &data_accelerator_api::CayenneRuntimeConfig) -> Self {
-        Self::with_footer_cache_mb(config.footer_cache_mb)
+        let mut accelerator = Self::with_footer_cache_mb(config.footer_cache_mb);
+        accelerator.cluster_role.clone_from(&config.cluster_role);
+        accelerator
     }
 
     /// The footer-cache size this engine was configured with.
@@ -1246,13 +1824,125 @@ impl CayenneAccelerator {
     #[must_use]
     pub fn with_footer_cache_mb(footer_cache_mb: Option<usize>) -> Self {
         Self {
-            catalog: Arc::new(OnceCell::new()),
+            catalogs: parking_lot::Mutex::new(HashMap::new()),
+            native_catalog: Arc::new(OnceCell::new()),
+            instance_catalog: Arc::new(OnceCell::new()),
+            vnext_notices: parking_lot::Mutex::new(HashSet::new()),
             memory_catalog: Arc::new(OnceCell::new()),
             instance_id: CAYENNE_ACCELERATOR_INSTANCE_COUNTER
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            isolated_dirs: parking_lot::Mutex::new(HashMap::new()),
             footer_cache_mb,
+            cluster_role: None,
             compaction_semaphore: cayenne::compaction_budget(),
+            inherited_snapshot_dir_pins: parking_lot::Mutex::new(HashMap::new()),
+            serving_snapshot_providers: Arc::default(),
         }
+    }
+
+    /// The directory this instance should use for `dir`. A local path another
+    /// accelerator instance in this process already opened is placed beside it
+    /// as `{dir}-instance-{id}` so the two catalogs do not share tables. Object
+    /// store URLs and a path this instance already claimed are unchanged. A
+    /// dropped instance releases its claim, so a later accelerator reopening
+    /// the same directories (a restart) finds the original path.
+    ///
+    /// Ownership is keyed without a trailing slash so `/data/orders` and
+    /// `/data/orders/` are the same directory. The returned path keeps the
+    /// caller's trailing slash: data dirs are `{base}/{dataset}/`, and callers
+    /// treat that suffix as part of the path contract.
+    fn isolate_local_dir(&self, dir: &str) -> String {
+        if !is_local_path(dir) {
+            return dir.to_string();
+        }
+        let key = local_dir_key(dir);
+        {
+            let isolated = self.isolated_dirs.lock();
+            if let Some(actual) = isolated.get(&key) {
+                return actual.clone();
+            }
+        }
+
+        let trimmed = dir.trim_end_matches('/');
+        let with_dir_slash = |path: String| {
+            if dir.ends_with('/') && !path.ends_with('/') {
+                format!("{path}/")
+            } else {
+                path
+            }
+        };
+        let actual = {
+            let mut owners = LOCAL_DIR_OWNERS.lock();
+            match owners.get(&key).copied() {
+                Some(id) if id != self.instance_id => {
+                    let isolated = format!("{trimmed}-instance-{}", self.instance_id);
+                    owners.insert(local_dir_key(&isolated), self.instance_id);
+                    with_dir_slash(isolated)
+                }
+                _ => {
+                    owners.insert(key.clone(), self.instance_id);
+                    dir.to_string()
+                }
+            }
+        };
+        self.isolated_dirs.lock().insert(key, actual.clone());
+        actual
+    }
+
+    /// Releases every local directory this instance claimed in
+    /// [`LOCAL_DIR_OWNERS`], so the next accelerator in this process (a
+    /// restarted `Runtime`) reopens the configured paths rather than an
+    /// instance-suffixed sibling. [`DataAccelerator::shutdown`] calls it because
+    /// tables and background tasks can keep the engine alive after its
+    /// `Runtime` shuts down; [`Drop`] calls it for an instance never shut down.
+    fn release_local_dirs(&self) {
+        // Take the claims first so this lock is not held with
+        // [`LOCAL_DIR_OWNERS`]: [`Self::isolate_local_dir`] takes the owners
+        // lock, then this map.
+        let claimed = std::mem::take(&mut *self.isolated_dirs.lock());
+        if claimed.is_empty() {
+            return;
+        }
+        let mut owners = LOCAL_DIR_OWNERS.lock();
+        for (key, actual) in claimed {
+            if owners.get(&key).copied() == Some(self.instance_id) {
+                owners.remove(&key);
+            }
+            let actual_key = local_dir_key(&actual);
+            if owners.get(&actual_key).copied() == Some(self.instance_id) {
+                owners.remove(&actual_key);
+            }
+        }
+    }
+
+    /// Shuts down every catalog this instance opened.
+    async fn shutdown_catalogs(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let catalogs: Vec<Arc<dyn cayenne::MetadataCatalog>> = self
+            .catalogs
+            .lock()
+            .values()
+            .filter_map(|cell| cell.get().map(Arc::clone))
+            .collect();
+        let memory_catalog = self.memory_catalog.get().map(Arc::clone);
+
+        if catalogs.is_empty() && memory_catalog.is_none() {
+            tracing::debug!("Cayenne catalog was never initialized, skipping shutdown");
+            return Ok(());
+        }
+
+        for catalog in catalogs.into_iter().chain(memory_catalog) {
+            catalog.shutdown().await.map_err(|e| {
+                tracing::warn!("Failed to shutdown Cayenne catalog: {e}");
+                Box::new(e) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::resolve_metadata_dir`] after [`Self::isolate_local_dir`], so two
+    /// accelerator instances in one process do not share a catalog file.
+    fn metadata_dir_for(&self, acceleration: Option<&Acceleration>) -> String {
+        self.isolate_local_dir(&Self::resolve_metadata_dir(acceleration))
     }
 
     /// Returns the `Cayenne` data directory path that would be used for a file-based `Cayenne` accelerator from this dataset.
@@ -1275,6 +1965,14 @@ impl CayenneAccelerator {
     /// and [`Error::InvalidConfiguration`] when it is not file-accelerated — a memory-mode
     /// table has no data directory to name.
     pub fn cayenne_data_dir(&self, source: &dyn AccelerationSource) -> Result<String> {
+        Ok(self.isolate_local_dir(&Self::configured_cayenne_data_dir(source)?))
+    }
+
+    /// The data directory the Spicepod names, before this instance isolates it
+    /// from another accelerator in the same process. Hardware detection and S3
+    /// path classification use this so they do not claim the directory as a
+    /// throwaway instance.
+    fn configured_cayenne_data_dir(source: &dyn AccelerationSource) -> Result<String> {
         if !source.is_file_accelerated() {
             return Err(Error::InvalidConfiguration {
                 detail: Arc::from("Dataset is not file accelerated"),
@@ -1287,11 +1985,12 @@ impl CayenneAccelerator {
             });
         };
 
+        Self::ensure_data_path_supported(source)?;
         let acceleration_params = acceleration.params.clone();
         let dataset_name = source.name().to_string().replace(['.', '/'], "_");
 
         if let Some(custom_path) = acceleration_params.get("cayenne_file_path") {
-            return Self::resolve_custom_data_path(&dataset_name, custom_path);
+            return Ok(Self::resolve_custom_data_path(&dataset_name, custom_path));
         }
 
         if let Some(zone_ids) = acceleration_params.get("cayenne_s3_zone_ids") {
@@ -1319,6 +2018,7 @@ impl CayenneAccelerator {
     /// Returns a vector of S3 paths, one for each zone. The first zone is the primary zone
     /// used for reads; all zones are used for writes (ACID replication).
     fn cayenne_data_dirs_multi_zone(&self, source: &dyn AccelerationSource) -> Result<Vec<String>> {
+        Self::ensure_data_path_supported(source)?;
         let zone_ids = s3::get_s3_zone_ids(source).context(S3Snafu)?;
         if zone_ids.is_empty() {
             // No multi-zone config, return single path
@@ -1354,10 +2054,9 @@ impl CayenneAccelerator {
         paths
     }
 
-    fn resolve_custom_data_path(dataset_name: &str, custom_path: &str) -> Result<String> {
-        s3::validate_file_path(custom_path).context(S3Snafu)?;
+    fn resolve_custom_data_path(dataset_name: &str, custom_path: &str) -> String {
         let base = custom_path.trim_end_matches('/');
-        Ok(format!("{base}/{dataset_name}/"))
+        format!("{base}/{dataset_name}/")
     }
 
     fn resolve_auto_s3_data_path(
@@ -1374,65 +2073,23 @@ impl CayenneAccelerator {
         format!("{}/{dataset_name}/", spice_data_base_path())
     }
 
-    /// Resolves the metadata directory for Cayenne catalog storage.
+    /// The directory the Cayenne catalog is stored in for `acceleration`.
     ///
-    /// Priority order:
-    /// 1. `cayenne_metadata_dir` - Explicit custom metadata directory
-    /// 2. `{cayenne_file_path}/metadata` - When `cayenne_file_path` is a local path (not S3)
-    /// 3. `{spice_data_base_path()}/metadata` - Default location
-    ///
-    /// Note: S3 paths are excluded because `SQLite` (used for metadata catalog) cannot run on object storage.
+    /// The rule is [`util::spice_paths::cayenne_metastore_dir`], which the
+    /// Spicepod validation in `app` applies to the same parameters, so a
+    /// configuration that passes validation resolves here to the directory it was
+    /// validated against.
     pub(crate) fn resolve_metadata_dir(acceleration: Option<&Acceleration>) -> String {
-        let Some(accel) = acceleration else {
-            return format!("{}/metadata", spice_data_base_path());
+        let params = acceleration.map(|accel| &accel.params);
+        let param = |key: &str| {
+            params
+                .and_then(|params| params.get(key))
+                .map(String::as_str)
         };
-
-        if let Some(custom_dir) = accel.params.get("cayenne_metadata_dir") {
-            return custom_dir.clone();
-        }
-
-        if let Some(file_path) = accel.params.get("cayenne_file_path")
-            && is_local_path(file_path)
-        {
-            let base = file_path.trim_end_matches('/');
-            return format!("{base}/metadata");
-        }
-
-        format!("{}/metadata", spice_data_base_path())
-    }
-
-    /// Refuse a configuration whose recreate would delete the shared metastore — see
-    /// [`overlapping_metastore_dir`] for the shape and how the defaults reach it.
-    ///
-    /// Called at open time, where the operator can still fix the spicepod, and again
-    /// immediately before each recursive delete: at open time neither directory need
-    /// exist yet, so the resolution falls back to a lexical one, and an overlap that
-    /// only a symlink reveals appears once the directories are real.
-    ///
-    /// A path that cannot be placed refuses the recreate. The guard's whole job is to
-    /// prove the delete cannot reach the metastore, and it cannot prove that about a
-    /// path it failed to resolve.
-    async fn ensure_metastore_outside_data_dir(
-        source: &dyn AccelerationSource,
-        data_dir: &str,
-    ) -> Result<()> {
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
-        let overlap = overlapping_metastore_dir(data_dir, &metadata_dir)
-            .await
-            .map_err(|source_error| Error::CayenneDirsUnresolvable {
-                table_name: source.name().to_string(),
-                data_dir: data_dir.to_string(),
-                metadata_dir: metadata_dir.clone(),
-                source: source_error,
-            })?;
-        if let Some((data, metadata)) = overlap {
-            return Err(Error::MetastoreInsideDataDir {
-                table_name: source.name().to_string(),
-                data_dir: data.to_string_lossy().into_owned(),
-                metadata_dir: metadata.to_string_lossy().into_owned(),
-            });
-        }
-        Ok(())
+        util::spice_paths::cayenne_metastore_dir(
+            param("cayenne_file_path"),
+            param("cayenne_metadata_dir"),
+        )
     }
 
     /// Delete an acceleration's data directory, having first proved it holds no Cayenne
@@ -1455,13 +2112,67 @@ impl CayenneAccelerator {
         Self::ensure_metastore_outside_data_dir(source, data_dir).await?;
         Self::ensure_no_catalog_under_data_dir(source, data_dir).await?;
 
-        tokio::fs::remove_dir_all(data_dir)
-            .await
-            .map_err(|source_error| Error::AccelerationDataDirRemovalFailed {
-                table_name: source.name().to_string(),
-                data_dir: data_dir.to_string(),
-                source: source_error,
-            })?;
+        let failed = |source_error| Error::AccelerationDataDirRemovalFailed {
+            table_name: source.name().to_string(),
+            data_dir: data_dir.to_string(),
+            source: source_error,
+        };
+        // The state location, or the object-native metastore in it, can be inside
+        // this directory: a dataset named `cayenne` keeps its data in
+        // `.spice/data/cayenne/` by default, which is also where the default
+        // location's object-native metastore keeps everything (`v1/`), and a location
+        // can be configured inside any dataset's directory. Whichever of them is inside
+        // is kept, with the path to it, and the rest is removed: the dataset's own
+        // tables are directories named by table id, never `v1`.
+        if let Some(kept) = Self::state_kept_under(source, Path::new(data_dir)).await {
+            remove_all_but(Path::new(data_dir), &kept)
+                .await
+                .map_err(failed)?;
+            return Ok(());
+        }
+        tokio::fs::remove_dir_all(data_dir).await.map_err(failed)?;
+        Ok(())
+    }
+
+    /// The local state location, or the object-native metastore in it
+    /// (`<location>/cayenne/v1`), when it is inside `data_dir`: the location when it
+    /// is, else the metastore when that is. `None` for a location in an object store,
+    /// or one that `data_dir` does not contain.
+    async fn state_kept_under(source: &dyn AccelerationSource, data_dir: &Path) -> Option<PathBuf> {
+        let location = effective_state_location(&source.app()).ok()?;
+        let location = url::Url::parse(&location.location)
+            .ok()?
+            .to_file_path()
+            .ok()?;
+        let data_dir = tokio::fs::canonicalize(data_dir).await.ok()?;
+        let location = tokio::fs::canonicalize(&location).await.unwrap_or(location);
+        if location != data_dir && location.starts_with(&data_dir) {
+            return Some(location);
+        }
+        let store = location.join("cayenne").join(OBJECT_NATIVE_STORE_DIR);
+        (store.starts_with(&data_dir) && path_exists(&store).await).then_some(store)
+    }
+
+    /// Removes each local directory among `dirs` that exists, through
+    /// [`Self::remove_acceleration_data_dir`], to recreate `table_name`'s acceleration. A
+    /// local location can be spelled as a `file://` URI: the directory it names is what
+    /// exists, and what is removed.
+    async fn remove_local_data_dirs(
+        source: &dyn AccelerationSource,
+        table_name: &str,
+        dirs: &[String],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for dir in dirs {
+            if let Some(local_dir) = absolute_data_dir(dir).boxed()?
+                && path_exists(&local_dir).await
+            {
+                let local_dir = local_dir.to_string_lossy().into_owned();
+                Self::remove_acceleration_data_dir(source, &local_dir).await?;
+                tracing::info!(
+                    "Removed the Cayenne data directory '{local_dir}' of dataset '{table_name}' to recreate its acceleration"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1489,7 +2200,7 @@ impl CayenneAccelerator {
         source: &dyn AccelerationSource,
         data_dir: &str,
     ) -> Result<()> {
-        let found = metastore_file_under(Path::new(data_dir))
+        let found = metastore_file_under(Path::new(data_dir), Self::vnext_enabled(source)?)
             .await
             .map_err(|source_error| Error::MetastoreScanFailed {
                 table_name: source.name().to_string(),
@@ -1610,7 +2321,10 @@ impl CayenneAccelerator {
             // Unknown — correct, since the storage-aware file-size override below
             // is skipped for object stores. `*_dir` may be a `file://` URI, so
             // strip the scheme before probing the real filesystem path.
-            let data_dir = CayenneAccelerator::new().cayenne_data_dir(source).ok();
+            // An object-store data path has no local volume to probe.
+            let data_dir = Self::configured_cayenne_data_dir(source)
+                .ok()
+                .filter(|dir| !cayenne::is_object_store_path(dir));
             let metadata_dir = CayenneAccelerator::resolve_metadata_dir(Some(acceleration));
             let hw = autotune::HardwareProfile::detect(
                 acceleration.storage_profile,
@@ -1832,16 +2546,31 @@ impl CayenneAccelerator {
             // both cases. Gated strictly: only an unresolved `auto`, only the
             // changes/CDC refresh mode, and only when a primary key exists
             // (key mode requires one) — explicit `position`/`key` configs and
-            // every non-CDC profile keep today's position resolution
-            // (merge-on-read pushdown, zero per-row scan CPU).
+            // every non-CDC profile keep their config as-is.
+            // The mode as configured, before this and the datalake pin below resolve
+            // `auto`: the auto-tuned config line names it with the reason.
+            let configured_deletion_mode = config.deletion_mode;
             if config.deletion_mode == cayenne::metadata::DeletionMode::Auto
                 && acceleration.refresh_mode == Some(RefreshMode::Changes)
                 && workload.has_primary_key
             {
                 config.deletion_mode = cayenne::metadata::DeletionMode::Key;
-                tracing::debug!(
-                    "Dataset '{table_name}': auto-resolved cayenne_deletion_mode to 'key' (CDC refresh mode with a primary key). Key-based deletes compact concurrently with writers; set `cayenne_deletion_mode: position` to opt back into merge-on-read position deletes."
-                );
+            }
+
+            // `auto` keeps a small primary-key table on position deletes, compacted
+            // whole alongside its writes, only where compaction can do that without
+            // slowing queries and writes: on Linux, with 8 or more physical CPU cores
+            // (`cayenne::auto_key_deletes_reason`). Elsewhere the table stays `auto`
+            // but keeps key deletes from the start, so it never records a position
+            // delete and still reclaims, by `auto`'s paced whole-table rewrite,
+            // deletes of rows the bake cannot reach. The auto-tuned config line below
+            // names the choice and its reason.
+            let auto_key_deletes = cayenne::auto_key_deletes_reason();
+            if config.deletion_mode == cayenne::metadata::DeletionMode::Auto
+                && workload.has_primary_key
+                && auto_key_deletes.is_some()
+            {
+                config.auto_keeps_key_deletes = true;
             }
 
             // CDC durability mode (file | memory). Memory mode appends CDC
@@ -1853,7 +2582,14 @@ impl CayenneAccelerator {
             // and disk footprint, at identical convergence); `file` remains
             // the explicit conservative opt-out.
             let mut cdc_durability_explicit = false;
-            if let Some((key, value)) = ["cayenne_cdc_durability", "cdc_durability"]
+            if workload.placement == autotune::DataPlacement::StateLocation {
+                // In the state location a CDC row is visible once its commit lands
+                // there, on the writer as on every replica: every apply commits
+                // before its rows are served or its source position acknowledged,
+                // so the in-memory tier never holds rows. `cayenne_cdc_durability`
+                // is ignored, with a warning when the dataset opens.
+                config.cdc_durability = cayenne::metadata::CdcDurability::File;
+            } else if let Some((key, value)) = CDC_DURABILITY_PARAMS
                 .iter()
                 .find_map(|key| acceleration.params.get(*key).map(|value| (*key, value)))
             {
@@ -2061,11 +2797,13 @@ impl CayenneAccelerator {
             }
             // The datalake (cold) tier requires key-based deletes: position
             // deletes are file-path scoped and cannot survive the warm→cold
-            // rewrite. An unresolved `auto` resolves to `key` here (otherwise
-            // it resolves to `position` for non-CDC tables and the tier is
-            // silently inert); an EXPLICIT `position` is left as-is and
-            // rejected with a structured error at registration
-            // (`validate_datalake_table_options`) — never silently overridden.
+            // rewrite. Pinning an unresolved `auto` to `key` here is redundant
+            // with the engine's own resolution (a primary key already resolves
+            // to `key`, and this branch requires one), but it keeps the stored
+            // config self-describing for a datalake table. An EXPLICIT
+            // `position` is left as-is and rejected with a structured error at
+            // registration (`validate_datalake_table_options`) — never silently
+            // overridden.
             // Must run AFTER cayenne_datalake_location is parsed above.
             if config.cold_tier_enabled()
                 && workload.has_primary_key
@@ -2194,26 +2932,17 @@ impl CayenneAccelerator {
                 config.compaction_background_interval_ms,
             );
 
-            // Tuning mode (`cayenne_tuning`): `auto` derives the knobs statically
-            // from the detected environment + inferred schema; `adaptive` also runs
-            // the closed-feedback loop that moves them within the environment-derived
-            // [floor, ceiling]. `adaptive` is reached ONLY by asking for it here —
-            // unset, unrecognized, and every other signal (inferred schema, a
-            // configured `cayenne_goal_*`) resolve to `auto`. Independently of the
-            // mode, an explicit per-knob value overrides the derived one, and under
-            // `adaptive` it *pins* that knob so the loop leaves it alone.
-            let raw_tuning = acceleration
-                .params
-                .get("cayenne_tuning")
-                .map(String::as_str);
-            let (tuning_mode, tuning_was_invalid) = autotune::TuningMode::parse(raw_tuning);
-            if tuning_was_invalid {
-                tracing::warn!(
-                    "Dataset '{table_name}' has an invalid `cayenne_tuning` value: '{}'. Expected 'auto' or 'adaptive'. Defaulting to 'auto'.",
-                    raw_tuning.unwrap_or_default().trim()
-                );
-            }
-            config.dynamic_tuning = tuning_mode.is_adaptive();
+            // Tuning mode (`runtime.adaptive_tuning`, runtime-wide): `disabled` derives the
+            // knobs statically from the detected environment + inferred schema;
+            // `enabled` also runs the closed-feedback loop that moves them within
+            // the environment-derived [floor, ceiling]. the closed loop is reached ONLY by
+            // asking for it there — unset and every other signal (inferred schema, a
+            // configured `target_*`) resolve to `disabled`. Independently of the mode, an
+            // explicit per-knob value overrides the derived one, and when `enabled`
+            // it *pins* that knob so the loop leaves it alone.
+            let app = source.app();
+            let runtime_params = &app.runtime.params;
+            config.dynamic_tuning = app.runtime.adaptive_tuning.is_enabled();
             // Inferred schema metadata SHARPENS the adaptive warm start (row_count/
             // table_bytes refine the memory sizing; inferred PK/index/sort metadata
             // feeds the query-health surface), but it is not REQUIRED for
@@ -2226,79 +2955,47 @@ impl CayenneAccelerator {
                 tracing::info!(
                     target: "spiced::acceleration::cayenne",
                     table = %table_name,
-                    "`cayenne_tuning: adaptive`: no inferred schema metadata available for this table (the source may not expose catalog metadata or the connection role lacks read access); starting from the hardware-derived config and adapting from observed ingest."
+                    "`runtime.adaptive_tuning` is `enabled`: no inferred schema metadata available for this table (the source may not expose catalog metadata or the connection role lacks read access); starting from the hardware-derived config and adapting from observed ingest."
                 );
             }
+            // The targets are parsed first because the compaction fallback below mentions them.
+            let targets = parse_tuning_targets(runtime_params);
+            // Whether the operator asked for the closed loop, before any fallback turns it
+            // off: targets are inert only when it was not asked for.
+            let requested_adaptive = config.dynamic_tuning;
             // The closed-loop controller rides the per-table background compaction
             // task's tick; with that task disabled (interval == 0) it would never
-            // run (nor emit the autotune gauges), so adaptive falls back to auto.
+            // run (nor emit the autotune gauges), so adaptive falls back to static tuning.
             if config.dynamic_tuning && config.compaction_background_interval_ms == 0 {
                 tracing::warn!(
-                    "Dataset '{table_name}': `cayenne_tuning: adaptive` needs background compaction enabled (the controller runs on its tick), but cayenne_compaction_background_interval_ms is 0; falling back to 'auto'. Set a non-zero interval to enable adaptive tuning."
+                    "{}",
+                    compaction_fallback_warning(table_name, targets.any_set())
                 );
                 config.dynamic_tuning = false;
             }
-            // Goal-driven tuning: parse the high-level SLO setpoints. Times are
-            // duration strings (`5s`/`1m`/`250ms`); QPH is a number. The goals
-            // steer the closed loop but never ENABLE it: `adaptive` is reached
-            // only by an explicit `cayenne_tuning: adaptive`, so a goal set
-            // without it is inert and warns below. Query latency is stored in ms.
-            // SLO setpoints resolve a GLOBAL default (`runtime.params`) with a
-            // per-dataset (`acceleration.params`) override: set an SLO once for the
-            // whole runtime and sharpen it per table where needed.
-            let app = source.app();
-            let runtime_params = &app.runtime.params;
-            config.goal_replication_lag_secs = parse_goal_duration_secs(
-                resolve_goal_raw(acceleration, runtime_params, "cayenne_goal_replication_lag"),
-                "cayenne_goal_replication_lag",
-                table_name,
-            );
-            config.goal_freshness_secs = parse_goal_duration_secs(
-                resolve_goal_raw(acceleration, runtime_params, "cayenne_goal_freshness"),
-                "cayenne_goal_freshness",
-                table_name,
-            );
-            config.goal_query_latency_ms = parse_goal_duration_secs(
-                resolve_goal_raw(acceleration, runtime_params, "cayenne_goal_query_latency"),
-                "cayenne_goal_query_latency",
-                table_name,
-            )
-            .map(|secs| secs * 1000.0);
-            // The convergence window paces HOW the loop chases the SLOs (step
-            // cadence = window / N), not a target outcome — a control/benchmarking
-            // knob with a sensible default. It stays a PER-DATASET advanced override
-            // and is intentionally NOT part of the global SLO surface.
-            config.goal_convergence_window_secs = parse_goal_duration_secs(
-                acceleration
-                    .params
-                    .get("cayenne_goal_convergence_window")
-                    .map(String::as_str),
-                "cayenne_goal_convergence_window",
-                table_name,
-            );
-            // QPH is a SYSTEM-WIDE metric — a query (e.g. a join) spans datasets and
-            // is counted once globally — so its goal is configured GLOBALLY only,
-            // under `runtime.params`. There is no per-dataset QPH goal.
-            config.goal_qph = parse_goal_f64(
-                runtime_params.get("cayenne_goal_qph").map(String::as_str),
-                "cayenne_goal_qph",
-                "runtime.params",
-            );
-            let any_goal = config.goal_replication_lag_secs.is_some()
-                || config.goal_freshness_secs.is_some()
-                || config.goal_query_latency_ms.is_some()
-                || config.goal_qph.is_some();
-            // A goal never switches the mode: `adaptive` is a preview feature and
-            // is entered only by asking for it, so a goal configured while the
+            // Target-driven tuning: parse the high-level SLO targets from
+            // `runtime.params` (runtime-wide; there is no per-dataset override).
+            // Times are duration strings (`5s`/`1m`/`250ms`); QPH is a number. The
+            // targets steer the closed loop but never ENABLE it: `adaptive` is reached
+            // only by `runtime.adaptive_tuning: enabled`, so a target set without it is
+            // inert and warns below. Query latency is stored in ms.
+            config.goal_replication_lag_secs = targets.replication_lag_secs;
+            config.goal_freshness_secs = targets.freshness_secs;
+            config.goal_query_latency_ms = targets.query_latency_ms;
+            config.goal_convergence_window_secs = targets.convergence_window_secs;
+            config.goal_qph = targets.qph;
+            let any_target = targets.any_set();
+            // A target never switches the mode: `adaptive` is a preview feature and
+            // is entered only by asking for it, so a target configured while the
             // loop is off is reported as ignored (below, under the newly-resolved
             // guard so a dataset that keeps failing to load does not repeat it)
             // rather than silently promoting the table into a different regime.
-            let goals_are_inert = any_goal && !config.dynamic_tuning;
+            let targets_are_inert = any_target && !requested_adaptive;
             if config.dynamic_tuning {
                 tracing::warn!(
                     target: "spiced::acceleration::cayenne",
                     table = %table_name,
-                    "`cayenne_tuning: adaptive` is in preview; verify query correctness and performance before using it for production workloads"
+                    "`runtime.adaptive_tuning: enabled` is in preview; verify query correctness and performance before using it for production workloads"
                 );
             }
             config.pinned_tuning_actuators = cayenne::metadata::PinnedTuningActuators {
@@ -2356,14 +3053,45 @@ impl CayenneAccelerator {
             let metastore_dir = Self::resolve_metadata_dir(source.acceleration());
             let fingerprint =
                 auto_tuned_config_fingerprint(table_name, &metastore_dir, &hw, workload, &config);
+            // A retired dataset parameter is not read, so say so once rather than leave the
+            // operator assuming it took effect. It never changes the resolved config, so it
+            // is deduplicated by its own key rather than by the config fingerprint below: a
+            // reload that only adds one must still warn.
+            for warning in unreported_retired_param_warnings(table_name, &acceleration.params) {
+                tracing::warn!(target: "spiced::acceleration::cayenne", "{warning}");
+            }
             if auto_tuned_config_is_newly_resolved(table_name, fingerprint) {
-                // A `cayenne_goal_*` SLO with the closed loop off does nothing, and
-                // it is easy to set one globally and assume it took effect.
-                if goals_are_inert {
+                // `cayenne_deletion_mode` as it resolves for this table, and why.
+                let deletion_mode = cayenne::DeletionModeChoice::resolve(
+                    configured_deletion_mode,
+                    workload.has_primary_key,
+                    if acceleration.refresh_mode == Some(RefreshMode::Changes) {
+                        Some(cayenne::AutoKeyTableKind::Cdc)
+                    } else {
+                        cayenne::AutoKeyTableKind::of(
+                            if !source.is_file_accelerated() {
+                                cayenne::TableStorage::Memory
+                            } else if is_s3 {
+                                cayenne::TableStorage::ObjectStorage
+                            } else {
+                                cayenne::TableStorage::LocalDisk
+                            },
+                            !acceleration.partition_by.is_empty(),
+                            config.cold_tier_enabled(),
+                        )
+                    },
+                    auto_key_deletes,
+                    config
+                        .target_vortex_file_size_mb
+                        .saturating_mul(1024 * 1024),
+                );
+                // A `target_*` SLO with the closed loop off does nothing, and it is easy
+                // to set one and assume it took effect.
+                if targets_are_inert {
                     tracing::warn!(
                         target: "spiced::acceleration::cayenne",
                         table = %table_name,
-                        "`cayenne_goal_*` is set but adaptive tuning is off, so the goals are ignored (`cayenne_tuning` defaults to 'auto'). Set `cayenne_tuning: adaptive` on this dataset to enable goal-seeking."
+                        "`runtime.params.target_*` is set but `runtime.adaptive_tuning` is `disabled`, so dataset '{table_name}' ignores the targets. Set `runtime.adaptive_tuning` to `enabled` to enable target-seeking. See: https://spiceai.org/docs/reference/spicepod/runtime"
                     );
                 }
 
@@ -2399,7 +3127,7 @@ impl CayenneAccelerator {
                     inferred_schema_present = workload.inferred_metadata.is_present(),
                     has_primary_key = workload.has_primary_key,
                     is_upsert = workload.is_upsert,
-                    "Cayenne auto-tuned config: pk_keyset_cache={:?}MB, target_file_size={}MB, upload_concurrency={}, write_concurrency_override={:?}, sort_columns={:?}, compression_strategy={:?}, delta_encoding={}, pk_conflict_detection={}, deletion_mode={:?}, compaction_trigger_files={}, compaction_trigger_protected_snapshots={}, compaction_trigger_snapshot_age_ms={}, compaction_max_levels={}, compaction_max_files_per_pick={}, compaction_background_interval_ms={}, inline_max_rows={}, inline_max_bytes={}, inline_max_buffer_bytes={}, inline_flush_max_rows={}, inline_flush_max_segments={}, inline_flush_max_bytes={}, cdc_durability={}, cdc_mem_tier_max_bytes={}, cdc_mem_tier_min_flush_bytes={}",
+                    "Cayenne auto-tuned config: pk_keyset_cache={:?}MB, target_file_size={}MB, upload_concurrency={}, write_concurrency_override={:?}, sort_columns={:?}, compression_strategy={:?}, delta_encoding={}, pk_conflict_detection={}, deletion_mode={}, compaction_trigger_files={}, compaction_trigger_protected_snapshots={}, compaction_trigger_snapshot_age_ms={}, compaction_max_levels={}, compaction_max_files_per_pick={}, compaction_background_interval_ms={}, inline_max_rows={}, inline_max_bytes={}, inline_max_buffer_bytes={}, inline_flush_max_rows={}, inline_flush_max_segments={}, inline_flush_max_bytes={}, cdc_durability={}, cdc_mem_tier_max_bytes={}, cdc_mem_tier_min_flush_bytes={}",
                     config.pk_keyset_cache_mb,
                     config.target_vortex_file_size_mb,
                     config.upload_concurrency,
@@ -2408,7 +3136,7 @@ impl CayenneAccelerator {
                     config.compression_strategy,
                     config.delta_encoding,
                     config.pk_conflict_detection.as_str(),
-                    config.deletion_mode,
+                    deletion_mode,
                     config.compaction_trigger_files,
                     config.compaction_trigger_protected_snapshots,
                     config.compaction_trigger_snapshot_age_ms,
@@ -2457,57 +3185,6 @@ impl CayenneAccelerator {
         }
 
         Ok(path_buf)
-    }
-
-    /// Lazily initialize a Cayenne catalog into `cell` from `connection_string`,
-    /// sharing the init/`OnceCell` machinery between the file-mode and memory-mode
-    /// catalog getters.
-    async fn init_cayenne_catalog(
-        cell: &OnceCell<Arc<dyn cayenne::MetadataCatalog>>,
-        connection_string: String,
-    ) -> Result<Arc<dyn cayenne::MetadataCatalog>> {
-        cell.get_or_try_init(move || {
-            let connection_string = connection_string;
-            async move {
-                let catalog = Arc::new(
-                    cayenne::CayenneCatalog::new(connection_string)
-                        .boxed()
-                        .context(AccelerationInitializationFailedSnafu)?,
-                ) as Arc<dyn cayenne::MetadataCatalog>;
-
-                catalog
-                    .init()
-                    .await
-                    .boxed()
-                    .context(AccelerationInitializationFailedSnafu)?;
-
-                Ok::<Arc<dyn cayenne::MetadataCatalog>, Error>(catalog)
-            }
-        })
-        .await
-        .map(Arc::clone)
-    }
-
-    async fn get_or_create_catalog(
-        &self,
-        metadata_dir: &str,
-        metastore_type: &str,
-    ) -> Result<Arc<dyn cayenne::MetadataCatalog>> {
-        let connection_string = match metastore_type {
-            "turso" => format!("libsql://{metadata_dir}/cayenne.db"),
-            _ => format!("sqlite://{metadata_dir}/cayenne.db"), // Default to SQLite
-        };
-        Self::init_cayenne_catalog(&self.catalog, connection_string).await
-    }
-
-    /// Get or create the shared in-memory (`memdb`) catalog for `mode: memory`
-    /// tables. The DSN uses `SQLite`'s `memdb` VFS keyed by this accelerator's
-    /// instance id, so the metastore lives entirely in RAM (nothing on disk) and
-    /// distinct accelerator instances stay isolated.
-    async fn get_or_create_memory_catalog(&self) -> Result<Arc<dyn cayenne::MetadataCatalog>> {
-        let connection_string =
-            format!("sqlite://file:/cayenne-mem-{}?vfs=memdb", self.instance_id);
-        Self::init_cayenne_catalog(&self.memory_catalog, connection_string).await
     }
 
     /// Apply the `mode: memory` overrides to a table's [`cayenne::metadata::VortexConfig`]:
@@ -2602,6 +3279,44 @@ impl CayenneAccelerator {
         Ok(Some(builder))
     }
 
+    /// `source`'s definition: which source its rows come from, and the settings
+    /// that decide how its stored rows are keyed and partitioned, which cannot
+    /// change in place. `None` for a source no Spicepod defines. Every other
+    /// setting applies to the stored acceleration in place, as on one instance.
+    async fn dataset_definition(
+        source: &dyn AccelerationSource,
+        primary_keys: &[String],
+        on_conflict: Option<&datafusion_table_providers::util::on_conflict::OnConflict>,
+    ) -> Result<Option<cayenne::DatasetDefinition>> {
+        let declared = source
+            .definition()
+            .await
+            .map_err(|error| Error::InvalidConfiguration {
+                detail: Arc::from(format!(
+                    "Failed to load dataset '{}' (cayenne): its source settings could not be resolved. Cause: {error}",
+                    source.name()
+                )),
+            })?;
+        let Some(declared) = declared else {
+            return Ok(None);
+        };
+        let partition_by: Vec<String> = source
+            .acceleration()
+            .map(|acceleration| {
+                acceleration
+                    .partition_by
+                    .iter()
+                    .map(|partition| format!("{}\u{0}{}", partition.name, partition.expression))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(
+            source_definition(&source.app().name, &declared)
+                .with_key(primary_keys, on_conflict)
+                .with_list_setting("partition_by", &partition_by),
+        ))
+    }
+
     #[expect(clippy::too_many_arguments)]
     async fn create_cayenne_table_provider(
         &self,
@@ -2619,44 +3334,89 @@ impl CayenneAccelerator {
 
         tracing::debug!("create_cayenne_table_provider: starting for table {table_name}");
 
-        // Get metastore type and metadata directory
         let acceleration = source.acceleration();
-        let metadata_dir = Self::resolve_metadata_dir(acceleration);
-        let maintained_aggregate_specs =
-            maintained_aggregate_specs_for_cayenne(acceleration, &schema, &primary_keys)?;
-        let metastore_type = acceleration
-            .and_then(|a| a.params.get("cayenne_metastore"))
-            .map_or("sqlite", String::as_str)
-            .to_string();
+        let metadata_dir = self.metadata_dir_for(acceleration);
 
         // Memory mode (`mode: memory`): fully in-RAM — an in-memory `memdb`
         // metastore (nothing on disk) and no metadata directory. File mode creates
         // the metadata dir and uses the shared on-disk catalog as before.
         let memory_mode = !source.is_file_accelerated();
         let catalog = if memory_mode {
+            self.ensure_supported_metastore(source).await?;
             self.get_or_create_memory_catalog().await?
         } else {
-            // Ensure metadata directory exists
-            tokio::fs::create_dir_all(&metadata_dir)
-                .await
-                .boxed()
-                .context(AccelerationCreationFailedSnafu)?;
+            // Refuse a Turso metastore before the directory is created, so a dataset
+            // that fails here leaves nothing behind.
+            self.ensure_supported_metastore(source).await?;
+            let metastore_type = self.metastore_type_for(source, &metadata_dir).await?;
+            // Only the SQLite metastore lives in the metadata directory. The
+            // object-native one is in the state location, and creating the directory
+            // for it would write under a `cayenne_file_path` it ignores.
+            if metastore_type == crate::metastore::Metastore::Sqlite {
+                tokio::fs::create_dir_all(&metadata_dir)
+                    .await
+                    .boxed()
+                    .context(AccelerationCreationFailedSnafu)?;
+            }
             // Get or create the shared catalog (lazy initialization)
-            self.get_or_create_catalog(&metadata_dir, &metastore_type)
+            let catalog = self
+                .get_or_create_catalog(&metadata_dir, metastore_type, source)
                 .await?
+                .catalog;
+            // A table this metastore does not hold is created empty below; nothing may
+            // mark it loaded. A snapshot bootstrap imports the table before this point,
+            // so a restored table keeps the state it came with.
+            if matches!(
+                catalog.get_table(table_name).await,
+                Err(cayenne::CatalogError::TableNotFound { .. })
+            ) {
+                self.clear_load_state_of_new_table(source, &metadata_dir, metastore_type)
+                    .await?;
+            }
+            catalog
         };
+
+        // Maintained aggregates hold for the primary key the table has once it opens: a
+        // stored table keeps its own unless this open rebuilds it, which a key it keeps
+        // through a change must not fail for. A new table, or a rebuilt one, has the
+        // requested key.
+        let aggregates_primary_keys = if rebuilds_on_settings_change(source) {
+            primary_keys.clone()
+        } else {
+            match catalog.get_table(table_name).await {
+                Ok(stored) => stored.primary_key,
+                Err(cayenne::CatalogError::TableNotFound { .. }) => primary_keys.clone(),
+                Err(error) => return Err(error).boxed().context(AccelerationCreationFailedSnafu),
+            }
+        };
+        let maintained_aggregate_specs = maintained_aggregate_specs_for_cayenne(
+            acceleration,
+            &schema,
+            &aggregates_primary_keys,
+        )?;
 
         // S3 Express One Zone is file-mode only. Memory mode never builds an
         // object store; if S3 Express params linger while mode is memory, treat
         // them as inactive so we don't fail with a missing object-store error.
         let is_s3_express = !memory_mode && s3::is_s3_express_data_path(source);
+        let placement = if !memory_mode
+            && catalog
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+                .is_some()
+        {
+            autotune::DataPlacement::StateLocation
+        } else {
+            autotune::DataPlacement::DataPath
+        };
         let workload = build_workload_profile(
             source,
             acceleration,
             schema.as_ref(),
             &primary_keys,
             on_conflict.as_ref(),
-        );
+        )
+        .with_placement(placement);
         let mut vortex_config = Self::get_vortex_config_with_footer_cache(
             table_name,
             source,
@@ -2672,15 +3432,80 @@ impl CayenneAccelerator {
             Self::apply_memory_mode_overrides(&mut vortex_config, acceleration);
         }
 
+        // A stored table built with settings it cannot adopt in place is rebuilt from the
+        // source when the dataset can lose nothing by it, and kept with its stored
+        // settings otherwise. Set on this table only: partition children are opened as
+        // they are and dropped with their parent.
+        if rebuilds_on_settings_change(source) {
+            vortex_config.settings_change = cayenne::metadata::SettingsChangeAction::Rebuild;
+        } else if rebuild_held(acceleration) {
+            vortex_config.settings_change =
+                cayenne::metadata::SettingsChangeAction::HoldUntilSourceReadable;
+        }
+
+        // A copy in the state location records the definition it was built from,
+        // and opens only for the same one (see `cayenne::DatasetDefinition`).
+        if !memory_mode && Self::vnext_enabled(source)? {
+            vortex_config.definition =
+                Self::dataset_definition(source, &primary_keys, on_conflict.as_ref())
+                    .await?
+                    .map(Arc::new);
+        }
+
         // Build S3 object store if using S3 Express One Zone storage. Memory mode
         // has no data directory or object store (and `cayenne_data_dir` errors for
         // it), so skip this entirely — memory-mode data lives only in RAM.
-        let object_store = if memory_mode {
+        // With the object-native metastore in an object-store `runtime.state.location`,
+        // a dataset created there keeps its data files in its dataset folder too.
+        let placement = if memory_mode {
+            None
+        } else {
+            Self::object_native_data_placement(source, &catalog, table_name).await?
+        };
+        let object_store = if memory_mode || placement.is_some() {
             None
         } else {
             s3::build_s3_object_store(source, self.cayenne_data_dir(source)?)
                 .await
                 .context(S3Snafu)?
+        };
+
+        // Under `cayenne_vnext`, a local file-mode table is addressed as `file://` and
+        // goes through the durable local object store, so local and S3 run one code
+        // path. With the flag off, local tables keep today's file I/O.
+        let local_through_store = !memory_mode && Self::vnext_enabled(source)?;
+        let (dir_path, object_store) = if let Some(placement) = placement {
+            (placement.base_path, Some(placement.store))
+        } else if local_through_store && object_store.is_none() && !dir_path.starts_with("s3://") {
+            // A dataset that left the state location (a rebuild that now needs
+            // something it does not support) may have no local directory yet.
+            tokio::fs::create_dir_all(dir_path)
+                .await
+                .boxed()
+                .context(AccelerationCreationFailedSnafu)?;
+            let abs = tokio::fs::canonicalize(dir_path)
+                .await
+                .boxed()
+                .context(AccelerationCreationFailedSnafu)?;
+            let dir_url =
+                url::Url::from_directory_path(&abs).map_err(|()| Error::InvalidConfiguration {
+                    detail: Arc::from(format!(
+                        "Cannot address data directory '{}' as a file:// URL",
+                        abs.display()
+                    )),
+                })?;
+            let root = url::Url::parse("file:///")
+                .boxed()
+                .context(AccelerationCreationFailedSnafu)?;
+            (
+                dir_url.to_string(),
+                Some(cayenne::metadata::ObjectStoreConfig {
+                    url: root,
+                    store: cayenne::dataset_storage::local_directory_store(),
+                }),
+            )
+        } else {
+            (dir_path.to_string(), object_store)
         };
 
         // Log S3 Express configuration
@@ -2697,7 +3522,7 @@ impl CayenneAccelerator {
             schema: Arc::<arrow_schema::Schema>::clone(&schema),
             primary_key: primary_keys,
             on_conflict,
-            base_path: dir_path.to_string(),
+            base_path: dir_path.clone(),
             partition_column: None, // Non-partitioned table
             vortex_config,
         };
@@ -2709,11 +3534,10 @@ impl CayenneAccelerator {
             table_name,
         );
 
-        // Durable federated write-back (#11838): a write_back + on_conflict +
-        // refresh_mode:changes Cayenne dataset resolves to WriteMode::WriteBack
-        // (on_conflict with a non-`changes` refresh forces AcceleratorOnly). When
-        // so configured, every committed write durably marks its PKs so the
-        // delivery worker reconciles them to the federated source.
+        // Durable federated write-back (#11838): a `write_mode: write_back` +
+        // `refresh_mode: changes` Cayenne dataset. When so configured, every
+        // committed write durably marks its PKs so the delivery worker
+        // reconciles them to the federated source.
         // `resolves_to_durable_write_back` is shared with the registration gate
         // that requires the source connector to advertise a safe delivery
         // primitive, so marking can never be switched on for a dataset the gate
@@ -2722,7 +3546,10 @@ impl CayenneAccelerator {
             .acceleration()
             .is_some_and(Acceleration::resolves_to_durable_write_back);
 
-        let scan_view_reuse = scan_view_reuse_for(source);
+        let scan_view_reuse = scan_view_reuse_for(
+            source,
+            tuner_freshness_goal_secs(&table_options.vortex_config),
+        );
 
         // Create CayenneTableProvider with object store for S3 Express One Zone
         let mut builder = CayenneTableProviderBuilder::new(catalog, runtime_env)
@@ -2731,7 +3558,8 @@ impl CayenneAccelerator {
             .with_maintained_aggregates(maintained_aggregate_specs)
             .with_durable_write_back(durable_write_back)
             .with_scan_view_reuse(scan_view_reuse)
-            .with_secondary_indexes(secondary_index_columns(source));
+            .with_secondary_indexes(secondary_index_columns(source))
+            .with_schema_indexes(&schema);
         if let Some(retention_builder) = time_retention_filter_builder {
             builder = builder.with_time_retention_filter_builder(retention_builder);
         }
@@ -2810,11 +3638,15 @@ impl CayenneAccelerator {
                 .context(S3Snafu)?;
         }
         if let Some(object_store) = object_store {
-            tracing::info!(
-                "Using S3 Express One Zone storage for {} acceleration: {}",
-                table_name,
-                object_store.url.as_str()
-            );
+            // Every object-store data path and, under `cayenne_vnext`, every local one
+            // has a store here; only an S3 Express data path is S3 Express storage.
+            if is_s3_express {
+                tracing::info!(
+                    "Using S3 Express One Zone storage for {} acceleration: {}",
+                    table_name,
+                    object_store.url.as_str()
+                );
+            }
             builder = builder.with_object_store(object_store);
         } else if is_s3_express {
             return Err(Error::AccelerationCreationFailed {
@@ -2826,12 +3658,32 @@ impl CayenneAccelerator {
         if let Some(cold) = cold_object_store {
             builder = builder.with_cold_object_store(cold);
         }
+        // A reload's replacement sweeps against the replaced instance's pins, so
+        // queries still reading the replaced snapshot keep their directories.
+        if let Some(pins) = self
+            .inherited_snapshot_dir_pins
+            .lock()
+            .remove(source.name())
+        {
+            builder = builder.with_snapshot_dir_pins(pins);
+        }
         tracing::debug!("create_cayenne_table_provider: calling builder.create for {table_name}");
-        let cayenne_table = builder
-            .create(table_options)
-            .await
-            .boxed()
-            .context(AccelerationCreationFailedSnafu)?;
+        let cayenne_table = match builder.create(table_options).await {
+            Ok(cayenne_table) => cayenne_table,
+            // Passed through as it is: a cause clause the runtime's rebuild message
+            // embeds, not a failure to create the table.
+            Err(
+                source @ (cayenne::CatalogError::SettingsChangeRequiresRebuild { .. }
+                | cayenne::CatalogError::StoredDataFilesRequireRebuild { .. }),
+            ) => {
+                return Err(Error::SettingsChangeRequiresRebuild { source });
+            }
+            Err(source) => {
+                return Err(Error::AccelerationCreationFailed {
+                    source: Box::new(source),
+                });
+            }
+        };
 
         tracing::debug!("create_cayenne_table_provider: table {table_name} created successfully");
         let provider = Arc::new(cayenne_table);
@@ -3069,7 +3921,7 @@ fn declares_unique_index(source: &dyn AccelerationSource) -> bool {
 /// duplicate rows.
 fn unique_index_warning(table_name: &str) -> String {
     format!(
-        "Dataset '{table_name}' (cayenne): a `unique` entry in `indexes` speeds up lookups but does not constrain writes, so duplicate rows are not rejected. Set `primary_key` with `on_conflict` to deduplicate on a column set. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "Dataset '{table_name}' (cayenne): a `unique` entry in `indexes` speeds up lookups but does not constrain writes, so duplicate rows are not rejected. Set `primary_key`, with `cayenne_pk_conflict_detection` left at its default `auto`, to keep one row per value of a column set. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -3113,8 +3965,8 @@ fn retention_period_never_reclaimed_warning(table_name: &str) -> String {
 const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
     ParameterSpec,
     S3_PARAMS_LEN,
-    64,
-    { S3_PARAMS_LEN + 64 },
+    65,
+    { S3_PARAMS_LEN + 65 },
 >(
     S3_PARAMETERS,
     [
@@ -3123,7 +3975,10 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
         ParameterSpec::component("metadata_dir")
             .description("Path for storing Cayenne metadata (SQLite catalog). If not specified, defaults to '{cayenne_file_path}/metadata'."),
         ParameterSpec::component("metastore")
-            .description("Metastore backend for Cayenne catalog. Options: 'sqlite' (default), 'turso' (requires 'turso' feature enabled at build time)")
+            .description("Metastore backend for the Cayenne catalog. 'sqlite' is the only supported value and the default. 'turso' is no longer supported and has no effect: a dataset that sets it loads on 'sqlite' and logs a warning to remove it.")
+            // 'turso' stays accepted here so a leftover value reaches the specific
+            // warning in `ensure_supported_metastore` rather than a generic
+            // invalid-value error.
             .one_of(&["sqlite", "turso"])
             .default("sqlite"),
         ParameterSpec::runtime("file_watcher"),
@@ -3201,11 +4056,11 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .description("Encoding effort for fresh delta writes (CDC/append snapshot files), zstd-style. 'auto' (default) size-gates: deltas smaller than a quarter of the target file size encode with a light scheme set (skipping the per-file encoder-strategy search and FSST training) and are re-encoded by compaction; larger or unknown-size writes use the full default. Explicit levels 0..=10 pin the effort (0 = uncompressed canonical, 7 = the full default cascade i.e. the explicit opt-out, 8..=10 reserved). Compaction and rewrite outputs always use the full default encoding regardless of this setting.")
             .default("auto"),
         ParameterSpec::component("pk_conflict_detection")
-            .description("Whether Cayenne scans existing primary keys on insert. 'auto' (default) detects conflicts and applies on_conflict behavior. 'none' skips conflict detection and is only safe when the source enforces primary-key uniqueness and the ingestion path cannot replay existing rows, such as steady-state append-only CDC after bootstrap.")
+            .description("Whether Cayenne scans existing primary keys on insert. 'auto' (default) detects conflicts and keeps one row per primary key. 'none' skips conflict detection and is only safe when the source enforces primary-key uniqueness and no row reaches the table twice; a full or append refresh does not guarantee that (an append without a time_column re-appends stored rows). 'none' is refused on a dataset that rewrites stored keys: refresh_mode: changes, or a writable dataset whose writes go to Cayenne (write_mode: write_back, write_mode: acceleration, or a sink source). A table created with 'none' keeps it: switching to 'auto' is refused until the acceleration is rebuilt, for example by one restart with mode: file_create.")
             .one_of(&["auto", "none"])
             .default("auto"),
         ParameterSpec::component("deletion_mode")
-            .description("How primary-key deletions are recorded and applied. 'auto' (default) resolves to 'key' for refresh_mode: changes tables with a primary key (key-based deletes compact concurrently with writers and ride the in-memory CDC tier, where position-delete compaction must serialize with continuous writes), and to 'position' (merge-on-read) everywhere else: per-file row-position bitmaps are pushed into the Vortex scan, skipping deleted pages at the storage layer with no per-row CPU. For a primary-key table positions are captured via a row_idx() read-back after each write, with key-based fallback for any row whose position is not yet known; a table without a primary key uses the existing position-based strategy. 'key' applies deletes above the Vortex scan via a per-row RowConverter probe; 'position' explicitly opts a CDC table back into merge-on-read.")
+            .description("How primary-key deletions are recorded and applied. 'auto' (default) chooses per table: on Linux with 8 or more physical CPU cores, a small table on local disk (at most 8 MiB, and 1/32 of cayenne_target_file_size_mb) uses position deletes and is compacted whole alongside writers; other tables with a primary key use key deletes. 'key' records each delete by primary key and folds deletes in incrementally, alongside writers. 'position' records deletes by file position and folds them in by rewriting the whole table, pausing writes while that runs. A table without a primary key always uses position deletes.")
             .one_of(&["auto", "key", "position"])
             .default("auto"),
         ParameterSpec::component("upload_concurrency")
@@ -3241,7 +4096,7 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
         ParameterSpec::component("inline_flush_max_bytes")
             .description("Maximum inline IPC bytes before checkpointing inline data to Vortex. Default: 2097152 for refresh_mode: caching, changes, or append with refresh_check_interval <= 5m; 8388608 otherwise."),
         ParameterSpec::component("cdc_durability")
-            .description("Durability mode for the inline CDC write path. 'memory' (default, eligibility-gated) appends batches to an in-RAM tier and defers the source slot ack to a periodic/cap-triggered checkpoint, collapsing per-batch durability cost; on crash the un-checkpointed tail is replayed from the source slot (the apply is PK-idempotent, so exactly-once). Bounded by a per-table byte cap and a process-global byte budget so it cannot OOM. The memory path applies only to the small-write/CDC profile and non-partitioned tables; other profiles use 'file'. 'file' persists each CDC batch durably before advancing the source slot and remains the explicit conservative opt-out.")
+            .description("Durability mode for the inline CDC write path. 'memory' (default, eligibility-gated) appends batches to an in-RAM tier and defers the source slot ack to a periodic/cap-triggered checkpoint, collapsing per-batch durability cost; on crash the un-checkpointed tail is replayed from the source slot (the apply is PK-idempotent, so exactly-once). Bounded by a per-table byte cap and a process-global byte budget so it cannot OOM. The memory path applies only to the small-write/CDC profile and non-partitioned tables; other profiles use 'file'. 'file' persists each CDC batch durably before advancing the source slot and remains the explicit conservative opt-out. Ignored, with a warning, for a dataset whose acceleration is in `runtime.state.location` (`runtime.params.cayenne_vnext`): there a change is visible once it is committed to the location, on every instance.")
             .one_of(&["file", "memory"])
             .default("memory"),
         ParameterSpec::component("cdc_mem_tier_max_bytes")
@@ -3254,21 +4109,15 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .description("Periodic background mem-tier checkpoint interval in milliseconds, in cdc_durability: memory mode only. The accelerator spawns a per-table background task that checkpoints the RAM tier every interval (mirroring the background compactor); this advances the deferred source slot ack on an idle or pure-upsert stream that never trips a delete/truncate event trigger or a write-path cap. Default 1000 (1 s). Set 0 to disable the periodic task."),
         ParameterSpec::component("cdc_mem_tier_shards")
             .description("Number of PK-hash shards the in-RAM CDC tier is partitioned into, in cdc_durability: memory mode only (non-partitioned, key-based merge-on-read tables). Each shard is an independent serial validate->append domain keyed by the RowConverter OwnedRow bytes, so disjoint keys validate and append in parallel within one apply (intra-apply fan-out) while a key's whole version history — upserts AND delete tombstones — stays confined to its one owning shard (last-writer-wins preserved). Checkpoints are always all-shards-atomic on a single source-position axis. Default 1 (the byte-identical serial path). Raise (e.g. 4) on update/insert-heavy CDC tables to lift the per-apply serialization ceiling."),
-        ParameterSpec::component("tuning")
-            .description("Auto-tuning mode. 'auto': derive the correct configuration values from the detected environment (cgroup-aware cores + memory, storage class) and the inferred schema (cardinality, row width, primary key) — no closed loop. 'adaptive': additionally run a per-table closed-feedback controller that measures the live CDC ingest rate, delete fraction, and arrival burstiness AND the runtime's whole-system response (apply latency vs offered load, read amplification that slows queries, cgroup-aware memory pressure) and adapts the inline-memtable flush caps, the in-memory CDC tier byte cap, compaction cadence/trigger, and write concurrency over time, within the environment-derived [floor, ceiling]. DEFAULT: 'auto'. Nothing else turns the closed loop on — 'adaptive' is entered only by setting it here, and a configured cayenne_goal_* SLO is ignored (with a warning) until you do. Schema inference is always attempted and sharpens the 'adaptive' warm-start (inferred cardinality/size) but is not required for it — without inferred metadata the controller relearns the row width from observed ingest and converges from the hardware-derived warm-start. In BOTH modes an explicit per-parameter value (e.g. cayenne_segment_cache_mb: 512) overrides the derived value; under 'adaptive' an explicitly-set actuator is pinned (the loop will not move it).")
-            .one_of(&["auto", "adaptive"])
-            .default("auto"),
-        ParameterSpec::component("goal_replication_lag")
-            .description("Goal-driven adaptive tuning: target end-to-end CDC replication lag as a duration (e.g. '5s'). Best set GLOBALLY at runtime.params (cayenne_goal_replication_lag) and overridden here per-dataset. Requires cayenne_tuning: adaptive — under the 'auto' default the goal is ignored. With the loop enabled, it converges toward this SLO in small, bounded steps."),
-        ParameterSpec::component("goal_freshness")
-            .description("Goal-driven adaptive tuning: target data freshness — age of the newest queryable data — as a duration (e.g. '30s'). Settable globally at runtime.params and overridden here per-dataset. Requires cayenne_tuning: adaptive."),
-        ParameterSpec::component("goal_query_latency")
-            .description("Goal-driven adaptive tuning: target p99 query latency on this table as a duration (e.g. '10s' or '250ms'). Settable globally at runtime.params and overridden here per-dataset. Requires cayenne_tuning: adaptive."),
-        // NOTE: there is no per-dataset `goal_qph` ParameterSpec — QPH is a
-        // system-wide metric (a query/join spans datasets), so its goal is
-        // configured globally only, under `runtime.params`.
-        ParameterSpec::component("goal_convergence_window")
-            .description("Advanced: the control-loop pacing window — the time budget over which the loop steps toward the configured cayenne_goal_* SLOs, as a duration (e.g. '1m'). Default 60s. This paces HOW fast the loop chases the goals, not a target outcome; it is a per-dataset knob, not part of the global SLO surface."),
+        // Retired: these moved to the runtime (`runtime.adaptive_tuning`, `runtime.params.target_*`). They stay listed
+        // only so `Parameters` drops them without a second, generic warning, and are left
+        // out of the published schema.
+        ParameterSpec::component("tuning").moved_to("runtime.adaptive_tuning"),
+        ParameterSpec::component("goal_replication_lag").moved_to("runtime.params.target_replication_lag"),
+        ParameterSpec::component("goal_freshness").moved_to("runtime.params.target_freshness"),
+        ParameterSpec::component("goal_query_latency").moved_to("runtime.params.target_query_latency"),
+        ParameterSpec::component("goal_convergence_window").moved_to("runtime.params.target_convergence_window"),
+        ParameterSpec::component("goal_qph").moved_to("runtime.params.target_qph"),
         ParameterSpec::runtime("cdc_prefetch_buffer")
             .description("Per-dataset override for the CDC source-reader prefetch channel depth (envelopes)."),
         ParameterSpec::runtime("cdc_max_coalesced_envelopes")
@@ -3282,8 +4131,561 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
     ],
 );
 
+impl CayenneAccelerator {
+    /// The object-native catalog `source`'s acceleration is shared through,
+    /// opened if it is not yet: `None` when this instance alone writes the
+    /// acceleration (not a file mode, a caching population, or another
+    /// metastore).
+    async fn shared_native_catalog(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<
+        Option<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        // Only a file-mode acceleration placed in the object-native metastore is
+        // shared through the state location. A caching population is this
+        // instance's own.
+        if !source.is_file_accelerated() || metastore::caches_locally(source) {
+            return Ok(None);
+        }
+        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        if self.metastore_type_for(source, &metadata_dir).await?
+            != metastore::Metastore::ObjectNative
+        {
+            return Ok(None);
+        }
+        let opened = self
+            .get_or_create_catalog(&metadata_dir, metastore::Metastore::ObjectNative, source)
+            .await?;
+        let Some(native) = opened.native() else {
+            return Err(format!(
+                "Cayenne object-native catalog for dataset '{}' did not open",
+                source.name()
+            )
+            .into());
+        };
+        Ok(Some(Arc::clone(native)))
+    }
+}
+
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+        Arc::new(cayenne::CayenneDdlHandler {})
+    }
+    fn dml_handler(
+        &self,
+        catalog: &'static str,
+        schema: &'static str,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+        Arc::new(cayenne::ddl::CayenneDmlHandler::new(catalog, schema))
+    }
+    async fn merge_input(
+        &self,
+        session: &datafusion::execution::SessionState,
+        default_catalog: &str,
+        default_schema: &str,
+        target_table: &TableReference,
+        source_table: &TableReference,
+        target_qualifier: &str,
+        source_qualifier: &str,
+        on_keys: &[(String, String)],
+        assignment_sql: &[(String, String)],
+    ) -> datafusion::error::Result<LocalMergePlanInput> {
+        let input = cayenne::ddl::build_local_merge_plan_input(
+            session,
+            default_catalog,
+            default_schema,
+            target_table,
+            source_table,
+            target_qualifier,
+            source_qualifier,
+            on_keys,
+            assignment_sql,
+        )
+        .await?;
+        Ok(LocalMergePlanInput {
+            params: input.params,
+            projected_input: input.projected_input,
+        })
+    }
+    fn install_logical_rules(
+        &self,
+        rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
+        flags: CayenneOptimizerRules,
+        cte: spicepod::component::runtime::CteMaterialization,
+        is_engine_table: data_accelerator_api::TableProviderPredicate,
+    ) {
+        if cte.is_auto() {
+            insert_cayenne_cte_materialization(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.filter_propagation() {
+            insert_cayenne_filter_propagation_rule(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.cross_join_reassociation() {
+            insert_cayenne_cross_join_reassociation_rule(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.inlist_to_range() {
+            insert_cayenne_inlist_to_range_rewrite(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.semi_join_pushdown() {
+            insert_cayenne_push_down_semi_join(rules, Arc::clone(&is_engine_table));
+        }
+    }
+    fn install_physical_rules(
+        &self,
+        mut state: SessionStateBuilder,
+        flags: CayenneOptimizerRules,
+        exact_join_filter_memory_limit: usize,
+    ) -> SessionStateBuilder {
+        if flags.dynamic_filter_sharing() {
+            state =
+                state.with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()));
+        }
+        if flags.maintained_aggregate() {
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()));
+        }
+        if flags.stats_aggregate() {
+            state =
+                state.with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()));
+        }
+        if flags.anti_join_sort_merge() {
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()));
+        }
+        // Opt-in: restores the forked exact in-list join accumulator seam
+        // (`ExactLeftAccumulator`). Off by default — the default path uses
+        // DataFusion 53's native hash-join dynamic-filter pushdown sized by
+        // `configure_hash_join_memory_limits` above. When enabled, clamp the
+        // process-wide shared in-list reservation and register the rewriter
+        // after the sort-merge rewrite so it only touches remaining
+        // `HashJoinExec` nodes.
+        if flags.exact_join_filter() {
+            clamp_maximum_shared_inlist_memory_bytes(exact_join_filter_memory_limit);
+            state = state.with_physical_optimizer_rule(Arc::new(CayenneJoinRewriter::new()));
+        } else {
+            let _ = exact_join_filter_memory_limit;
+        }
+        state
+    }
+    fn extension_planners(
+        &self,
+    ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>> {
+        vec![Arc::new(CayenneCteMaterializationPlanner)]
+    }
+    fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
+        Arc::new(CayennePhysicalCodec)
+    }
+
+    fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
+        Arc::new(store::CayenneEngineTransaction(
+            cayenne::CayenneTransaction::new(),
+        ))
+    }
+
+    async fn table_partition_expr(
+        &self,
+        catalog: &dyn datafusion::catalog::CatalogProvider,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Option<Result<Option<String>, data_accelerator_api::catalog::PartitionMetadataReadError>>
+    {
+        let provider = cayenne::ddl::get_cayenne_provider(catalog)?;
+        let metadata_table_name = format!("{schema_name}/{table_name}");
+        Some(
+            provider
+                .metadata_catalog()
+                .get_table(&metadata_table_name)
+                .await
+                .map(|metadata| metadata.partition_column)
+                .map_err(
+                    |source| data_accelerator_api::catalog::PartitionMetadataReadError {
+                        schema_name: schema_name.to_string(),
+                        table_name: table_name.to_string(),
+                        source: Box::new(source),
+                    },
+                ),
+        )
+    }
+
+    fn with_optimizer_config(
+        &self,
+        config: datafusion::prelude::SessionConfig,
+        settings: data_accelerator_api::OptimizerConfigSettings,
+    ) -> datafusion::prelude::SessionConfig {
+        let mut optimizer = cayenne::optimizer_rules::CayenneOptimizerConfig::default();
+        if let Some(sort_merge_min_rows) = settings.sort_merge_min_rows {
+            optimizer.sort_merge_min_rows = sort_merge_min_rows;
+        }
+        if let Some(fraction) = settings.sort_merge_memory_pool_fraction {
+            optimizer.sort_merge_memory_pool_fraction = fraction;
+        }
+        optimizer.sort_merge_memory_pool_bytes =
+            Some(usize::try_from(settings.effective_memory_limit).unwrap_or(usize::MAX));
+        optimizer.exact_join_filter_max_bytes = settings.exact_join_filter_memory_limit;
+        config.with_option_extension(optimizer)
+    }
+
+    async fn catalog_provider(
+        &self,
+        request: data_accelerator_api::catalog::CatalogProviderRequest,
+    ) -> Result<
+        Arc<dyn data_components::RefreshableCatalogProvider>,
+        data_accelerator_api::store::BoxError,
+    > {
+        catalog::catalog_provider(self, request).await
+    }
+
+    fn distributed_ddl_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+    ) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+        Arc::new(cayenne_ddl::DistributedCayenneDdlHandler::new(
+            executor_registry,
+        ))
+    }
+
+    fn distributed_dml_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+        io_runtime: Option<tokio::runtime::Handle>,
+        partition_exprs: Arc<dyn data_accelerator_api::catalog::PartitionExprResolver>,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+        Arc::new(cayenne_ddl::DistributedCayenneDmlHandler::new(
+            executor_registry,
+            io_runtime,
+            partition_exprs,
+        ))
+    }
+
+    fn install_budgets(&self, budgets: &data_accelerator_api::EngineBudgets) {
+        // These process-global limits must be ready for a Cayenne table added
+        // through DDL. Only announce them at startup when the initial Spicepod
+        // actually configures a Cayenne workload.
+        let cayenne_configured = budgets.cayenne_configured;
+
+        // Cap the aggregate number of concurrent Vortex encode shards across ALL
+        // Cayenne tables. Per-table `cayenne_write_concurrency` is sized in
+        // isolation — its unset default is conservative, but it can be raised per
+        // table — so without this a fleet of tables writing at once would sum their
+        // per-table shard counts and oversubscribe the machine. CPU-bound encode
+        // past the core count buys no throughput, only contention.
+        //
+        // The ceiling is the core count MINUS a query reserve (a quarter of the
+        // cores, at least 2, never reducing the budget below 1): encode shards
+        // run on the same runtime as OLAP query threads, and an HTAP burst that
+        // takes every core measurably starves concurrent scans (the validated
+        // #11170 mechanism — lowering write fan-out yielded 3-11x OLAP latency
+        // wins from CPU-contention relief alone). Compaction is unaffected: it
+        // has its own dedicated runtime and memory carve-out.
+        let encode_budget = budgets.encode_budget;
+        cayenne::set_global_encode_concurrency(encode_budget);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                encode_budget,
+                "Cayenne global encode-concurrency budget active (caps aggregate write-encode shards across all tables)"
+            );
+        }
+
+        // Install the process-global query-admission governor so the per-table
+        // adaptive CDC controller can SHED concurrent analytical queries when a
+        // memory-mode table is behind its freshness/lag SLO AND CPU is the
+        // contended resource — handing cores back to the CDC apply — then restore
+        // them when it catches up. Reuses the SAME count-based admission semaphore
+        // the query path acquires from (deadlock-safe: it admits whole queries, not
+        // partitions). A no-op when admission is unbounded
+        // (`runtime.query.max_concurrent_queries` unset → no semaphore).
+        if let Some((semaphore, max)) = &budgets.query_admission {
+            // No queries run at install time, so `available_permits()` is the pool's
+            // full capacity (`max_concurrent_queries`).
+            let max = *max;
+            cayenne::set_query_admission_governor(Arc::clone(semaphore), max);
+            if cayenne_configured {
+                tracing::info!(target: "runtime::datafusion",
+                    max_concurrent_queries = max,
+                    "Cayenne adaptive query-admission throttle active (controller sheds concurrent queries when CDC is behind its freshness/lag SLO under CPU contention)"
+                );
+            }
+        }
+
+        // Install the cgroup-aware memory budget the dynamic auto-tuner uses to
+        // compute memory pressure (so the control loop closes on memory, not just
+        // ingest/query behavior). Mirrors the encode budget: injected here so the
+        // cayenne crate needs no runtime-specific resource detection of its own.
+        // Read from the value captured at build time rather than re-probing:
+        // `get_total_memory` rebuilds a sysinfo System on every call.
+        let memory_budget = budgets.memory_budget;
+        cayenne::set_global_memory_budget(memory_budget);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                memory_budget,
+                "Cayenne dynamic-tuning memory budget active (cgroup-aware)"
+            );
+        }
+
+        // Install the process-global in-memory CDC tier byte budget: the hard
+        // aggregate RAM ceiling for `cdc_durability: memory` across ALL Cayenne
+        // tables. Per-table `cayenne_cdc_mem_tier_max_bytes` is sized in
+        // isolation; without this global cap a fleet of memory-mode tables would
+        // sum their per-table caps and blow the box (the no-global-cap lesson,
+        // applied to memory). An over-budget append spills to durable Vortex (and,
+        // under sustained overload, falls back to the durable path) rather than
+        // growing the tier. File-mode tables never touch this budget.
+        //
+        // CRITICAL: this budget is COORDINATED with the query + compaction memory
+        // pools (sized in `DataFusionBuilder::build`). The tier lives off-pool, so
+        // sizing it from total RAM in isolation summed with the off-pool tier and
+        // the in-pool query/compaction budgets to >100% of host — the SF1000
+        // process OOM (RSS 242 GiB on a 256 GiB box). `mem_tier_budget_bytes` is
+        // instead the host RAM left after the query pool, the compaction pool, and
+        // a headroom reserve, so the off-pool tier and the on-pool
+        // query/compaction budgets are coordinated against host RAM (see
+        // `coordinated_mem_tier_budget` for the exact bound and its precondition).
+        // The per-table caps and the spill/durable fallbacks stay the OOM
+        // backstops; the dynamic re-partition sampler below may later resize this
+        // budget within the same envelope.
+        //
+        // It belongs with the other process-global budgets rather than with the
+        // compaction runtime because the tier is independent of compaction: a
+        // `mode: memory` table holds its whole dataset in the tier and never
+        // produces a file to compact, so pairing the two would leave exactly that
+        // pod's tier uncapped — with the query pool already shrunk to make room
+        // for it. `mem_tier_budget_bytes` is `None` when no configured table can
+        // reach the tier (and for a non-Cayenne deployment): nothing to bound, so
+        // nothing is installed and no tuning warning is emitted.
+        // Aggregate ceiling on the PK keyset caches. Each table derives its own
+        // from `pk_keyset_cache_mb` — ~1/32 of memory, clamped 256 MiB–8 GiB —
+        // with no view of its siblings, so a seven-table CDC pod on a 96 GiB host
+        // grants 21 GiB in total that no single table can ever exceed. Measured
+        // at SF-1000: ~14.5 GiB resident in keysets and not one over-budget
+        // event, because every table was correctly inside its own limit.
+        //
+        // 1/16 of the coordinated total, the same order as one table's own
+        // ceiling: generous enough that a single-table pod is unaffected (it
+        // clamps to its own figure anyway) while a fleet shares one bound
+        // instead of multiplying it. Over the ceiling a table degrades to its
+        // bloom, which is the fallback an over-budget table already takes.
+        let pk_keyset_budget_bytes = budgets.pk_keyset_budget_bytes;
+        cayenne::set_global_pk_keyset_bytes(pk_keyset_budget_bytes);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                pk_keyset_budget_bytes,
+                total_memory = budgets.memory_budget,
+                "Cayenne global PK keyset byte budget active (bounds the SUM of per-table keyset caches, which are sized independently)"
+            );
+        }
+
+        if let Some(mem_tier_budget_bytes) = budgets.mem_tier_budget_bytes {
+            cayenne::set_global_mem_tier_bytes(mem_tier_budget_bytes);
+            // Mirror mem-tier `used` into the query MemoryPool so operators and
+            // the planner see CDC RAM as reserved (visibility). Hard bound stays
+            // the byte budget + spill path; the account is infallible resize.
+            // Install AFTER the budget so the seed reads used=0.
+            cayenne::set_global_mem_tier_pool_account(&budgets.query_memory_pool);
+            tracing::info!(target: "runtime::datafusion",
+                mem_tier_budget_bytes,
+                query_memory_pool_bytes = budgets.query_memory_pool_bytes,
+                compaction_memory_bytes = budgets.compaction_memory_bytes.unwrap_or(0),
+                total_memory = budgets.memory_budget,
+                "Cayenne global in-memory CDC tier byte budget active (coordinated with the query + compaction pools so their sum stays within host RAM)"
+            );
+        }
+    }
+
+    // Connections opened after configuration pick up these process-global SQLite
+    // pragmas; unset parameters retain SqliteMetastoreConfig's defaults.
+    fn configure(&self, runtime_params: &HashMap<String, String>) {
+        let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
+        if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_CACHE_MB_PARAM)
+        {
+            metastore_cfg.cache_size_mb = v;
+        }
+        if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_MMAP_MB_PARAM)
+        {
+            metastore_cfg.mmap_size_bytes = i64::try_from(v.saturating_mul(1024 * 1024))
+                .unwrap_or(metastore_cfg.mmap_size_bytes);
+        }
+        if let Some(v) =
+            parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_BUSY_TIMEOUT_MS_PARAM)
+        {
+            metastore_cfg.busy_timeout_ms =
+                u64::try_from(v).unwrap_or(metastore_cfg.busy_timeout_ms);
+        }
+        if let Some(v) = parse_usize_runtime_param(
+            runtime_params,
+            CAYENNE_METASTORE_WAL_AUTOCHECKPOINT_PAGES_PARAM,
+        ) {
+            metastore_cfg.wal_autocheckpoint_pages =
+                u32::try_from(v).unwrap_or(metastore_cfg.wal_autocheckpoint_pages);
+        }
+        if let Some(v) = parse_usize_runtime_param(
+            runtime_params,
+            CAYENNE_METASTORE_WAL_TRUNCATE_THRESHOLD_MB_PARAM,
+        ) {
+            metastore_cfg.wal_truncate_threshold_bytes =
+                u64::try_from(v.saturating_mul(1024 * 1024))
+                    .unwrap_or(metastore_cfg.wal_truncate_threshold_bytes);
+        }
+        if let Some(av) = runtime_params.get(CAYENNE_METASTORE_AUTO_VACUUM_PARAM) {
+            let mode = match av.to_lowercase().as_str() {
+                "none" => Some(cayenne::SqliteAutoVacuum::None),
+                "incremental" => Some(cayenne::SqliteAutoVacuum::Incremental),
+                "full" => Some(cayenne::SqliteAutoVacuum::Full),
+                other => {
+                    tracing::warn!(target: "runtime::builder",
+                        "Invalid `cayenne_metastore_auto_vacuum` value '{other}'; expected none|incremental|full. Keeping the default, so metastore page reclamation is unchanged. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                    );
+                    None
+                }
+            };
+            // Like every sibling tunable in this block, an unusable value
+            // leaves `metastore_cfg` on the value it already holds — one
+            // source for the default, which cannot drift when it moves.
+            if let Some(mode) = mode {
+                metastore_cfg.auto_vacuum = mode;
+            }
+            log_applied_cayenne_param(
+                CAYENNE_METASTORE_AUTO_VACUUM_PARAM,
+                mode.map(|_| av.to_lowercase()),
+            );
+        }
+        if let Some(v) = parse_usize_runtime_param(
+            runtime_params,
+            CAYENNE_METASTORE_INCREMENTAL_VACUUM_PAGES_PARAM,
+        ) {
+            metastore_cfg.incremental_vacuum_pages =
+                u32::try_from(v).unwrap_or(metastore_cfg.incremental_vacuum_pages);
+        }
+        cayenne::set_sqlite_metastore_config(metastore_cfg);
+    }
+
+    fn inline_buffer_defaults(&self) -> (u64, u64) {
+        (
+            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BYTES).unwrap_or(u64::MAX),
+            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES).unwrap_or(u64::MAX),
+        )
+    }
+
+    fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>) {
+        cayenne::set_compaction_runtime_handle(handle);
+        if let Some(env) = env {
+            cayenne::set_compaction_runtime_env(env);
+        }
+    }
+
+    fn mem_tier_pool_account_bytes(&self) -> Option<usize> {
+        cayenne::global_mem_tier_pool_account_bytes()
+    }
+
+    fn update_mem_tier_total(&self, bytes: u64) {
+        cayenne::update_global_mem_tier_total(bytes);
+    }
+
+    fn begin_shutdown(&self) {
+        cayenne::begin_compaction_shutdown();
+    }
+
+    async fn drain(&self, timeout: Duration) -> data_accelerator_api::DrainOutcome {
+        let drained = cayenne::drain_compaction_tasks(timeout).await;
+        data_accelerator_api::DrainOutcome {
+            drained,
+            remaining: if drained {
+                0
+            } else {
+                cayenne::in_flight_compaction_tasks()
+            },
+        }
+    }
+
+    fn in_flight_tasks(&self) -> usize {
+        cayenne::in_flight_compaction_tasks()
+    }
+
+    fn reset_shutdown(&self) {
+        cayenne::reset_compaction_shutdown();
+    }
+
+    fn record_query(
+        &self,
+        tables: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
+        latency_ms: f64,
+    ) {
+        let mut touched_cayenne = false;
+        for table in tables {
+            touched_cayenne |= cayenne::record_query_latency(table.table(), latency_ms);
+        }
+        // A query touching several Cayenne tables contributes one unit of throughput.
+        if touched_cayenne {
+            cayenne::record_global_query(latency_ms);
+        }
+    }
+
+    async fn stored_data_is_shared(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        // A caching population is in this instance's own catalog, which no other
+        // instance reads.
+        if !source.is_file_accelerated() || metastore::caches_locally(source) {
+            return Ok(false);
+        }
+        let catalog = self.catalog_for_source(source).await?;
+        match catalog.get_table(&source.name().to_string()).await {
+            Ok(stored) => Ok(data_in_state_location(catalog.as_ref(), &stored.path)),
+            Err(cayenne::CatalogError::TableNotFound { .. }) => Ok(false),
+            Err(error) => Err(Box::new(error)),
+        }
+    }
+
+    async fn writer_role(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Option<data_accelerator_api::WriterRole> {
+        // Only an acceleration in the object-native location is shared with
+        // other instances; any other, including a caching population, is written
+        // by this instance alone.
+        if metastore::caches_locally(source) {
+            return None;
+        }
+        let catalog = self.native_catalog.get()?;
+        let name = source.name().to_string();
+        Some(data_accelerator_api::WriterRole {
+            writes: catalog.writer_watch(&name)?,
+            writer: catalog.writer_identity(&name)?,
+            reopens: catalog.reopen_watch(&name)?,
+        })
+    }
+
+    async fn release_writer_leases(&self) {
+        if let Some(catalog) = self.native_catalog.get() {
+            catalog.release_writer_leases().await;
+        }
+    }
+
+    async fn shared_location_id(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        match self.shared_native_catalog(source).await? {
+            Some(native) => Ok(Some(native.location_id().await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn declare_change_consumer(
+        &self,
+        source: &dyn AccelerationSource,
+        consumer: &str,
+        datasets: &[String],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(native) = self.shared_native_catalog(source).await? {
+            native.declare_consumer(consumer, datasets);
+        }
+        Ok(())
+    }
+
     async fn change_sink(
         &self,
         context: runtime_acceleration::change_sink::ChangeSinkContext,
@@ -3311,15 +4713,16 @@ impl DataAccelerator for CayenneAccelerator {
 
     async fn adaptive_tuning_seeds(
         &self,
-        tuning: Option<&str>,
+        adaptive_tuning: spicepod::component::runtime::AdaptiveTuning,
+        runtime_params: &std::collections::HashMap<String, String>,
         data_path: &str,
         metastore_path: &str,
     ) -> data_accelerator_api::AdaptiveTuningOutcome {
-        let (tuning_mode, tuning_value_invalid) = autotune::TuningMode::parse(tuning);
-        if tuning_mode != autotune::TuningMode::Adaptive {
+        let targets = parse_tuning_targets(runtime_params);
+        if !adaptive_tuning.is_enabled() {
             return data_accelerator_api::AdaptiveTuningOutcome {
-                tuning_value_invalid,
                 seeds: None,
+                targets,
             };
         }
 
@@ -3334,7 +4737,7 @@ impl DataAccelerator for CayenneAccelerator {
         let caps = hardware.inline_flush_caps(&autotune::WorkloadProfile::default());
 
         data_accelerator_api::AdaptiveTuningOutcome {
-            tuning_value_invalid,
+            targets,
             seeds: Some(data_accelerator_api::AdaptiveTuningSeeds {
                 // A small-write cadence, so the controller has a tick to ride.
                 compaction_background_interval_ms: 10_000,
@@ -3398,7 +4801,7 @@ impl DataAccelerator for CayenneAccelerator {
             return AccelerationLayout::default();
         };
 
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
 
         AccelerationLayout::cayenne(PathBuf::from(metadata_dir), PathBuf::from(data_dir))
     }
@@ -3412,9 +4815,7 @@ impl DataAccelerator for CayenneAccelerator {
         // (the bucket/prefix is assumed to exist or will be created by the object store)
         if s3::is_s3_express_data_path(source) {
             // For S3 Express, we need to check if the metadata database exists locally
-            let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
-            let metadata_db_path = format!("{metadata_dir}/cayenne.db");
-            return PathBuf::from(metadata_db_path).exists();
+            return self.metadata_db_exists(source);
         }
 
         // For local storage, check if both the data directory and metadata database exist
@@ -3428,9 +4829,7 @@ impl DataAccelerator for CayenneAccelerator {
         }
 
         // Also check if the metadata database exists (indicates proper initialization)
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
-        let metadata_db_path = format!("{metadata_dir}/cayenne.db");
-        PathBuf::from(metadata_db_path).exists()
+        self.metadata_db_exists(source)
     }
 
     /// Initializes a `Cayenne` database for the dataset
@@ -3438,96 +4837,38 @@ impl DataAccelerator for CayenneAccelerator {
     /// Creates the data directory if it doesn't exist
     /// Cayenne keeps its sidecar tables in the metastore database beside the dataset's
     /// Cayenne directory, not in the dataset's own store.
-    ///
-    /// When that metastore is Turso, the pool comes from the **Turso accelerator's**
-    /// path-keyed cache rather than one built here: `cayenne.db` is opened by every
-    /// sidecar of every Cayenne dataset in the pod, and the lock that serializes their
-    /// DDL against each other's `BEGIN CONCURRENT` writes lives on the pool instance —
-    /// a pool of our own would hold a lock no other sidecar observes.
     async fn sidecar(
         &self,
         source: &dyn AccelerationSource,
-        registry: Arc<AcceleratorEngineRegistry>,
         open_option: OpenOption,
     ) -> Result<Arc<dyn AcceleratorSidecar>, CheckpointError> {
-        {
-            use datafusion_table_providers::sqlite::SqliteTableProviderFactory;
-
-            // Resolving the data directory validates the acceleration configuration; the
-            // metastore path below is derived independently of it.
-            self.file_path(source)
-                .map_err(|source| CheckpointError::Store {
-                    source: Box::new(source),
-                })?;
-
-            let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
-            let metadata_db_path = format!("{metadata_dir}/cayenne.db");
-
-            if open_option == OpenOption::OpenExisting && !path_exists(&metadata_db_path).await {
-                return Err(CheckpointError::Store {
-                    source: format!(
-                        "Cayenne metadata directory does not exist at {metadata_db_path}"
-                    )
-                    .into(),
-                });
-            }
-
-            if let Some(parent) = std::path::Path::new(&metadata_db_path).parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|source| {
-                    CheckpointError::Store {
-                        source: Box::new(source),
-                    }
-                })?;
-            }
-
-            {
-                let metastore_type = source
-                    .acceleration()
-                    .and_then(|a| a.params.get("cayenne_metastore"))
-                    .map_or("sqlite", String::as_str);
-                if metastore_type == "turso" {
-                    let turso_engine = registry
-                        .get_accelerator_engine(Engine::Turso)
-                        .await
-                        .ok_or_else(|| CheckpointError::Store {
-                            source: "Turso accelerator engine not available".into(),
-                        })?;
-                    // Through the contract, not a downcast: the Turso engine owns the
-                    // path-keyed pool whose lock serializes this sidecar's DDL, and asking
-                    // it for the sidecar is what keeps this engine from naming that one.
-                    return turso_engine
-                        .sidecar_for_path(&metadata_db_path, &source.name().to_string())
-                        .await;
-                }
-            }
-
-            let sqlite_factory = SqliteTableProviderFactory::new();
-            let pool = sqlite_factory
-                .get_or_init_instance(
-                    Arc::from(metadata_db_path.as_str()),
-                    datafusion_table_providers::sql::db_connection_pool::Mode::File,
-                    std::time::Duration::from_secs(5),
-                )
-                .await
-                .map_err(|source| CheckpointError::Store {
-                    source: Box::new(source),
-                })?;
-
-            Ok(Arc::new(SqliteSidecar::new(
-                Arc::new(pool),
-                source.name().to_string(),
-            )))
-        }
+        self.open_checkpoint_sidecar(source, open_option).await
     }
 
     async fn validate_init(
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // First, and in every mode: `init` follows this with a snapshot bootstrap and,
+        // for `mode: file_create`, a delete of the data directory, neither of which may
+        // run over a Turso metastore.
+        self.ensure_supported_metastore(source).await?;
+
         if !source.is_file_accelerated() {
             return Ok(());
         }
 
+        Self::ensure_data_path_supported(source)?;
+        self.ensure_partition_by_supported(source)?;
+        // Under `runtime.params.cayenne_vnext` (outside a cluster, which stays on
+        // SQLite), a setting the object-native metastore does not support refuses the
+        // dataset here, before `init` acts on it (an S3 Express bucket, a snapshot).
+        if Self::vnext_enabled(source)? && self.cluster_role.is_none() {
+            ensure_setting_supported(
+                &source.name().to_string(),
+                object_native_data_unsupported(source),
+            )?;
+        }
         if let Some(acceleration) = source.acceleration() {
             // Validate S3 Express One Zone configuration - only one method allowed
             let has_s3_zone_ids = acceleration.params.contains_key("cayenne_s3_zone_ids");
@@ -3687,14 +5028,22 @@ impl DataAccelerator for CayenneAccelerator {
             return Ok(BootstrapStatus::none());
         }
 
+        // A dataset whose data files are in the state location has no local data
+        // directory: nothing is created or deleted under `dir_path` for it.
+        let placement = self.location_placement(source).await?;
+
         // If mode is FileCreate, snapshot existing data (if enabled) then delete the directory and metadata to start fresh
         if let Some(acceleration) = source.acceleration()
             && acceleration.mode == Mode::FileCreate
         {
             let path_buf = PathBuf::from(&dir_path);
-            if path_exists(&path_buf).await {
+            // Only a dataset whose data is in `dir_path` snapshots it. Under
+            // `runtime.params.cayenne_vnext` the dataset's data is in the state
+            // location, and `dir_path` may hold an earlier release's copy, which
+            // this start neither reads nor writes.
+            if placement == LocationPlacement::Elsewhere && path_exists(&path_buf).await {
                 let metadata_dir_for_snapshot =
-                    PathBuf::from(Self::resolve_metadata_dir(Some(acceleration)));
+                    PathBuf::from(self.metadata_dir_for(Some(acceleration)));
                 let snapshot_layout = runtime_acceleration::snapshot::AccelerationLayout::cayenne(
                     metadata_dir_for_snapshot,
                     path_buf.clone(),
@@ -3727,19 +5076,18 @@ impl DataAccelerator for CayenneAccelerator {
             // table leaves the per-partition children whose stale schemas this
             // rebuild exists to discard. Failing first leaves an acceleration
             // the operator can retry.
-            let metadata_dir = Self::resolve_metadata_dir(Some(acceleration));
-
-            let metastore_type = acceleration
-                .params
-                .get("cayenne_metastore")
-                .map_or("sqlite", String::as_str);
-
             let table_name = source.name().to_string();
             let catalog = self
-                .get_or_create_catalog(&metadata_dir, metastore_type)
+                .catalog_for_source(source)
                 .await
                 .boxed()
                 .context(AccelerationInitializationFailedSnafu)?;
+            let placed = match catalog.get_table(&table_name).await {
+                Ok(stored) if data_in_state_location(catalog.as_ref(), &stored.path) => {
+                    Some(stored.path)
+                }
+                Ok(_) | Err(_) => None,
+            };
             if catalog
                 .drop_table(&table_name)
                 .await
@@ -3751,7 +5099,32 @@ impl DataAccelerator for CayenneAccelerator {
                 );
             }
 
-            if path_exists(&path_buf).await {
+            // Recreated on SQLite (the flag off, or a cluster): the object-native
+            // metastore may hold a copy from a start with the flag on, which missed
+            // every change since. It is dropped too, so the table this start creates
+            // is new, and the next start finds the dataset only on SQLite.
+            if catalog
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+                .is_none()
+            {
+                self.drop_older_object_native_copy(source, &table_name)
+                    .await?;
+            }
+            if let Some(data_path) = placed.as_deref() {
+                // Its data is in the state location, not in the local directory,
+                // which holds nothing of it; the catalog deletes its folder.
+                let message = placed_acceleration_dropped_message(
+                    &table_name,
+                    placed_dataset_folder(data_path),
+                    true,
+                );
+                // The accelerator crate's own target is below the default log
+                // level; this line is for the operator.
+                tracing::info!(target: "spiced::acceleration::cayenne", "{message}");
+            } else if placement == LocationPlacement::New {
+                // Nothing of it is stored, here or in the state location.
+            } else if path_exists(&path_buf).await {
                 // The proofs run here rather than earlier because
                 // `snapshot_before_recreate` creates both directories, so an overlap
                 // only a symlink reveals is resolvable now even though the open-time
@@ -3761,12 +5134,25 @@ impl DataAccelerator for CayenneAccelerator {
                     "Deleted the acceleration data directory '{dir_path}' of dataset '{dataset}' (cayenne), so everything it had accelerated is gone and the dataset reloads empty. `mode: file_create` recreates the acceleration from the source on every load; set `mode: file_update` to keep the existing data across loads. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
                     dataset = source.name(),
                 );
+            } else if cayenne::is_object_store_path(&dir_path) {
+                let deleted = Self::remove_object_store_data(source, &dir_path).await?;
+                if deleted > 0 {
+                    tracing::warn!(
+                        "Deleted the {deleted} acceleration data object(s) under '{dir_path}' of dataset '{dataset}' (cayenne), so everything it had accelerated is gone and the dataset reloads empty. `mode: file_create` recreates the acceleration from the source on every load; set `mode: file_update` to keep the existing data across loads. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                        dataset = source.name(),
+                    );
+                }
             }
         }
 
-        // Create the vortex data directory if it doesn't exist
+        // Create the vortex data directory if it doesn't exist. An object-store
+        // location has no directories: nothing local is created for it, nor for a
+        // dataset whose data files are in the state location.
         let path_buf = PathBuf::from(&dir_path);
-        if !path_exists(&path_buf).await {
+        if placement == LocationPlacement::Elsewhere
+            && !cayenne::is_object_store_path(&dir_path)
+            && !path_exists(&path_buf).await
+        {
             tokio::fs::create_dir_all(&path_buf)
                 .await
                 .boxed()
@@ -3774,20 +5160,14 @@ impl DataAccelerator for CayenneAccelerator {
         }
 
         if let Some(acceleration) = source.acceleration() {
-            let metadata_dir = PathBuf::from(Self::resolve_metadata_dir(Some(acceleration)));
+            let metadata_dir = PathBuf::from(self.metadata_dir_for(Some(acceleration)));
             let snapshot_adapter = runtime_acceleration::snapshot::AccelerationLayout::cayenne(
                 metadata_dir.clone(),
                 path_buf.clone(),
             );
             let refresh_mode = resolved_refresh_mode(source, acceleration);
 
-            let metastore_type = acceleration
-                .params
-                .get("cayenne_metastore")
-                .map_or("sqlite", String::as_str);
-            let catalog = self
-                .get_or_create_catalog(&metadata_dir.to_string_lossy(), metastore_type)
-                .await?;
+            let catalog = self.catalog_for_source(source).await?;
 
             if !snapshot_bootstrap_enabled(acceleration, source, refresh_mode) {
                 return Ok(BootstrapStatus::none());
@@ -3803,11 +5183,17 @@ impl DataAccelerator for CayenneAccelerator {
             if refuses_datalake_bootstrap(acceleration, source) {
                 return Ok(BootstrapStatus::none());
             }
-            let snapshot_engine = Arc::new(crate::snapshot_engine::CayenneSnapshotEngine::new(
-                catalog,
-                source.name().to_string(),
-                path_buf.clone(),
-            ));
+            let snapshot_engine = Arc::new(
+                self.with_position_sidecar(
+                    crate::snapshot_engine::CayenneSnapshotEngine::new(
+                        catalog,
+                        source.name().to_string(),
+                        path_buf.clone(),
+                    ),
+                    source,
+                )
+                .await,
+            );
 
             Ok(download_snapshot(
                 acceleration,
@@ -3862,7 +5248,11 @@ impl DataAccelerator for CayenneAccelerator {
             Self::resolve_default_data_path(&source.name().to_string().replace(['.', '/'], "_"))
         } else {
             let dir_path = self.resolve_storage_config(source).boxed()?;
-            Self::ensure_directory(&dir_path).await.boxed()?;
+            // A dataset whose data files are in the state location has no local data
+            // directory, so none is created for it.
+            if self.location_placement(source).await? == LocationPlacement::Elsewhere {
+                Self::ensure_directory(&dir_path).await.boxed()?;
+            }
             dir_path
         };
         let arrow_schema = Self::transformed_arrow_schema(&cmd, source).boxed()?;
@@ -3957,6 +5347,22 @@ impl DataAccelerator for CayenneAccelerator {
             .await
             .boxed()?;
 
+        ensure_stored_partitioning_matches(&cayenne_table, source, &partition_by, &dir_path)
+            .await?;
+        // Safety net for the secondary index: files no loaded index run covers
+        // (a snapshot taken behind its index, runs that could not be loaded, a
+        // key encoding an upgrade changed) are indexed before the table is
+        // served, so no lookup reads them in full. A no-op when the persisted
+        // runs loaded and cover every file, which is the normal case: it lists
+        // the files and starts no build.
+        cayenne_table.catch_up_lookup_index().await;
+
+        // The primary key the stored table has. It is the requested one unless the table
+        // kept its settings through a change it cannot adopt in place, or holds them until
+        // its source can be read. Whatever identifies the table's rows uses it: its writes,
+        // its partitions and vector search all key rows the same way.
+        let stored_primary_keys = cayenne_table.metadata().primary_key.clone();
+
         // If partitioning is requested, wrap with PartitionTableProvider
         if partition_by.is_empty() {
             // Non-partitioned table - wrap in PolyTableProvider for proper deletion/retention support.
@@ -3980,13 +5386,15 @@ impl DataAccelerator for CayenneAccelerator {
                 table_provider,
                 &arrow_schema,
                 &table_name,
-                &primary_keys,
+                &stored_primary_keys,
             ))
         } else {
             // Get metadata catalog for partition tracking
-            let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+            let metadata_dir = self.metadata_dir_for(source.acceleration());
 
-            // Ensure metadata directory exists
+            // Refuse a Turso metastore before the directory is created, so a dataset
+            // that fails here leaves nothing behind.
+            self.ensure_supported_metastore(source).await?;
             tokio::fs::create_dir_all(&metadata_dir)
                 .await
                 .boxed()
@@ -3998,36 +5406,9 @@ impl DataAccelerator for CayenneAccelerator {
             // the MetadataCatalog API), while the concrete handle is needed by
             // `CayennePartitionedInsertStrategy` to open a shared
             // MetastoreTransaction across all partitions (issue #10125).
-            // Honor the configured `cayenne_metastore` backend (Turso uses the
-            // `libsql://` scheme) rather than hardcoding SQLite. The unpartitioned
-            // path (`get_or_create_catalog`) already selects the scheme from this
-            // param; without the same logic here, partitioned tables silently
-            // ignore `cayenne_metastore: turso` and fall back to SQLite.
-            let metastore_type = source
-                .acceleration()
-                .and_then(|a| a.params.get("cayenne_metastore"))
-                .map_or("sqlite", String::as_str);
-            let catalog_connection_string = match metastore_type {
-                "turso" => format!("libsql://{metadata_dir}/cayenne.db"),
-                _ => format!("sqlite://{metadata_dir}/cayenne.db"),
-            };
-            let catalog_concrete: Arc<cayenne::CayenneCatalog> = Arc::new(
-                cayenne::CayenneCatalog::new(catalog_connection_string)
-                    .boxed()
-                    .context(AccelerationInitializationFailedSnafu)?,
-            );
-            // Promote to a trait object for the existing per-partition callers.
-            // The coercion from Arc<CayenneCatalog> to Arc<dyn MetadataCatalog>
-            // happens via the unsizing rule on the let-binding's declared type.
+            let catalog_concrete = Self::open_partition_catalog(&metadata_dir).await?;
             let catalog: Arc<dyn cayenne::MetadataCatalog> =
-                Arc::<cayenne::CayenneCatalog>::clone(&catalog_concrete);
-
-            // Initialize the catalog (creates tables if needed)
-            catalog
-                .init()
-                .await
-                .boxed()
-                .context(AccelerationInitializationFailedSnafu)?;
+                Arc::clone(&catalog_concrete) as Arc<dyn cayenne::MetadataCatalog>;
 
             // Get or create table_id from catalog
             let table_metadata = catalog
@@ -4036,12 +5417,18 @@ impl DataAccelerator for CayenneAccelerator {
                 .boxed()
                 .context(AccelerationCreationFailedSnafu)?;
 
+            // Partitions agree with the stored table. One created from here on takes the
+            // stored table's primary key, conflict action and data location. Those are the
+            // requested ones unless the table kept its settings through a change it cannot
+            // adopt in place, or holds them until its source can be read; creating the
+            // partition with the requested ones then would leave one table keyed and placed
+            // two ways. The partitioned write-ahead log is kept under the same root.
+            let table_root = PathBuf::from(&table_metadata.path);
+            let partition_on_conflict = table_metadata.on_conflict.clone();
+
             // Build S3 object store if using S3 Express One Zone storage
-            let object_store_config = s3::build_s3_object_store(
-                source,
-                CayenneAccelerator::new().cayenne_data_dir(source)?,
-            )
-            .await?;
+            let object_store_config =
+                s3::build_s3_object_store(source, self.cayenne_data_dir(source)?).await?;
 
             // Create partition creator
             let unsupported_type_action = Self::get_unsupported_type_action(source);
@@ -4050,8 +5437,8 @@ impl DataAccelerator for CayenneAccelerator {
                 source,
                 source.acceleration(),
                 arrow_schema.as_ref(),
-                &primary_keys,
-                on_conflict.as_ref(),
+                &stored_primary_keys,
+                partition_on_conflict.as_ref(),
             );
             let mut vortex_config = Self::get_vortex_config_with_footer_cache(
                 &table_name,
@@ -4080,6 +5467,12 @@ impl DataAccelerator for CayenneAccelerator {
             }
 
             serialize_partition_child_writes(&mut vortex_config, &table_name);
+            // Partitions take the stored table's conflict detection, with its key: a new
+            // one is created with it, and an existing one follows the table turning it
+            // off in place, which updates only the table's metastore row.
+            vortex_config.pk_conflict_detection =
+                table_metadata.vortex_config.pk_conflict_detection;
+            let freshness_goal_secs = tuner_freshness_goal_secs(&vortex_config);
 
             // Log S3 Express configuration for partitioned tables
             if is_s3_express {
@@ -4093,7 +5486,7 @@ impl DataAccelerator for CayenneAccelerator {
             let creator = Arc::new(
                 CayennePartitionCreator::new(
                     table_name.clone(),
-                    PathBuf::from(&dir_path),
+                    table_root.clone(),
                     partition_by.clone(),
                     Arc::clone(&arrow_schema),
                     catalog,
@@ -4103,8 +5496,8 @@ impl DataAccelerator for CayenneAccelerator {
                     time_retention_filter_builder,
                     vortex_config,
                     object_store_config,
-                    primary_keys.clone(),
-                    on_conflict,
+                    stored_primary_keys.clone(),
+                    partition_on_conflict,
                     runtime_env,
                 )
                 // Per-partition background compaction draws on the accelerator's
@@ -4112,7 +5505,7 @@ impl DataAccelerator for CayenneAccelerator {
                 // the dual-write path.
                 .with_background_compaction(Arc::clone(&self.compaction_semaphore))
                 .with_direct_partition_writes()
-                .with_scan_view_reuse(scan_view_reuse_for(source))
+                .with_scan_view_reuse(scan_view_reuse_for(source, freshness_goal_secs))
                 .with_secondary_indexes(secondary_index_columns(source)),
             );
 
@@ -4128,7 +5521,7 @@ impl DataAccelerator for CayenneAccelerator {
             let insert_strategy = Arc::new(
                 partitioned_insert_strategy::CayennePartitionedInsertStrategy::new(
                     Arc::clone(&catalog_concrete),
-                    PathBuf::from(&dir_path),
+                    table_root,
                     partition_provider.write_coordinator(),
                 ),
             );
@@ -4138,6 +5531,14 @@ impl DataAccelerator for CayenneAccelerator {
                 .await
                 .boxed()
                 .context(AccelerationCreationFailedSnafu)?;
+            // The same safety net per partition, a no-op for a partition whose
+            // loaded runs cover its files. A snapshot archives no partition's
+            // runs, so a restored partition is indexed here.
+            for partition in &partition_table_providers {
+                if let Some(partition) = partition.downcast_ref::<cayenne::CayenneTableProvider>() {
+                    partition.catch_up_lookup_index().await;
+                }
+            }
             let partition_provider =
                 Arc::new(partition_provider.with_insert_strategy(insert_strategy));
 
@@ -4161,9 +5562,30 @@ impl DataAccelerator for CayenneAccelerator {
                 table_provider,
                 &arrow_schema,
                 &table_name,
-                &primary_keys,
+                &stored_primary_keys,
             ))
         }
+    }
+
+    fn rejects_configuration(
+        &self,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> bool {
+        matches!(
+            error.downcast_ref::<Error>(),
+            Some(
+                Error::InvalidConfiguration { .. }
+                    | Error::InvalidScanConcurrency { .. }
+                    | Error::UnsupportedDataTypes { .. }
+                    | Error::PartitionByChanged { .. }
+                    | Error::PartitionByChangeHeld { .. }
+                    | Error::TursoMetastoreOnDisk { .. }
+            )
+        ) || rejects_stored_table(error)
+    }
+
+    fn requires_rebuild(&self, error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        requires_rebuild(error)
     }
 
     fn prefix(&self) -> &'static str {
@@ -4189,17 +5611,8 @@ impl DataAccelerator for CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Option<Arc<dyn runtime_acceleration::snapshot::engine::SnapshotEngine>> {
-        let acceleration = source.acceleration()?;
-        let metadata_dir = PathBuf::from(Self::resolve_metadata_dir(Some(acceleration)));
-        let metastore_type = acceleration
-            .params
-            .get("cayenne_metastore")
-            .map_or("sqlite", String::as_str)
-            .to_string();
-        let catalog = match self
-            .get_or_create_catalog(&metadata_dir.to_string_lossy(), &metastore_type)
-            .await
-        {
+        source.acceleration()?;
+        let catalog = match self.catalog_for_source(source).await {
             Ok(catalog) => catalog,
             Err(err) => {
                 tracing::warn!(
@@ -4218,13 +5631,13 @@ impl DataAccelerator for CayenneAccelerator {
                 return None;
             }
         };
-        Some(Arc::new(
-            crate::snapshot_engine::CayenneSnapshotEngine::new(
-                catalog,
-                source.name().to_string(),
-                PathBuf::from(dir_path),
-            ),
-        ))
+        let engine = crate::snapshot_engine::CayenneSnapshotEngine::new(
+            catalog,
+            source.name().to_string(),
+            PathBuf::from(dir_path),
+        )
+        .with_serving_providers(Arc::clone(&self.serving_snapshot_providers));
+        Some(Arc::new(self.with_position_sidecar(engine, source).await))
     }
 
     /// Reloads the Cayenne-backed table provider from the snapshot directory
@@ -4235,12 +5648,63 @@ impl DataAccelerator for CayenneAccelerator {
     /// factory then reopens the directory tree from disk.
     async fn reload_from_snapshot(
         &self,
-        _source: &dyn AccelerationSource,
+        source: &dyn AccelerationSource,
         previous_provider: Arc<dyn TableProvider>,
         provider_factory: data_accelerator_api::ReloadProviderFactory,
     ) -> Result<Arc<dyn TableProvider>, Box<dyn std::error::Error + Send + Sync>> {
+        // The factory reopens the same table on the same catalog, so the
+        // previous instance's maintenance must stop before the new one starts:
+        // nothing in memory serializes two instances' compaction (#11581).
+        change_sink::quiesce_table_maintenance(&previous_provider).await;
+        // Queries planned on the previous instance may still read its snapshot
+        // directories after the swap; they pin them in that instance's maps, so
+        // the replacement is opened over the same maps (spiceai/spiceai#14981).
+        let pins = find_concrete::<cayenne::CayenneTableProvider>(
+            previous_provider.as_ref(),
+            LayerWalk::Write,
+        )
+        .map(cayenne::CayenneTableProvider::snapshot_dir_pins);
         drop(previous_provider);
+        let Some(pins) = pins else {
+            // No single Cayenne instance to inherit from (partitioned): no pins,
+            // and `maintain_after_snapshot_restore` reclaims nothing either.
+            return provider_factory().await;
+        };
+        let dataset = source.name().clone();
+        self.inherited_snapshot_dir_pins
+            .lock()
+            .insert(dataset.clone(), pins);
+        let _entry = InheritedPinsEntry {
+            slot: &self.inherited_snapshot_dir_pins,
+            dataset,
+        };
         provider_factory().await
+    }
+
+    /// Reclaim the snapshot directories the restored snapshot no longer
+    /// references. The pins handed over in `reload_from_snapshot` keep the ones
+    /// the replaced instance's queries still read.
+    /// Also records `provider` for the snapshot engine to quiesce on the next restore.
+    async fn maintain_after_snapshot_restore(
+        &self,
+        source: &dyn AccelerationSource,
+        provider: &Arc<dyn TableProvider>,
+    ) {
+        self.serving_snapshot_providers
+            .record(source.name().to_string(), provider);
+        let Some(table) =
+            find_concrete::<cayenne::CayenneTableProvider>(provider.as_ref(), LayerWalk::Write)
+        else {
+            return;
+        };
+        match table.retire_unreferenced_snapshot_dirs().await {
+            Ok(_) => {}
+            Err(error) => tracing::debug!(
+                dataset = %source.name(),
+                %error,
+                "Failed to retire the superseded snapshot directories; the next snapshot reload retries"
+            ),
+        }
     }
 
     async fn drop_table(
@@ -4249,7 +5713,6 @@ impl DataAccelerator for CayenneAccelerator {
         source: &dyn AccelerationSource,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let dir_path = self.cayenne_data_dir(source).boxed()?;
-        let path_buf = PathBuf::from(&dir_path);
 
         // A schema rebuild reaches this without going through `init`, so the
         // open-time check is not on this path's stack. Refuse before touching
@@ -4275,27 +5738,100 @@ impl DataAccelerator for CayenneAccelerator {
         // no longer exist and, for a partitioned table, children still pinning
         // the old schema. Failing before anything is deleted leaves a table the
         // operator can retry; the reverse order leaves one nothing can repair.
-        if let Some(acceleration) = source.acceleration() {
-            let metadata_dir = Self::resolve_metadata_dir(Some(acceleration));
-            let metastore_type = acceleration
-                .params
-                .get("cayenne_metastore")
-                .map_or("sqlite", String::as_str);
-            let catalog = self
-                .get_or_create_catalog(&metadata_dir, metastore_type)
-                .await?;
+        // A table stored somewhere other than the configured location is the
+        // exception, below: its rows are what tell a retry where it is stored.
+        //
+        // The files removed are the ones the stored table was written to. When
+        // the dataset's settings now put its data elsewhere — a rebuild for a
+        // changed data location — that is the stored location, never the
+        // configured one: removing the configured directory would orphan the
+        // table's files and delete whatever the new location already holds. A
+        // table stored in an object store keeps its files, wherever the dataset
+        // now puts its data, since this teardown deletes local directories only;
+        // the log names the prefixes they are under. When the configured directory
+        // lies inside the stored one, removing the stored directory would remove the
+        // configured one with it, so only the stored table's own directories go.
+        let mut removed_dirs = vec![dir_path.clone()];
+        let mut left_in_place = None;
+        let mut stored_elsewhere = false;
+        let mut placed_folder = None;
+        if source.acceleration().is_some() {
+            let catalog = self.catalog_for_source(source).await?;
+            // A failed lookup must not fall back to the configured directory: that is
+            // where the dataset now puts its data, which may already hold files. Only a
+            // table that is not there leaves the configured directory to clear.
+            match catalog.get_table(table_name).await {
+                // In the state location: the catalog deletes the dataset's folder
+                // once no query reads it.
+                Ok(stored) if data_in_state_location(catalog.as_ref(), &stored.path) => {
+                    removed_dirs.clear();
+                    placed_folder = Some(placed_dataset_folder(&stored.path).to_string());
+                }
+                Ok(stored) if stored.path.starts_with("s3://") => {
+                    removed_dirs.clear();
+                    left_in_place = Some(
+                        object_store_table_prefixes(catalog.as_ref(), table_name, &stored)
+                            .await
+                            .boxed()?,
+                    );
+                }
+                Ok(stored)
+                    if stored.path.trim_end_matches('/') != dir_path.trim_end_matches('/') =>
+                {
+                    Self::ensure_metastore_outside_data_dir(source, &stored.path).await?;
+                    Self::ensure_no_catalog_under_data_dir(source, &stored.path).await?;
+                    removed_dirs = if lies_inside(&dir_path, &stored.path).await.boxed()? {
+                        object_store_table_prefixes(catalog.as_ref(), table_name, &stored)
+                            .await
+                            .boxed()?
+                    } else {
+                        vec![stored.path]
+                    };
+                    stored_elsewhere = true;
+                }
+                Ok(_) | Err(cayenne::CatalogError::TableNotFound { .. }) => {}
+                Err(error) => return Err(Box::new(error)),
+            }
+            // A table stored somewhere other than the configured location loses its files
+            // before its rows. If removing them fails, a retry still reads where the table
+            // is stored from its rows; with the rows already dropped, it would find no
+            // stored table and clear the configured location instead, which may already
+            // hold data. Rows a failed drop leaves behind are dropped by that retry, which
+            // finds their files already gone.
+            if stored_elsewhere {
+                Self::remove_local_data_dirs(source, table_name, &removed_dirs)
+                    .await
+                    .map_err(previous_acceleration_still_recorded)?;
+                removed_dirs.clear();
+            }
             catalog.drop_table(table_name).await.boxed()?;
         }
 
-        if path_exists(&path_buf).await {
-            Self::remove_acceleration_data_dir(source, &dir_path).await?;
-            tracing::info!(
-                "Removed Cayenne data directory '{dir_path}' for schema recreation (file_update mode)"
+        Self::remove_local_data_dirs(source, table_name, &removed_dirs).await?;
+        if let Some(prefixes) = left_in_place {
+            tracing::warn!(
+                "{}",
+                previous_acceleration_left_in_place_warning(table_name, &prefixes)
             );
         }
+        if let Some(folder) = &placed_folder {
+            // The accelerator crate's own target is below the default log level; this
+            // line is for the operator.
+            tracing::info!(
+                target: "spiced::acceleration::cayenne",
+                "{}",
+                placed_acceleration_dropped_message(table_name, folder, false)
+            );
+            // Its next table goes in the state location too, or creates its
+            // local directory when it opens.
+            return Ok(());
+        }
 
-        // Recreate the data directory so the next create_external_table works
-        tokio::fs::create_dir_all(&path_buf).await.boxed()?;
+        // Recreate the local data directory so the next create_external_table works.
+        // An object-store location has no directory to create.
+        if let Some(local_dir) = absolute_data_dir(&dir_path).boxed()? {
+            tokio::fs::create_dir_all(&local_dir).await.boxed()?;
+        }
         Ok(())
     }
 
@@ -4348,14 +5884,7 @@ impl DataAccelerator for CayenneAccelerator {
             }));
         }
 
-        let metadata_dir = Self::resolve_metadata_dir(Some(acceleration));
-        let metastore_type = acceleration
-            .params
-            .get("cayenne_metastore")
-            .map_or("sqlite", String::as_str);
-        let catalog = self
-            .get_or_create_catalog(&metadata_dir, metastore_type)
-            .await?;
+        let catalog = self.catalog_for_source(source).await?;
         let table = catalog.get_table(table_name).await.boxed()?;
 
         // The metastore stores the Vortex-transformed schema (unsupported
@@ -4390,7 +5919,7 @@ impl DataAccelerator for CayenneAccelerator {
             }
         }
 
-        if plan.changes_decimal_scale() {
+        if plan.reinterprets_stored_bounds() {
             catalog
                 .update_table_schema_dropping_statistics(&table.table_id, &evolved)
                 .await
@@ -4411,22 +5940,16 @@ impl DataAccelerator for CayenneAccelerator {
 
     async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tracing::debug!("Cayenne accelerator shutdown: starting catalog shutdown");
-
-        // Get the catalog if it was initialized
-        let catalog = self.catalog.get().map(Arc::clone);
-
-        if let Some(catalog) = catalog {
-            // Run shutdown on the catalog to flush WAL and optimize
-            catalog.shutdown().await.map_err(|e| {
-                tracing::warn!("Failed to shutdown Cayenne catalog: {e}");
-                Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-            })?;
+        let result = self.shutdown_catalogs().await;
+        // After the catalogs close, so the next instance never opens a
+        // `cayenne.db` this one is still closing; and whether or not they closed
+        // cleanly, so a failed close does not leave the directories claimed by an
+        // engine that is going away.
+        self.release_local_dirs();
+        if result.is_ok() {
             tracing::debug!("Cayenne accelerator shutdown: complete");
-        } else {
-            tracing::debug!("Cayenne catalog was never initialized, skipping shutdown");
         }
-
-        Ok(())
+        result
     }
 }
 
@@ -4441,6 +5964,124 @@ fn requests_schema_evolution(source: &dyn AccelerationSource) -> bool {
                 | OnSchemaChange::SyncAllColumns
                 | OnSchemaChange::DropAndRecreate
         )
+    })
+}
+
+fn stored_partitioning(stored: &[String]) -> String {
+    if stored.is_empty() {
+        "without 'partition_by'".to_string()
+    } else {
+        format!("partitioned by [{}]", stored.join(", "))
+    }
+}
+
+fn configured_partition_by(configured: &[String]) -> String {
+    if configured.is_empty() {
+        "no 'partition_by'".to_string()
+    } else {
+        format!("'partition_by: [{}]'", configured.join(", "))
+    }
+}
+
+/// A partitioning as a setting value in a settings-change message: `none` when
+/// unpartitioned, otherwise the quoted partition columns or expressions.
+fn partitioning_setting_value(partitioning: &[String]) -> String {
+    if partitioning.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "[{}]",
+            partitioning
+                .iter()
+                .map(|partition| format!("'{}'", util::single_line(partition)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn restore_partition_by(stored: &[String]) -> &'static str {
+    if stored.is_empty() {
+        "remove 'partition_by'"
+    } else {
+        "restore the 'partition_by' it was written with"
+    }
+}
+
+/// Refuses acceleration data stored under a different partitioning than the
+/// dataset's `partition_by`. An unpartitioned table keeps its rows in the table
+/// itself and a partitioned one in per-partition tables, and each reads only its
+/// own, so opening data stored the other way would serve none of its rows.
+///
+/// A dataset that is [rebuilt](rebuilds_on_settings_change) on such a change gets
+/// [`Error::PartitionByChangeRequiresRebuild`], after `table`'s maintenance is
+/// quiesced: the rebuild deletes the files that maintenance would otherwise still be
+/// working on. One whose rebuild the runtime holds until its source can be read
+/// ([`rebuild_held`]) gets [`Error::PartitionByChangeHeld`].
+async fn ensure_stored_partitioning_matches(
+    table: &cayenne::CayenneTableProvider,
+    source: &dyn AccelerationSource,
+    partition_by: &[PartitionedBy],
+    data_dir: &str,
+) -> Result<()> {
+    let configured = cayenne::partition_column_labels(partition_by);
+    let partitions = table
+        .catalog()
+        .get_partitions(&table.metadata().table_id)
+        .await
+        .boxed()
+        .context(AccelerationCreationFailedSnafu)?;
+    let stored = if partitions.is_empty() {
+        if configured.is_empty()
+            || !table
+                .holds_rows()
+                .await
+                .boxed()
+                .context(AccelerationCreationFailedSnafu)?
+        {
+            return Ok(());
+        }
+        Vec::new()
+    } else {
+        match partitions
+            .into_iter()
+            .find(|partition| partition.partition_columns != configured)
+        {
+            Some(partition) => partition.partition_columns,
+            None => return Ok(()),
+        }
+    };
+    let configured = source
+        .acceleration()
+        .map(|acceleration| {
+            acceleration
+                .partition_by
+                .iter()
+                .map(|partition| partition.expression.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if rebuilds_on_settings_change(source) {
+        table.quiesce().await;
+        return Err(Error::PartitionByChangeRequiresRebuild {
+            dataset: Arc::from(source.name().to_string()),
+            stored,
+            configured,
+        });
+    }
+    if rebuild_held(source.acceleration()) {
+        return Err(Error::PartitionByChangeHeld {
+            dataset: Arc::from(source.name().to_string()),
+            stored,
+            configured,
+        });
+    }
+    Err(Error::PartitionByChanged {
+        dataset: Arc::from(source.name().to_string()),
+        stored,
+        configured,
+        data_dir: data_dir.to_string(),
+        metadata_dir: CayenneAccelerator::resolve_metadata_dir(source.acceleration()),
     })
 }
 
@@ -4485,14 +6126,341 @@ fn serialize_partition_child_writes(
 
 data_accelerator_api::register_data_accelerator!(configured: Engine::Cayenne, Cayenne, CayenneAccelerator);
 
+/// What an operator reads when a dataset whose data is in the state location
+/// drops its acceleration: for `mode: file_create` (`recreate`), or when the
+/// acceleration is rebuilt or removed. The object-native catalog deletes the
+/// dataset's previous folder once the data-file retention has passed and no
+/// query reads it. If Spice stops first, it is deleted at a later start, so
+/// nothing is left for the operator to do.
+fn placed_acceleration_dropped_message(dataset: &str, folder: &str, recreate: bool) -> String {
+    let what = if recreate {
+        "dropped its acceleration for `mode: file_create` and reloads from its source into a new folder in the state location"
+    } else {
+        "dropped its acceleration"
+    };
+    format!(
+        "Dataset '{dataset}' (cayenne) {what}. Its previous folder '{folder}' is deleted once the data-file retention has passed and no query reads it; if Spice stops first, it is deleted at a later start. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The dataset folder of a data path in the state location
+/// (`…/datasets/<folder>/data` → `…/datasets/<folder>`).
+fn placed_dataset_folder(data_path: &str) -> &str {
+    data_path
+        .trim_end_matches('/')
+        .strip_suffix("/data")
+        .unwrap_or(data_path)
+}
+
+/// Whether the stored table `stored_path` keeps its data in a dataset folder of the
+/// object-native catalog's location, which deletes the folder when the dataset drops.
+fn data_in_state_location(catalog: &dyn cayenne::MetadataCatalog, stored_path: &str) -> bool {
+    catalog
+        .as_any()
+        .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        .is_some_and(|native| native.holds_data_at(stored_path))
+}
+
+/// Whether a dataset's data files are in the state location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocationPlacement {
+    /// Its stored table is there, at this data path.
+    Stored(String),
+    /// It has no stored table, and a new one goes there.
+    New,
+    /// Its data is at its data path.
+    Elsewhere,
+}
+
+/// The text of [`Error::ObjectStoreDataPathRefused`]: with `runtime.params.cayenne_vnext`
+/// off, a dataset's own data cannot be in an object store. `path` is the
+/// `cayenne_file_path` value, or `None` when only `cayenne_s3_zone_ids` places it there.
+fn object_store_data_path_refusal(dataset: &str, path: Option<&str>) -> String {
+    let what = match path {
+        Some(path) => format!("`cayenne_file_path` '{path}' is an object-store path"),
+        None => "`cayenne_s3_zone_ids` puts its data in an object store".to_string(),
+    };
+    format!(
+        "Failed to load dataset '{dataset}' (cayenne): {what}, which Cayenne does not support for a dataset's own data. \
+        Remove `cayenne_file_path` (and `cayenne_s3_zone_ids`) to keep the data on local disk; Cayenne data in a bucket comes with `runtime.state.location`. \
+        See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// A dataset setting that data in the object-native location does not support yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedSetting {
+    /// `acceleration.refresh_mode`, with the mode the dataset sets.
+    RefreshMode(&'static str),
+    /// An `acceleration.params` key the dataset sets.
+    Param(&'static str),
+    /// `acceleration.partition_by`.
+    PartitionBy,
+}
+
+/// Fails with [`Error::SettingUnderVnextRefused`] for `dataset` when `unsupported`
+/// names a setting.
+fn ensure_setting_supported(dataset: &str, unsupported: Option<UnsupportedSetting>) -> Result<()> {
+    match unsupported {
+        Some(setting) => SettingUnderVnextRefusedSnafu {
+            dataset: Arc::from(dataset),
+            setting,
+        }
+        .fail(),
+        None => Ok(()),
+    }
+}
+
+/// The keys `cayenne_cdc_durability` is accepted under, in the order they are read.
+pub(crate) const CDC_DURABILITY_PARAMS: [&str; 2] = ["cayenne_cdc_durability", "cdc_durability"];
+
+/// The text of [`Error::SettingUnderVnextRefused`]: with `runtime.params.cayenne_vnext`
+/// enabled, a file-mode dataset sets `setting`, which its data in the state location
+/// does not support yet.
+fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> String {
+    let (what, fix) = match setting {
+        UnsupportedSetting::RefreshMode(mode) => (
+            format!("`acceleration.refresh_mode: {mode}`"),
+            "Set `refresh_mode` to `full`, `append`, `changes`, or `caching`".to_string(),
+        ),
+        UnsupportedSetting::Param(param) => (
+            format!("`acceleration.params.{param}`"),
+            format!("Remove `{param}` from the dataset"),
+        ),
+        UnsupportedSetting::PartitionBy => (
+            "`acceleration.partition_by`".to_string(),
+            "Remove `partition_by` from the dataset".to_string(),
+        ),
+    };
+    format!(
+        "Failed to load dataset '{dataset}' (cayenne): {what} is not supported yet with `runtime.params.cayenne_vnext` enabled. \
+        {fix}, or set `runtime.params.cayenne_vnext: disabled`. \
+        See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+impl CayenneAccelerator {
+    /// `engine`, carrying the dataset's source positions with its snapshots. When its
+    /// sidecar does not open, the engine neither creates nor restores a snapshot.
+    async fn with_position_sidecar(
+        &self,
+        engine: crate::snapshot_engine::CayenneSnapshotEngine,
+        source: &dyn AccelerationSource,
+    ) -> crate::snapshot_engine::CayenneSnapshotEngine {
+        match self
+            .open_checkpoint_sidecar(source, OpenOption::CreateIfNotExists)
+            .await
+        {
+            Ok(sidecar) => engine.with_sidecar(sidecar),
+            Err(err) => {
+                let message = format!(
+                    "Snapshots of dataset '{}' are not created or restored: Spice cannot open the dataset's source positions in '{}/{METASTORE_DB_FILE}' ({err}). Check that this file is readable and writable. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    source.name(),
+                    self.metadata_dir_for(source.acceleration()),
+                );
+                tracing::warn!("{message}");
+                engine.with_sidecar_error(message)
+            }
+        }
+    }
+
+    /// Refuses a file-mode dataset whose own data would be in an object store (an
+    /// `s3://` `cayenne_file_path`, S3 Express included, or `cayenne_s3_zone_ids`)
+    /// unless `runtime.params.cayenne_vnext` is enabled, where that path stays
+    /// available for testing. Local data paths are unaffected.
+    fn ensure_data_path_supported(source: &dyn AccelerationSource) -> Result<()> {
+        let Some(acceleration) = source.acceleration() else {
+            return Ok(());
+        };
+        if !source.is_file_accelerated() || Self::vnext_enabled(source)? {
+            return Ok(());
+        }
+        let refused = match acceleration.params.get("cayenne_file_path") {
+            Some(path) if path.starts_with("s3://") => Some(Some(path.clone())),
+            _ if acceleration.params.contains_key("cayenne_s3_zone_ids") => Some(None),
+            _ => None,
+        };
+        match refused {
+            Some(path) => ObjectStoreDataPathRefusedSnafu {
+                dataset: Arc::from(source.name().to_string()),
+                path,
+            }
+            .fail(),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a file-mode dataset that sets `partition_by` while
+    /// `runtime.params.cayenne_vnext` is enabled outside a cluster. The object-native
+    /// metastore does not hold partitioned tables, and such a table, kept on SQLite
+    /// with its data files read and written through the local object store, misses
+    /// rows its change stream applied (#16308). A cluster scheduler or executor keeps
+    /// every dataset on SQLite under the flag and is not refused.
+    fn ensure_partition_by_supported(&self, source: &dyn AccelerationSource) -> Result<()> {
+        let partitioned = source
+            .acceleration()
+            .is_some_and(|acceleration| !acceleration.partition_by.is_empty());
+        if !partitioned || !source.is_file_accelerated() || self.cluster_role.is_some() {
+            return Ok(());
+        }
+        ensure_setting_supported(
+            &source.name().to_string(),
+            Self::vnext_enabled(source)?.then_some(UnsupportedSetting::PartitionBy),
+        )
+    }
+    /// Deletes every object under the object-store data path `data_dir` through
+    /// the dataset's store, for `mode: file_create`, and returns how many it deleted.
+    async fn remove_object_store_data(
+        source: &dyn AccelerationSource,
+        data_dir: &str,
+    ) -> Result<usize> {
+        use futures::{StreamExt, TryStreamExt};
+        let Some(config) = s3::build_s3_object_store(source, data_dir.to_string())
+            .await
+            .context(S3Snafu)?
+        else {
+            return Ok(0);
+        };
+        let table_name = source.name().to_string();
+        let removal_failed = |error: object_store::Error| Error::AccelerationDataDirRemovalFailed {
+            table_name: table_name.clone(),
+            data_dir: data_dir.to_string(),
+            source: std::io::Error::other(error),
+        };
+        let prefix = cayenne::dataset_storage::object_key_of_url(&config.url)
+            .map_err(|error| removal_failed(error.into()))?;
+        let locations = config
+            .store
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location)
+            .boxed();
+        let deleted: Vec<object_store::path::Path> = config
+            .store
+            .delete_stream(locations)
+            .try_collect()
+            .await
+            .map_err(removal_failed)?;
+        Ok(deleted.len())
+    }
+    /// Where `table_name`'s data files live when its metastore is the object-native
+    /// one in `runtime.state.location` (an `s3://` bucket or a local directory): in
+    /// its dataset folder there,
+    /// `…/cayenne/v1/datasets/<name>-<id>/data`, the table path the metastore records.
+    ///
+    /// The recorded table path keeps its placement when the dataset reopens.
+    async fn object_native_data_placement(
+        source: &dyn AccelerationSource,
+        catalog: &Arc<dyn cayenne::MetadataCatalog>,
+        table_name: &str,
+    ) -> Result<Option<ObjectNativeDataPlacement>> {
+        let Some(native) = catalog
+            .as_any()
+            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(None);
+        };
+        let refusal = || Error::InvalidConfiguration {
+            detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
+                table_name,
+            )),
+        };
+        ensure_setting_supported(table_name, object_native_data_unsupported(source))?;
+        let datasets_url = url::Url::parse(&object_native_location(source)?.location)
+            .ok()
+            .and_then(|location| location_datasets_url(&location, native.datasets_prefix()))
+            .ok_or_else(refusal)?;
+        let store = cayenne::metadata::ObjectStoreConfig {
+            url: url::Url::parse(&datasets_url)
+                .boxed()
+                .context(AccelerationCreationFailedSnafu)?,
+            store: native.data_store(),
+        };
+        match catalog.get_table(table_name).await {
+            Ok(stored) => {
+                if !cayenne::metastore_layout::is_object_native_data_path(&stored.path) {
+                    return Err(refusal());
+                }
+                return Ok(Some(ObjectNativeDataPlacement {
+                    base_path: stored.path,
+                    store,
+                }));
+            }
+            Err(cayenne::CatalogError::TableNotFound { .. }) => {}
+            Err(error) => return Err(error).boxed().context(AccelerationCreationFailedSnafu),
+        }
+        let folder = cayenne::metastore::object_native::new_dataset_folder(table_name);
+        let base_path = format!("{datasets_url}/{folder}/data");
+        tracing::info!(
+            target: "spiced::acceleration::cayenne",
+            "Dataset '{table_name}' (cayenne) keeps its data files in '{base_path}', beside its metadata in the state location."
+        );
+        Ok(Some(ObjectNativeDataPlacement { base_path, store }))
+    }
+    /// Where `source`'s data files are: in the state location (stored there, or a
+    /// new dataset that goes there) or at its data path. Decided as
+    /// [`Self::object_native_data_placement`] decides it, validating placement
+    /// before the table opens.
+    async fn location_placement(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<LocationPlacement> {
+        if !source.is_file_accelerated() || !Self::vnext_enabled(source)? {
+            return Ok(LocationPlacement::Elsewhere);
+        }
+        let catalog = self.catalog_for_source(source).await?;
+        if catalog
+            .as_any()
+            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+            .is_none()
+        {
+            return Ok(LocationPlacement::Elsewhere);
+        }
+        ensure_setting_supported(
+            &source.name().to_string(),
+            object_native_data_unsupported(source),
+        )?;
+        let in_object_store =
+            url::Url::parse(&object_native_location(source)?.location).is_ok_and(|location| {
+                location_datasets_url(&location, &object_store::path::Path::default()).is_some()
+            });
+        ensure!(
+            in_object_store,
+            InvalidConfigurationSnafu {
+                detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
+                    &source.name().to_string()
+                )),
+            }
+        );
+        match catalog.get_table(&source.name().to_string()).await {
+            Ok(stored) if cayenne::metastore_layout::is_object_native_data_path(&stored.path) => {
+                Ok(LocationPlacement::Stored(stored.path))
+            }
+            Ok(_) => InvalidConfigurationSnafu {
+                detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
+                    &source.name().to_string(),
+                )),
+            }
+            .fail(),
+            Err(cayenne::CatalogError::TableNotFound { .. }) => Ok(LocationPlacement::New),
+            Err(error) => Err(error).boxed().context(AccelerationCreationFailedSnafu),
+        }
+    }
+}
+
+struct ObjectNativeDataPlacement {
+    /// The table path: `…/cayenne/v1/datasets/<name>-<id>/data`.
+    base_path: String,
+    /// The location's store, routed for every dataset folder.
+    store: cayenne::metadata::ObjectStoreConfig,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Exercised only by the tests below; the delete-path guard reaches it through
-    // `overlapping_metastore_dir` rather than calling it directly.
-    use cayenne::metastore_layout::absolute_data_dir;
+    use crate::metastore::{CAYENNE_VNEXT_PARAM, Metastore};
     use runtime_acceleration::OnSchemaChange;
     use runtime_acceleration::testing::TestAccelerationSource;
+    use spicepod::component::runtime::AdaptiveTuning;
 
     /// A timestamp column compared against a string literal is how such a filter
     /// is normally written, and it must survive all the way to *evaluation*.
@@ -4500,6 +6468,104 @@ mod tests {
     /// fine and then fails on the first batch with "Invalid comparison operation:
     /// Timestamp(µs) > Utf8", which takes the maintained aggregate stale on its
     /// first delta and silently drops every query back to a base-table scan.
+    /// The refusal to reopen a `none` table under `auto` reaches the runtime
+    /// wrapped by the table-provider build, and must still classify as a
+    /// configuration rejection so the dataset is not retried.
+    #[test]
+    fn a_wrapped_stored_table_refusal_is_a_configuration_rejection() {
+        let wrapped = |catalog_error: cayenne::CatalogError| Error::AccelerationCreationFailed {
+            source: Box::new(Error::AccelerationCreationFailed {
+                source: Box::new(catalog_error),
+            }),
+        };
+        assert!(rejects_stored_table(&wrapped(
+            cayenne::CatalogError::PkConflictDetectionEnabledOnExistingTable {
+                table_name: "checking".to_string(),
+            }
+        )));
+        assert!(rejects_stored_table(&wrapped(
+            cayenne::CatalogError::PkConflictDetectionChangeHeld {
+                table_name: "checking".to_string(),
+            }
+        )));
+        assert!(rejects_stored_table(&wrapped(
+            cayenne::CatalogError::DefinitionChanged {
+                table_name: "checking".to_string(),
+                location: "s3://bucket/state".to_string(),
+                changes: "`pg_host` changed".to_string(),
+            }
+        )));
+        assert!(!rejects_stored_table(&wrapped(
+            cayenne::CatalogError::TableNotFound {
+                table_name: "checking".to_string(),
+            }
+        )));
+    }
+
+    /// A settings change the stored table cannot adopt reaches the runtime as a rebuild,
+    /// however it is wrapped, and reads as the cause clause the runtime's rebuild message
+    /// embeds — not as a failed table creation.
+    #[test]
+    fn a_settings_change_to_rebuild_reads_as_its_cause() {
+        let catalog = Error::SettingsChangeRequiresRebuild {
+            source: cayenne::CatalogError::SettingsChangeRequiresRebuild {
+                table_name: "trips".to_string(),
+                changes: "`primary_key`: none -> ['id']".to_string(),
+            },
+        };
+        assert_eq!(
+            catalog.to_string(),
+            "the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`primary_key`: none -> ['id'])"
+        );
+        assert!(requires_rebuild(&catalog));
+
+        let partitioning = Error::PartitionByChangeRequiresRebuild {
+            dataset: Arc::from("trips"),
+            stored: Vec::new(),
+            configured: vec!["bucket(2, id)".to_string()],
+        };
+        assert_eq!(
+            partitioning.to_string(),
+            "the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`partition_by`: none -> ['bucket(2, id)'])"
+        );
+        assert!(requires_rebuild(&Error::AccelerationCreationFailed {
+            source: Box::new(partitioning),
+        }));
+
+        assert!(!requires_rebuild(&Error::AccelerationCreationFailed {
+            source: Box::new(cayenne::CatalogError::TableNotFound {
+                table_name: "trips".to_string(),
+            }),
+        }));
+    }
+
+    /// Data files lost from a rebuildable acceleration make the runtime drop and
+    /// reload it, reported by what was lost; a damaged one that cannot be
+    /// rebuilt fails to load instead.
+    #[test]
+    fn stored_data_files_that_do_not_match_the_metastore_rebuild_only_when_asked() {
+        let lost = Error::SettingsChangeRequiresRebuild {
+            source: cayenne::CatalogError::StoredDataFilesRequireRebuild {
+                table_name: "trips".to_string(),
+                damage: "1 of the 2 data files the metastore records in '/d' are missing: b.vortex"
+                    .to_string(),
+            },
+        };
+        assert_eq!(
+            lost.to_string(),
+            "the existing acceleration of dataset 'trips' does not match its Cayenne metastore (1 of the 2 data files the metastore records in '/d' are missing: b.vortex)"
+        );
+        assert!(requires_rebuild(&lost));
+
+        assert!(!requires_rebuild(&Error::AccelerationCreationFailed {
+            source: Box::new(cayenne::CatalogError::StoredDataFilesDamaged {
+                table_name: "trips".to_string(),
+                damage: "its snapshot directory '/d' is missing".to_string(),
+                remedy: "Restore the files.".to_string(),
+            }),
+        }));
+    }
+
     #[test]
     fn a_timestamp_filter_against_a_string_literal_evaluates() {
         use arrow::array::{Int32Array, TimestampMicrosecondArray};
@@ -4718,55 +6784,6 @@ mod tests {
         assert_eq!(config.write_concurrency, Some(1));
     }
 
-    #[test]
-    fn resolve_goal_raw_global_default_then_per_dataset_override() {
-        use std::collections::HashMap;
-
-        // Global SLOs set once at runtime.params.
-        let global: HashMap<String, String> = [
-            ("cayenne_goal_freshness".to_string(), "10s".to_string()),
-            (
-                "cayenne_goal_replication_lag".to_string(),
-                "30s".to_string(),
-            ),
-        ]
-        .into_iter()
-        .collect();
-
-        // Dataset overrides freshness, inherits the global replication_lag, and
-        // sets a latency goal that the global doesn't have.
-        let accel = Acceleration {
-            params: [
-                ("cayenne_goal_freshness".to_string(), "2s".to_string()),
-                (
-                    "cayenne_goal_query_latency".to_string(),
-                    "250ms".to_string(),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-
-        // Per-dataset value wins over the global default.
-        assert_eq!(
-            resolve_goal_raw(&accel, &global, "cayenne_goal_freshness"),
-            Some("2s")
-        );
-        // Unset on the dataset → inherits the global default.
-        assert_eq!(
-            resolve_goal_raw(&accel, &global, "cayenne_goal_replication_lag"),
-            Some("30s")
-        );
-        // Set only on the dataset (no global) → the dataset value.
-        assert_eq!(
-            resolve_goal_raw(&accel, &global, "cayenne_goal_query_latency"),
-            Some("250ms")
-        );
-        // Set nowhere → None (legacy "no goal"; controller stays signal-driven).
-        assert_eq!(resolve_goal_raw(&accel, &global, "cayenne_goal_qph"), None);
-    }
-
     fn http_response_headers_field() -> Field {
         Field::new(
             "response_headers",
@@ -4913,7 +6930,10 @@ mod tests {
         )
         .expect("disabled maintained aggregate config should parse");
 
-        assert!(specs.is_empty());
+        assert_eq!(
+            specs,
+            [] as [cayenne::maintained_aggregate::MaintainedAggregateSpec; 0]
+        );
     }
 
     #[test]
@@ -5098,7 +7118,9 @@ mod tests {
             "the warning must say what a `unique` entry will not do: {warning}"
         );
         assert!(
-            warning.contains("primary_key") && warning.contains("on_conflict"),
+            warning.contains("primary_key")
+                && warning.contains("cayenne_pk_conflict_detection")
+                && !warning.contains("on_conflict"),
             "the warning must give the actionable alternative: {warning}"
         );
     }
@@ -5222,6 +7244,7 @@ mod tests {
         let configured = |mb| {
             CayenneAccelerator::from_runtime_config(&CayenneRuntimeConfig {
                 footer_cache_mb: mb,
+                cluster_role: None,
             })
             .footer_cache_mb
         };
@@ -5265,6 +7288,7 @@ mod tests {
         let built =
             (registration.constructor)(&AcceleratorRuntimeConfig::Cayenne(CayenneRuntimeConfig {
                 footer_cache_mb: Some(321),
+                cluster_role: None,
             }))
             .expect("the Cayenne registration accepts Cayenne configuration");
         let cayenne = built
@@ -5277,37 +7301,6 @@ mod tests {
             Some(321),
             "the registered constructor must pass the runtime config to the engine"
         );
-    }
-
-    /// Another engine's settings are refused rather than quietly treated as absent.
-    ///
-    /// The registration slice stores one function type for every engine, so this mismatch
-    /// cannot be a compile error; `register_all` and `build_with_defaults` both choose the
-    /// settings by engine, which is what keeps it from arising. This pins the remaining
-    /// behaviour of the case they prevent.
-    #[test]
-    fn another_engines_configuration_is_refused() {
-        use data_accelerator_api::{AcceleratorRuntimeConfig, DATA_ACCELERATOR_REGISTRATIONS};
-
-        let registration = DATA_ACCELERATOR_REGISTRATIONS
-            .iter()
-            .find(|registration| registration.engine == Engine::Cayenne)
-            .expect("this crate registers the Cayenne engine");
-
-        let error = (registration.constructor)(&AcceleratorRuntimeConfig::DuckDB)
-            .err()
-            .expect("Cayenne must refuse DuckDB configuration rather than build from it");
-
-        let message = error.to_string();
-        assert!(
-            message.contains("cayenne") && message.contains("duckdb"),
-            "the error must name both engines, got: {message}"
-        );
-
-        // Its own settings still build, so the refusal is about the mismatch and not about
-        // the engine being unbuildable.
-        (registration.constructor)(&AcceleratorRuntimeConfig::default_for(Engine::Cayenne))
-            .expect("the engine must still build from its own configuration");
     }
 
     /// The write profile is the engine's answer about its *own* acceleration, so an
@@ -5418,9 +7411,588 @@ mod tests {
         assert!(dir_path.ends_with('/'));
     }
 
+    /// A file-mode dataset with `params`, under `runtime.params.cayenne_vnext: {flag}`.
+    fn data_path_source(flag: &str, params: &[(&str, &str)]) -> TestAccelerationSource {
+        let app = AppBuilder::new("test-app")
+            .with_runtime_params(
+                [(CAYENNE_VNEXT_PARAM.to_string(), flag.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+            .build();
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::new(app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: params
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            ..Default::default()
+        });
+        dataset
+    }
+
+    /// The location's dataset folders are addressed by the URL its store's keys
+    /// are relative to: a bucket's root, or the filesystem root for a local
+    /// directory. Other schemes hold no data files yet.
+    #[test]
+    fn the_dataset_folders_url_follows_the_location_store_keys() {
+        let prefix = object_store::path::Path::from("var/spice/state/cayenne/v1/datasets");
+        for (location, expected) in [
+            (
+                "s3://bucket/state/",
+                Some("s3://bucket/var/spice/state/cayenne/v1/datasets"),
+            ),
+            (
+                "file:///var/spice/state/",
+                Some("file:///var/spice/state/cayenne/v1/datasets"),
+            ),
+            (
+                "file://localhost/var/spice/state/",
+                Some("file:///var/spice/state/cayenne/v1/datasets"),
+            ),
+            ("file://otherhost/var/spice/state/", None),
+            ("gs://bucket/state/", None),
+            (
+                "abfss://container@account.dfs.core.windows.net/state/",
+                None,
+            ),
+        ] {
+            let url = url::Url::parse(location).expect("location URL");
+            assert_eq!(
+                location_datasets_url(&url, &prefix).as_deref(),
+                expected,
+                "{location}"
+            );
+        }
+    }
+
+    /// The dataset folders' URL percent-encodes each key part exactly once, so
+    /// decoding its path once (`Path::from_url_path`) gives the store's keys back.
+    #[test]
+    fn the_dataset_folders_url_encodes_each_key_once() {
+        let prefix = object_store::path::Path::parse("var/state dir/100%/cayenne/v1/datasets")
+            .expect("key prefix");
+        for (location, expected) in [
+            (
+                "s3://bucket/state/",
+                "s3://bucket/var/state%20dir/100%25/cayenne/v1/datasets",
+            ),
+            (
+                "file:///var/state/",
+                "file:///var/state%20dir/100%25/cayenne/v1/datasets",
+            ),
+        ] {
+            let url = url::Url::parse(location).expect("location URL");
+            let datasets = location_datasets_url(&url, &prefix).expect("dataset folders URL");
+            assert_eq!(datasets, expected, "{location}");
+            let parsed = url::Url::parse(&datasets).expect("dataset folders URL parses");
+            assert_eq!(
+                object_store::path::Path::from_url_path(parsed.path()).expect("object path"),
+                prefix,
+                "{location}"
+            );
+        }
+    }
+
+    /// With `runtime.params.cayenne_vnext` on and a local-directory
+    /// `runtime.state.location`, a new file-mode dataset is placed in its dataset
+    /// folder there, as in an `s3://` location: its data files are under
+    /// `<location>/cayenne/v1/datasets/<name>-<id>/data`. Reopening from the
+    /// location alone is `object_native_local_location_test` in `cayenne`: here
+    /// the first instance's background work outlives its handles, and a second
+    /// instance in the same process would be a second live writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_state_location_places_a_new_dataset_in_its_folder() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let state = directory.path().join("state");
+        let files = write_a_new_dataset(
+            Some(spicepod::component::runtime::RuntimeState {
+                location: format!("file://{}/", state.display()),
+                params: None,
+            }),
+            directory.path(),
+        )
+        .await;
+        assert_data_files_in_dataset_folder(&files, "state/");
+    }
+
+    /// With `runtime.params.cayenne_vnext` on and `runtime.state` unset, the state
+    /// location is the local `.spice/data`: the catalog's head log and a new
+    /// dataset's data files are in its `cayenne/v1/` folder, exactly as with
+    /// `runtime.state.location` set to that directory, and nothing is written to the
+    /// metadata directory's `object_native` folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unset_state_location_places_a_new_dataset_in_spice_data() {
+        // `.spice/data` is resolved against the working directory, which this test
+        // changes for the whole process.
+        assert!(
+            std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test"),
+            "this test changes the working directory, so it must run in a process of its own: run it with `cargo nextest run -p accelerator-cayenne --lib`"
+        );
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::env::set_current_dir(directory.path()).expect("change the working directory");
+        let files = write_a_new_dataset(None, directory.path()).await;
+        assert_data_files_in_dataset_folder(&files, ".spice/data/");
+        assert!(
+            directory
+                .path()
+                .join(".spice/data/cayenne/v1/catalog/head")
+                .is_file(),
+            "the catalog's head log is in `.spice/data/cayenne/v1/catalog`"
+        );
+        assert!(
+            !directory
+                .path()
+                .join("metadata/object_native/catalog")
+                .exists(),
+            "no catalog in the metadata directory"
+        );
+        assert!(
+            directory
+                .path()
+                .join("metadata/object_native/state_location")
+                .is_file(),
+            "the metadata directory records that it uses the catalog in the state location"
+        );
+    }
+
+    /// Every `.vortex` file in `files` (relative to the test directory) is in the
+    /// `orders` dataset folder of the state location at `location_dir`.
+    fn assert_data_files_in_dataset_folder(files: &[String], location_dir: &str) {
+        assert!(!files.is_empty(), "no data file was written");
+        let folder = format!("{location_dir}cayenne/v1/datasets/orders-");
+        let outside: Vec<&String> = files
+            .iter()
+            .filter(|file| !(file.starts_with(&folder) && file.contains("/data/")))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "data files outside the dataset folder in the location: {outside:?}"
+        );
+    }
+
+    /// Opens a new file-mode `orders` dataset with `runtime.params.cayenne_vnext` on,
+    /// `state` as `runtime.state` and its metadata directory under `directory`,
+    /// writes 2000 rows and reads them back, and returns the `.vortex` files under
+    /// `directory`, relative to it.
+    async fn write_a_new_dataset(
+        state: Option<spicepod::component::runtime::RuntimeState>,
+        directory: &std::path::Path,
+    ) -> Vec<String> {
+        use data_accelerator_api::AcceleratorEngineRegistry;
+        use datafusion::common::TableReference;
+        use datafusion::prelude::SessionContext;
+
+        let mut app = AppBuilder::new("test")
+            .with_runtime_params(
+                [(CAYENNE_VNEXT_PARAM.to_string(), "enabled".to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+            .build();
+        app.runtime.state = state;
+        let app = Arc::new(app);
+        let open = |ctx: SessionContext, label: &'static str| {
+            let app = Arc::clone(&app);
+            let directory = directory.to_path_buf();
+            async move {
+                let source = TestAccelerationSource::new("orders")
+                    .with_app(app)
+                    .with_acceleration(Acceleration {
+                        enabled: true,
+                        engine: Engine::Cayenne,
+                        mode: Mode::File,
+                        refresh_mode: Some(RefreshMode::Append),
+                        // The state location owns this dataset's data placement.
+                        params: [(
+                            "cayenne_metadata_dir".to_string(),
+                            directory.join("metadata").to_string_lossy().into_owned(),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..Default::default()
+                    });
+                let registry = AcceleratorEngineRegistry::new();
+                registry
+                    .register_accelerator_engine(
+                        Engine::Cayenne,
+                        Arc::new(CayenneAccelerator::new()),
+                    )
+                    .await;
+                let acceleration = source.acceleration().expect("acceleration").clone();
+                let table = registry
+                    .create_accelerator_table(
+                        TableReference::bare("orders"),
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::Int64, false),
+                            Field::new("v", DataType::Int64, false),
+                        ])),
+                        None,
+                        &acceleration,
+                        source.secrets(),
+                        Some(&source),
+                        Arc::new(ctx.clone()),
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{label}: create the acceleration: {error}"));
+                ctx.register_table("orders", Arc::clone(&table))
+                    .expect("register");
+                (ctx, table)
+            }
+        };
+        // Every row, as (id, v) pairs in id order.
+        let count_and_sum = |ctx: SessionContext| async move {
+            let batches = ctx
+                .sql("SELECT id, v FROM orders")
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .expect("query");
+            let mut rows: Vec<(i64, i64)> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let column = |index: usize| {
+                        batch
+                            .column(index)
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int64Array>()
+                            .expect("Int64 column")
+                            .values()
+                            .to_vec()
+                    };
+                    column(0).into_iter().zip(column(1))
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+
+        let (ctx, _table) = open(SessionContext::new(), "first open").await;
+        for first in [1, 1001] {
+            ctx.sql(&format!(
+                "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series({first}, {})",
+                first + 999
+            ))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("insert");
+        }
+        let expected: Vec<(i64, i64)> = (1..=2000).map(|id| (id, id * 10)).collect();
+        assert_eq!(count_and_sum(ctx.clone()).await, expected);
+
+        let mut files = Vec::new();
+        let mut pending = vec![directory.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in std::fs::read_dir(&current).expect("read directory") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "vortex")
+                {
+                    files.push(
+                        path.strip_prefix(directory)
+                            .expect("under the directory")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        files
+    }
+
+    #[tokio::test]
+    async fn unplaced_object_native_data_is_refused_at_dataset_load() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        // A dataset's own `cayenne_file_path` is ignored under the flag: its data
+        // goes to a supported location all the same, and a location that takes no
+        // data is refused whether or not the dataset sets one.
+        let local = url::Url::from_directory_path(directory.path().join("state"))
+            .expect("state location URL")
+            .to_string();
+        for (location, explicit_path) in [
+            (Some(local.as_str()), true),
+            (Some("gs://bucket/state"), false),
+            (Some("gs://bucket/state"), true),
+        ] {
+            let mut app = AppBuilder::new("test")
+                .with_runtime_params(
+                    [(CAYENNE_VNEXT_PARAM.to_string(), "enabled".to_string())]
+                        .into_iter()
+                        .collect(),
+                )
+                .build();
+            app.runtime.state =
+                location.map(|location| spicepod::component::runtime::RuntimeState {
+                    location: location.to_string(),
+                    params: None,
+                });
+            let mut params = std::collections::HashMap::from([(
+                "cayenne_metadata_dir".to_string(),
+                directory.path().to_string_lossy().into_owned(),
+            )]);
+            if explicit_path {
+                params.insert("cayenne_file_path".to_string(), "/tmp/data".to_string());
+            }
+            let source = TestAccelerationSource::new("orders")
+                .with_app(Arc::new(app))
+                .with_acceleration(Acceleration {
+                    engine: Engine::Cayenne,
+                    mode: Mode::File,
+                    refresh_mode: Some(RefreshMode::Append),
+                    params,
+                    ..Default::default()
+                });
+            let placement = CayenneAccelerator::new().location_placement(&source).await;
+            if location == Some(local.as_str()) {
+                assert!(
+                    matches!(placement, Ok(LocationPlacement::New)),
+                    "a supported location places the data: {placement:?}"
+                );
+                continue;
+            }
+            let error = placement.expect_err("refuse unplaced data");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Invalid Cayenne acceleration configuration: {}",
+                    cayenne::metastore_layout::object_native_data_path_refusal("orders")
+                ),
+                "location {location:?}, cayenne_file_path set: {explicit_path}"
+            );
+        }
+    }
+
+    /// With `runtime.params.cayenne_vnext` enabled, a file-mode dataset that sets
+    /// something its data in the state location does not support yet fails to load
+    /// with a message naming the dataset, the setting, and both fixes.
+    #[tokio::test]
+    async fn a_setting_the_location_does_not_support_is_refused_with_both_fixes() {
+        let accelerator = CayenneAccelerator::new();
+        for (param, expected) in [
+            (
+                "cayenne_s3_zone_ids",
+                "Failed to load dataset 'orders' (cayenne): `acceleration.params.cayenne_s3_zone_ids` is not supported yet with `runtime.params.cayenne_vnext` enabled. Remove `cayenne_s3_zone_ids` from the dataset, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            ),
+            (
+                "cayenne_datalake_location",
+                "Failed to load dataset 'orders' (cayenne): `acceleration.params.cayenne_datalake_location` is not supported yet with `runtime.params.cayenne_vnext` enabled. Remove `cayenne_datalake_location` from the dataset, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            ),
+        ] {
+            let source = data_path_source("enabled", &[(param, "/tmp/elsewhere")]);
+            let error = accelerator
+                .metastore_type_for(&source, "/nonexistent/metadata")
+                .await
+                .expect_err("the setting is refused under the flag");
+            assert_eq!(error.to_string(), expected, "param {param}");
+        }
+        let mut snapshot = data_path_source("enabled", &[]);
+        snapshot.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            refresh_mode: Some(RefreshMode::Snapshot),
+            ..Default::default()
+        });
+        let error = accelerator
+            .metastore_type_for(&snapshot, "/nonexistent/metadata")
+            .await
+            .expect_err("`refresh_mode: snapshot` is refused under the flag");
+        assert_eq!(
+            error.to_string(),
+            "Failed to load dataset 'orders' (cayenne): `acceleration.refresh_mode: snapshot` is not supported yet with `runtime.params.cayenne_vnext` enabled. Set `refresh_mode` to `full`, `append`, `changes`, or `caching`, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    /// With `runtime.params.cayenne_vnext` enabled, every refresh mode but `snapshot`
+    /// is supported in the object-native metastore, and only a caching population
+    /// is kept in this instance's own catalog rather than the shared location.
+    #[test]
+    fn caching_and_disabled_are_supported_under_the_flag() {
+        for (mode, supported, local) in [
+            (RefreshMode::Full, true, false),
+            (RefreshMode::Append, true, false),
+            (RefreshMode::Changes, true, false),
+            (RefreshMode::Disabled, true, false),
+            (RefreshMode::Caching, true, true),
+            (RefreshMode::Snapshot, false, false),
+        ] {
+            let mut source = data_path_source("enabled", &[]);
+            source.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode: Some(mode),
+                ..Default::default()
+            });
+            assert_eq!(
+                object_native_data_unsupported(&source).is_none(),
+                supported,
+                "refresh mode {mode:?}"
+            );
+            assert_eq!(
+                metastore::caches_locally(&source),
+                local,
+                "refresh mode {mode:?}"
+            );
+            let location = object_native_location(&source).expect("location");
+            let shared = effective_state_location(&source.app()).expect("shared location");
+            if local {
+                assert!(
+                    location.location.ends_with("/.spice/data/.instance/"),
+                    "a caching population is in this instance's directory, not '{}'",
+                    location.location
+                );
+                assert_ne!(location.location, shared.location);
+            } else {
+                assert_eq!(location.location, shared.location, "refresh mode {mode:?}");
+            }
+        }
+    }
+
+    /// With `runtime.params.cayenne_vnext` off, an object-store data path fails to
+    /// load, S3 Express included, while a local `cayenne_file_path` keeps working.
+    #[test]
+    fn an_object_store_data_path_is_refused_without_the_flag() {
+        let accelerator = CayenneAccelerator::new();
+        for (params, path) in [
+            (
+                vec![("cayenne_file_path", "s3://bucket/prefix")],
+                Some("s3://bucket/prefix"),
+            ),
+            (
+                vec![("cayenne_file_path", "s3://data--usw2-az1--x-s3/cayenne")],
+                Some("s3://data--usw2-az1--x-s3/cayenne"),
+            ),
+            (vec![("cayenne_s3_zone_ids", "usw2-az1")], None),
+            (
+                vec![
+                    ("cayenne_file_path", "/var/spice/data"),
+                    ("cayenne_s3_zone_ids", "usw2-az1"),
+                ],
+                None,
+            ),
+        ] {
+            let error = accelerator
+                .cayenne_data_dir(&data_path_source("disabled", &params))
+                .expect_err("an object-store data path is refused with the flag off");
+            assert_eq!(
+                error.to_string(),
+                object_store_data_path_refusal("orders", path),
+                "params {params:?}"
+            );
+        }
+        assert_eq!(
+            accelerator
+                .cayenne_data_dir(&data_path_source(
+                    "disabled",
+                    &[("cayenne_file_path", "/var/spice/data/")]
+                ))
+                .expect("a local data path loads with the flag off"),
+            "/var/spice/data/orders/"
+        );
+    }
+
+    /// With `runtime.params.cayenne_vnext` enabled outside a cluster, a file-mode
+    /// dataset that sets `partition_by` fails to load before anything is opened, with
+    /// a message naming the dataset and the fix. A cluster executor keeps it on
+    /// SQLite, and with the flag off, in memory mode, or without `partition_by` the
+    /// check lets it through.
+    #[tokio::test]
+    async fn partition_by_is_refused_under_the_flag() {
+        let partitioned = |flag: &str, mode: Mode| {
+            let mut source = data_path_source(flag, &[]);
+            source.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode,
+                partition_by: vec![spicepod::partitioning::PartitionedBy {
+                    name: "bucket".to_string(),
+                    expression: "bucket(4, id)".to_string(),
+                }],
+                ..Default::default()
+            });
+            source
+        };
+        let expected = "Failed to load dataset 'orders' (cayenne): `acceleration.partition_by` is not supported yet with `runtime.params.cayenne_vnext` enabled. Remove `partition_by` from the dataset, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+
+        let source = partitioned("enabled", Mode::File);
+        let accelerator = CayenneAccelerator::new();
+        let error = accelerator
+            .validate_init(&source)
+            .await
+            .expect_err("partition_by is refused under the flag");
+        assert_eq!(error.to_string(), expected);
+        let error = accelerator
+            .metastore_type_for(&source, "/nonexistent/metadata")
+            .await
+            .expect_err("the metastore choice refuses it too");
+        assert_eq!(error.to_string(), expected);
+
+        let executor =
+            CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
+                footer_cache_mb: None,
+                cluster_role: Some(runtime_component::ClusterRole::Executor),
+            });
+        executor
+            .ensure_partition_by_supported(&source)
+            .expect("a cluster executor is not refused");
+        assert_eq!(
+            executor
+                .metastore_type_for(&source, "/nonexistent/metadata")
+                .await
+                .expect("a cluster executor keeps a partitioned dataset"),
+            crate::metastore::Metastore::Sqlite
+        );
+
+        for (source, why) in [
+            (
+                partitioned("disabled", Mode::File),
+                "a partitioned dataset loads with the flag off",
+            ),
+            (
+                partitioned("enabled", Mode::Memory),
+                "memory mode keeps no data files, so the flag does not apply",
+            ),
+            (
+                data_path_source("enabled", &[]),
+                "an unpartitioned dataset loads under the flag",
+            ),
+        ] {
+            accelerator
+                .ensure_partition_by_supported(&source)
+                .expect(why);
+        }
+    }
+
+    /// Under `runtime.params.cayenne_vnext`, a standard S3 data path is accepted so
+    /// the object-store path can be tested on S3-compatible stores.
+    #[test]
+    fn a_standard_s3_data_path_is_accepted_under_the_flag() {
+        assert_eq!(
+            CayenneAccelerator::new()
+                .cayenne_data_dir(&data_path_source(
+                    "enabled",
+                    &[("cayenne_file_path", "s3://bucket/prefix/")]
+                ))
+                .expect("a standard S3 data path loads under the flag"),
+            "s3://bucket/prefix/orders/"
+        );
+    }
+
     #[tokio::test]
     async fn test_cayenne_multi_zone_primary_path_generation() {
-        let app = AppBuilder::new("test-app").build();
+        let app = AppBuilder::new("test-app")
+            .with_runtime_params(
+                [(CAYENNE_VNEXT_PARAM.to_string(), "enabled".to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+            .build();
 
         let mut dataset = TestAccelerationSource::new("orders.dataset").with_app(app);
 
@@ -5756,7 +8328,7 @@ mod tests {
         );
     }
 
-    /// Object-store data paths cannot contain the metastore — `SQLite`/Turso only run
+    /// Object-store data paths cannot contain the metastore — `SQLite` only runs
     /// on a local filesystem — so the guard must not reject an S3 configuration.
     #[tokio::test]
     async fn overlap_never_fires_for_an_object_store_data_path() {
@@ -5851,10 +8423,12 @@ mod tests {
         let snapshots_dir = temp.path().join("snapshots");
         std::fs::create_dir_all(&snapshots_dir).expect("snapshot directory");
         let accelerator = CayenneAccelerator::new();
+        let probe = TestAccelerationSource::new("orders");
         let catalog = accelerator
-            .get_or_create_catalog(&metadata_dir.to_string_lossy(), "sqlite")
+            .get_or_create_catalog(&metadata_dir.to_string_lossy(), Metastore::Sqlite, &probe)
             .await
-            .expect("shared catalog");
+            .expect("shared catalog")
+            .catalog;
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         catalog
             .create_table(cayenne::metadata::CreateTableOptions {
@@ -5968,6 +8542,122 @@ mod tests {
         );
     }
 
+    /// A Cayenne table in its own temp dir, as the provider a reload replaces.
+    async fn cayenne_table(name: &str) -> (Arc<dyn TableProvider>, tempfile::TempDir) {
+        use cayenne::{CayenneTableProviderBuilder, metadata::CreateTableOptions};
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = tmp.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let catalog = Arc::new(
+            cayenne::CayenneCatalog::new(format!("sqlite://{}/cayenne.db", metadata_dir.display()))
+                .expect("catalog"),
+        ) as Arc<dyn cayenne::MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let provider = CayenneTableProviderBuilder::new(
+            catalog,
+            datafusion::prelude::SessionContext::new().runtime_env(),
+        )
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: tmp.path().join("data").to_string_lossy().into_owned(),
+            partition_column: None,
+            vortex_config: cayenne::metadata::VortexConfig::default(),
+        })
+        .await
+        .expect("table created");
+        (Arc::new(provider), tmp)
+    }
+
+    /// The refresh runner drops an in-flight reload when another request
+    /// arrives. A reload dropped after it parked the replaced provider's pins
+    /// but before the factory took them must leave nothing for a later create
+    /// to inherit.
+    #[tokio::test]
+    async fn a_dropped_reload_leaves_no_pins_to_inherit() {
+        let accelerator = CayenneAccelerator::new();
+        let source = TestAccelerationSource::new("ds");
+        let (previous, _tmp) = cayenne_table("ds").await;
+        let never_creates: data_accelerator_api::ReloadProviderFactory =
+            Arc::new(|| Box::pin(std::future::pending()));
+
+        let mut reload =
+            Box::pin(accelerator.reload_from_snapshot(&source, previous, never_creates));
+        // Poll until the pins are parked and the factory is pending.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                futures::poll!(reload.as_mut()).is_pending(),
+                "the factory never completes"
+            );
+            if accelerator
+                .inherited_snapshot_dir_pins
+                .lock()
+                .contains_key(&datafusion::common::TableReference::bare("ds"))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pins are never parked"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop(reload);
+        assert!(
+            accelerator.inherited_snapshot_dir_pins.lock().is_empty(),
+            "a dropped reload clears its hand-off entry"
+        );
+    }
+
+    /// A completed reload hands the replaced provider's pins to the provider the
+    /// factory creates, and leaves nothing behind.
+    #[tokio::test]
+    async fn a_completed_reload_hands_the_pins_over_and_clears_the_slot() {
+        let accelerator = Arc::new(CayenneAccelerator::new());
+        let source = TestAccelerationSource::new("ds");
+        let (previous, _tmp) = cayenne_table("ds").await;
+        let previous_pins =
+            find_concrete::<cayenne::CayenneTableProvider>(previous.as_ref(), LayerWalk::Write)
+                .expect("a Cayenne provider")
+                .snapshot_dir_pins();
+
+        // The factory takes the parked pins, as `create_cayenne_table_provider` does.
+        let taken: Arc<parking_lot::Mutex<Option<cayenne::SnapshotDirPins>>> = Arc::default();
+        let factory_accelerator = Arc::clone(&accelerator);
+        let factory_taken = Arc::clone(&taken);
+        let factory: data_accelerator_api::ReloadProviderFactory = Arc::new(move || {
+            let accelerator = Arc::clone(&factory_accelerator);
+            let taken = Arc::clone(&factory_taken);
+            Box::pin(async move {
+                *taken.lock() = accelerator
+                    .inherited_snapshot_dir_pins
+                    .lock()
+                    .remove(&datafusion::common::TableReference::bare("ds"));
+                let (replacement, tmp) = cayenne_table("ds").await;
+                std::mem::forget(tmp);
+                Ok(replacement)
+            })
+        });
+        accelerator
+            .reload_from_snapshot(&source, previous, factory)
+            .await
+            .expect("the reload completes");
+        assert!(
+            taken
+                .lock()
+                .as_ref()
+                .is_some_and(|pins| pins.is_shared_with(&previous_pins)),
+            "the factory received the replaced provider's pins"
+        );
+        assert!(
+            accelerator.inherited_snapshot_dir_pins.lock().is_empty(),
+            "a completed reload clears its hand-off entry"
+        );
+    }
+
     /// `mode: file_create` must refuse the configuration at open time, before the
     /// recreate reaches `remove_dir_all`. Regression test for #13055 / #13068.
     #[tokio::test]
@@ -6049,6 +8739,696 @@ mod tests {
         );
     }
 
+    /// A rebuild for a changed data location removes the directory the stored table
+    /// was written to, and leaves what the newly configured location already holds.
+    #[tokio::test]
+    async fn drop_table_removes_the_stored_location_not_the_configured_one() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let old_dir = base.path().join("old").join("orders");
+        let new_dir = base.path().join("new").join("orders");
+
+        // The table as an earlier configuration stored it, at `old/orders`.
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: old_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        let old_file = old_dir.join(&table_id).join("data.vortex");
+        std::fs::create_dir_all(old_file.parent().expect("parent")).expect("old table dir");
+        std::fs::write(&old_file, b"rows").expect("old file");
+        drop(catalog);
+
+        // The dataset now puts its data under `new/`, which already holds a file.
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    base.path().join("new").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        CayenneAccelerator::new()
+            .drop_table("orders", &dataset)
+            .await
+            .expect("drop the stored table");
+
+        assert!(
+            !old_dir.exists(),
+            "the stored table's files must be removed"
+        );
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+    }
+
+    /// A teardown that cannot remove the stored table's files keeps its rows, so a retry
+    /// still knows where the table is stored. With the rows dropped first, the retry would
+    /// find no stored table and clear the configured location instead, which may already
+    /// hold data.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_table_retried_after_a_failed_removal_keeps_the_configured_location() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let old_dir = base.path().join("old").join("orders");
+        let new_dir = base.path().join("new").join("orders");
+
+        // The table as an earlier configuration stored it, at `old/orders`, with a
+        // directory whose entries cannot be deleted, so removing its files fails.
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: old_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        drop(catalog);
+        let locked = old_dir.join(&table_id).join("locked");
+        std::fs::create_dir_all(&locked).expect("locked dir");
+        std::fs::write(locked.join("data.vortex"), b"rows").expect("old file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("lock");
+        if std::fs::write(locked.join("probe"), b"").is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("unlock");
+            eprintln!(
+                "skipped: this user can write to a read-only directory, so the removal cannot be made to fail"
+            );
+            return;
+        }
+
+        // The dataset now puts its data under `new/`, which already holds a file.
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    base.path().join("new").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        let accelerator = CayenneAccelerator::new();
+        let failed = accelerator
+            .drop_table("orders", &dataset)
+            .await
+            .expect_err("removing the stored table's files must fail while they are locked")
+            .to_string();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        accelerator
+            .drop_table("orders", &dataset)
+            .await
+            .expect("the retry drops the stored table");
+
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+        assert!(
+            !old_dir.exists(),
+            "the retry must remove the stored table's files"
+        );
+        assert!(
+            failed.contains("Failed to recreate dataset 'orders' (cayenne)")
+                && failed.contains("The Cayenne metastore still records that acceleration")
+                && failed.contains("may be partly deleted"),
+            "the failure must say the acceleration is still recorded; got: {failed}"
+        );
+    }
+
+    /// [`drop_table_removes_the_stored_location_not_the_configured_one`] for locations
+    /// spelled as `file://` URIs, which name local directories as plain paths do.
+    #[tokio::test]
+    async fn drop_table_removes_a_stored_location_spelled_as_a_file_uri() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let old_dir = base.path().join("old").join("orders");
+        let new_dir = base.path().join("new").join("orders");
+
+        // The table as an earlier configuration stored it, at `file://…/old/orders`. It is
+        // created at the plain path and its stored location respelled, since creating a
+        // table at a `file://` location also makes a stray relative `file:` directory.
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: old_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        drop(catalog);
+        let respelled = rusqlite::Connection::open(metadata_dir.join("cayenne.db"))
+            .expect("open the metastore")
+            .execute(
+                "UPDATE cayenne_table SET path = ?1 WHERE table_name = 'orders'",
+                [format!("file://{}", old_dir.display())],
+            )
+            .expect("respell the stored location");
+        assert_eq!(
+            respelled, 1,
+            "the stored table's location must be respelled"
+        );
+        let old_file = old_dir.join(&table_id).join("data.vortex");
+        std::fs::create_dir_all(old_file.parent().expect("parent")).expect("old table dir");
+        std::fs::write(&old_file, b"rows").expect("old file");
+
+        // The dataset now puts its data under `file://…/new`, which already holds a file.
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    format!("file://{}", base.path().join("new").display()),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        CayenneAccelerator::new()
+            .drop_table("orders", &dataset)
+            .await
+            .expect("drop the stored table");
+
+        assert!(
+            !old_dir.exists(),
+            "the stored table's files must be removed"
+        );
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+    }
+
+    /// A rebuild for a data location moved inside the stored one removes the stored
+    /// table's own directory, and leaves the configured location, which lies inside the
+    /// stored directory, with what it already holds.
+    #[tokio::test]
+    async fn drop_table_keeps_a_configured_location_nested_inside_the_stored_one() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        // Stored at `data/orders`; the dataset now puts its data under
+        // `data/orders/moved`, so its configured directory, `data/orders/moved/orders`,
+        // lies inside the stored one.
+        let stored_dir = base.path().join("data").join("orders");
+        let moved = stored_dir.join("moved");
+        let new_dir = moved.join("orders");
+
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: stored_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        let old_file = stored_dir.join(&table_id).join("data.vortex");
+        std::fs::create_dir_all(old_file.parent().expect("parent")).expect("old table dir");
+        std::fs::write(&old_file, b"rows").expect("old file");
+        drop(catalog);
+
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    moved.to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        CayenneAccelerator::new()
+            .drop_table("orders", &dataset)
+            .await
+            .expect("drop the stored table");
+
+        assert!(
+            !stored_dir.join(&table_id).exists(),
+            "the stored table's files must be removed"
+        );
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+    }
+
+    /// [`drop_table_keeps_a_configured_location_nested_inside_the_stored_one`] for a
+    /// configured location reached through a symlink to the stored directory: it lies
+    /// inside the stored one on disk, though not as spelled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_table_keeps_a_configured_location_reached_through_an_alias() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        // Stored at `data/orders`; `alias` is a symlink to it, and the dataset now puts its
+        // data under `alias/moved`.
+        let stored_dir = base.path().join("data").join("orders");
+        let alias = base.path().join("alias");
+        let moved = alias.join("moved");
+        let new_dir = moved.join("orders");
+
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: stored_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        let old_file = stored_dir.join(&table_id).join("data.vortex");
+        std::fs::create_dir_all(old_file.parent().expect("parent")).expect("old table dir");
+        std::fs::write(&old_file, b"rows").expect("old file");
+        drop(catalog);
+
+        std::os::unix::fs::symlink(&stored_dir, &alias).expect("alias the stored directory");
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    moved.to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        CayenneAccelerator::new()
+            .drop_table("orders", &dataset)
+            .await
+            .expect("drop the stored table");
+
+        assert!(
+            !stored_dir.join(&table_id).exists(),
+            "the stored table's files must be removed"
+        );
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+    }
+
+    /// A stored table the catalog cannot read fails the teardown before anything is
+    /// dropped. Treating it like an absent table would delete what the newly configured
+    /// location already holds, and orphan the stored table's files.
+    #[tokio::test]
+    async fn drop_table_fails_when_the_stored_table_cannot_be_read() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let catalog_file = metadata_dir.join("cayenne.db");
+        let old_dir = base.path().join("old").join("orders");
+        let new_dir = base.path().join("new").join("orders");
+
+        // The table as an earlier configuration stored it, at `old/orders`.
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog =
+            CayenneCatalog::new(format!("sqlite://{}", catalog_file.display())).expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: old_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        let old_file = old_dir.join(&table_id).join("data.vortex");
+        std::fs::create_dir_all(old_file.parent().expect("parent")).expect("old table dir");
+        std::fs::write(&old_file, b"rows").expect("old file");
+        drop(catalog);
+
+        // The stored schema no longer decodes, so reading the table fails with an error
+        // other than `TableNotFound`.
+        let metastore = rusqlite::Connection::open(&catalog_file).expect("open the metastore");
+        let garbled = metastore
+            .execute(
+                "UPDATE cayenne_table SET schema_json = '!' WHERE table_name = 'orders'",
+                [],
+            )
+            .expect("garble the stored schema");
+        assert_eq!(garbled, 1, "the stored table's row must be garbled");
+
+        // The dataset now puts its data under `new/`, which already holds a file.
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    base.path().join("new").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        let result = CayenneAccelerator::new()
+            .drop_table("orders", &dataset)
+            .await;
+
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+        assert!(
+            old_file.exists(),
+            "the stored table's files must be kept for the retry"
+        );
+        let stored_rows: i64 = metastore
+            .query_row(
+                "SELECT COUNT(*) FROM cayenne_table WHERE table_name = 'orders'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count the stored table's rows");
+        assert_eq!(stored_rows, 1, "the stored table must not be dropped");
+        let err = result.expect_err("a stored table that cannot be read must fail the teardown");
+        assert!(
+            matches!(
+                err.downcast_ref::<cayenne::CatalogError>(),
+                Some(cayenne::CatalogError::FailedToGetTable { source })
+                    if matches!(
+                        source.as_ref(),
+                        cayenne::CatalogError::InvalidOperation { message, .. }
+                            if message == "Failed to decode schema from base64"
+                    )
+            ),
+            "the teardown must fail with the catalog's read error; got: {err}"
+        );
+    }
+
+    /// A rebuild for a changed data location whose stored table is in an object store
+    /// leaves the newly configured location alone: this teardown removes local
+    /// directories only, so the stored files stay where they are, and the log names them.
+    #[tokio::test]
+    async fn drop_table_leaves_the_configured_location_of_a_table_stored_in_an_object_store() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let app = Arc::new(AppBuilder::new("test").build());
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let new_dir = base.path().join("new").join("orders");
+
+        // The table as an earlier configuration stored it, in an object store.
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: "orders".to_string(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: "s3://old-bucket--usw2-az1--x-s3/orders/".to_string(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the stored table");
+        // With one partition, a child table of its own under the partition's directory.
+        let parent_id = catalog
+            .get_table("orders")
+            .await
+            .expect("the stored table")
+            .table_id;
+        let partition = cayenne::metadata::PartitionMetadata::new_single(
+            parent_id,
+            "expr0".to_string(),
+            "v1".to_string(),
+            "s3://old-bucket--usw2-az1--x-s3/orders/expr0=v1/".to_string(),
+            false,
+        );
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: cayenne::partition_naming::partition_child_table_name(
+                    "orders",
+                    &partition.composite_key(),
+                ),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: partition.path.clone(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the partition's child table");
+        catalog
+            .add_partition(partition)
+            .await
+            .expect("record the partition");
+        drop(catalog);
+
+        // The dataset now puts its data under `new/`, which already holds a file.
+        std::fs::create_dir_all(&new_dir).expect("new dir");
+        let new_file = new_dir.join("unrelated");
+        std::fs::write(&new_file, b"keep").expect("new file");
+        let mut dataset = TestAccelerationSource::new("orders").with_app(Arc::clone(&app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    base.path().join("new").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        let stored_catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        stored_catalog.init().await.expect("init catalog");
+        let stored = stored_catalog
+            .get_table("orders")
+            .await
+            .expect("the stored table");
+        let child = stored_catalog
+            .get_table(&cayenne::partition_naming::partition_child_table_name(
+                "orders", "v1:2:v1",
+            ))
+            .await
+            .expect("the partition's child table");
+        assert_eq!(
+            object_store_table_prefixes(&stored_catalog, "orders", &stored)
+                .await
+                .expect("read the stored table's prefixes"),
+            vec![
+                format!(
+                    "s3://old-bucket--usw2-az1--x-s3/orders/{}/",
+                    stored.table_id
+                ),
+                format!(
+                    "s3://old-bucket--usw2-az1--x-s3/orders/expr0=v1/{}/",
+                    child.table_id
+                ),
+            ],
+            "the warning names the stored table's prefix and its partition's"
+        );
+        drop(stored_catalog);
+
+        CayenneAccelerator::new()
+            .drop_table("orders", &dataset)
+            .await
+            .expect("drop the stored table");
+
+        assert!(
+            new_file.exists(),
+            "the newly configured location's contents must be left alone"
+        );
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        assert!(
+            matches!(
+                catalog.get_table("orders").await,
+                Err(cayenne::CatalogError::TableNotFound { .. })
+            ),
+            "the stored table's catalog rows must be dropped"
+        );
+    }
+
+    #[test]
+    fn previous_acceleration_warning_names_the_dataset_every_prefix_and_the_fix() {
+        assert_eq!(
+            previous_acceleration_left_in_place_warning(
+                "orders",
+                &[
+                    "s3://old-bucket--usw2-az1--x-s3/orders/0190a1/".to_string(),
+                    "s3://old-bucket--usw2-az1--x-s3/orders/expr0=v1.i64.v1/0190a2/".to_string(),
+                ]
+            ),
+            "Dataset 'orders' recreated its acceleration, and the files of the previous one were not removed from the object store, so they keep using storage. Delete the objects under 's3://old-bucket--usw2-az1--x-s3/orders/0190a1/', 's3://old-bucket--usw2-az1--x-s3/orders/expr0=v1.i64.v1/0190a2/', and under the same paths in any other S3 Express One Zone bucket the dataset replicates to, to reclaim it."
+        );
+    }
+
     /// The invariant the whole guard is built on, asserted rather than assumed:
     /// `remove_dir_all` on a path whose final component is a symlink **unlinks the link**
     /// and leaves its target untouched. So a teardown costs an aliased catalog its name,
@@ -6091,7 +9471,7 @@ mod tests {
             "cayenne.db-journal",
         ] {
             assert!(
-                is_metastore_file(std::ffi::OsStr::new(name)),
+                is_metastore_file(std::ffi::OsStr::new(name), true),
                 "'{name}' is part of a metastore"
             );
         }
@@ -6103,10 +9483,34 @@ mod tests {
             "db",
         ] {
             assert!(
-                !is_metastore_file(std::ffi::OsStr::new(name)),
+                !is_metastore_file(std::ffi::OsStr::new(name), true),
                 "'{name}' is not part of a metastore"
             );
         }
+    }
+
+    /// The object-native metastore's log lock marks a metastore only with
+    /// `runtime.params.cayenne_vnext` enabled; with the flag off, the `SQLite` names do.
+    #[test]
+    fn the_object_store_lock_marks_a_metastore_only_with_the_flag() {
+        let lock = std::ffi::OsStr::new(".spice-object-store-occ.lock");
+        assert!(is_metastore_file(lock, true));
+        assert!(!is_metastore_file(lock, false));
+        assert!(is_metastore_file(std::ffi::OsStr::new("cayenne.db"), false));
+    }
+
+    /// With `runtime.params.cayenne_vnext` off, an object-store data path is refused
+    /// with this text, naming the dataset, the path and the fix.
+    #[test]
+    fn an_object_store_data_path_is_refused_with_the_flag_off() {
+        assert_eq!(
+            object_store_data_path_refusal("orders", Some("s3://bucket/prefix")),
+            "Failed to load dataset 'orders' (cayenne): `cayenne_file_path` 's3://bucket/prefix' is an object-store path, which Cayenne does not support for a dataset's own data. Remove `cayenne_file_path` (and `cayenne_s3_zone_ids`) to keep the data on local disk; Cayenne data in a bucket comes with `runtime.state.location`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            object_store_data_path_refusal("orders", None),
+            "Failed to load dataset 'orders' (cayenne): `cayenne_s3_zone_ids` puts its data in an object store, which Cayenne does not support for a dataset's own data. Remove `cayenne_file_path` (and `cayenne_s3_zone_ids`) to keep the data on local disk; Cayenne data in a bucket comes with `runtime.state.location`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
     }
 
     /// The shape #13436 describes: dataset `q`'s data directory holds a metastore that
@@ -6355,6 +9759,8 @@ mod tests {
     /// still what `remove_dir_all` walks.
     #[tokio::test]
     async fn a_local_data_directory_whose_name_contains_a_scheme_separator_is_still_read() {
+        use util::spice_paths::is_local_path;
+
         let app = Arc::new(AppBuilder::new("test").build());
         let base = tempfile::tempdir().expect("temp dir");
 
@@ -7018,7 +10424,7 @@ mod tests {
     /// when the test runs alone, and shows up as a zero count under a parallel
     /// `cargo test`. Installing globally keeps every callsite enabled; the thread-local
     /// sink is what keeps concurrent tests from reading each other's lines.
-    fn capture_logs() -> CaptureGuard {
+    pub(crate) fn capture_logs() -> CaptureGuard {
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {
             tracing::subscriber::set_global_default(
@@ -7036,10 +10442,10 @@ mod tests {
         CaptureGuard(logs)
     }
 
-    struct CaptureGuard(CapturedLogs);
+    pub(crate) struct CaptureGuard(CapturedLogs);
 
     impl CaptureGuard {
-        fn occurrences_of(&self, needle: &str) -> usize {
+        pub(crate) fn occurrences_of(&self, needle: &str) -> usize {
             self.0.occurrences_of(needle)
         }
     }
@@ -7121,6 +10527,43 @@ mod tests {
 
         // Tables are independent: one table's line never suppresses another's.
         assert!(auto_tuned_config_is_newly_resolved(OTHER, 1));
+    }
+
+    #[test]
+    fn retired_param_warnings_are_reported_once_per_table_and_key() {
+        // Table names are process-global keys; keep them unique to this test.
+        const TABLE: &str = "retired_dedupe_table";
+        let params = |keys: &[&str]| -> HashMap<String, String> {
+            keys.iter()
+                .map(|k| ((*k).to_string(), "x".to_string()))
+                .collect()
+        };
+
+        // First sighting warns, naming the key as written.
+        let first = unreported_retired_param_warnings(TABLE, &params(&["cayenne_tuning"]));
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("sets `cayenne_tuning`"), "{first:?}");
+        // A repeat (an init retry, or a reload that changed nothing) does not.
+        assert_eq!(
+            unreported_retired_param_warnings(TABLE, &params(&["cayenne_tuning"])),
+            [] as [String; 0]
+        );
+        // A retired key newly added to the existing table warns; the old one stays quiet.
+        let added =
+            unreported_retired_param_warnings(TABLE, &params(&["cayenne_tuning", "goal_qph"]));
+        assert_eq!(added.len(), 1);
+        assert!(added[0].contains("sets `goal_qph`"), "{added:?}");
+        // Another table with the same key is independent.
+        assert_eq!(
+            unreported_retired_param_warnings("retired_dedupe_other", &params(&["cayenne_tuning"]))
+                .len(),
+            1
+        );
+        // No retired key, nothing to report.
+        assert_eq!(
+            unreported_retired_param_warnings(TABLE, &params(&["cayenne_file_path"])),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -7216,13 +10659,34 @@ mod tests {
             )]
         };
 
+        // The resolution includes the write rate measured in the table's data and
+        // metastore directories, or in the parent of one that does not exist. The default
+        // directories are under the working directory, which every test process of this
+        // crate shares, so another test creating or removing one of them between the calls
+        // below would change what is measured and report the line again. The test's own
+        // directories, created up front, keep the resolution unchanged.
+        let dirs = tempfile::tempdir().expect("temp dir");
+        let data_dir = dirs.path().join("data");
+        let metadata_dir = dirs.path().join("metadata");
+        std::fs::create_dir_all(data_dir.join(TABLE)).expect("table data dir");
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+
         let app = Arc::new(AppBuilder::new("test").build());
         let build = |params: Vec<(String, String)>| {
+            let mut params: HashMap<String, String> = params.into_iter().collect();
+            params.insert(
+                "cayenne_file_path".to_string(),
+                data_dir.to_string_lossy().into_owned(),
+            );
+            params.insert(
+                "cayenne_metadata_dir".to_string(),
+                metadata_dir.to_string_lossy().into_owned(),
+            );
             let mut dataset = TestAccelerationSource::new(TABLE).with_app(Arc::clone(&app));
             dataset.set_acceleration(Acceleration {
                 engine: Engine::Cayenne,
                 mode: Mode::File,
-                params: params.into_iter().collect(),
+                params,
                 ..Default::default()
             });
             dataset
@@ -7473,72 +10937,195 @@ mod tests {
         );
     }
 
-    /// `auto` is the tuning mode unless the operator asks for `adaptive` by name.
-    /// A `cayenne_goal_*` SLO — per-dataset or global — expresses a target, not a
-    /// choice of controller, so it must leave the closed loop off.
-    #[tokio::test]
-    async fn test_goals_do_not_enable_adaptive_tuning() {
-        let app = Arc::new(
-            AppBuilder::new("test")
-                .with_runtime_params(
-                    [("cayenne_goal_replication_lag".to_string(), "5s".to_string())]
-                        .into_iter()
-                        .collect(),
-                )
-                .build(),
+    /// A CDC dataset whose resolved config is read under the given `runtime.params`
+    /// and acceleration params.
+    async fn tuning_config(
+        name: &str,
+        adaptive_tuning: AdaptiveTuning,
+        runtime_params: &[(&str, &str)],
+        dataset_params: &[(&str, &str)],
+    ) -> Result<cayenne::metadata::VortexConfig> {
+        let mut app = AppBuilder::new("test")
+            .with_runtime_params(
+                runtime_params
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            )
+            .build();
+        app.runtime.adaptive_tuning = adaptive_tuning;
+        let mut dataset = TestAccelerationSource::new(name).with_app(Arc::new(app));
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            refresh_mode: Some(RefreshMode::Changes),
+            params: dataset_params
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            ..Default::default()
+        });
+        CayenneAccelerator::get_vortex_config(name, &dataset).await
+    }
+
+    #[test]
+    fn test_every_runtime_target_param_is_parsed() {
+        for key in spicepod::component::runtime::TUNING_TARGET_PARAMS {
+            let params = std::collections::HashMap::from([((*key).to_string(), "5".to_string())]);
+            assert!(
+                parse_tuning_targets(&params).any_set(),
+                "`{key}` is a runtime target but the accelerator does not read it"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compaction_fallback_warning_mentions_targets_only_when_set() {
+        let without = compaction_fallback_warning("orders", false);
+        assert_eq!(
+            without,
+            "Dataset 'orders' cannot use adaptive tuning because `cayenne_compaction_background_interval_ms` is 0 and the tuner runs on the background compaction tick, so it uses static tuning even though `runtime.adaptive_tuning` is `enabled`. Set `cayenne_compaction_background_interval_ms` to a non-zero value to enable adaptive tuning for it."
         );
+        let with = compaction_fallback_warning("orders", true);
+        assert!(
+            with.contains(
+                "is `enabled`. The `runtime.params.target_*` targets are ignored too. Set"
+            ),
+            "{with}"
+        );
+        assert!(!with.contains("is `disabled`"));
+    }
 
-        let cdc_dataset = |name: &str, params: Vec<(String, String)>| {
-            let mut dataset = TestAccelerationSource::new(name).with_app(Arc::clone(&app));
-            dataset.set_acceleration(Acceleration {
-                engine: Engine::Cayenne,
-                mode: Mode::File,
-                refresh_mode: Some(RefreshMode::Changes),
-                params: params.into_iter().collect(),
-                ..Default::default()
-            });
-            dataset
-        };
-
-        // Global goal only.
-        let global_goal = cdc_dataset("global_goal", vec![]);
-        let config = CayenneAccelerator::get_vortex_config("global_goal", &global_goal)
-            .await
-            .expect("config should be valid");
+    /// Adaptive tuning stays `disabled` unless `runtime.adaptive_tuning` is `enabled`. A `target_*`
+    /// SLO expresses a target, not a choice of controller, so it must leave the closed
+    /// loop off.
+    #[tokio::test]
+    async fn test_targets_do_not_enable_adaptive_tuning() {
+        let config = tuning_config(
+            "global_target",
+            AdaptiveTuning::Disabled,
+            &[("target_replication_lag", "5s")],
+            &[],
+        )
+        .await
+        .expect("config should be valid");
         assert!(
             !config.dynamic_tuning,
-            "a global cayenne_goal_* must not turn on the closed loop"
+            "a runtime.params target_* must not turn on the closed loop"
         );
         assert!(
             config.goal_replication_lag_secs.is_some(),
-            "the goal is still parsed so an operator who enables adaptive gets it"
+            "the target is still parsed so an operator who enables adaptive gets it"
         );
 
-        // Global + per-dataset goals.
-        let dataset_goal = cdc_dataset(
-            "dataset_goal",
-            vec![("cayenne_goal_freshness".to_string(), "30s".to_string())],
-        );
-        let config = CayenneAccelerator::get_vortex_config("dataset_goal", &dataset_goal)
-            .await
-            .expect("config should be valid");
-        assert!(
-            !config.dynamic_tuning,
-            "a per-dataset cayenne_goal_* must not turn on the closed loop"
-        );
-
-        // Only the explicit mode does.
-        let adaptive = cdc_dataset(
+        let config = tuning_config(
             "adaptive",
-            vec![("cayenne_tuning".to_string(), "adaptive".to_string())],
-        );
-        let config = CayenneAccelerator::get_vortex_config("adaptive", &adaptive)
-            .await
-            .expect("config should be valid");
+            AdaptiveTuning::Enabled,
+            &[("target_freshness", "30s")],
+            &[],
+        )
+        .await
+        .expect("config should be valid");
         assert!(
             config.dynamic_tuning,
-            "`cayenne_tuning: adaptive` enables the closed loop"
+            "`runtime.adaptive_tuning: enabled` enables the closed loop"
         );
+        assert_eq!(config.goal_freshness_secs, Some(30.0));
+    }
+
+    /// The old per-dataset names are no longer read.
+    #[tokio::test]
+    async fn test_retired_dataset_tuning_params_are_not_applied() {
+        let config = tuning_config(
+            "retired",
+            AdaptiveTuning::Disabled,
+            &[],
+            &[
+                ("cayenne_tuning", "adaptive"),
+                ("cayenne_goal_freshness", "30s"),
+                ("cayenne_goal_convergence_window", "5s"),
+            ],
+        )
+        .await
+        .expect("config should be valid");
+        assert!(!config.dynamic_tuning, "`cayenne_tuning` must not be read");
+        assert_eq!(config.goal_freshness_secs, None);
+        assert_eq!(config.goal_convergence_window_secs, None);
+    }
+
+    /// The old global names are no longer read either.
+    #[tokio::test]
+    async fn test_renamed_runtime_target_params_are_not_applied() {
+        let config = tuning_config(
+            "renamed",
+            AdaptiveTuning::Disabled,
+            &[
+                ("cayenne_goal_freshness", "30s"),
+                ("cayenne_goal_qph", "100"),
+            ],
+            &[],
+        )
+        .await
+        .expect("config should be valid");
+        assert_eq!(config.goal_freshness_secs, None);
+        assert_eq!(config.goal_qph, None);
+    }
+
+    #[tokio::test]
+    async fn test_target_params_resolve_from_runtime_params() {
+        let config = tuning_config(
+            "targets",
+            AdaptiveTuning::Enabled,
+            &[
+                ("target_replication_lag", "10s"),
+                ("target_freshness", "5s"),
+                ("target_query_latency", "250ms"),
+                ("target_convergence_window", "2m"),
+                ("target_qph", "5000"),
+            ],
+            &[],
+        )
+        .await
+        .expect("config should be valid");
+        assert_eq!(config.goal_replication_lag_secs, Some(10.0));
+        assert_eq!(config.goal_freshness_secs, Some(5.0));
+        assert_eq!(config.goal_query_latency_ms, Some(250.0));
+        assert_eq!(config.goal_convergence_window_secs, Some(120.0));
+        assert_eq!(config.goal_qph, Some(5000.0));
+    }
+
+    #[tokio::test]
+    async fn test_runtime_params_adaptive_tuning_does_not_enable_the_closed_loop() {
+        let config = tuning_config(
+            "params_switch",
+            AdaptiveTuning::Disabled,
+            &[("adaptive_tuning", "enabled")],
+            &[],
+        )
+        .await
+        .expect("config should be valid");
+        assert!(
+            !config.dynamic_tuning,
+            "only `runtime.adaptive_tuning` enables the closed loop"
+        );
+    }
+
+    #[test]
+    fn test_retired_tuning_specs_are_hidden_from_the_schema_and_dropped() {
+        for name in [
+            "tuning",
+            "goal_replication_lag",
+            "goal_freshness",
+            "goal_query_latency",
+            "goal_convergence_window",
+            "goal_qph",
+        ] {
+            let spec = PARAMETERS
+                .iter()
+                .find(|p| p.name == name)
+                .expect("retired spec should stay listed so it is dropped silently");
+            assert!(spec.is_retired(), "`{name}` must be retired");
+        }
     }
 
     #[tokio::test]
@@ -7703,10 +11290,9 @@ mod tests {
         assert_eq!(config.inline_max_rows, 0);
     }
 
-    /// `deletion_mode: auto` resolves to `key` ONLY for `refresh_mode`: changes
-    /// datasets whose workload has a primary key; explicit configs and every
-    /// other profile keep their value (and Auto's downstream position
-    /// resolution) untouched.
+    /// `deletion_mode: auto` is pre-resolved to `key` in runtime config for
+    /// `refresh_mode: changes` datasets whose workload has a primary key;
+    /// explicit configs and every other profile keep their value untouched.
     #[tokio::test]
     async fn test_deletion_mode_auto_resolves_to_key_for_cdc_pk_tables() {
         let build = |name: &str, refresh_mode: RefreshMode, params: Vec<(String, String)>| {
@@ -7776,7 +11362,10 @@ mod tests {
         .expect("config should be valid");
         assert_eq!(config.deletion_mode, cayenne::metadata::DeletionMode::Auto);
 
-        // A non-CDC profile with a PK stays Auto (position downstream).
+        // A non-CDC profile with a PK stays Auto at config time, and Cayenne
+        // chooses position or key deletes for the table as it grows. On a runtime
+        // without the cores to keep a small table compacted whole, or not on
+        // Linux, it starts on key deletes (pinned by the next two tests).
         let ds = build("full_pk", RefreshMode::Full, vec![]);
         let config = CayenneAccelerator::get_vortex_config_with_footer_cache(
             "full_pk",
@@ -7786,7 +11375,220 @@ mod tests {
         )
         .await
         .expect("config should be valid");
-        assert_eq!(config.deletion_mode, cayenne::metadata::DeletionMode::Auto);
+        let keeps_small_tables_compacted = cfg!(target_os = "linux")
+            && cpu_budget::cpu_budget().cayenne_keeps_small_tables_compacted();
+        assert_eq!(
+            (config.deletion_mode, config.auto_keeps_key_deletes),
+            (
+                cayenne::metadata::DeletionMode::Auto,
+                !keeps_small_tables_compacted
+            )
+        );
+    }
+
+    /// The auto-tuned config line names how `cayenne_deletion_mode` resolves for
+    /// each table, and why, in the Spicepod's spelling: the CDC pin, an in-memory
+    /// dataset, a datalake tier, an explicit mode, a table without a primary key,
+    /// and a file dataset on this host.
+    #[tokio::test]
+    async fn auto_tuned_config_line_names_the_deletion_mode_and_its_reason() {
+        let app = Arc::new(AppBuilder::new("test").build());
+        let pk = autotune::WorkloadProfile {
+            has_primary_key: true,
+            is_upsert: true,
+            pk_arity: 1,
+            ..Default::default()
+        };
+        let no_pk = autotune::WorkloadProfile::default();
+        let captured = capture_logs();
+        let resolve = |name: &'static str,
+                       mode: Mode,
+                       refresh_mode: RefreshMode,
+                       params: Vec<(&'static str, &'static str)>,
+                       workload: autotune::WorkloadProfile| {
+            let app = Arc::clone(&app);
+            async move {
+                let mut dataset = TestAccelerationSource::new(name).with_app(app);
+                dataset.set_acceleration(Acceleration {
+                    engine: Engine::Cayenne,
+                    mode,
+                    refresh_mode: Some(refresh_mode),
+                    params: params
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .collect(),
+                    ..Default::default()
+                });
+                CayenneAccelerator::get_vortex_config_with_footer_cache(
+                    name, &dataset, None, &workload,
+                )
+                .await
+                .expect("config should be valid")
+            }
+        };
+
+        for (name, mode, refresh_mode, params, workload, expected) in [
+            (
+                "deletion_mode_line_cdc",
+                Mode::File,
+                RefreshMode::Changes,
+                vec![],
+                pk.clone(),
+                "deletion_mode=key (auto: CDC dataset),",
+            ),
+            (
+                "deletion_mode_line_memory",
+                Mode::Memory,
+                RefreshMode::Full,
+                vec![],
+                pk.clone(),
+                "deletion_mode=key (auto: in-memory dataset),",
+            ),
+            (
+                "deletion_mode_line_datalake",
+                Mode::File,
+                RefreshMode::Append,
+                vec![("cayenne_datalake_location", "s3://bucket/prefix")],
+                pk.clone(),
+                "deletion_mode=key (auto: datalake tier),",
+            ),
+            (
+                "deletion_mode_line_position",
+                Mode::File,
+                RefreshMode::Full,
+                vec![("cayenne_deletion_mode", "position")],
+                pk.clone(),
+                "deletion_mode=position,",
+            ),
+            (
+                "deletion_mode_line_no_pk",
+                Mode::File,
+                RefreshMode::Full,
+                vec![],
+                no_pk.clone(),
+                "deletion_mode=position (no primary key),",
+            ),
+        ] {
+            resolve(name, mode, refresh_mode, params, workload).await;
+            assert_eq!(captured.occurrences_of(expected), 1, "{name}: {expected}");
+        }
+
+        // A file dataset with a primary key: the choice depends on this host.
+        let config = resolve(
+            "deletion_mode_line_file",
+            Mode::File,
+            RefreshMode::Full,
+            vec![],
+            pk.clone(),
+        )
+        .await;
+        let expected = if cfg!(target_os = "linux") {
+            format!(
+                "deletion_mode={},",
+                cayenne::DeletionModeChoice::resolve(
+                    cayenne::metadata::DeletionMode::Auto,
+                    true,
+                    None,
+                    cayenne::auto_key_deletes_reason(),
+                    config.target_vortex_file_size_mb * 1024 * 1024,
+                )
+            )
+        } else {
+            "deletion_mode=auto (key deletes: position deletes need Linux),".to_string()
+        };
+        assert_eq!(captured.occurrences_of(&expected), 1, "{expected}");
+    }
+
+    /// Off Linux, `spiced`'s compaction cannot run below the priority of queries
+    /// and writes, so a primary-key table with `deletion_mode: auto` keeps key
+    /// deletes from the start whatever the core count. It stays `auto`.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn test_deletion_mode_auto_keeps_key_deletes_off_linux() {
+        let mut ds = TestAccelerationSource::new("off_linux_pk");
+        ds.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            refresh_mode: Some(RefreshMode::Full),
+            ..Default::default()
+        });
+        let workload = autotune::WorkloadProfile {
+            has_primary_key: true,
+            is_upsert: true,
+            pk_arity: 1,
+            ..Default::default()
+        };
+        let config = CayenneAccelerator::get_vortex_config_with_footer_cache(
+            "off_linux_pk",
+            &ds,
+            None,
+            &workload,
+        )
+        .await
+        .expect("config should be valid");
+        assert_eq!(
+            (config.deletion_mode, config.auto_keeps_key_deletes),
+            (cayenne::metadata::DeletionMode::Auto, true),
+            "{} CPU cores",
+            cpu_budget::cpu_budget().cores()
+        );
+    }
+
+    /// On a runtime with too few cores to keep a small table compacted whole
+    /// alongside its writes, a primary-key table with `deletion_mode: auto` stays
+    /// `auto` but keeps key deletes from the start. Explicit modes and tables
+    /// without a primary key are unaffected. Runs under an installed budget of two
+    /// or three cores.
+    #[tokio::test]
+    async fn test_deletion_mode_auto_keeps_key_deletes_on_a_small_host() {
+        let cpu_budget::testing::Isolation::Child { cores } = cpu_budget::testing::isolated_budget(
+            "tests::test_deletion_mode_auto_keeps_key_deletes_on_a_small_host",
+        )
+        .expect("an isolated run with an installed CPU budget") else {
+            return;
+        };
+        assert!(
+            !cpu_budget::cpu_budget().cayenne_keeps_small_tables_compacted(),
+            "premise: a {cores}-core budget is a small host"
+        );
+        let resolve = |name: &'static str, params: Vec<(String, String)>, has_primary_key: bool| async move {
+            let mut ds = TestAccelerationSource::new(name);
+            ds.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode: Some(RefreshMode::Full),
+                params: params.into_iter().collect(),
+                ..Default::default()
+            });
+            let workload = autotune::WorkloadProfile {
+                has_primary_key,
+                is_upsert: has_primary_key,
+                pk_arity: usize::from(has_primary_key),
+                ..Default::default()
+            };
+            let config =
+                CayenneAccelerator::get_vortex_config_with_footer_cache(name, &ds, None, &workload)
+                    .await
+                    .expect("config should be valid");
+            (config.deletion_mode, config.auto_keeps_key_deletes)
+        };
+        assert_eq!(
+            resolve("small_host_pk", vec![], true).await,
+            (cayenne::metadata::DeletionMode::Auto, true)
+        );
+        assert_eq!(
+            resolve(
+                "small_host_pk_position",
+                vec![("cayenne_deletion_mode".to_string(), "position".to_string())],
+                true
+            )
+            .await,
+            (cayenne::metadata::DeletionMode::Position, false)
+        );
+        assert_eq!(
+            resolve("small_host_no_pk", vec![], false).await,
+            (cayenne::metadata::DeletionMode::Auto, false)
+        );
     }
 
     fn datalake_test_options(
@@ -7930,7 +11732,7 @@ mod tests {
         let options = datalake_test_options(vec!["id".to_string()], config);
         let warnings = validate_datalake_table_options("dl_t", &options)
             .expect("inferred sort columns must not conflict with explicit clustering");
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [String; 0]);
     }
 
     #[test]
@@ -8260,7 +12062,7 @@ mod tests {
                     if let Some(connector) = connector {
                         source = source.with_connector_name(connector);
                     }
-                    let reuse = scan_view_reuse_for(&source);
+                    let reuse = scan_view_reuse_for(&source, None);
                     assert_eq!(
                         matches!(reuse, ScanViewReuse::WithinLag(_)),
                         expect_lag,
@@ -8272,9 +12074,55 @@ mod tests {
 
         let no_accel = TestAccelerationSource::new("bare").with_allows_write(false);
         assert_eq!(
-            scan_view_reuse_for(&no_accel),
+            scan_view_reuse_for(&no_accel, None),
             ScanViewReuse::UntilInvalidated,
             "no acceleration configured is not read-only changes"
+        );
+    }
+
+    /// A read-only `changes` view may lag by an eighth of the freshness goal the
+    /// tuner runs toward, never by more than the one-second default; with no
+    /// usable goal — none, zero, not finite, or a tuner that is not running —
+    /// the default stands.
+    #[test]
+    fn changes_scan_view_lag_follows_the_freshness_goal() {
+        if configured_changes_scan_view_lag().is_some() {
+            // An operator's CAYENNE_SCAN_VIEW_FRESHNESS_MS wins over any goal.
+            return;
+        }
+        assert_eq!(changes_scan_view_lag(None), Duration::from_secs(1));
+        assert_eq!(changes_scan_view_lag(Some(2.0)), Duration::from_millis(250));
+        assert_eq!(changes_scan_view_lag(Some(4.0)), Duration::from_millis(500));
+        assert_eq!(changes_scan_view_lag(Some(30.0)), Duration::from_secs(1));
+        assert_eq!(changes_scan_view_lag(Some(0.0)), Duration::from_secs(1));
+        assert_eq!(
+            changes_scan_view_lag(Some(f64::NAN)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            changes_scan_view_lag(Some(f64::INFINITY)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(changes_scan_view_lag(Some(1e300)), Duration::from_secs(1));
+
+        let mut config = cayenne::metadata::VortexConfig {
+            goal_freshness_secs: Some(2.0),
+            ..cayenne::metadata::VortexConfig::default()
+        };
+        assert_eq!(tuner_freshness_goal_secs(&config), None, "the tuner is off");
+        config.dynamic_tuning = true;
+        assert_eq!(tuner_freshness_goal_secs(&config), Some(2.0));
+
+        let source = TestAccelerationSource::new("t")
+            .with_allows_write(false)
+            .with_connector_name("cdc")
+            .with_acceleration(Acceleration {
+                refresh_mode: Some(RefreshMode::Changes),
+                ..Acceleration::default()
+            });
+        assert_eq!(
+            scan_view_reuse_for(&source, Some(2.0)),
+            ScanViewReuse::WithinLag(Duration::from_millis(250))
         );
     }
 }

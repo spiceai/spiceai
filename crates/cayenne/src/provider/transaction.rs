@@ -52,7 +52,6 @@ use super::pk_index::PkDigestSet;
 use super::staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 use super::table::CayenneTableProvider;
 use super::{Error, Result};
-use crate::CayenneCatalog;
 
 /// One participant table in a transaction (read and/or written): its per-table
 /// begin token, provider, accumulated read footprint, and — once a write stages
@@ -383,14 +382,7 @@ impl CayenneTransaction {
                     .to_string(),
             });
         }
-        let Some(catalog) = shared_catalog.as_any().downcast_ref::<CayenneCatalog>() else {
-            drop(write_guards);
-            rollback_prepared(prepared).await;
-            return Err(Error::Internal {
-                table: "<transaction>".to_string(),
-                message: "transaction participant is not backed by a Cayenne catalog".to_string(),
-            });
-        };
+        let catalog = shared_catalog.as_ref();
 
         // Hold visibility + listing-fence locks (canonical order) across the fused
         // durable commit and the in-memory publish.
@@ -451,32 +443,23 @@ enum FusedFailure {
 /// Bounded retry on a busy backend; an `apply` failure is terminal (the whole
 /// multi-table commit aborts). On success every table is durable together.
 async fn commit_fused(
-    catalog: &CayenneCatalog,
+    catalog: &dyn crate::catalog::MetadataCatalog,
     prepared: &mut [PreparedTxnCommit],
 ) -> std::result::Result<(), FusedFailure> {
-    use turso_shared::{DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS, retry_backoff_delay};
+    use write_retry::{DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS, retry_backoff_delay};
 
-    let first_table = prepared
-        .first()
-        .map(|pc| pc.table_id().to_string())
-        .unwrap_or_default();
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {
-        let mut txn = catalog
-            .begin_transaction()
-            .await
-            .map_err(|e| FusedFailure::Uncommitted(e.into()))?;
-        let mut apply_err = None;
-        for pc in prepared.iter_mut() {
-            if let Err(e) = pc.apply_in_txn(catalog, txn.as_mut()).await {
-                apply_err = Some(e);
-                break;
-            }
-        }
-        if let Some(e) = apply_err {
-            let _ = txn.rollback().await;
-            return Err(FusedFailure::Uncommitted(Error::from(e)));
-        }
-        match super::append_commit::commit_transaction(txn, &first_table).await {
+        let publications: Vec<_> = prepared
+            .iter()
+            .filter_map(PreparedTxnCommit::catalog_publication)
+            .collect();
+        // A transaction's COMMIT is acknowledged to the caller, so its metastore
+        // change commits now rather than waiting in a buffering catalog.
+        let committed = match catalog.commit_publications(&publications).await {
+            Ok(()) => crate::catalog::commit_at_acknowledgement(catalog).await,
+            Err(e) => Err(e),
+        };
+        match committed {
             Ok(()) => {
                 // Durably committed — disarm each publish's abort cleanup so its
                 // `Drop` does not delete the now-live deletion-vector files.
@@ -509,16 +492,26 @@ async fn commit_fused(
 /// transaction stands; none, it never happened; otherwise the staged files are
 /// kept and each table refuses writes until it is reloaded.
 async fn resolve_failed_fused_commit(
-    catalog: &CayenneCatalog,
+    catalog: &dyn crate::catalog::MetadataCatalog,
     prepared: &mut [PreparedTxnCommit],
     error: Error,
 ) -> std::result::Result<(), FusedFailure> {
     let mut committed = 0;
     let mut unreadable = None;
     for pc in prepared.iter() {
-        match super::append_commit::snapshot_sequence(catalog, pc.table_id(), pc.snapshot_id())
+        // A table in the object-native location reads its state back in the
+        // background after a commit whose outcome is unknown: wait for that.
+        let read_back = if pc.data_in_object_native_location() {
+            super::append_commit::snapshot_sequence_once_readable(
+                catalog,
+                pc.table_id(),
+                pc.snapshot_id(),
+            )
             .await
-        {
+        } else {
+            super::append_commit::snapshot_sequence(catalog, pc.table_id(), pc.snapshot_id()).await
+        };
+        match read_back {
             Ok(Some(sequence)) if sequence == pc.snapshot_sequence() => committed += 1,
             Ok(_) => {}
             Err(read_error) => {
@@ -539,26 +532,110 @@ async fn resolve_failed_fused_commit(
         }
         None if committed == 0 => Err(FusedFailure::Uncommitted(error)),
         _ => {
+            let datasets: Vec<(String, bool)> = prepared
+                .iter()
+                .map(|pc| {
+                    (
+                        pc.provider().table_name().to_string(),
+                        pc.data_in_object_native_location(),
+                    )
+                })
+                .collect();
             for pc in prepared.iter_mut() {
                 pc.retain_after_unknown_outcome();
             }
-            let read_back = unreadable.map_or_else(
+            let cause = unreadable.map_or_else(
                 || {
                     format!(
-                        "{committed} of {} tables read back as committed",
+                        "{error}; then {committed} of {} datasets read back as committed",
                         prepared.len()
                     )
                 },
-                |read_error| format!("reading back whether it committed failed too ({read_error})"),
+                |read_error| {
+                    format!(
+                        "{error}; then reading back whether it committed failed too: {read_error}"
+                    )
+                },
             );
-            Err(FusedFailure::Unknown(Error::IncompleteWrite {
-                table: "<transaction>".to_string(),
-                message: format!(
-                    "a transaction's commit failed ({error}), and {read_back}. Its files are kept, and writes to its tables are refused until they are reloaded from their catalog. Restart Spice to reload them"
-                ),
+            Err(FusedFailure::Unknown(Error::TransactionOutcomeUnknown {
+                message: unknown_transaction_outcome_message(&datasets, &cause),
             }))
         }
     }
+}
+
+/// `'a'`, `'a' and 'b'`, or `'a', 'b' and 'c'`.
+fn quoted_list(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The error of a transaction across `datasets` (each name, and whether its
+/// data is in the state location) whose outcome Spice could not learn, with
+/// `cause`. The transaction committed on every dataset or on none. A dataset in
+/// the state location refuses writes and queries until Spice reloads it, which
+/// it does on its own once the location answers; one elsewhere refuses writes
+/// until Spice restarts.
+fn unknown_transaction_outcome_message(datasets: &[(String, bool)], cause: &str) -> String {
+    const SEE: &str = "See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+    const CHECK: &str = "Check whether the transaction's changes are visible before retrying it.";
+    let names = |in_location: bool| -> Vec<&str> {
+        datasets
+            .iter()
+            .filter(|(_, located)| *located == in_location)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    let (located, elsewhere) = (names(true), names(false));
+    let all: Vec<&str> = datasets.iter().map(|(name, _)| name.as_str()).collect();
+    if let [(name, in_location)] = datasets {
+        let refused = if *in_location {
+            "the dataset refuses writes and queries, and Spice reloads it on its own once the state location answers"
+        } else {
+            "the dataset refuses writes until Spice restarts, so restart Spice to reload it"
+        };
+        return format!(
+            "Failed to confirm the transaction on dataset '{name}' (cayenne): Spice could not learn whether it committed. Until Spice learns that, {refused}. {CHECK} Cause: {cause}. {SEE}"
+        );
+    }
+    let (every, none) = if all.len() == 2 {
+        ("both datasets".to_string(), "neither")
+    } else {
+        (format!("all {} datasets", all.len()), "none")
+    };
+    let refused = match (located.is_empty(), elsewhere.is_empty()) {
+        (false, true) => format!(
+            "{every} refuse writes and queries, and Spice reloads them on its own once the state location answers"
+        ),
+        (true, false) => {
+            format!("{every} refuse writes until Spice restarts, so restart Spice to reload them")
+        }
+        _ => {
+            let (verb, it) = if located.len() == 1 {
+                ("refuses", "it")
+            } else {
+                ("refuse", "them")
+            };
+            let (keeps, other_verb, other_it) = if elsewhere.len() == 1 {
+                ("keeps its", "refuses", "it")
+            } else {
+                ("keep their", "refuse", "them")
+            };
+            format!(
+                "{} {verb} writes and queries, and Spice reloads {it} on its own once the state location answers; {} {keeps} data outside the state location and {other_verb} writes until Spice restarts, so restart Spice to reload {other_it}",
+                quoted_list(&located),
+                quoted_list(&elsewhere),
+            )
+        }
+    };
+    format!(
+        "Failed to confirm the transaction across datasets {} (cayenne): Spice could not learn whether it committed, so it committed on {every} or on {none}. Until Spice learns which, {refused}. {CHECK} Cause: {cause}. {SEE}",
+        quoted_list(&all),
+    )
 }
 
 /// Roll back staged-but-unprepared writes: remove each staged snapshot directory.
@@ -600,5 +677,56 @@ impl TransactionCommit {
 impl runtime_request_context::Extension for CayenneTransaction {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod unknown_outcome_message_tests {
+    use super::unknown_transaction_outcome_message;
+
+    fn message(datasets: &[(&str, bool)]) -> String {
+        let datasets: Vec<(String, bool)> = datasets
+            .iter()
+            .map(|(name, located)| ((*name).to_string(), *located))
+            .collect();
+        unknown_transaction_outcome_message(&datasets, "lost")
+    }
+
+    const SEE: &str = "Check whether the transaction's changes are visible before retrying it. Cause: lost. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+
+    /// Datasets in the state location reload on their own, so the message asks
+    /// for a restart only for a dataset elsewhere, and names each dataset.
+    #[test]
+    fn names_the_datasets_and_the_reload_each_gets() {
+        assert_eq!(
+            message(&[("accounts", true), ("ledger", true)]),
+            format!(
+                "Failed to confirm the transaction across datasets 'accounts' and 'ledger' (cayenne): Spice could not learn whether it committed, so it committed on both datasets or on neither. Until Spice learns which, both datasets refuse writes and queries, and Spice reloads them on its own once the state location answers. {SEE}"
+            )
+        );
+        assert_eq!(
+            message(&[("accounts", true), ("ledger", true), ("audit", false)]),
+            format!(
+                "Failed to confirm the transaction across datasets 'accounts', 'ledger' and 'audit' (cayenne): Spice could not learn whether it committed, so it committed on all 3 datasets or on none. Until Spice learns which, 'accounts' and 'ledger' refuse writes and queries, and Spice reloads them on its own once the state location answers; 'audit' keeps its data outside the state location and refuses writes until Spice restarts, so restart Spice to reload it. {SEE}"
+            )
+        );
+        assert_eq!(
+            message(&[("accounts", true)]),
+            format!(
+                "Failed to confirm the transaction on dataset 'accounts' (cayenne): Spice could not learn whether it committed. Until Spice learns that, the dataset refuses writes and queries, and Spice reloads it on its own once the state location answers. {SEE}"
+            )
+        );
+        assert_eq!(
+            message(&[("accounts", false)]),
+            format!(
+                "Failed to confirm the transaction on dataset 'accounts' (cayenne): Spice could not learn whether it committed. Until Spice learns that, the dataset refuses writes until Spice restarts, so restart Spice to reload it. {SEE}"
+            )
+        );
+        assert_eq!(
+            message(&[("accounts", false), ("ledger", false)]),
+            format!(
+                "Failed to confirm the transaction across datasets 'accounts' and 'ledger' (cayenne): Spice could not learn whether it committed, so it committed on both datasets or on neither. Until Spice learns which, both datasets refuse writes until Spice restarts, so restart Spice to reload them. {SEE}"
+            )
+        );
     }
 }
