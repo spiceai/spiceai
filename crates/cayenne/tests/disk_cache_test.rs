@@ -587,11 +587,12 @@ async fn file_removed_while_the_cache_was_off_is_evicted_at_the_next_open() {
     assert!(!resident(&node, &old_path, 0..old_size).await);
 }
 
-/// A retired file stays cached while a scan that started before its retirement
-/// may still read it, and is evicted once its retention has passed; the live
-/// files stay.
+/// A full replacement's retired file leaves the cache at the next
+/// reconciliation round, while its retention still keeps it in the location;
+/// the live file stays, and a read of the retired file then gets the
+/// location's bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retired_kept_until_retention_then_evicted() {
+async fn retired_file_evicted_at_next_reconcile() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = Node::open(&objects, Access::Writer, None).await;
     let data_url = writer.data_url("orders");
@@ -599,40 +600,69 @@ async fn retired_kept_until_retention_then_evicted() {
     write(&written, rows(1, 100), InsertOp::Append).await;
     let old = writer.data_files(&written, &data_url).await;
     assert_eq!(old.len(), 1);
+    let (old_path, old_size) = old[0].clone();
+    let old_bytes = objects
+        .get(&old_path)
+        .await
+        .expect("get")
+        .bytes()
+        .await
+        .expect("bytes");
 
     let dir = TempDir::new().expect("cache dir");
     let cache = open_cache(&dir, 64 << 20).await;
     let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
     let table = replica.open_table("orders", &data_url).await;
+    // Stops the background rounds: a round that evicts the retired file while
+    // the read below is in flight sends that read to the location a second
+    // time, so only the explicit round runs.
+    table.quiesce().await;
     read_through(&replica, &cache, &old).await;
+    assert!(resident(&replica, &old_path, 0..old_size).await);
+    let evicted_before = cache.stats().evicted_bytes_unreferenced;
 
     write(&written, rows(1_000, 1_049), InsertOp::Overwrite).await;
     assert_eq!(replica.sum("orders").await, expected(1_000, 1_049));
     let new = writer.data_files(&written, &data_url).await;
     assert_eq!(new.len(), 1);
+    let (new_path, new_size) = new[0].clone();
     read_through(&replica, &cache, &new).await;
-    table.reconcile_disk_cache_now().await;
-    let (old_path, old_size) = old[0].clone();
-    assert_eq!(cache.stats().evicted_bytes_unreferenced, 0);
-    assert!(
-        resident(&replica, &old_path, 0..old_size).await,
-        "the retired file is kept within its retention"
-    );
 
-    table.elapse_data_file_retention();
     table.reconcile_disk_cache_now().await;
-    assert!(
-        cache.stats().evicted_bytes_unreferenced >= old_size,
-        "{:?}",
-        cache.stats()
+    let stats = cache.stats();
+    assert_eq!(
+        stats.evicted_bytes_unreferenced - evicted_before,
+        old_size,
+        "the rounds evicted exactly the retired file: {stats:?}"
     );
-    assert!(
-        resident(&replica, &new[0].0, 0..new[0].1).await,
-        "the live file stays"
+    assert_eq!(
+        stats.resident_bytes, new_size,
+        "only the live file stays resident: {stats:?}"
     );
     assert!(
         !resident(&replica, &old_path, 0..old_size).await,
-        "the retired file is evicted after its retention"
+        "the retired file is evicted at the first round after it retires"
+    );
+    assert!(
+        resident(&replica, &new_path, 0..new_size).await,
+        "the live file stays"
+    );
+
+    assert!(
+        objects.head(&old_path).await.is_ok(),
+        "the retention keeps the retired file in the location"
+    );
+    replica.requests.take_data_reads();
+    let read = replica
+        .data_store
+        .get_range(&old_path, 0..old_size)
+        .await
+        .expect("read the retired file");
+    assert_eq!(read, old_bytes);
+    assert_eq!(
+        replica.requests.take_data_reads(),
+        1,
+        "the evicted file is read from the location"
     );
 }
 
@@ -712,8 +742,10 @@ async fn delete_evicts_before_store_delete() {
         "the copy carries the resident live file: {:?}",
         cache.stats()
     );
+    // No table is opened: its first reconciliation round would evict the
+    // retired file too, so only the recorded eviction keeps the cache from
+    // serving it here.
     let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
-    let _table = node.open_table("orders", &data_url).await;
     node.requests.take_data_reads();
     let read = node
         .data_store

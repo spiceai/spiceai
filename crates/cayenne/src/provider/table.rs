@@ -10861,10 +10861,10 @@ impl CayenneTableProvider {
 
     /// Keep what the node disk cache holds of this table in step with its
     /// committed state. Evicts the cached files of the table's dataset folder
-    /// that are neither live nor retired within
-    /// [`crate::metastore_layout::data_file_retention`] (timed as the
-    /// retired-file sweep times it), and notes the live files' sizes so a read
-    /// needs no HEAD. Does nothing while the committed state is not settled.
+    /// that the current snapshot does not name, retired files included: the
+    /// retention keeps those in the object store for scans on an older
+    /// snapshot, which read them from there. Does nothing while the committed
+    /// state is not settled.
     async fn reconcile_disk_cache(&self) {
         let Some(disk_cache) = self.disk_cache.as_deref() else {
             return;
@@ -10894,27 +10894,17 @@ impl CayenneTableProvider {
         ) else {
             return;
         };
+        // Starts the retired files' store-side retention as early as the
+        // sweep would; the cache itself keeps none of them.
         self.observe_retired_files(&files.retired);
         let cache = disk_cache.binding.cache();
         let namespace = disk_cache.binding.namespace();
-        let location = |key: &str| Self::retired_file_location(&root, key);
-        let keep: HashSet<ObjectStorePath> = {
-            let timers = self.retired_file_timers.lock();
-            crate::disk_cache::kept_keys(
-                files
-                    .data
-                    .iter()
-                    .chain(&files.deletions)
-                    .map(|file| file.key.as_str()),
-                &files.retired,
-                &timers,
-                Instant::now(),
-                crate::metastore_layout::data_file_retention(),
-            )
-        }
-        .iter()
-        .map(|key| location(key.as_str()))
-        .collect();
+        let keep: HashSet<ObjectStorePath> = files
+            .data
+            .iter()
+            .chain(&files.deletions)
+            .map(|file| Self::retired_file_location(&root, file.key.as_str()))
+            .collect();
         // A data path belongs to one table, the only table in its dataset's
         // log (partitioned datasets stay on the SQLite metastore, and a new or
         // rebuilt dataset gets a fresh folder), so what this table's committed

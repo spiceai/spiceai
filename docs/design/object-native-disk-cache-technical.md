@@ -70,8 +70,8 @@ and empty after every restart. Each Spice instance with
 location's immutable data objects and opens it when its first object-native
 catalog is created, unless
 `runtime.params.cayenne_disk_cache_mb` is `0`. Reads fill it with aligned byte ranges of each file (1 MiB entries). Each table's committed
-state decides what it keeps: files a table no longer references, or retired
-longer than the retention, are evicted.
+state decides what it keeps: files its current snapshot does not name,
+retired files included, are evicted.
 
 | Component | Why it is needed |
 |---|---|
@@ -466,8 +466,8 @@ files at all.
 
 Each table reconciles the cache with its committed state
 (`CayenneTableProvider::reconcile_disk_cache` in
-`crates/cayenne/src/provider/table.rs`, with `kept_keys` and
-`reconcile_rounds` in `crates/cayenne/src/disk_cache.rs`). The crate provides
+`crates/cayenne/src/provider/table.rs`, with `reconcile_rounds` in
+`crates/cayenne/src/disk_cache.rs`). The crate provides
 `evict_unreferenced`. The table reads its files from the object-native
 catalog (`cacheable_files`): the live data files and deletion vectors, and
 the retired keys. Each round evicts what the table no longer keeps.
@@ -489,20 +489,15 @@ once a minute per dataset, and at DEBUG otherwise.
 
 ### What it evicts
 
-The keep set is the table's live files plus its retired files whose retention
-timer (the table's own, the one the retirement sweep uses, both through
-`metastore_layout::retention_left`) has run less than `DATA_FILE_RETENTION`.
-A round starts the timer of a retired file it sees for the first time, so a
-retired file is kept for the full retention from then. Everything else in the
-cache under the table's dataset prefix is evicted durably; objects of other
+The keep set is the current snapshot's data files and deletion vectors. A
+retired file is evicted at the first round after it retires: its retention
+keeps it in the store for scans on an older snapshot, and such a scan's miss
+reads it from there and caches it again until the next round; a round that
+runs during that read finishes it with a second GET. Everything
+else in the cache under the table's dataset prefix is evicted durably; objects of other
 datasets are left alone. The crate's `evict_unreferenced` takes the
 namespace, the dataset prefix and that keep predicate, walks only the objects
-under the prefix (resident objects and those with reads in progress), and evicts at once whatever the predicate rejects. The cache keeps no retention clock of
-its own, so it never disagrees with the table's.
-
-Retirement timers are in memory. After a restart they restart from the
-retired set, so retired files can hold budget for up to an hour after a
-restart.
+under the prefix (resident objects and those with reads in progress), and evicts at once whatever the predicate rejects. The cache keeps no retention clock.
 
 Removals made while the cache is off for a run (a slab it could not read, the
 directory locked, or the cache turned off in the configuration) are not lost:
@@ -1074,15 +1069,13 @@ rather than a `cayenne_` one. That scope is part of the same review.
   is resident.
 - **Nodes can differ for a file deleted out of band**: one with it resident
   answers, one without fails, until reconciliation.
-- **Retired files hold budget** for up to an hour after a restart, because
-  retention timers are in memory.
 - **Blocks enter the cache only when a read fetches them.** A node's first
   read of each block, after it starts on an empty disk or for a file it did
   not write, goes to the store.
 - **Compaction reads fill the writer's cache.** Compaction reads data files
   through the same store as queries, so its reads
   are admitted and counted like a query's, and its inputs, once retired, hold
-  budget until their retention passes. The trade-off keeps one data store and
+  budget until the next reconciliation round. The trade-off keeps one data store and
   one read path per dataset.
 - **The reader role is not reachable from a Spicepod.** The writer lease
   cannot be configured, so a node that serves files it did not write is

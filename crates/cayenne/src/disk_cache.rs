@@ -23,7 +23,6 @@ limitations under the License.
 //! what the cache holds of it in step with its committed state (see
 //! `CayenneTableProvider::reconcile_disk_cache`).
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -598,30 +597,6 @@ fn reconcile_warning(dataset: &str, cause: &str) -> String {
     )
 }
 
-/// The keys of a table's files the cache keeps: every live one, and every
-/// retired one whose retention, timed from `timers` (when this process first
-/// saw it retired), has not passed. A retired key with no timer is kept.
-pub(crate) fn kept_keys<'a>(
-    live: impl IntoIterator<Item = &'a str>,
-    retired: &[String],
-    timers: &HashMap<String, Instant>,
-    now: Instant,
-    retention: Duration,
-) -> HashSet<String> {
-    let mut keep: HashSet<String> = live.into_iter().map(str::to_string).collect();
-    keep.extend(
-        retired
-            .iter()
-            .filter(|key| {
-                timers.get(key.as_str()).is_none_or(|&observed| {
-                    crate::metastore_layout::retention_left(observed, now, retention).is_some()
-                })
-            })
-            .cloned(),
-    );
-    keep
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,27 +789,6 @@ mod tests {
             close_failure_warning("/data/cache/objects", "disk full"),
             "The Cayenne disk cache at '/data/cache/objects' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
-    }
-
-    #[test]
-    fn kept_keys_hold_live_files_and_retired_files_within_retention() {
-        let now = Instant::now();
-        let retention = Duration::from_secs(3600);
-        let old = now.checked_sub(retention * 2).expect("instant in the past");
-        let timers = HashMap::from([
-            ("fresh.vortex".to_string(), now),
-            ("expired.vortex".to_string(), old),
-        ]);
-        let retired = [
-            "fresh.vortex".to_string(),
-            "expired.vortex".to_string(),
-            "untimed.vortex".to_string(),
-        ];
-        let mut kept: Vec<String> = kept_keys(["live.vortex"], &retired, &timers, now, retention)
-            .into_iter()
-            .collect();
-        kept.sort();
-        assert_eq!(kept, ["fresh.vortex", "live.vortex", "untimed.vortex"]);
     }
 
     #[test]
