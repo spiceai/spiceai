@@ -20,7 +20,10 @@ use llms::bedrock::embed::{
 };
 use runtime_parameters::TypedParams;
 use secrecy::SecretString;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 use super::Truncation;
 
@@ -48,10 +51,10 @@ pub struct BedrockEmbeddingParams {
     pub aws_profile: Option<String>,
     /// Maximum number of Bedrock API requests per minute.
     #[param(runtime, default = "1500")]
-    pub requests_per_min_limit: u32,
+    pub requests_per_min_limit: NonZeroU32,
     /// Maximum number of concurrent Bedrock API invocations.
     #[param(runtime, default = "40")]
-    pub max_concurrent_invocations: usize,
+    pub max_concurrent_invocations: NonZeroUsize,
     /// The number of dimensions for the embedding output.
     #[param(runtime)]
     pub dimensions: Option<u32>,

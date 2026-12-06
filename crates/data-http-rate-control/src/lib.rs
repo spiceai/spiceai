@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use data_components::rate_limit::{HttpRateLimiter, HttpRateLimiterMetrics};
 use data_connector_types::{ConnectorComponent, DataConnectorError, DataConnectorResult};
+use datafusion_common::TableReference;
 use governor::Quota;
 use object_store::ObjectStore;
 use opentelemetry::KeyValue;
@@ -517,10 +518,12 @@ fn register_component(
 fn registration_key(connector_component: &ConnectorComponent) -> String {
     match connector_component {
         ConnectorComponent::Catalog(catalog) => format!("catalog {}", catalog.name),
-        ConnectorComponent::Dataset(dataset) => {
-            format!("dataset {}", dataset.name.to_quoted_string())
-        }
+        ConnectorComponent::Dataset(dataset) => dataset_registration_key(&dataset.name),
     }
+}
+
+fn dataset_registration_key(name: &TableReference) -> String {
+    format!("dataset {}", name.to_quoted_string())
 }
 
 #[derive(Debug)]
@@ -1511,6 +1514,21 @@ impl HttpRateControlRegistry {
             .ok()
             .and_then(|metric_owners| metric_owners.get(&key).cloned())
             .is_some_and(|existing_owner| existing_owner == owner)
+    }
+
+    /// Withdraws a removed dataset's registration on its origin, so another
+    /// component may register other settings there. With cluster rate control
+    /// the origin keeps its settings until a restart, because the leases
+    /// granted to this instance belong to the controller that holds them.
+    pub async fn release_dataset(&self, dataset: &TableReference) {
+        if self.persisted_governor_state.is_some() {
+            return;
+        }
+        let component = dataset_registration_key(dataset);
+        self.rate_controllers.write().await.retain(|_, entry| {
+            entry.registrations.remove(&component);
+            !entry.registrations.is_empty()
+        });
     }
 
     /// Reserve the controller shared by every component targeting this origin,
