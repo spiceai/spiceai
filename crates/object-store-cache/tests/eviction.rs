@@ -1072,7 +1072,8 @@ async fn evict_unreferenced_is_scoped_to_its_prefix() {
 }
 
 /// A volume of `total` bytes whose free space is `free` less what the cache
-/// counts as its own use.
+/// counts as its own use, without the bytes a reclaim is removing: a reclaim
+/// counts them as freed just before their files go.
 #[derive(Debug)]
 struct ReservedVolume {
     cache: parking_lot::Mutex<std::sync::Weak<NodeCache>>,
@@ -1082,11 +1083,11 @@ struct ReservedVolume {
 
 impl VolumeSpace for ReservedVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
-        let used = self
-            .cache
-            .lock()
-            .upgrade()
-            .map_or(0, |c| c.stats().used_bytes);
+        let used = self.cache.lock().upgrade().map_or(0, |c| {
+            c.stats()
+                .used_bytes
+                .saturating_sub(object_store_cache::testing::freeing_bytes(&c))
+        });
         Ok(Space {
             total: self.total,
             available: self.free.load(Ordering::SeqCst).saturating_sub(used),

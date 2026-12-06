@@ -1236,7 +1236,10 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
     let dats = slab_files(tmp.path(), "dat");
 
     let opened = SlabStore::open(tmp.path(), slab).await;
-    assert!(opened.is_err(), "the open must fail with two unreadable slabs");
+    assert!(
+        opened.is_err(),
+        "the open must fail with two unreadable slabs"
+    );
     assert_eq!(slab_names(tmp.path()), names, "no file changed");
     let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig::new(
         tmp.path(),
@@ -1584,4 +1587,49 @@ async fn racing_puts_of_two_versions_list_one() {
             &block(*i, 100_000)
         ));
     }
+}
+
+/// A reclaim counts a slab's bytes as freed before its files go, so a reader
+/// that takes the counters, then the volume's space, then the counters again
+/// (as the cache's capacity does) never counts the slab both as its own use
+/// and as free space: its use less what was freed meanwhile is at most the
+/// bytes its slab files hold at the moment of the volume read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclaim_counts_bytes_freed_before_the_files_go() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let len: usize = 4096;
+    let store = SlabStore::open(tmp.path(), 3 * entry_len(len as u64))
+        .await
+        .expect("open");
+    for i in 0..6 {
+        store
+            .put(&key(i), block(i, len), &StoredMeta::NONE)
+            .await
+            .expect("put");
+    }
+    store.close().await.expect("close");
+    assert_eq!(store.slab_count(), 2);
+    let freed_before = store.counters().freed_bytes;
+    let used_before = store.disk_bytes();
+    // At the volume read: the bytes of the slab files, and the freed count.
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let weak = Arc::downgrade(&store);
+    store.set_reclaim_hook(Some(object_store_cache::testing::ReadHook(Arc::new({
+        let seen = Arc::clone(&seen);
+        let dir = tmp.path().to_path_buf();
+        move || {
+            let on_disk: u64 = slab_files(&dir, "dat").iter().map(|(_, len)| len).sum();
+            let freed = weak.upgrade().map(|s| s.counters().freed_bytes);
+            *seen.lock() = Some((on_disk, freed));
+        }
+    }))));
+    let reclaimed = reclaim_one(&*store).await.expect("reclaim");
+    assert!(reclaimed.is_some(), "a slab was reclaimed");
+    let (on_disk, freed) = seen.lock().take().expect("the hook ran");
+    let freed_during = freed.expect("store alive") - freed_before;
+    let own = used_before - freed_during;
+    assert!(
+        own <= on_disk,
+        "use counted {own} bytes while the slab files held {on_disk}: the reclaimed slab is counted twice"
+    );
 }

@@ -69,7 +69,7 @@ pub mod testing {
         Reclaimed, StoreCounters, StoredMeta,
     };
     pub use crate::node_cache::{
-        StagingHook, StagingOp, Tuning, open_with, pending_claims, with_block_store,
+        StagingHook, StagingOp, Tuning, freeing_bytes, open_with, pending_claims, with_block_store,
     };
     pub use crate::volume::Reserve;
 }

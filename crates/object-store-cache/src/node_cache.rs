@@ -1332,6 +1332,14 @@ pub fn with_block_store(
     NodeCache::build(config, tuning, store, None)
 }
 
+/// Bytes of the cache's use whose files a reclaim is removing: counted as
+/// freed already, and in [`NodeCacheStats::used_bytes`] until removed.
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn freeing_bytes(cache: &NodeCache) -> u64 {
+    cache.core.store.counters().freeing_bytes
+}
+
 /// Blocks claimed in the in-flight map whose fetch or upload has not
 /// produced their bytes yet: what reads arriving now would wait on.
 #[cfg(feature = "test-util")]
@@ -2616,7 +2624,7 @@ impl Core {
         let mut attempt = 1;
         let (space, own) = loop {
             let freed = self.freed_bytes();
-            let before = self.disk_bytes();
+            let before = self.volume_use();
             let volume = Arc::clone(&self.config.volume);
             let dir = self.config.dir.clone();
             let space = tokio::task::spawn_blocking(move || volume.space(&dir))
@@ -2670,6 +2678,14 @@ impl Core {
             .saturating_add(self.staged_bytes.load(Ordering::SeqCst))
     }
 
+    /// [`Self::disk_bytes`] without the bytes whose files are being removed,
+    /// which [`Self::freed_bytes`] already counts: the use a volume read is
+    /// set against. Read in that order, so it is never larger than the use.
+    fn volume_use(&self) -> u64 {
+        let freeing = self.store.counters().freeing_bytes;
+        self.disk_bytes().saturating_sub(freeing)
+    }
+
     /// Disk use counting staged uploads and entry writes admitted but not
     /// finished, each once: every put the cache makes was admitted first, so
     /// a running put is counted in `admitted` and its pending bytes are not
@@ -2707,7 +2723,8 @@ impl Core {
     }
 
     /// Bytes of [`Core::disk_bytes`] given back since the open; never
-    /// decreases.
+    /// decreases. Counted before the bytes leave the disk, so a volume read
+    /// that sees them free also sees them counted here.
     fn freed_bytes(&self) -> u64 {
         self.staging_freed
             .load(Ordering::SeqCst)
@@ -3041,14 +3058,15 @@ impl Staging {
             let reserved = staging.reserved.swap(0, Ordering::AcqRel);
             drop(
                 tokio::task::spawn_blocking(move || {
+                    // Released before the bytes are freed (see
+                    // `Core::freed_bytes`), so a removed staging file always
+                    // means its capacity is back.
+                    core.release_staging(reserved);
                     // The upload keeps the file open until it ends; truncating
                     // frees its blocks now, as the released capacity assumes.
                     if let Some(file) = file {
                         let _ = file.set_len(0);
                     }
-                    // Released before the removal, so a removed staging file
-                    // always means its capacity is back.
-                    core.release_staging(reserved);
                     let _ = std::fs::remove_file(path);
                 })
                 .await,
@@ -3255,8 +3273,9 @@ impl Drop for Staging {
         // file is gone.
         let pending = Pending::new(&self.core);
         drop(self.core.runtime.spawn_blocking(move || {
-            let _ = std::fs::remove_file(path);
+            // Released before the bytes are freed (see `Core::freed_bytes`).
             core.release_staging(reserved);
+            let _ = std::fs::remove_file(path);
             drop(pending);
             drop(core);
         }));

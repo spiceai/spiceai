@@ -252,6 +252,9 @@ impl Slabs {
 #[derive(Debug, Default)]
 struct DiskUse {
     used: AtomicU64,
+    /// Bytes of `used` whose files are being removed: counted in `freed`
+    /// already, and still in `used` until the slab's entries are unlisted.
+    freeing: AtomicU64,
     freed: AtomicU64,
 }
 
@@ -265,6 +268,28 @@ impl DiskUse {
     fn sub(&self, bytes: u64) {
         self.used.fetch_sub(bytes, Ordering::SeqCst);
         self.freed.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Called before a slab's files are removed: its bytes count as freed,
+    /// so a volume read that sees them gone also sees them counted, and as
+    /// freeing, so the capacity's reading of the use leaves them out.
+    fn start_free(&self, bytes: u64) {
+        self.freeing.fetch_add(bytes, Ordering::SeqCst);
+        self.freed.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Called once the slab's entries are unlisted. `used` goes down first,
+    /// so `used - freeing` is never larger than the use.
+    fn finish_free(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::SeqCst);
+        self.freeing.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    /// The files were not removed, or the slab was discarded meanwhile (which
+    /// counted its bytes itself). `freed` stays: a reader then counts the use
+    /// as smaller, never larger.
+    fn abort_free(&self, bytes: u64) {
+        self.freeing.fetch_sub(bytes, Ordering::SeqCst);
     }
 }
 
@@ -387,6 +412,8 @@ pub struct SlabStore {
     put_hook: Mutex<SlabPutHook>,
     #[cfg(feature = "test-util")]
     read_hook: Mutex<Option<ReadHook>>,
+    #[cfg(feature = "test-util")]
+    reclaim_hook: Mutex<Option<ReadHook>>,
 }
 
 /// Runs on the blocking thread before each blocking read of a `get_parts`
@@ -1108,6 +1135,7 @@ impl SlabStore {
             resident: AtomicU64::new(resident),
             disk: Arc::new(DiskUse {
                 used: AtomicU64::new(disk),
+                freeing: AtomicU64::new(0),
                 freed: AtomicU64::new(0),
             }),
             pending: AtomicU64::new(0),
@@ -1121,6 +1149,8 @@ impl SlabStore {
             put_hook: Mutex::new(SlabPutHook::default()),
             #[cfg(feature = "test-util")]
             read_hook: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            reclaim_hook: Mutex::new(None),
         }
     }
 
@@ -1134,6 +1164,13 @@ impl SlabStore {
     #[cfg(feature = "test-util")]
     pub fn set_read_hook(&self, hook: Option<ReadHook>) {
         *self.read_hook.lock() = hook;
+    }
+
+    /// Installs a hook run by a reclaim right after it removed a slab's
+    /// files.
+    #[cfg(feature = "test-util")]
+    pub fn set_reclaim_hook(&self, hook: Option<ReadHook>) {
+        *self.reclaim_hook.lock() = hook;
     }
 
     /// Number of slab files.
@@ -1332,9 +1369,9 @@ impl SlabStore {
     }
 
     /// Deletes a sealed, fully written slab with no live bytes left. Its bytes
-    /// stay counted until its files are gone; if removing them fails, the slab
-    /// goes back with nothing live in it, so the next reclaim retries it
-    /// first.
+    /// stay counted until its files are gone (counted as freed before, see
+    /// [`DiskUse::start_free`]); if removing them fails, the slab goes back
+    /// with nothing live in it, so the next reclaim retries it first.
     async fn delete_if_dead(&self, id: u32) -> Result<()> {
         let dead = {
             let mut slabs = self.slabs.lock();
@@ -1347,12 +1384,14 @@ impl SlabStore {
         let Some(mut state) = dead else {
             return Ok(());
         };
+        self.disk.start_free(state.reserved_end);
         if let Err(e) = self.drop_files(id).await {
+            self.disk.abort_free(state.reserved_end);
             state.live_bytes = 0;
             self.slabs.lock().map.insert(id, state);
             return Err(e);
         }
-        self.disk.sub(state.reserved_end);
+        self.disk.finish_free(state.reserved_end);
         Ok(())
     }
 
@@ -1475,7 +1514,7 @@ impl SlabStore {
     /// nothing still shrink (another writer filled the volume). Returns the
     /// slab's bytes on disk, or `None` when it cannot be reclaimed now.
     async fn reclaim_slab(&self, victim: Option<u32>) -> Result<Option<u64>> {
-        let id = {
+        let (id, size) = {
             // Marked, so no other reclaim takes it. A sealed slab takes no new
             // writes. The active slab stops being active in the same step, so
             // the next write starts a new slab.
@@ -1493,24 +1532,33 @@ impl SlabStore {
             };
             state.seal();
             state.reclaiming = true;
+            // Idle and sealed, so the length no longer changes.
+            let size = state.reserved_end;
             if active == Some(id) {
                 slabs.active = None;
             }
-            id
+            (id, size)
         };
+        self.disk.start_free(size);
         // The files go first, the slab and its entries after: until the `.dat`
         // is gone, a removal still finds the entries and tombstones them, so
         // none comes back at the next open if the delete fails or the process
         // dies first.
         if let Err(e) = self.drop_files(id).await {
+            self.disk.abort_free(size);
             if let Some(s) = self.slabs.lock().map.get_mut(&id) {
                 s.reclaiming = false;
             }
             return Err(e);
         }
+        #[cfg(feature = "test-util")]
+        if let Some(hook) = self.reclaim_hook.lock().clone() {
+            (hook.0)();
+        }
         let mut slabs = self.slabs.lock();
         let Some(state) = slabs.map.remove(&id) else {
-            // Discarded meanwhile, which forgot it.
+            // Discarded meanwhile, which forgot it and counted its bytes.
+            self.disk.abort_free(size);
             return Ok(None);
         };
         {
@@ -1523,8 +1571,7 @@ impl SlabStore {
             }
         }
         drop(slabs);
-        let size = state.reserved_end;
-        self.disk.sub(size);
+        self.disk.finish_free(size);
         Ok(Some(size))
     }
 
@@ -2266,6 +2313,7 @@ impl BlockStore for SlabStore {
             corrupt_bytes: self.corrupt_bytes.load(Ordering::Relaxed),
             quarantined_slabs: self.quarantined,
             freed_bytes: self.disk.freed.load(Ordering::SeqCst),
+            freeing_bytes: self.disk.freeing.load(Ordering::SeqCst),
         }
     }
 

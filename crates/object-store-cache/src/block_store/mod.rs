@@ -395,8 +395,11 @@ pub struct StoreCounters {
     /// slab whose files could not be read fails the open instead.
     pub quarantined_slabs: u64,
     /// Bytes of [`BlockStore::disk_bytes`] given back since the open; never
-    /// decreases.
+    /// decreases. Counted before the files holding them are removed.
     pub freed_bytes: u64,
+    /// Bytes of [`BlockStore::disk_bytes`] whose files are being removed:
+    /// counted in `freed_bytes` already, and in `disk_bytes` until removed.
+    pub freeing_bytes: u64,
 }
 
 /// A place to keep immutable blocks on local disk.
