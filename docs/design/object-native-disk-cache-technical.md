@@ -656,7 +656,7 @@ The reserve exists because the cache shares its volume: Cayenne's
 acceleration files, logs and temporary spill files use it too, and the cache
 must not take the space they need. The 4 GiB minimum keeps that room on a
 small volume, where 15 % would be too little, and the 64 GiB maximum keeps a
-large dedicated disk mostly for the cache. In a container the volume is often
+large dedicated disk mostly for the cache. Under a container runtime the volume is often
 a node disk shared with other pods, which Kubernetes evicts under disk
 pressure, so there the share has no maximum. On a nearly full volume the capacity
 can be zero; the startup log says so.
