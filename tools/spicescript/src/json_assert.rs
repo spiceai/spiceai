@@ -172,6 +172,24 @@ impl JsonAssertion {
         })
     }
 
+    /// The assertion with the `${…}` placeholders in the strings its `equals`
+    /// names expanded by `expand`, so a script can expect a value it learns
+    /// only at run time, such as `${instances.b.id}`.
+    pub fn substituted(&self, expand: &impl Fn(&str) -> Result<String>) -> Result<Self> {
+        let predicates = self
+            .predicates
+            .iter()
+            .map(|p| match p {
+                Predicate::Equals(want) => Ok(Predicate::Equals(substitute_value(want, expand)?)),
+                other => Ok(other.clone()),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            predicates,
+            ..self.clone()
+        })
+    }
+
     /// Checks `body`, returning what is wrong, if anything.
     pub fn check(&self, body: &Value) -> Option<String> {
         let reached = resolve(body, &self.pointer);
@@ -402,7 +420,30 @@ fn shown(values: &[&Value]) -> String {
     }
 }
 
+fn substitute_value(value: &Value, expand: &impl Fn(&str) -> Result<String>) -> Result<Value> {
+    Ok(match value {
+        Value::String(s) => Value::String(expand(s)?),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| substitute_value(v, expand))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| Ok((k.clone(), substitute_value(v, expand)?)))
+                .collect::<Result<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+/// How much of a failing body the failure shows.
+const SHOWN_BODY_CHARS: usize = 16_000;
+
 /// Parses `body` as JSON and runs every assertion, returning the failures.
+/// When any fails, the last entry is the whole body, pretty-printed (cut at
+/// 16,000 characters), so the failure shows everything the assertions saw.
 pub fn check_all(assertions: &[JsonAssertion], body: &str) -> Vec<String> {
     if assertions.is_empty() {
         return Vec::new();
@@ -414,7 +455,16 @@ pub fn check_all(assertions: &[JsonAssertion], body: &str) -> Vec<String> {
             return vec![format!("body is not JSON ({e}): {text}")];
         }
     };
-    assertions.iter().filter_map(|a| a.check(&parsed)).collect()
+    let mut failures: Vec<String> = assertions.iter().filter_map(|a| a.check(&parsed)).collect();
+    if !failures.is_empty() {
+        let pretty = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| body.to_string());
+        let mut shown: String = pretty.chars().take(SHOWN_BODY_CHARS).collect();
+        if pretty.chars().count() > SHOWN_BODY_CHARS {
+            shown.push('…');
+        }
+        failures.push(format!("the body was:\n{shown}"));
+    }
+    failures
 }
 
 #[cfg(test)]
@@ -617,6 +667,35 @@ mod tests {
             let check = assertion(&format!("{{ pointer: /n, {bounds} }}")).check(&body);
             assert_eq!(check.is_none(), holds, "{n} {bounds}: {check:?}");
         }
+    }
+
+    #[test]
+    fn a_failure_shows_the_whole_body_and_a_pass_shows_nothing() {
+        let body = r#"[{"name":"aa1","writer":"b"},{"name":"zz","writer":"a"}]"#;
+        let failures = check_all(&[assertion("{ pointer: /1/writer, equals: b }")], body);
+        assert_eq!(
+            failures,
+            vec![
+                r#"json '/1/writer': expected "b", got "a" (1 of 1 values fail)"#.to_string(),
+                "the body was:\n[\n  {\n    \"name\": \"aa1\",\n    \"writer\": \"b\"\n  },\n  {\n    \"name\": \"zz\",\n    \"writer\": \"a\"\n  }\n]".to_string(),
+            ]
+        );
+        assert_eq!(
+            check_all(&[assertion("{ pointer: /0/writer, equals: b }")], body),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn equals_expands_placeholders_in_strings_only() {
+        let expand = |s: &str| Ok(s.replace("${id}", "spiced-1"));
+        let a = assertion("{ pointer: /0, equals: { w: '${id}', n: 3, l: ['${id}'] } }")
+            .substituted(&expand)
+            .expect("substitute");
+        let body = json!([{ "w": "spiced-1", "n": 3, "l": ["spiced-1"] }]);
+        assert_eq!(a.check(&body), None);
+        let unexpanded = json!([{ "w": "${id}", "n": 3, "l": ["${id}"] }]);
+        assert!(a.check(&unexpanded).is_some());
     }
 
     #[test]

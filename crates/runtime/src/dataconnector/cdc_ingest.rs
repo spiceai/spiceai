@@ -785,6 +785,7 @@ mod tests {
 
         // A one-byte body: `after` is the null branch and the datum ends there.
         let response = crate::http::v1::cdc::post(
+            axum::Extension(std::sync::Arc::new(tokio::sync::RwLock::new(None))),
             Path(dataset.to_string()),
             headers,
             Bytes::from_static(&[0]),
