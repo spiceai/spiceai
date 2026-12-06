@@ -163,7 +163,7 @@ const WRITE_QUEUE: usize = 64;
 /// Entry writes running at once.
 const CONCURRENT_WRITES: usize = 4;
 /// How often the volume's free space is read again.
-const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Free space, in thousandths of the volume's total, the cache leaves to
 /// other writers.
 const VOLUME_RESERVE_PERMILLE: u64 = 150;

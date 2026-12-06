@@ -644,7 +644,7 @@ The budget is continuous (`watermarks` in
   a small cache on a large volume.
 
 "Bytes on disk" counts whole slab files: headers, padding and removed entries
-not yet reclaimed. The volume is read again every second, by a background task
+not yet reclaimed. The volume is read again every 5 seconds, by a background task
 and by entry writes, with the cache's bytes on disk read at the same instant: a
 volume read during which the cache's use changed is made again. A write that
 would cross `high`, or a check that finds the cache above it because another
