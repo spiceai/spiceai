@@ -343,7 +343,11 @@ mod tests {
                 .into_iter()
                 .map(|(path, _)| path)
                 .collect();
-            assert_eq!(failed, [stuck.clone()], "reported, and still tracked");
+            assert_eq!(
+                failed,
+                std::slice::from_ref(&stuck),
+                "reported, and still tracked"
+            );
         }
         assert!(stuck.exists());
 
