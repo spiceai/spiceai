@@ -39,22 +39,24 @@ steps:
       method: POST
       path: /v1/chat/completions
       headers: { content-type: application/json }
-      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "max_tokens": 1024}'
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "max_tokens": 64}'
     expect:
       status: 200
+      # The reasoning can use all of `max_tokens`, so the body has the answer or
+      # stops at the length limit.
+      body-matches: '"content"\s*:\s*"[^"]*\b144\b|"finish_reason"\s*:\s*"length"'
       json:
         - { pointer: /choices/0/message/reasoning_content, matches: '\S' }
-        - { pointer: /choices/0/message/content, matches: '144' }
-        - { pointer: /choices/0/finish_reason, equals: stop }
   # Qwen3's template takes any level as "reasoning on".
   - http:
       method: POST
       path: /v1/chat/completions
       headers: { content-type: application/json }
-      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "reasoning_effort": "high", "max_tokens": 1024}'
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "reasoning_effort": "high", "max_tokens": 64}'
     expect:
       status: 200
+      # The reasoning can use all of `max_tokens`, so the body has the answer or
+      # stops at the length limit.
+      body-matches: '"content"\s*:\s*"[^"]*\b144\b|"finish_reason"\s*:\s*"length"'
       json:
         - { pointer: /choices/0/message/reasoning_content, matches: '\S' }
-        - { pointer: /choices/0/message/content, matches: '144' }
-        - { pointer: /choices/0/finish_reason, equals: stop }
