@@ -266,23 +266,24 @@ pub struct VariantSpec {
     /// Extra environment for this variant's `spiced`.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The address this variant's `spiced` serves HTTP on.
+    /// The addresses this variant's `spiced` listens on: `loopback` (the default) or
+    /// `every-interface` (`0.0.0.0`), for scripts about what a listener beyond loopback serves.
+    /// The runner still reaches it at loopback.
     #[serde(default)]
-    pub http_bind: HttpBind,
+    pub listen: Listen,
     /// Run this variant only in matrix combinations with these values.
     #[serde(default)]
     pub when: Map<String, Value>,
 }
 
-/// Where a variant's `spiced` serves HTTP. The runner reaches it at
-/// `127.0.0.1` either way.
+/// The addresses a `spiced` listens on (`listen:` on a variant).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum HttpBind {
-    /// `127.0.0.1`, the default.
+pub enum Listen {
+    /// HTTP, Flight, metrics and OpenTelemetry on `127.0.0.1`.
     #[default]
     Loopback,
-    /// `0.0.0.0`, as in a container or on a server.
+    /// HTTP, Flight, metrics and OpenTelemetry on `0.0.0.0`.
     EveryInterface,
 }
 

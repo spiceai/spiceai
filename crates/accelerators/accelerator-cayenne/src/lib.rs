@@ -1260,9 +1260,8 @@ fn to_cayenne_storage_class(
 /// Under memory pressure the in-memory CDC tier spills to this volume; if it fills,
 /// ingestion fails — so surface it at startup rather than discovering it on a crash.
 async fn warn_if_low_disk(label: &str, path: &str) {
-    // `disk_space_bytes` canonicalizes + enumerates every mount (blocking OS I/O);
-    // run it off the Tokio runtime so it can't stall a worker during concurrent
-    // table registration.
+    // `disk_space_bytes` is a blocking `statvfs`; run it off the Tokio runtime so it
+    // can't stall a worker during concurrent table registration.
     let label = label.to_string();
     let path = path.to_string();
     let _ = tokio::task::spawn_blocking(move || warn_if_low_disk_blocking(&label, &path)).await;
@@ -1277,7 +1276,7 @@ fn warn_if_low_disk_blocking(label: &str, path: &str) {
         LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
     // Check each distinct canonicalized path once per process, BEFORE probing free
-    // space (`disk_space_bytes` re-enumerates every mount). Canonicalizing collapses
+    // space (`disk_space_bytes` is a blocking syscall). Canonicalizing collapses
     // equivalent paths (trailing slash, symlinks); distinct dirs on the same mount
     // each warn once — keyed by path, not mount point.
     let key = std::path::Path::new(path)
@@ -2612,6 +2611,9 @@ impl CayenneAccelerator {
             // Opt in to end-to-end WAL/data-file integrity checksums. Any value
             // other than `false` enables the feature; unset keeps it off.
             config.integrity_checksums = !v.trim().eq_ignore_ascii_case("false");
+            // Local data-file digests are on unless the param is explicitly
+            // `false`, which opts out of every integrity check.
+            config.data_file_digests = config.integrity_checksums;
         }
 
         // Auto-tune the memory-/cpu-/storage-sensitive Vortex knobs from a

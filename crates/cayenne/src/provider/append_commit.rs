@@ -117,6 +117,12 @@ impl PreparedResolvedAppend {
         if let Some(pause) = test_seams::take_pause(self.table.table_id()) {
             pause().await;
         }
+        // The commit names the new snapshot's files with their digests; hash
+        // them now, before the locks scans also take.
+        let _prehashed = self
+            .table
+            .prehash_new_snapshot_digests(&self.snapshot_id)
+            .await;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
