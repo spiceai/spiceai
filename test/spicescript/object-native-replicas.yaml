@@ -71,8 +71,9 @@ spicepod:
         refresh_mode: changes
         primary_key: o_id
         params:
-          # Commit the in-memory CDC tier on every tick, so the replica sees
-          # each change soon after the writer applies it.
+          # Write real files so churn exercises compaction and reclamation,
+          # rather than keeping these small changes in the durable inline tier.
+          cayenne_inline_max_rows: '0'
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
     # The writer creates this acceleration but never loads it: its refresh fails
     # at execution. Until a load is recorded, a query is served by the source.
@@ -294,9 +295,7 @@ steps:
     only: b
   - stop-background: { id: churn }
     only: a
-  # A reclaimed files while B's scan was held. Expected to fail until #17095:
-  # with file CDC durability, the only mode in the state location, A reclaims
-  # none within the minute.
+  # Exercise reclamation as well as the replica's retention deadline.
   - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status

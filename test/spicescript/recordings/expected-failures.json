@@ -1119,14 +1119,6 @@
   "object-native-replicas": [
     {
       "run": "object-native-replicas",
-      "who": "a",
-      "key": "wait-metric: {\"above\":0,\"labels\":{\"op\":\"retired_dir_sweep\",\"table\":\"orders\"},\"name\":\"cayenne_maintenance_reclaimed_files_total\",\"timeout\":\"60s\"}",
-      "kind": "timeout",
-      "signature": "Above(0.0) not met within <duration>; last cayenne_maintenance_reclaimed_files_total = Some(0.0)",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-replicas",
       "who": "b",
       "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source.*rebuild_cause=\\\"acknowledged_past\\\"\"}",
       "kind": "other",
