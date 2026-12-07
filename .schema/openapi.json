@@ -546,6 +546,9 @@
           "404": {
             "description": "Dataset not registered for CDC ingest"
           },
+          "409": {
+            "description": "Another instance writes the dataset; send the push to it"
+          },
           "501": {
             "description": "CDC ingest requires the debezium feature in this build"
           },
