@@ -1111,6 +1111,15 @@ pub trait DataAccelerator: Send + Sync {
     /// so every engine states which it is.
     async fn release_writer_leases(&self);
 
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// its configuration, or stopped retrying its load. Datasets the engine
+    /// writes together with it, such as those sharing its change source
+    /// consumer ([`Self::declare_change_consumer`]), stop waiting for it and
+    /// are written without it. A no-op for an engine that never makes one
+    /// dataset wait for another. No default, so every engine states which it
+    /// is.
+    fn dataset_will_not_open(&self, dataset: &TableReference);
+
     /// Declare that the datasets reading from one change source consumer named
     /// `consumer` (a `PostgreSQL` replication slot's, named as for a dataset
     /// that names the slot) are exactly `datasets`, all accelerated as

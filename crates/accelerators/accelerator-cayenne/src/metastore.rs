@@ -524,6 +524,14 @@ impl CayenneAccelerator {
                     &self.native_catalog
                 };
                 let native = Self::init_object_native_catalog(cell, source).await?;
+                // Every dataset refused before this catalog opened. One refused
+                // later applies itself, as it finds the catalog open.
+                {
+                    let refused = self.refused_datasets.lock();
+                    for dataset in refused.iter() {
+                        native.refuse_dataset(dataset);
+                    }
+                }
                 Ok(OpenedCatalog {
                     catalog: Arc::clone(&native) as Arc<dyn cayenne::MetadataCatalog>,
                     native: Some(native),

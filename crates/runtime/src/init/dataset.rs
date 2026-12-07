@@ -317,6 +317,16 @@ impl Runtime {
         self.initialize_views_accelerators(&valid_views).await;
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
+        // A dataset whose configuration is invalid never opens, so the datasets
+        // an engine would write together with it must not wait for it.
+        for spicepod_ds in &app.datasets {
+            let name = TableReference::from(spicepod_ds.name.as_str());
+            if !valid_datasets.iter().any(|ds| ds.name == name) {
+                self.accelerator_engine_registry
+                    .dataset_will_not_open(&name)
+                    .await;
+            }
+        }
         let startup_datasets = valid_datasets;
 
         // An executor runs the scheduler's spicepod, whose own startup logs these warnings.
@@ -381,7 +391,12 @@ impl Runtime {
                 // dataset keeps its error status while its load task retries.
                 Some(Err(err)) => match self.retried_initialization(ds, err) {
                     Some(bootstrap) => bootstrap,
-                    None => continue,
+                    None => {
+                        self.accelerator_engine_registry
+                            .dataset_will_not_open(&ds.name)
+                            .await;
+                        continue;
+                    }
                 },
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
@@ -1029,7 +1044,7 @@ impl Runtime {
             .max_duration(Some(Duration::from_secs(300)))
             .build();
         let bootstrap_status = tokio::sync::Mutex::new(bootstrap_status);
-        let _ = retry(retry_strategy, || async {
+        let outcome = retry(retry_strategy, || async {
             if self.status.is_shutdown() {
                 return Err(RetryError::permanent(
                     crate::Error::UnableToInitializeDataConnector {
@@ -1118,6 +1133,14 @@ impl Runtime {
             }
         })
         .await;
+        if let Err(err) = outcome
+            && gives_up_on_dataset(&err)
+            && !self.status.is_shutdown()
+        {
+            self.accelerator_engine_registry
+                .dataset_will_not_open(&ds.name)
+                .await;
+        }
     }
 
     fn snapshot_bootstrap_task_name(name: &TableReference) -> String {
@@ -3916,6 +3939,17 @@ fn preflight_dataset(
 /// lines, so a load failure does not hide those lines for the same dataset.
 fn load_failure_log_key(dataset: &TableReference) -> String {
     format!("load failure: {dataset}")
+}
+
+/// Whether `err`, ending a dataset's load retries, means the dataset will not
+/// open in this process: its configuration was refused or its load failed for
+/// good. Not when the runtime shut down, the configuration was replaced, or
+/// the load stopped for any other reason that a later load can undo.
+fn gives_up_on_dataset(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::PermanentDatasetFailure { .. } | Error::AcceleratorInitializationFailed { .. }
+    )
 }
 
 /// Report a refusal and return it as permanent.
