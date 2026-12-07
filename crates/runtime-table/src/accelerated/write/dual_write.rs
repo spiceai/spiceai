@@ -649,9 +649,9 @@ pub fn extract_cayenne_write_target(
 /// quiesced at once, and the wait is not bounded: a drain publishes completion
 /// only once the work it drains has ended, and a pass still running when the
 /// replacement starts is exactly the overlap this exists to prevent. The drain
-/// calls this after closing the table's change sink, whose close checkpoints
-/// the RAM tier with the table's writes stopped, so a mem-tier tick this does
-/// not wait for finds nothing to checkpoint.
+/// calls this after closing the table's change sink. A close that succeeds has
+/// checkpointed the RAM tier with the table's writes stopped, so a mem-tier
+/// tick this does not wait for finds nothing to checkpoint.
 pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>) {
     let instances = cayenne_instances(table_provider).await;
     futures::future::join_all(instances.iter().map(|store| store.quiesce())).await;
