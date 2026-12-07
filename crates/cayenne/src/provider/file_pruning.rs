@@ -137,11 +137,13 @@ fn i64_bound(precision: &datafusion_common::stats::Precision<ScalarValue>) -> Op
 /// `min_delete_seq_to_apply`, whose run skipping can miss a re-insert recorded
 /// in a skipped run.
 ///
-/// Walks the tiers' keys without materializing the fused index, judges each by
-/// its fused entry ([`DeletionIndex::get`] and the same visibility verdict), and
-/// stops at the first hidden key past `max_keys`. A dense index, the common case
-/// under CDC, then costs a few thousand probes instead of a map of every
-/// tombstone on every scan; a sparse one costs a probe per tier entry.
+/// Walks the tiers' keys without materializing the fused index, judges each
+/// distinct key once by its fused entry ([`DeletionIndex::get`] and the same
+/// visibility verdict), and stops at the first hidden key past `max_keys`. An
+/// index holding more than `max_keys` hidden keys then stops after about as many
+/// distinct keys as it takes to find them, instead of fusing every tombstone on
+/// every scan; one holding fewer is walked whole, a set of the distinct keys
+/// standing in for the fused map.
 pub(crate) fn tombstone_exclusion_filter(
     pk_column_name: &str,
     tombstones: &DeletionIndex,
@@ -154,9 +156,11 @@ pub(crate) fn tombstone_exclusion_filter(
         return None;
     }
 
-    let mut hidden_keys = std::collections::HashSet::new();
+    // A key several tiers hold is yielded once per tier; it is judged once.
+    let mut seen = std::collections::HashSet::new();
+    let mut hidden_keys = Vec::new();
     for pk in tombstones.keys_unfused() {
-        if hidden_keys.contains(&pk) {
+        if !seen.insert(pk) {
             continue;
         }
         // `None` for a key holding only an insert record, which hides nothing.
@@ -172,7 +176,7 @@ pub(crate) fn tombstone_exclusion_filter(
             insert_record_handling,
             min_delete_seq_to_apply,
         ) {
-            hidden_keys.insert(pk);
+            hidden_keys.push(pk);
             if hidden_keys.len() > max_keys {
                 return None;
             }
@@ -181,7 +185,6 @@ pub(crate) fn tombstone_exclusion_filter(
     if hidden_keys.is_empty() {
         return None;
     }
-    let mut hidden_keys: Vec<i64> = hidden_keys.into_iter().collect();
     hidden_keys.sort_unstable();
     Some(Expr::InList(datafusion_expr::expr::InList::new(
         Box::new(col(pk_column_name)),

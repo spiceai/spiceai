@@ -79,7 +79,7 @@ fn schema(key: Key) -> SchemaRef {
 /// The string key of `ts`: sorts as `ts` does, and runs past the 16 bytes of
 /// its encoding the deletion index keeps.
 fn string_key(ts: i64) -> String {
-    format!("{ts:010}-order-line-key-xx")
+    format!("{ts:010}-string-key-padding")
 }
 
 fn hash_of(ts: i64) -> i64 {
@@ -708,6 +708,8 @@ fn a_bake_refuses_to_link_two_files_of_one_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn splitting_a_bakes_inputs_leaves_their_listings_whole() {
     let t = table("bake_partial_listing", false).await;
+    // Every file holding a dead row is rewritten, so the split has both kinds.
+    t.provider.test_bake_files.lock().keep_dead_fraction = Some(0.0);
     let mut model = Model::new();
     write_checkpoints(&t, &mut model, 0..4).await;
 

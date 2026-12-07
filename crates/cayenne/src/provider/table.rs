@@ -13124,6 +13124,16 @@ impl CayenneTableProvider {
         // to avoid repeated SQLite queries on every scan.
         // Returns the fully constructed PkDeletionStrategy with embedded caches.
         let table_id = table_metadata.table_id.clone();
+        // Protected snapshots before the deletion vectors: a bake on another
+        // instance commits the masks of the files it keeps before it swaps the
+        // set that holds them, so a set read first is never newer than the
+        // vectors (see `reload_from_catalog`).
+        let protected_snapshots = Self::load_protected_snapshots(
+            Arc::clone(&catalog),
+            &table_id,
+            matches!(pk_deletion_strategy_kind, PkDeletionStrategy::PositionBased),
+        )
+        .await?;
         let catalog_for_load = Arc::clone(&catalog);
         let pk_deletion_strategy = Self::load_deletion_vectors_all(
             &table_id,
@@ -13180,12 +13190,6 @@ impl CayenneTableProvider {
             )
         });
 
-        // Load protected snapshots from catalog.
-        // Protected snapshots are those with sequence > max_delete_sequence.
-        // They contain data written after deletions and should skip deletion filtering.
-        let protected_snapshots =
-            Self::load_protected_snapshots(Arc::clone(&catalog), &table_id, &pk_deletion_strategy)
-                .await?;
         // One read for both inline tables: the corpus row count seeds the
         // memtable counters, the tombstone bytes seed the reclamation budget so
         // garbage inherited from a prior process is reclaimed on this table's
@@ -34630,22 +34634,27 @@ impl CayenneTableProvider {
         if self.test_bake_files.lock().rewrite_all {
             return None;
         }
-        // The key ranges files are attributed by, and the encoding the exact
-        // positions a kept file that still holds dead rows needs masked are
-        // read with: the bake's own filter's, for either key kind.
-        let bake_keys = self.bake_keys(pk_indices, deletion_snapshot).map(Arc::new);
-        let keep_masked = self.bake_keep_dead_fraction().zip(bake_keys.clone());
-        // A file linked into the output keeps its name, which is what position
-        // deletes are keyed by, so a vector on it applies there unchanged. A
-        // table holding position deletes still links a file only on the
-        // keep-masked path, the one path that accounts for them in its verdict.
         if self.lookup_index.is_some()
-            || (self.holds_position_deletes() && keep_masked.is_none())
             || self.context.has_cluster_by()
             || self.context.sort_columns_are_authoritative()
             || self.data_in_object_native_location()
             || pk_indices.is_empty()
         {
+            return None;
+        }
+        // The key ranges files are attributed by, and the encoding the exact
+        // positions a kept file that still holds dead rows needs masked are
+        // read with: the bake's own filter's, for either key kind.
+        let bake_keys = self
+            .bake_keys(pk_indices, deletion_snapshot)
+            .await
+            .map(Arc::new);
+        let keep_masked = self.bake_keep_dead_fraction().zip(bake_keys.clone());
+        // A file linked into the output keeps its name, which is what position
+        // deletes are keyed by, so a vector on it applies there unchanged. A
+        // table holding position deletes still links a file only on the
+        // keep-masked path, the one path that accounts for them in its verdict.
+        if self.holds_position_deletes() && keep_masked.is_none() {
             return None;
         }
         // Sorted once per bake: each file's key range is checked against it.
@@ -34839,24 +34848,27 @@ impl CayenneTableProvider {
     /// What a bake attributes dead rows to files with: the tombstones of
     /// `deletion_snapshot` and the encoding its filter probes them by, or
     /// `None` when that filter is not a key filter.
-    fn bake_keys(
+    ///
+    /// Collecting and sorting every tombstoned key is CPU work proportional to
+    /// the index, so it runs on the blocking pool rather than this task's
+    /// runtime thread.
+    async fn bake_keys(
         &self,
         pk_indices: &[usize],
         deletion_snapshot: &PkDeletionSnapshot,
     ) -> Option<bake_positions::BakeKeys> {
         let schema = self.table_schema();
-        match deletion_snapshot {
+        let build: Box<dyn FnOnce() -> bake_positions::BakeKeys + Send> = match deletion_snapshot {
             PkDeletionSnapshot::Int64Pk { tombstones } if pk_indices.len() == 1 => {
-                Some(bake_positions::BakeKeys::int64(
-                    schema.field(pk_indices[0]).name().clone(),
-                    Arc::clone(tombstones),
-                ))
+                let column = schema.field(pk_indices[0]).name().clone();
+                let tombstones = Arc::clone(tombstones);
+                Box::new(move || bake_positions::BakeKeys::int64(column, tombstones))
             }
             // The converter the bake's filter encodes with
             // (`apply_partial_deletion_filter`); without one that filter
             // removes nothing, and nothing is attributed.
             PkDeletionSnapshot::RowConverterBased { tombstones } => {
-                let converter = self.pk_row_converter.as_ref()?;
+                let converter = Arc::clone(self.pk_row_converter.as_ref()?);
                 let leading = self.build_pk_converter(pk_indices.get(..1)?).ok()?;
                 let columns = pk_indices
                     .iter()
@@ -34868,14 +34880,24 @@ impl CayenneTableProvider {
                         }
                     })
                     .collect();
-                Some(bake_positions::BakeKeys::row(
-                    columns,
-                    Arc::clone(tombstones),
-                    Arc::clone(converter),
-                    leading,
-                ))
+                let tombstones = Arc::clone(tombstones);
+                Box::new(move || {
+                    bake_positions::BakeKeys::row(columns, tombstones, converter, leading)
+                })
             }
-            _ => None,
+            _ => return None,
+        };
+        match tokio::task::spawn_blocking(build).await {
+            Ok(keys) => Some(keys),
+            Err(error) => {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_name(),
+                    %error,
+                    "Seq-prefix bake attributes no key: sorting the tombstoned keys failed"
+                );
+                None
+            }
         }
     }
 
@@ -38098,6 +38120,20 @@ impl CayenneTableProvider {
         // source provider was opened.
         // Across the read and the publish: see `position_delete_reload_lock`.
         let reload = self.position_delete_reload_lock.lock().await;
+        // The protected set is read before the deletion vectors: a bake commits
+        // the masks of the files it keeps before it swaps the set that holds
+        // them, so a set read here is never newer than the vectors read next.
+        // That holds across provider instances, which this lock does not order.
+        let fresh_protected_snapshots = Self::load_protected_snapshots(
+            Arc::clone(&self.catalog),
+            &self.table_metadata.table_id,
+            self.pk_deletion_strategy.is_position_based(),
+        )
+        .await
+        .map_err(|e| Error::Internal {
+            table: self.table_metadata.table_name.clone(),
+            message: format!("Failed to reload protected snapshots during refresh: {e}"),
+        })?;
         let current_snapshot_id = self.get_current_snapshot_id();
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
@@ -38119,18 +38155,9 @@ impl CayenneTableProvider {
         self.record_reloaded_tombstones(&fresh_strategy);
         self.clear_cached_pk_keyset();
 
-        // Reload protected snapshots from the catalog.
-        let fresh_protected_snapshots = Self::load_protected_snapshots(
-            Arc::clone(&self.catalog),
-            &self.table_metadata.table_id,
-            &self.pk_deletion_strategy,
-        )
-        .await
-        .map_err(|e| Error::Internal {
-            table: self.table_metadata.table_name.clone(),
-            message: format!("Failed to reload protected snapshots during refresh: {e}"),
-        })?;
-
+        // Published after the vectors, so a scan between the two sees the newer
+        // vectors with the older set, whose files they mask only rows already
+        // dead there.
         self.protected_snapshots
             .store(Arc::new(fresh_protected_snapshots));
 
@@ -38496,6 +38523,14 @@ impl CayenneTableProvider {
         // Across the read and the publish: see `position_delete_reload_lock`.
         // Taken before the listing fence below, as a bake takes it, never under it.
         let _reload = self.position_delete_reload_lock.lock().await;
+        // The protected set before the vectors, as `reload_from_catalog` reads them.
+        let fresh_protected_snapshots = Self::load_protected_snapshots(
+            Arc::clone(&self.catalog),
+            &self.table_metadata.table_id,
+            self.pk_deletion_strategy.is_position_based(),
+        )
+        .await
+        .map_err(|source| Error::Catalog { source })?;
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             snapshot_id,
@@ -38503,13 +38538,6 @@ impl CayenneTableProvider {
             self.pk_deletion_strategy.strategy(),
             self.table_metadata.vortex_config.cold_tier_enabled(),
             self.dataset_storage.as_ref(),
-        )
-        .await
-        .map_err(|source| Error::Catalog { source })?;
-        let fresh_protected_snapshots = Self::load_protected_snapshots(
-            Arc::clone(&self.catalog),
-            &self.table_metadata.table_id,
-            &fresh_strategy,
         )
         .await
         .map_err(|source| Error::Catalog { source })?;
@@ -46898,11 +46926,11 @@ impl CayenneTableProvider {
     async fn load_protected_snapshots(
         catalog: Arc<dyn MetadataCatalog>,
         table_id: &str,
-        strategy: &PkDeletionStrategyWithCache,
+        position_based: bool,
     ) -> CatalogResult<HashMap<String, i64>> {
         // Only PK-based strategies support sequence-ordered snapshot protection.
         // Position-based deletion vectors are per-file and don't need protected snapshots.
-        if strategy.is_position_based() {
+        if position_based {
             return Ok(HashMap::new());
         }
 

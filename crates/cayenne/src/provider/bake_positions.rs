@@ -23,8 +23,9 @@ limitations under the License.
 //! against them. A file whose range holds no tombstoned key holds no dead row,
 //! and its key columns are never read. That check is exact, unlike a bloom
 //! filter: it can say a file may hold a dead row when none of the keys in its
-//! range is one of its rows, never the reverse. Within a file it reads, the
-//! same check skips each chunk whose key range holds no tombstoned key.
+//! range is one of its rows, never the reverse. Within a file it reads, every
+//! chunk is still decoded, but the same check spares the per-row probe of each
+//! chunk whose key range holds no tombstoned key.
 //!
 //! An `Int64` key is attributed by value. Any other key is attributed by the
 //! order-preserving prefix of its row encoding that [`KeyDeletionIndex`] keeps
@@ -205,8 +206,8 @@ impl BakeKeys {
 
     /// The rows the file at `location` holds and the positions of those the
     /// bake's filter at `threshold` removes. Reads the key columns only when
-    /// the footer's key range holds a tombstoned key, and within them only the
-    /// chunks whose range does.
+    /// the footer's key range holds a tombstoned key, and probes the rows of
+    /// only the chunks whose range does.
     ///
     /// # Errors
     ///
@@ -332,10 +333,9 @@ impl BakeKeys {
                     // Every row encoded and probed, nulls included, as the
                     // filter does.
                     let encoded = converter.convert_columns(&read)?;
-                    if let Some(run) = ChunkOrder::of(
-                        first_position,
-                        encoded.iter().map(|row| row.data().to_vec()),
-                    ) {
+                    if let Some(run) =
+                        ChunkOrder::of(first_position, encoded.iter().map(|row| row.data()))
+                    {
                         order.push(run);
                     }
                     let range = encoded
@@ -579,19 +579,33 @@ mod tests {
         path: &str,
         keys: &[i64],
     ) -> object_store::path::Path {
-        use arrow::array::{Int64Array, RecordBatch};
+        use arrow::array::Int64Array;
+        key_file(
+            store,
+            path,
+            DataType::Int64,
+            Arc::new(Int64Array::from(keys.to_vec())),
+        )
+        .await
+    }
+
+    /// A one-column file `k` of `data_type` holding `keys` in row order,
+    /// written as Cayenne writes a file, in an in-memory store at `path`.
+    async fn key_file(
+        store: &Arc<dyn ObjectStore>,
+        path: &str,
+        data_type: DataType,
+        keys: ArrayRef,
+    ) -> object_store::path::Path {
+        use arrow::array::RecordBatch;
         use arrow::datatypes::{Field, Schema};
         use object_store::ObjectStoreExt as _;
         use vortex::array::stream::ArrayStreamAdapter;
         use vortex::buffer::ByteBufferMut;
         use vortex::file::WriteOptionsSessionExt;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(keys.to_vec()))],
-        )
-        .expect("batch");
+        let schema = Arc::new(Schema::new(vec![Field::new("k", data_type, false)]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![keys]).expect("batch");
         let session = crate::provider::delta_encoding::write_session();
         let arrow = session.arrow();
         let dtype = arrow.from_arrow_schema(&schema).expect("dtype");
@@ -651,6 +665,100 @@ mod tests {
             assert!(read.key_read, "{name}");
             assert_eq!(read.key_runs, runs, "{name}");
         }
+    }
+
+    /// A string key longer than the footer keeps exact bounds for: the bounds
+    /// the footer records are truncated and inexact, and the prefix range taken
+    /// from them still holds every key of the file, so the file's tombstoned
+    /// row is found, while a key past the file's range clears it unread.
+    #[tokio::test]
+    async fn long_string_keys_are_attributed_through_inexact_footer_bounds() {
+        use arrow::array::StringArray;
+        const ROWS: usize = 3_000;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let shared = "k".repeat(200);
+        let keys: Vec<String> = (0..ROWS).map(|i| format!("{shared}{i:06}")).collect();
+        let location = key_file(
+            &store,
+            "long_keys",
+            DataType::Utf8,
+            Arc::new(StringArray::from(keys.clone())),
+        )
+        .await;
+
+        let (_, vxf) = open(&store, &location).await.expect("open");
+        let (set, dtype) = vortex_datafusion::column_stats(vxf.file_stats().expect("stats"), "k")
+            .expect("footer stats for k");
+        let stats = crate::stats::stats_set_to_column_stats(&set, &dtype, Some(&DataType::Utf8));
+        assert!(
+            matches!(stats.min_value, Precision::Inexact(_))
+                && matches!(stats.max_value, Precision::Inexact(_)),
+            "precondition: the footer truncates bounds of {}-byte keys (min {:?}, max {:?})",
+            keys[0].len(),
+            stats.min_value,
+            stats.max_value
+        );
+
+        let converter = RowConverter::new(vec![SortField::new(DataType::Utf8)]).expect("converter");
+        let encode = |key: &str| -> Box<[u8]> {
+            let rows = converter
+                .convert_columns(&[Arc::new(StringArray::from(vec![key])) as ArrayRef])
+                .expect("encode");
+            rows.row(0).data().into()
+        };
+        let bake_keys = |tombstoned: &str| {
+            BakeKeys::row(
+                vec![KeyColumn {
+                    name: "k".to_string(),
+                    data_type: DataType::Utf8,
+                }],
+                Arc::new(KeyDeletionIndex::from_map(
+                    [(encode(tombstoned), 20)].into_iter().collect(),
+                )),
+                Arc::new(
+                    RowConverter::new(vec![SortField::new(DataType::Utf8)]).expect("converter"),
+                ),
+                RowConverter::new(vec![SortField::new(DataType::Utf8)]).expect("leading"),
+            )
+        };
+
+        // The first and last keys sit at the truncated bounds; a middle one
+        // shares their whole retained prefix.
+        for dead in [0, ROWS / 2, ROWS - 1] {
+            let keys_of = bake_keys(&keys[dead]);
+            assert!(
+                !keys_of
+                    .file_clear_of(&store, &location)
+                    .await
+                    .expect("footer check"),
+                "row {dead}: a file holding the tombstoned key is not cleared"
+            );
+            let read = keys_of
+                .dead_positions(&store, &location, 10)
+                .await
+                .expect("dead positions read");
+            assert_eq!(read.rows, ROWS as u64);
+            assert!(read.key_read, "row {dead}");
+            assert_eq!(
+                read.dead,
+                vec![u32::try_from(dead).expect("position")],
+                "row {dead}: the tombstoned key's row"
+            );
+            assert_eq!(read.key_runs, 1, "row {dead}: sorted keys form one run");
+        }
+
+        let past = bake_keys(&"l".repeat(10));
+        assert!(
+            past.file_clear_of(&store, &location)
+                .await
+                .expect("footer check"),
+            "a key past the file's range clears it"
+        );
+        let read = past
+            .dead_positions(&store, &location, 10)
+            .await
+            .expect("dead positions read");
+        assert!(!read.key_read && read.dead.is_empty());
     }
 
     #[test]
