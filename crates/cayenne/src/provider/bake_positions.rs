@@ -72,50 +72,25 @@ const POSITION: &str = "p";
 #[derive(Debug)]
 pub(crate) struct TombstonedKeys<T> {
     sorted: Vec<T>,
-    /// Attribution off: every range may hold a tombstoned key.
-    unattributed: bool,
 }
 
 impl<T> Default for TombstonedKeys<T> {
     fn default() -> Self {
-        Self {
-            sorted: Vec::new(),
-            unattributed: false,
-        }
+        Self { sorted: Vec::new() }
     }
-}
-
-/// Experiment switch: turn key-range attribution off, so the bake reads the key
-/// columns of every file it checks, as it did before.
-fn range_attribution_disabled() -> bool {
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("SPICE_EXP_BAKE_NO_RANGE_SKIP").is_some());
-    *DISABLED
 }
 
 impl<T: Ord + Copy> TombstonedKeys<T> {
     fn of_keys(keys: impl Iterator<Item = T>) -> Self {
-        if range_attribution_disabled() {
-            return Self {
-                sorted: Vec::new(),
-                unattributed: true,
-            };
-        }
         let mut sorted: Vec<T> = keys.collect();
         sorted.sort_unstable();
         sorted.dedup();
-        Self {
-            sorted,
-            unattributed: false,
-        }
+        Self { sorted }
     }
 
     /// Whether any key in `[min, max]` is tombstoned.
     #[must_use]
     pub(crate) fn any_in(&self, min: T, max: T) -> bool {
-        if self.unattributed {
-            return true;
-        }
         let first = self.sorted.partition_point(|key| *key < min);
         self.sorted.get(first).is_some_and(|key| *key <= max)
     }
@@ -725,7 +700,6 @@ mod tests {
     fn keys<T: Ord + Copy>(sorted: &[T]) -> TombstonedKeys<T> {
         TombstonedKeys {
             sorted: sorted.to_vec(),
-            unattributed: false,
         }
     }
 

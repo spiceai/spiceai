@@ -428,15 +428,17 @@ async fn sweep_retired(provider: &CayenneTableProvider, name: &str, key: Key) {
 /// same rows from a table that keeps the files a bake removes no row from as
 /// from one that rewrites every file, and both match the model. The partial
 /// table must actually keep files, and still rewrite the ones holding replayed
-/// or deleted keys, or the comparison proves nothing.
+/// or deleted keys, or the comparison proves nothing. `keep_dead_fraction`
+/// stands in for [`BAKE_KEEP_DEAD_FRACTION`]: at `0.0` the bake keeps only the
+/// files it removes no row from, and rewrites the rest.
 async fn partial_bake_matches_full_bake(
     key: Key,
     partial_name: &'static str,
     full_name: &'static str,
-    keep_dead_fraction: Option<f64>,
+    keep_dead_fraction: f64,
 ) {
     let partial = table_keyed(partial_name, key, false).await;
-    partial.provider.test_bake_files.lock().keep_dead_fraction = keep_dead_fraction;
+    partial.provider.test_bake_files.lock().keep_dead_fraction = Some(keep_dead_fraction);
     let full = table_keyed(full_name, key, true).await;
     let mut model = Model::new();
 
@@ -461,7 +463,7 @@ async fn partial_bake_matches_full_bake(
             .lock()
             .last
             .expect("the partial table's bake split its inputs");
-        if keep_dead_fraction.is_some() {
+        if keep_dead_fraction > 0.0 {
             let masked = partial.provider.test_bake_files.lock().last_masked;
             assert!(
                 kept > 0 && masked > 0,
@@ -533,7 +535,7 @@ async fn partial_bake_matches_full_bake(
     } = partial;
     drop(provider);
     let reopened = reopen(&catalog, &tmp, name, key).await;
-    reopened.test_bake_files.lock().keep_dead_fraction = keep_dead_fraction;
+    reopened.test_bake_files.lock().keep_dead_fraction = Some(keep_dead_fraction);
     assert_rows(
         &rows_of(&reopened, name, key).await,
         &model,
@@ -602,7 +604,7 @@ async fn a_partial_bake_returns_the_rows_a_full_bake_does() {
         Key::Composite,
         "bake_partial_kept",
         "bake_partial_full",
-        None,
+        0.0,
     )
     .await;
 }
@@ -616,7 +618,7 @@ async fn a_partial_bake_on_an_int64_key_returns_the_rows_a_full_bake_does() {
         Key::Int64,
         "bake_partial_int64_kept",
         "bake_partial_int64_full",
-        None,
+        0.0,
     )
     .await;
 }
@@ -632,7 +634,7 @@ async fn a_bake_keeping_dead_rows_returns_the_rows_a_full_bake_does() {
         Key::Int64,
         "bake_masked_int64_kept",
         "bake_masked_int64_full",
-        Some(0.5),
+        0.5,
     )
     .await;
 }
@@ -645,7 +647,7 @@ async fn a_partial_bake_on_a_string_key_returns_the_rows_a_full_bake_does() {
         Key::Utf8,
         "bake_partial_utf8_kept",
         "bake_partial_utf8_full",
-        None,
+        0.0,
     )
     .await;
 }
@@ -658,7 +660,7 @@ async fn a_bake_keeping_dead_rows_on_a_string_key_returns_the_rows_a_full_bake_d
         Key::Utf8,
         "bake_masked_utf8_kept",
         "bake_masked_utf8_full",
-        Some(0.5),
+        0.5,
     )
     .await;
 }
@@ -671,7 +673,7 @@ async fn a_bake_keeping_dead_rows_on_a_composite_key_returns_the_rows_a_full_bak
         Key::Composite,
         "bake_masked_composite_kept",
         "bake_masked_composite_full",
-        Some(0.5),
+        0.5,
     )
     .await;
 }

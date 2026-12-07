@@ -565,7 +565,7 @@ where
 
     /// All effective entries, each key once with its fully-fused (all-runs +
     /// active) value. O(N) into a temp map — used by listing-time consumers that
-    /// scan every entry anyway (e.g. `tombstone_exclusion_filter`).
+    /// scan every entry anyway.
     fn iter_entries(&self) -> impl Iterator<Item = (K, TombstoneEntry)> {
         let mut fused: HashMap<K, TombstoneEntry, S> =
             HashMap::with_capacity_and_hasher(self.entry_count, S::default());

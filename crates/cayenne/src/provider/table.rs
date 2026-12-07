@@ -335,7 +335,7 @@ pub(crate) struct TestBakeFiles {
     pub(crate) last: Option<(usize, usize)>,
     /// In place of [`BAKE_LINK_MIN_FILE_BYTES`].
     pub(crate) link_min_file_bytes: Option<u64>,
-    /// In place of the keep-dead-fraction experiment switch.
+    /// In place of [`BAKE_KEEP_DEAD_FRACTION`].
     pub(crate) keep_dead_fraction: Option<f64>,
     /// Rows the last committed bake masked in files it kept.
     pub(crate) last_masked: u64,
@@ -5097,22 +5097,12 @@ const BAKE_KEEP_RECENT_SNAPSHOTS: usize = 3;
 /// it is.
 const BAKE_LINK_MIN_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Experiment switch: the largest fraction of a file's rows a seq-prefix bake
-/// may leave dead in a file it keeps, masking them with a position deletion
-/// vector instead of re-encoding the file. Unset keeps the bake's behavior of
-/// keeping only files that hold no dead row.
-fn bake_keep_dead_fraction() -> Option<f64> {
-    static FRACTION: LazyLock<Option<f64>> = LazyLock::new(|| {
-        std::env::var("SPICE_EXP_BAKE_KEEP_DEAD_FRACTION")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|fraction| fraction.is_finite() && *fraction > 0.0 && *fraction < 1.0)
-    });
-    *FRACTION
-}
+/// The largest fraction of a file's rows a seq-prefix bake may leave dead in a
+/// file it keeps, masking them with a position deletion vector instead of
+/// re-encoding the file. Past it, the rows a scan reads only to drop cost more
+/// than the rewrite the bake skips.
+const BAKE_KEEP_DEAD_FRACTION: f64 = 0.2;
 
-/// Whether a file of `rows` rows of which `masked` are dead is kept rather
-/// than rewritten: it holds a row, and at most `fraction` of its rows are dead.
 /// Most ascending key runs a file the bake masks rows in, rather than rewrites,
 /// may hold.
 ///
@@ -34451,8 +34441,8 @@ impl CayenneTableProvider {
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
             // Rows a deletion vector now masks leave the probe work exactly as the
-            // rows the rewrite drops do. With the keep-masked path on, a table's
-            // position deletes are this path's own, so the yield stays measurable.
+            // rows the rewrite drops do. On a table whose bakes keep masked files,
+            // its position deletes are the bake's own, so the yield stays measurable.
             let rows_counted = if self.bake_keep_dead_fraction().is_some() {
                 let tombstones = u64::try_from(reclaimed).unwrap_or(u64::MAX);
                 self.reclaim_yield_inputs
@@ -34644,10 +34634,7 @@ impl CayenneTableProvider {
         // positions a kept file that still holds dead rows needs masked are
         // read with: the bake's own filter's, for either key kind.
         let bake_keys = self.bake_keys(pk_indices, deletion_snapshot).map(Arc::new);
-        let keep_masked = self
-            .bake_keep_dead_fraction()
-            .filter(|_| !self.table_metadata.vortex_config.cold_tier_enabled())
-            .zip(bake_keys.clone());
+        let keep_masked = self.bake_keep_dead_fraction().zip(bake_keys.clone());
         // A file linked into the output keeps its name, which is what position
         // deletes are keyed by, so a vector on it applies there unchanged. A
         // table holding position deletes still links a file only on the
@@ -34893,17 +34880,17 @@ impl CayenneTableProvider {
     }
 
     /// The largest fraction of a file's rows a bake may leave dead in a file it
-    /// keeps (see [`bake_keep_dead_fraction`]).
-    #[cfg_attr(
-        not(test),
-        expect(clippy::unused_self, reason = "tests override it per table")
-    )]
+    /// keeps (see [`BAKE_KEEP_DEAD_FRACTION`]), or `None` when this table's
+    /// bakes do not keep files with dead rows: a cold-tier table's.
     fn bake_keep_dead_fraction(&self) -> Option<f64> {
+        if self.table_metadata.vortex_config.cold_tier_enabled() {
+            return None;
+        }
         #[cfg(test)]
         if let Some(fraction) = self.test_bake_files.lock().keep_dead_fraction {
             return Some(fraction);
         }
-        bake_keep_dead_fraction()
+        Some(BAKE_KEEP_DEAD_FRACTION)
     }
 
     /// The object store a bake input's files are read from.

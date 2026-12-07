@@ -136,6 +136,12 @@ fn i64_bound(precision: &datafusion_common::stats::Precision<ScalarValue>) -> Op
 /// than it — judged on the key's fused entry, not through
 /// `min_delete_seq_to_apply`, whose run skipping can miss a re-insert recorded
 /// in a skipped run.
+///
+/// Walks the tiers' keys without materializing the fused index, judges each by
+/// its fused entry ([`DeletionIndex::get`] and the same visibility verdict), and
+/// stops at the first hidden key past `max_keys`. A dense index, the common case
+/// under CDC, then costs a few thousand probes instead of a map of every
+/// tombstone on every scan; a sparse one costs a probe per tier entry.
 pub(crate) fn tombstone_exclusion_filter(
     pk_column_name: &str,
     tombstones: &DeletionIndex,
@@ -148,75 +154,6 @@ pub(crate) fn tombstone_exclusion_filter(
         return None;
     }
 
-    if lazy_exclusion_walk() {
-        return tombstone_exclusion_filter_lazy(
-            pk_column_name,
-            tombstones,
-            insert_record_handling,
-            min_delete_seq_to_apply,
-            deleted_after,
-            max_keys,
-        );
-    }
-
-    let mut hidden_keys = Vec::new();
-    for (pk, entry) in tombstones.iter_entries() {
-        if deleted_after.is_some_and(|after| {
-            entry
-                .delete_sequence()
-                .is_none_or(|delete_sequence| delete_sequence <= after)
-        }) {
-            continue;
-        }
-        if !is_pk_visible_i64(
-            pk,
-            tombstones,
-            insert_record_handling,
-            min_delete_seq_to_apply,
-        ) {
-            hidden_keys.push(pk);
-            if hidden_keys.len() > max_keys {
-                return None;
-            }
-        }
-    }
-
-    if hidden_keys.is_empty() {
-        return None;
-    }
-
-    let literals: Vec<Expr> = hidden_keys
-        .into_iter()
-        .map(|pk| lit(ScalarValue::Int64(Some(pk))))
-        .collect();
-    Some(Expr::InList(datafusion_expr::expr::InList::new(
-        Box::new(col(pk_column_name)),
-        literals,
-        true,
-    )))
-}
-
-/// Experiment switch for [`tombstone_exclusion_filter_lazy`].
-fn lazy_exclusion_walk() -> bool {
-    static LAZY: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("SPICE_EXP_LAZY_EXCLUSION").is_some());
-    *LAZY
-}
-
-/// [`tombstone_exclusion_filter`] without materializing the fused index: walk
-/// the tiers' keys, judge each by its fused entry ([`DeletionIndex::get`] and
-/// the same visibility verdict), and stop at the first hidden key past
-/// `max_keys`. A dense index, the common case under CDC, then costs a few
-/// thousand probes instead of a map of every tombstone on every scan; a sparse
-/// one costs a probe per tier entry. The keys pushed are the same set.
-fn tombstone_exclusion_filter_lazy(
-    pk_column_name: &str,
-    tombstones: &DeletionIndex,
-    insert_record_handling: InsertRecordHandling,
-    min_delete_seq_to_apply: Option<i64>,
-    deleted_after: Option<i64>,
-    max_keys: usize,
-) -> Option<Expr> {
     let mut hidden_keys = std::collections::HashSet::new();
     for pk in tombstones.keys_unfused() {
         if hidden_keys.contains(&pk) {
