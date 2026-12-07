@@ -69,10 +69,17 @@ steps:
   # (floor(random() * 1) is always 0, yet volatile).
   - spice-exec: "UPDATE ev SET id = id + 100 + CAST(floor(random() * 1) AS BIGINT) WHERE id = 1"
     only: [partitioned]
-    expect-error: "Dataset 'ev' (cayenne) cannot run an UPDATE that sets 'id' while it calls a volatile function such as random() or reads a subquery, because its partitions would write other keys than the ones checked for duplicates, so nothing was changed."
+    expect-error: "Failed to update dataset 'ev' (cayenne): the new 'id' or the rows it is set on depend on a volatile function such as random() or on a subquery, so its partitions would write other keys than the ones checked for duplicates. Nothing was changed."
   - spice-exec: "UPDATE ev SET id = id + (SELECT 100) WHERE id = 1"
     only: [partitioned]
-    expect-error: "Dataset 'ev' (cayenne) cannot run an UPDATE that sets 'id' while it calls a volatile function such as random() or reads a subquery, because its partitions would write other keys than the ones checked for duplicates, so nothing was changed."
+    expect-error: "Failed to update dataset 'ev' (cayenne): the new 'id' or the rows it is set on depend on a volatile function such as random() or on a subquery, so its partitions would write other keys than the ones checked for duplicates. Nothing was changed."
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  # A volatile value of another column changes no key, so the key moves.
+  - spice-exec: "UPDATE ev SET v = v + CAST(floor(random() * 1) AS BIGINT), id = id + 1000 WHERE id = 2"
+    only: [plain, object-native-plain, partitioned]
+  - source-exec: { src: "UPDATE model SET id = id + 1000 WHERE id = 2" }
+    only: [plain, object-native-plain, partitioned]
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
 
