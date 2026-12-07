@@ -525,9 +525,13 @@ impl CayenneAccelerator {
                 };
                 let native = Self::init_object_native_catalog(cell, source).await?;
                 // Every dataset refused before this catalog opened. One refused
-                // later applies itself, as it finds the catalog open.
+                // later applies itself, as it finds the catalog open. `source`
+                // is opening, as after a Spicepod edit repaired it, so its own
+                // refusal no longer holds: its unit waits for it again once it
+                // opens.
                 {
-                    let refused = self.refused_datasets.lock();
+                    let mut refused = self.refused_datasets.lock();
+                    refused.remove(&source.name().to_string());
                     for dataset in refused.iter() {
                         native.refuse_dataset(dataset);
                     }

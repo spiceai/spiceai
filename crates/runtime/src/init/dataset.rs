@@ -6688,6 +6688,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         // No other instance writes these accelerations.
         async fn release_writer_leases(&self) {}
 
+        fn dataset_will_not_open(&self, _dataset: &TableReference) {}
+
         async fn declare_change_consumer(
             &self,
             _source: &dyn data_accelerator_api::AccelerationSource,
