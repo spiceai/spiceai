@@ -521,23 +521,20 @@ async fn scratch_dir(name: &str) -> Result<Scratch> {
 }
 
 /// `<base>/spicescript-<random>/<name>`, a directory of this process's own. It
-/// is removed when this is dropped, and on SIGINT or SIGTERM by
-/// [`crate::cleanup`], since exiting on a signal runs no `Drop`. Only a run
-/// killed outright (SIGKILL) leaves it behind.
+/// is removed when this is dropped, or on SIGINT or SIGTERM just before the
+/// runner exits ([`crate::cleanup`]), since exiting on a signal runs no `Drop`.
+/// Only a run killed outright (SIGKILL) leaves it behind.
 struct Scratch {
-    /// `<base>/spicescript-<random>`; `None` once dropped.
-    root: Option<tempfile::TempDir>,
+    /// `<base>/spicescript-<random>`, tracked by [`crate::cleanup`].
+    root: PathBuf,
     dir: PathBuf,
 }
 
 impl Scratch {
-    fn new(root: tempfile::TempDir, name: &str) -> Self {
-        crate::cleanup::track_dir(root.path());
-        let dir = root.path().join(name);
-        Self {
-            root: Some(root),
-            dir,
-        }
+    fn new(root: PathBuf, name: &str) -> Self {
+        crate::cleanup::track_dir(&root);
+        let dir = root.join(name);
+        Self { root, dir }
     }
 
     fn path(&self) -> &Path {
@@ -547,18 +544,8 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let Some(root) = self.root.take() else {
-            return;
-        };
-        let path = root.path().to_path_buf();
-        // Removed before it is untracked, so a signal in between still finds
-        // it; and a signal's teardown may have removed it first.
-        let removed = root.close();
-        crate::cleanup::untrack_dir(&path);
-        if let Err(e) = removed
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            println!("warning: could not remove {}: {e}", path.display());
+        if let Err(e) = crate::cleanup::remove_dir_now(&self.root) {
+            println!("warning: could not remove {}: {e}", self.root.display());
         }
     }
 }
@@ -577,15 +564,25 @@ async fn scratch_dir_in(base: &Path, name: &str) -> Result<Scratch> {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        builder.tempdir_in(&parent).with_context(|| {
-            format!(
-                "Failed to create a scratch directory in {}",
-                parent.display()
-            )
-        })
+        builder
+            .tempdir_in(&parent)
+            .map(tempfile::TempDir::keep)
+            .with_context(|| {
+                format!(
+                    "Failed to create a scratch directory in {}",
+                    parent.display()
+                )
+            })
     })
     .await??;
     let scratch = Scratch::new(root, name);
+    // Tracked before the check, as containers and processes are: a signal's
+    // teardown either finds it, or set the flag that stops this fetch here.
+    ensure!(
+        !crate::cleanup::shutting_down(),
+        "Interrupted before {} was ready",
+        scratch.path().display()
+    );
     tokio::fs::create_dir(scratch.path())
         .await
         .with_context(|| format!("Failed to create {}", scratch.path().display()))?;

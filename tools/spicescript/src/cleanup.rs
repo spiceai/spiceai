@@ -47,8 +47,8 @@ type ContainerInfo = (String, Option<String>);
 static CONTAINERS: LazyLock<Mutex<HashMap<String, ContainerInfo>>> = LazyLock::new(Mutex::default);
 /// Live `spiced` processes: pid to the HTTP port that identifies them.
 static PROCESSES: LazyLock<Mutex<HashMap<u32, u16>>> = LazyLock::new(Mutex::default);
-/// Directories base releases were unpacked into, removed on a signal.
-static DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+/// Directories base releases were unpacked into.
+static DIRS: LazyLock<Dirs> = LazyLock::new(Dirs::default);
 /// `--keep`: leave source containers running, whatever ends the run.
 static KEEP_CONTAINERS: AtomicBool = AtomicBool::new(false);
 /// Set once a signal has started the teardown: scripts still running may go
@@ -113,19 +113,71 @@ pub fn untrack_process(pid: u32) {
     PROCESSES.lock().remove(&pid);
 }
 
-/// Registers a directory of this run's own for removal on a signal; its owner
-/// removes it otherwise, then calls [`untrack_dir`].
-pub fn track_dir(path: &Path) {
-    // Registered before the check, as containers are: a teardown that set the
-    // flag either drains this entry or is seen here, never neither.
-    DIRS.lock().insert(path.to_path_buf());
-    if SHUTTING_DOWN.load(Ordering::SeqCst) && DIRS.lock().remove(path) {
-        let _ = std::fs::remove_dir_all(path);
+/// Directories of this run's own, each removed once: by its owner through
+/// [`Dirs::remove`], or by a signal's teardown through [`Dirs::remove_all`],
+/// whichever comes first. The lock is held while removing, so the two never
+/// walk one directory together, and a teardown waits for a removal in progress
+/// rather than exiting halfway through it.
+#[derive(Default)]
+struct Dirs(Mutex<HashSet<PathBuf>>);
+
+impl Dirs {
+    fn track(&self, path: &Path) {
+        self.0.lock().insert(path.to_path_buf());
+    }
+
+    /// Removes `path` unless the teardown already did. A directory that could
+    /// not be removed stays tracked, so a teardown tries again.
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        let mut dirs = self.0.lock();
+        if dirs.contains(path) {
+            remove_dir(path)?;
+            dirs.remove(path);
+        }
+        Ok(())
+    }
+
+    /// Removes every tracked directory, and returns those that could not be.
+    fn remove_all(&self) -> Vec<(PathBuf, std::io::Error)> {
+        let mut dirs = self.0.lock();
+        let mut failed = Vec::new();
+        dirs.retain(|path| match remove_dir(path) {
+            Ok(()) => false,
+            Err(e) => {
+                failed.push((path.clone(), e));
+                true
+            }
+        });
+        failed
     }
 }
 
-pub fn untrack_dir(path: &Path) {
-    DIRS.lock().remove(path);
+/// `remove_dir_all`, where a directory already gone counts as removed. It
+/// follows no symbolic link, so it removes nothing outside `path`.
+fn remove_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Registers a directory of this run's own: [`remove_dir_now`] removes it, or
+/// a signal's teardown does, just before the runner exits.
+pub fn track_dir(path: &Path) {
+    DIRS.track(path);
+}
+
+/// Removes a directory [`track_dir`] registered, unless a signal's teardown
+/// already removed it.
+pub fn remove_dir_now(path: &Path) -> std::io::Result<()> {
+    DIRS.remove(path)
+}
+
+/// Removes every tracked directory, and says which could not be removed.
+fn remove_dirs() {
+    for (path, e) in DIRS.remove_all() {
+        eprintln!("warning: could not remove {}: {e}", path.display());
+    }
 }
 
 fn remove_container(name: &str, network: Option<&str>) {
@@ -140,8 +192,8 @@ fn remove_container(name: &str, network: Option<&str>) {
     }
 }
 
-/// Kills every tracked `spiced`, removes every tracked directory and container:
-/// what a signal leaves to do.
+/// Kills every tracked `spiced`, then removes every tracked container and
+/// directory: what a signal leaves to do.
 fn remove_all() {
     // Registered before draining, so nothing registered later is missed.
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
@@ -155,25 +207,23 @@ fn remove_all() {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), Signal::SIGKILL);
         }
     }
-    // After the processes that run binaries from them, and whatever `--keep`
-    // says: it keeps containers, not these.
-    let dirs: Vec<PathBuf> = DIRS.lock().drain().collect();
-    for dir in &dirs {
-        let _ = std::fs::remove_dir_all(dir);
+    if !KEEP_CONTAINERS.load(Ordering::Relaxed) {
+        let containers: Vec<ContainerInfo> = CONTAINERS.lock().drain().map(|(_, v)| v).collect();
+        for (name, network) in &containers {
+            remove_container(name, network.as_deref());
+        }
+        // A container whose create request was in flight when the drain ran is
+        // tracked by nobody; give such requests a moment, then sweep by name.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Ok(me) = i32::try_from(std::process::id()) {
+            crate::reap::remove_own_docker(me);
+        }
     }
-    if KEEP_CONTAINERS.load(Ordering::Relaxed) {
-        return;
-    }
-    let containers: Vec<ContainerInfo> = CONTAINERS.lock().drain().map(|(_, v)| v).collect();
-    for (name, network) in &containers {
-        remove_container(name, network.as_deref());
-    }
-    // A container whose create request was in flight when the drain ran is
-    // tracked by nobody; give such requests a moment, then sweep by name.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    if let Ok(me) = i32::try_from(std::process::id()) {
-        crate::reap::remove_own_docker(me);
-    }
+    // Last, whatever `--keep` says, just before the runner exits: until then a
+    // script still running may start the binary in one, and a removed
+    // directory's name is free for another user of a shared temporary
+    // directory to take.
+    remove_dirs();
 }
 
 /// On SIGINT or SIGTERM, tears down what is left and exits (130 or 143); a
@@ -186,7 +236,7 @@ pub fn install_signal_handler() {
             signal(SignalKind::terminate()),
         ) else {
             eprintln!(
-                "warning: could not install signal handlers; an interrupted run leaves its containers to the next run's reaper"
+                "warning: could not install signal handlers; an interrupted run leaves its containers to the next run's reaper, and its base releases in the temporary directory"
             );
             return;
         };
@@ -202,9 +252,57 @@ pub fn install_signal_handler() {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
+            // Unlike containers, these take milliseconds.
+            remove_dirs();
             std::process::exit(code);
         });
         let _ = tokio::task::spawn_blocking(remove_all).await;
         std::process::exit(code);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Dirs;
+
+    fn release_dir(path: &std::path::Path) {
+        std::fs::create_dir_all(path.join("spiced-1.2.3")).expect("dir");
+        std::fs::write(path.join("spiced-1.2.3/spiced"), b"binary").expect("binary");
+    }
+
+    // A base release's directory is removed exactly once, by its owner or by a
+    // signal's teardown, and nothing else is.
+    #[test]
+    fn a_tracked_directory_is_removed_once_by_whichever_comes_first() {
+        let base = tempfile::tempdir().expect("base dir");
+        let [first, second, owned, other] =
+            ["first", "second", "owned", "other"].map(|name| base.path().join(name));
+        for dir in [&first, &second, &owned, &other] {
+            release_dir(dir);
+        }
+        let dirs = Dirs::default();
+        dirs.track(&first);
+        dirs.track(&second);
+        dirs.track(&owned);
+
+        dirs.remove(&owned).expect("owner removes it");
+        assert!(!owned.exists(), "{} is removed", owned.display());
+        // Its name, taken again after the owner removed it, is not the
+        // teardown's to remove.
+        release_dir(&owned);
+
+        assert!(
+            dirs.remove_all().is_empty(),
+            "every tracked directory removed"
+        );
+        assert!(!first.exists(), "{} is removed", first.display());
+        assert!(!second.exists(), "{} is removed", second.display());
+        assert!(owned.exists(), "{} is left alone", owned.display());
+        assert!(other.exists(), "{} is left alone", other.display());
+
+        // The owner, after the teardown removed it, removes nothing.
+        release_dir(&first);
+        dirs.remove(&first).expect("nothing to remove");
+        assert!(first.exists(), "{} is left alone", first.display());
+    }
 }
