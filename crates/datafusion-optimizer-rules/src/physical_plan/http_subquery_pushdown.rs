@@ -252,12 +252,19 @@ fn http_join_param_column(join_exec: &HashJoinExec) -> Option<String> {
     let right_has_http = contains_http_exec(join_exec.right());
 
     if left_has_http && !right_has_http {
-        http_param_column(join_exec.left(), left_col_expr)
+        let col = left_col_expr.downcast_ref::<Column>()?;
+        let name = col.name();
+        if HTTP_REQUEST_PARAM_COLUMNS.contains(&name) {
+            return Some(name.to_string());
+        }
     } else if right_has_http && !left_has_http {
-        http_param_column(join_exec.right(), right_col_expr)
-    } else {
-        None
+        let col = right_col_expr.downcast_ref::<Column>()?;
+        let name = col.name();
+        if HTTP_REQUEST_PARAM_COLUMNS.contains(&name) {
+            return Some(name.to_string());
+        }
     }
+    None
 }
 
 /// The HTTP request column that the join key `key` on `http_side` reads, if any.
