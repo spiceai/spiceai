@@ -725,39 +725,47 @@ async fn not_found_from_the_store_forgets_the_object() {
     assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
 }
 
-/// An upload reports no modification time, so the first read of its
-/// resident blocks that returns metadata asks the store for it, once: the
-/// answer is kept with the blocks.
+/// An upload reports no modification time, so a read of its resident blocks
+/// that returns metadata reports the epoch for it, with the size and e-tag
+/// the upload recorded, and asks the store nothing: the bytes come from the
+/// cache even while the store fails every request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn get_opts_of_an_uploaded_object_heads_once() {
+async fn get_opts_of_an_uploaded_object_needs_no_store_request() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     let cache = open(tmp.path()).await;
     let cached = wrap(&cache, &store);
     let p = Path::from("t/put.vortex");
     let bytes = data(2, 2 * MIB + 117);
-    cached
+    let put = cached
         .put(&p, PutPayload::from_bytes(bytes.clone()))
         .await
         .expect("put");
     cache.wait_idle().await;
-    let want = store.inner.inner.head(&p).await.expect("store head");
-    let h = heads(&store);
+    let truth = store.inner.inner.head(&p).await.expect("store head");
+    let (h, g) = (heads(&store), gets(&store));
+    store.inner.fail.store(true, Ordering::SeqCst);
     for n in 0..2 {
-        let result = cached.get(&p).await.expect("get");
-        assert_eq!(result.meta, want, "get {n}: metadata");
+        let result = cached.get(&p).await.expect("get while the store fails");
+        let meta = result.meta.clone();
+        assert_eq!(meta.last_modified, chrono::DateTime::UNIX_EPOCH, "get {n}");
+        assert_eq!(meta.size, truth.size, "get {n}: size");
+        assert_eq!(meta.e_tag, put.e_tag, "get {n}: e-tag");
         assert_same(&result.bytes().await.expect("bytes"), &bytes, "get");
         let got = cached.get_range(&p, MIB..MIB + 5).await.expect("range");
         assert_same(&got, &slice(&bytes, MIB..MIB + 5), "range");
     }
-    assert_eq!(heads(&store) - h, 1, "HEADs");
-    assert_eq!(gets(&store), 0, "GETs");
+    assert_eq!(
+        (heads(&store) - h, gets(&store) - g),
+        (0, 0),
+        "(HEADs, GETs)"
+    );
 }
 
-/// The metadata a HEAD added to an uploaded object's blocks is kept on disk:
-/// after a restart, reads of the object need neither a HEAD nor a GET.
+/// The metadata of an uploaded object, epoch included, is the same after a
+/// restart, and reads need no store request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn uploaded_object_metadata_survives_a_restart() {
+async fn uploaded_object_metadata_is_the_same_after_a_restart() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(UploadStore::default());
     let p = Path::from("t/put.vortex");
@@ -771,17 +779,18 @@ async fn uploaded_object_metadata_survives_a_restart() {
             .expect("put");
         cache.wait_idle().await;
         let meta = cached.get(&p).await.expect("get").meta;
-        assert_eq!(heads(&store), 1, "HEADs before the restart");
+        assert_eq!(heads(&store), 0, "HEADs before the restart");
         cache.close().await.expect("close");
         meta
     };
+    assert_eq!(want.last_modified, chrono::DateTime::UNIX_EPOCH);
     let cache = open_retrying(config(tmp.path()), Tuning::default()).await;
     let cached = wrap(&cache, &store);
-    store.inner.fail_heads.store(true, Ordering::SeqCst);
+    store.inner.fail.store(true, Ordering::SeqCst);
     let result = cached.get(&p).await.expect("get after the restart");
     assert_eq!(result.meta, want, "metadata after the restart");
     assert_same(&result.bytes().await.expect("bytes"), &bytes, "bytes");
-    assert_eq!((heads(&store), gets(&store)), (1, 0), "(HEADs, GETs)");
+    assert_eq!((heads(&store), gets(&store)), (0, 0), "(HEADs, GETs)");
 }
 
 /// Metadata a read learns while the upload's entries are still being written

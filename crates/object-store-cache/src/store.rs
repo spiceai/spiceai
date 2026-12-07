@@ -66,13 +66,11 @@ limitations under the License.
 //!
 //! Reads served from the cache return the object's metadata as its record
 //! holds it, or as the GET that fetched its blocks reported it, and no
-//! attributes. A record without a modification time is not complete (an
-//! upload reports none, and an entry whose metadata did not fit beside its
-//! key has none): a read that returns metadata (`get_opts`) whose blocks were
-//! all resident then asks the store with a HEAD, at most once per object
-//! per process since the answer is merged into the record, and still serves
-//! the bytes from the cache; `get_ranges`, which returns bytes only, needs
-//! only the size. A modification time is never made up.
+//! attributes. A record without a modification time (an upload reports none,
+//! and an entry whose metadata did not fit beside its key has none) is
+//! returned with the Unix epoch as its modification time, so a read whose
+//! blocks are all resident asks the store nothing, even during an outage; a
+//! read with no record at all (none to take a size from) asks it with a HEAD.
 //!
 //! A `get_opts` read of any size streams in chunks of one GET
 //! ([`NodeCache::chunk_bytes`]), from disk or from the store. It reads the
@@ -164,8 +162,20 @@ pub(crate) struct CachedObjectStore {
     cacheable: Cacheable,
 }
 
-fn object_meta(location: &Path, size: u64, stored: &StoredMeta) -> Option<ObjectMeta> {
-    stored.last_modified.map(|last_modified| ObjectMeta {
+/// The metadata of a record, or none when it has no modification time and
+/// `epoch_if_unknown` is not set.
+fn object_meta(
+    location: &Path,
+    size: u64,
+    stored: &StoredMeta,
+    epoch_if_unknown: bool,
+) -> Option<ObjectMeta> {
+    let last_modified = match stored.last_modified {
+        Some(t) => t,
+        None if epoch_if_unknown => chrono::DateTime::UNIX_EPOCH,
+        None => return None,
+    };
+    Some(ObjectMeta {
         location: location.clone(),
         last_modified,
         size,
@@ -314,29 +324,24 @@ impl CachedObjectStore {
             ..
         } = served;
         let stored = record.filter(|r| r.size == Some(size));
+        // An upload records no modification time and a record can lack one, so
+        // the epoch stands in, as Cayenne does for unknown times
+        // (`crates/cayenne` `provider/table.rs`, `optimizer_rules.rs`): its
+        // readers use only the size and payload, and a HEAD would fail a read
+        // whose blocks are all on disk while the store is down.
+        let with_time = |m: &StoredMeta| object_meta(location, size, m, false);
         let known = stored
             .as_deref()
-            .and_then(|r| object_meta(location, size, r))
-            .or_else(|| fetched_meta.and_then(|m| object_meta(location, size, &m)));
+            .and_then(with_time)
+            .or_else(|| fetched_meta.as_deref().and_then(with_time))
+            .or_else(|| {
+                let m = stored.as_deref().or(fetched_meta.as_deref())?;
+                object_meta(location, size, m, true)
+            });
         let meta = if let Some(meta) = known {
             meta
         } else {
-            let meta = self.head(location).await?;
-            // Kept with the blocks, so the next read needs no HEAD. With no
-            // size: a HEAD never makes blocks servable.
-            if meta.size == size {
-                self.cache.note_meta(
-                    &read.stamp,
-                    &read.object,
-                    &StoredMeta {
-                        e_tag: meta.e_tag.clone(),
-                        last_modified: Some(meta.last_modified),
-                        version: meta.version.clone(),
-                        size: None,
-                    },
-                );
-            }
-            meta
+            self.head(location).await?
         };
         // Nothing has been handed out yet: any sign of another version sends
         // the whole read to the store. The rest of the read is pinned to the

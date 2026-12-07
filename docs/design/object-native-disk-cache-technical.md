@@ -8,8 +8,8 @@ Status: draft. User-facing surface: Enhancement
 - Each Spice instance keeps a disposable copy of the Cayenne data files it
   reads from an `s3://` `runtime.state.location` on local disk, so reads that
   miss memory are served at local-disk speed, across restarts and (on the
-  writer) through a store outage, except the first read of a file the
-  instance uploaded, which needs one HEAD from the store.
+  writer) through a store outage, a file the instance uploaded
+  included (its modification time reads as the Unix epoch).
 - It fills two ways: **read-through** (a block a read fetches is kept) and
   **write-through** (a file the instance uploads is kept as it is written).
 - It is a generic `ObjectStore` wrapper that stores 1 MiB byte blocks of
@@ -85,8 +85,8 @@ Goals, in priority order:
 4. **A restart keeps the cache.** The first queries after a restart are served
    from disk.
 5. **Lookups on cached data keep answering while the store is slow or down**
-   (on the writer in v1). v1 falls short for a file this instance uploaded:
-   its first read needs one HEAD ([Limitations](#limitations)).
+   (on the writer in v1). A file this instance uploaded reports the Unix epoch
+   as its modification time ([Limitations](#limitations)).
 6. **Nothing to set in the common case.** Disk and memory are bounded, and
    cache work stays off the query path.
 
@@ -167,8 +167,8 @@ GET. A slow or failing cache disk sends the read to the store.
    the answer's size becomes the read's; it looks blocks up first only when
    another read recorded the size while this one was claiming them. A cold
    read sends no HEAD. `get_opts` also returns a modification time; a read served
-   wholly from disk whose record has none (an upload reports none) sends one
-   HEAD and keeps the answer. A modification time is never made up.
+   wholly from disk whose record has none (an upload reports none) returns the
+   Unix epoch for it and sends no HEAD. Only a read with no record at all sends one.
 2. **Ticket and claim.** The read takes a ticket recording the object's
    eviction generation, then claims every block in the process's in-flight
    map before looking any up. A block another read holds is awaited. Query
@@ -391,7 +391,7 @@ never a failed query or a wrong row.
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched |
 | Corrupt index or tombstone file at open | That slab is dropped; the others open; one WARN counts them |
 | Store returns another size or version | The read goes to the store; the object is evicted |
-| Store outage | Resident blocks are served with their size from disk and no HEAD, except the first read of a file this instance uploaded and has not read since: that read needs one HEAD for the modification time and fails with the store's error. Misses fail with the store's error. Writer only in v1 |
+| Store outage | Resident blocks are served with their size from disk and no HEAD, including a file this instance uploaded, whose modification time reads as the Unix epoch. Misses fail with the store's error. Writer only in v1 |
 | Live file deleted from the store out of band | A resident copy is still served until reconciliation evicts it; a node without it fails with the existing missing-file error |
 | Crash or kill | The unsealed slab is rescanned and its torn tail dropped: only refetches |
 | Eviction cannot be made durable | The cache turns off for that namespace and writes the discard marker; the change proceeds |
@@ -494,13 +494,11 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
   the metastore before it serves, so a store outage stops a reader whatever
   is resident. The reader role is not reachable from a Spicepod today (the
   writer lease cannot be configured).
-- **A file this instance uploaded needs one HEAD on its first read**, for its
-  modification time, so that read fails during a store outage even though its
-  blocks are on disk. Query reads reach the cache through `get_opts` (the
-  Vortex reader's ranged reads), which returns that time, and an upload
-  records none. After a restart the HEAD is needed again unless a slab
-  holding the file's blocks wrote its index after the first HEAD (code
-  reading, not run).
+- **A file this instance uploaded reports the Unix epoch as its modification
+  time**, because an upload records none. Query reads reach the cache through
+  `get_opts` (the Vortex reader's ranged reads), which uses only the size and
+  the bytes, so they need no HEAD, during a store outage too. A HEAD still
+  returns the store's own time.
 - **Nodes can differ for a file deleted out of band** until reconciliation.
 - **Compaction reads fill the writer's cache**, and its retired inputs hold
   budget until the next reconcile.

@@ -1780,34 +1780,6 @@ impl NodeCache {
         object_key(ns, path, self.core.tuning.block_bytes)
     }
 
-    /// Merges `meta` into the metadata of `object`'s resident blocks (see
-    /// [`BlockStore::note_meta`]) while `stamp` is current, checked under the
-    /// gates lock, so metadata of a version a change through the wrapper
-    /// replaced never reaches the next version's blocks. With no block of the
-    /// object resident yet (the read was served blocks still being written),
-    /// the first of them to land takes it, if no eviction came between.
-    pub(crate) fn note_meta(&self, stamp: &ReadStamp, object: &ObjectKey, meta: &StoredMeta) {
-        let t = &stamp.0;
-        let mut gates = self.core.gates.lock();
-        let current = gates
-            .get_mut(&t.ns.name, &t.path)
-            .is_some_and(|g| g.generation == t.generation() && g.held == 0)
-            && !t.ns.is_disabled();
-        if !current {
-            return;
-        }
-        let store = &self.core.store;
-        if store
-            .object_info(&object.store, &object.path, object.block_size)
-            .is_some()
-        {
-            store.note_meta(object, meta);
-        } else if let Some(gate) = gates.get_mut(&t.ns.name, &t.path) {
-            // The blocks the read was served are still being written.
-            gate.noted = Some((t.generation(), meta.clone()));
-        }
-    }
-
     fn max_blocks_per_get(&self) -> usize {
         to_usize((self.core.tuning.max_get_bytes / self.core.tuning.block_bytes).max(1))
     }
