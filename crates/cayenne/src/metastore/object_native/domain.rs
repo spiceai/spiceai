@@ -401,6 +401,18 @@ impl Domain {
         Ok(Arc::clone(&self.take_serving().await?.reader))
     }
 
+    /// Initialization owns its retry loop, so it must not wait inside a read
+    /// while unresolved recovery needs the location to return. Watch lease
+    /// returns too: recovery can begin while this read waits for the state.
+    pub(super) async fn read_for_initialization(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        if let Some(published) = self.inner.published() {
+            return Ok(published);
+        }
+        Ok(Arc::clone(
+            &self.take_serving_with_retry(true).await?.reader,
+        ))
+    }
+
     /// The state, once the log serves reads. A log stopped by a commit whose
     /// outcome is unknown, or by another instance's takeover, serves none while
     /// its background recovery reads its state back: the state from before the
@@ -412,6 +424,15 @@ impl Domain {
     /// the state the recovery holds, and then fails as the stopped log does.
     /// The wait sends nothing to the store; only the recovery does.
     async fn take_serving(&self) -> CatalogResult<StateLease<'_>> {
+        self.take_serving_with_retry(false).await
+    }
+
+    /// Keep one deadline while initialization returns unresolved recovery to its
+    /// own retry loop. Fencing keeps the same bounded wait as an ordinary read.
+    async fn take_serving_with_retry(
+        &self,
+        retry_unresolved: bool,
+    ) -> CatalogResult<StateLease<'_>> {
         let started = tokio::time::Instant::now();
         loop {
             // Registered before the state is taken, so a recovery that returns
@@ -419,9 +440,18 @@ impl Domain {
             let serving = self.inner.serving.notified();
             tokio::pin!(serving);
             serving.as_mut().enable();
-            let inner = self.take_bounded_by_read_back(started).await?;
+            let inner = self
+                .take_bounded_by_read_back(started, retry_unresolved)
+                .await?;
             match inner.stop {
                 None | Some(Stop::Replica) => return Ok(inner),
+                Some(Stop::Unresolved) if retry_unresolved => {
+                    return Err(CatalogError::StateRecoveryPending {
+                        source: util::retry_strategy::StateRecoveryError::Pending {
+                            message: inner.stop_message(Stop::Unresolved),
+                        },
+                    });
+                }
                 Some(Stop::Unresolved | Stop::Fenced)
                     if started.elapsed() < inner.config.read_back_wait =>
                 {
@@ -429,6 +459,13 @@ impl Domain {
                     drop(inner);
                     // Past the deadline the next pass fails as the stopped log does.
                     let _past_deadline = tokio::time::timeout_at(deadline, serving).await;
+                }
+                Some(Stop::Unresolved) => {
+                    return Err(CatalogError::StateRecoveryPending {
+                        source: util::retry_strategy::StateRecoveryError::Pending {
+                            message: inner.stop_message(Stop::Unresolved),
+                        },
+                    });
                 }
                 Some(stop) => return Err(inner.stopped(stop)),
             }
@@ -445,6 +482,7 @@ impl Domain {
     async fn take_bounded_by_read_back(
         &self,
         started: tokio::time::Instant,
+        retry_unresolved: bool,
     ) -> CatalogResult<StateLease<'_>> {
         loop {
             // Registered before `reading_back` is read: a lease returned after
@@ -453,7 +491,14 @@ impl Domain {
             tokio::pin!(returned);
             returned.as_mut().enable();
             let reading_back = self.inner.reading_back.lock().clone();
-            let deadline = reading_back.as_ref().map(|(_, wait)| started + *wait);
+            if retry_unresolved && let Some((Stop::Unresolved, message, _)) = &reading_back {
+                return Err(CatalogError::StateRecoveryPending {
+                    source: util::retry_strategy::StateRecoveryError::Pending {
+                        message: message.clone(),
+                    },
+                });
+            }
+            let deadline = reading_back.as_ref().map(|(_, _, wait)| started + *wait);
             tokio::select! {
                 biased;
                 inner = self.inner.take() => return Ok(inner),
@@ -464,7 +509,14 @@ impl Domain {
                         None => std::future::pending().await,
                     }
                 } => {
-                    let message = reading_back.map(|(message, _)| message).unwrap_or_default();
+                    if let Some((Stop::Unresolved, message, _)) = &reading_back {
+                        return Err(CatalogError::StateRecoveryPending {
+                            source: util::retry_strategy::StateRecoveryError::Pending {
+                                message: message.clone(),
+                            },
+                        });
+                    }
+                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
                     return Err(CatalogError::InvalidOperationNoSource { message });
                 }
             }
@@ -2167,6 +2219,11 @@ mod tests {
             futures::poll!(read.as_mut()).is_pending(),
             "the read waits behind the reservation"
         );
+        let mut initialization = Box::pin(domain.read_for_initialization());
+        assert!(
+            futures::poll!(initialization.as_mut()).is_pending(),
+            "initialization waits while committed state is reserved"
+        );
         {
             // The holder's commit leaves the log reading its state back; the
             // recovery is kept from running, as one waiting on storage would be.
@@ -2174,11 +2231,22 @@ mod tests {
             lease.stop = Some(super::super::Stop::Unresolved);
             lease.recovering = true;
         }
+        assert!(
+            matches!(
+                futures::poll!(initialization.as_mut()),
+                std::task::Poll::Ready(Err(crate::CatalogError::StateRecoveryPending { .. }))
+            ),
+            "initialization observes recovery beginning while it was queued"
+        );
         let started = std::time::Instant::now();
         let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
             .await
             .expect("the read answers within the read-back wait, not when the reservation ends");
         let error = read.expect_err("the log is reading its state back");
+        assert!(
+            matches!(&error, crate::CatalogError::StateRecoveryPending { .. }),
+            "a blocked read reports typed pending recovery, not a permanent configuration error: {error}"
+        );
         assert!(
             error.to_string().contains("is reading its state back"),
             "the stopped log's error: {error}"
@@ -2189,5 +2257,25 @@ mod tests {
             started.elapsed()
         );
         drop(reservation);
+
+        let fenced_message = {
+            let mut lease = domain.inner.take().await;
+            lease.stop = Some(super::super::Stop::Fenced);
+            lease.stop_message(super::super::Stop::Fenced)
+        };
+        let fenced = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            domain.read_for_initialization().await.map(|_| ())
+        })
+        .await
+        .expect("fenced initialization keeps the bounded read deadline")
+        .expect_err("the fenced state is not readable");
+        assert_eq!(
+            fenced.to_string(),
+            format!("Invalid operation: {fenced_message}")
+        );
+        assert!(matches!(
+            fenced,
+            crate::CatalogError::InvalidOperationNoSource { .. }
+        ));
     }
 }

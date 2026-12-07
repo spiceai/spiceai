@@ -296,8 +296,13 @@ impl DatasetLoadSummary {
 
 impl Runtime {
     pub(crate) async fn load_datasets(self: Arc<Self>) {
-        let Some(app) = self.read_app().await else {
-            return;
+        let app = {
+            let _startup_snapshot = self.apply_app_lock.lock().await;
+            let Some(app) = self.read_app().await else {
+                self.dataset_loads.take_before_startup();
+                return;
+            };
+            app
         };
 
         // Use the shared semaphore so that startup and on-demand loads share
@@ -316,8 +321,29 @@ impl Runtime {
         let valid_views = Arc::clone(&self).get_valid_views(&app, LogErrors(true));
         self.initialize_views_accelerators(&valid_views).await;
 
+        // An apply must see startup loads registered before it can supersede
+        // them. Serialize dataset initialization and dispatch, never the retries.
+        // Read the current app under the lock: an apply may have completed
+        // while the view accelerators initialized.
+        let startup_apply = self.apply_app_lock.lock().await;
+        let Some(app) = self.read_app().await else {
+            self.dataset_loads.take_before_startup();
+            return;
+        };
+
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
-        let startup_datasets = valid_datasets;
+        // An apply can finish before startup reaches this lock. Only skip
+        // registered or queued datasets that such an apply took over: an
+        // arbitrary same-name catalog table is not this dataset's registration.
+        let applied_before_startup = self.dataset_loads.take_before_startup();
+        let startup_datasets: Vec<_> = valid_datasets
+            .iter()
+            .filter(|ds| {
+                !applied_before_startup.contains(&resolve_table_reference(ds.name.clone()))
+                    || (!self.dataset_loads.is_active(&ds.name) && !self.df.table_exists(&ds.name))
+            })
+            .cloned()
+            .collect();
 
         // An executor runs the scheduler's spicepod, whose own startup logs these warnings.
         if self.df.cluster_config.effective_role() != Some(ClusterRole::Executor) {
@@ -336,12 +362,12 @@ impl Runtime {
             .await;
 
         // Validate that no datasets with snapshots share acceleration files
-        let initialized_sources: Vec<Arc<dyn AccelerationSource>> = startup_datasets
+        let initialized_sources: Vec<Arc<dyn AccelerationSource>> = valid_datasets
             .iter()
             .filter(|ds| match init_results.get(&ds.name) {
-                Some(Ok(_)) => true,
                 Some(Err(err)) => retries_initialization(err),
-                None => false,
+                // A missing result was registered or queued by an apply before startup.
+                Some(Ok(_)) | None => true,
             })
             .map(|ds| ds.clone_arc())
             .collect();
@@ -582,6 +608,7 @@ impl Runtime {
         // not after every dataset has: a dataset that keeps failing must only hold
         // back the views that depend on it.
         let view_tasks = Arc::clone(&self).load_views(&app, &dataset_done);
+        drop(startup_apply);
 
         let _ = join_all(spawned_tasks).await;
         let _ = join_all(view_tasks).await;
@@ -1001,7 +1028,7 @@ impl Runtime {
     }
 
     async fn load_dataset_with_retry(
-        &self,
+        self: &Arc<Self>,
         ds: Arc<Dataset>,
         bootstrap_status: AcceleratorBootstrap,
         load_semaphore: Arc<Semaphore>,
@@ -1028,7 +1055,12 @@ impl Runtime {
             .max_retries(None)
             .max_duration(Some(Duration::from_secs(300)))
             .build();
-        let bootstrap_status = tokio::sync::Mutex::new(bootstrap_status);
+        // A failed reload keeps its last registration until initialization
+        // succeeds. Remember the replacement across load attempts, including
+        // an unload that fails after initialization has succeeded.
+        let replacement_pending =
+            bootstrap_status.needs_reinitialization() && self.df.table_exists(&ds.name);
+        let bootstrap_status = tokio::sync::Mutex::new((bootstrap_status, replacement_pending));
         let _ = retry(retry_strategy, || async {
             if self.status.is_shutdown() {
                 return Err(RetryError::permanent(
@@ -1048,7 +1080,8 @@ impl Runtime {
                 ));
             };
 
-            let mut bootstrap = bootstrap_status.lock().await;
+            let mut state = bootstrap_status.lock().await;
+            let (bootstrap, replacement_pending) = &mut *state;
             if bootstrap.needs_reinitialization() {
                 // Initialization takes a load permit, as a catalog table's first one does,
                 // so a recovery stays inside `runtime.dataset_load_parallelism`. The permit
@@ -1073,8 +1106,18 @@ impl Runtime {
                     ));
                 };
                 match result {
-                    // Initialization leaves a reader's restore pending, as at startup.
-                    Ok(initialized) => *bootstrap = initialized.restore_once().await,
+                    // A replacement keeps its serving table until its restore completes.
+                    Ok(initialized) => {
+                        *bootstrap = if *replacement_pending {
+                            // Keep serving until a pending snapshot can replace it.
+                            initialized.complete().await
+                        } else {
+                            initialized.restore_once().await
+                        };
+                        if bootstrap.is_bootstrapped() {
+                            self.clear_append_cursor(&ds).await;
+                        }
+                    }
                     Err(err) => {
                         // An initialization failure is retried as at startup: only while
                         // the store cannot be reached. One the store's recovery reveals,
@@ -1094,6 +1137,24 @@ impl Runtime {
                         return Err(RetryError::transient(err));
                     }
                 }
+            }
+            if *replacement_pending {
+                if !Arc::clone(self)
+                    .remove_dataset_with_bootstrap(
+                        ds.name.clone(),
+                        ds.acceleration.as_ref(),
+                        CacheInvalidation::Reload,
+                        bootstrap,
+                    )
+                    .await
+                {
+                    return Err(RetryError::transient(
+                        crate::Error::UnableToInitializeDataConnector {
+                            source: "Dataset replacement could not be unloaded".into(),
+                        },
+                    ));
+                }
+                *replacement_pending = false;
             }
             match self
                 .try_load_dataset_once(
@@ -3020,34 +3081,15 @@ impl Runtime {
         for ds in &datasets_to_apply {
             let bootstrap_status = match init_results.get(&ds.name) {
                 Some(Ok(status)) => status.clone(),
-                // Error already logged in initialize_datasets_accelerators. A dataset
-                // the change adds, or one whose load was still running, retries its
-                // initialization in its load task, as at startup.
-                Some(Err(err))
-                    if !existing_datasets.iter().any(|d| d.name == ds.name)
-                        || still_loading.contains(&ds.name) =>
-                {
+                // Initialization already reported the error. Transient failures
+                // retry for replacements as well as new datasets; keep a serving
+                // registration until the replacement can initialize.
+                Some(Err(err)) => {
                     if !retries_initialization(err) {
-                        continue;
-                    }
-                    // The superseded load may have registered the table. Unload it
-                    // before taking the reinitialization intent: unloading takes the
-                    // dataset's generation, which would revoke an intent taken first.
-                    if still_loading.contains(&ds.name)
-                        && !Arc::clone(&self)
-                            .remove_dataset_with_bootstrap(
-                                ds.name.clone(),
-                                ds.acceleration.as_ref(),
-                                CacheInvalidation::Reload,
-                                &BootstrapStatus::None.into(),
-                            )
-                            .await
-                    {
                         continue;
                     }
                     self.df.awaiting_accelerator_reinitialization(&ds.name)
                 }
-                Some(Err(_)) => continue,
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
                     continue;
@@ -3056,6 +3098,7 @@ impl Runtime {
 
             if existing_datasets.iter().any(|d| d.name == ds.name)
                 && !still_loading.contains(&ds.name)
+                && !bootstrap_status.needs_reinitialization()
             {
                 // A `localpod` dataset whose parent this same diff adds — or queues, deeper in
                 // a chain — cannot bind to it until that parent is registered, so it is
@@ -3158,7 +3201,8 @@ impl Runtime {
             // waiting for its own: the superseded wait never registered anything, so
             // the table is still the one that was serving before either change.
             let pending = bootstrap_status.is_pending();
-            // A retried initialization unloaded its superseded load above.
+            // A retried initialization keeps any serving registration until
+            // its replacement can initialize in the load task.
             let retrying = bootstrap_status.needs_reinitialization();
             let serving = if still_loading.contains(&ds.name) && !pending && !retrying {
                 // A superseded attempt can be dropped after it registered the table
@@ -3181,14 +3225,17 @@ impl Runtime {
                 // snapshot has been restored (see above).
                 self.df.table_exists(&ds.name)
             };
-            self.status.update_dataset(
-                &ds.name,
-                if serving {
-                    status::ComponentStatus::Refreshing
-                } else {
-                    status::ComponentStatus::Initializing
-                },
-            );
+            // The failed initialization's error remains visible while retrying.
+            if !retrying {
+                self.status.update_dataset(
+                    &ds.name,
+                    if serving {
+                        status::ComponentStatus::Refreshing
+                    } else {
+                        status::ComponentStatus::Initializing
+                    },
+                );
+            }
 
             if let Some(parent) = localpod_parent(ds) {
                 localpod_by_parent
@@ -3701,10 +3748,18 @@ fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str)
 
 /// Whether a dataset whose accelerator failed to initialize with `err` retries the
 /// initialization: the failure is an object store request a retry can clear, such
-/// as `runtime.state.location` being unreachable at startup.
+/// as `runtime.state.location` being unreachable at startup, or a read waiting
+/// for reconciliation of a write whose outcome is unknown. The latter retries
+/// initialization, never the original write.
 fn retries_initialization(err: &Error) -> bool {
     matches!(err, Error::AcceleratorInitializationFailed { .. })
-        && runtime_acceleration::is_transient_object_store_failure(err)
+        && (runtime_acceleration::is_transient_object_store_failure(err)
+            || std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source())
+                .any(|error| {
+                    error
+                        .downcast_ref::<util::retry_strategy::StateRecoveryError>()
+                        .is_some()
+                }))
 }
 
 /// Returns `true` when a dataset load failure cannot be cleared by retrying it.
@@ -4285,6 +4340,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn initialization_retries_pending_recovery_but_never_an_untyped_ambiguous_write() {
+        let pending = Error::AcceleratorInitializationFailed {
+            name: "cayenne".to_string(),
+            source: Box::new(cayenne::CatalogError::StateRecoveryPending {
+                source: util::retry_strategy::StateRecoveryError::Pending {
+                    message: "reading committed state back".to_string(),
+                },
+            }),
+        };
+        assert!(retries_initialization(&pending));
+        let ambiguous = Error::AcceleratorInitializationFailed {
+            name: "cayenne".to_string(),
+            source: "The outcome of this change is unknown; check before retrying".into(),
+        };
+        assert!(!retries_initialization(&ambiguous));
+    }
 
     mod key_rule {
         use super::*;

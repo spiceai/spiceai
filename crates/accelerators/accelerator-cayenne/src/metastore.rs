@@ -500,6 +500,13 @@ impl CayenneAccelerator {
         let catalog = self
             .get_or_create_catalog(metadata_dir, metastore_type, source)
             .await?;
+        if let Some(native) = &catalog.native {
+            return native
+                .contains_table_for_initialization(table_name)
+                .await
+                .boxed()
+                .context(AccelerationInitializationFailedSnafu);
+        }
         Ok(catalog
             .catalog
             .list_table_names()
