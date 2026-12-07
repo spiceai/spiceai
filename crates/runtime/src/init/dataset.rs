@@ -380,15 +380,15 @@ impl Runtime {
                 }
                 // Error already logged in initialize_datasets_accelerators. The
                 // dataset keeps its error status while its load task retries.
-                Some(Err(err)) => match self.retried_initialization(ds, err) {
-                    Some(bootstrap) => bootstrap,
-                    None => {
+                Some(Err(err)) => {
+                    let Some(bootstrap) = self.retried_initialization(ds, err) else {
                         self.accelerator_engine_registry
                             .dataset_will_not_open(&ds.name)
                             .await;
                         continue;
-                    }
-                },
+                    };
+                    bootstrap
+                }
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
                     continue;

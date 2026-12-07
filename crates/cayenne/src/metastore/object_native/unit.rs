@@ -1935,11 +1935,12 @@ mod tests {
 
             units.refuse("refused");
             keep(&ctl).await;
+            let after = ctl.writer_generation().await;
             assert_eq!(
                 (
                     unit.expected.lock().clone(),
                     ctl.data_writes.allows(),
-                    ctl.writer_generation().await
+                    after
                 ),
                 (
                     std::collections::BTreeSet::from(["ctl".to_string()]),
