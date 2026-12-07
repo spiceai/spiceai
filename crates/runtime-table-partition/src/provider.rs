@@ -582,15 +582,18 @@ impl TableProvider for PartitionTableProvider {
         }
 
         // The cross-partition key check evaluates the statement apart from the
-        // partitions' writes, so a volatile function would make it check keys
-        // other than the ones written.
-        if let Some(column) = crate::update::volatile_key_assignment(
+        // partitions' writes, so a volatile function or a subquery would make
+        // it check keys other than the ones written.
+        if let Some(column) = crate::update::unrepeatable_key_assignment(
             self.creator.primary_key(),
             &assignments,
             &filters,
         ) {
             return Err(DataFusionError::Execution(
-                crate::update::volatile_key_update_message(self.creator.dataset_name(), &column),
+                crate::update::unrepeatable_key_update_message(
+                    self.creator.dataset_name(),
+                    &column,
+                ),
             ));
         }
 

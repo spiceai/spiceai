@@ -29,8 +29,8 @@ limitations under the License.
 //!
 //! The second check computes the new keys apart from the partitions' writes, so
 //! an `UPDATE` that assigns a key while its assignments or filters call a
-//! volatile function (`random()`) is refused too: its writes would compute other
-//! keys than the ones checked.
+//! volatile function (`random()`) or read a subquery is refused too: its writes
+//! would compute other keys than the ones checked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use arrow::array::{Array, RecordBatch};
 use arrow::row::{RowConverter, SortField};
 use arrow_schema::SchemaRef;
 use data_components::update::key_collision_message;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SessionState, TaskContext};
@@ -86,19 +87,38 @@ pub(crate) fn assigns_key(primary_key: &[String], assignments: &[(String, Expr)]
         .any(|(name, _)| primary_key.contains(name))
 }
 
+/// Whether `expr` can give another answer when it is evaluated again: it calls
+/// a volatile function (`random()`), or reads a subquery, which is planned and
+/// run again with each evaluation and may read a table that changed meanwhile.
+fn evaluates_differently_again(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        Ok(node.is_volatile_node()
+            || matches!(
+                node,
+                Expr::ScalarSubquery(_)
+                    | Expr::InSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::SetComparison(_)
+            ))
+    })
+    .unwrap_or(true)
+}
+
 /// The primary-key column an `UPDATE` with `assignments` and `filters` sets
-/// while a volatile function (`random()`) appears in an assignment or a filter,
-/// if any. The cross-partition key check evaluates the statement apart from the
-/// partitions' writes, which evaluate it again, so it would check keys other
-/// than the ones written.
-pub(crate) fn volatile_key_assignment(
+/// while an assignment or a filter calls a volatile function (`random()`) or
+/// reads a subquery, if any. The cross-partition key check evaluates the
+/// statement apart from the partitions' writes, which evaluate it again, so it
+/// would check keys other than the ones written.
+pub(crate) fn unrepeatable_key_assignment(
     primary_key: &[String],
     assignments: &[(String, Expr)],
     filters: &[Expr],
 ) -> Option<String> {
-    let volatile = assignments.iter().any(|(_, expr)| expr.is_volatile())
-        || filters.iter().any(Expr::is_volatile);
-    if !volatile {
+    let unrepeatable = assignments
+        .iter()
+        .any(|(_, expr)| evaluates_differently_again(expr))
+        || filters.iter().any(evaluates_differently_again);
+    if !unrepeatable {
         return None;
     }
     assignments
@@ -108,10 +128,10 @@ pub(crate) fn volatile_key_assignment(
 }
 
 /// The refusal of an `UPDATE` of `dataset` that sets primary-key column
-/// `column` while it calls a volatile function.
-pub(crate) fn volatile_key_update_message(dataset: &str, column: &str) -> String {
+/// `column` while it calls a volatile function or reads a subquery.
+pub(crate) fn unrepeatable_key_update_message(dataset: &str, column: &str) -> String {
     format!(
-        "Dataset '{dataset}' (cayenne) cannot run an UPDATE that sets '{column}' while it calls a volatile function such as random(), because its partitions would write other keys than the ones checked for duplicates, so nothing was changed. Set '{column}' from constants or columns instead. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+        "Dataset '{dataset}' (cayenne) cannot run an UPDATE that sets '{column}' while it calls a volatile function such as random() or reads a subquery, because its partitions would write other keys than the ones checked for duplicates, so nothing was changed. Set '{column}' from constants or columns instead. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
     )
 }
 
@@ -305,12 +325,21 @@ mod tests {
         );
     }
 
-    /// Only a statement that sets a key and calls a volatile function, in an
-    /// assignment or a filter, is refused; a volatile non-key assignment beside
-    /// no key assignment is not.
+    /// Only a statement that sets a key and calls a volatile function or reads
+    /// a subquery, in an assignment or a filter, is refused; the same beside no
+    /// key assignment is not.
     #[test]
-    fn only_a_key_assignment_beside_a_volatile_function_is_refused() {
+    fn only_a_key_assignment_beside_an_unrepeatable_expression_is_refused() {
         use datafusion::functions::math::expr_fn::random;
+        use datafusion::logical_expr::{exists, in_subquery, scalar_subquery};
+        let subquery = || {
+            Arc::new(
+                LogicalPlanBuilder::empty(true)
+                    .project(vec![lit(1_i64)])
+                    .and_then(LogicalPlanBuilder::build)
+                    .expect("a one-row subquery plan"),
+            )
+        };
         let key = ["id".to_string()];
         let set = |pairs: &[(&str, Expr)]| -> Vec<(String, Expr)> {
             pairs
@@ -320,11 +349,11 @@ mod tests {
         };
         let none: [Expr; 0] = [];
         assert_eq!(
-            volatile_key_assignment(&key, &set(&[("id", lit(100_i64) + random())]), &none),
+            unrepeatable_key_assignment(&key, &set(&[("id", lit(100_i64) + random())]), &none),
             Some("id".to_string())
         );
         assert_eq!(
-            volatile_key_assignment(
+            unrepeatable_key_assignment(
                 &key,
                 &set(&[("id", lit(100_i64))]),
                 &[random().lt(lit(0.5_f64))]
@@ -332,7 +361,7 @@ mod tests {
             Some("id".to_string())
         );
         assert_eq!(
-            volatile_key_assignment(
+            unrepeatable_key_assignment(
                 &key,
                 &set(&[("v", random()), ("id", col("id") + lit(1_i64))]),
                 &none
@@ -340,11 +369,39 @@ mod tests {
             Some("id".to_string())
         );
         assert_eq!(
-            volatile_key_assignment(&key, &set(&[("v", random())]), &[random().lt(lit(0.5_f64))]),
+            unrepeatable_key_assignment(
+                &key,
+                &set(&[("id", lit(100_i64) + scalar_subquery(subquery()))]),
+                &none
+            ),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            unrepeatable_key_assignment(
+                &key,
+                &set(&[("id", lit(100_i64))]),
+                &[in_subquery(col("v"), subquery())]
+            ),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            unrepeatable_key_assignment(&key, &set(&[("id", lit(100_i64))]), &[exists(subquery())]),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            unrepeatable_key_assignment(&key, &set(&[("v", scalar_subquery(subquery()))]), &none),
             None
         );
         assert_eq!(
-            volatile_key_assignment(
+            unrepeatable_key_assignment(
+                &key,
+                &set(&[("v", random())]),
+                &[random().lt(lit(0.5_f64))]
+            ),
+            None
+        );
+        assert_eq!(
+            unrepeatable_key_assignment(
                 &key,
                 &set(&[("id", col("id") + lit(1_i64))]),
                 &[col("v").gt(lit(1_i64))]
@@ -354,10 +411,10 @@ mod tests {
     }
 
     #[test]
-    fn the_volatile_key_message_names_the_dataset_the_column_and_the_fix() {
+    fn the_unrepeatable_key_message_names_the_dataset_the_column_and_the_fix() {
         assert_eq!(
-            volatile_key_update_message("ev", "id"),
-            "Dataset 'ev' (cayenne) cannot run an UPDATE that sets 'id' while it calls a volatile function such as random(), because its partitions would write other keys than the ones checked for duplicates, so nothing was changed. Set 'id' from constants or columns instead. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            unrepeatable_key_update_message("ev", "id"),
+            "Dataset 'ev' (cayenne) cannot run an UPDATE that sets 'id' while it calls a volatile function such as random() or reads a subquery, because its partitions would write other keys than the ones checked for duplicates, so nothing was changed. Set 'id' from constants or columns instead. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
         );
     }
 
