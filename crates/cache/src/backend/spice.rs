@@ -33,6 +33,14 @@ use std::time::Duration;
 /// result is a few KiB.
 const INLINE_ADMISSION_MAX_BYTES: usize = 64 * 1024;
 
+/// Most entries a cache may hold for `SpiceBackend::try_invalidate_matching`
+/// to walk it on the calling task: a few microseconds of predicate calls.
+pub(crate) const INLINE_INVALIDATION_MAX_ENTRIES: usize = 64;
+
+/// Most bytes a cache may hold for `SpiceBackend::try_invalidate_matching` to
+/// walk it on the calling task, which also drops what the walk removes.
+const INLINE_INVALIDATION_MAX_BYTES: u64 = 1024 * 1024;
+
 /// Maps the crate-local eviction reason onto the metric label.
 fn map_reason(reason: sharded_cache::EvictionReason) -> EvictionReason {
     match reason {
@@ -107,6 +115,27 @@ where
         F: Fn(&V) -> bool,
     {
         self.cache.invalidate_matching(predicate)
+    }
+
+    /// [`Self::invalidate_matching`] on the calling task, for a cache of at most
+    /// `INLINE_INVALIDATION_MAX_ENTRIES` entries and
+    /// `INLINE_INVALIDATION_MAX_BYTES` bytes whose invalidate gate no writer
+    /// holds, and `None`, with nothing removed, for any other.
+    ///
+    /// A table is invalidated on every append, applied CDC batch, refresh and
+    /// DML statement. When the cache is empty or nearly so, as it is while
+    /// nobody queries that table through it, walking it here costs less than
+    /// the round trip through the blocking pool: a wake-up on a pool thread and
+    /// another back.
+    pub fn try_invalidate_matching<F>(&self, predicate: F) -> Option<usize>
+    where
+        F: Fn(&V) -> bool,
+    {
+        self.cache.try_invalidate_matching(
+            predicate,
+            INLINE_INVALIDATION_MAX_ENTRIES,
+            INLINE_INVALIDATION_MAX_BYTES,
+        )
     }
 
     /// Insert `value` or replace the resident only when `admit` accepts what is

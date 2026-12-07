@@ -392,13 +392,24 @@ impl<
         // tries to publish afterward is rejected by `tables_changed_since`.
         self.table_changes.record_change(&table_ref, Instant::now());
 
-        // The walk is proportional to the cache size and never yields, so it
-        // runs on the blocking pool. Survivors are not promoted: the scan
-        // inspects values in place (spiceai/spiceai#12674).
+        // Survivors are not promoted: the scan inspects values in place
+        // (spiceai/spiceai#12674). Either walk below holds the invalidate gate
+        // for its last pass, so a concurrent insert into an already-walked
+        // shard cannot survive this return.
         //
-        // The Spice backend re-scans until its write-epoch is stable under an
-        // invalidate gate, so a concurrent insert into an already-walked shard
-        // cannot survive this return.
+        // A table is invalidated on every write to it, so a cache small enough
+        // to walk in a few microseconds is walked here, without the round trip
+        // through the blocking pool.
+        if let Some(removed) = self.backend.try_invalidate_matching(|value| {
+            crate::resolved_table_match(value.as_table_refs().as_ref(), &table_ref)
+        }) {
+            tracing::debug!("Invalidated {removed} cache entries by scanning the shards in place");
+            return Ok(());
+        }
+
+        // Any other walk is proportional to the cache size and never yields,
+        // so it runs on the blocking pool, where the Spice backend re-scans
+        // until its write-epoch is stable under the invalidate gate.
         let backend = Arc::clone(&self.backend);
         let removed = match tokio::task::spawn_blocking(move || {
             backend.invalidate_matching(|value| {
@@ -441,6 +452,7 @@ mod tests {
     use crate::result::search::{CachedAggregationResult, CachedSearchResult};
 
     use super::*;
+    use crate::backend::spice::INLINE_INVALIDATION_MAX_ENTRIES;
     use arrow::array::{Int32Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
     use rstest::rstest;
@@ -670,7 +682,20 @@ mod tests {
         let driver = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("build runtime");
+        // A cache this small is walked on the calling task, which spawns
+        // nothing that shutdown could cancel, so fill it past that bound.
         let result = driver.block_on(async {
+            for i in 0..=INLINE_INVALIDATION_MAX_ENTRIES {
+                let key = CacheKey::Query(&format!("query_{i}"), None).as_raw_key(cache.hasher());
+                cache
+                    .put_raw_key(&key.as_u64(), create_test_cached_result().await)
+                    .await;
+            }
+            assert_eq!(
+                cache.backend.len().await,
+                INLINE_INVALIDATION_MAX_ENTRIES + 1,
+                "every entry must be resident, or the walk below stays on the calling task"
+            );
             let _entered = shut_down_handle.enter();
             cache
                 .invalidate_for_table(TableReference::bare("test_table"))
@@ -1182,29 +1207,23 @@ mod tests {
         }
     }
 
-    /// The invalidation scan must not run on the runtime worker that called it.
-    ///
-    /// Asserted by observing the thread the scan reads values on rather than by racing a
-    /// concurrently spawned task against it, so the test does not depend on the scan still
-    /// being in flight at any particular moment. When the scan ran inline it read every value
-    /// on the caller's own thread — the Spice backend is in-memory, so none of its futures
-    /// ever return `Poll::Pending` and awaiting them yields at no point, which is why making
-    /// the method `async` alone would not have moved this.
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_pingora_invalidate_for_table_scans_off_the_calling_thread() {
-        let hasher = RandomState::default();
+    /// Fills a cache with `entries` [`ThreadRecordingValue`]s over `test_table`
+    /// and invalidates that table from a current-thread runtime. Returns the
+    /// calling thread, every thread the scan read a value on, and how many
+    /// entries were left.
+    async fn invalidate_recording_scan_threads(
+        entries: usize,
+    ) -> (std::thread::ThreadId, Vec<std::thread::ThreadId>, usize) {
         let cache: LruCache<ThreadRecordingValue, _, _> = LruCache::new(
             1024 * 1024, // 1 MB
             Duration::from_mins(1),
-            hasher,
+            RandomState::default(),
             CachingPolicy::Lru,
             CacheEngine::Pingora,
         );
-
         let scanned_on = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let entry_labels: Vec<String> = (0..16).map(|i| format!("scan_entry_{i}")).collect();
-        for label in &entry_labels {
-            let key = CacheKey::Query(label.as_str(), None).as_raw_key(cache.hasher());
+        for i in 0..entries {
+            let key = CacheKey::Query(&format!("scan_entry_{i}"), None).as_raw_key(cache.hasher());
             cache
                 .put_raw_key(
                     &key.as_u64(),
@@ -1215,19 +1234,54 @@ mod tests {
                 .await;
         }
         cache.checkpoint().await;
+        assert_eq!(
+            cache.backend.len().await,
+            entries,
+            "every entry must be resident before the invalidation"
+        );
 
         // Anything recorded before the invalidation would be an insert-path read, not a scan.
         scanned_on.lock().clear();
         let caller_thread = std::thread::current().id();
-
         cache
             .invalidate_for_table(TableReference::Bare {
                 table: Arc::from("test_table"),
             })
             .await
             .expect("should invalidate cache");
-
         let threads = scanned_on.lock().clone();
+        (caller_thread, threads, cache.backend.len().await)
+    }
+
+    /// A cache small enough to walk in a few microseconds is walked on the
+    /// calling task, without the round trip through the blocking pool, and
+    /// the walk still removes every entry over the table.
+    #[tokio::test(flavor = "current_thread")]
+    async fn invalidate_for_table_walks_a_small_cache_on_the_calling_thread() {
+        let (caller_thread, threads, left) =
+            invalidate_recording_scan_threads(INLINE_INVALIDATION_MAX_ENTRIES).await;
+        assert_eq!(
+            threads,
+            vec![caller_thread; INLINE_INVALIDATION_MAX_ENTRIES],
+            "every value must be read once, on the calling thread"
+        );
+        assert_eq!(left, 0, "every entry over the table must be removed");
+    }
+
+    /// The invalidation scan of a cache over the inline bound must not run on the runtime
+    /// worker that called it.
+    ///
+    /// Asserted by observing the thread the scan reads values on rather than by racing a
+    /// concurrently spawned task against it, so the test does not depend on the scan still
+    /// being in flight at any particular moment. When the scan ran inline it read every value
+    /// on the caller's own thread — the Spice backend is in-memory, so none of its futures
+    /// ever return `Poll::Pending` and awaiting them yields at no point, which is why making
+    /// the method `async` alone would not have moved this.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_pingora_invalidate_for_table_scans_off_the_calling_thread() {
+        let (caller_thread, threads, left) =
+            invalidate_recording_scan_threads(INLINE_INVALIDATION_MAX_ENTRIES + 1).await;
+        assert_eq!(left, 0, "every entry over the table must be removed");
         assert!(
             !threads.is_empty(),
             "the scan read no values, so this test proves nothing about where it ran"

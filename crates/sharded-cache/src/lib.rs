@@ -802,6 +802,44 @@ impl<V: Clone + Send + Sync + 'static, L: EvictionListener> ShardedCache<V, L> {
         removed
     }
 
+    /// [`Self::invalidate_matching`] for a cache small enough to walk on the
+    /// calling thread, and `None`, with nothing removed, for any other.
+    ///
+    /// It walks only when it can take the invalidate gate without waiting and
+    /// the cache then holds at most `max_entries` entries and `max_weight`
+    /// bytes, so the walk, and the drop of what it removes, are bounded by the
+    /// caller. The single pass runs under the gate, as the final pass of
+    /// [`Self::invalidate_matching`] does: no writer can publish until it
+    /// returns, so nothing can land in a shard it has already walked. The
+    /// removed values are dropped after the gate is released.
+    ///
+    /// On `None` the caller runs [`Self::invalidate_matching`] where blocking
+    /// is allowed: a writer held the gate, or the cache was over a bound.
+    pub fn try_invalidate_matching<F>(
+        &self,
+        predicate: F,
+        max_entries: usize,
+        max_weight: u64,
+    ) -> Option<usize>
+    where
+        F: Fn(&V) -> bool,
+    {
+        let gate = self.invalidate_gate.try_write()?;
+        // Every writer publishes under the gate's read side, so neither bound
+        // can be exceeded between this check and the end of the pass.
+        if self.weighted_size() > max_weight || self.len() > max_entries {
+            return None;
+        }
+        let mut drained = Vec::new();
+        let removed = self.invalidate_matching_once_into(&predicate, Some(&mut drained));
+        drop(gate);
+        for value in drained {
+            drop(value);
+            L::on_evict(EvictionReason::Invalidated);
+        }
+        Some(removed)
+    }
+
     fn invalidate_matching_once<F>(&self, predicate: &F) -> usize
     where
         F: Fn(&V) -> bool,
@@ -1977,6 +2015,66 @@ mod tests {
             cache.get(&1).is_none(),
             "seed matching entry must be removed"
         );
+    }
+
+    #[test]
+    fn try_invalidate_matching_walks_a_small_cache_without_promoting_survivors() {
+        let cache = cache(1024, Duration::from_mins(1));
+        for key in [16, 32, 48, 64, 80] {
+            cache.insert(key, TestValue::new(&format!("v{key}")), 1);
+        }
+        assert_eq!(
+            cache.get(&16).map(|v| v.data.clone()),
+            Some("v16".to_string()),
+            "read the oldest so recency no longer matches insertion order"
+        );
+        cache.run_pending_tasks();
+        assert_eq!(cache.keys_in_lru_order(), vec![16, 80, 64, 48, 32]);
+
+        assert_eq!(
+            cache.try_invalidate_matching(|value| value.data == "v48", 5, 5),
+            Some(1),
+            "five one-byte entries are within bounds of five entries and five bytes"
+        );
+        assert_eq!(
+            cache.keys_in_lru_order(),
+            vec![16, 80, 64, 32],
+            "survivors must keep the recency they had before the scan"
+        );
+    }
+
+    #[test]
+    fn try_invalidate_matching_declines_over_a_bound_or_while_a_writer_holds_the_gate() {
+        let cache = cache(1024, Duration::from_mins(1));
+        for key in 0..4u64 {
+            cache.insert(key, TestValue::new("stale"), 10);
+        }
+        assert_eq!(
+            cache.try_invalidate_matching(|_| true, 3, 40),
+            None,
+            "four entries are over a bound of three"
+        );
+        assert_eq!(
+            cache.try_invalidate_matching(|_| true, 4, 39),
+            None,
+            "forty bytes are over a bound of thirty-nine"
+        );
+        {
+            let _writer = cache.invalidate_gate.read();
+            assert_eq!(
+                cache.try_invalidate_matching(|_| true, 4, 40),
+                None,
+                "a writer holds the gate"
+            );
+        }
+        assert_eq!(cache.len(), 4, "a declined walk removes nothing");
+        assert_eq!(
+            cache.try_invalidate_matching(|_| true, 4, 40),
+            Some(4),
+            "at both bounds, with the gate free, the walk runs"
+        );
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.weighted_size(), 0);
     }
 
     #[test]
@@ -3402,6 +3500,30 @@ mod drop_outside_locks_tests {
         assert!(
             removed >= 2,
             "seed plus mid-scan insert must both go, got {removed}"
+        );
+        assert!(
+            !SAW_HELD_GATE.with(Cell::get),
+            "no invalidated value may be dropped while the invalidate gate is held"
+        );
+        PROBE_CACHE.with(|c| c.set(None));
+    }
+
+    /// `try_invalidate_matching` walks under the write gate as well, and must
+    /// likewise drop what it removes only after releasing it.
+    #[test]
+    fn the_inline_invalidation_pass_drops_its_values_outside_the_gate() {
+        let cache = cache();
+        cache.insert(KEY, Probe, 8);
+        PROBE_CACHE.with(|c| c.set(Some(Arc::downgrade(&cache))));
+        SAW_LOCKED_SHARD.with(|f| f.set(None));
+        SAW_HELD_GATE.with(|f| f.set(false));
+
+        let removed = cache.try_invalidate_matching(|_| true, usize::MAX, u64::MAX);
+        assert_eq!(removed, Some(1));
+        assert_eq!(
+            SAW_LOCKED_SHARD.with(Cell::get),
+            Some(false),
+            "the removed value must be dropped, after its shard is unlocked"
         );
         assert!(
             !SAW_HELD_GATE.with(Cell::get),
