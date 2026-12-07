@@ -37,8 +37,7 @@ two are copies, and losing them costs only refetches.
 | **Local disk (warm):** this cache | Raw 1 MiB blocks of data files and deletion vectors | GiB to TB, automatic ([sizing](#sizing)) | Kept | 3,908 q/s, P99 6.4 ms |
 | **Object store (cold):** the location | Every file; the only authoritative copy | Unbounded | Kept | 646 q/s, P99 35 ms |
 
-*Lookups: `spiced` study build of 2026-12-01 (an earlier version of this
-cache), a local S3-compatible store behind a proxy adding 20 ms, 16 clients,
+*Lookups: an earlier version of this cache, a local S3-compatible store behind a proxy adding 20 ms, 16 clients,
 one run per arm, every answer checked. Details under
 [Performance](#performance).*
 
@@ -403,15 +402,14 @@ never a failed query or a wrong row.
 All `spiced` figures: release builds against a local S3-compatible store
 (RustFS) with added latency, on one Apple Silicon machine (16 cores, 64 GiB),
 every answer checked against an independent source (0 wrong in every run).
-None is real S3. Every build named here includes the footer-cache fix
-(#16862: a node keeps the footer of a file it did not write), so that change
-is in both arms of every cache measurement.
+None is real S3. Both arms of every measurement include #16862 (a node keeps
+the footer of a file it did not write).
 
 Figures marked "prototype harness" come from a benchmark of an earlier
 prototype of this design, outside `spiced`, before the slab format and the
 current eviction rule. They are kept only where no newer figure exists.
 
-**Read-through**, `spiced` study build of 2026-12-01 (before the current on-disk
+**Read-through**, an earlier version of this cache (before the current on-disk
 format and write-through), 20 ms added latency, 20 M rows in 8 files (1,468 MiB),
 memory segment cache 256 MiB (data about 5.7× larger), one run per arm:
 
@@ -421,7 +419,7 @@ memory segment cache 256 MiB (data about 5.7× larger), one run per arm:
 | Analytical queries under about 2,100 inserts, updates and deletes per second, writer / reader, q/s | 6.3 / 5.1 | 98 / 37 | not measured |
 | Store reads on the writer, lookup and analytical phases of that run | 69,899 | 3,456 (−95 %) | |
 
-With the memory cache at 16 MiB (data 92× larger), `spiced` `7b9c90b450`,
+With the memory cache at 16 MiB (data 92× larger),
 four runs per arm: 372 → 2,466 q/s, P99 63.7 → 10.8 ms, store reads
 117,136 per minute → 0.
 
@@ -430,7 +428,7 @@ every 5 minutes, about 400 requests per second, 256 MiB memory cache): store
 reads 310,000 → 7,200 per 5 min (−98 %). Throughput and P99 did not change:
 that workload is CPU-bound on filtering whole files, not on storage.
 
-**Write-through**, prototype `a61aab25be` (which also admitted at most 64 MiB
+**Write-through**, a prototype (which also admitted at most 64 MiB
 per upload and answered HEAD locally; the shipped code does neither), S3
 Standard latency, two runs per arm:
 
@@ -446,7 +444,7 @@ All store requests in that CH-benCH run (900 s, one run per arm): no cache
 cache removes only data-file reads; leases, heads, checkpoints, WAL,
 lookup-index runs, lists and writes are the same in every arm.
 
-**Scans and eviction**, `spiced` `40c998875a`, 512 MiB budget, 1,468 MiB of
+**Scans and eviction**, 512 MiB budget, 1,468 MiB of
 data: each full scan writes about 1,280 MiB through the cache. The next hot
 lookup phase refetched 100–121 GETs (118–140 MiB of a 325–372 MiB hot set);
 P50 and P99 did not move; P99.9 was 27.8 ms over the 15 s after the scan
@@ -454,7 +452,7 @@ against 12.8 ms later, the cost confined to about the first second. At
 1,024 MiB the loss fell to 33–77 GETs but did not vanish: a slab mixing
 refilled hot blocks with scan blocks is lost at each scan.
 
-**Index at scale** (index benchmark, cache crate at `168529fdf6`, APFS SSD,
+**Index at scale** (index benchmark of the cache crate, APFS SSD,
 one run per size):
 
 | Entries | Reopen with index | Index lost (full rescan) | Process RSS after reopen |
