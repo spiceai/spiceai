@@ -843,7 +843,7 @@ top-level `ORDER BY … LIMIT`, with ties at the cutoff allowed and floats withi
   `corpus`, `eventually` is one limit for all its queries, counted from the
   first: each retries until then, and one reached after it gets one attempt.
 - **Empty answers.** `expect-empty: true` is required for an empty answer.
-- **Errors.** `expect-error: true` or `"<text>"` expects a rejection.
+- **Errors.** `expect-error: true` or `"<text>"` expects a rejection. Placeholders (`${instances.b.id}`, …) in the text are expanded as in the SQL, as they are in an `http` step's `body-contains`.
 - **Prepared statements.** `parameters: [...]` (including `{binary: "00ff"}` for bytes in hexadecimal) runs the query as a Flight SQL
   prepared statement; `flight-session: <name>` keeps a Flight SQL session.
 
@@ -904,6 +904,11 @@ that matches nothing fails instead of passing vacuously. `count: N`, `'>=N'` or
 `'<=N'` instead requires that many of the reached values to satisfy them:
 `count: '>=1'` is "some row", `count: 0` is "no row". Like the other
 expectations, `json` retries under `eventually` and `consistently`.
+
+Strings in `equals` expand `${…}` placeholders, as a path or body does:
+`{ pointer: /0/writer, equals: '${instances.b.id}' }`. When any assertion
+fails, the failure ends with the whole body, pretty-printed and cut at 16,000
+characters, so it shows everything the assertions saw.
 
 ### Structural plan checks
 
