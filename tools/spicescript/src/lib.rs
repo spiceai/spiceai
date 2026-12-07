@@ -341,9 +341,14 @@ pub async fn run(cli: Args) -> Result<bool> {
         source::duckdb_cli::set_default_version(version)?;
     }
 
+    // Before the downloads below, so an interrupted one removes its directory.
+    cleanup::install_signal_handler();
     // Each base release the selected runs start on, resolved and downloaded
     // once; `--from` replaces them all.
     let mut releases = std::collections::BTreeMap::new();
+    // Each fetched release by version. Its directory is removed when this is
+    // dropped, as `run` returns, after every run that starts on it is over.
+    let mut fetched = std::collections::BTreeMap::<String, release::Fetched>::new();
     if cli.from.is_none() {
         let mut specs = std::collections::BTreeSet::new();
         for script in &scripts {
@@ -356,7 +361,6 @@ pub async fn run(cli: Args) -> Result<bool> {
             anyhow::bail!("--from-release {unused}=…: no selected run starts from `{unused}`");
         }
         let mut list = None;
-        let mut fetched = std::collections::BTreeMap::<String, std::path::PathBuf>::new();
         for spec in specs {
             let (version, how) = if let Some(version) = pins.get(&spec) {
                 (version.clone(), "--from-release")
@@ -369,11 +373,12 @@ pub async fn run(cli: Args) -> Result<bool> {
                 let list = list.as_ref().context("release list was just loaded")?;
                 (list.resolve(&spec)?, "newest recorded")
             };
-            let binary = if let Some(binary) = fetched.get(&version) {
-                binary.clone()
+            let binary = if let Some(base) = fetched.get(&version) {
+                base.binary.clone()
             } else {
-                let binary = release::fetch(&version).await?;
-                fetched.insert(version.clone(), binary.clone());
+                let base = release::fetch(&version).await?;
+                let binary = base.binary.clone();
+                fetched.insert(version.clone(), base);
                 binary
             };
             println!("from {spec}: v{version} ({how}), {}", binary.display());
@@ -397,7 +402,6 @@ pub async fn run(cli: Args) -> Result<bool> {
     if cli.keep {
         cleanup::keep_containers();
     }
-    cleanup::install_signal_handler();
     if let Some(limit) = cli.max_wait {
         runner::set_max_wait(limit);
     }

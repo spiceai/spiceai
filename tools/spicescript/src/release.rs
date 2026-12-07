@@ -211,12 +211,21 @@ fn host_asset() -> Result<String> {
     Ok(format!("spiced_{os}_{arch}.tar.gz"))
 }
 
+/// A base release's `spiced`, and the directory of this process's own it was
+/// unpacked into. The directory lasts as long as this value: hold it until
+/// every instance that starts on `binary` is done.
+pub struct Fetched {
+    pub binary: PathBuf,
+    _scratch: Scratch,
+}
+
 /// The `spiced` of an OSS release for this host. Its archive is downloaded once
 /// into `~/.cache/spicescript/verified/v<version>/`, verified each time it is
-/// used, and unpacked afresh into a directory of this process's own; the
-/// binary is then checked by its `--version`. A cache from before verification
+/// used, and unpacked afresh into a directory of this process's own, which is
+/// removed when the returned [`Fetched`] is dropped; the binary is then checked
+/// by its `--version`. A cache from before verification
 /// (`~/.cache/spicescript/spiced-<version>/`) is never used.
-pub async fn fetch(version: &str) -> Result<PathBuf> {
+pub async fn fetch(version: &str) -> Result<Fetched> {
     ensure!(
         Version::parse(version)?.patch.is_some(),
         "base release '{version}' must be an exact X.Y.Z release"
@@ -225,8 +234,9 @@ pub async fn fetch(version: &str) -> Result<PathBuf> {
     let cache = cache_dir()?.join("verified").join(format!("v{version}"));
     let archive = cache.join(&asset);
     tokio::fs::create_dir_all(&cache).await?;
-    let work = scratch_dir(&format!("spiced-{version}")).await?;
-    let expected = expected_digest(version, &asset, &work).await?;
+    let scratch = scratch_dir(&format!("spiced-{version}")).await?;
+    let work = scratch.path();
+    let expected = expected_digest(version, &asset, work).await?;
     // The copy that is checked is the one unpacked, so another job on the host
     // replacing the cached archive in between changes nothing.
     let local = work.join(&asset);
@@ -255,7 +265,7 @@ pub async fn fetch(version: &str) -> Result<PathBuf> {
         tokio::fs::copy(&local, &staged).await?;
         tokio::fs::rename(&staged, &archive).await?;
     }
-    let binary = unpack(&local, &work).await?;
+    let binary = unpack(&local, work).await?;
     let output = tokio::process::Command::new(&binary)
         .arg("--version")
         .output()
@@ -278,7 +288,10 @@ pub async fn fetch(version: &str) -> Result<PathBuf> {
         output.status,
         text.trim()
     );
-    Ok(binary)
+    Ok(Fetched {
+        binary,
+        _scratch: scratch,
+    })
 }
 
 /// curl flags for a GitHub release download. GitHub's release downloads answer
@@ -502,17 +515,58 @@ async fn check_archive(archive: &Path, expected: &Expected) -> Result<()> {
 /// path can swap the directory between the digest check and the run. On CI it
 /// shares the runner's work directory with the checkout and the binaries built
 /// there, so such a user could replace those as well.
-async fn scratch_dir(name: &str) -> Result<PathBuf> {
+async fn scratch_dir(name: &str) -> Result<Scratch> {
     let base = std::env::var_os("RUNNER_TEMP").map_or_else(std::env::temp_dir, PathBuf::from);
     scratch_dir_in(&base, name).await
 }
 
-/// `<base>/spicescript-<random>/<name>`, where the random directory is created
-/// here and nowhere else (mode 0700 on Unix), so another user of a shared temp
-/// directory cannot create it first and replace what is checked in it before it
-/// runs. The directory is kept: the binary unpacked in it runs after this
-/// returns.
-async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
+/// `<base>/spicescript-<random>/<name>`, a directory of this process's own. It
+/// is removed when this is dropped, and on SIGINT or SIGTERM by
+/// [`crate::cleanup`], since exiting on a signal runs no `Drop`. Only a run
+/// killed outright (SIGKILL) leaves it behind.
+struct Scratch {
+    /// `<base>/spicescript-<random>`; `None` once dropped.
+    root: Option<tempfile::TempDir>,
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(root: tempfile::TempDir, name: &str) -> Self {
+        crate::cleanup::track_dir(root.path());
+        let dir = root.path().join(name);
+        Self {
+            root: Some(root),
+            dir,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        let path = root.path().to_path_buf();
+        // Removed before it is untracked, so a signal in between still finds
+        // it; and a signal's teardown may have removed it first.
+        let removed = root.close();
+        crate::cleanup::untrack_dir(&path);
+        if let Err(e) = removed
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            println!("warning: could not remove {}: {e}", path.display());
+        }
+    }
+}
+
+/// [`Scratch`] under `base`, where the random directory is created here and
+/// nowhere else (mode 0700 on Unix), so another user of a shared temp directory
+/// cannot create it first and replace what is checked in it before it runs.
+async fn scratch_dir_in(base: &Path, name: &str) -> Result<Scratch> {
     let parent = base.to_path_buf();
     let root = tokio::task::spawn_blocking(move || {
         let mut builder = tempfile::Builder::new();
@@ -523,22 +577,19 @@ async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        builder
-            .tempdir_in(&parent)
-            .map(tempfile::TempDir::keep)
-            .with_context(|| {
-                format!(
-                    "Failed to create a scratch directory in {}",
-                    parent.display()
-                )
-            })
+        builder.tempdir_in(&parent).with_context(|| {
+            format!(
+                "Failed to create a scratch directory in {}",
+                parent.display()
+            )
+        })
     })
     .await??;
-    let dir = root.join(name);
-    tokio::fs::create_dir(&dir)
+    let scratch = Scratch::new(root, name);
+    tokio::fs::create_dir(scratch.path())
         .await
-        .with_context(|| format!("Failed to create {}", dir.display()))?;
-    Ok(dir)
+        .with_context(|| format!("Failed to create {}", scratch.path().display()))?;
+    Ok(scratch)
 }
 
 async fn download(version: &str, asset: &str, archive: &Path) -> Result<()> {
@@ -674,11 +725,16 @@ mod tests {
             .expect("scratch dir");
 
         assert_ne!(
-            first, planted,
+            first.path(),
+            planted,
             "the directory planted at the old name is not used"
         );
-        assert_ne!(first, second, "each call gets a directory of its own");
-        for dir in [&first, &second] {
+        assert_ne!(
+            first.path(),
+            second.path(),
+            "each call gets a directory of its own"
+        );
+        for dir in [first.path(), second.path()] {
             assert!(dir.ends_with(name), "{}", dir.display());
             assert_eq!(
                 std::fs::read_dir(dir).expect("read dir").count(),
@@ -702,6 +758,31 @@ mod tests {
             std::fs::read(planted.join("spiced")).expect("planted file"),
             b"planted"
         );
+    }
+
+    // Regression test for #16720: a base release's archive and unpacked
+    // `spiced` (855 MB for v2.4.3 on macOS) must not stay in the temporary
+    // directory once the run that used them is over.
+    #[tokio::test]
+    async fn a_scratch_directory_is_removed_with_everything_in_it_when_dropped() {
+        let base = tempfile::tempdir().expect("base dir");
+        let scratch = scratch_dir_in(base.path(), "spiced-1.2.3")
+            .await
+            .expect("scratch dir");
+        std::fs::write(scratch.path().join("spiced"), b"binary").expect("binary");
+        std::fs::write(scratch.path().join("spiced.tar.gz"), b"archive").expect("archive");
+        let root = scratch.path().parent().expect("a parent").to_path_buf();
+        assert!(root.starts_with(base.path()), "{}", root.display());
+        assert!(scratch.path().join("spiced").is_file());
+
+        drop(scratch);
+
+        assert!(!root.exists(), "{} is removed", root.display());
+        let left: Vec<_> = std::fs::read_dir(base.path())
+            .expect("read base")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "left in the base: {left:?}");
     }
 
     #[test]

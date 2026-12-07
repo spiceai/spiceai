@@ -539,7 +539,9 @@ into a new directory of the run's own under `RUNNER_TEMP` (or the system
 temporary directory), with a random name that only this run creates, readable
 by its user alone. spicescript trusts the path to that temporary directory as
 it trusts the checkout, so `RUNNER_TEMP` and `TMPDIR` must not be on a path
-where other users can rename entries. An older cache,
+where other users can rename entries. The directory is removed when the run
+ends, on SIGINT or SIGTERM too; only a run killed outright (SIGKILL) leaves it
+behind. An older cache,
 `~/.cache/spicescript/spiced-<version>/`, is never used. The binary's
 `--version` is checked too. The output names the release behind each `from:`,
 and each run the release it starts on:

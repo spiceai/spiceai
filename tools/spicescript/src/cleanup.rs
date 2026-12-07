@@ -14,18 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! What this runner started and has not yet torn down: source containers and
-//! `spiced` processes. A script removes them as it ends; this is for the ways a
-//! run can end early. A container dropped while still running (a failed
-//! start, a panic, a cancelled future) is removed in its `Drop`, and SIGINT or
-//! SIGTERM removes everything still here before the runner exits. Only SIGKILL
-//! escapes both, and the next runner's reaper (`reap.rs`) covers that.
+//! What this runner started and has not yet torn down: source containers,
+//! `spiced` processes, and the directories base releases are unpacked into. A
+//! script removes them as it ends; this is for the ways a run can end early. A
+//! container dropped while still running (a failed start, a panic, a cancelled
+//! future) is removed in its `Drop`, and SIGINT or SIGTERM removes everything
+//! still here before the runner exits. Only SIGKILL escapes both; the next
+//! runner's reaper (`reap.rs`) covers its processes and containers, and a base
+//! release's directory stays in `RUNNER_TEMP`, which the runner empties after
+//! each job, or in the system temporary directory.
 //!
 //! The removals here use the `docker` CLI synchronously, since they run in
 //! `Drop` and after a signal, where no async runtime can be relied on.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         LazyLock,
@@ -43,6 +47,8 @@ type ContainerInfo = (String, Option<String>);
 static CONTAINERS: LazyLock<Mutex<HashMap<String, ContainerInfo>>> = LazyLock::new(Mutex::default);
 /// Live `spiced` processes: pid to the HTTP port that identifies them.
 static PROCESSES: LazyLock<Mutex<HashMap<u32, u16>>> = LazyLock::new(Mutex::default);
+/// Directories base releases were unpacked into, removed on a signal.
+static DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// `--keep`: leave source containers running, whatever ends the run.
 static KEEP_CONTAINERS: AtomicBool = AtomicBool::new(false);
 /// Set once a signal has started the teardown: scripts still running may go
@@ -107,6 +113,21 @@ pub fn untrack_process(pid: u32) {
     PROCESSES.lock().remove(&pid);
 }
 
+/// Registers a directory of this run's own for removal on a signal; its owner
+/// removes it otherwise, then calls [`untrack_dir`].
+pub fn track_dir(path: &Path) {
+    // Registered before the check, as containers are: a teardown that set the
+    // flag either drains this entry or is seen here, never neither.
+    DIRS.lock().insert(path.to_path_buf());
+    if SHUTTING_DOWN.load(Ordering::SeqCst) && DIRS.lock().remove(path) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+pub fn untrack_dir(path: &Path) {
+    DIRS.lock().remove(path);
+}
+
 fn remove_container(name: &str, network: Option<&str>) {
     let _ = Command::new("docker")
         .args(["rm", "-f", "-v", name])
@@ -119,8 +140,8 @@ fn remove_container(name: &str, network: Option<&str>) {
     }
 }
 
-/// Kills every tracked `spiced` and removes every tracked container: what a
-/// signal leaves to do.
+/// Kills every tracked `spiced`, removes every tracked directory and container:
+/// what a signal leaves to do.
 fn remove_all() {
     // Registered before draining, so nothing registered later is missed.
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
@@ -133,6 +154,12 @@ fn remove_all() {
         if crate::reap::command_line(raw).is_some_and(|c| crate::spiced::serves_http_on(&c, port)) {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), Signal::SIGKILL);
         }
+    }
+    // After the processes that run binaries from them, and whatever `--keep`
+    // says: it keeps containers, not these.
+    let dirs: Vec<PathBuf> = DIRS.lock().drain().collect();
+    for dir in &dirs {
+        let _ = std::fs::remove_dir_all(dir);
     }
     if KEEP_CONTAINERS.load(Ordering::Relaxed) {
         return;
