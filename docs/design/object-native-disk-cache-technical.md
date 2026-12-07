@@ -106,15 +106,15 @@ Non-goals for v1:
 
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
-| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the cache for exact segments recovers most of it: 3,419–3,530 q/s at 92× ([Open decisions](#open-decisions-and-next-steps)). The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
+| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the cache for exact segments recovers most of it: 3,419–3,530 q/s at 92×. The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
 | **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. This PR does not meet it yet: both share one slab | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
 | **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
 | **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the cache; leaving it to space eviction | What the cache holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
 | **Free space a whole slab at a time, the slab worth least per byte by a read-frequency estimate** | Per-block LRU or W-TinyLFU (`moka`) | Slabs can only be freed whole, so per-block verdicts would be advice. Frequency and LRU were within noise (refetch ratio 1.127 against 1.125, spread 0.013; prototype harness) | [Budget and eviction](#budget-and-eviction) |
 | **Admit every block a read fetches** | A scan rule that streams large reads past the cache | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB cache, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and eviction](#budget-and-eviction) |
-| **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | [Open decisions](#open-decisions-and-next-steps) |
-| **Off by default, one switch** | On by default | On by default once the gates in [Open decisions](#open-decisions-and-next-steps) are met: the figures rerun on the shipped code, two write streams, Linux runs and real S3 | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
+| **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | |
+| **Off by default, one switch** | On by default | On by default once the figures are rerun on the shipped code, two write streams, Linux runs and real S3 | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## How it works
 
@@ -513,26 +513,6 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
   Filesystem detection is Linux-only. A second runtime in one process keeps
   the first runtime's cache.
 - **Backups** of `.spice/data` should exclude `cache/`.
-
-## Open decisions and next steps
-
-In order. "Gate" marks what must be done before the cache is on by default.
-
-| # | Item | What decides it | Gate |
-|---|---|---|---|
-| 1 | The cache benchmark tool, and rerunning the figures in [Performance](#performance) on the shipped code, including against local files | Next PR | Yes |
-| 2 | Two write streams: uploads and read fills in separate slabs, the condition for keeping the slab layout | A `spiced` run with a mixed workload: refetched bytes and hit latency (the benchmark showed a slower hit median with a long-open fill slab) | Yes |
-| 3 | Linux (ext4, XFS) layout runs | Results on macOS may not carry over (per-inode write locking, file-count cost, page cache) | Yes |
-| 4 | Real S3, including a tail policy (first-attempt timeout or hedged GET) | In-region S3 with at least 10,000 samples; also required before `cayenne_vnext` is on by default | Yes |
-| 5 | The first read of an uploaded file during a store outage | Record a modification time at upload, or accept the HEAD | No |
-| 6 | Cost of admitting scans at production budgets | A `spiced` run; a scan rule only if it is material | No |
-| 7 | Eviction: the frequency estimate against evicting the least recently read slab, and the slab size for small budgets | The scan-over-hot-set workload, where a mixed slab is lost at each scan | No |
-| 8 | Exact segment reads from the cache (the "hybrid" reader hook) | Measured at 3,419–3,530 q/s against 2,833–2,943 with data 92× memory; after release | No |
-| 9 | Checkpoint pages (#16923) | A second path rule, the metastore's store wrapped, and reconciliation told which pages are live | No |
-| 10 | Prefetch on a new node or reader | A `spiced` run showing a gain over read-through plus write-through. On the prototype harness, fetching footer ranges at open took the first point lookup's median from 318 to 237 ms; not measured through `spiced`. If it holds, automatic background warm-up with no setting | No |
-| 11 | Sizing from the container's disk entitlement (downward API) | Its own review of the surface | No |
-| 12 | Bounding index memory by the instance's memory | Needed before very large entry counts | No |
-| 13 | Keep-local | Its own Enhancement | No |
 
 ## Reference
 
