@@ -196,7 +196,7 @@ static REGISTRY: std::sync::LazyLock<DashMap<ResolvedTableReference, CdcIngestHa
 
 /// Resolves a dataset name the way SQL does: `orders`, `public.orders` and
 /// `spice.public.orders` name one dataset, and `archive.orders` another.
-fn registry_key(dataset_name: &str) -> ResolvedTableReference {
+pub(crate) fn registry_key(dataset_name: &str) -> ResolvedTableReference {
     TableReference::parse_str(dataset_name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
 }
 
