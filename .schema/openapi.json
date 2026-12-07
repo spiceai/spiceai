@@ -668,6 +668,17 @@
               }
             }
           },
+          "400": {
+            "description": "The request has more than 2048 inputs",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "`input` has 2049 items, and a request may embed at most 2048. Split the input across requests."
+              }
+            }
+          },
           "404": {
             "description": "Model not found",
             "content": {
