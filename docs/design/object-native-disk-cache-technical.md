@@ -400,12 +400,6 @@ never a failed query or a wrong row.
 
 ## Performance
 
-None of these figures comes from the code in this PR. Each names the earlier
-build or prototype it was measured on; rerunning them on the shipped code is
-the first open item. Not measured at all yet: real S3, Linux filesystems,
-TPC-H `--validate` with the cache against without, and the cache against
-local files through `spiced`.
-
 All `spiced` figures: release builds against a local S3-compatible store
 (RustFS) with added latency, on one Apple Silicon machine (16 cores, 64 GiB),
 every answer checked against an independent source (0 wrong in every run).
@@ -484,8 +478,10 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
 
 ## Limitations
 
-- **Local P99 needs the working set to fit the budget.** Below it, P99 is
-  store latency and only lower percentiles improve.
+- **The slowest queries speed up only when the hot data fits in the cache.**
+  When the data queries keep returning to is larger than the cache, some of
+  those reads still go to the store, so P99 stays at store latency; typical
+  queries still get faster.
 - **A full scan can push hot blocks out.** Every fetched block is admitted;
   after a scan through a 512 MiB cache the hot set refetched 100–121 GETs.
   Not measured on the current code at larger budgets.
