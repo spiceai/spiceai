@@ -314,7 +314,7 @@ async fn a_keyed_table_keeps_one_key_per_file_through_compaction() -> TestResult
         .expect_err("a reopen without the key is refused");
     assert!(
         refused.to_string().contains(
-            "its files are partitioned by [tenant, id % 4], but it is configured to partition by []"
+            r#"its files are partitioned by ["tenant", {"slot": "id % 4"}], but it is configured to partition by []"#
         ),
         "{refused}"
     );

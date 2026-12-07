@@ -1915,7 +1915,7 @@ pub(crate) async fn reserve_sequences_in(
     // wrote the dataset) refuses before it changes anything.
     if !allocator.writes.allows() {
         return Err(CatalogError::InvalidOperationNoSource {
-            message: crate::metastore::object_native::not_writer_message(table_name),
+            message: allocator.writes.refusal_during_write(table_name),
         });
     }
 
@@ -40590,6 +40590,26 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// Refuse a write this table may not make now, before any of it is
+    /// planned: another instance writes the dataset, or this one may not write
+    /// from this table yet (see [`crate::catalog::DataWriteGate::refusal`]).
+    /// Refused here, the write changes nothing and leaves nothing behind;
+    /// later checks (sequence reservation, the gated store) stay for a gate
+    /// that closes after planning.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, as an execution error, when this table may not write now.
+    pub fn ensure_writes_allowed(&self) -> datafusion_common::Result<()> {
+        if self.table_writes.allows() {
+            Ok(())
+        } else {
+            Err(DataFusionError::Execution(
+                self.table_writes.refusal(&self.table_metadata.table_name),
+            ))
+        }
+    }
+
     /// How long a replica's scan view serves queries before a query confirms
     /// the head again. Zero by default: every query serves at least each commit
     /// acknowledged before it started, waiting for the first view whose head
@@ -44216,6 +44236,17 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
+            // A write that holds this table's `write_lock` and reads the table
+            // (an UPDATE rereads its rows under the lock) may not write it now:
+            // refuse the write rather than wait for the lock it holds. The
+            // write is already running, and a dual-write has changed its
+            // source by now, so the refusal does not say nothing changed.
+            if super::write_lock_held::holds(&self.write_lock) {
+                return Err(DataFusionError::Execution(
+                    self.table_writes
+                        .refusal_during_write(&self.table_metadata.table_name),
+                ));
+            }
             let guard = self.write_lock.lock().await;
             // A confirmation that found the location unreachable after this
             // query arrived answers this query too: its read went unanswered
@@ -54175,6 +54206,7 @@ impl TableProvider for CayenneTableProvider {
         input: Arc<dyn ExecutionPlan>,
         overwrite: InsertOp,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.ensure_writes_allowed()?;
         let is_s3 = self.data_in_store();
 
         if is_s3 {
@@ -54233,6 +54265,7 @@ impl TableProvider for CayenneTableProvider {
         _state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.ensure_writes_allowed()?;
         if self.file_based_deletes_preferred(&filters) {
             // Inline checkpoint and protected-snapshot listings are resolved
             // inside `FileBasedDeletionSink::delete_from`'s `write_lock` hold —
@@ -54283,6 +54316,10 @@ impl TableProvider for CayenneTableProvider {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        // Before anything else: on a table that may not write, the scan below
+        // confirms the dataset head under `write_lock`, which the update's
+        // execution already holds.
+        self.ensure_writes_allowed()?;
         let schema = self.schema();
         let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
             self.clone_for_write(),

@@ -259,9 +259,11 @@ pub enum Error {
     ))]
     PartitionKeyChanged {
         table: String,
-        /// The expressions of the key the table records; empty when it has none.
+        /// The key the table records, as `partition_by` entries
+        /// ([`crate::metadata::partition_by_entry`]); empty when it has none.
         stored: Vec<String>,
-        /// The expressions of the key it was opened with; empty when it has none.
+        /// The key it was opened with, as `partition_by` entries; empty when it
+        /// has none.
         configured: Vec<String>,
     },
 

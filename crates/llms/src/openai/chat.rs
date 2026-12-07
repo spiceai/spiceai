@@ -77,7 +77,8 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
         })))
     }
 
-    // Custom healthcheck for OpenAI because Azure dosn't support `max_completion_tokens`.
+    // Custom health check that caps the reply length. Reasoning models refuse the deprecated
+    // `max_tokens`, so send `max_completion_tokens` wherever the endpoint accepts it.
     #[expect(deprecated)]
     async fn health(&self) -> Result<(), crate::chat::Error> {
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "health", input = "health");

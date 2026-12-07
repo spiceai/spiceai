@@ -238,15 +238,20 @@ pub(crate) fn resolve_stored_partition_key(
     if matches {
         return Ok(key);
     }
-    let expressions = |spec: &[PartitionSpecField]| {
+    // Named as a dataset writes them, as the refusal of a table in child tables
+    // names its expressions.
+    let entries = |spec: &[PartitionSpecField]| {
         spec.iter()
-            .map(|field| field.expression.clone())
+            .enumerate()
+            .map(|(index, field)| {
+                crate::metadata::partition_by_entry(index, &field.name, &field.expression)
+            })
             .collect::<Vec<_>>()
     };
     Err(super::Error::PartitionKeyChanged {
         table: table_name.to_string(),
-        stored: expressions(stored.unwrap_or_default()),
-        configured: expressions(&key.as_ref().map(PartitionKey::spec).unwrap_or_default()),
+        stored: entries(stored.unwrap_or_default()),
+        configured: entries(&key.as_ref().map(PartitionKey::spec).unwrap_or_default()),
     })
 }
 
@@ -999,7 +1004,7 @@ mod tests {
                 stored, configured, ..
             }) => assert_eq!(
                 (stored, configured),
-                (Vec::<String>::new(), vec!["tenant".to_string()])
+                (Vec::<String>::new(), vec![r#""tenant""#.to_string()])
             ),
             other => panic!("an unpartitioned table refuses a key: {other:?}"),
         }
@@ -1009,7 +1014,10 @@ mod tests {
             }) => assert_eq!(
                 (stored, configured),
                 (
-                    vec!["tenant".to_string(), "ts / 3600".to_string()],
+                    vec![
+                        r#"{"renamed": "tenant"}"#.to_string(),
+                        r#"{"hour": "ts / 3600"}"#.to_string()
+                    ],
                     Vec::<String>::new()
                 )
             ),

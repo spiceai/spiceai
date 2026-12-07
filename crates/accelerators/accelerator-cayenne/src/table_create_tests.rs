@@ -1364,7 +1364,7 @@ async fn a_partitioned_dataset_in_the_location_keeps_its_key_until_reloaded() {
     drop((accelerator, table));
 
     for (expressions, configured) in [
-        (&["id % 8"][..], "'partition_by: [id % 8]'"),
+        (&["id % 8"][..], r#"'partition_by: [{"k0": "id % 8"}]'"#),
         (&[][..], "no 'partition_by'"),
     ] {
         let changed = partitioned_in_location(
@@ -1402,7 +1402,7 @@ async fn a_partitioned_dataset_in_the_location_keeps_its_key_until_reloaded() {
         assert_eq!(
             source.to_string(),
             format!(
-                "Failed to load dataset {name} (cayenne): its acceleration data was written partitioned by [id % 4], but the dataset now sets {configured}. Cayenne does not re-partition existing acceleration data. To keep using the existing data, restore the 'partition_by' it was written with. To apply the new 'partition_by' instead, start Spice once with `acceleration.mode: file_create` to reload the dataset from the source. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+                r#"Failed to load dataset {name} (cayenne): its acceleration data was written with 'partition_by: [{{"k0": "id % 4"}}]', but the dataset now sets {configured}. Cayenne does not re-partition existing acceleration data. To keep using the existing data, set 'partition_by: [{{"k0": "id % 4"}}]'. To apply the new 'partition_by' instead, start Spice once with `acceleration.mode: file_create` to reload the dataset from the source. See: https://spiceai.org/docs/features/data-acceleration/partitioning"#
             ),
             "partition_by {expressions:?}"
         );
