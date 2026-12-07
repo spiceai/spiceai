@@ -89,6 +89,9 @@ pub(crate) struct DatasetLoad {
     name: ResolvedTableReference,
     attempt_lock: Arc<Mutex<()>>,
     token: CancellationToken,
+    /// An apply kept the previous dataset's registration until this load can
+    /// initialize its replacement. Other same-name tables do not qualify.
+    pub(crate) retains_registration: bool,
 }
 
 impl DatasetLoads {
@@ -111,7 +114,15 @@ impl DatasetLoads {
             name,
             attempt_lock: Arc::clone(&entry.attempt_lock),
             token: entry.token.clone(),
+            retains_registration: false,
         }
+    }
+
+    /// Queues a replacement for a registered dataset from the previous app.
+    pub(crate) fn begin_replacing(self: &Arc<Self>, name: &TableReference) -> DatasetLoad {
+        let mut load = self.begin(name);
+        load.retains_registration = true;
+        load
     }
 
     /// Takes the names an apply touched before startup obtained the apply lock.

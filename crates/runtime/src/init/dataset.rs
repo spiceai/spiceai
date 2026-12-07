@@ -332,6 +332,7 @@ impl Runtime {
         };
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
+        self.refuse_invalid_datasets(&app, &valid_datasets).await;
         // An apply can finish before startup reaches this lock. Only skip
         // registered or queued datasets that such an apply took over: an
         // arbitrary same-name catalog table is not this dataset's registration.
@@ -393,7 +394,7 @@ impl Runtime {
         // behind the same load, rather than the first one consuming it.
         let mut localpod_by_parent: HashMap<
             ResolvedTableReference,
-            Vec<(Arc<Dataset>, AcceleratorBootstrap)>,
+            Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
         > = HashMap::new();
 
         for ds in &startup_datasets {
@@ -405,10 +406,15 @@ impl Runtime {
                 }
                 // Error already logged in initialize_datasets_accelerators. The
                 // dataset keeps its error status while its load task retries.
-                Some(Err(err)) => match self.retried_initialization(ds, err) {
-                    Some(bootstrap) => bootstrap,
-                    None => continue,
-                },
+                Some(Err(err)) => {
+                    let Some(bootstrap) = self.retried_initialization(ds, err) else {
+                        self.accelerator_engine_registry
+                            .dataset_will_not_open(&ds.name)
+                            .await;
+                        continue;
+                    };
+                    bootstrap
+                }
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
                     continue;
@@ -416,10 +422,11 @@ impl Runtime {
             };
 
             if let Some(parent) = localpod_parent(ds) {
-                localpod_by_parent
-                    .entry(parent)
-                    .or_default()
-                    .push((Arc::clone(ds), bootstrap_status));
+                localpod_by_parent.entry(parent).or_default().push((
+                    Arc::clone(ds),
+                    bootstrap_status,
+                    false,
+                ));
                 continue;
             }
 
@@ -463,7 +470,7 @@ impl Runtime {
                 chain_done.insert(parent.clone(), parent_done.clone());
             }
             let mut chains = Vec::new();
-            for (ds, bootstrap_status) in children {
+            for (ds, bootstrap_status, retains_registration) in children {
                 let background = parent_background
                     || localpod_chain_pending(&ds, &bootstrap_status, &localpod_by_parent);
                 let name = ds.name.clone();
@@ -472,6 +479,7 @@ impl Runtime {
                     bootstrap_status,
                     &mut localpod_by_parent,
                     ReplacesRegistration::No,
+                    retains_registration,
                     (!background).then_some(&mut chain_done),
                 );
                 if background {
@@ -500,7 +508,7 @@ impl Runtime {
 
         // Whatever is still queued has no chain to a dataset that is loading: its parent is
         // not configured, failed to initialize, or is part of a `localpod` cycle.
-        for (ds, _) in localpod_by_parent.into_values().flatten() {
+        for (ds, _, _) in localpod_by_parent.into_values().flatten() {
             let path_table_ref = TableReference::parse_str(ds.path());
             tracing::error!(
                 "Failed to load localpod dataset '{}': Parent dataset '{}' doesn't exist. \
@@ -1027,6 +1035,25 @@ impl Runtime {
         }
     }
 
+    /// Tell the accelerator engines that each dataset of `app` missing from
+    /// `valid` (its configuration is invalid) will not open, unless a table
+    /// for it is still registered, as one a Spicepod edit made invalid keeps
+    /// serving. Datasets an engine writes together with it then stop waiting
+    /// for it.
+    async fn refuse_invalid_datasets(&self, app: &App, valid: &[Arc<Dataset>]) {
+        let opening: HashSet<&TableReference> = valid.iter().map(|ds| &ds.name).collect();
+        for spicepod_ds in &app.datasets {
+            if let Ok(name) = Dataset::parse_table_reference(&spicepod_ds.name)
+                && !opening.contains(&name)
+                && !self.df.table_exists(&name)
+            {
+                self.accelerator_engine_registry
+                    .dataset_will_not_open(&name)
+                    .await;
+            }
+        }
+    }
+
     async fn load_dataset_with_retry(
         self: &Arc<Self>,
         ds: Arc<Dataset>,
@@ -1061,7 +1088,7 @@ impl Runtime {
         let replacement_pending =
             bootstrap_status.needs_reinitialization() && self.df.table_exists(&ds.name);
         let bootstrap_status = tokio::sync::Mutex::new((bootstrap_status, replacement_pending));
-        let _ = retry(retry_strategy, || async {
+        let outcome = retry(retry_strategy, || async {
             if self.status.is_shutdown() {
                 return Err(RetryError::permanent(
                     crate::Error::UnableToInitializeDataConnector {
@@ -1179,6 +1206,16 @@ impl Runtime {
             }
         })
         .await;
+        let replacement_pending = bootstrap_status.lock().await.1;
+        if let Err(err) = outcome
+            && gives_up_on_dataset(&err)
+            && !self.status.is_shutdown()
+            && !(load.retains_registration && replacement_pending)
+        {
+            self.accelerator_engine_registry
+                .dataset_will_not_open(&ds.name)
+                .await;
+        }
     }
 
     fn snapshot_bootstrap_task_name(name: &TableReference) -> String {
@@ -2981,6 +3018,7 @@ impl Runtime {
         let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
         let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
+        self.refuse_invalid_datasets(new_app, &valid_datasets).await;
 
         // Only the datasets this diff loads or updates are initialized: `mode: file_create`
         // deletes the acceleration state on init, and an unchanged dataset keeps serving from
@@ -3075,7 +3113,7 @@ impl Runtime {
         // consuming it and the rest racing it.
         let mut localpod_by_parent: HashMap<
             ResolvedTableReference,
-            Vec<(Arc<Dataset>, AcceleratorBootstrap)>,
+            Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
         > = HashMap::new();
 
         for ds in &datasets_to_apply {
@@ -3086,6 +3124,15 @@ impl Runtime {
                 // registration until the replacement can initialize.
                 Some(Err(err)) => {
                     if !retries_initialization(err) {
+                        if !existing_datasets
+                            .iter()
+                            .any(|current| current.name == ds.name)
+                            || !self.df.table_exists(&ds.name)
+                        {
+                            self.accelerator_engine_registry
+                                .dataset_will_not_open(&ds.name)
+                                .await;
+                        }
                         continue;
                     }
                     self.df.awaiting_accelerator_reinitialization(&ds.name)
@@ -3126,10 +3173,11 @@ impl Runtime {
                     }
                     self.status
                         .update_dataset(&ds.name, status::ComponentStatus::Initializing);
-                    localpod_by_parent
-                        .entry(parent)
-                        .or_default()
-                        .push((Arc::clone(ds), bootstrap_status));
+                    localpod_by_parent.entry(parent).or_default().push((
+                        Arc::clone(ds),
+                        bootstrap_status,
+                        false,
+                    ));
                     continue;
                 }
 
@@ -3237,11 +3285,17 @@ impl Runtime {
                 );
             }
 
+            let retains_registration = retrying
+                && serving
+                && existing_datasets
+                    .iter()
+                    .any(|current| current.name == ds.name);
             if let Some(parent) = localpod_parent(ds) {
-                localpod_by_parent
-                    .entry(parent)
-                    .or_default()
-                    .push((Arc::clone(ds), bootstrap_status));
+                localpod_by_parent.entry(parent).or_default().push((
+                    Arc::clone(ds),
+                    bootstrap_status,
+                    retains_registration,
+                ));
                 continue;
             }
 
@@ -3250,7 +3304,11 @@ impl Runtime {
             let runtime = Arc::clone(&self);
             let ds_clone = Arc::clone(ds);
             let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-            let load = self.dataset_loads.begin(&ds.name);
+            let load = if retains_registration {
+                self.dataset_loads.begin_replacing(&ds.name)
+            } else {
+                self.dataset_loads.begin(&ds.name)
+            };
             let load_future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                 runtime
                     .load_dataset(ds_clone, bootstrap_status, load_semaphore, load)
@@ -3280,12 +3338,13 @@ impl Runtime {
             let parent_future = added_futures.remove(&parent);
             let chains: Vec<_> = children
                 .into_iter()
-                .map(|(ds, bootstrap_status)| {
+                .map(|(ds, bootstrap_status, retains_registration)| {
                     Arc::clone(&self).localpod_load_chain(
                         ds,
                         bootstrap_status,
                         &mut localpod_by_parent,
                         ReplacesRegistration::Yes,
+                        retains_registration,
                         None,
                     )
                 })
@@ -3359,9 +3418,10 @@ impl Runtime {
         bootstrap_status: AcceleratorBootstrap,
         localpod_by_parent: &mut HashMap<
             ResolvedTableReference,
-            Vec<(Arc<Dataset>, AcceleratorBootstrap)>,
+            Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
         >,
         replaces_registration: ReplacesRegistration,
+        retains_registration: bool,
         mut loaded: Option<&mut HashMap<ResolvedTableReference, CancellationToken>>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let resolved = resolve_table_reference(ds.name.clone());
@@ -3369,12 +3429,13 @@ impl Runtime {
             .remove(&resolved)
             .unwrap_or_default()
             .into_iter()
-            .map(|(child, child_status)| {
+            .map(|(child, child_status, child_retains_registration)| {
                 Arc::clone(&self).localpod_load_chain(
                     child,
                     child_status,
                     localpod_by_parent,
                     replaces_registration,
+                    child_retains_registration,
                     loaded.as_deref_mut(),
                 )
             })
@@ -3383,7 +3444,11 @@ impl Runtime {
         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
         // Registered now rather than once the parent has loaded, so a Spicepod
         // change can supersede the load while it waits.
-        let load = self.dataset_loads.begin(&ds.name);
+        let load = if retains_registration {
+            self.dataset_loads.begin_replacing(&ds.name)
+        } else {
+            self.dataset_loads.begin(&ds.name)
+        };
         Box::pin(async move {
             let name = ds.name.clone();
             {
@@ -3973,6 +4038,17 @@ fn load_failure_log_key(dataset: &TableReference) -> String {
     format!("load failure: {dataset}")
 }
 
+/// Whether `err`, ending a dataset's load retries, means the dataset will not
+/// open in this process: its configuration was refused or its load failed for
+/// good. Not when the runtime shut down, the configuration was replaced, or
+/// the load stopped for any other reason that a later load can undo.
+fn gives_up_on_dataset(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::PermanentDatasetFailure { .. } | Error::AcceleratorInitializationFailed { .. }
+    )
+}
+
 /// Report a refusal and return it as permanent.
 ///
 /// A refusal a retry cannot change must not go back through `load_dataset`'s retry
@@ -4204,13 +4280,16 @@ enum ReplacesRegistration {
 fn localpod_chain_pending(
     ds: &Dataset,
     bootstrap_status: &AcceleratorBootstrap,
-    localpod_by_parent: &HashMap<ResolvedTableReference, Vec<(Arc<Dataset>, AcceleratorBootstrap)>>,
+    localpod_by_parent: &HashMap<
+        ResolvedTableReference,
+        Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
+    >,
 ) -> bool {
     bootstrap_status.is_pending()
         || localpod_by_parent
             .get(&resolve_table_reference(ds.name.clone()))
             .is_some_and(|children| {
-                children.iter().any(|(child, child_status)| {
+                children.iter().any(|(child, child_status, _)| {
                     localpod_chain_pending(child, child_status, localpod_by_parent)
                 })
             })
@@ -4228,13 +4307,16 @@ fn localpod_parent(ds: &Dataset) -> Option<ResolvedTableReference> {
 /// registers nothing until its chain runs, so a `localpod` dataset reading through it must queue
 /// behind it too.
 fn is_queued_localpod(
-    localpod_by_parent: &HashMap<ResolvedTableReference, Vec<(Arc<Dataset>, AcceleratorBootstrap)>>,
+    localpod_by_parent: &HashMap<
+        ResolvedTableReference,
+        Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
+    >,
     name: &ResolvedTableReference,
 ) -> bool {
     localpod_by_parent
         .values()
         .flatten()
-        .any(|(ds, _)| resolve_table_reference(ds.name.clone()) == *name)
+        .any(|(ds, _, _)| resolve_table_reference(ds.name.clone()) == *name)
 }
 
 /// Whether `ds` embeds a column with one of `models`.
@@ -6726,6 +6808,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         // No other instance writes these accelerations.
         async fn release_writer_leases(&self) {}
+
+        fn dataset_will_not_open(&self, _dataset: &TableReference) {}
 
         async fn declare_change_consumer(
             &self,
