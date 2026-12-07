@@ -8,7 +8,8 @@ Status: draft. User-facing surface: Enhancement
 - Each Spice instance keeps a disposable copy of the Cayenne data files it
   reads from an `s3://` `runtime.state.location` on local disk, so reads that
   miss memory are served at local-disk speed, across restarts and (on the
-  writer) through a store outage.
+  writer) through a store outage, except the first read of a file the
+  instance uploaded, which needs one HEAD from the store.
 - It fills two ways: **read-through** (a block a read fetches is kept) and
   **write-through** (a file the instance uploads is kept as it is written).
 - It is a generic `ObjectStore` wrapper that stores 1 MiB byte blocks of
@@ -79,11 +80,14 @@ Goals, in priority order:
    files with their footers, deletion vectors, and the files this instance
    just wrote; checkpoint pages later, without a second cache.
 3. **Data larger than memory at close to local-disk speed**, for lookups and
-   analytical queries, also while rows are inserted, updated and deleted.
+   analytical queries, also while rows are inserted, updated and deleted. The
+   yardstick is reading the same files from local disk; through `spiced`
+   that comparison is not measured yet ([Performance](#performance)).
 4. **A restart keeps the cache.** The first queries after a restart are served
    from disk.
 5. **Lookups on cached data keep answering while the store is slow or down**
-   (on the writer in v1).
+   (on the writer in v1). v1 falls short for a file this instance uploaded:
+   its first read needs one HEAD ([Limitations](#limitations)).
 6. **Nothing to set in the common case.** Disk and memory are bounded, and
    cache work stays off the query path.
 
@@ -103,15 +107,15 @@ Non-goals for v1:
 
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
-| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: warm lookups 3,908 against 4,236 q/s with data 5.7× memory (one run each), 2,833–2,943 against 3,516–3,735 q/s at 92× (three runs each). The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
-| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more | [On-disk format](#on-disk-format) |
+| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the cache for exact segments recovers most of it: 3,419–3,530 q/s at 92× ([Open decisions](#open-decisions-and-next-steps)). The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
+| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. This PR does not meet it yet: both share one slab | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
 | **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
 | **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the cache; leaving it to space eviction | What the cache holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
 | **Free space a whole slab at a time, the slab worth least per byte by a read-frequency estimate** | Per-block LRU or W-TinyLFU (`moka`) | Slabs can only be freed whole, so per-block verdicts would be advice. Frequency and LRU were within noise (refetch ratio 1.127 against 1.125, spread 0.013; prototype harness) | [Budget and eviction](#budget-and-eviction) |
 | **Admit every block a read fetches** | A scan rule that streams large reads past the cache | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB cache, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and eviction](#budget-and-eviction) |
 | **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | [Open decisions](#open-decisions-and-next-steps) |
-| **Off by default, one switch** | On by default | The cache matures behind `cayenne_vnext_disk_cache: enabled` | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
+| **Off by default, one switch** | On by default | On by default once the gates in [Open decisions](#open-decisions-and-next-steps) are met: the figures rerun on the shipped code, two write streams, Linux runs and real S3 | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## How it works
 
@@ -313,28 +317,11 @@ per byte.
 | Size not set, volume size unreadable | An eighth of memory, clamped to 2–16 GiB |
 | Neither set, in a container | An eighth of memory, clamped to 2–16 GiB |
 
-A container sees the node's disk, not its own ephemeral-storage limit, and a
-pod over that limit, or on a node under disk pressure, is evicted by the
-kubelet; hence the memory-based default there (read from the Kubernetes
-documentation, not observed on a cluster). In a container the default is on
-only when the cache directory is on a mount of its own (a persistent volume,
-host path or Docker volume). On the container's root filesystem (`/` when it
-is `overlay`, `aufs` or `fuse-overlayfs`, or any root when a container
-runtime left its mark) or a Kubernetes `emptyDir`, both the node's disk, the
-default stays off with one INFO line, and a path without a size gets the
-eighth of memory. In-memory filesystems (tmpfs, ramfs) and network or remote
-filesystems (NFS, SMB, Ceph, Lustre, 9p, virtiofs, FUSE but not `fuseblk`)
-are refused; detection reads `/proc/self/mountinfo` and is Linux-only. A
-container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
-`/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
-`/` counts as the container's root only when it is an image filesystem, so a
-host's ext4 or XFS root keeps the default. The decision
-is made once at startup (`disk_cache_decision`, `budget_for_mount` and
-`install` in `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`;
-mount classification in `disk_cache_volume`,
-`crates/data-accelerator-api/src/storage.rs`) and the cache opens when the
-first object-native catalog is created. The parameters, defaults and log
-texts are specified in #15971.
+A container sees the node's disk, not its own storage limit, so there the
+default comes from memory, and it applies only when the cache directory is on
+a mount of its own; in-memory and network filesystems are refused. The rules
+are under [Sizing and mount rules](#sizing-and-mount-rules); the parameters
+and log texts are in #15971.
 
 #### Watermarks
 
@@ -413,6 +400,12 @@ never a failed query or a wrong row.
 
 ## Performance
 
+None of these figures comes from the code in this PR. Each names the earlier
+build or prototype it was measured on; rerunning them on the shipped code is
+the first open item. Not measured at all yet: real S3, Linux filesystems,
+TPC-H `--validate` with the cache against without, and the cache against
+local files through `spiced`.
+
 All `spiced` figures: release builds against a local S3-compatible store
 (RustFS) with added latency, on one Apple Silicon machine (16 cores, 64 GiB),
 every answer checked against an independent source (0 wrong in every run).
@@ -484,9 +477,10 @@ small files.
 5.1–5.5 GiB/s and small lookups P99 3–6 ms in every layout; 0 wrong bytes
 after 5 kills per layout; a flipped byte reads as a miss.
 
-Not measured yet: real S3, Linux filesystems, TPC-H `--validate` with the
-cache against without, and the current code's numbers for the cases above
-(the cache benchmark returns in the next PR).
+**Against local files**, prototype harness only (Vortex reader on TPC-H SF10
+`lineitem`, simulated S3 latency): warm point-lookup P99 2.3–2.8 ms with the
+disk cache against 2.1–2.5 ms reading the same files from local disk; with
+the page cache bypassed, 0.85–1.13× of local files at P99.
 
 ## Limitations
 
@@ -508,7 +502,11 @@ cache against without, and the current code's numbers for the cases above
   writer lease cannot be configured).
 - **A file this instance uploaded needs one HEAD on its first read**, for its
   modification time, so that read fails during a store outage even though its
-  blocks are on disk.
+  blocks are on disk. Query reads reach the cache through `get_opts` (the
+  Vortex reader's ranged reads), which returns that time, and an upload
+  records none. After a restart the HEAD is needed again unless a slab
+  holding the file's blocks wrote its index after the first HEAD (code
+  reading, not run).
 - **Nodes can differ for a file deleted out of band** until reconciliation.
 - **Compaction reads fill the writer's cache**, and its retired inputs hold
   budget until the next reconcile.
@@ -524,20 +522,23 @@ cache against without, and the current code's numbers for the cases above
 
 ## Open decisions and next steps
 
-| Item | What decides it |
-|---|---|
-| Two write streams: uploads and read fills in separate slabs, the condition for keeping the slab layout | A `spiced` run with a mixed workload: refetched bytes and hit latency (the benchmark showed a slower hit median with a long-open fill slab) |
-| The cache benchmark tool, and rerunning the figures above on the shipped code | Next PR |
-| Eviction: the frequency estimate against evicting the least recently read slab, and the slab size for small budgets | The scan-over-hot-set workload, where a mixed slab is lost at each scan |
-| Cost of admitting scans at production budgets | A `spiced` run; a scan rule only if it is material |
-| Linux (ext4, XFS) layout runs | Results on macOS may not carry over (per-inode write locking, file-count cost, page cache) |
-| Real S3, including a tail policy (first-attempt timeout or hedged GET) | In-region S3 with at least 10,000 samples; required before `cayenne_vnext` is on by default |
-| Checkpoint pages (#16923) | A second path rule, the metastore's store wrapped, and reconciliation told which pages are live |
-| Exact segment reads from the cache (the "hybrid" reader hook) | Measured at 3,419–3,530 q/s against 2,833–2,943 with data 92× memory; the first follow-up after release |
-| Prefetch on a new node or reader | A `spiced` run showing a gain over read-through plus write-through. On the prototype harness, fetching footer ranges at open took the first point lookup's median from 318 to 237 ms; not measured through `spiced`. If it holds, automatic background warm-up with no setting |
-| Sizing from the container's disk entitlement (downward API) | Its own review of the surface |
-| Bounding index memory by the instance's memory | Needed before very large entry counts |
-| Keep-local | Its own Enhancement |
+In order. "Gate" marks what must be done before the cache is on by default.
+
+| # | Item | What decides it | Gate |
+|---|---|---|---|
+| 1 | The cache benchmark tool, and rerunning the figures in [Performance](#performance) on the shipped code, including against local files | Next PR | Yes |
+| 2 | Two write streams: uploads and read fills in separate slabs, the condition for keeping the slab layout | A `spiced` run with a mixed workload: refetched bytes and hit latency (the benchmark showed a slower hit median with a long-open fill slab) | Yes |
+| 3 | Linux (ext4, XFS) layout runs | Results on macOS may not carry over (per-inode write locking, file-count cost, page cache) | Yes |
+| 4 | Real S3, including a tail policy (first-attempt timeout or hedged GET) | In-region S3 with at least 10,000 samples; also required before `cayenne_vnext` is on by default | Yes |
+| 5 | The first read of an uploaded file during a store outage | Record a modification time at upload, or accept the HEAD | No |
+| 6 | Cost of admitting scans at production budgets | A `spiced` run; a scan rule only if it is material | No |
+| 7 | Eviction: the frequency estimate against evicting the least recently read slab, and the slab size for small budgets | The scan-over-hot-set workload, where a mixed slab is lost at each scan | No |
+| 8 | Exact segment reads from the cache (the "hybrid" reader hook) | Measured at 3,419–3,530 q/s against 2,833–2,943 with data 92× memory; after release | No |
+| 9 | Checkpoint pages (#16923) | A second path rule, the metastore's store wrapped, and reconciliation told which pages are live | No |
+| 10 | Prefetch on a new node or reader | A `spiced` run showing a gain over read-through plus write-through. On the prototype harness, fetching footer ranges at open took the first point lookup's median from 318 to 237 ms; not measured through `spiced`. If it holds, automatic background warm-up with no setting | No |
+| 11 | Sizing from the container's disk entitlement (downward API) | Its own review of the surface | No |
+| 12 | Bounding index memory by the instance's memory | Needed before very large entry counts | No |
+| 13 | Keep-local | Its own Enhancement | No |
 
 ## Reference
 
@@ -662,6 +663,31 @@ slab and writes its index, so the next open reads indexes only. The runtime
 closes the cache at shutdown, after compaction drains and the catalogs close,
 within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
 one slab (at most 256 MiB).
+
+### Sizing and mount rules
+
+A container sees the node's disk, not its own ephemeral-storage limit, and a
+pod over that limit, or on a node under disk pressure, is evicted by the
+kubelet; hence the memory-based default there (read from the Kubernetes
+documentation, not observed on a cluster). In a container the default is on
+only when the cache directory is on a mount of its own (a persistent volume,
+host path or Docker volume). On the container's root filesystem (`/` when it
+is `overlay`, `aufs` or `fuse-overlayfs`, or any root when a container
+runtime left its mark) or a Kubernetes `emptyDir`, both the node's disk, the
+default stays off with one INFO line, and a path without a size gets the
+eighth of memory. In-memory filesystems (tmpfs, ramfs) and network or remote
+filesystems (NFS, SMB, Ceph, Lustre, 9p, virtiofs, FUSE but not `fuseblk`)
+are refused; detection reads `/proc/self/mountinfo` and is Linux-only. A
+container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
+`/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
+`/` counts as the container's root only when it is an image filesystem, so a
+host's ext4 or XFS root keeps the default. The decision
+is made once at startup (`disk_cache_decision`, `budget_for_mount` and
+`install` in `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`;
+mount classification in `disk_cache_volume`,
+`crates/data-accelerator-api/src/storage.rs`) and the cache opens when the
+first object-native catalog is created. The parameters, defaults and log
+texts are specified in #15971.
 
 ### Concurrency
 
