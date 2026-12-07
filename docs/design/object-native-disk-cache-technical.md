@@ -15,8 +15,7 @@ Cayenne and the runtime installs the cache, chooses what it may hold, and
 reconciles it with each table's committed state
 (`crates/cayenne/src/disk_cache.rs`, the object-native catalog, the table
 provider and the Cayenne accelerator's `disk_cache.rs`). Each
-section says which part it describes, and
-[Implementation status](#implementation-status) lists both.
+section says which part it describes.
 
 **How to read it.** The [Summary](#summary) gives the whole design. The
 mechanism follows: [placement](#placement-memory-disk-object-store),
@@ -941,21 +940,7 @@ which with the cache on counts misses only, so it no longer tracks query
 load. The crate's statistics also count bypassed reads, shared-wait timeouts,
 quarantined slabs and the watermarks; these are not published as metrics.
 
-Log lines (**for review**), each built in a function whose text a unit test
-or snapshot asserts:
-
-- INFO when the first object-native catalog opens the cache: ``The Cayenne disk cache for data in 's3://bucket/state/' is on at '/srv/.spice/data/cache/objects': up to 1.6 TiB, half of its volume. Set `runtime.params.cayenne_disk_cache_mb` to change the size, or `cayenne_disk_cache_path` to use another disk. See: <docs>``. In a container: ``… up to 8.0 GiB, an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.cayenne_disk_cache_mb` to change it.``; under a memory limit with no other sign of a container: ``… an eighth of memory, because Spice runs under a memory limit, as in a container, where the volume it sees can be larger than its storage limit. …``; with only the path set: ``… up to 170.0 GiB, most of its volume. Set `runtime.params.cayenne_disk_cache_mb` to limit it.``; with a configured budget, the line ends ``set by `runtime.params.cayenne_disk_cache_mb`. See: <docs>``. When the volume's reserve lowers the capacity: ``The Cayenne disk cache for data in '<location>' is on at '<dir>': 512 MiB of its 64.0 GiB budget (set by `runtime.params.cayenne_disk_cache_mb`), as the cache leaves 15.0 GiB free on its volume (15.5 GiB free now). See: <docs>``. At a capacity of 0, the line begins `The Cayenne disk cache for data in '<location>' has no room` and names the fix.
-- INFO when the first object-native catalog uses a non-`s3://` location with no configured budget: ``The Cayenne disk cache is off: it caches only `s3://` locations, so every read of Cayenne data in '<location>' goes to the object store. See: <docs>``.
-- WARN (INFO when neither setting is given): `The Cayenne disk cache is off: '<dir>' is in memory (tmpfs), and a cache there takes memory queries need, so every read of Cayenne data in '<location>' goes to the object store. Run Spice with its data directory on a local disk, or set `runtime.params.cayenne_disk_cache_path` to one. See: <docs>`, and the same for a network or remote filesystem.
-- INFO in a container when neither setting is given and the cache directory is on the node's disk: ``The Cayenne disk cache is off: '<dir>' is on the container's root filesystem (overlay), whose free space is the node's disk, not this container's storage limit, so every read of Cayenne data in '<location>' goes to the object store. To turn it on, mount a volume and set `runtime.params.cayenne_disk_cache_path` to a folder on it, or set `runtime.params.cayenne_disk_cache_mb` to the most MiB the cache may use here. See: <docs>``; for an `emptyDir`, `is on a Kubernetes emptyDir volume`.
-- WARN when the cache cannot be opened, or its volume's filesystem type cannot be found: `The Cayenne disk cache is off: failed to open it at '<dir>', so every read of Cayenne data in '<location>' goes to the object store. Cause: <error>. See: <docs>`. When its files cannot be read: `The Cayenne disk cache is off for this run: failed to open its files at '<dir>', so every read of Cayenne data in '<location>' goes to the object store. Check the disk that holds '<dir>', or delete '<dir>' to start the cache empty. Cause: <error>. See: <docs>`.
-- WARN when the size is set but the cache cannot apply (no `cayenne_vnext`, a cluster role, no or a non-`s3://` location, a value that is not a number), naming the reason and the fix.
-- WARN, at most once a minute: `The Cayenne disk cache at '<dir>' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '<dir>'. Last cause: <error>. See: <docs>`. When block reads timed out on the disk, the line names both counts: `… had 0 errors (read, fill or evict) and 5 block reads that timed out in the last minute, so …`, with the last cause only when there were errors.
-- WARN, once, when the cache turns itself off because an eviction could not be made durable: `The Cayenne disk cache for data in '<location>' is off until restart because an eviction could not be saved, so reads of that location go to the object store. Restart Spice to turn it back on, and check the disk that holds '<dir>'. Cause: <error>. See: <docs>`
-- WARN, at most once a minute per dataset, when a reconciliation round fails, naming the dataset and what the user observes.
-- WARN when the close at shutdown fails or times out: the next start rescans the last slab; no data is lost.
-- WARN when the open quarantined slabs: `The Cayenne disk cache dropped 1 of 12 cache files in '<dir>' at startup because they failed their checks, so their data will be read from the object store again.`
-- WARN when the open could not rewrite the index of rescanned slabs: `The Cayenne disk cache failed to write the index of 1 cache file in '<dir>' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '<dir>'. Cause: <error>. See: <docs>`
+Log lines and their exact texts are specified in [#15971](https://github.com/spiceai/spiceai/issues/15971) (Logs); each is built in a function whose text a unit test asserts.
 
 ## Performance characteristics
 
@@ -1132,23 +1117,6 @@ rather than a `cayenne_` one. That scope is part of the same review.
   filesystem detection is Linux-only.
 - **One decision per process.** A second runtime in one process keeps the
   first runtime's cache.
-
-## Implementation status
-
-| Part | Where |
-|---|---|
-| Slab store, entry codec, index, tombstones, recovery, quarantine, permissions, directory lock | `crates/object-store-cache` |
-| Read path: blocks, merging, single flight, bounded waits, the write queue, size and metadata from resident blocks | `crates/object-store-cache` |
-| Watermarks with the `max(4 GiB, min(15 %, 64 GiB))` reserve, frequency sketch, reclaim by slab value per byte | `crates/object-store-cache` |
-| Eviction fences, prefix-scoped `evict_unreferenced`, evict before delete, put, copy and rename eviction, per-label statistics, last error | `crates/object-store-cache` |
-| Backend namespace | `StoreIdentity` in `crates/runtime-state-location` |
-| Allowlist binding, process-wide handle, reconciler, fallback and reconcile warnings, close | `crates/cayenne` (`disk_cache.rs`, object-native registry, table provider) |
-| Wrapping the location's data store, metrics | `crates/accelerators/accelerator-cayenne` |
-| Install decision, default budget, tmpfs and remote refusal, startup log lines, shutdown close | `crates/accelerators/accelerator-cayenne` (`disk_cache.rs`), called by `crates/runtime` (`builder.rs`, `lib.rs`) through `DataAccelerator`; `crates/data-accelerator-api` (volume refusal) |
-| Tests | `crates/object-store-cache/tests/`, `crates/cayenne/tests/disk_cache_test.rs`, `test/spicescript/object-native-read-cache.yaml` |
-| Footer cached on read | Separate change below the cache |
-| Cache on against cache off through `spiced` | Measured on RustFS ([Results](#results)); TPC-H, RSS and real S3 not yet |
-| User-facing surface | Awaiting sign-off in [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## Open decisions and follow-ups
 
