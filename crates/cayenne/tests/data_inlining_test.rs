@@ -56,6 +56,7 @@ test_with_backends!(test_pk_upsert_inline_mutation);
 test_with_backends!(test_pk_delete_inline_mutation);
 test_with_backends!(test_pk_auto_checkpoint_preserves_rows);
 test_with_backends!(test_inline_memtable_segment_pressure_checkpoints);
+test_with_backends!(test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed);
 test_with_backends!(test_inline_writer_fallback_preserves_buffered_and_remaining_batches);
 test_with_backends!(test_compaction_runs_after_inline_memtable_checkpoint);
 
@@ -638,6 +639,73 @@ async fn test_inline_memtable_segment_pressure_checkpoints(
     assert_eq!(ids.value(64), 64);
     assert_eq!(names.value(0), "name_0");
     assert_eq!(names.value(64), "name_64");
+
+    Ok(())
+}
+
+/// A write that crosses the segment cap after a checkpoint pass read the corpus,
+/// while that pass still holds its slot, is still checkpointed: its signal marks
+/// the pass dirty, and the pass looks at the corpus again before it ends.
+async fn test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use cayenne::provider::InlineFlushStep;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let (table, ctx) = create_table(&fixture, "inline_segment_cap_race", Arc::clone(&schema)).await?;
+    let table_id = fixture
+        .catalog
+        .get_table("inline_segment_cap_race")
+        .await?
+        .table_id;
+    let row = |row_id: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![row_id])),
+                Arc::new(StringArray::from(vec![format!("name_{row_id}")])),
+            ],
+        )
+    };
+
+    // 64 single-row segments: at the 64-segment cap, not over it.
+    for row_id in 0..63_i64 {
+        common::insert_batch(&table, row(row_id)?).await?;
+    }
+    table.drain_in_flight_maintenance().await?;
+    let mut pass_end = table.hold_inline_flush_at(InlineFlushStep::PassEnd).await;
+    common::insert_batch(&table, row(63)?).await?;
+    // The pass that 64th segment scheduled finds the corpus at the cap and ends,
+    // held before it frees its slot.
+    tokio::time::timeout(std::time::Duration::from_secs(10), pass_end.wait_until_reached())
+        .await
+        .map_err(|_| "the checkpoint pass never reached its end")??;
+
+    // The 65th segment crosses the cap while that pass still holds its slot.
+    common::insert_batch(&table, row(64)?).await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        65,
+        "precondition: nothing is flushed while the pass is held"
+    );
+    drop(pass_end);
+
+    assert_eq!(
+        common::poll_inlined_data_count_zero(&fixture.catalog, &table_id).await?,
+        0,
+        "the 65th segment crossed the cap after the pass read the corpus, so the pass must look again"
+    );
+    ctx.register_table("inline_segment_cap_race", Arc::new(table))?;
+    let got = collect_sorted(&ctx, "SELECT id, name FROM inline_segment_cap_race ORDER BY id").await?;
+    let ids = got
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("id");
+    assert_eq!(ids.values().to_vec(), (0..65_i64).collect::<Vec<_>>());
 
     Ok(())
 }

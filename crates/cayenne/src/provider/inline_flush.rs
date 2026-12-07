@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 
-/// A step of an inline flush a test can hold it in
+/// A step of an inline flush, or of the automatic checkpoint pass that runs
+/// it, a test can hold it in
 /// ([`super::table::CayenneTableProvider::hold_inline_flush_at`]).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,16 +38,20 @@ pub enum InlineFlushStep {
     /// After that commit, before its files are visible and the inline state
     /// flips.
     Publish,
+    /// After an automatic checkpoint pass has finished, whether or not it
+    /// flushed, before it frees its slot for the next pass.
+    PassEnd,
 }
 
 impl InlineFlushStep {
-    const ALL: [Self; 3] = [Self::Encode, Self::Commit, Self::Publish];
+    const ALL: [Self; 4] = [Self::Encode, Self::Commit, Self::Publish, Self::PassEnd];
 
     fn index(self) -> usize {
         match self {
             Self::Encode => 0,
             Self::Commit => 1,
             Self::Publish => 2,
+            Self::PassEnd => 3,
         }
     }
 }

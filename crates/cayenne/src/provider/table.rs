@@ -3244,11 +3244,13 @@ pub struct CayenneTableProvider {
     /// Secondary indexes over a memory-mode table's rows, kept with each
     /// memory-tier segment. `None` in file mode and without `indexes`.
     mem_tier_index: Option<Arc<super::mem_tier_index::MemTierIndexer>>,
-    /// Coalesces inline-memtable checkpoint checks spawned after inline writes.
-    /// The check takes `write_lock` in the background after the scheduling
-    /// writer returns, so inline commits do not hold the writer lock while
-    /// flushing the memtable to Vortex.
-    inline_checkpoint_scheduled: Arc<AtomicBool>,
+    /// Coalescing state of the inline-memtable checkpoint pass spawned after
+    /// inline writes — one of [`COALESCED_TASK_IDLE`], [`COALESCED_TASK_RUNNING`],
+    /// [`COALESCED_TASK_RUNNING_DIRTY`]. The pass takes `write_lock` in the
+    /// background after the scheduling writer returns, so inline commits do not
+    /// hold the writer lock while flushing the memtable to Vortex; a write that
+    /// signals while it runs marks it dirty, so it looks at the corpus again.
+    inline_checkpoint_state: Arc<AtomicU8>,
     /// The gates of the steps of every inline flush; see
     /// [`Self::hold_inline_flush_at`].
     inline_flush_gates: Arc<super::inline_flush::InlineFlushGates>,
@@ -5252,8 +5254,9 @@ static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 const ORPHAN_DV_SWEEP_MAX_BATCH: usize = 4096;
 
 /// State of a coalesced background task — the orphaned-DV sweep
-/// (`orphan_dv_sweep_state`) and the post-write compaction pass
-/// (`post_write_compaction_state`): no task scheduled or running.
+/// (`orphan_dv_sweep_state`), the post-write compaction pass
+/// (`post_write_compaction_state`) and the inline checkpoint pass
+/// (`inline_checkpoint_state`): no task scheduled or running.
 const COALESCED_TASK_IDLE: u8 = 0;
 /// Exactly one task is running and no later signal is outstanding.
 const COALESCED_TASK_RUNNING: u8 = 1;
@@ -5269,7 +5272,8 @@ const COALESCED_TASK_RUNNING_DIRTY: u8 = 2;
 /// runs is dropped and the running pass never re-reads what the signal changed,
 /// so a table that goes idle right after that signal keeps the backlog forever —
 /// an orphan backlog for the sweep, an unconsolidated small-file seed for a
-/// compaction pass that a concurrent append aborted. Recording the signal as
+/// compaction pass that a concurrent append aborted, an inline memtable left over
+/// its caps by a write that landed after the checkpoint pass read the corpus. Recording the signal as
 /// [`COALESCED_TASK_RUNNING_DIRTY`] keeps the at-most-one-task property while
 /// guaranteeing that some pass observes the newest state.
 /// [`COALESCED_TASK_IDLE`] is the only state whose signaller owns the task.
@@ -12652,7 +12656,7 @@ impl CayenneTableProvider {
             lookup_index,
             lookup_index_protected_listings: Arc::default(),
             mem_tier_index,
-            inline_checkpoint_scheduled: Arc::new(AtomicBool::new(false)),
+            inline_checkpoint_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             inline_flush_gates: Arc::default(),
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
             // At open the mem tier is empty, so the metastore count fetched
@@ -15238,7 +15242,7 @@ impl CayenneTableProvider {
             lookup_index: self.lookup_index.as_ref().map(Arc::clone),
             lookup_index_protected_listings: Arc::clone(&self.lookup_index_protected_listings),
             mem_tier_index: self.mem_tier_index.as_ref().map(Arc::clone),
-            inline_checkpoint_scheduled: Arc::clone(&self.inline_checkpoint_scheduled),
+            inline_checkpoint_state: Arc::clone(&self.inline_checkpoint_state),
             inline_flush_gates: Arc::clone(&self.inline_flush_gates),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
@@ -25988,7 +25992,7 @@ impl CayenneTableProvider {
             while self.post_write_compaction_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
                 || self.orphan_dv_sweep_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
                 || self.snapshot_cleanup_scheduled.load(Ordering::Acquire)
-                || self.inline_checkpoint_scheduled.load(Ordering::Acquire)
+                || self.inline_checkpoint_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
                 || self
                     .manifest_rebuild_retry_scheduled
                     .load(Ordering::Acquire)
@@ -26717,83 +26721,81 @@ impl CayenneTableProvider {
     }
 
     pub(crate) fn schedule_inline_checkpoint_if_memtable_pressure_exceeded(&self) {
-        if self.is_maintenance_closed()
-            || self
-                .inline_checkpoint_scheduled
-                .swap(true, Ordering::AcqRel)
-        {
+        if self.is_maintenance_closed() {
+            return;
+        }
+        // Only the idle -> running winner owns the pass. A signal raised while a
+        // pass runs marks it dirty, so that pass looks at the corpus again before
+        // it ends: the write that raised it may have crossed a cap after the pass
+        // read the corpus (see `coalesced_task_state_after_signal`).
+        if !coalesced_task_try_claim(&self.inline_checkpoint_state) {
             return;
         }
         if !self.maintenance_still_admitted() {
-            self.inline_checkpoint_scheduled
-                .store(false, Ordering::Release);
+            self.inline_checkpoint_state
+                .store(COALESCED_TASK_IDLE, Ordering::Release);
             return;
         }
 
         let table = self.clone_for_write();
         tokio::spawn(async move {
-            // Clear the coalescing flag on ANY exit (completion, early return,
-            // panic unwind, or abort-drop) so a stuck flag can never permanently
-            // suppress future checkpoints or hang `drain_in_flight_maintenance`.
-            struct ClearOnDrop(Arc<AtomicBool>);
-            impl Drop for ClearOnDrop {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let clear_on_exit = ClearOnDrop(Arc::clone(&table.inline_checkpoint_scheduled));
+            // Dropped unfinished on any abnormal exit (panic unwind, abort-drop),
+            // it republishes idle, so a stuck state can never suppress future
+            // checkpoints or hang `drain_in_flight_maintenance`.
+            let mut episode = CoalescedTaskEpisode::new(&table.inline_checkpoint_state);
 
             tokio::task::yield_now().await;
-            let result = async {
-                loop {
-                    // Most passes find the corpus under every cap. Deciding
-                    // that before taking `write_lock` keeps the metastore round
-                    // trip off the appends queued on the lock.
-                    if !table.inline_checkpoint_may_be_due().await? {
-                        return Ok::<_, Error>(InlineFlushOutcome::default());
-                    }
-                    let write_guard = table.write_lock_arc().lock_owned().await;
-                    let outcome = table
-                        .checkpoint_inlined_data_if_memtable_pressure_exceeded(write_guard)
-                        .await?;
-                    // A flush lets appends through while it encodes, and those
-                    // found this slot taken and scheduled nothing, so check the
-                    // pressure again while still holding it. Each pass that
-                    // flushes makes progress; the first that finds the corpus
-                    // under its caps ends the loop.
-                    if !outcome.removed || table.is_maintenance_closed() {
-                        return Ok::<_, Error>(outcome);
+            let failed = loop {
+                let result = async {
+                    loop {
+                        // Most passes find the corpus under every cap. Deciding
+                        // that before taking `write_lock` keeps the metastore
+                        // round trip off the appends queued on the lock.
+                        if !table.inline_checkpoint_may_be_due().await? {
+                            return Ok::<_, Error>(InlineFlushOutcome::default());
+                        }
+                        let write_guard = table.write_lock_arc().lock_owned().await;
+                        let outcome = table
+                            .checkpoint_inlined_data_if_memtable_pressure_exceeded(write_guard)
+                            .await?;
+                        // A flush lets appends through while it encodes, so
+                        // check the pressure again while still holding the pass.
+                        // Each pass that flushes makes progress; the first that
+                        // finds the corpus under its caps ends the loop.
+                        if !outcome.removed || table.is_maintenance_closed() {
+                            return Ok::<_, Error>(outcome);
+                        }
                     }
                 }
-            }
-            .await;
+                .await;
 
-            let failed = match result {
-                Ok(_) => false,
-                Err(e) => {
-                    tracing::warn!(
-                        table = table.table_metadata.table_name.as_str(),
-                        "Auto-checkpoint of inline memtable failed: {e}"
-                    );
-                    true
+                let failed = match result {
+                    Ok(_) => false,
+                    Err(e) => {
+                        tracing::warn!(
+                            table = table.table_metadata.table_name.as_str(),
+                            "Auto-checkpoint of inline memtable failed: {e}"
+                        );
+                        true
+                    }
+                };
+                drop(
+                    table
+                        .inline_flush_gates
+                        .enter(super::inline_flush::InlineFlushStep::PassEnd)
+                        .await,
+                );
+                // A pass that failed would fail again; the next signal retries.
+                if failed || table.is_maintenance_closed() {
+                    break failed;
+                }
+                if episode.try_finish() {
+                    break false;
                 }
             };
-
-            // Release the coalescing slot HERE, before the re-check, rather than
-            // letting the guard do it on the way out. Without this an arm that
-            // raced this pass is lost: a `release_pending_inline_tombstone`
-            // firing while the pass is still running loses its `swap(true)` and
-            // schedules nothing, and the clear that follows leaves no task behind
-            // — so a table that goes idle right there stays over budget until its
-            // next write.
-            //
-            // Dropping the guard is what releases the slot, and it MUST be a drop
-            // rather than a bare store: a still-armed guard would fire again when
-            // this task exits and write `false` over a replacement task's `true`,
-            // letting a second pass spawn alongside it and defeating the
-            // coalescing this flag exists to provide. Everything above this point
-            // is still covered against panics; nothing below can panic.
-            drop(clear_on_exit);
+            // Ends the episode if `try_finish` did not, dropping any signal that
+            // arrived during a failed or closed pass. Nothing below can panic.
+            drop(episode);
 
             // Re-arm only where a fresh pass would make progress, so this cannot
             // spin: a pass that deferred on an unpublished staged tombstone would
@@ -79116,11 +79118,11 @@ mod tests {
         let write_guard = provider.write_lock_arc().lock_owned().await;
         provider.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
         assert!(
-            provider.inline_checkpoint_scheduled.load(Ordering::Acquire),
+            provider.inline_checkpoint_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE,
             "precondition: a checkpoint pass was scheduled"
         );
         let finished = tokio::time::timeout(Duration::from_secs(10), async {
-            while provider.inline_checkpoint_scheduled.load(Ordering::Acquire) {
+            while provider.inline_checkpoint_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
