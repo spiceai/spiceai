@@ -6959,6 +6959,39 @@ pub(crate) struct OverwriteRangePlan {
     from_input_head: bool,
 }
 
+/// Runs `prepare` on each batch of `input`, `width` batches at a time, and
+/// yields the prepared batches, or the first error, in input order.
+///
+/// At a width above one each batch is prepared in a task of its own, which is
+/// aborted if the stream is dropped; a panic in `prepare` resumes in the task
+/// polling the stream. At a width of one batches are prepared inline.
+fn prepare_batches_in_order<S, F>(
+    input: S,
+    width: usize,
+    prepare: Arc<F>,
+) -> impl Stream<Item = DataFusionResult<RecordBatch>> + Send
+where
+    S: Stream<Item = DataFusionResult<RecordBatch>> + Send,
+    F: Fn(RecordBatch) -> DataFusionResult<RecordBatch> + Send + Sync + 'static,
+{
+    let width = width.max(1);
+    input
+        .map(move |batch_result| {
+            let prepare = Arc::clone(&prepare);
+            async move {
+                let batch = batch_result?;
+                if width == 1 {
+                    return prepare(batch);
+                }
+                SpawnedTask::spawn(async move { prepare(batch) }.in_current_span())
+                    .join_unwind()
+                    .await
+                    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+            }
+        })
+        .buffered(width)
+}
+
 /// Put `column` first on the shard key so `range_bounds` apply to it. Every
 /// other column is kept so a hash fallback can rebalance a composite key.
 fn lead_with_range_column(shard_key_columns: &mut Vec<String>, column: &str) {
@@ -14305,15 +14338,21 @@ impl CayenneTableProvider {
             // The writer polls this stream as a single coordinated input, so
             // per-batch work done inline here caps the whole write at one core.
             // Each batch's cast and column statistics instead run as their own
-            // task, as many at a time as the write has encode shards: the stage
-            // that feeds the encoders is as wide as the fan-out the
-            // process-wide encode budget allowed them, so a large write does not
-            // crowd out the CPU that concurrent writes to other tables need. A
-            // single-shard write gains nothing from a task and prepares each
-            // batch inline. `buffered` yields the batches in input order, and
+            // task, as many at a time as the encode permits this write holds,
+            // and never more than its encode shards. A maintenance write keeps
+            // more shards than it holds permits, and its permits come from the
+            // maintenance slice, so concurrent maintenance writes together
+            // prepare no more batches at once than that slice allows. These
+            // tasks run beside the encoders and hold no permits of their own.
+            // A single-shard write gains nothing from a task and prepares each
+            // batch inline. Batches reach the sink in input order, and
             // `ConcurrentColumnStats` folds statistics order-independently, so
             // the written data and its statistics are the same as a serial pass.
-            let prepare_width = encode_shards.max(1);
+            let prepare_width = encode_permits
+                .as_ref()
+                .map_or(encode_shards, super::write_budget::EncodePermits::granted)
+                .min(encode_shards)
+                .max(1);
             let prepare_batch = Arc::new(move |batch: RecordBatch| {
                 // Internal compaction reads can come from the query scan path,
                 // whose output schema may intentionally differ from the stored
@@ -14377,21 +14416,7 @@ impl CayenneTableProvider {
                 Ok::<_, DataFusionError>(batch)
             });
 
-            stream
-                .map(move |batch_result| {
-                    let prepare_batch = Arc::clone(&prepare_batch);
-                    async move {
-                        let batch = batch_result?;
-                        if prepare_width == 1 {
-                            return prepare_batch(batch);
-                        }
-                        SpawnedTask::spawn(async move { prepare_batch(batch) }.in_current_span())
-                            .join_unwind()
-                            .await
-                            .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
-                    }
-                })
-                .buffered(prepare_width)
+            prepare_batches_in_order(stream, prepare_width, prepare_batch)
         };
 
         let tracked_stream =
@@ -63952,6 +63977,98 @@ mod tests {
         let mut empty = Vec::new();
         super::lead_with_range_column(&mut empty, "id");
         assert_eq!(empty, vec!["id".to_string()]);
+    }
+
+    fn numbered_batches(count: i64) -> Vec<DataFusionResult<RecordBatch>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        (0..count)
+            .map(|n| {
+                Ok(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(arrow::array::Int64Array::from(vec![n]))],
+                )
+                .expect("one-column batch"))
+            })
+            .collect()
+    }
+
+    fn batch_number(batch: &RecordBatch) -> i64 {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("Int64 column")
+            .value(0)
+    }
+
+    /// The sink sees batches in the order the write produced them, however
+    /// long each takes to prepare: earlier batches here finish last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prepared_batches_keep_input_order_when_earlier_ones_finish_last() {
+        let prepare = Arc::new(|batch: RecordBatch| {
+            let n = batch_number(&batch);
+            std::thread::sleep(Duration::from_millis(
+                u64::try_from(16 - n).expect("n < 16") * 5,
+            ));
+            Ok(batch)
+        });
+        for width in [1, 4] {
+            let order: Vec<i64> = super::prepare_batches_in_order(
+                stream::iter(numbered_batches(16)),
+                width,
+                Arc::clone(&prepare),
+            )
+            .map(|batch| batch_number(&batch.expect("prepared batch")))
+            .collect()
+            .await;
+            assert_eq!(order, (0..16).collect::<Vec<_>>(), "width {width}");
+        }
+    }
+
+    /// A batch that fails to prepare fails the write at that batch: the
+    /// batches before it are yielded and the error follows them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_batch_is_yielded_as_an_error_after_the_batches_before_it() {
+        let prepare = Arc::new(|batch: RecordBatch| {
+            if batch_number(&batch) == 3 {
+                return Err(DataFusionError::Execution("batch 3 failed".to_string()));
+            }
+            Ok(batch)
+        });
+        for width in [1, 4] {
+            let results: Vec<_> = super::prepare_batches_in_order(
+                stream::iter(numbered_batches(8)),
+                width,
+                Arc::clone(&prepare),
+            )
+            .collect()
+            .await;
+            let ok: Vec<i64> = results
+                .iter()
+                .map_while(|r| r.as_ref().ok().map(batch_number))
+                .collect();
+            assert_eq!(ok, vec![0, 1, 2], "width {width}");
+            assert!(
+                matches!(&results[3], Err(e) if e.to_string().contains("batch 3 failed")),
+                "width {width}: {:?}",
+                results[3]
+            );
+        }
+    }
+
+    /// A panic while preparing a batch in its own task reaches the task
+    /// polling the write, as it did when batches were prepared inline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[should_panic(expected = "preparing batch 2 panicked")]
+    async fn a_panic_preparing_a_batch_reaches_the_writer() {
+        let prepare = Arc::new(|batch: RecordBatch| {
+            assert_ne!(batch_number(&batch), 2, "preparing batch 2 panicked");
+            Ok(batch)
+        });
+        let _: Vec<_> =
+            super::prepare_batches_in_order(stream::iter(numbered_batches(8)), 4, prepare)
+                .collect()
+                .await;
     }
 
     #[tokio::test]

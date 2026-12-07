@@ -298,7 +298,14 @@ impl ColumnStatsAccumulator {
     }
 
     /// Update accumulated stats from a `RecordBatch`.
+    ///
+    /// A batch with no rows changes nothing. Its columns carry no bounds, and
+    /// merging a column without bounds clears the bounds the other batches
+    /// built, so folding it would drop them for the whole write.
     pub(crate) fn update(&self, batch: &RecordBatch) {
+        if batch.num_rows() == 0 {
+            return;
+        }
         let Ok(mut state) = self.state.lock() else {
             tracing::warn!("ColumnStatsAccumulator: mutex poisoned in update(), skipping");
             return;
@@ -978,6 +985,58 @@ mod tests {
             concurrent.to_ndv_sketches(),
             single_pass.to_ndv_sketches(),
             "NDV sketches differ from a single pass"
+        );
+    }
+
+    /// A write can carry batches with no rows. Wherever such a batch lands,
+    /// in one pass or folded from concurrent tasks, it must not change the
+    /// statistics the other batches built.
+    #[test]
+    fn an_empty_batch_leaves_the_statistics_unchanged() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let batch = |ids: &[i64], amounts: &[f64]| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.to_vec())),
+                    Arc::new(Float64Array::from(amounts.to_vec())),
+                ],
+            )
+            .expect("batch")
+        };
+        let rows = batch(&[1, 5, 10], &[0.5, 2.5, 5.0]);
+        let empty = batch(&[], &[]);
+
+        let without_empty = ColumnStatsAccumulator::new(&schema).expect("supported schema");
+        without_empty.update(&rows);
+        let expected = without_empty.to_file_statistics_blob_with_row_count();
+
+        let serial = ColumnStatsAccumulator::new(&schema).expect("supported schema");
+        serial.update(&rows);
+        serial.update(&empty);
+        assert_eq!(
+            serial.to_file_statistics_blob_with_row_count(),
+            expected,
+            "an empty batch after the rows changed the statistics"
+        );
+
+        // Two tasks folding at once each take an accumulator of their own, so
+        // the rows and the empty batch land in different ones.
+        let target = Arc::new(ColumnStatsAccumulator::new(&schema).expect("supported schema"));
+        let folder = ConcurrentColumnStats::new(Arc::clone(&target));
+        let rows_local = target.empty_like();
+        rows_local.update(&rows);
+        let empty_local = target.empty_like();
+        empty_local.update(&empty);
+        folder.idle.lock().extend([rows_local, empty_local]);
+        folder.finish();
+        assert_eq!(
+            target.to_file_statistics_blob_with_row_count(),
+            expected,
+            "folding the empty batch apart from the rows changed the statistics"
         );
     }
 
