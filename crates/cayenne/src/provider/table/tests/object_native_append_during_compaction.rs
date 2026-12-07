@@ -363,7 +363,20 @@ async fn an_insert_commits_into_the_snapshot_a_full_rewrite_published_while_it_w
 /// snapshot the rewrite published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_stream_append_publishes_into_the_snapshot_a_rewrite_published_after_it_wrote() {
-    let placed = Placed::seeded("subset_vs_cdc_append").await;
+    change_stream_append_across_a_rewrite("subset_vs_cdc_append", false).await;
+}
+
+/// As above, with an in-place reload from the catalog between the append's
+/// write and the rewrite's commit. The reload finds the snapshot the table
+/// already serves, which replaces no rows, so the append still follows the
+/// rewrite rather than holding it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_stream_append_follows_a_rewrite_after_a_reload_that_found_its_snapshot() {
+    change_stream_append_across_a_rewrite("subset_vs_cdc_append_reloaded", true).await;
+}
+
+async fn change_stream_append_across_a_rewrite(name: &'static str, reload_meanwhile: bool) {
+    let placed = Placed::seeded(name).await;
     let provider = &placed.provider;
     let source = provider.get_current_snapshot_id();
     let rewrite = placed.subset_rewrite().await;
@@ -384,6 +397,12 @@ async fn a_change_stream_append_publishes_into_the_snapshot_a_rewrite_published_
                 .write_cdc_append_stream(stream, &ctx.task_ctx())
                 .await
                 .expect("write the change-stream append");
+            if reload_meanwhile {
+                tokio::time::timeout(Duration::from_secs(30), racer.refresh(&racer))
+                    .await
+                    .expect("the reload does not wait for the written append")
+                    .expect("reload the table from its catalog");
+            }
             *racer_written.lock() = Some(write);
         })
     }));
@@ -579,5 +598,117 @@ async fn a_provider_opened_over_anothers_pins_counts_its_open_writes_as_pinned()
         (true, true, true, false),
         "(the write may follow its own provider's rewrites, the replacement serves the same \
          snapshot, the replacement counts the write as pinned, and not once it ends)"
+    );
+}
+
+/// An `INSERT` on one provider follows that provider's rewrite into the
+/// snapshot the rewrite published, and publishes through that provider. A
+/// provider opened over the first's pins, as a reload's replacement is,
+/// serves the rewrite's snapshot. Its own rewrite of that snapshot must not
+/// leave the `INSERT`'s rows out of the table: either the rewrite waits for
+/// the `INSERT` and declines, or the `INSERT`'s commit lands where the table's
+/// readers see it, now and after a reopen from the store. The replacement
+/// shares the first provider's catalog, as the accelerator's replacement does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_keeps_the_rows_of_an_insert_that_followed_the_provider_it_replaced() {
+    replacement_with_a_followed_insert_open("replacement_vs_followed_insert", true).await;
+}
+
+/// As above, with the replacement on a catalog of its own, which takes the
+/// dataset's log over and so fences every commit of the first provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_on_its_own_catalog_keeps_the_rows_of_an_insert_that_followed_the_provider_it_replaced()
+ {
+    replacement_with_a_followed_insert_open("replacement_own_catalog_vs_followed_insert", false)
+        .await;
+}
+
+async fn replacement_with_a_followed_insert_open(name: &'static str, shared_catalog: bool) {
+    let placed = Placed::seeded(name).await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let (release, insert) = start_held_insert(provider, racing_rows(), &source).await;
+    let first_rewrite = placed.subset_rewrite().await;
+    assert!(
+        first_rewrite.await.expect("the first rewrite runs"),
+        "premise: the first provider's rewrite commits while the INSERT writes"
+    );
+    let rewritten = provider.get_current_snapshot_id();
+    assert_ne!(
+        rewritten, source,
+        "premise: the rewrite replaced the snapshot"
+    );
+    let quiesced_with_the_insert_open =
+        tokio::time::timeout(Duration::from_secs(5), provider.quiesce())
+            .await
+            .is_ok();
+    let catalog: Arc<dyn MetadataCatalog> = if shared_catalog {
+        Arc::clone(&provider.catalog)
+    } else {
+        Arc::new(Placed::open_catalog(&placed.bucket).await)
+    };
+    let ctx = SessionContext::new();
+    let replacement = Placed::builder(&placed.bucket, &placed.data_url, catalog, &ctx)
+        .with_snapshot_dir_pins(provider.snapshot_dir_pins())
+        .open(placed.name)
+        .await
+        .expect("open the replacement over the pins");
+    let replacement_serves_the_rewrite = replacement.get_current_snapshot_id() == rewritten;
+    let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
+    let files = replacement
+        .list_snapshot_files_with_sizes(&rewritten)
+        .await
+        .expect("list the rewritten snapshot");
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: files.iter().map(|(_, size)| *size).sum(),
+    };
+    let replacement_compacted = replacement
+        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &rewritten, generation)
+        .await
+        .expect("the replacement's rewrite runs");
+    release.send(()).expect("the INSERT is still reading");
+    let inserted = insert.await.expect("the INSERT task ran");
+    let rows_now = count_and_sum(&replacement).await;
+    replacement.quiesce().await;
+    let rows_after_reopen = count_and_sum(&placed.reopen().await).await;
+    assert_eq!(
+        (
+            quiesced_with_the_insert_open,
+            replacement_serves_the_rewrite,
+            files.len()
+        ),
+        (true, true, 2),
+        "premise: (the first provider quiesces while its INSERT is open, the replacement \
+         serves the rewrite's snapshot, which holds two files)"
+    );
+    // On the shared catalog the INSERT commits, once the replacement left its
+    // snapshot alone; a replacement on a catalog of its own took the dataset's
+    // log over, which fences the first provider's commit. Either way every row
+    // acknowledged is there: the seeded rows, and the INSERT's once it commits.
+    let committed = inserted.is_ok();
+    let fenced = inserted.as_ref().is_err_and(|error| {
+        error
+            .to_string()
+            .contains("is now written by another instance")
+    });
+    let expected = if committed {
+        every_row()
+    } else {
+        let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+        (seeded, (0..seeded).map(|id| id * 10).sum())
+    };
+    assert_eq!(
+        (
+            replacement_compacted,
+            committed,
+            fenced,
+            rows_now,
+            rows_after_reopen
+        ),
+        (false, shared_catalog, !shared_catalog, expected, expected),
+        "(the replacement's rewrite committed under the open INSERT, the INSERT committed, its \
+         commit was fenced, rows now, rows after a reopen): {inserted:?}"
     );
 }

@@ -12951,16 +12951,22 @@ impl CayenneTableProvider {
         directory: &str,
         target_snapshot_id: &str,
     ) -> Result<()> {
+        // Under the listing fence, which a commit marked unknown held until it
+        // was marked: the catalog may have replaced the snapshot this table
+        // still serves as current, and a commit into it would name files no
+        // reader of the catalog sees. Checked first, so a table that refuses
+        // work until it reloads says so rather than inviting a retry.
+        self.ensure_publication_outcome_known()?;
         if directory != target_snapshot_id
             && !self.final_key_write_may_follow(write_key, target_snapshot_id)
         {
-            // A write begun to follow rewrites that a replacement other than a
-            // rewrite has stranded conflicts, and its caller retries it; any
-            // other mismatch is a caller's error.
+            // A write this table began to follow its rewrites, which a
+            // replacement other than a rewrite has since stranded, conflicts,
+            // and its caller retries it; any other mismatch is a caller's error.
             ensure!(
                 !self
                     .uncommitted_files
-                    .final_key_write_began_following(write_key),
+                    .final_key_write_stranded(write_key, &self.snapshot_lineage),
                 WriteConflictSnafu {
                     table: self.table_metadata.table_name.clone(),
                 }
@@ -12973,11 +12979,6 @@ impl CayenneTableProvider {
             }
             .fail();
         }
-        // Under the listing fence, which a commit marked unknown held until it
-        // was marked: the catalog may have replaced the snapshot this table
-        // still serves as current, and a commit into it would name files no
-        // reader of the catalog sees.
-        self.ensure_publication_outcome_known()?;
         let files = self.uncommitted_files.files(write_key);
         // Its caller publishes the commit in memory without suspending once
         // this returns, so this covers the commit until its publish.

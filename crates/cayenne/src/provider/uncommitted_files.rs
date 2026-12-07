@@ -121,10 +121,15 @@ impl SnapshotLineageStamp {
         }
     }
 
+    /// Whether `counter` is the counter stamped.
+    fn is_of(&self, counter: &Arc<AtomicU64>) -> bool {
+        Arc::ptr_eq(&self.counter, counter)
+    }
+
     /// Whether `counter` is the counter stamped and still reads the value
     /// stamped.
     fn is_current_in(&self, counter: &Arc<AtomicU64>) -> bool {
-        Arc::ptr_eq(&self.counter, counter) && self.value == counter.load(Ordering::Acquire)
+        self.is_of(counter) && self.value == counter.load(Ordering::Acquire)
     }
 }
 
@@ -321,29 +326,36 @@ impl UncommittedFiles {
         );
     }
 
-    /// Whether a write that puts its files at their final keys in `directory`'s
-    /// directory, and can commit into that snapshot only, has begun and not yet
-    /// ended, as the table whose snapshot lineage is `lineage` sees it: one
-    /// begun pinned to it ([`FinalKeyTarget::Pinned`]), one begun to follow
+    /// Whether a write at final keys that a pass replacing the snapshot
+    /// `snapshot` must wait for has begun and not yet ended, as the table whose
+    /// snapshot lineage is `lineage` sees it. That is a write into `snapshot`'s
+    /// directory that can commit into that snapshot only: one begun pinned to
+    /// it ([`FinalKeyTarget::Pinned`]), or one this table began to follow its
     /// rewrites at an earlier value of `lineage`, because a replacement other
-    /// than a rewrite landed since, and one another table began, which
-    /// `lineage`'s table does not publish. A pass that replaces the snapshot
-    /// while one is open leaves the write's files outside the table and its
-    /// commit refused. A write that may still follow the table's rewrites
-    /// ([`Self::final_key_write_follows`]) is not counted: it commits into the
-    /// pass's snapshot.
+    /// than a rewrite landed since. It is also every write another table began
+    /// to follow that table's rewrites, whatever its directory: such a write,
+    /// which a table opened over the other's pins sees, commits through the
+    /// table that began it, into the snapshot that table serves as current,
+    /// which may be `snapshot` after a rewrite this table never saw. A pass
+    /// that replaced the snapshot under any of them would leave the write's
+    /// files outside the table. A write that may still follow this table's
+    /// rewrites ([`Self::final_key_write_follows`]) is not counted: it commits
+    /// into the pass's snapshot.
     pub(crate) fn has_pinned_final_key_write_into(
         &self,
-        directory: &str,
+        snapshot: &str,
         lineage: &Arc<AtomicU64>,
     ) -> bool {
-        self.final_key_writes.lock().values().any(|write| {
-            write.directory == directory
-                && !write
-                    .lineage
-                    .as_ref()
-                    .is_some_and(|stamp| stamp.is_current_in(lineage))
-        })
+        self.final_key_writes
+            .lock()
+            .values()
+            .any(|write| match &write.lineage {
+                None => write.directory == snapshot,
+                Some(stamp) if stamp.is_of(lineage) => {
+                    write.directory == snapshot && !stamp.is_current_in(lineage)
+                }
+                Some(_) => true,
+            })
     }
 
     /// Whether any write that puts its files at their final keys in
@@ -381,13 +393,20 @@ impl UncommittedFiles {
             .is_some_and(|stamp| stamp.is_current_in(lineage))
     }
 
-    /// Whether the write `write_key` is open and began to follow rewrites
-    /// ([`FinalKeyTarget::FollowsRewrites`]), whether or not it still may.
-    pub(crate) fn final_key_write_began_following(&self, write_key: &str) -> bool {
+    /// Whether the write `write_key` is open, began to follow rewrites
+    /// ([`FinalKeyTarget::FollowsRewrites`]) on the table whose snapshot
+    /// lineage is `lineage`, and that lineage has moved since: a replacement
+    /// other than a rewrite stranded it.
+    pub(crate) fn final_key_write_stranded(
+        &self,
+        write_key: &str,
+        lineage: &Arc<AtomicU64>,
+    ) -> bool {
         self.final_key_writes
             .lock()
             .get(write_key)
-            .is_some_and(|write| write.lineage.is_some())
+            .and_then(|write| write.lineage.as_ref())
+            .is_some_and(|stamp| stamp.is_of(lineage) && !stamp.is_current_in(lineage))
     }
 
     /// The commit naming the files of the write `write_key` was accepted.
@@ -719,11 +738,12 @@ mod tests {
         );
     }
 
-    /// Only a write that can commit into the snapshot it writes into and no
-    /// other holds off a pass that replaces that snapshot: one begun pinned,
-    /// one begun to follow rewrites at a lineage the table has left, and one
-    /// another table began, even while both tables' lineages read the same.
-    /// One that may still follow the table's rewrites does not, until it ends.
+    /// A pass that replaces a snapshot is held off by a write that can commit
+    /// into that snapshot only (one begun pinned, or one begun to follow
+    /// rewrites at a lineage the table has left), and by every write another
+    /// table began to follow its own rewrites, whatever snapshot it writes
+    /// into, even while both tables' lineages read the same. One that may still
+    /// follow the table's rewrites does not, until it ends.
     #[test]
     fn only_a_final_key_write_that_cannot_follow_holds_off_its_snapshot() {
         let files = UncommittedFiles::default();
@@ -736,18 +756,22 @@ mod tests {
         );
         assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
         assert!(files.final_key_write_follows("_staging/f", &lineage));
+        assert!(!files.final_key_write_stranded("_staging/f", &lineage));
         assert!(files.has_pinned_final_key_write_into("cur", &other_table));
+        assert!(!files.final_key_write_stranded("_staging/f", &other_table));
         assert!(!files.final_key_write_follows("_staging/f", &other_table));
-        assert!(!files.has_pinned_final_key_write_into("other", &other_table));
+        assert!(files.has_pinned_final_key_write_into("other", &other_table));
         files.begin_final_key_write("_staging/p", "cur", None);
         assert!(files.has_pinned_final_key_write_into("cur", &lineage));
         assert!(!files.has_pinned_final_key_write_into("other", &lineage));
         assert!(!files.final_key_write_follows("_staging/p", &lineage));
         files.end_final_key_write("_staging/p");
         assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.final_key_write_stranded("_staging/p", &lineage));
         lineage.fetch_add(1, Ordering::Release);
         assert!(files.has_pinned_final_key_write_into("cur", &lineage));
         assert!(!files.final_key_write_follows("_staging/f", &lineage));
+        assert!(files.final_key_write_stranded("_staging/f", &lineage));
         files.end_final_key_write("_staging/f");
         assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
         assert!(!files.final_key_write_follows("_staging/f", &lineage));

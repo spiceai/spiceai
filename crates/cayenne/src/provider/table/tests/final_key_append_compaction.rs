@@ -987,20 +987,26 @@ async fn assert_a_rewrite_leaves_a_staged_append_its_snapshot(name: &str, rewrit
                 .expect("the compaction pass runs")
         });
     let kept_while_open = provider.get_current_snapshot_id() == snapshot;
+    // A rewrite still running when the window ends and not held off would
+    // replace the snapshot before this commit, which would then fail: the
+    // pinned append cannot commit anywhere else.
     let committed = staged.commit().await;
-    let compacted_while_open = match finished_while_open {
-        Some(compacted) => compacted,
-        None => {
-            compaction
-                .await
-                .expect("the compaction task ran")
-                .expect("the compaction pass runs");
-            false
-        }
+    let (compacted_while_open, compacted_late) = match finished_while_open {
+        Some(compacted) => (compacted, None),
+        None => (
+            false,
+            Some(
+                compaction
+                    .await
+                    .expect("the compaction task ran")
+                    .expect("the compaction pass runs"),
+            ),
+        ),
     };
     assert!(
         committed.is_ok(),
-        "the staged append commits after the {rewrite:?} rewrite: {committed:?}"
+        "the staged append commits after the {rewrite:?} rewrite (which committed after the \
+         window: {compacted_late:?}): {committed:?}"
     );
     assert_eq!(
         (kept_while_open, compacted_while_open),
