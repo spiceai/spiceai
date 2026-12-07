@@ -62,6 +62,10 @@ impl CatalogConnector for GlueCatalog {
         self
     }
 
+    fn parameters(&self) -> Option<&crate::parameters::Parameters> {
+        Some(&self.params.parameters)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         runtime: Arc<Runtime>,
