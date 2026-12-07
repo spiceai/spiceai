@@ -195,15 +195,18 @@ impl Units {
     /// consumer's, when it shares one, or else its own. The registry (`""`)
     /// is a unit of its own that is never balanced.
     pub(super) fn unit_for(self: &Arc<Self>, dataset: &str, prefix: &Path) -> Arc<UnitLease> {
-        let mut groups = self.groups.write();
         // A dataset refused earlier that opens now, as after a Spicepod edit,
         // is waited for again.
-        if groups.refused.remove(dataset)
-            && let Some(consumer) = groups.consumer_of(dataset).cloned()
-        {
-            let members = groups.members_of(&consumer);
-            self.set_expected(&consumer, members, &groups);
+        if self.groups.read().refused.contains(dataset) {
+            let mut groups = self.groups.write();
+            if groups.refused.remove(dataset)
+                && let Some(consumer) = groups.consumer_of(dataset).cloned()
+            {
+                let members = groups.members_of(&consumer);
+                self.set_expected(&consumer, members, &groups);
+            }
         }
+        let groups = self.groups.read();
         let shared = groups.consumer_of(dataset).is_some();
         let (key, path, expected, label, balanced) = match groups.consumer_of(dataset) {
             Some(consumer) => {

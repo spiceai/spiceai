@@ -317,16 +317,8 @@ impl Runtime {
         self.initialize_views_accelerators(&valid_views).await;
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
-        // A dataset whose configuration is invalid never opens, so the datasets
-        // an engine would write together with it must not wait for it.
-        for spicepod_ds in &app.datasets {
-            let name = TableReference::from(spicepod_ds.name.as_str());
-            if !valid_datasets.iter().any(|ds| ds.name == name) {
-                self.accelerator_engine_registry
-                    .dataset_will_not_open(&name)
-                    .await;
-            }
-        }
+        self.refuse_invalid_datasets(&app, &valid_datasets, &[])
+            .await;
         let startup_datasets = valid_datasets;
 
         // An executor runs the scheduler's spicepod, whose own startup logs these warnings.
@@ -1012,6 +1004,29 @@ impl Runtime {
             () = load_fut => {},
             () = shutdown_token.cancelled() => {},
             () = load.superseded() => {},
+        }
+    }
+
+    /// Tell the accelerator engines that each dataset of `app` missing from
+    /// `valid` (its configuration is invalid) will not open, unless it is in
+    /// `serving`, which a Spicepod edit leaves loaded. Datasets an engine
+    /// writes together with it then stop waiting for it.
+    async fn refuse_invalid_datasets(
+        &self,
+        app: &App,
+        valid: &[Arc<Dataset>],
+        serving: &[Arc<Dataset>],
+    ) {
+        let opening: HashSet<&TableReference> =
+            valid.iter().chain(serving).map(|ds| &ds.name).collect();
+        for spicepod_ds in &app.datasets {
+            if let Ok(name) = Dataset::parse_table_reference(&spicepod_ds.name)
+                && !opening.contains(&name)
+            {
+                self.accelerator_engine_registry
+                    .dataset_will_not_open(&name)
+                    .await;
+            }
         }
     }
 
@@ -2943,6 +2958,8 @@ impl Runtime {
         let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
         let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
+        self.refuse_invalid_datasets(new_app, &valid_datasets, &existing_datasets)
+            .await;
 
         // Only the datasets this diff loads or updates are initialized: `mode: file_create`
         // deletes the acceleration state on init, and an unchanged dataset keeps serving from
@@ -3051,6 +3068,9 @@ impl Runtime {
                         || still_loading.contains(&ds.name) =>
                 {
                     if !retries_initialization(err) {
+                        self.accelerator_engine_registry
+                            .dataset_will_not_open(&ds.name)
+                            .await;
                         continue;
                     }
                     // The superseded load may have registered the table. Unload it
