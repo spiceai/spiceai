@@ -3764,9 +3764,11 @@ impl ExecutionPlan for HttpExec {
                         }
 
                         let num_rows = content_rows.len();
+                        // A request value the query filtered on stays on every page's rows,
+                        // so the filter `DataFusion` applies again keeps them.
                         let batch = exec.create_batch_from_rows(
-                            state.last_page_path.as_deref(),
-                            state.last_page_query.as_deref(),
+                            state.path.as_deref().or(state.last_page_path.as_deref()),
+                            state.query.as_deref().or(state.last_page_query.as_deref()),
                             state.body.as_deref(),
                             state.request_headers.as_deref(),
                             &content_rows,
@@ -3856,8 +3858,8 @@ struct PaginationState {
     request_headers: Option<String>,
     limit: Option<usize>,
     done: bool,
-    /// The actual path/query used for the most recent page fetch.
-    /// Used to populate accurate `request_path`/`request_query` columns.
+    /// The path and query of the most recent page fetch, for the `request_path` and
+    /// `request_query` columns of a request value the query did not filter on.
     last_page_path: Option<String>,
     last_page_query: Option<String>,
     recent_page_urls: VecDeque<String>,
@@ -9824,6 +9826,45 @@ mod tests {
             request_count.load(Ordering::SeqCst) > DEFAULT_PAGINATION_MAX_PAGES,
             "execution should request pages beyond the old safety limit"
         );
+    }
+
+    /// Every page's rows carry the `request_query` the query filtered on, not the
+    /// page's own query string, so the filter `DataFusion` applies again keeps them.
+    #[tokio::test]
+    async fn test_query_param_pagination_rows_keep_the_request_query_filter_value() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::prelude::SessionContext;
+
+        let (base_url, _) = start_query_param_pagination_server(3).await;
+        let provider = HttpTableProvider::new(base_url, Client::new(), "json".to_string(), false)
+            .enable_query_filters(1024)
+            .with_pagination(PaginationConfig {
+                query_params: Some("offset={offset}&limit={limit}".to_string()),
+                page_size: Some(1),
+                data_pointer: Some("/docs".to_string()),
+                max_pages: None,
+                use_link_header: false,
+                ..Default::default()
+            })
+            .expect("pagination config should be valid");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("items", Arc::new(provider))
+            .expect("table should register");
+
+        let results = ctx
+            .sql("SELECT request_query FROM items WHERE request_query = 'region=west'")
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should execute");
+
+        let request_queries: Vec<Option<&str>> = results
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+            .collect();
+        assert_eq!(request_queries, vec![Some("region=west"); 3]);
     }
 
     /// Serve `status` with `body` on every request, counting them, and return the URL to

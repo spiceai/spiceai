@@ -26,6 +26,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{LargeStringArray, StringArray, StringViewArray};
+use arrow::datatypes::DataType;
 use datafusion::common::stats::Statistics;
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::PhysicalExpr;
@@ -34,7 +35,7 @@ use datafusion::{
     config::ConfigOptions,
     error::DataFusionError,
     execution::{SendableRecordBatchStream, TaskContext},
-    physical_expr::expressions::Column,
+    physical_expr::expressions::{CastExpr, Column},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
@@ -133,16 +134,12 @@ fn try_rewrite_hash_join(
                 return Ok(Transformed::no(plan));
             }
             let (left_col_expr, right_col_expr) = &on[0];
-            let Some(left_col) = left_col_expr.downcast_ref::<Column>() else {
+            let Some(name) = http_param_column(join_exec.left(), left_col_expr) else {
                 return Ok(Transformed::no(plan));
             };
             let Some(right_col) = right_col_expr.downcast_ref::<Column>() else {
                 return Ok(Transformed::no(plan));
             };
-            let name = left_col.name().to_string();
-            if !HTTP_REQUEST_PARAM_COLUMNS.contains(&name.as_str()) {
-                return Ok(Transformed::no(plan));
-            }
             if !contains_http_exec(join_exec.left()) {
                 return Ok(Transformed::no(plan));
             }
@@ -162,13 +159,9 @@ fn try_rewrite_hash_join(
             let Some(left_col) = left_col_expr.downcast_ref::<Column>() else {
                 return Ok(Transformed::no(plan));
             };
-            let Some(right_col) = right_col_expr.downcast_ref::<Column>() else {
+            let Some(name) = http_param_column(join_exec.right(), right_col_expr) else {
                 return Ok(Transformed::no(plan));
             };
-            let name = right_col.name().to_string();
-            if !HTTP_REQUEST_PARAM_COLUMNS.contains(&name.as_str()) {
-                return Ok(Transformed::no(plan));
-            }
             if !contains_http_exec(join_exec.right()) {
                 return Ok(Transformed::no(plan));
             }
@@ -259,19 +252,63 @@ fn http_join_param_column(join_exec: &HashJoinExec) -> Option<String> {
     let right_has_http = contains_http_exec(join_exec.right());
 
     if left_has_http && !right_has_http {
-        let col = left_col_expr.downcast_ref::<Column>()?;
-        let name = col.name();
-        if HTTP_REQUEST_PARAM_COLUMNS.contains(&name) {
-            return Some(name.to_string());
-        }
+        http_param_column(join_exec.left(), left_col_expr)
     } else if right_has_http && !left_has_http {
-        let col = right_col_expr.downcast_ref::<Column>()?;
-        let name = col.name();
-        if HTTP_REQUEST_PARAM_COLUMNS.contains(&name) {
-            return Some(name.to_string());
-        }
+        http_param_column(join_exec.right(), right_col_expr)
+    } else {
+        None
     }
-    None
+}
+
+/// The HTTP request column that the join key `key` on `http_side` reads, if any.
+///
+/// `IN (SELECT ...)` over a `Utf8View` or `LargeUtf8` subquery compares the `Utf8`
+/// request column cast to that type, which the planner computes in a projection on
+/// the HTTP side. A cast between string types keeps every value, so that key reads
+/// the request column it casts.
+fn http_param_column(
+    http_side: &Arc<dyn ExecutionPlan>,
+    key: &Arc<dyn PhysicalExpr>,
+) -> Option<String> {
+    let column = key.downcast_ref::<Column>()?;
+    if HTTP_REQUEST_PARAM_COLUMNS.contains(&column.name()) {
+        return Some(column.name().to_string());
+    }
+    let projection = top_projection(http_side)?;
+    let cast = projection
+        .expr()
+        .get(column.index())?
+        .expr
+        .downcast_ref::<CastExpr>()?;
+    if !matches!(
+        cast.cast_type(),
+        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+    ) {
+        return None;
+    }
+    let source = cast.expr().downcast_ref::<Column>()?;
+    HTTP_REQUEST_PARAM_COLUMNS
+        .contains(&source.name())
+        .then(|| source.name().to_string())
+}
+
+/// The first `ProjectionExec` in `plan`, looking through nodes such as
+/// `RepartitionExec` that output the columns of their one input unchanged.
+fn top_projection(plan: &Arc<dyn ExecutionPlan>) -> Option<&ProjectionExec> {
+    let mut plan = plan;
+    loop {
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            return Some(projection);
+        }
+        let children = plan.children();
+        let [child] = children.as_slice() else {
+            return None;
+        };
+        if child.schema() != plan.schema() {
+            return None;
+        }
+        plan = child;
+    }
 }
 
 /// Recursively check whether `plan` or any descendant is an `HttpExec`.
@@ -1265,5 +1302,98 @@ mod tests {
             !contains_http_exec(&mem),
             "should not find HttpExec in memory exec"
         );
+    }
+
+    /// Serve `{"ok":true}` to every request and return the server's URL.
+    async fn start_json_server() -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock server should bind");
+        let address = listener.local_addr().expect("mock server should have addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 1024];
+                    let _ = stream.read(&mut buffer).await;
+                    let body = r#"{"ok":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Url::parse(&format!("http://{address}/items")).expect("mock URL should be valid")
+    }
+
+    /// `CAST(... AS VARCHAR)` makes the subquery `Utf8View`, so the planner compares
+    /// the `Utf8` request column through a cast that a projection on the HTTP side
+    /// computes. The rewrite still sends one request per subquery value, whether the
+    /// join collects its build side or hash-partitions both of its inputs.
+    #[tokio::test]
+    async fn test_in_subquery_of_casted_values_sends_one_request_per_value() {
+        use arrow::array::AsArray;
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        let collect_left = SessionConfig::new().with_target_partitions(4);
+        let partitioned = SessionConfig::new()
+            .with_target_partitions(4)
+            .set_usize(
+                "datafusion.optimizer.hash_join_single_partition_threshold",
+                0,
+            )
+            .set_usize(
+                "datafusion.optimizer.hash_join_single_partition_threshold_rows",
+                0,
+            );
+        for (mode, config) in [("CollectLeft", collect_left), ("Partitioned", partitioned)] {
+            let provider = HttpTableProvider::new(
+                start_json_server().await,
+                Client::new(),
+                "json".to_string(),
+                false,
+            )
+            .enable_query_filters(1024);
+            let state = SessionStateBuilder::new()
+                .with_config(config)
+                .with_default_features()
+                .with_physical_optimizer_rule(Arc::new(HttpParamsPushdown))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            ctx.register_table("items", Arc::new(provider))
+                .expect("table should register");
+            ctx.sql("CREATE TABLE ids (id BIGINT) AS VALUES (1), (2)")
+                .await
+                .expect("ids table should plan")
+                .collect()
+                .await
+                .expect("ids table should be created");
+
+            let results = ctx
+                .sql(
+                    "SELECT request_query FROM items \
+                     WHERE request_query IN (SELECT 'id=' || CAST(id AS VARCHAR) FROM ids)",
+                )
+                .await
+                .expect("query should plan")
+                .collect()
+                .await
+                .expect("query should execute");
+
+            let mut request_queries: Vec<Option<&str>> = results
+                .iter()
+                .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+                .collect();
+            request_queries.sort_unstable();
+            assert_eq!(
+                request_queries,
+                vec![Some("id=1"), Some("id=2")],
+                "{mode} join"
+            );
+        }
     }
 }
