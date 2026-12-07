@@ -1448,7 +1448,10 @@ async fn datalake_catalog_contracts(
     catalog
         .commit_overwrite_to_cold(
             &table_id,
-            &catalog.get_table("datalake_contracts_t").await?.current_snapshot_id,
+            &catalog
+                .get_table("datalake_contracts_t")
+                .await?
+                .current_snapshot_id,
             &uuid::Uuid::now_v7().to_string(),
             &[cold("s3://b/a.vortex", 1), cold("s3://b/b.vortex", 2)],
             ColdTombstoneKeep::Above(10),
@@ -1522,7 +1525,10 @@ async fn datalake_catalog_contracts(
     catalog
         .commit_overwrite_to_cold(
             &table_id,
-            &catalog.get_table("datalake_contracts_t").await?.current_snapshot_id,
+            &catalog
+                .get_table("datalake_contracts_t")
+                .await?
+                .current_snapshot_id,
             &uuid::Uuid::now_v7().to_string(),
             &[cold("s3://b/a.vortex", 1), cold("s3://b/b.vortex", 2)],
             ColdTombstoneKeep::Rewritten {
@@ -1557,7 +1563,10 @@ async fn datalake_catalog_contracts(
     catalog
         .commit_overwrite_to_cold(
             &table_id,
-            &catalog.get_table("datalake_contracts_t").await?.current_snapshot_id,
+            &catalog
+                .get_table("datalake_contracts_t")
+                .await?
+                .current_snapshot_id,
             &uuid::Uuid::now_v7().to_string(),
             &[
                 cold("s3://b/a.vortex", 1),

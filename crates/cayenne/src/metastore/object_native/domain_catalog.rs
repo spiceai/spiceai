@@ -270,9 +270,7 @@ impl MetadataCatalog for Domain {
         read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
-        inner
-            .check_snapshot(table_id, replaced_snapshot_id)
-            .await?;
+        inner.check_snapshot(table_id, replaced_snapshot_id).await?;
         if let Some(read) = read_files {
             inner
                 .check_snapshot_files_read(table_id, replaced_snapshot_id, read)
@@ -549,9 +547,7 @@ impl MetadataCatalog for Domain {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
         let mut inner = self.inner.take().await;
-        inner
-            .check_snapshot(table_id, replaced_snapshot_id)
-            .await?;
+        inner.check_snapshot(table_id, replaced_snapshot_id).await?;
         inner
             .commit(vec![
                 actions::remove_delete_files(table_id, proto::Select::All, &[], None),
@@ -576,9 +572,7 @@ impl MetadataCatalog for Domain {
             validate_uuid("protected snapshot id", id)?;
         }
         let mut inner = self.inner.take().await;
-        inner
-            .check_snapshot(table_id, replaced_snapshot_id)
-            .await?;
+        inner.check_snapshot(table_id, replaced_snapshot_id).await?;
         if let Some(read) = read_files {
             inner
                 .check_snapshot_files_read(table_id, replaced_snapshot_id, read)
@@ -910,18 +904,17 @@ impl MetadataCatalog for Domain {
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
-        read_files: Option<&[String]>,
+        read: Option<crate::catalog::DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
         let mut inner = self.inner.take().await;
-        inner
-            .check_snapshot(table_id, replaced_snapshot_id)
-            .await?;
-        if let Some(read) = read_files {
+        inner.check_snapshot(table_id, replaced_snapshot_id).await?;
+        if let Some(read) = read {
             inner
-                .check_snapshot_files_read(table_id, replaced_snapshot_id, read)
+                .check_snapshot_files_read(table_id, replaced_snapshot_id, read.files)
                 .await?;
+            inner.check_table_state_read(table_id, read).await?;
         }
         for file in cold_files {
             inner.blob(&file.statistics_blob).await?;

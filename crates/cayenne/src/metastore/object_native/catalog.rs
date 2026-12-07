@@ -648,7 +648,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
-        read_files: Option<&[String]>,
+        read: Option<crate::catalog::DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_overwrite_to_cold(
@@ -657,7 +657,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 new_snapshot_id,
                 cold_files,
                 keep,
-                read_files,
+                read,
             )
             .await
     }

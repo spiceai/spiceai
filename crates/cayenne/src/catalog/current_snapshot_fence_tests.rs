@@ -29,8 +29,8 @@ limitations under the License.
 //! file into the snapshot right after that check.
 
 use super::{
-    AFTER_SNAPSHOT_CHECK, CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit,
-    MetadataCatalog, SnapshotCheck, SnapshotCheckHook,
+    AFTER_SNAPSHOT_CHECK, CatalogError, CatalogResult, ClearedTableState, ColdTombstoneKeep,
+    DatalakeMoveRead, MemTierDurableCommit, MetadataCatalog, SnapshotCheck, SnapshotCheckHook,
 };
 use crate::CayenneCatalog;
 use crate::metadata::{CreateTableOptions, InlinedData, SnapshotFile, VortexConfig};
@@ -155,9 +155,7 @@ async fn race(catalog: Arc<dyn MetadataCatalog>, table_id: &str, entry: Entry) -
                         .await
                 });
                 let ended = match tokio::time::timeout(WINDOW, &mut task).await {
-                    Ok(result) => {
-                        Competing::InWindow(result.expect("the replacement task runs"))
-                    }
+                    Ok(result) => Competing::InWindow(result.expect("the replacement task runs")),
                     Err(_) => Competing::Waiting(task),
                 };
                 *replacement.lock() = Some(ended);
@@ -338,7 +336,9 @@ enum Metastore {
 
 /// A fresh catalog of `metastore` holding one table, and the directory a
 /// `SQLite` catalog lives in.
-async fn open(metastore: Metastore) -> (Arc<dyn MetadataCatalog>, String, Option<tempfile::TempDir>) {
+async fn open(
+    metastore: Metastore,
+) -> (Arc<dyn MetadataCatalog>, String, Option<tempfile::TempDir>) {
     match metastore {
         Metastore::Sqlite => {
             let (catalog, table_id, dir) = sqlite_catalog().await;
@@ -430,7 +430,11 @@ async fn replace(
                     replacement,
                     &[],
                     ColdTombstoneKeep::Nothing,
-                    read,
+                    read.map(|files| DatalakeMoveRead {
+                        files,
+                        protected_snapshots: &[],
+                        inlined: &[],
+                    }),
                 )
                 .await
         }
@@ -510,7 +514,11 @@ async fn rewrite_after(
         variant,
         file,
         landed,
-        compared_manifest(rewrite, landed, manifest_of(&catalog, &table_id, &first).await),
+        compared_manifest(
+            rewrite,
+            landed,
+            manifest_of(&catalog, &table_id, &first).await,
+        ),
     )
 }
 
@@ -522,7 +530,12 @@ async fn read_set_contract(metastore: Metastore, rewrite: Rewrite) {
     let read = [READ.to_string()];
     let both = || vec![READ.to_string(), UNREAD.to_string()];
     let landed = |manifest: Vec<String>| {
-        ("ok".to_string(), None, true, compared_manifest(rewrite, true, manifest))
+        (
+            "ok".to_string(),
+            None,
+            true,
+            compared_manifest(rewrite, true, manifest),
+        )
     };
     let cases: [ContractCase<'_>; 5] = [
         (
@@ -630,8 +643,7 @@ async fn read_set_race(metastore: Metastore, rewrite: Rewrite) -> ReadSetRaceOut
     let started = Arc::new(AtomicBool::new(false));
     let commit = Arc::new(parking_lot::Mutex::new(None::<Competing>));
     let hook: SnapshotCheckHook = {
-        let (catalog, table_id, first) =
-            (Arc::clone(&catalog), table_id.clone(), first.clone());
+        let (catalog, table_id, first) = (Arc::clone(&catalog), table_id.clone(), first.clone());
         let (started, commit) = (Arc::clone(&started), Arc::clone(&commit));
         Arc::new(move |check| {
             let (catalog, table_id, first) =
@@ -750,5 +762,282 @@ async fn object_native_datalake_move_holds_a_commit_into_the_snapshot_off_until_
         read_set_race(Metastore::ObjectNative, Rewrite::Datalake).await,
         read_set_race_expected(),
         "{READ_SET_RACE}"
+    );
+}
+
+/// State of a table a datalake move's commit clears besides the snapshot it
+/// replaces.
+#[derive(Clone, Copy, Debug)]
+enum Planted {
+    /// A protected snapshot, registered as a resolved append registers one.
+    ProtectedSnapshot,
+    /// An inline entry.
+    InlineEntry,
+}
+
+impl Planted {
+    fn cleared(self) -> ClearedTableState {
+        match self {
+            Self::ProtectedSnapshot => ClearedTableState::ProtectedSnapshot,
+            Self::InlineEntry => ClearedTableState::InlineEntry,
+        }
+    }
+
+    /// Commits one of these to `table_id`, returning its id.
+    async fn commit(
+        self,
+        catalog: &Arc<dyn MetadataCatalog>,
+        table_id: &str,
+    ) -> CatalogResult<String> {
+        match self {
+            Self::ProtectedSnapshot => {
+                let id = uuid::Uuid::now_v7().to_string();
+                catalog
+                    .set_snapshot_sequence(table_id, &id, 1, None)
+                    .await?;
+                Ok(id)
+            }
+            Self::InlineEntry => catalog.add_inlined_data(inline_row(table_id)).await,
+        }
+    }
+
+    /// Whether `table_id` holds the one with `id`.
+    async fn held(self, catalog: &Arc<dyn MetadataCatalog>, table_id: &str, id: &str) -> bool {
+        match self {
+            Self::ProtectedSnapshot => catalog
+                .get_all_snapshot_sequences(table_id)
+                .await
+                .expect("read the protected snapshots")
+                .contains_key(id),
+            Self::InlineEntry => catalog
+                .get_inlined_data(table_id)
+                .await
+                .expect("read the inline entries")
+                .iter()
+                .any(|entry| entry.inlined_id == id),
+        }
+    }
+}
+
+/// The error variant a datalake move failed with, `"ok"` when it landed, and
+/// what a [`CatalogError::UnreadTableState`] names.
+fn describe_move(result: &CatalogResult<()>) -> (String, Option<(ClearedTableState, String)>) {
+    match result {
+        Err(CatalogError::UnreadTableState { state, id, .. }) => {
+            ("UnreadTableState".to_string(), Some((*state, id.clone())))
+        }
+        other => (describe(other).0, None),
+    }
+}
+
+/// What a datalake move left: [`describe_move`] of its result, whether the
+/// table serves the move's snapshot, and whether the table still holds the
+/// planted state.
+type MoveOutcome = (String, Option<(ClearedTableState, String)>, bool, bool);
+
+/// Plants `planted` in the table, then moves the current snapshot, having read
+/// [`READ`] and, when `read_planted`, the planted state.
+async fn move_after(
+    metastore: Metastore,
+    planted: Planted,
+    read_planted: bool,
+) -> (MoveOutcome, String) {
+    let (catalog, table_id, _dir) = open(metastore).await;
+    let first = current_snapshot(&catalog).await;
+    catalog
+        .upsert_current_snapshot_files(&table_id, &first, &[file_row(&table_id, &first, READ, 10)])
+        .await
+        .expect("record the file the move reads");
+    let id = planted
+        .commit(&catalog, &table_id)
+        .await
+        .expect("plant the state");
+    let second = uuid::Uuid::now_v7().to_string();
+    let files = [READ.to_string()];
+    let ids = if read_planted {
+        vec![id.clone()]
+    } else {
+        Vec::new()
+    };
+    let (protected_snapshots, inlined): (&[String], &[String]) = match planted {
+        Planted::ProtectedSnapshot => (&ids, &[]),
+        Planted::InlineEntry => (&[], &ids),
+    };
+    let result = catalog
+        .commit_overwrite_to_cold(
+            &table_id,
+            &first,
+            &second,
+            &[],
+            ColdTombstoneKeep::Nothing,
+            Some(DatalakeMoveRead {
+                files: &files,
+                protected_snapshots,
+                inlined,
+            }),
+        )
+        .await;
+    let (variant, named) = describe_move(&result);
+    (
+        (
+            variant,
+            named,
+            current_snapshot(&catalog).await == second,
+            planted.held(&catalog, &table_id, &id).await,
+        ),
+        id,
+    )
+}
+
+/// A protected snapshot or an inline entry the move did not read refuses it
+/// and changes nothing; once the move read it, the move lands and clears it.
+async fn move_state_contract(metastore: Metastore) {
+    for planted in [Planted::ProtectedSnapshot, Planted::InlineEntry] {
+        let (refused, id) = move_after(metastore, planted, false).await;
+        assert_eq!(
+            refused,
+            (
+                "UnreadTableState".to_string(),
+                Some((planted.cleared(), id)),
+                false,
+                true
+            ),
+            "{metastore:?} {planted:?} the move did not read: (error, what it names, table \
+             serves the move, table holds the planted state)"
+        );
+        let (landed, _) = move_after(metastore, planted, true).await;
+        assert_eq!(
+            landed,
+            ("ok".to_string(), None, true, false),
+            "{metastore:?} {planted:?} the move read: (error, what it names, table serves the \
+             move, table holds the planted state)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sqlite_datalake_move_lands_only_while_the_table_holds_nothing_it_did_not_read() {
+    move_state_contract(Metastore::Sqlite).await;
+}
+
+#[tokio::test]
+async fn object_native_datalake_move_lands_only_while_the_table_holds_nothing_it_did_not_read() {
+    move_state_contract(Metastore::ObjectNative).await;
+}
+
+/// What a race between a datalake move and a commit of `planted` started
+/// right after the move's check of the table's state left: whether the
+/// commit ended inside the check, [`describe`] of the move's and the commit's
+/// results, whether the table serves the move, and whether it holds the
+/// committed state.
+type MoveRaceOutcome = (bool, String, String, bool, bool);
+
+/// Moves the current snapshot, having read [`READ`] and nothing else, while a
+/// commit of `planted` starts right after the move's check of the table's
+/// state. Held off until the move lands, the commit keeps its rows; let in
+/// between, the move's overwrite would clear them.
+async fn move_state_race(metastore: Metastore, planted: Planted) -> MoveRaceOutcome {
+    let (catalog, table_id, _dir) = open(metastore).await;
+    let first = current_snapshot(&catalog).await;
+    catalog
+        .upsert_current_snapshot_files(&table_id, &first, &[file_row(&table_id, &first, READ, 10)])
+        .await
+        .expect("record the file the move reads");
+    let second = uuid::Uuid::now_v7().to_string();
+
+    let started = Arc::new(AtomicBool::new(false));
+    let commit = Arc::new(parking_lot::Mutex::new(
+        None::<(bool, tokio::task::JoinHandle<CatalogResult<String>>)>,
+    ));
+    let hook: SnapshotCheckHook = {
+        let (catalog, table_id) = (Arc::clone(&catalog), table_id.clone());
+        let (started, commit) = (Arc::clone(&started), Arc::clone(&commit));
+        Arc::new(move |check| {
+            let (catalog, table_id) = (Arc::clone(&catalog), table_id.clone());
+            let (started, commit) = (Arc::clone(&started), Arc::clone(&commit));
+            Box::pin(async move {
+                if check != SnapshotCheck::TableStateRead || started.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let mut task =
+                    tokio::spawn(async move { planted.commit(&catalog, &table_id).await });
+                let in_window = tokio::time::timeout(WINDOW, &mut task).await.is_ok();
+                *commit.lock() = Some((in_window, task));
+            })
+        })
+    };
+    let files = [READ.to_string()];
+    let moved = AFTER_SNAPSHOT_CHECK
+        .scope(
+            hook,
+            catalog.commit_overwrite_to_cold(
+                &table_id,
+                &first,
+                &second,
+                &[],
+                ColdTombstoneKeep::Nothing,
+                Some(DatalakeMoveRead {
+                    files: &files,
+                    protected_snapshots: &[],
+                    inlined: &[],
+                }),
+            ),
+        )
+        .await;
+    let (in_window, task) = commit
+        .lock()
+        .take()
+        .expect("the move ran its check of the table's state and started the commit");
+    let committed = task.await.expect("the commit task runs");
+    let held = match &committed {
+        Ok(id) => planted.held(&catalog, &table_id, id).await,
+        Err(_) => false,
+    };
+    (
+        in_window,
+        describe(&moved).0,
+        describe(&committed.map(|_| ())).0,
+        current_snapshot(&catalog).await == second,
+        held,
+    )
+}
+
+const MOVE_STATE_RACE: &str = "(the commit ended inside the move's check, the move's result, the \
+                               commit's result, table serves the move, table holds the committed \
+                               state)";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_datalake_move_holds_a_protected_snapshot_off_until_it_lands() {
+    assert_eq!(
+        move_state_race(Metastore::Sqlite, Planted::ProtectedSnapshot).await,
+        (false, "ok".to_string(), "ok".to_string(), true, true),
+        "{MOVE_STATE_RACE}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_datalake_move_holds_an_inline_entry_off_until_it_lands() {
+    assert_eq!(
+        move_state_race(Metastore::Sqlite, Planted::InlineEntry).await,
+        (false, "ok".to_string(), "ok".to_string(), true, true),
+        "{MOVE_STATE_RACE}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn object_native_datalake_move_holds_a_protected_snapshot_off_until_it_lands() {
+    assert_eq!(
+        move_state_race(Metastore::ObjectNative, Planted::ProtectedSnapshot).await,
+        (false, "ok".to_string(), "ok".to_string(), true, true),
+        "{MOVE_STATE_RACE}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn object_native_datalake_move_holds_an_inline_entry_off_until_it_lands() {
+    assert_eq!(
+        move_state_race(Metastore::ObjectNative, Planted::InlineEntry).await,
+        (false, "ok".to_string(), "ok".to_string(), true, true),
+        "{MOVE_STATE_RACE}"
     );
 }

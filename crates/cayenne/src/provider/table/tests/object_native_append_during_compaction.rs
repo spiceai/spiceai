@@ -31,6 +31,7 @@ use crate::provider::uncommitted_files::FinalKeyTarget;
 use arrow::array::Int64Array;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
 
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
@@ -76,15 +77,28 @@ struct Placed {
     _datalake: Option<tempfile::TempDir>,
 }
 
+/// What a [`Placed`] table has besides what [`Placed::seeded`] gives it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shape {
+    /// A datalake tier in a local directory that one warm file fills, moved
+    /// to only when a test asks.
+    datalake: bool,
+    /// Upserts on its key, so an `INSERT` is a resolved append, which commits
+    /// a protected snapshot of its own. The seed is compacted into the current
+    /// snapshot.
+    upsert: bool,
+    /// Keeps small writes inline. The seed is flushed into the current
+    /// snapshot.
+    inline: bool,
+}
+
 impl Placed {
     async fn seeded(name: &'static str) -> Self {
-        Self::seeded_with(name, false).await
+        Self::seeded_with(name, Shape::default()).await
     }
 
-    /// As [`Self::seeded`]; with `datalake`, the table also has a datalake
-    /// tier in a local directory that one warm file fills, moved to only when
-    /// a test asks.
-    async fn seeded_with(name: &'static str, datalake: bool) -> Self {
+    /// As [`Self::seeded`], with `shape`.
+    async fn seeded_with(name: &'static str, shape: Shape) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = Self::open_catalog(&bucket).await;
         catalog.init().await.expect("init the catalog");
@@ -94,12 +108,25 @@ impl Placed {
             new_dataset_folder(name)
         );
         let ctx = SessionContext::new();
+        let inline = VortexConfig::default();
         let mut vortex_config = VortexConfig {
             deletion_mode: DeletionMode::Key,
             cdc_durability: CdcDurability::File,
-            inline_max_rows: 0,
-            inline_max_bytes: 0,
-            inline_max_buffer_bytes: 0,
+            inline_max_rows: if shape.inline {
+                inline.inline_max_rows
+            } else {
+                0
+            },
+            inline_max_bytes: if shape.inline {
+                inline.inline_max_bytes
+            } else {
+                0
+            },
+            inline_max_buffer_bytes: if shape.inline {
+                inline.inline_max_buffer_bytes
+            } else {
+                0
+            },
             compaction_background_interval_ms: 3_600_000,
             // No pass runs unprompted: each test drives its own rewrite.
             compaction_trigger_files: 1_000,
@@ -108,7 +135,9 @@ impl Placed {
             stream_publish_interval_ms: 0,
             ..VortexConfig::default()
         };
-        let datalake = datalake.then(|| tempfile::tempdir().expect("a datalake directory"));
+        let datalake = shape
+            .datalake
+            .then(|| tempfile::tempdir().expect("a datalake directory"));
         if let Some(dir) = &datalake {
             vortex_config.cold_tier_location = Some(format!("file://{}", dir.path().display()));
             vortex_config.cold_tier_warm_max_files = 1;
@@ -120,7 +149,9 @@ impl Placed {
                 table_name: name.to_string(),
                 schema: schema(),
                 primary_key: vec!["id".to_string()],
-                on_conflict: None,
+                on_conflict: shape
+                    .upsert
+                    .then(|| OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))),
                 base_path: data_url.clone(),
                 partition_column: None,
                 vortex_config,
@@ -133,6 +164,18 @@ impl Placed {
         );
         for k in 0..SEEDED_WRITES {
             insert_batch(&provider, rows(k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+        }
+        if shape.upsert {
+            provider
+                .force_full_compaction()
+                .await
+                .expect("compact the seed's protected snapshots into the current snapshot");
+        }
+        if shape.inline {
+            provider
+                .checkpoint_inlined_data()
+                .await
+                .expect("flush the seed's inline rows into the current snapshot");
         }
         Self {
             name,
@@ -227,6 +270,8 @@ impl Placed {
 struct HeldOpen {
     batch: RecordBatch,
     release: ParkingMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// Set once the `INSERT` executes its source.
+    reading: Arc<AtomicBool>,
 }
 
 impl PartitionStream for HeldOpen {
@@ -236,6 +281,7 @@ impl PartitionStream for HeldOpen {
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let release = self.release.lock().take().expect("executed once");
+        self.reading.store(true, Ordering::SeqCst);
         let rows = futures::stream::iter([Ok(self.batch.clone())]);
         let held = futures::stream::once(async move {
             let _ = release.await;
@@ -268,6 +314,7 @@ async fn start_held_insert(
     let source: Arc<dyn PartitionStream> = Arc::new(HeldOpen {
         batch,
         release: ParkingMutex::new(Some(held)),
+        reading: Arc::new(AtomicBool::new(false)),
     });
     let input = Arc::new(
         StreamingTableExec::try_new(schema(), vec![source], None, Vec::new(), false, None)
@@ -719,6 +766,27 @@ fn rows_with_ids(ranges: &[std::ops::Range<i64>]) -> Vec<(i64, i64)> {
     rows
 }
 
+/// `count(*)` of the table, as a query plans it: from the table's statistics
+/// when it holds them exact.
+async fn count_star(provider: &CayenneTableProvider) -> i64 {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT count(*) FROM t")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("count");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("an Int64 column")
+        .value(0)
+}
+
 /// Every `(id, v)` row of the table, through a full scan, sorted.
 async fn sorted_rows(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
     let ctx = SessionContext::new();
@@ -981,8 +1049,7 @@ async fn an_insert_into_the_snapshot_a_replacement_overwrote_conflicts() {
 /// reopen. The rewrite is the full rewrite here, and a subset of the
 /// snapshot's files below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replacements_rewrite_keeps_the_rows_of_an_insert_committed_after_it_read_the_snapshot()
-{
+async fn a_replacements_rewrite_keeps_the_rows_of_an_insert_committed_after_it_read_the_snapshot() {
     replacement_rewrite_with_an_insert_committed_meanwhile(
         "replacement_rewrite_vs_insert_committed_meanwhile",
         ReplacementPass::Rewrite(ReplacementRewrite::Full),
@@ -1014,7 +1081,14 @@ async fn replacement_rewrite_with_an_insert_committed_meanwhile(
     name: &'static str,
     rewrite: ReplacementPass,
 ) {
-    let placed = Placed::seeded_with(name, matches!(rewrite, ReplacementPass::Datalake)).await;
+    let placed = Placed::seeded_with(
+        name,
+        Shape {
+            datalake: matches!(rewrite, ReplacementPass::Datalake),
+            ..Shape::default()
+        },
+    )
+    .await;
     let provider = &placed.provider;
     let source = provider.get_current_snapshot_id();
     let (release, insert) = start_held_insert(provider, racing_rows(), &source).await;
@@ -1080,6 +1154,8 @@ async fn replacement_rewrite_with_an_insert_committed_meanwhile(
         .lock()
         .take()
         .expect("the rewrite ran its pre-commit hook");
+    let rows_before_reload = sorted_rows(&replacement).await;
+    let count_before_reload = count_star(&replacement).await;
     replacement
         .refresh(&replacement)
         .await
@@ -1099,14 +1175,215 @@ async fn replacement_rewrite_with_an_insert_committed_meanwhile(
     let racing = seeded.end..seeded.end + ROWS_PER_WRITE;
     let expected = rows_with_ids(&[seeded, racing]);
     assert_eq!(
-        (replacement_compacted, rows_now.len(), rows_after_reopen.len()),
-        (false, expected.len(), expected.len()),
-        "(the {rewrite:?} rewrite committed over the INSERT's files, rows once the replacement \
-         reloads, rows after a reopen)"
+        (
+            replacement_compacted,
+            rows_before_reload.len(),
+            count_before_reload,
+            rows_now.len(),
+            rows_after_reopen.len()
+        ),
+        (
+            false,
+            expected.len(),
+            i64::try_from(expected.len()).expect("fits"),
+            expected.len(),
+            expected.len()
+        ),
+        "(the {rewrite:?} rewrite committed over the INSERT's files, rows the replacement serves \
+         once its rewrite is refused, its count(*) then, rows once it reloads, rows after a \
+         reopen)"
+    );
+    assert_eq!(
+        rows_before_reload, expected,
+        "the rows the replacement serves once its rewrite is refused"
     );
     assert_eq!(
         rows_now, expected,
         "the rows the replacement serves once it reloads"
     );
+    assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
+}
+
+/// What another provider's `INSERT` commits as while a replacement moves the
+/// table to the datalake.
+#[derive(Clone, Copy, Debug)]
+enum LateWrite {
+    /// A resolved append (the table upserts on its key): a protected snapshot
+    /// of its own.
+    ResolvedAppend,
+    /// Rows small enough to keep inline.
+    Inline,
+}
+
+/// An `INSERT` on one provider commits while a provider opened over the
+/// first's pins on the same catalog, as a reload's replacement is, moves the
+/// table to the datalake: after the move read the table and before its commit
+/// point. The `INSERT` commits as state the move clears besides the warm
+/// snapshot's files, a protected snapshot here and inline rows below. Every
+/// acknowledged row must stay, once the replacement reloads and after a
+/// reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacements_move_to_the_datalake_keeps_a_resolved_append_committed_meanwhile() {
+    replacement_datalake_move_with_a_late_write(
+        "replacement_datalake_vs_resolved_append",
+        LateWrite::ResolvedAppend,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacements_move_to_the_datalake_keeps_inline_rows_committed_meanwhile() {
+    replacement_datalake_move_with_a_late_write(
+        "replacement_datalake_vs_inline_rows",
+        LateWrite::Inline,
+    )
+    .await;
+}
+
+async fn replacement_datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
+    let placed = Placed::seeded_with(
+        name,
+        Shape {
+            datalake: true,
+            upsert: matches!(late, LateWrite::ResolvedAppend),
+            inline: matches!(late, LateWrite::Inline),
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    let reading = Arc::new(AtomicBool::new(false));
+    let (release, held) = tokio::sync::oneshot::channel();
+    let source: Arc<dyn PartitionStream> = Arc::new(HeldOpen {
+        batch: racing_rows(),
+        release: ParkingMutex::new(Some(held)),
+        reading: Arc::clone(&reading),
+    });
+    let input = Arc::new(
+        StreamingTableExec::try_new(schema(), vec![source], None, Vec::new(), false, None)
+            .expect("source plan"),
+    );
+    let insert_ctx = SessionContext::new();
+    let plan = provider
+        .insert_into(&insert_ctx.state(), input, InsertOp::Append)
+        .await
+        .expect("insert plan");
+    let insert = tokio::spawn(collect(plan, insert_ctx.task_ctx()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !reading.load(Ordering::SeqCst) {
+        assert!(
+            !insert.is_finished() && Instant::now() < deadline,
+            "precondition: the INSERT starts reading its source"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let quiesced_with_the_insert_open =
+        tokio::time::timeout(Duration::from_secs(5), provider.quiesce())
+            .await
+            .is_ok();
+    let ctx = SessionContext::new();
+    let replacement = Placed::builder(
+        &placed.bucket,
+        &placed.data_url,
+        Arc::clone(&provider.catalog),
+        &ctx,
+    )
+    .with_snapshot_dir_pins(provider.snapshot_dir_pins())
+    .open(placed.name)
+    .await
+    .expect("open the replacement over the pins");
+
+    // The INSERT finishes from the move's pre-commit hook: after the move read
+    // the table and wrote its datalake files, before its commit.
+    let held = Arc::new(ParkingMutex::new(Some((release, insert))));
+    let inserted: Arc<ParkingMutex<Option<datafusion::error::Result<Vec<RecordBatch>>>>> =
+        Arc::new(ParkingMutex::new(None));
+    {
+        let (held, inserted) = (Arc::clone(&held), Arc::clone(&inserted));
+        *replacement.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let (release, insert) = held.lock().take().expect("the INSERT is held once");
+                release.send(()).expect("the INSERT is still reading");
+                let result = insert.await.expect("the INSERT task ran");
+                *inserted.lock() = Some(result);
+            })
+        }));
+    }
+    let moved = replacement
+        .promote_warm_to_cold()
+        .await
+        .expect("the replacement's move runs");
+    let inserted = inserted
+        .lock()
+        .take()
+        .expect("the move ran its pre-commit hook");
+    // Reloaded as a table that follows another instance's commits reloads:
+    // `refresh` reads protected snapshots and the listing again, but not the
+    // inline entries, which the inline-state reload reads.
+    replacement
+        .refresh(&replacement)
+        .await
+        .expect("reload the replacement from the catalog");
+    replacement
+        .reload_cached_statistics_and_inline_state()
+        .await
+        .expect("reload the replacement's inline entries from the catalog");
+    let rows_now = sorted_rows(&replacement).await;
+    replacement.quiesce().await;
+    let rows_after_reopen = sorted_rows(&placed.reopen().await).await;
+    assert_eq!(
+        (quiesced_with_the_insert_open, inserted.is_ok()),
+        (true, true),
+        "premise: (the first provider quiesces while its INSERT is open, the INSERT commits): \
+         {inserted:?}"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let seeded = 0..SEEDED_WRITES * ROWS_PER_WRITE;
+    let racing = seeded.end..seeded.end + ROWS_PER_WRITE;
+    let expected = rows_with_ids(&[seeded, racing]);
+    assert_eq!(
+        (moved, rows_now.len(), rows_after_reopen.len()),
+        (false, expected.len(), expected.len()),
+        "({late:?}: the move committed over the INSERT's rows, rows once the replacement \
+         reloads, rows after a reopen)"
+    );
+    assert_eq!(rows_now, expected, "the rows once the replacement reloads");
+    assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
+}
+
+/// A table holding a protected snapshot its own provider committed (a
+/// resolved append) moves to the datalake: the move reads that snapshot and
+/// names it, so its commit lands, and every row stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
+    let placed = Placed::seeded_with(
+        "datalake_move_over_its_protected_snapshot",
+        Shape {
+            datalake: true,
+            upsert: true,
+            inline: false,
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    insert_batch(provider, racing_rows()).await;
+    let protected = provider.protected_snapshots.load().len();
+    let moved = provider
+        .promote_warm_to_cold()
+        .await
+        .expect("the move runs");
+    let rows_now = sorted_rows(provider).await;
+    provider.quiesce().await;
+    let rows_after_reopen = sorted_rows(&placed.reopen().await).await;
+    // Expected rows come from the generated ids, never from the table.
+    let seeded = 0..SEEDED_WRITES * ROWS_PER_WRITE;
+    let appended = seeded.end..seeded.end + ROWS_PER_WRITE;
+    let expected = rows_with_ids(&[seeded, appended]);
+    assert_eq!(
+        (protected, moved, rows_now.len(), rows_after_reopen.len()),
+        (1, true, expected.len(), expected.len()),
+        "(protected snapshots before the move, the move committed, rows after it, rows after \
+         a reopen)"
+    );
+    assert_eq!(rows_now, expected, "the rows after the move");
     assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
 }

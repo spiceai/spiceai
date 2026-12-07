@@ -17,8 +17,8 @@ limitations under the License.
 //! Metadata catalog implementation for Cayenne.
 
 use super::catalog::{
-    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
-    SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ClearedTableState, ColdTombstoneKeep, DatalakeMoveRead,
+    MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
@@ -252,7 +252,6 @@ pub struct CayenneCatalog {
     metastore: MetastoreImpl,
 }
 
-
 /// The snapshot a rewrite replaces and the files of it the rewrite read, as a
 /// commit that replaces it checks them ([`MetadataCatalog::set_current_snapshot`]).
 #[derive(Clone, Copy, Debug)]
@@ -276,9 +275,89 @@ impl ReplacedSnapshot<'_> {
     ) -> CatalogResult<()> {
         CayenneCatalog::ensure_current_snapshot_in_txn(txn, table_id, self.snapshot_id).await?;
         if let Some(read) = self.read_files {
-            CayenneCatalog::ensure_snapshot_files_read_in_txn(txn, table_id, self.snapshot_id, read)
-                .await?;
+            CayenneCatalog::ensure_snapshot_files_read_in_txn(
+                txn,
+                table_id,
+                self.snapshot_id,
+                read,
+            )
+            .await?;
         }
+        Ok(())
+    }
+}
+
+/// The snapshot a datalake move replaces and what the move read of the table
+/// ([`MetadataCatalog::commit_overwrite_to_cold`]).
+#[derive(Clone, Copy, Debug)]
+pub struct MovedSnapshot<'a> {
+    /// The snapshot the move read.
+    pub snapshot_id: &'a str,
+    /// What the move read; `None` checks only that the table still points at
+    /// the snapshot.
+    pub read: Option<DatalakeMoveRead<'a>>,
+}
+
+impl MovedSnapshot<'_> {
+    /// [`ReplacedSnapshot::ensure_in_txn`] over the files the move read, then
+    /// fails with [`CatalogError::UnreadTableState`] when the table holds a
+    /// protected snapshot or an inline entry the move did not read, every check
+    /// read inside `txn`, so they commit with the caller's change.
+    async fn ensure_in_txn(
+        self,
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        ReplacedSnapshot {
+            snapshot_id: self.snapshot_id,
+            read_files: self.read.map(|read| read.files),
+        }
+        .ensure_in_txn(txn, table_id)
+        .await?;
+        let Some(read) = self.read else {
+            return Ok(());
+        };
+        for (state, sql, read) in [
+            (
+                ClearedTableState::ProtectedSnapshot,
+                "SELECT COUNT(*), MIN(snapshot_id) FROM cayenne_snapshot_sequence \
+                 WHERE table_id = ?1 AND snapshot_id NOT IN (SELECT value FROM json_each(?2))",
+                read.protected_snapshots,
+            ),
+            (
+                ClearedTableState::InlineEntry,
+                "SELECT COUNT(*), MIN(inlined_id) FROM cayenne_inlined_data \
+                 WHERE table_id = ?1 AND inlined_id NOT IN (SELECT value FROM json_each(?2))",
+                read.inlined,
+            ),
+        ] {
+            let read_json = serde_json::to_string(read).map_err(|e| {
+                CatalogError::InvalidOperationNoSource {
+                    message: format!("Failed to encode the {state} ids a datalake move read: {e}"),
+                }
+            })?;
+            let values = txn
+                .query_row_values(QueryRowParams {
+                    sql,
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Text(read_json),
+                    ],
+                })
+                .await?;
+            if i64::from_value(metastore_value_at(&values, 0)?)? != 0 {
+                return Err(CatalogError::UnreadTableState {
+                    table_id: table_id.to_string(),
+                    state,
+                    id: String::from_value(metastore_value_at(&values, 1)?)?,
+                });
+            }
+        }
+        #[cfg(test)]
+        crate::catalog::run_after_snapshot_check_hook(
+            crate::catalog::SnapshotCheck::TableStateRead,
+        )
+        .await;
         Ok(())
     }
 }
@@ -779,8 +858,7 @@ impl CayenneCatalog {
             });
         }
         #[cfg(test)]
-        crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::Current)
-            .await;
+        crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::Current).await;
         Ok(())
     }
 
@@ -813,10 +891,8 @@ impl CayenneCatalog {
             .await?;
         if i64::from_value(metastore_value_at(&values, 0)?)? == 0 {
             #[cfg(test)]
-            crate::catalog::run_after_snapshot_check_hook(
-                crate::catalog::SnapshotCheck::FilesRead,
-            )
-            .await;
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::FilesRead)
+                .await;
             return Ok(());
         }
         Err(CatalogError::SnapshotFilesChanged {
@@ -1292,22 +1368,24 @@ impl CayenneCatalog {
     /// from `cold_files`, which keeps a repeated promotion from double-counting.
     ///
     /// `keep` narrows the overwrite clear's deletion-state half: see
-    /// [`MetadataCatalog::commit_overwrite_to_cold`].
+    /// [`MetadataCatalog::commit_overwrite_to_cold`]. `moved` is checked first
+    /// ([`MovedSnapshot::ensure_in_txn`]).
     ///
     /// # Errors
     ///
-    /// Returns the first failing statement's error (which rolls back the whole
-    /// transaction at the caller).
+    /// Returns the errors of [`MovedSnapshot::ensure_in_txn`], and the first
+    /// failing statement's error (which rolls back the whole transaction at the
+    /// caller).
     async fn commit_overwrite_to_cold_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
         table_id: &str,
-        replaced: ReplacedSnapshot<'_>,
+        moved: MovedSnapshot<'_>,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
-        replaced.ensure_in_txn(&*txn, table_id).await?;
+        moved.ensure_in_txn(&*txn, table_id).await?;
         let (clear, rewritten_delete_files) = match keep {
             ColdTombstoneKeep::Nothing => (TombstoneClear::All, &[][..]),
             ColdTombstoneKeep::Above(cutoff) => (TombstoneClear::AtOrBelow(cutoff), &[][..]),
@@ -4912,8 +4990,7 @@ impl MetadataCatalog for CayenneCatalog {
             }
         }
         Err(CatalogError::InvalidOperationNoSource {
-            message: "Recording files in the current snapshot exhausted write attempts"
-                .to_string(),
+            message: "Recording files in the current snapshot exhausted write attempts".to_string(),
         })
     }
 
@@ -5162,7 +5239,7 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
-        read_files: Option<&[String]>,
+        read: Option<DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         // Atomic warm→cold graduation with the same retry-on-conflict shape as
         // commit_compaction/commit_overwrite; the per-attempt work lives in
@@ -5188,9 +5265,9 @@ impl MetadataCatalog for CayenneCatalog {
                 .commit_overwrite_to_cold_in_txn(
                     &mut *tx,
                     table_id,
-                    ReplacedSnapshot {
+                    MovedSnapshot {
                         snapshot_id: replaced_snapshot_id,
-                        read_files,
+                        read,
                     },
                     new_snapshot_id,
                     cold_files,

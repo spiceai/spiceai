@@ -842,8 +842,39 @@ impl Inner {
         async move {
             checked?;
             #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::FilesRead)
+                .await;
+            Ok(())
+        }
+    }
+    /// [`crate::catalog::ensure_table_state_read`] of table `id`'s protected
+    /// snapshots and inline entries against what a datalake move read. Runs and
+    /// yields as [`Self::check_snapshot_files_read`] does.
+    pub(super) fn check_table_state_read(
+        &self,
+        id: &str,
+        read: crate::catalog::DatalakeMoveRead<'_>,
+    ) -> impl Future<Output = CatalogResult<()>> + use<> {
+        use crate::catalog::{ClearedTableState, ensure_table_state_read};
+        let checked = self.table(id).and_then(|table| {
+            ensure_table_state_read(
+                id,
+                ClearedTableState::ProtectedSnapshot,
+                table.groups.keys().map(String::as_str),
+                read.protected_snapshots,
+            )?;
+            ensure_table_state_read(
+                id,
+                ClearedTableState::InlineEntry,
+                table.inlined_data.keys().map(String::as_str),
+                read.inlined,
+            )
+        });
+        async move {
+            checked?;
+            #[cfg(test)]
             crate::catalog::run_after_snapshot_check_hook(
-                crate::catalog::SnapshotCheck::FilesRead,
+                crate::catalog::SnapshotCheck::TableStateRead,
             )
             .await;
             Ok(())

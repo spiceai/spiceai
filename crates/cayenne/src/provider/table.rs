@@ -79,8 +79,8 @@ use super::scan_file_statistics::{
 use super::streaming::StreamingExec;
 use crate::bounded_fifo::BoundedFifoSet;
 use crate::catalog::{
-    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
-    SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ColdTombstoneKeep, DatalakeMoveRead, MemTierDurableCommit,
+    MetadataCatalog, SnapshotSequenceCommit,
 };
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
@@ -2419,6 +2419,26 @@ type RewriteCapture = (
     Arc<dyn ExecutionPlan>,
     Option<Vec<String>>,
 );
+
+/// What a datalake move read of the table, as its commit checks it
+/// ([`DatalakeMoveRead`]): the files of the snapshot it moves, named as the
+/// snapshot's manifest names them, and the protected snapshots and inline
+/// entries its scan view read.
+struct DatalakeMoveReadSet {
+    files: Vec<String>,
+    protected_snapshots: Vec<String>,
+    inlined: Vec<String>,
+}
+
+impl DatalakeMoveReadSet {
+    fn as_read(&self) -> DatalakeMoveRead<'_> {
+        DatalakeMoveRead {
+            files: &self.files,
+            protected_snapshots: &self.protected_snapshots,
+            inlined: &self.inlined,
+        }
+    }
+}
 
 /// An in-flight build shared by every scan that keyed to the same identity.
 struct InFlightScanView {
@@ -12015,7 +12035,10 @@ impl CayenneTableProvider {
     /// The error of a commit into the current snapshot that the catalog
     /// refused: a write conflict when another writer replaced the snapshot.
     fn current_snapshot_commit_error(&self, source: crate::catalog::CatalogError) -> Error {
-        if matches!(source, crate::catalog::CatalogError::SnapshotReplaced { .. }) {
+        if matches!(
+            source,
+            crate::catalog::CatalogError::SnapshotReplaced { .. }
+        ) {
             Error::WriteConflict {
                 table: self.table_metadata.table_name.clone(),
             }
@@ -27643,8 +27666,8 @@ impl CayenneTableProvider {
                     );
                     return Ok(false);
                 }
-                if let CatalogError::SnapshotFilesChanged { file, .. } = &e {
-                    self.abort_rewrite_of_snapshot_that_gained(source_snapshot_id, file);
+                if matches!(e, CatalogError::SnapshotFilesChanged { .. }) {
+                    self.abort_rewrite_overtaken_by_commit(source_snapshot_id, &e);
                     return Ok(false);
                 }
                 return Err(Error::Catalog { source: e });
@@ -33059,8 +33082,8 @@ impl CayenneTableProvider {
                     );
                     return Ok(false);
                 }
-                if let crate::catalog::CatalogError::SnapshotFilesChanged { file, .. } = &e {
-                    self.abort_rewrite_of_snapshot_that_gained(&snapshot_id_before, file);
+                if matches!(e, crate::catalog::CatalogError::SnapshotFilesChanged { .. }) {
+                    self.abort_rewrite_overtaken_by_commit(&snapshot_id_before, &e);
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::Full,
@@ -33377,38 +33400,51 @@ impl CayenneTableProvider {
         ))
     }
 
-    /// Discard a rewrite of `snapshot_id` that another writer's commit of
-    /// `file` into it overtook, and drop the snapshot's cached listing: the
-    /// listing this table serves and rewrites from lacks the file, and the
-    /// next scan, and the next rewrite, read the snapshot's manifest again.
-    fn abort_rewrite_of_snapshot_that_gained(&self, snapshot_id: &str, file: &str) {
+    /// Discard a rewrite of `snapshot_id` whose commit the catalog refused
+    /// because another writer committed to the table after the rewrite read it
+    /// (`cause`), and stop serving what the rewrite read: drop the snapshot's
+    /// cached listing and the scan views built from it, so the next scan, and
+    /// the next rewrite, read the snapshot's manifest again.
+    fn abort_rewrite_overtaken_by_commit(&self, snapshot_id: &str, cause: &CatalogError) {
         self.drop_cached_snapshot_listing();
+        self.notify_scan_input_change();
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
             snapshot_id,
-            file,
-            "Aborting a rewrite: another writer committed a file into the snapshot it read; \
+            %cause,
+            "Aborting a rewrite: another writer committed to the table after the rewrite read it; \
              discarding output and retrying"
         );
     }
 
     /// The full visible scan plan of the datalake move, with the snapshot it
-    /// reads and the files of it it reads ([`Self::rewrite_read_files`]).
+    /// reads and what it reads of the table ([`DatalakeMoveReadSet`]).
     /// Flushes the inline memtable first, so the plan covers every visible
     /// row. Starts no statistics epoch.
     async fn rewrite_scan_plan(
         &self,
         ctx: &SessionContext,
-    ) -> Result<(Arc<dyn ExecutionPlan>, String, Option<Vec<String>>)> {
+    ) -> Result<(Arc<dyn ExecutionPlan>, String, Option<DatalakeMoveReadSet>)> {
         self.prepare_rewrite_scan(ctx).await?;
         let scan_view = self
             .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
             .await?;
         let snapshot_id = scan_view.raw.current_snapshot_id.clone();
-        let read_files = self.rewrite_read_files(&scan_view)?;
+        let read = self
+            .rewrite_read_files(&scan_view)?
+            .map(|files| DatalakeMoveReadSet {
+                files,
+                protected_snapshots: scan_view.raw.protected_map.keys().cloned().collect(),
+                inlined: scan_view
+                    .raw
+                    .inlined_view
+                    .iter()
+                    .map(|entry| entry.envelope.inlined_id.clone())
+                    .collect(),
+            });
         let plan = self.rewrite_plan_from_view(ctx, scan_view).await?;
-        Ok((plan, snapshot_id, read_files))
+        Ok((plan, snapshot_id, read))
     }
 
     /// The unordered scan plan of a rewrite over `scan_view`.
@@ -34428,7 +34464,7 @@ impl CayenneTableProvider {
                 super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
             )),
         );
-        let (plan, replaced_snapshot_id, read_files) = self.rewrite_scan_plan(&ctx).await?;
+        let (plan, replaced_snapshot_id, read) = self.rewrite_scan_plan(&ctx).await?;
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
@@ -34581,7 +34617,7 @@ impl CayenneTableProvider {
                     &new_snapshot_id,
                     &cold_files,
                     keep,
-                    read_files.as_deref(),
+                    read.as_ref().map(DatalakeMoveReadSet::as_read),
                 )
                 .await
             {
@@ -34598,13 +34634,14 @@ impl CayenneTableProvider {
                     .await;
                 }
                 // Another writer replaced the warm snapshot the move read, or
-                // committed a file into it: the move's output lacks those rows,
-                // so it is dropped and the next cycle moves the table as it is
-                // then. The written datalake files are unregistered, as after
-                // any failed commit.
+                // committed a file into it, a protected snapshot or inline rows:
+                // the move's output lacks those rows, so it is dropped and the
+                // next cycle moves the table as it is then. The written datalake
+                // files are unregistered, as after any failed commit.
                 match &error {
-                    crate::catalog::CatalogError::SnapshotFilesChanged { file, .. } => {
-                        self.abort_rewrite_of_snapshot_that_gained(&replaced_snapshot_id, file);
+                    crate::catalog::CatalogError::SnapshotFilesChanged { .. }
+                    | crate::catalog::CatalogError::UnreadTableState { .. } => {
+                        self.abort_rewrite_overtaken_by_commit(&replaced_snapshot_id, &error);
                     }
                     crate::catalog::CatalogError::SnapshotReplaced { current, .. } => {
                         tracing::debug!(

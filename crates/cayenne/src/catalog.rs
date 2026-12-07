@@ -126,6 +126,22 @@ pub enum CatalogError {
         file: String,
     },
 
+    /// A datalake move's commit found a protected snapshot or an inline entry
+    /// of the table that the move did not read: a writer committed it after the
+    /// move read the table, so the move's output lacks its rows, and the commit
+    /// would clear them.
+    #[snafu(display(
+        "Table {table_id} holds {state} {id}, which its datalake move did not read, so the move was not committed"
+    ))]
+    UnreadTableState {
+        /// The table the move ran on
+        table_id: String,
+        /// What the move did not read
+        state: ClearedTableState,
+        /// Its id
+        id: String,
+    },
+
     /// IO error
     #[snafu(display("IO error: {source}"))]
     Io {
@@ -777,6 +793,60 @@ pub(crate) fn ensure_snapshot_files_read<'a>(
     Ok(())
 }
 
+/// What a datalake move read of the table, besides the snapshot it replaces,
+/// as [`MetadataCatalog::commit_overwrite_to_cold`] checks it: the commit
+/// retires the snapshot and clears every protected snapshot and inline entry
+/// of the table, so a row any of them holds that the move did not read would
+/// be in neither tier once it lands.
+#[derive(Clone, Copy, Debug)]
+pub struct DatalakeMoveRead<'a> {
+    /// The replaced snapshot's files the move read, as its manifest names them.
+    pub files: &'a [String],
+    /// The protected snapshots the move read.
+    pub protected_snapshots: &'a [String],
+    /// The inline entries (`inlined_id`) the move read.
+    pub inlined: &'a [String],
+}
+
+/// State of a table that a commit clears besides the snapshot it replaces,
+/// named in [`CatalogError::UnreadTableState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearedTableState {
+    /// A protected snapshot, which holds the files of an append of its own.
+    ProtectedSnapshot,
+    /// An inline entry, which holds rows in the metastore.
+    InlineEntry,
+}
+
+impl std::fmt::Display for ClearedTableState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ProtectedSnapshot => "protected snapshot",
+            Self::InlineEntry => "inline entry",
+        })
+    }
+}
+
+/// Fails with [`CatalogError::UnreadTableState`] when `held`, the ids of the
+/// table's `state` a commit clears, names one outside `read`, the ones the
+/// pass behind the commit read.
+pub(crate) fn ensure_table_state_read<'a>(
+    table_id: &str,
+    state: ClearedTableState,
+    held: impl IntoIterator<Item = &'a str>,
+    read: &[String],
+) -> CatalogResult<()> {
+    let read: std::collections::HashSet<&str> = read.iter().map(String::as_str).collect();
+    if let Some(id) = held.into_iter().find(|id| !read.contains(id)) {
+        return Err(CatalogError::UnreadTableState {
+            table_id: table_id.to_string(),
+            state,
+            id: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Fails unless every row of `files` belongs to `table_id` and `snapshot_id`,
 /// for a commit that names files in one snapshot's manifest.
 pub(crate) fn ensure_manifest_rows_match(
@@ -824,6 +894,9 @@ pub(crate) enum SnapshotCheck {
     Current,
     /// The snapshot's manifest names no file its rewrite did not read.
     FilesRead,
+    /// The table holds no protected snapshot or inline entry its datalake move
+    /// did not read.
+    TableStateRead,
 }
 
 /// A step a test runs right after a commit's [`SnapshotCheck`] passes.
@@ -1966,14 +2039,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// position-based delete file is cleared regardless — those name warm files
     /// the overwrite clear retires.
     ///
-    /// `replaced_snapshot_id` is the warm snapshot the move read, and
-    /// `read_files` the files of it the move read, as in
-    /// [`Self::set_current_snapshot`]: the commit changes nothing and returns
+    /// `replaced_snapshot_id` is the warm snapshot the move read, and `read`
+    /// what the move read of the table: the commit changes nothing and returns
     /// [`CatalogError::SnapshotReplaced`] when the table no longer points at the
-    /// snapshot, or [`CatalogError::SnapshotFilesChanged`] when its manifest
-    /// names a file with rows the move did not read, checked in the commit's
-    /// transaction or state lease. Either way another writer's rows would be
-    /// in neither tier once the overwrite clear retired the snapshot.
+    /// snapshot, [`CatalogError::SnapshotFilesChanged`] when its manifest names
+    /// a file with rows outside `read.files` (as in
+    /// [`Self::set_current_snapshot`]), or [`CatalogError::UnreadTableState`]
+    /// when the table holds a protected snapshot or an inline entry outside
+    /// `read`, all checked in the commit's transaction or state lease. Any of
+    /// them means another writer's rows would be in neither tier once the
+    /// overwrite clear retired them. With no `read`, only the snapshot is
+    /// checked.
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
@@ -1981,7 +2057,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
-        read_files: Option<&[String]>,
+        read: Option<DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically replace datalake (cold) files: remove the manifest rows of

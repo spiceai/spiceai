@@ -866,9 +866,11 @@ async fn sqlite_commits_into_the_current_snapshot_conflict_once_it_is_replaced()
 #[tokio::test(start_paused = true)]
 async fn object_native_commits_into_the_current_snapshot_conflict_once_it_is_replaced() {
     let native = Native::setup().await;
-    let (first, second) =
-        commits_into_the_current_snapshot_conflict_once_it_is_replaced(&native.catalog, &native.table_id)
-            .await;
+    let (first, second) = commits_into_the_current_snapshot_conflict_once_it_is_replaced(
+        &native.catalog,
+        &native.table_id,
+    )
+    .await;
     let (reopened, table_id) = native.reopen().await;
     assert_current_snapshot_commits(&reopened, &table_id, &first, &second).await;
 }
