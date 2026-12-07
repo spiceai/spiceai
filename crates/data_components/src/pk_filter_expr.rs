@@ -105,28 +105,66 @@ pub enum Error {
         schema: SchemaRef,
     },
 
-    #[snafu(display("Primary key type not yet supported: {data_type}"))]
-    PrimaryKeyTypeNotYetSupported { data_type: String },
+    #[snafu(display(
+        "Primary key column '{field_name}' has type {data_type}, which Spice cannot yet match changes on. Use a key of integer, decimal, string, binary, boolean, date, time or timestamp columns."
+    ))]
+    PrimaryKeyTypeNotYetSupported {
+        field_name: String,
+        data_type: String,
+    },
 
     #[snafu(display("Primary key column '{field_name}' has NULL value at row {row}"))]
     PrimaryKeyNullValue { field_name: String, row: usize },
 
-    #[snafu(display(
-        "Expected the field in schema '{field_name}' to have type '{expected_type}', but it did not. Spice found the schema: {schema} Is the primary key configuration correct?"
-    ))]
-    ArrayDowncastFailed {
+    #[snafu(display("Failed to read primary key column '{field_name}' at row {row}: {source}"))]
+    ReadPrimaryKeyValue {
         field_name: String,
-        expected_type: &'static str,
-        schema: SchemaRef,
+        row: usize,
+        source: datafusion::error::DataFusionError,
     },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Whether a primary-key column of `data_type` can be matched with an equality
+/// literal: SQL `=` and the accelerator's key encoding agree on every value.
+///
+/// Floating-point types are excluded: `0.0 = -0.0` in SQL, but the two encode
+/// to different keys, and `NaN` never equals itself.
+#[must_use]
+pub fn is_supported_primary_key_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+    )
+}
+
 /// Extract the scalar value of a primary key column at a given row.
 ///
-/// Returns the `lit(value)` expression for the cell. Supports Int32, Int64,
-/// and Utf8 column types.
+/// Returns the `lit(value)` expression for the cell, typed as the column is.
+/// Supports the types [`is_supported_primary_key_type`] accepts.
 pub fn pk_value_at_row(data: &RecordBatch, row: usize, key: &str) -> Result<Expr> {
     let data_schema = data.schema();
     let (primary_key_idx, field) =
@@ -137,66 +175,26 @@ pub fn pk_value_at_row(data: &RecordBatch, row: usize, key: &str) -> Result<Expr
                 schema: Arc::clone(&data_schema),
             })?;
 
+    ensure!(
+        is_supported_primary_key_type(field.data_type()),
+        PrimaryKeyTypeNotYetSupportedSnafu {
+            field_name: key.to_string(),
+            data_type: field.data_type().to_string(),
+        }
+    );
     let key_col = data.column(primary_key_idx);
-    match field.data_type() {
-        DataType::Int32 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::Int32Array>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "Int32",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
+    ensure!(
+        !key_col.is_null(row),
+        PrimaryKeyNullValueSnafu {
+            field_name: key.to_string(),
+            row
         }
-        DataType::Int64 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "Int64",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
-        }
-        DataType::Utf8 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "String",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
-        }
-        other => Err(Error::PrimaryKeyTypeNotYetSupported {
-            data_type: other.to_string(),
-        }),
-    }
+    );
+    let value = ScalarValue::try_from_array(key_col, row).context(ReadPrimaryKeyValueSnafu {
+        field_name: key.to_string(),
+        row,
+    })?;
+    Ok(lit(value))
 }
 
 /// Builds an IN list expression for single-column primary key deletes.
@@ -237,8 +235,10 @@ pub fn get_delete_where_expr_from_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, Int64Array, StringArray};
-    use arrow::datatypes::{Field, Schema};
+    use arrow::array::{
+        ArrayRef, Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+    };
+    use arrow::datatypes::{Field, Schema, TimeUnit};
     use std::sync::Arc;
 
     fn make_int64_batch(values: &[i64]) -> RecordBatch {
@@ -275,6 +275,56 @@ mod tests {
         let batch = make_utf8_batch(&["alice", "bob"]);
         let expr = pk_value_at_row(&batch, 0, "name").expect("ok");
         assert_eq!(expr, lit("alice"));
+    }
+
+    #[test]
+    fn test_pk_value_at_row_date32() {
+        let schema = Arc::new(Schema::new(vec![Field::new("at", DataType::Date32, false)]));
+        let arr: ArrayRef = Arc::new(Date32Array::from(vec![19_875, 19_876]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let expr = pk_value_at_row(&batch, 1, "at").expect("a date key reads");
+        assert_eq!(expr, lit(ScalarValue::Date32(Some(19_876))));
+    }
+
+    #[test]
+    fn test_pk_value_at_row_timestamp_keeps_time_zone() {
+        let data_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", data_type, false)]));
+        let arr: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![1_000_000]).with_timezone("UTC"));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let expr = pk_value_at_row(&batch, 0, "ts").expect("a timestamp key reads");
+        assert_eq!(
+            expr,
+            lit(ScalarValue::TimestampMicrosecond(
+                Some(1_000_000),
+                Some("UTC".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn test_pk_value_at_row_null_rejected() {
+        let schema = Arc::new(Schema::new(vec![Field::new("at", DataType::Date32, true)]));
+        let arr: ArrayRef = Arc::new(Date32Array::from(vec![Some(1), None]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let err = pk_value_at_row(&batch, 1, "at").expect_err("a NULL key is refused");
+        assert!(
+            matches!(err, Error::PrimaryKeyNullValue { ref field_name, row: 1 } if field_name == "at"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_pk_value_at_row_float_rejected() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let arr: ArrayRef = Arc::new(Float64Array::from(vec![-0.0]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let err = pk_value_at_row(&batch, 0, "x").expect_err("a float key is refused");
+        assert_eq!(
+            err.to_string(),
+            "Primary key column 'x' has type Float64, which Spice cannot yet match changes on. Use a key of integer, decimal, string, binary, boolean, date, time or timestamp columns."
+        );
     }
 
     #[test]

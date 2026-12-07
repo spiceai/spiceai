@@ -1,6 +1,6 @@
 name: databricks-spark-connect
 tags: [manual]
-duration: 90s
+duration: 39s
 requires-env:
   - DATABRICKS_HOST
   - DATABRICKS_CLUSTER_ID
@@ -102,9 +102,9 @@ steps:
       ORDER BY network, isp LIMIT 10
     contains: ['VirtualExecutionPlan name=SparkConnect']
     omits: [SortExec, GlobalLimitExec]
-  # The table's first rows by network. TODO: no independent copy of this table was
-  # at hand; these rows are the deleted Rust test's snapshot. Check them against the
-  # workspace (a Databricks SQL query) on the first `manual_live` run.
+  # The table's first rows by network: the deleted Rust test's snapshot, which
+  # Spark Connect still returned on trunk_tests run 47469947195. Not yet checked
+  # against a direct Databricks query (`radoslav_ja?ar` may be a mangled `č`).
   - query: >
       SELECT * FROM db_demo.default.databricks_demo
       ORDER BY network, isp LIMIT 10

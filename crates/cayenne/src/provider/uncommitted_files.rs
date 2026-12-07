@@ -75,8 +75,12 @@ pub(crate) struct UncommittedFiles {
 /// One append writing its files at their final keys in `directory`.
 #[derive(Debug)]
 struct FinalKeyWrite {
-    /// The snapshot directory the files are written into and committed to.
+    /// The snapshot directory the files are written into.
     directory: String,
+    /// The table's snapshot lineage when the write began against the current
+    /// snapshot, or `None` when it began against another snapshot: see
+    /// `CayenneTableProvider::final_key_write_may_follow`.
+    lineage: Option<u64>,
     files: BTreeMap<String, HeldFile>,
     /// The commit naming the files was accepted: discarding the write must
     /// not delete them.
@@ -184,11 +188,19 @@ impl UncommittedFiles {
     /// Starts the write `write_key`, which puts its files at their final keys in
     /// `directory`'s directory: from now on the files it closes are held under
     /// `write_key` (see [`Self::note`]) until it commits or is discarded.
-    pub(crate) fn begin_final_key_write(&self, write_key: &str, directory: &str) {
+    /// `lineage` is the table's snapshot lineage when `directory` was the
+    /// current snapshot, `None` otherwise.
+    pub(crate) fn begin_final_key_write(
+        &self,
+        write_key: &str,
+        directory: &str,
+        lineage: Option<u64>,
+    ) {
         self.final_key_writes.lock().insert(
             write_key.to_string(),
             FinalKeyWrite {
                 directory: directory.to_string(),
+                lineage,
                 files: BTreeMap::new(),
                 committed: false,
             },
@@ -202,6 +214,15 @@ impl UncommittedFiles {
             .lock()
             .get(write_key)
             .map(|write| write.directory.clone())
+    }
+
+    /// The table's snapshot lineage the write `write_key` began at, when it
+    /// began against the current snapshot.
+    pub(crate) fn final_key_lineage(&self, write_key: &str) -> Option<u64> {
+        self.final_key_writes
+            .lock()
+            .get(write_key)
+            .and_then(|write| write.lineage)
     }
 
     /// The commit naming the files of the write `write_key` was accepted.
@@ -421,7 +442,7 @@ mod tests {
     fn a_final_key_write_is_held_apart_from_the_snapshot_it_writes_into() {
         let files = Arc::new(UncommittedFiles::default());
         files.note("cur", "flush.vortex", 1, None);
-        files.begin_final_key_write("_staging/w1", "cur");
+        files.begin_final_key_write("_staging/w1", "cur", None);
         files.note("_staging/w1", "w1_00000.vortex", 7, None);
         assert_eq!(files.files("cur"), vec![("flush.vortex".to_string(), 1)]);
         assert_eq!(
@@ -449,7 +470,7 @@ mod tests {
         );
         assert!(files.held().is_empty());
 
-        files.begin_final_key_write("_staging/w2", "cur");
+        files.begin_final_key_write("_staging/w2", "cur", None);
         files.note("_staging/w2", "w2_00000.vortex", 3, None);
         files.mark_final_key_write_committed("_staging/w2");
         assert_eq!(

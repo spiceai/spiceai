@@ -31,6 +31,8 @@ limitations under the License.
 //!   (e.g. `DELETE FROM t WHERE (k1, k2) IN ((v1, v2), ...)`).
 //!
 
+use std::sync::Arc;
+
 use arrow::array::ArrayRef;
 use arrow_schema::DataType;
 
@@ -118,12 +120,7 @@ pub(crate) fn try_extract_in_list_row_keys(
         scalars.push(scalar.clone());
     }
 
-    let array = ScalarValue::iter_to_array(scalars).ok()?;
-    let array = if array.data_type() == target_type {
-        array
-    } else {
-        arrow::compute::cast(&array, target_type).ok()?
-    };
+    let array = cast_exact(&ScalarValue::iter_to_array(scalars).ok()?, target_type)?;
     if array.null_count() > 0 {
         return None;
     }
@@ -265,13 +262,10 @@ fn scalars_to_row_keys(
 ) -> Option<Vec<Box<[u8]>>> {
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(pk_target_types.len());
     for (pk_idx, values) in pk_column_values.into_iter().enumerate() {
-        let array = ScalarValue::iter_to_array(values).ok()?;
-        let target_type = pk_target_types[pk_idx];
-        let array = if array.data_type() == target_type {
-            array
-        } else {
-            arrow::compute::cast(&array, target_type).ok()?
-        };
+        let array = cast_exact(
+            &ScalarValue::iter_to_array(values).ok()?,
+            pk_target_types[pk_idx],
+        )?;
         if array.null_count() > 0 {
             return None;
         }
@@ -280,6 +274,20 @@ fn scalars_to_row_keys(
 
     let rows = row_converter.convert_columns(&arrays).ok()?;
     Some(rows.iter().map(|row| row.as_ref().into()).collect())
+}
+
+/// Cast filter literals to a key column's type, or `None` when the cast loses
+/// information: a nanosecond timestamp cast to microseconds, or a decimal
+/// rescaled to fewer digits, would encode a different key than the literal
+/// names. The caller then leaves the filter to be evaluated, which compares
+/// the values exactly.
+fn cast_exact(array: &ArrayRef, target_type: &DataType) -> Option<ArrayRef> {
+    if array.data_type() == target_type {
+        return Some(Arc::clone(array));
+    }
+    let cast = arrow::compute::cast(array, target_type).ok()?;
+    let back = arrow::compute::cast(&cast, array.data_type()).ok()?;
+    (back.to_data() == array.to_data()).then_some(cast)
 }
 
 /// If `expr` is a `struct(...)` (alias `row(...)`) scalar function call, return
@@ -510,6 +518,124 @@ mod tests {
             try_extract_in_list_row_keys(&expr, "name", &arrow_schema::DataType::Utf8, &converter)
                 .is_none()
         );
+    }
+
+    fn timestamp_us_converter() -> RowConverter {
+        RowConverter::new(vec![SortField::new(DataType::Timestamp(
+            arrow_schema::TimeUnit::Microsecond,
+            None,
+        ))])
+        .expect("RowConverter")
+    }
+
+    fn ns_in_list(values: &[i64]) -> Expr {
+        col("at").in_list(
+            values
+                .iter()
+                .map(|v| Expr::Literal(ScalarValue::TimestampNanosecond(Some(*v), None), None))
+                .collect(),
+            false,
+        )
+    }
+
+    #[test]
+    fn test_in_list_row_keys_lossy_cast_returns_none() {
+        // 1_000_000_001 ns has no exact microsecond value: truncating it would
+        // name the key 1_000_000 us, a different row.
+        let target = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
+        let converter = timestamp_us_converter();
+        let expr = ns_in_list(&[2_000_000_000, 1_000_000_001]);
+        assert!(try_extract_in_list_row_keys(&expr, "at", &target, &converter).is_none());
+    }
+
+    #[test]
+    fn test_in_list_row_keys_exact_cast_matches_native_key() {
+        let target = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
+        let converter = timestamp_us_converter();
+        let nanosecond_key =
+            try_extract_in_list_row_keys(&ns_in_list(&[1_000_000_000]), "at", &target, &converter)
+                .expect("an exact cast extracts the key");
+        let native = col("at").in_list(
+            vec![Expr::Literal(
+                ScalarValue::TimestampMicrosecond(Some(1_000_000), None),
+                None,
+            )],
+            false,
+        );
+        let native_key = try_extract_in_list_row_keys(&native, "at", &target, &converter)
+            .expect("a literal of the key type extracts the key");
+        assert_eq!(nanosecond_key, native_key);
+    }
+
+    #[test]
+    fn test_composite_pk_lossy_cast_returns_none() {
+        let converter = RowConverter::new(vec![
+            SortField::new(DataType::Int64),
+            SortField::new(DataType::Decimal128(10, 2)),
+        ])
+        .expect("RowConverter");
+        // 1.005 at scale 3 rounds when rescaled to scale 2.
+        let expr = col("id")
+            .eq(Expr::Literal(ScalarValue::Int64(Some(1)), None))
+            .and(col("amount").eq(Expr::Literal(
+                ScalarValue::Decimal128(Some(1_005), 10, 3),
+                None,
+            )));
+        assert!(
+            try_extract_or_of_and_pk_keys(
+                &expr,
+                &["id".to_string(), "amount".to_string()],
+                &[&DataType::Int64, &DataType::Decimal128(10, 2)],
+                &converter,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_roundtrip_composite_pk_with_date() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("day", DataType::Date32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![7, 7, 8])),
+                Arc::new(arrow::array::Date32Array::from(vec![
+                    19_875, 19_876, 19_875,
+                ])),
+            ],
+        )
+        .expect("batch");
+        let pk_names = vec!["id".to_string(), "day".to_string()];
+        let conjunctions = (0..batch.num_rows())
+            .map(|row| {
+                let exprs = get_delete_where_expr_from_batch(&batch, row, pk_names.clone())
+                    .expect("date keys build a filter");
+                balanced_binary(exprs, Expr::and).expect("conjunction")
+            })
+            .collect();
+        let filter = balanced_binary(conjunctions, Expr::or).expect("filter");
+        let converter = RowConverter::new(vec![
+            SortField::new(DataType::Int32),
+            SortField::new(DataType::Date32),
+        ])
+        .expect("RowConverter");
+        let keys = try_extract_or_of_and_pk_keys(
+            &filter,
+            &pk_names,
+            &[&DataType::Int32, &DataType::Date32],
+            &converter,
+        )
+        .expect("date keys extract");
+        let expected: Vec<Box<[u8]>> = converter
+            .convert_columns(batch.columns())
+            .expect("rows")
+            .iter()
+            .map(|row| row.as_ref().into())
+            .collect();
+        assert_eq!(keys, expected);
     }
 
     // -----------------------------------------------------------------------
