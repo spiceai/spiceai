@@ -183,6 +183,9 @@ pub struct SharedMemberSetup {
     /// `GENERATED` columns of this member's table — see
     /// [`SlotInfo::generated_columns`].
     pub generated_columns: Vec<String>,
+    /// The member's table's `pg_class.oid` as the catalog reports it now (see
+    /// [`relation_oid`]), or `None` when no table has the name.
+    pub relation_oid: Option<u32>,
     /// Each column's Postgres type OID as the catalog reports it now, the type
     /// the dataset's registered schema was inferred from. It is the baseline a
     /// pgoutput `Relation` message is diffed against: the first `Relation` the
@@ -262,6 +265,7 @@ pub async fn setup_shared_member(
                     generated_columns,
                     column_type_oids,
                 } = fetch_source_columns(&client, schema_name, table_name).await?;
+                let relation_oid = query_relation_oid(&client, schema_name, table_name).await?;
                 let table_added =
                     ensure_publication(&client, &params.publication_name, schema_name, table_name)
                         .await?;
@@ -293,6 +297,7 @@ pub async fn setup_shared_member(
                     slot,
                     table_added,
                     generated_columns,
+                    relation_oid,
                     column_type_oids,
                     publication_tables,
                     slot_restart_lsn,
@@ -323,6 +328,56 @@ async fn setup_once(
     let _ = conn_task.await;
 
     outcome
+}
+
+/// The `pg_class.oid` of `schema_name.table_name`, or `None` when no such table
+/// exists.
+///
+/// A table dropped and created again under the same name gets a new OID, so this
+/// is what tells an acceleration recorded against the dropped table from one of
+/// the table now under its name.
+///
+/// # Errors
+///
+/// Returns an error if the source cannot be connected to or the query fails,
+/// after retrying a transient failure the way setup does: the caller rebuilds
+/// the acceleration on an error, so one dropped connection must not re-read a
+/// whole table.
+pub async fn relation_oid(
+    params: &ReplicationParams,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Option<u32>> {
+    super::resilience::retry_async(
+        "postgres_replication::relation_oid",
+        super::resilience::DEFAULT_SETUP_MAX_ELAPSED,
+        is_transient_setup_error,
+        || async {
+            let (client, conn_task) = connect_setup(params).await?;
+            let outcome = query_relation_oid(&client, schema_name, table_name).await;
+            drop(client);
+            let _ = conn_task.await;
+            outcome
+        },
+    )
+    .await
+}
+
+async fn query_relation_oid(
+    client: &tokio_postgres::Client,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Option<u32>> {
+    let row = client
+        .query_opt(
+            "SELECT c.oid FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema_name, &table_name],
+        )
+        .await
+        .context(SetupExecSnafu)?;
+    Ok(row.map(|row| row.get::<_, u32>(0)))
 }
 
 /// Open a regular (non-replication) connection for setup queries, spawning the

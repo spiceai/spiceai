@@ -512,6 +512,13 @@ struct MemberHandle {
     /// applying it. `None` members are never filtered. See
     /// `cdc-echo-drop-xid-design.md`.
     write_back_registry: Option<Arc<XidRegistry>>,
+    /// The `pg_class.oid` of the source table the member joined for
+    /// ([`slot::SharedMemberSetup::relation_oid`]), or `None` when it was not
+    /// read. A `Relation` under the member's table name with another OID belongs
+    /// to a table since dropped (or created under the name after the member
+    /// joined) and is not routed to it: replayed WAL of a dropped table must
+    /// not be applied to the table now under its name.
+    relation_oid: Option<u32>,
 }
 
 /// `LIVE`: the member is attached and routing to it is allowed. Cleared on
@@ -2079,11 +2086,21 @@ impl SharedSource {
         let released = removed
             .as_ref()
             .is_some_and(|member| crate::cdc::take_released_dataset(&member.dataset_name));
-        let stalls_slot = stalls_slot && !released;
+        // A dataset whose source table is gone left on purpose too, and no
+        // dataset will consume that table's changes again.
+        let retired = !released
+            && removed
+                .as_ref()
+                .is_some_and(|member| crate::cdc::take_retired_dataset(&member.dataset_name));
+        let stalls_slot = stalls_slot && !released && !retired;
         // The writer sweeps members, so anything this one published but had not yet
         // had written would be dropped on the floor by the removal above. Hand it
         // over rather than writing it here, which would make a second writer.
-        if let Some(member) = &removed
+        // A retired member's acceleration is never resumed, and a table created
+        // again under its name records its own position under the same dataset:
+        // a late write of the departed table's position would overwrite it.
+        if !retired
+            && let Some(member) = &removed
             && let Some(slot) = self.ack.slot(key)
             && slot.pending() > slot.recorded()
         {
@@ -2094,6 +2111,24 @@ impl SharedSource {
                 write_back_registry: member.write_back_registry.clone(),
             });
             self.watermark_notify.notify_one();
+        }
+        if retired {
+            // Release the floor rather than hold it: holding it would pin WAL
+            // retention for every slot-mate for good, and a dataset joining
+            // under this table name later must not be replayed the departed
+            // table's changes as a rejoin. Its table is out of the publication
+            // or no longer under this name: `PostgreSQL` drops a dropped table
+            // from its publications, and a renamed one is published under its
+            // new name, which another member reads.
+            self.ack.release(key);
+            if let Some(member) = removed {
+                member.metrics.mark_member_detached();
+                tracing::debug!(
+                    "{}",
+                    retired_member_message(&member.dataset_name, &self.key.slot_name)
+                );
+            }
+            return;
         }
         let was_snapshotting = self.ack.detach(key);
         lock(&self.detached).insert(key.clone());
@@ -2362,6 +2397,14 @@ impl SharedSource {
 fn released_member_message(dataset: &str, slot: &str) -> String {
     format!(
         "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+    )
+}
+
+/// Logged when a dataset stops consuming its replication slot because its
+/// source table is gone ([`crate::cdc::retire_dataset`]).
+fn retired_member_message(dataset: &str, slot: &str) -> String {
+    format!(
+        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because its source table was dropped, renamed or replaced; the slot no longer keeps that table's changes."
     )
 }
 
@@ -2770,6 +2813,7 @@ async fn attach_member(
             applied_lsn_store: Arc::clone(&applied_lsn_store),
             watermark_notify: Arc::clone(&source.watermark_notify),
             write_back_registry,
+            relation_oid: setup.relation_oid,
         }),
     );
     // Membership liveness is now observable (`dataset_postgres_replication_member_attached`):
@@ -4274,6 +4318,22 @@ async fn handle_relation(
         );
         return;
     };
+    if member
+        .relation_oid
+        .is_some_and(|oid| oid != rel.relation_id)
+    {
+        // A table under the member's name, but not the one it joined for: one
+        // since dropped, whose WAL is being replayed. Its changes are dropped
+        // (never routed); the member's own schema state is left as it is.
+        routes.remove(&rel.relation_id);
+        tracing::debug!(
+            dataset = %member.dataset_name,
+            table = %format_member(&member_key),
+            relation_id = rel.relation_id,
+            "relation is a table no longer under this name; ignoring its changes"
+        );
+        return;
+    }
     // Resolve the member's ack slot once (reused for the streaming gate below and
     // cached in the route), so the per-commit ack path is a pointer, not a lock.
     let Some(slot) = source.ack.slot(&member_key) else {
@@ -4872,6 +4932,69 @@ mod tests {
         );
     }
 
+    /// A member whose source table is gone releases its floor instead of
+    /// holding it: a held floor would pin WAL for every slot-mate for good, and
+    /// a dataset joining under the same table name would be replayed the gone
+    /// table's changes as a rejoin (#12110).
+    #[test]
+    fn a_retired_member_releases_its_floor_and_is_not_rejoined() {
+        assert_eq!(
+            super::retired_member_message("orders", "spice_orders_ab12"),
+            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because its source table was dropped, renamed or replaced; the slot no longer keeps that table's changes."
+        );
+        let (source, _) = super::tests::test_source_with_members(0);
+        let mut receivers = Vec::new();
+        for (table, dataset) in [
+            ("gone", "retired_member_releases_its_floor"),
+            ("kept", "kept"),
+        ] {
+            let (sender, receiver) = super::member_mailbox(4);
+            receivers.push(receiver);
+            super::lock(&source.members).insert(
+                super::tests::key(table),
+                Arc::new(super::MemberHandle {
+                    applied_lsn_store: Arc::new(crate::postgres_replication::NoopAppliedLsnStore),
+                    watermark_notify: Arc::new(tokio::sync::Notify::new()),
+                    dataset_name: dataset.to_string(),
+                    schema: super::tests::tiny_schema(),
+                    primary_keys: vec![],
+                    generated_columns: vec![],
+                    column_type_oids: std::collections::HashMap::new(),
+                    policy: super::SchemaEvolutionPolicy::Block,
+                    sender,
+                    metrics: super::ReplicationMetricsCollector::new(),
+                    ready_lag: crate::cdc::DEFAULT_READY_LAG,
+                    write_back_registry: None,
+
+                    relation_oid: None,
+                }),
+            );
+            source.ack.register(&super::tests::key(table), false);
+        }
+        source.ack.promote_ready_members();
+        source.ack.deliver(&super::tests::key("gone"), 200);
+        source.ack.commit(&super::tests::key("gone"), 200);
+        source.ack.deliver(&super::tests::key("kept"), 500);
+        source.ack.commit(&super::tests::key("kept"), 500);
+        assert_eq!(source.ack.flush_lsn(), 200);
+
+        crate::cdc::retire_dataset("retired_member_releases_its_floor");
+        source.detach_member(
+            &super::tests::key("gone"),
+            "changes stream receiver dropped",
+            true,
+        );
+        assert_eq!(
+            source.ack.flush_lsn(),
+            500,
+            "the retired member no longer holds the slot"
+        );
+        assert!(
+            !super::lock(&source.detached).contains(&super::tests::key("gone")),
+            "a dataset joining under the name later is not its rejoin"
+        );
+    }
+
     use super::*;
 
     fn key(s: &str) -> MemberKey {
@@ -5005,6 +5128,7 @@ mod tests {
             },
             table_added: false,
             generated_columns: vec![],
+            relation_oid: None,
             column_type_oids: HashMap::new(),
             publication_tables: tables.iter().map(|t| key(t)).collect(),
             previous_slot: None,
@@ -5229,11 +5353,110 @@ mod tests {
                     metrics: Arc::clone(&metrics),
                     ready_lag: crate::cdc::DEFAULT_READY_LAG,
                     write_back_registry: None,
+
+                    relation_oid: None,
                 }),
             );
             probes.push((member_key, metrics, receiver));
         }
         (source, probes)
+    }
+
+    /// A member joined for one table is not routed the changes of another table
+    /// under the same name: WAL of a table since dropped, replayed after the
+    /// table was created again, belongs to a relation with another OID and must
+    /// not be applied to the recreated table's acceleration (#12110).
+    #[tokio::test]
+    async fn handle_relation_routes_only_the_table_the_member_joined_for() {
+        use crate::postgres_replication::pgoutput::{Column, Relation};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let source = Arc::new(SharedSource::new(
+            SourceKey::from_params(&test_params()),
+            test_params(),
+        ));
+        let member_key: MemberKey = ("public".to_string(), "t".to_string());
+        let (sender, _rx) = member_mailbox(4);
+        lock(&source.members).insert(
+            member_key.clone(),
+            Arc::new(MemberHandle {
+                applied_lsn_store: Arc::new(crate::postgres_replication::NoopAppliedLsnStore),
+                watermark_notify: Arc::new(Notify::new()),
+                dataset_name: "t".into(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+                primary_keys: vec!["id".into()],
+                generated_columns: vec![],
+                column_type_oids: HashMap::new(),
+                policy: SchemaEvolutionPolicy::Block,
+                sender,
+                metrics: ReplicationMetricsCollector::new(),
+                ready_lag: crate::cdc::DEFAULT_READY_LAG,
+                write_back_registry: None,
+                relation_oid: Some(16_390),
+            }),
+        );
+        source.ack.register(&member_key, false);
+        source.ack.promote_ready_members();
+
+        let mut decoder = pgoutput::Decoder::new();
+        let mut routes = RouteMap::default();
+        let mut schema_state = MemberSchemaStates::default();
+        let relation = |relation_id| Relation {
+            relation_id,
+            namespace: "public".into(),
+            name: "t".into(),
+            replica_identity: b'd',
+            columns: vec![Column {
+                is_key: true,
+                name: "id".into(),
+                type_oid: 23,
+                type_modifier: -1,
+            }],
+        };
+
+        // The dropped table's relation, replayed: not routed.
+        handle_relation(
+            &source,
+            &mut decoder,
+            &mut routes,
+            &mut schema_state,
+            relation(16_384),
+        )
+        .await;
+        assert!(
+            !routes.contains_key(&16_384),
+            "the dropped table is not routed"
+        );
+
+        // The table the member joined for: routed.
+        handle_relation(
+            &source,
+            &mut decoder,
+            &mut routes,
+            &mut schema_state,
+            relation(16_390),
+        )
+        .await;
+        assert!(routes.contains_key(&16_390), "its own table is routed");
+
+        // The dropped table's relation replayed again leaves the member's own
+        // route and schema state in place.
+        handle_relation(
+            &source,
+            &mut decoder,
+            &mut routes,
+            &mut schema_state,
+            relation(16_384),
+        )
+        .await;
+        assert!(
+            !routes.contains_key(&16_384) && routes.contains_key(&16_390),
+            "only the member's own table stays routed"
+        );
+        assert!(
+            schema_state.contains_key(&member_key),
+            "the member's schema state is kept"
+        );
     }
 
     /// The ported schema-evolution wiring: under a non-`Block` policy, a
@@ -5270,6 +5493,8 @@ mod tests {
                 metrics: ReplicationMetricsCollector::new(),
                 ready_lag: crate::cdc::DEFAULT_READY_LAG,
                 write_back_registry: None,
+
+                relation_oid: None,
             }),
         );
         source.ack.register(&member_key, false);
@@ -5392,6 +5617,8 @@ mod tests {
                     metrics: ReplicationMetricsCollector::new(),
                     ready_lag: crate::cdc::DEFAULT_READY_LAG,
                     write_back_registry: None,
+
+                    relation_oid: None,
                 }),
             );
             source.ack.register(&member_key, false);
@@ -7503,6 +7730,8 @@ mod tests {
                     metrics: ReplicationMetricsCollector::new(),
                     ready_lag: crate::cdc::DEFAULT_READY_LAG,
                     write_back_registry: registry,
+
+                    relation_oid: None,
                 }),
             );
             source.ack.register(&member_key, false);
@@ -7624,6 +7853,8 @@ mod tests {
                 metrics: ReplicationMetricsCollector::new(),
                 ready_lag: crate::cdc::DEFAULT_READY_LAG,
                 write_back_registry: registry,
+
+                relation_oid: None,
             }),
         );
         source.ack.register(&key(table), false);
@@ -8889,6 +9120,8 @@ mod tests {
                 metrics: ReplicationMetricsCollector::new(),
                 ready_lag: crate::cdc::DEFAULT_READY_LAG,
                 write_back_registry: None,
+
+                relation_oid: None,
             }),
         );
         source.ack.register(&member_key, false);

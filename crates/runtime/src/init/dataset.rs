@@ -1232,6 +1232,44 @@ impl Runtime {
             .await;
     }
 
+    /// Unloads a dataset [`Self::load_synthesized_dataset`] loaded, because the
+    /// catalog that synthesized it no longer has its source table: stops a load
+    /// still retrying, then unregisters the dataset, which stops its refresh and
+    /// change capture.
+    ///
+    /// Returns once nothing of the dataset is running, so the catalog can load a
+    /// table created again under the same name without the two overlapping.
+    ///
+    /// `installed` is whether the dataset finished loading and was installed in
+    /// its catalog, which is where it is served from instead of the default
+    /// catalog.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn unload_synthesized_dataset(
+        self: Arc<Self>,
+        name: &TableReference,
+        installed: bool,
+    ) {
+        // A load still retrying would otherwise register the dataset after it is
+        // removed below.
+        self.dataset_loads.supersede(name).await;
+        // Its change source then releases what it holds for the dataset rather
+        // than waiting for it to rejoin (see `data_components::cdc::retire_dataset`).
+        data_components::cdc::retire_dataset(&name.to_string());
+        let ds = self.synthesized_datasets.write().remove(name);
+        self.status
+            .update_dataset(name, status::ComponentStatus::Disabled);
+        let acceleration = ds.as_ref().and_then(|ds| ds.acceleration.as_ref());
+        Arc::clone(&self)
+            .remove_registered_dataset(
+                name.clone(),
+                acceleration,
+                CacheInvalidation::Unload,
+                &BootstrapStatus::None.into(),
+                installed,
+            )
+            .await;
+    }
+
     /// A [`ReconnectingConnector`] for `ds` that builds its real connector — and
     /// registers its component metrics — on first use.
     pub(crate) fn reconnecting_connector(ds: &Arc<Dataset>) -> Arc<dyn DataConnector> {
@@ -1915,6 +1953,24 @@ impl Runtime {
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
         let was_registered = self.df.table_exists(&ds_name);
+        self.remove_registered_dataset(ds_name, ds_acceleration, cause, bootstrap, was_registered)
+            .await
+    }
+
+    /// [`Self::remove_dataset_with_bootstrap`] for a dataset the caller knows was
+    /// or was not registered: a dataset installed through a
+    /// [`DatasetPlacement`](crate::datafusion::DatasetPlacement) is served from
+    /// its placement rather than the default catalog, where
+    /// [`DataFusion::table_exists`](crate::datafusion::DataFusion::table_exists)
+    /// looks.
+    async fn remove_registered_dataset(
+        self: Arc<Self>,
+        ds_name: TableReference,
+        ds_acceleration: Option<&Acceleration>,
+        cause: CacheInvalidation,
+        bootstrap: &AcceleratorBootstrap,
+        was_registered: bool,
+    ) -> bool {
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
                 .deregister_dataset(&ds_name.to_string())
