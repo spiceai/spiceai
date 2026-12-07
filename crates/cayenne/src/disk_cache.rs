@@ -47,7 +47,7 @@ const ERROR_REPORT_PERIOD: Duration = Duration::from_secs(60);
 
 /// The least time a shutdown gives the cache to close, however little of its
 /// timeout is left: closing writes one index file.
-const CLOSE_FLOOR: Duration = Duration::from_secs(1);
+pub const CLOSE_FLOOR: Duration = Duration::from_secs(1);
 
 /// How often a table's failed reconciliation rounds are reported, at most once.
 const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);

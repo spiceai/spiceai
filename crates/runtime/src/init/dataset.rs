@@ -6596,7 +6596,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             config
         }
 
-        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn configure(&self, _: &data_accelerator_api::EngineConfig<'_>) {}
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn inline_buffer_defaults(&self) -> (u64, u64) {
             (0, 0)
@@ -6622,14 +6622,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             0
         }
         fn reset_shutdown(&self) {}
-        fn install_disk_cache(
-            &self,
-            _: &std::collections::HashMap<String, String>,
-            _: Option<&spicepod::component::runtime::RuntimeState>,
-            _: Option<&runtime_component::ClusterRole>,
-        ) {
-        }
-        async fn close_disk_cache(&self, _: std::time::Duration) {}
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,

@@ -50,7 +50,7 @@ pub(crate) fn install(
     state: Option<&spicepod::component::runtime::RuntimeState>,
     cluster_role: Option<&ClusterRole>,
 ) {
-    install_disk_cache(disk_cache_decision(
+    register_disk_cache_decision(disk_cache_decision(
         params,
         state,
         cluster_role,
@@ -779,7 +779,7 @@ fn disk_cache_open_budget(
 
 /// Register what the first object-native catalog does about the node disk
 /// cache, reporting startup refusals immediately.
-fn install_disk_cache(decision: DiskCacheDecision) {
+fn register_disk_cache_decision(decision: DiskCacheDecision) {
     match decision {
         DiskCacheDecision::Off => {}
         DiskCacheDecision::Refused(warning) => {

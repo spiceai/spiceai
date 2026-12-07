@@ -1081,7 +1081,9 @@ mod tests {
             config
         }
 
-        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
+            self.inner.configure(config);
+        }
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn inline_buffer_defaults(&self) -> (u64, u64) {
             (0, 0)
@@ -1107,18 +1109,6 @@ mod tests {
             0
         }
         fn reset_shutdown(&self) {}
-        fn install_disk_cache(
-            &self,
-            runtime_params: &std::collections::HashMap<String, String>,
-            state: Option<&spicepod::component::runtime::RuntimeState>,
-            cluster_role: Option<&runtime_component::ClusterRole>,
-        ) {
-            self.inner
-                .install_disk_cache(runtime_params, state, cluster_role);
-        }
-        async fn close_disk_cache(&self, timeout: std::time::Duration) {
-            self.inner.close_disk_cache(timeout).await;
-        }
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,

@@ -4819,7 +4819,9 @@ impl DataAccelerator for CayenneAccelerator {
 
     // Connections opened after configuration pick up these process-global SQLite
     // pragmas; unset parameters retain SqliteMetastoreConfig's defaults.
-    fn configure(&self, runtime_params: &HashMap<String, String>) {
+    fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
+        let runtime_params = config.runtime_params;
+        disk_cache::install(runtime_params, config.state, config.cluster_role);
         let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
         if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_CACHE_MB_PARAM)
         {
@@ -4928,19 +4930,6 @@ impl DataAccelerator for CayenneAccelerator {
 
     fn reset_shutdown(&self) {
         cayenne::reset_compaction_shutdown();
-    }
-
-    fn install_disk_cache(
-        &self,
-        runtime_params: &HashMap<String, String>,
-        state: Option<&spicepod::component::runtime::RuntimeState>,
-        cluster_role: Option<&runtime_component::ClusterRole>,
-    ) {
-        disk_cache::install(runtime_params, state, cluster_role);
-    }
-
-    async fn close_disk_cache(&self, timeout: Duration) {
-        cayenne::disk_cache::close_process_disk_cache(timeout).await;
     }
 
     fn record_query(
@@ -6282,6 +6271,10 @@ impl DataAccelerator for CayenneAccelerator {
         // cleanly, so a failed close does not leave the directories claimed by an
         // engine that is going away.
         self.release_local_dirs();
+        // Closed after the compaction drain and the writer handover, which read
+        // through the cache; a clean close seals the slab being written, so the
+        // next start reads only indexes.
+        cayenne::disk_cache::close_process_disk_cache(cayenne::disk_cache::CLOSE_FLOOR).await;
         if result.is_ok() {
             tracing::debug!("Cayenne accelerator shutdown: complete");
         }

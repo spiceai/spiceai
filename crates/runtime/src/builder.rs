@@ -462,21 +462,18 @@ impl RuntimeBuilder {
         // user-visible segment cache to report at startup.
         let cayenne_configured = cayenne_configured_for_startup_log(self.app.as_ref());
         install_segment_cache(cayenne_segment_cache_mb, cayenne_configured);
-        // The first object-native catalog opens the disk cache and wraps its data
-        // store with it. The decision is registered before a catalog can be added
-        // through DDL or a Spicepod reload.
+        // `configure` registers the node disk cache decision: the first
+        // object-native catalog opens the cache and wraps its data store with
+        // it, so it is registered before a catalog can be added through DDL or a
+        // Spicepod reload.
         if let Some(engine) = &accelerator_engine {
-            engine.install_disk_cache(
-                &spicepod_rt.params,
-                spicepod_rt.state.as_ref(),
-                role.cluster_role().as_ref(),
-            );
+            engine.configure(&data_accelerator_api::EngineConfig {
+                runtime_params: &spicepod_rt.params,
+                state: spicepod_rt.state.as_ref(),
+                cluster_role: role.cluster_role().as_ref(),
+            });
         }
         let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
-
-        if let Some(engine) = &accelerator_engine {
-            engine.configure(&spicepod_rt.params);
-        }
 
         let cayenne_filter_propagation_enabled =
             cayenne_filter_propagation.is_some_and(CayenneFilterPropagation::is_enabled);

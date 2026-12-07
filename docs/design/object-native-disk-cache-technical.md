@@ -640,10 +640,9 @@ Opening the cache rebuilds the index in memory from the slabs:
 A crash at any point therefore costs only refetches. A clean `close` skips
 queued writes, waits for running ones, seals the active slab
 and writes its index, so the next open reads indexes only. The runtime closes
-the cache at shutdown (`close_process_disk_cache`, called through the
-accelerator's `close_disk_cache` from `crates/runtime/src/lib.rs`), after compaction drains and before the
-accelerators unregister, within what is left of the shutdown deadline and at
-least 1 s. A close that fails or does not finish in time logs a WARN; the next
+the cache at shutdown (`close_process_disk_cache`, called from the Cayenne
+accelerator's `shutdown`), after compaction drains and the accelerator's
+catalogs close, within 1 s (`CLOSE_FLOOR`). A close that fails or does not finish in time logs a WARN; the next
 open then rescans the last slab. A kill skips the close and the next open
 rescans one slab (at most 256 MiB).
 
@@ -809,7 +808,7 @@ progress or finds the entry written.
 
 | Failure | What happens | Where |
 |---|---|---|
-| Cache directory unwritable at open | Open fails; the runtime logs a warning with the cause and runs without the cache. Reads go to the store. | Crate (open error); Cayenne accelerator (`install_disk_cache`) |
+| Cache directory unwritable at open | Open fails; the runtime logs a warning with the cause and runs without the cache. Reads go to the store. | Crate (open error); Cayenne accelerator (`disk_cache::install`) |
 | Cache directory made unwritable while running | Entry writes fail and are counted; reads are served from the store and nothing is cached. | Crate |
 | Cache directory deleted while running | Reads are served from the store; failures are counted. | Crate |
 | Volume filled by another writer | The next check (within 5 s) lowers the watermarks and reclaims to `low`, including an idle active slab. | Crate |
@@ -822,7 +821,7 @@ progress or finds the entry written.
 | Store returns another size | The read goes to the store; the object's blocks and metadata are evicted. | Crate |
 | Store outage | Resident blocks are served with their size and metadata from disk, with no HEAD; misses fail with the store's error. Writer only in v1 (see [Limitations](#limitations)). | Crate; through `spiced`, step 4 of `object-native-read-cache.yaml`: every lookup served, no store read ([Results](#results)) |
 | Live file deleted from the store out of band | A resident copy is still served; reconciliation evicts it once the metastore drops the file. A node without it resident fails with the existing missing-file error. | Cayenne reconciler |
-| Second process on the same directory | Open fails with "locked"; the runtime warns that another process uses the directory and runs without the cache. | Crate; Cayenne accelerator (`install_disk_cache`) |
+| Second process on the same directory | Open fails with "locked"; the runtime warns that another process uses the directory and runs without the cache. | Crate; Cayenne accelerator (`disk_cache::install`) |
 | Crash mid-write | The unsealed slab is rescanned; the torn tail is dropped. Only refetches. | Crate |
 | Crash between eviction and remote delete | The object is not resident and still in the store: one refetch. | Crate (`delete_stream`) |
 | Eviction fails before a delete | The cache stops serving and filling that namespace; the delete proceeds. | Crate |
@@ -857,7 +856,7 @@ leaves the default off, and gets the eighth of memory when only
 is an image filesystem, so an ext4 or xfs root keeps the default.
 A volume whose size cannot be read gets the eighth of memory. The runtime makes and registers
 the decision at startup; the first object-native catalog runs it
-(`disk_cache_decision` and `install_disk_cache` in
+(`disk_cache_decision` and `install` in
 `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`):
 
 0. `cayenne_vnext_disk_cache` unset or `disabled`: no cache, no log line,
