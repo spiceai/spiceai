@@ -139,17 +139,28 @@ impl Dirs {
 
     /// Removes every tracked directory, and returns those that could not be.
     fn remove_all(&self) -> Vec<(PathBuf, std::io::Error)> {
-        let mut dirs = self.0.lock();
-        let mut failed = Vec::new();
-        dirs.retain(|path| match remove_dir(path) {
-            Ok(()) => false,
-            Err(e) => {
-                failed.push((path.clone(), e));
-                true
-            }
-        });
-        failed
+        remove_each(&mut self.0.lock())
     }
+
+    /// [`Dirs::remove_all`], or `None` without waiting while a removal is in
+    /// progress.
+    fn try_remove_all(&self) -> Option<Vec<(PathBuf, std::io::Error)>> {
+        self.0.try_lock().map(|mut dirs| remove_each(&mut dirs))
+    }
+}
+
+/// Removes each directory in `dirs`, keeping those that could not be removed,
+/// and returns them with why.
+fn remove_each(dirs: &mut HashSet<PathBuf>) -> Vec<(PathBuf, std::io::Error)> {
+    let mut failed = Vec::new();
+    dirs.retain(|path| match remove_dir(path) {
+        Ok(()) => false,
+        Err(e) => {
+            failed.push((path.clone(), e));
+            true
+        }
+    });
+    failed
 }
 
 /// `remove_dir_all`, where a directory already gone counts as removed. It
@@ -173,9 +184,9 @@ pub fn remove_dir_now(path: &Path) -> std::io::Result<()> {
     DIRS.remove(path)
 }
 
-/// Removes every tracked directory, and says which could not be removed.
-fn remove_dirs() {
-    for (path, e) in DIRS.remove_all() {
+/// Says which tracked directories could not be removed.
+fn report_dirs_left(failed: Vec<(PathBuf, std::io::Error)>) {
+    for (path, e) in failed {
         eprintln!("warning: could not remove {}: {e}", path.display());
     }
 }
@@ -223,7 +234,7 @@ fn remove_all() {
     // script still running may start the binary in one, and a removed
     // directory's name is free for another user of a shared temporary
     // directory to take.
-    remove_dirs();
+    report_dirs_left(DIRS.remove_all());
 }
 
 /// On SIGINT or SIGTERM, tears down what is left and exits (130 or 143); a
@@ -247,13 +258,19 @@ pub fn install_signal_handler() {
         eprintln!(
             "interrupted: stopping this run's spiced processes and removing its containers (signal again to exit at once)"
         );
+        // Before a second signal can remove anything: from here on nothing new
+        // starts, and a base release fetch stops.
+        SHUTTING_DOWN.store(true, Ordering::SeqCst);
         tokio::spawn(async move {
             tokio::select! {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
-            // Unlike containers, these take milliseconds.
-            remove_dirs();
+            // Unlike containers, these take milliseconds; but a removal already
+            // in progress is not waited for.
+            if let Some(failed) = DIRS.try_remove_all() {
+                report_dirs_left(failed);
+            }
             std::process::exit(code);
         });
         let _ = tokio::task::spawn_blocking(remove_all).await;
@@ -304,5 +321,38 @@ mod tests {
         release_dir(&first);
         dirs.remove(&first).expect("nothing to remove");
         assert!(first.exists(), "{} is left alone", first.display());
+    }
+
+    // A directory that cannot be removed is reported and kept for the next
+    // try, never dropped as if it were gone; and the second signal's removal
+    // does not wait for one in progress.
+    #[test]
+    fn a_directory_that_cannot_be_removed_stays_tracked_and_is_reported() {
+        let base = tempfile::tempdir().expect("base dir");
+        // `remove_dir_all` refuses a regular file, whoever runs the test.
+        let stuck = base.path().join("not-a-directory");
+        std::fs::write(&stuck, b"file").expect("file");
+        let dirs = Dirs::default();
+        dirs.track(&stuck);
+
+        let err = dirs.remove(&stuck).expect_err("a file is not removed");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        for _ in 0..2 {
+            let failed: Vec<_> = dirs
+                .remove_all()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+            assert_eq!(failed, [stuck.clone()], "reported, and still tracked");
+        }
+        assert!(stuck.exists());
+
+        let removing = dirs.0.lock();
+        assert!(
+            dirs.try_remove_all().is_none(),
+            "does not wait for the lock"
+        );
+        drop(removing);
+        assert_eq!(dirs.try_remove_all().map(|failed| failed.len()), Some(1));
     }
 }

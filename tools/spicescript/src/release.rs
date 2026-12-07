@@ -259,13 +259,16 @@ pub async fn fetch(version: &str) -> Result<Fetched> {
         }
     }
     if !verified {
+        stop_if_interrupted(version)?;
         download(version, &asset, &local).await?;
         check_archive(&local, &expected).await?;
         let staged = cache.join(format!("{asset}.partial-{}", std::process::id()));
         tokio::fs::copy(&local, &staged).await?;
         tokio::fs::rename(&staged, &archive).await?;
     }
+    stop_if_interrupted(version)?;
     let binary = unpack(&local, work).await?;
+    stop_if_interrupted(version)?;
     let output = tokio::process::Command::new(&binary)
         .arg("--version")
         .output()
@@ -292,6 +295,16 @@ pub async fn fetch(version: &str) -> Result<Fetched> {
         binary,
         _scratch: scratch,
     })
+}
+
+/// Stops a fetch once a signal has started the runner's teardown, so it starts
+/// no download, unpack or run in a directory the teardown is about to remove.
+fn stop_if_interrupted(version: &str) -> Result<()> {
+    ensure!(
+        !crate::cleanup::shutting_down(),
+        "Interrupted while fetching base release v{version}"
+    );
+    Ok(())
 }
 
 /// curl flags for a GitHub release download. GitHub's release downloads answer
