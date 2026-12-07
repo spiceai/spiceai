@@ -641,7 +641,7 @@ queued writes, waits for running ones, seals the active slab
 and writes its index, so the next open reads indexes only. The runtime closes
 the cache at shutdown (`close_process_disk_cache`, called from the Cayenne
 accelerator's `shutdown`), after compaction drains and the accelerator's
-catalogs close, within 1 s (`CLOSE_FLOOR`). A close that fails or does not finish in time logs a WARN; the next
+catalogs close, within 30 s (`CLOSE_AT_SHUTDOWN`). A close that fails or does not finish in time logs a WARN; the next
 open then rescans the last slab. A kill skips the close and the next open
 rescans one slab (at most 256 MiB).
 

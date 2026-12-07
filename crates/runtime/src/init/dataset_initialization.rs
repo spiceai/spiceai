@@ -1109,6 +1109,9 @@ mod tests {
             0
         }
         fn reset_shutdown(&self) {}
+        async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.shutdown().await
+        }
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,

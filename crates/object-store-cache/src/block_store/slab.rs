@@ -117,7 +117,10 @@ pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;
 /// Open slab descriptors kept.
-const FD_CACHE: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const FD_CACHE: NonZeroUsize = match NonZeroUsize::new(512) {
+    Some(n) => n,
+    None => panic!("FD_CACHE is not zero"),
+};
 const IDX_MAGIC: [u8; 4] = *b"OSCI";
 const IDX_VERSION: u16 = 5;
 /// Most blocking tasks one `get_parts` call spreads its independent reads
