@@ -9872,35 +9872,71 @@ impl CayenneTableProvider {
                 .strip_prefix(object_store_url_str.as_str())
                 .and_then(|rel| ObjectStorePath::parse(rel).ok())
             else {
+                skipped_errors += 1;
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    object = full_url.as_str(),
+                    "Cold-tier GC skipped an object whose key it cannot address"
+                );
                 continue;
             };
-            let outcome = store.delete(&path).await;
-            // A failed delete evicts the object's cached segments and footer,
-            // and its directory's listing, as a confirmed one does: one whose
-            // response was lost may have removed the object, and no later pass
-            // revisits it, since a pass lists only what the store still holds.
-            // Evicting an object that is still present costs a re-read.
-            retired_cache_paths.insert(path);
+            let delete_error = match store.delete(&path).await {
+                // `NotFound` is the goal state (already gone — raced with
+                // another sweep or manual cleanup), not a retryable failure.
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => None,
+                Err(error) => Some(error),
+            };
+            // Every delete attempted evicts its directory's listing, a failed
+            // one too; dropping the entry costs one re-list.
             if let Some((dir, _)) = full_url.rsplit_once('/') {
                 retired_listing_dirs.insert(format!("{dir}/"));
             }
-            match outcome {
-                // `NotFound` is the goal state (already gone — raced with
-                // another sweep or manual cleanup), not a retryable failure.
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {
-                    deleted += 1;
-                    self.cold_gc_orphaned_first_seen.lock().remove(&full_url);
+            // A failed delete may still have removed its object, as one whose
+            // response was lost does, and no later pass revisits an object that
+            // is gone, since a pass lists only what the store still holds; so
+            // ask the store. An object it holds keeps its caches and its mark.
+            // One whose state is unknown, because the store did not answer or
+            // maintenance closed first, keeps its mark and has its caches
+            // evicted, which costs a re-read if it is still there.
+            let (gone, evict) = if delete_error.is_none() {
+                (true, true)
+            } else {
+                let head = tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|closed| *closed) => None,
+                    head = store.head(&path) => Some(head),
+                };
+                match head {
+                    Some(Err(object_store::Error::NotFound { .. })) => (true, true),
+                    Some(Ok(_)) => (false, false),
+                    Some(Err(_)) | None => (false, true),
                 }
-                Err(error) => {
-                    skipped_errors += 1;
-                    tracing::warn!(
+            };
+            if evict {
+                retired_cache_paths.insert(path);
+            }
+            if gone {
+                deleted += 1;
+                self.cold_gc_orphaned_first_seen.lock().remove(&full_url);
+                if let Some(error) = delete_error {
+                    tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
                         object = full_url.as_str(),
                         %error,
-                        "Cold-tier GC: failed to delete a superseded object (retried next pass); a missing DeleteObject grant is the common cause"
+                        "Cold-tier GC: a delete failed but its object is gone"
                     );
                 }
+            } else if let Some(error) = delete_error {
+                skipped_errors += 1;
+                tracing::warn!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    object = full_url.as_str(),
+                    %error,
+                    "Cold-tier GC: failed to delete a superseded object (retried next pass); a missing DeleteObject grant is the common cause"
+                );
             }
         }
         // Key-delete scans build one `ListingTable` per live cold directory.
@@ -9920,7 +9956,8 @@ impl CayenneTableProvider {
             Self::invalidate_list_files_cache(self.context.runtime_env(), &dir);
         }
         // Cold scans use the same shared Vortex format as warm scans. Evict
-        // every object a delete was attempted on after the physical sweep so
+        // every object deleted, or whose delete's outcome is unknown, after
+        // the physical sweep so
         // superseded generations cannot occupy the bounded segment cache, which
         // is process-wide: what they hold is taken from every other table too.
         self.invalidate_retired_paths(retired_cache_paths).await;
@@ -11564,9 +11601,9 @@ impl CayenneTableProvider {
     /// Releases everything the Vortex caches still hold for files this table has
     /// retired: their decoded segments and their footers.
     ///
-    /// Callers pass paths whose objects are confirmed absent, or may be, as
-    /// after a delete whose response was lost: evicting an object that is still
-    /// present costs a re-read (`VortexFormat::invalidate_cached_paths`). The
+    /// Callers pass paths whose objects are confirmed absent, or whose delete's
+    /// outcome could not be learned: evicting an object that is still present
+    /// costs a re-read (`VortexFormat::invalidate_cached_paths`). The
     /// footer cache tracks the live file set only because retirement tells it
     /// to — nothing else does, so a path that skips this call keeps its footer
     /// resident for the life of the process.
@@ -55702,23 +55739,54 @@ mod tests {
         assert!(first_seen.is_empty(), "gone-from-store entry pruned");
     }
 
+    /// How a cold-tier GC delete ends, in the cache-eviction tests.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ColdDeleteOutcome {
+        /// The store deletes the object and says so.
+        Confirmed,
+        /// The store deletes the object, and the response is lost.
+        ResponseLost,
+        /// The store refuses the delete, and still holds the object.
+        Refused,
+        /// The store refuses the delete, and does not answer the `HEAD` after it.
+        Unknown,
+    }
+
     #[tokio::test]
     async fn cold_gc_invalidates_segments_for_deleted_objects() {
-        check_cold_gc_evicts_caches_for_a_deleted_object(false).await;
+        check_cold_gc_evicts_caches_for_a_deleted_object(ColdDeleteOutcome::Confirmed).await;
     }
 
-    /// A GC delete that removed its object but lost the response evicts the
-    /// object's segments and its directory's listing, as a confirmed one does.
-    /// No later pass would: a pass lists only what the store still holds, so it
-    /// never revisits the object, and a key-delete scan reading the stale listing
-    /// would fail to open it. The delete is not counted, so the GC keeps its mark
-    /// until a pass sees the object gone, and that pass deletes nothing.
+    /// A GC delete that removed its object but lost the response is retired like
+    /// a confirmed one: the `HEAD` after it finds the object gone, so the GC
+    /// evicts its segments and its directory's listing and drops its mark. No
+    /// later pass would: a pass lists only what the store still holds, so it never
+    /// revisits the object, and a key-delete scan reading the stale listing would
+    /// fail to open it.
     #[tokio::test]
     async fn cold_gc_evicts_caches_for_a_delete_whose_response_is_lost() {
-        check_cold_gc_evicts_caches_for_a_deleted_object(true).await;
+        check_cold_gc_evicts_caches_for_a_deleted_object(ColdDeleteOutcome::ResponseLost).await;
     }
 
-    async fn check_cold_gc_evicts_caches_for_a_deleted_object(lose_response: bool) {
+    /// A GC delete the store refused, with the object still there, keeps the
+    /// object's cached segments: evicting them scans the process-wide segment
+    /// cache, which a store that refuses every delete, as one missing a delete
+    /// grant does, would cost on every pass. The GC keeps its mark, and a later
+    /// pass the store allows deletes the object.
+    #[tokio::test]
+    async fn cold_gc_keeps_caches_for_a_delete_the_store_refused() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(ColdDeleteOutcome::Refused).await;
+    }
+
+    /// A GC delete whose outcome the store will not tell evicts the object's
+    /// cached segments, since no later pass revisits an object that is gone, and
+    /// keeps its mark.
+    #[tokio::test]
+    async fn cold_gc_evicts_caches_for_a_delete_whose_outcome_is_unknown() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(ColdDeleteOutcome::Unknown).await;
+    }
+
+    async fn check_cold_gc_evicts_caches_for_a_deleted_object(outcome: ColdDeleteOutcome) {
         use crate::metadata::ObjectStoreConfig;
         use object_store::memory::InMemory;
 
@@ -55865,53 +55933,65 @@ mod tests {
             cold_store.head(&cold_path).await.is_ok(),
             "the first GC observation only marks the orphan"
         );
+        let removed = matches!(
+            outcome,
+            ColdDeleteOutcome::Confirmed | ColdDeleteOutcome::ResponseLost
+        );
         gated
             .lose_delete_responses
-            .store(lose_response, Ordering::SeqCst);
+            .store(outcome == ColdDeleteOutcome::ResponseLost, Ordering::SeqCst);
+        gated.refuse_deletes.store(!removed, Ordering::SeqCst);
+        gated
+            .fail_heads
+            .store(outcome == ColdDeleteOutcome::Unknown, Ordering::SeqCst);
         provider.run_cold_tier_gc_tick().await;
+        gated.lose_delete_responses.store(false, Ordering::SeqCst);
+        gated.refuse_deletes.store(false, Ordering::SeqCst);
+        gated.fail_heads.store(false, Ordering::SeqCst);
         let marked = provider.cold_gc_orphaned_first_seen.lock().len();
-        assert!(
-            matches!(
-                cold_store.head(&cold_path).await,
-                Err(object_store::Error::NotFound { .. })
-            ),
-            "the second GC pass must physically delete the aged orphan"
-        );
-        assert_eq!(
-            provider
-                .context()
-                .file_format()
-                .segment_cache_entry_count()
-                .await,
-            Some(0),
-            "cold GC must evict every segment cached for the deleted object"
-        );
-        assert!(
-            listing_cache.get(&listing_key).is_none(),
-            "cold GC must evict the directory listing that named the deleted object"
-        );
+        let present = cold_store.head(&cold_path).await.is_ok();
+        let segments = provider
+            .context()
+            .file_format()
+            .segment_cache_entry_count()
+            .await;
+        let listing_cached = listing_cache.get(&listing_key).is_some();
         let post_gc_plan = cold_listing
             .scan(&ctx.state(), None, &[], None)
             .await
             .expect("post-GC cold scan plan");
         let post_gc_rows: usize = collect(post_gc_plan, ctx.task_ctx())
             .await
-            .expect("post-GC cold scan must not reopen the deleted object")
+            .expect("post-GC cold scan must not reopen a deleted object")
             .iter()
             .map(RecordBatch::num_rows)
             .sum();
-        assert_eq!(post_gc_rows, 0, "the deleted orphan must not be relisted");
         provider.run_cold_tier_gc_tick().await;
         let marked_after_next_pass = provider.cold_gc_orphaned_first_seen.lock().len();
+        let present_after_next_pass = cold_store.head(&cold_path).await.is_ok();
+        let expected = match outcome {
+            ColdDeleteOutcome::Confirmed | ColdDeleteOutcome::ResponseLost => {
+                (false, Some(0), false, 0, 0, 1, 0, false)
+            }
+            ColdDeleteOutcome::Refused => {
+                (true, Some(entries_before_gc), false, 1, 2_000, 2, 0, false)
+            }
+            ColdDeleteOutcome::Unknown => (true, Some(0), false, 1, 2_000, 2, 0, false),
+        };
         assert_eq!(
             (
-                gated.deletes.load(Ordering::SeqCst),
+                present,
+                segments,
+                listing_cached,
                 marked,
-                marked_after_next_pass
+                post_gc_rows,
+                gated.deletes.load(Ordering::SeqCst),
+                marked_after_next_pass,
+                present_after_next_pass,
             ),
-            (1, usize::from(lose_response), 0),
-            "a confirmed delete drops its mark at once; one whose response was lost keeps it \
-             until the next pass sees the object gone, and that pass deletes nothing"
+            expected,
+            "{outcome:?}: (object present, segments cached, listing cached, marked, rows a scan \
+             reads, deletes after the next pass, marked after it, present after it)"
         );
     }
 
@@ -59087,6 +59167,11 @@ mod tests {
         /// While set, a delete removes its object and then fails, as one whose
         /// response was lost does.
         lose_delete_responses: std::sync::atomic::AtomicBool,
+        /// While set, a delete fails without removing its object, as one the
+        /// store refused does.
+        refuse_deletes: std::sync::atomic::AtomicBool,
+        /// While set, a `HEAD` fails, as one the store does not answer does.
+        fail_heads: std::sync::atomic::AtomicBool,
     }
 
     impl GatedColdStore {
@@ -59100,6 +59185,8 @@ mod tests {
                 delete_held: Arc::new(tokio::sync::watch::channel(false).0),
                 release_delete: Arc::new(tokio::sync::watch::channel(false).0),
                 lose_delete_responses: std::sync::atomic::AtomicBool::new(false),
+                refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+                fail_heads: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -59134,6 +59221,12 @@ mod tests {
             location: &ObjectStorePath,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if options.head && self.fail_heads.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "GatedColdStore",
+                    source: "the store did not answer".into(),
+                });
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -59142,6 +59235,14 @@ mod tests {
             locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
         ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
             let issued = self.deletes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.refuse_deletes.load(Ordering::SeqCst) {
+                return futures::StreamExt::boxed(futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "GatedColdStore",
+                        source: "AccessDenied".into(),
+                    })
+                }));
+            }
             let this_one_held = issued == self.hold_delete.load(Ordering::SeqCst);
             let lose = self.lose_delete_responses.load(Ordering::SeqCst);
             let inner = Arc::clone(&self.inner);

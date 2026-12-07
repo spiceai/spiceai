@@ -513,7 +513,8 @@ impl SharedSegmentCache {
             // that inserts into a retired path removes its own entry once the
             // insert lands (see `put`), so a straggler leaves nothing behind
             // even when it finishes after the enumeration below. Reads are
-            // unaffected either way — every caller has already deleted the file.
+            // unaffected either way — every caller has deleted the file, or
+            // cannot tell whether its delete landed and the file is immutable.
             let stalled: Vec<&Path> = retiring
                 .iter()
                 .zip(&registrations.states)
