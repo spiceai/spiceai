@@ -1,12 +1,11 @@
-# Known failing (#15540).
+# Regression test for #17165: the file CDC path refused a primary key with a
+# date column ("Primary key type not yet supported: Date32").
 name: cayenne-file-durability-date-key
 duration: 72s
 description: >
   Change capture into Cayenne with `cayenne_cdc_durability: file` applies
   deletes and updates to a table keyed on (int, date) as it does in the
-  default memory durability. Today the file path refuses the key ("Primary
-  key type not yet supported: Date32"), drops the dataset's change stream,
-  and the acceleration keeps serving the rows it had.
+  default memory durability.
 sources:
   src: { kind: postgres }
 variants:
