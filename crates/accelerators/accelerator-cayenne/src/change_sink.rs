@@ -79,8 +79,9 @@ pub fn provider_schema_evolution(table: &Arc<dyn TableProvider>) -> SchemaEvolut
 /// Stop the background maintenance of every Cayenne instance `table` serves
 /// from — the provider itself, each partition of a partitioned table, and the
 /// table a poly or upsert-dedup wrapper writes to — and wait for maintenance
-/// they already started. See `CayenneTableProvider::quiesce`. The same walk as
-/// the runtime's generation drain (`quiesce_cayenne_maintenance`).
+/// they already started, but for a mem-tier checkpoint tick already past its
+/// check. See `CayenneTableProvider::quiesce`. The same walk as the runtime's
+/// generation drain (`quiesce_cayenne_maintenance`).
 pub async fn quiesce_table_maintenance(table: &Arc<dyn TableProvider>) {
     let mut instances = Vec::new();
     let mut pending = vec![Arc::clone(table)];

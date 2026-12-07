@@ -5133,14 +5133,6 @@ pub(crate) struct CompactionLock {
     /// and passed its admission re-check. Consumed on first fire.
     #[cfg(test)]
     cold_tier_tick_hook: ParkingMutex<Option<TestPrePublishHook>>,
-    /// Test-only seam a cold-tier GC runs just before it lists the datalake.
-    /// Consumed on first fire.
-    #[cfg(test)]
-    cold_gc_list_hook: ParkingMutex<Option<TestPrePublishHook>>,
-    /// Test-only seam a cold-tier GC runs just before its first delete.
-    /// Consumed on first fire.
-    #[cfg(test)]
-    cold_gc_delete_hook: ParkingMutex<Option<TestPrePublishHook>>,
     /// Test-only seam the write-driven compaction task runs after each pass,
     /// before it reads whether a request was raised while the pass ran
     /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
@@ -5334,22 +5326,6 @@ impl CompactionLock {
     /// Fire (and consume) [`Self::cold_tier_tick_hook`].
     async fn run_cold_tier_tick_hook(&self) {
         let hook = self.cold_tier_tick_hook.lock().take();
-        if let Some(hook) = hook {
-            hook().await;
-        }
-    }
-
-    /// Fire (and consume) [`Self::cold_gc_list_hook`].
-    async fn run_cold_gc_list_hook(&self) {
-        let hook = self.cold_gc_list_hook.lock().take();
-        if let Some(hook) = hook {
-            hook().await;
-        }
-    }
-
-    /// Fire (and consume) [`Self::cold_gc_delete_hook`].
-    async fn run_cold_gc_delete_hook(&self) {
-        let hook = self.cold_gc_delete_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -9798,7 +9774,11 @@ impl CayenneTableProvider {
 
         // Closing maintenance ends the sweep before its next storage request: the
         // tick that runs it holds `quiesce` until it returns, and an orphan this
-        // pass leaves is swept by a later pass, the replacement's included.
+        // pass leaves is swept by a later pass, the replacement's included. A
+        // delete already issued is waited for, bounded by the store client's
+        // timeouts and retries: dropped, it could still land after the hand-over,
+        // after this pass evicted its directory's listing, and leave the
+        // replacement a cached listing that names an object already gone.
         let mut closed = self.maintenance_close.subscribe();
         // GC ROOT: the current manifest's referenced URLs.
         let live_files = tokio::select! {
@@ -9821,8 +9801,6 @@ impl CayenneTableProvider {
 
         // Every `.vortex` object actually present under the cold prefix.
         let mut on_store: Vec<String> = Vec::new();
-        #[cfg(test)]
-        self.compaction_lock.run_cold_gc_list_hook().await;
         let mut listing = store.list(Some(&prefix));
         loop {
             let next = tokio::select! {
@@ -9881,10 +9859,8 @@ impl CayenneTableProvider {
         let mut retired_cache_paths = HashSet::new();
         let mut retired_listing_dirs = HashSet::new();
         for full_url in to_delete {
-            #[cfg(test)]
-            self.compaction_lock.run_cold_gc_delete_hook().await;
             // Once maintenance closes, issue no further delete; the deletes
-            // already made are counted and their caches evicted below.
+            // already attempted are counted and their caches evicted below.
             if self.is_maintenance_closed() {
                 break;
             }
@@ -9893,15 +9869,18 @@ impl CayenneTableProvider {
                 continue;
             };
             let path = ObjectStorePath::from(rel);
+            // A failed delete evicts its directory's listing too: one whose
+            // response was lost may have removed the object, and no later pass
+            // revisits it, since a pass lists only what the store still holds.
+            if let Some((dir, _)) = full_url.rsplit_once('/') {
+                retired_listing_dirs.insert(format!("{dir}/"));
+            }
             match store.delete(&path).await {
                 // `NotFound` is the goal state (already gone — raced with
                 // another sweep or manual cleanup), not a retryable failure.
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {
                     deleted += 1;
                     retired_cache_paths.insert(path);
-                    if let Some((dir, _)) = full_url.rsplit_once('/') {
-                        retired_listing_dirs.insert(format!("{dir}/"));
-                    }
                     self.cold_gc_orphaned_first_seen.lock().remove(&full_url);
                 }
                 Err(error) => {
@@ -9920,8 +9899,9 @@ impl CayenneTableProvider {
         // A directory can contain both live manifest files and an orphan from
         // an earlier generation, so deleting only that orphan leaves the
         // directory in service. Evict its infinite-TTL listing after the
-        // physical delete; otherwise the next delete can try to open the now
-        // absent file even though the manifest no longer references it.
+        // physical delete, or a delete whose outcome is unknown; otherwise the
+        // next delete can try to open the now absent file even though the
+        // manifest no longer references it.
         //
         // Before the segment cache below, deliberately: this eviction is
         // synchronous while segment invalidation enumerates a cache holding every
@@ -28213,13 +28193,19 @@ impl CayenneTableProvider {
     /// interleave with the replacement's maintenance — the duplicate-row race of
     /// #11581 — and a sweep run from this instance's scan pins could delete a
     /// directory the replacement is reading. After this returns no maintenance
-    /// of this instance is running or will start: every scheduler and periodic
-    /// tick checks the flag set here, and the drain below waits out a pass that
-    /// was already running, including one holding `compaction_lock`, and every
-    /// compaction trigger and cold-tier tick, each of which marks itself running
-    /// before it re-checks admission. The exception is a mem-tier checkpoint
-    /// tick already past its check of the flag: it is not waited for, and runs
-    /// its checkpoint to its end.
+    /// of this instance will start, since every scheduler and periodic tick
+    /// checks the flag set here, and, with one exception, none is still running:
+    /// the drain below waits out a pass that was already running, including one
+    /// holding `compaction_lock`, and every compaction trigger and cold-tier
+    /// tick, each of which marks itself running before it re-checks admission.
+    ///
+    /// The exception is a mem-tier checkpoint tick already past its check of the
+    /// flag. It is not waited for, since its checkpoint waits, with no bound, for
+    /// the source to acknowledge the positions it covers, and it runs its
+    /// checkpoint to its end. A caller that first stops the table's writes and
+    /// checkpoints its RAM tier, as the runtime's generation drain does when it
+    /// closes the table's change sink, leaves such a tick nothing to checkpoint:
+    /// that checkpoint waits for a running one, and nothing refills the tier.
     ///
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
@@ -59037,22 +59023,163 @@ mod tests {
         );
     }
 
-    /// A table with a cold tier on an in-memory store that holds `orphans`
-    /// `.vortex` objects no manifest names, with a GC grace of zero: a first GC
-    /// pass marks them and a second deletes them.
+    /// A datalake store over `inner` that can hold a listing or one delete in
+    /// flight, or lose the response to each delete it carries out.
+    #[derive(Debug)]
+    struct GatedColdStore {
+        inner: Arc<dyn ObjectStore>,
+        /// While set, a listing's first page signals `listing_held` and never
+        /// answers.
+        hold_listings: std::sync::atomic::AtomicBool,
+        listing_held: Arc<tokio::sync::watch::Sender<bool>>,
+        /// Deletes issued so far, a held one included.
+        deletes: std::sync::atomic::AtomicUsize,
+        /// The delete, counted from one, that signals `delete_held` and then waits
+        /// for `release_delete` before it reaches the store; zero holds none.
+        hold_delete: std::sync::atomic::AtomicUsize,
+        delete_held: Arc<tokio::sync::watch::Sender<bool>>,
+        release_delete: Arc<tokio::sync::watch::Sender<bool>>,
+        /// While set, a delete removes its object and then fails, as one whose
+        /// response was lost does.
+        lose_delete_responses: std::sync::atomic::AtomicBool,
+    }
+
+    impl GatedColdStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                hold_listings: std::sync::atomic::AtomicBool::new(false),
+                listing_held: Arc::new(tokio::sync::watch::channel(false).0),
+                deletes: std::sync::atomic::AtomicUsize::new(0),
+                hold_delete: std::sync::atomic::AtomicUsize::new(0),
+                delete_held: Arc::new(tokio::sync::watch::channel(false).0),
+                release_delete: Arc::new(tokio::sync::watch::channel(false).0),
+                lose_delete_responses: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl std::fmt::Display for GatedColdStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GatedColdStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GatedColdStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectStorePath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectStorePath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectStorePath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+            let issued = self.deletes.fetch_add(1, Ordering::SeqCst) + 1;
+            let this_one_held = issued == self.hold_delete.load(Ordering::SeqCst);
+            let lose = self.lose_delete_responses.load(Ordering::SeqCst);
+            let inner = Arc::clone(&self.inner);
+            let held = Arc::clone(&self.delete_held);
+            let mut release = self.release_delete.subscribe();
+            futures::StreamExt::boxed(futures::StreamExt::flatten(futures::stream::once(
+                async move {
+                    if this_one_held {
+                        held.send_replace(true);
+                        let _ = release.wait_for(|released| *released).await;
+                    }
+                    let results = inner.delete_stream(locations);
+                    if lose {
+                        futures::StreamExt::boxed(futures::StreamExt::map(results, |result| {
+                            result.and_then(|_| {
+                                Err(object_store::Error::Generic {
+                                    store: "GatedColdStore",
+                                    source: "the response to the delete was lost".into(),
+                                })
+                            })
+                        }))
+                    } else {
+                        results
+                    }
+                },
+            )))
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectStorePath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            if !self.hold_listings.load(Ordering::SeqCst) {
+                return self.inner.list(prefix);
+            }
+            let held = Arc::clone(&self.listing_held);
+            futures::StreamExt::boxed(futures::stream::once(async move {
+                held.send_replace(true);
+                std::future::pending::<object_store::Result<object_store::ObjectMeta>>().await
+            }))
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectStorePath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectStorePath,
+            to: &ObjectStorePath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A cold-tier table on an in-memory store, seen through a
+    /// [`GatedColdStore`], with a list-files cache and a GC grace of zero, and
+    /// `orphans` `.vortex` objects no manifest names in one datalake directory: a
+    /// first GC pass marks them and a second deletes them. Returns the store
+    /// itself, the orphans' paths and their directory's URL.
     async fn cold_tier_table_with_orphans(
         table_name: &str,
         orphans: usize,
     ) -> (
         CayenneTableProvider,
+        Arc<GatedColdStore>,
         Arc<dyn ObjectStore>,
         Vec<ObjectStorePath>,
+        String,
         tempfile::TempDir,
     ) {
         use crate::metadata::ObjectStoreConfig;
         use object_store::memory::InMemory;
 
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::default(),
+            runtime_env_with_list_files_cache(),
+        );
         let temp_dir = tempfile::tempdir().expect("temp dir created");
         let metadata_dir = temp_dir.path().join("metadata");
         let data_dir = temp_dir.path().join("data");
@@ -59067,12 +59194,13 @@ mod tests {
             .expect("catalog created"),
         ) as Arc<dyn MetadataCatalog>;
         catalog.init().await.expect("catalog initialized");
-        let cold_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let inner = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let gated = Arc::new(GatedColdStore::new(Arc::clone(&inner)));
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
             .with_cold_object_store(ObjectStoreConfig {
                 url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
-                store: Arc::clone(&cold_store),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
             })
             .create(CreateTableOptions {
                 table_name: table_name.to_string(),
@@ -59091,19 +59219,61 @@ mod tests {
             })
             .await
             .expect("cold-tier table created");
+        let segment = provider.table_metadata.datalake_dir_segment();
         let mut paths = Vec::with_capacity(orphans);
         for i in 0..orphans {
-            let path = ObjectStorePath::from(format!(
-                "root/{}/data/orphan-{i}.vortex",
-                provider.table_metadata.datalake_dir_segment()
-            ));
-            cold_store
+            let path = ObjectStorePath::from(format!("root/{segment}/data/orphan-{i}.vortex"));
+            inner
                 .put(&path, b"orphan".to_vec().into())
                 .await
                 .expect("put an orphan object");
             paths.push(path);
         }
-        (provider, cold_store, paths, temp_dir)
+        let dir_url = format!("s3://cold-gc-close/root/{segment}/data/");
+        (provider, gated, inner, paths, dir_url, temp_dir)
+    }
+
+    /// Cache a listing of `paths` for the directory `dir_url`, as a key-delete
+    /// scan of it does, and return its cache key.
+    fn cache_cold_listing(
+        provider: &CayenneTableProvider,
+        dir_url: &str,
+        paths: &[ObjectStorePath],
+    ) -> TableScopedPath {
+        let key = TableScopedPath {
+            table: None,
+            path: ListingTableUrl::parse(dir_url)
+                .expect("datalake directory URL parses")
+                .prefix()
+                .clone(),
+        };
+        provider
+            .context()
+            .runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .expect("list-files cache enabled")
+            .put(
+                &key,
+                CachedFileList::new(
+                    paths
+                        .iter()
+                        .map(|path| test_object_meta(path.as_ref(), 6))
+                        .collect(),
+                ),
+            );
+        key
+    }
+
+    fn cold_listing_cached(provider: &CayenneTableProvider, key: &TableScopedPath) -> bool {
+        provider
+            .context()
+            .runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .expect("list-files cache enabled")
+            .get(key)
+            .is_some()
     }
 
     /// How many of `paths` the store still holds.
@@ -59117,56 +59287,133 @@ mod tests {
         present
     }
 
-    /// A cold-tier GC that maintenance closes under issues no further delete. The
-    /// tick that runs it holds `quiesce` until it returns, so a sweep that went on
-    /// would hold a dataset reload for every object left to delete. The orphans it
-    /// leaves are swept by a later pass.
+    fn run_cold_tier_tick(provider: &CayenneTableProvider) -> tokio::task::JoinHandle<()> {
+        let ticking = provider.clone_for_write();
+        tokio::spawn(async move {
+            <CayenneTableProvider as super::super::compaction::ColdTierPromotionRunner>::run_cold_tier_promotion_tick(&ticking).await;
+        })
+    }
+
+    /// Closing maintenance ends a cold-tier GC whose listing of the datalake is
+    /// pending, which is most of a sweep's time on a large datalake: the tick
+    /// that runs the GC holds `quiesce`, so a listing that went on would hold a
+    /// dataset reload until it finished. The GC marks no orphan and deletes
+    /// nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cold_tier_gc_issues_no_delete_once_maintenance_closes() {
-        let (provider, cold_store, paths, _tmp) =
+    async fn quiesce_ends_a_cold_tier_gc_whose_listing_is_pending() {
+        let (provider, gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_close_listing", 3).await;
+        gated.hold_listings.store(true, Ordering::SeqCst);
+        let mut listing_held = gated.listing_held.subscribe();
+        let tick = run_cold_tier_tick(&provider);
+        let held =
+            tokio::time::timeout(Duration::from_secs(10), listing_held.wait_for(|held| *held))
+                .await
+                .is_ok_and(|held| held.is_ok());
+        let quiesced = tokio::time::timeout(Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        let marked = provider.cold_gc_orphaned_first_seen.lock().len();
+        assert_eq!(
+            (
+                held,
+                quiesced,
+                returned,
+                marked,
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
+            ),
+            (true, true, true, 0, 0, 3),
+            "quiesce ends a GC whose listing is pending; it marks no orphan and deletes nothing"
+        );
+    }
+
+    /// `quiesce` waits for a cold-tier GC delete already issued, and the GC
+    /// issues no further one. A delete dropped at the close could land after the
+    /// hand-over, after the GC evicted its directory's listing. The deletes made
+    /// before the close still evict that listing, which a key-delete scan would
+    /// otherwise read and then fail to open a deleted object.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_waits_for_an_issued_cold_tier_gc_delete_and_stops_the_rest() {
+        let (provider, gated, inner, paths, dir, _tmp) =
             cold_tier_table_with_orphans("cold_gc_close_deletes", 3).await;
         provider.run_cold_tier_gc_tick().await;
         let marked = provider.cold_gc_orphaned_first_seen.lock().len();
+        let listing = cache_cold_listing(&provider, &dir, &paths);
+        gated.hold_delete.store(2, Ordering::SeqCst);
+        let mut delete_held = gated.delete_held.subscribe();
+        let tick = run_cold_tier_tick(&provider);
+        let held =
+            tokio::time::timeout(Duration::from_secs(10), delete_held.wait_for(|held| *held))
+                .await
+                .is_ok_and(|held| held.is_ok());
+        let present_while_held = objects_present(&inner, &paths).await;
         let quiescing = provider.clone_for_write();
-        *provider.compaction_lock.cold_gc_delete_hook.lock() = Some(Box::new(move || {
-            Box::pin(async move { quiescing.quiesce().await })
-        }));
-        provider.run_cold_tier_gc_tick().await;
+        let mut quiesce = Box::pin(async move { quiescing.quiesce().await });
+        let mut quiesced = tokio::time::timeout(Duration::from_millis(300), quiesce.as_mut())
+            .await
+            .is_ok();
+        let waited = !quiesced;
+        gated.release_delete.send_replace(true);
+        if !quiesced {
+            quiesced = tokio::time::timeout(Duration::from_secs(10), quiesce.as_mut())
+                .await
+                .is_ok();
+        }
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
         let marked_after = provider.cold_gc_orphaned_first_seen.lock().len();
         assert_eq!(
             (
                 marked,
-                provider.is_maintenance_closed(),
-                objects_present(&cold_store, &paths).await,
+                held,
+                present_while_held,
+                waited,
+                quiesced,
+                returned,
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
                 marked_after,
+                cold_listing_cached(&provider, &listing),
             ),
-            (3, true, 3, 3),
-            "a GC that maintenance closed before its first delete deletes nothing, and keeps \
-             its marks"
+            (3, true, 2, true, true, true, 2, 1, 1, false),
+            "quiesce waits for the issued delete, the GC issues no third one, and the \
+             directory's cached listing is evicted"
         );
     }
 
-    /// A cold-tier GC that maintenance closes under stops listing the datalake,
-    /// which is most of a sweep's time on a large one, so it marks no orphan and
-    /// deletes nothing.
+    /// A cold-tier GC delete that removed its object but lost the response
+    /// evicts the directory's cached listing. No later pass would: one lists
+    /// only what the store still holds, so it never revisits the object, and a
+    /// key-delete scan reading the stale listing would fail to open it. The GC
+    /// keeps its mark until a pass sees the object gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cold_tier_gc_stops_listing_once_maintenance_closes() {
-        let (provider, cold_store, paths, _tmp) =
-            cold_tier_table_with_orphans("cold_gc_close_listing", 3).await;
-        let quiescing = provider.clone_for_write();
-        *provider.compaction_lock.cold_gc_list_hook.lock() = Some(Box::new(move || {
-            Box::pin(async move { quiescing.quiesce().await })
-        }));
+    async fn a_cold_tier_gc_delete_whose_response_is_lost_evicts_the_cached_listing() {
+        let (provider, gated, inner, paths, dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_lost_delete_response", 1).await;
         provider.run_cold_tier_gc_tick().await;
-        let marked = provider.cold_gc_orphaned_first_seen.lock().len();
+        let listing = cache_cold_listing(&provider, &dir, &paths);
+        gated.lose_delete_responses.store(true, Ordering::SeqCst);
+        provider.run_cold_tier_gc_tick().await;
+        let marked_after_lost = provider.cold_gc_orphaned_first_seen.lock().len();
+        let cached_after_lost = cold_listing_cached(&provider, &listing);
+        provider.run_cold_tier_gc_tick().await;
+        let marked_after_next = provider.cold_gc_orphaned_first_seen.lock().len();
         assert_eq!(
             (
-                provider.is_maintenance_closed(),
-                marked,
-                objects_present(&cold_store, &paths).await,
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
+                cached_after_lost,
+                marked_after_lost,
+                marked_after_next,
             ),
-            (true, 0, 3),
-            "a GC that maintenance closed before its listing marks no orphan and deletes nothing"
+            (1, 0, false, 1, 0),
+            "the lost-response delete evicts the cached listing; the next pass sees the object \
+             gone and drops its mark without deleting again"
         );
     }
 
