@@ -39,7 +39,6 @@ use data_accelerator_api::BootstrapStatus;
 use data_components::cdc::ChangesStream;
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
-use datafusion_expr::Expr;
 use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use rand::RngExt;
@@ -158,10 +157,6 @@ pub struct Refresh {
     pub(crate) retry_max_attempts: Option<usize>,
     /// TTL for cache entries. Data older than this is considered stale.
     pub(crate) caching_ttl: Option<Duration>,
-    /// Retention SQL delete expression to apply after a successful accelerator write.
-    /// Currently populated only for Arrow and `PartitionedArrow` accelerators;
-    /// `DuckDB` and Cayenne apply retention in their own write paths.
-    pub write_retention_sql_delete_expr: Option<Expr>,
 }
 
 /// [`RefreshOverrides`] specifies the configurable options for a individual run of a refresh task.
@@ -889,7 +884,6 @@ impl Default for Refresh {
             retry_enabled: false,
             retry_max_attempts: None,
             caching_ttl: None,
-            write_retention_sql_delete_expr: None,
         }
     }
 }
@@ -1395,6 +1389,8 @@ impl Refresher {
         // (whose interval checkpoints without refreshing) nor was restored from one
         // (whose checkpoint is the snapshot's); for those, the last refresh is
         // reported once one completes.
+        // A schema recorded for an acceleration no refresh loads carries no refresh time,
+        // so it reports none.
         if self.snapshot_config.is_none()
             && !self.bootstrap_status.is_bootstrapped()
             && let Some(checkpointer) = &self.checkpointer
@@ -1432,7 +1428,21 @@ impl Refresher {
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
-            (AccelerationRefreshMode::Disabled, _) => return Ok(None),
+            (AccelerationRefreshMode::Disabled, _) => {
+                // No refresh will checkpoint this acceleration, so its schema is recorded
+                // here: a start finds it and serves the stored rows (a `sink` registers
+                // from it) instead of waiting for the next write.
+                if let Some(checkpointer) = &checkpointer
+                    && !self.bootstrap_status.is_bootstrapped()
+                    && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
+                {
+                    tracing::warn!(
+                        "{}",
+                        unrecorded_schema_warning(&dataset_name, &error.to_string())
+                    );
+                }
+                return Ok(None);
+            }
             (
                 AccelerationRefreshMode::Append(receiver)
                 | AccelerationRefreshMode::Full(receiver)
@@ -2010,10 +2020,7 @@ pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(
-        result,
-        Ok(RefreshOutcome::Refreshed) | Err(super::Error::FailedToApplyRetentionSql { .. })
-    )
+    matches!(result, Ok(RefreshOutcome::Refreshed))
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -2124,8 +2131,24 @@ async fn record_refresh_done(
     false
 }
 
+/// The warning for an acceleration no refresh writes whose schema could not be recorded.
+fn unrecorded_schema_warning(dataset: &TableReference, cause: &str) -> String {
+    format!(
+        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// The warning names the dataset and what the user observes, with the cause.
+    #[test]
+    fn unrecorded_schema_warning_names_the_dataset_and_its_effect() {
+        assert_eq!(
+            super::unrecorded_schema_warning(&TableReference::bare("kept"), "disk full"),
+            "Failed to record the schema of dataset 'kept', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
+        );
+    }
+
     use arrow::{
         array::{
             Array, ArrowNativeTypeOp, RecordBatch, StringArray, StructArray, TimestampSecondArray,
@@ -2482,6 +2505,12 @@ mod tests {
             // Not needed for this test
             Ok(())
         }
+        async fn record_schema(
+            &self,
+            _schema: &SchemaRef,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
 
         async fn last_checkpoint_time(
             &self,
@@ -2718,15 +2747,6 @@ mod tests {
         )));
         assert!(!refresh_result_changed_accelerator(&Ok(
             RefreshOutcome::UpToDate
-        )));
-
-        assert!(refresh_result_changed_accelerator(&Err(
-            super::super::Error::FailedToApplyRetentionSql {
-                dataset_name: "retained_table".to_string(),
-                source: datafusion::error::DataFusionError::Execution(
-                    "retention failed after write".to_string(),
-                ),
-            }
         )));
 
         assert!(!refresh_result_changed_accelerator(&Err(

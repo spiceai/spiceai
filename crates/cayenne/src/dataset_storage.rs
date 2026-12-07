@@ -194,6 +194,67 @@ impl Display for DataFileError {
 
 impl std::error::Error for DataFileError {}
 
+/// *Location unreachable* (#16245): a query that serves another instance's
+/// writes could not confirm the dataset head at `location`, the shared state
+/// location, because of `cause`.
+#[must_use]
+pub fn location_unreachable_message(dataset: &str, location: &str, cause: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): the shared state location '{location}' did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: {cause}"
+    )
+}
+
+/// *Query outlived its files* (#16245): a scan read past `retention` after the
+/// state it reads was confirmed, when the files it names may be reclaimed.
+#[must_use]
+pub fn query_outlived_files_message(dataset: &str, retention: std::time::Duration) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): the query ran longer than {}, the time files are kept after compaction, so it stopped rather than return partial results. Rerun the query.",
+        crate::metastore_layout::describe_duration(retention)
+    )
+}
+
+/// Why a query of a dataset in the object-native location stopped before it
+/// read the dataset's state or files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryReadError {
+    /// The dataset head could not be confirmed (see
+    /// [`location_unreachable_message`]).
+    LocationUnreachable {
+        /// The dataset queried.
+        dataset: String,
+        /// The shared state location, without credentials.
+        location: String,
+        /// What the location answered, or that it did not answer in time.
+        cause: String,
+    },
+    /// The scan ran past the data-file retention (see
+    /// [`query_outlived_files_message`]).
+    OutlivedFiles {
+        /// The dataset queried.
+        dataset: String,
+        /// How long files stay in storage after a commit removes them.
+        retention: std::time::Duration,
+    },
+}
+
+impl Display for QueryReadError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocationUnreachable {
+                dataset,
+                location,
+                cause,
+            } => f.write_str(&location_unreachable_message(dataset, location, cause)),
+            Self::OutlivedFiles { dataset, retention } => {
+                f.write_str(&query_outlived_files_message(dataset, *retention))
+            }
+        }
+    }
+}
+
+impl std::error::Error for QueryReadError {}
+
 /// A store for a dataset whose data is in a local directory addressed as
 /// `file:///…`: object paths are absolute paths without the leading `/`. A
 /// write survives a process crash (written to a temporary file, then renamed)
@@ -371,6 +432,15 @@ impl DatasetStorage {
         &self.url
     }
 
+    /// Whether a small data file of this dataset goes up in one PUT. In a remote
+    /// object-native location every request is a round trip on the write's path to
+    /// its commit; a `file://` data path pays none and keeps multipart, and so do
+    /// datasets outside the location (S3 Express).
+    #[must_use]
+    pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
+        self.in_location && !self.recorded_authority.starts_with("file:")
+    }
+
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which
     /// storage service the dataset's data lives in.
     #[must_use]
@@ -530,7 +600,7 @@ struct GatedUpload {
 impl MultipartUpload for GatedUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
         if !self.writes.allows() {
-            let refused = replica_write(&self.dataset);
+            let refused = replica_write(&self.writes, &self.dataset);
             return Box::pin(async move { Err(refused) });
         }
         self.inner.put_part(data)
@@ -538,7 +608,7 @@ impl MultipartUpload for GatedUpload {
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         if !self.writes.allows() {
-            return Err(replica_write(&self.dataset));
+            return Err(replica_write(&self.writes, &self.dataset));
         }
         self.inner.complete().await
     }
@@ -549,10 +619,10 @@ impl MultipartUpload for GatedUpload {
 }
 
 /// The refusal of a data write on an instance that does not write `dataset`.
-fn replica_write(dataset: &str) -> ObjectStoreError {
+fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: crate::metastore::object_native::not_writer_message(dataset).into(),
+        source: writes.refusal_during_write(dataset).into(),
     }
 }
 
@@ -594,7 +664,7 @@ impl DatasetScopedStore {
         if self.writes.allows() {
             Ok(())
         } else {
-            Err(replica_write(&self.dataset))
+            Err(replica_write(&self.writes, &self.dataset))
         }
     }
 
@@ -806,7 +876,7 @@ impl ObjectStore for DatasetScopedStore {
                 } else if !writes.allows() {
                     let refusals: Vec<Result<Path, ObjectStoreError>> = inside
                         .iter()
-                        .map(|_| Err(replica_write(&dataset)))
+                        .map(|_| Err(replica_write(&writes, &dataset)))
                         .collect();
                     stream::iter(refusals).boxed()
                 } else {
@@ -889,6 +959,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_remote_dataset_in_the_location_uploads_small_files_in_one_put() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let placed = "cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data";
+        let cases = [
+            (format!("s3://bucket/state/{placed}"), true),
+            (format!("file:///var/spice/{placed}"), false),
+            (
+                "s3://bucket--use1-az4--x-s3/express/data".to_string(),
+                false,
+            ),
+            ("s3://bucket/elsewhere/data".to_string(), false),
+        ];
+        for (path, one_put) in cases {
+            assert_eq!(
+                storage(&path, &store).uploads_small_files_in_one_put(),
+                one_put,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn the_missing_and_unreadable_texts_name_the_file_the_location_and_the_fix() {
         let location = "s3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data";
         assert_eq!(
@@ -913,6 +1005,27 @@ mod tests {
                 location
             ),
             "Failed to query dataset 'orders' (cayenne): deletion file 't/s/deletions/delete_1.arrow' is missing from 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data', so the query fails rather than return rows the dataset deleted. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn the_replica_read_texts_name_the_dataset_the_location_and_what_to_do() {
+        assert_eq!(
+            QueryReadError::LocationUnreachable {
+                dataset: "orders".to_string(),
+                location: "s3://bucket/state".to_string(),
+                cause: "no answer within 10 seconds".to_string(),
+            }
+            .to_string(),
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within 10 seconds"
+        );
+        assert_eq!(
+            QueryReadError::OutlivedFiles {
+                dataset: "orders".to_string(),
+                retention: std::time::Duration::from_hours(1),
+            }
+            .to_string(),
+            "Failed to query dataset 'orders' (cayenne): the query ran longer than 1 hour, the time files are kept after compaction, so it stopped rather than return partial results. Rerun the query."
         );
     }
 
@@ -1087,32 +1200,69 @@ mod tests {
             .await
             .expect("a part goes while this instance writes");
 
+        let (writer, follows) = tokio::sync::watch::channel(Some(Arc::<str>::from("spice-a")));
+        gate.name_writers(follows, Arc::from("spice-a"));
         gate.set(false);
+        writer.send_replace(Some(Arc::from("spice-b")));
+        let refusal = runtime_status::write_stopped_off_writer_message("orders", Some("spice-b"));
         let part = upload
             .put_part(PutPayload::from_static(b"second"))
             .await
             .expect_err("no part goes once another instance writes");
-        assert!(
-            part.to_string()
-                .contains("accepts no change from this table"),
-            "{part}"
-        );
+        assert!(part.to_string().contains(&refusal), "{part}");
         let complete = upload
             .complete()
             .await
             .expect_err("the upload does not complete");
-        assert!(
-            complete
-                .to_string()
-                .contains("accepts no change from this table"),
-            "{complete}"
-        );
+        assert!(complete.to_string().contains(&refusal), "{complete}");
         assert!(
             matches!(
                 inner.head(&path).await,
                 Err(object_store::Error::NotFound { .. })
             ),
             "the object never becomes visible"
+        );
+    }
+
+    /// A single PUT, how a small data file is uploaded to a remote store, is
+    /// refused once another instance writes the dataset: it is never sent, so
+    /// the object never exists.
+    #[tokio::test]
+    async fn a_put_is_refused_once_the_instance_stops_writing() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gate = crate::catalog::DataWriteGate::open();
+        let storage = DatasetStorage::new(
+            "orders",
+            "s3://bucket/p/a",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::clone(&inner),
+            gate.for_table(),
+        )
+        .expect("storage");
+        let written = Path::from("p/a/written.vortex");
+        storage
+            .store()
+            .put(&written, PutPayload::from_static(b"first"))
+            .await
+            .expect("a put goes while this instance writes");
+        assert!(inner.head(&written).await.is_ok(), "the put is stored");
+
+        gate.set(false);
+        let path = Path::from("p/a/file.vortex");
+        let refused = storage
+            .store()
+            .put(&path, PutPayload::from_static(b"second"))
+            .await
+            .expect_err("no put goes once another instance writes");
+        // No lease names the writer: the refusal names none.
+        let refusal = runtime_status::write_stopped_off_writer_message("orders", None);
+        assert!(refused.to_string().contains(&refusal), "{refused}");
+        assert!(
+            matches!(
+                inner.head(&path).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "the object never exists"
         );
     }
 

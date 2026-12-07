@@ -424,7 +424,7 @@ impl DataConnector for Debezium {
                         super::InvalidConfigurationNoSourceSnafu {
                             dataconnector: "debezium",
                             message: format!(
-                                "Locally accelerated data belongs to a different Kafka consumer group (was '{}', now '{config_consumer_group_id}'). Remove the acceleration file or rename the dataset to proceed.",
+                                "Locally accelerated data belongs to a different Kafka consumer group (was '{}', now '{config_consumer_group_id}'). Remove the acceleration file, and the dataset's snapshots when snapshots are enabled, or rename the dataset to proceed.",
                                 metadata.consumer_group_id
                             ),
                             connector_component: ConnectorComponent::from(dataset),
@@ -474,9 +474,8 @@ impl DataConnector for Debezium {
 
                 // Build the consumer with the sidecar offsets already stashed so
                 // the first rebalance callback after `subscribe` seeks before any
-                // messages are delivered. An empty sidecar starts at the beginning,
-                // not at the group-committed offset.
-                let kafka_consumer = KafkaConsumer::create_for_checkpoint(
+                // messages are delivered.
+                let kafka_consumer = KafkaConsumer::create_with_existing_group_id(
                     &dataset_name,
                     &metadata.consumer_group_id,
                     &self.kafka_config,
@@ -860,7 +859,7 @@ async fn record_metadata(
     if recorded.consumer_group_id == proposed.consumer_group_id && recorded.offsets.is_empty() {
         return Ok((kafka_consumer, recorded));
     }
-    let kafka_consumer = KafkaConsumer::create_for_checkpoint(
+    let kafka_consumer = KafkaConsumer::create_with_existing_group_id(
         &dataset.name.to_string(),
         &recorded.consumer_group_id,
         kafka_config,

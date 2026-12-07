@@ -700,6 +700,36 @@ impl RecordScanner {
     }
 }
 
+/// The first record of a decoded CSV or TSV file. Decoding stops at the record's end or at
+/// [`MAX_HEADER_BYTES`] decoded bytes, whichever comes first.
+async fn first_record(
+    mut decoded: impl futures::Stream<Item = datafusion::error::Result<bytes::Bytes>> + Unpin,
+    mut scanner: RecordScanner,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut complete = false;
+    while let Some(chunk) = decoded.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        bytes.extend_from_slice(&chunk);
+        if let Some(end) = scanner.record_end(&bytes) {
+            bytes.truncate(end);
+            complete = true;
+            break;
+        }
+        if bytes.len() as u64 >= MAX_HEADER_BYTES {
+            break;
+        }
+    }
+    if bytes.len() as u64 > MAX_HEADER_BYTES
+        || (!complete && bytes.len() as u64 >= MAX_HEADER_BYTES)
+    {
+        return Err(format!(
+            "its first record is longer than {MAX_HEADER_BYTES} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Checks that CSV or TSV files have a dataset's columns, in order. Those formats are read by
 /// column position, so a file whose columns are reordered or renamed would otherwise put its
 /// values under the wrong names.
@@ -772,30 +802,15 @@ impl PositionalCheck {
             .await
             .map_err(|e| e.to_string())?;
         let stream = read.into_stream().map_err(DataFusionError::from).boxed();
-        let mut decoded = FileCompressionType::from(self.options.compression)
+        let decoded = FileCompressionType::from(self.options.compression)
             .convert_stream(stream)
             .map_err(|e| e.to_string())?;
-        let mut scanner = RecordScanner::new(
+        let scanner = RecordScanner::new(
             self.options.quote,
             self.options.escape,
             self.options.terminator,
         );
-        let mut bytes = Vec::new();
-        let mut complete = false;
-        while let Some(chunk) = decoded.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            bytes.extend_from_slice(&chunk);
-            if let Some(end) = scanner.record_end(&bytes) {
-                bytes.truncate(end);
-                complete = true;
-                break;
-            }
-        }
-        if !complete && bytes.len() as u64 >= MAX_HEADER_BYTES {
-            return Err(format!(
-                "its first record is longer than {MAX_HEADER_BYTES} bytes"
-            ));
-        }
+        let bytes = first_record(decoded, scanner).await?;
         let mut format = datafusion::arrow::csv::reader::Format::default()
             .with_header(true)
             .with_delimiter(self.options.delimiter)
@@ -1034,20 +1049,20 @@ impl ListingTableConnector for HuggingFaceListing {
                 DataConnectorError::InsufficientPermissions {
                     dataconnector,
                     connector_component,
-                    source,
+                    source: self.params.redact_error_source(source),
                 }
             }
             object_store::Error::NotFound { source, .. } => {
                 DataConnectorError::UnableToGetReadProvider {
                     dataconnector,
                     connector_component,
-                    source,
+                    source: self.params.redact_error_source(source),
                 }
             }
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector,
                 connector_component,
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }
@@ -1072,7 +1087,95 @@ data_connector_api::register_data_connector!(
 
 #[cfg(test)]
 mod record_scanner_tests {
-    use super::RecordScanner;
+    use super::{MAX_HEADER_BYTES, RecordScanner, first_record};
+    use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+    use futures::StreamExt;
+
+    /// A CSV whose first record is `len` bytes before its `\n`.
+    fn csv_with_first_record(len: usize) -> Vec<u8> {
+        let names = ",id,name";
+        let mut text = "n".repeat(len - names.len());
+        text.push_str(names);
+        text.push_str("\nx,1,a\nx,2,b\n");
+        text.into_bytes()
+    }
+
+    /// Gzips `plain`, then reads its first record with `first_record`. Returns the result and
+    /// how many decoded bytes `first_record` pulled.
+    async fn first_record_of_gzip(plain: &[u8]) -> (Result<Vec<u8>, String>, usize) {
+        let owned = bytes::Bytes::copy_from_slice(plain);
+        let mut encoded = FileCompressionType::GZIP
+            .convert_to_compress_stream(futures::stream::once(async move { Ok(owned) }).boxed())
+            .expect("gzip encoder");
+        let mut compressed = Vec::new();
+        while let Some(chunk) = encoded.next().await {
+            compressed.extend_from_slice(&chunk.expect("compress"));
+        }
+        let compressed = bytes::Bytes::from(compressed);
+        let mut pulled = 0;
+        let decoded = FileCompressionType::GZIP
+            .convert_stream(futures::stream::once(async move { Ok(compressed) }).boxed())
+            .expect("gzip decoder")
+            .inspect(|chunk| {
+                if let Ok(chunk) = chunk {
+                    pulled += chunk.len();
+                }
+            });
+        let record = first_record(decoded, RecordScanner::new(b'"', None, None)).await;
+        (record, pulled)
+    }
+
+    /// Reads the first record of `plain` served in `chunk`-byte pieces, as an uncompressed
+    /// body arrives.
+    async fn first_record_of_chunks(plain: &[u8], chunk: usize) -> Result<Vec<u8>, String> {
+        let chunks: Vec<datafusion::error::Result<bytes::Bytes>> = plain
+            .chunks(chunk)
+            .map(|piece| Ok(bytes::Bytes::copy_from_slice(piece)))
+            .collect();
+        first_record(
+            futures::stream::iter(chunks),
+            RecordScanner::new(b'"', None, None),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_first_record_must_end_within_the_header_limit() {
+        // `FileCompressionType::convert_stream` yields decoded chunks of at most 4 KiB.
+        const DECODER_CHUNK: usize = 4096;
+        const STRADDLING_CHUNK: usize = 3000;
+        let limit = usize::try_from(MAX_HEADER_BYTES).expect("limit fits usize");
+        let refused = format!("its first record is longer than {limit} bytes");
+
+        let (under, _) = first_record_of_gzip(&csv_with_first_record(limit - 1)).await;
+        assert_eq!(
+            under.expect("a record that ends within the limit").len(),
+            limit
+        );
+
+        let (over, _) = first_record_of_gzip(&csv_with_first_record(limit)).await;
+        assert_eq!(over.expect_err("a record one byte past the limit"), refused);
+
+        let (long, pulled) =
+            first_record_of_gzip(&csv_with_first_record(limit + 4 * DECODER_CHUNK)).await;
+        assert_eq!(long.expect_err("a record past the limit"), refused);
+        assert!(
+            pulled < limit + DECODER_CHUNK,
+            "decoding stops within one chunk past the limit, not at the record's end: {pulled}"
+        );
+
+        // A chunk that straddles the limit holds the record's end on either side of it.
+        assert_ne!(limit % STRADDLING_CHUNK, 0);
+        let within = first_record_of_chunks(&csv_with_first_record(limit - 1), STRADDLING_CHUNK)
+            .await
+            .expect("a record that ends within the limit");
+        assert_eq!(within.len(), limit);
+        let past = first_record_of_chunks(&csv_with_first_record(limit), STRADDLING_CHUNK).await;
+        assert_eq!(
+            past.expect_err("a record that ends one byte past the limit"),
+            refused
+        );
+    }
 
     fn end(bytes: &[u8], escape: Option<u8>, terminator: Option<u8>) -> Option<usize> {
         RecordScanner::new(b'"', escape, terminator).record_end(bytes)

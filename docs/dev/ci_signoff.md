@@ -417,10 +417,10 @@ gh workflow run signoff.yml -f branch=<your-branch>   # prints the created run's
 gh run watch <run-id>                                  # the number that URL ends in
 ```
 
-Sign-off runs only where it is accountable: your machine, or the Actions
-runner. It deliberately never SSHes into ad-hoc hosts — the LAN lab boxes
-double as benchmark machines, and a workspace build there mid-run silently
-corrupts the measurement.
+Sign-off runs only where it is accountable: your machine, your own Amber box
+(below), or the Actions runner. It deliberately never SSHes into ad-hoc hosts —
+the LAN lab boxes double as benchmark machines, and a workspace build there
+mid-run silently corrupts the measurement.
 
 The Actions workflow:
 
@@ -528,6 +528,151 @@ longer run.
 Requires write access to the repository (same as local sign-off — fork
 contributors still need a maintainer to sign off). The lab SSH path also needs
 SSH key access to the host and `gh` auth on that machine.
+
+### Sign-off in your own Amber box (`make signoff-amber`)
+
+When your machine is busy and you'd rather not wait for the runner pool, run the
+checks in an Amber box and attest from your machine:
+
+```bash
+make signoff-amber                      # the pushed HEAD; follows the run, then attests
+scripts/signoff-amber --detach          # start it and return
+scripts/signoff-amber --targeted        # also run the targeted pre-lint and unit tests
+scripts/signoff-amber attach [ID]       # follow this worktree's last run (or ID), then attest
+scripts/signoff-amber status            # the boxes, their free disk, who holds each lease, the last run
+scripts/signoff-amber stop [ID]         # stop this worktree's last run (or ID); posts nothing
+scripts/signoff-amber clear BOX         # delete an idle box's target/ (its next run builds from cold)
+```
+
+It needs `gh` (logged in), `jq`, and `amber-cli` with your Amber key
+(`~/.amber/door` and the key file it names), and **a box with at least 100 GiB
+of disk**. A full gate measured 84 GiB on the box's disk: a 72 GiB `target/`
+plus the OS, toolchain, and caches. A smaller box is refused before any check
+runs. If your Amber service has no template that large, use
+`make signoff-remote`.
+
+How it works:
+
+1. **A pool of boxes, not one per folder.** The script talks to `amber-cli`
+   directly and runs in the boxes labeled `role=spiceai-signoff`. It creates them
+   from the service's largest `claude-code-build-*` template
+   (`SIGNOFF_AMBER_TEMPLATE` overrides). The folder-level `amber` command makes a
+   box per directory and copies the folder up, so the script never uses it.
+   Every worktree, and every machine on the same Amber account, shares the pool.
+   - **Which box a run uses.** The warmest free box for the commit: each box
+     records the commit its `target/` was last built for (or is being built
+     for, while a run holds its lease), and the launcher counts the workspace
+     packages a build of the new commit would rebuild there: those whose files
+     changed, those whose dependencies moved in `Cargo.lock`, and every
+     workspace package depending on one (all of them when the root manifest,
+     toolchain or cargo config changed). Fewest wins. What a box last built
+     decides it, not which branch ran there, since a workspace package rebuilds
+     in place. Boxes with no record, and ties, go in an order hashed from the
+     branch and the box (rendezvous hashing).
+   - **When every box is busy,** the pool adds a box if it may grow, or the
+     run waits for the busy box warmest for the commit. The new box is a fork
+     of the pool's oldest box: Amber copies its disk in seconds, so the new
+     box starts with a warm build instead of building from cold (about 1¾
+     hours on 4 vCPU, against about 15 minutes warm). The source is usually mid-build, so the
+     copy's first run drops the cargo fingerprints that unfinished build wrote,
+     and rebuilds what it touched; a run killed mid-build is handled the same
+     way. Only the first box, or a fork Amber refuses, comes from the template
+     and builds from cold. When Amber cannot
+     add a box (the account's limit, or no room on its server), the run waits
+     too, and says why. A box that does not answer is skipped, and the pool
+     does not grow while one is down, since it may be back in a moment.
+   - **How large it may grow.** By default (`SIGNOFF_AMBER_BOXES=auto`) the pool
+     grows to two boxes, so two sign-offs run at once without taking every box
+     the account allows. It grows only into the account's spare boxes (its box
+     limit less every box it has), so it never takes a box you use for
+     something else.
+     `SIGNOFF_AMBER_BOXES=N` sets the pool to N boxes: runs use only the oldest
+     N, and it grows to N. `SIGNOFF_AMBER_BOX=<id>` runs
+     everything in one box you already have.
+2. **The full gate only, by default.** As on the Remote Sign-off workflow, the
+   targeted `make lint-rust PACKAGES=…` and `make nextest-packages` steps are
+   off. The full gate checks everything they check; they only report a failure
+   in the changed crates sooner. They cost a second build of those crates under
+   their own feature set, which in a shared box also costs disk. `--targeted`
+   turns them back on.
+3. **One warm checkout per box, kept within its disk.** Every run checks out
+   the pushed SHA in `~/spiceai-signoff` in its box and keeps `target/` between
+   runs. A workspace crate rebuilds in place, but a change to `Cargo.lock` or
+   to the resolved features gives the affected crates new build outputs beside
+   the old ones (a DataFusion fork-pin move re-keys about 58 GiB), so without
+   upkeep one gate's 72 GiB `target/` fills the disk within a few runs. The
+   run keeps it bounded:
+   - **Before the build,** it deletes the build outputs this build cannot
+     reuse: those of packages whose `Cargo.lock` entry or features changed since
+     the last build, and everything built on them, found by walking cargo's
+     own fingerprint graph (so build scripts and dev-dependencies are followed
+     exactly).
+   - **A free-space floor.** If the disk still lacks the room the build needs
+     (20 GiB plus what eviction freed, or 85 GiB from cold), it clears
+     `target/`; if even that is not enough, it refuses with no verdict. A
+     change to the toolchain or the build profile clears `target/` too.
+   - **After a passing run,** it deletes the build outputs that run never read
+     (it resets their access times before the build), as long as at least half
+     of them were read, which rules out a build that skipped most of the work.
+   - **A disk that filled mid-run** (under 2 GiB free at a sample taken every
+     2 s, or under 5 GiB when `verify` blamed the disk) gives no verdict, so
+     nothing is posted: it is the box's failure, not the branch's.
+
+   `status` shows each box's free disk, and `clear BOX` deletes an idle box's
+   `target/` by hand.
+4. **A lease per box.** A run takes an exclusive `flock` in its box before it touches the
+   checkout. The checks hold it too, so it stays held for as long as anything
+   that can touch the checkout is alive, even if the run's own shell dies. A run
+   that finds its box held goes to the next free box in its order. A launch
+   reserves the box it chose until its run takes the lease, so two launches a
+   moment apart do not both choose the same free box. A reservation names its
+   box, so one a new box copied from its source is dropped. A run that
+   waits for a box (every box busy, the pool at its limit) does so on that box's
+   lease (`--no-wait` refuses instead). `status` names each box's holder. `stop`
+   ends a run and everything it started, which releases the lease.
+5. **Detached.** The run is started with `amber box exec --detach`, so it does not
+   depend on your terminal or the connection. The script follows the run's log
+   file and, if the stream drops, reconnects from the byte it reached. Amber
+   closes a stream that has been silent for 120 s, so the follow sends a
+   keepalive. Ctrl-C, or closing the terminal, stops only the follow.
+6. **Set up without root.** The box may run commands with "no new privileges", so
+   the run sets up what the gate assumes without `sudo`:
+   - `cargo-nextest`, at the version `.github/actions/setup-nextest` pins;
+   - unixodbc, unpacked under `$HOME`;
+   - `localhost.`, through nss_wrapper when the box's resolver doesn't answer it.
+
+   It also sets `CARGO_INCREMENTAL=0`, as CI does, and unsets the model-gateway
+   credentials the box puts in every command's environment. A missing tool ends
+   the run before `verify`, with no verdict.
+7. **Attested here.** The box runs `scripts/signoff verify --verdict-file`, and
+   your machine posts that verdict with `scripts/signoff attest … --via amber`,
+   using your `gh` login. The box holds no GitHub credentials: it clones the
+   public repository anonymously. Only a run that finished posts, and only for
+   the commit it was started for:
+   - A failed verdict posts `failure` and refreshes **Attestation**, as
+     `make signoff` does.
+   - `stop`, the run's time limit, or a box restart leave the status as it was.
+   - So does a run that couldn't record its verdict.
+
+   The status reads `Signed off by <you> via amber — lint+test passed in <N>s —
+   run <id>`. The full log is saved under
+   `~/.local/state/spiceai-signoff-amber/runs/<id>/`.
+
+`attach`, `stop` and `status` default to the last run started from the current
+worktree. When this worktree has no runs, `attach` and `stop` refuse and name the
+machine's last run, so they never act on another worktree's run by accident.
+
+A commit whose `scripts/signoff` predates this tool still works, in two cases.
+If its `scripts/signoff` has no `verify --verdict-file`, the box takes the
+verdict from the exit status:
+- a pass counts only with the script's own `✓ Verified` line, whose summary the
+  status repeats;
+- a signal, or a pass without that line, posts nothing;
+- anything else counts as a failure.
+
+If its `scripts/signoff` still uses process substitution, which needs a
+`/dev/fd` the box doesn't have, the run is refused before `verify`. Merge
+`trunk` and sign off again.
 
 ### A cancelled Remote Sign-off is not a failed one
 
@@ -925,6 +1070,7 @@ stays off.
 | --- | --- | --- |
 | Local | `make signoff` | skip Rust if no Rust-affecting files in the branch diff; else targeted `make lint-rust PACKAGES=… FEATURES=…` + `make nextest-packages PACKAGES=… FEATURES=…` (features from the workspace resolve), full `make lint-rust`, `make nextest verify-cli` |
 | Remote | `make signoff-remote` | the same checks via the self-hosted `signoff.yml` workflow, without the targeted pre-checks (`run_targeted_prechecks=true` restores them); posts `signoff` |
+| Amber | `make signoff-amber` | the same checks in your own Amber box, without the targeted pre-checks (`--targeted` restores them); your machine posts `signoff` |
 | Pull request | `pull_request` | **Attestation** (validates the sign-off, or auto-passes a branch with no Rust-affecting files, a pure revert, or a single-commit Dependabot bump) + PR hygiene; merge-queue check names report lightweight skipped/passthrough results |
 | Merge queue | `merge_group` | the full required suite (below) + advisory niche checks |
 | Manual dispatch of `pr.yml` | `workflow_dispatch` | the heavy jobs, and **`Attestation` fails on purpose** — a dispatch carries no pull request payload, so there is no sign-off to read and no verdict it can honestly reach |
@@ -943,7 +1089,7 @@ Required checks in the merge queue (the `trunk` ruleset):
 - `Rust Lint`
 - `Build and Test`
 - `Integration Tests (part 1/2/3)`
-- `ADBC Integration Tests`
+- `ADBC Integration Tests` (the shared spicescript shards, reported by E2E Test CI)
 - `Check Rust Licenses`
 - `E2E Test CI` (a summary "gate" job over the whole E2E matrix)
 - `Verify Verus proofs` (one context for every crate that carries Verus proofs —

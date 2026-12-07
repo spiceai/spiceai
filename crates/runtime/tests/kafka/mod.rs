@@ -463,10 +463,12 @@ async fn kafka_empty_checkpoint_starts_from_the_beginning() -> anyhow::Result<()
                 vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})];
             send_messages_to_kafka(&producer, topic, &messages).await?;
 
-            commit_group_past_start(port, group, topic, 3)?;
+            tokio::task::spawn_blocking(move || commit_group_past_start(port, group, topic, 3))
+                .await??;
 
             let kafka_config = integration_kafka_config(port);
-            let consumer = KafkaConsumer::create_for_checkpoint(topic, group, &kafka_config, &[])?;
+            let consumer =
+                KafkaConsumer::create_with_existing_group_id(topic, group, &kafka_config, &[])?;
             consumer.subscribe(topic)?;
 
             let ids = collect_json_ids(&consumer, 3).await?;

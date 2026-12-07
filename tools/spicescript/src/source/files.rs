@@ -17,7 +17,8 @@ limitations under the License.
 //! A directory of data files. Each instance has its own directory, exposed
 //! as `${sources.<name>.path}`; a generated table is the directory
 //! `<path>/<table>/` of part files. It cannot answer queries itself: a script
-//! mirrors the generated rows into a database for that.
+//! mirrors the generated rows into a database for that. `source-exec` writes
+//! literal fixtures from a mapping of relative paths to text contents.
 
 use std::path::{Path, PathBuf};
 
@@ -66,8 +67,28 @@ impl Source for Files {
         })
     }
 
-    async fn exec(&self, _namespace: &str, sql: &str) -> Result<()> {
-        bail!("a files source runs no SQL (`{sql}`); generate or remove files instead")
+    async fn exec(&self, namespace: &str, text: &str) -> Result<()> {
+        // A mapping writes literal fixtures such as JSON objects and SODA
+        // documents which a generated rectangular table cannot represent.
+        let files: std::collections::BTreeMap<String, String> = yaml::from_str(text).context(
+            "files source-exec expects a YAML mapping of relative paths to text contents",
+        )?;
+        for (name, contents) in files {
+            let path = Path::new(&name);
+            anyhow::ensure!(
+                !name.is_empty()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "files source-exec path '{name}' must be relative and contain no parent components"
+            );
+            let path = self.dir(namespace).join(path);
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(path, contents).await?;
+        }
+        Ok(())
     }
 
     async fn query(&self, _namespace: &str, sql: &str) -> Result<TextResult> {

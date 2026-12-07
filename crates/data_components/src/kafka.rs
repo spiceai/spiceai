@@ -40,7 +40,7 @@ pub use runtime_checkpoint_api::kafka::KafkaOffset;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use snafu::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -328,10 +328,16 @@ struct KafkaConsumerContext {
 /// Where a partition starts reading when it is assigned to a consumer, in place of the
 /// group-committed offset.
 enum StartOffsets {
-    /// The offset to resume each `(topic, partition)` from, restored from the sidecar.
-    /// The first assignment of a partition takes its entry and commits it; a partition
-    /// with no entry starts from the group-committed offset.
-    Restore(HashMap<(String, i32), i64>),
+    /// The offset to resume each `(topic, partition)` from, restored from the sidecar,
+    /// and the partitions assigned so far. The first assignment of a partition starts
+    /// at its entry and commits it, or starts at the beginning of its topic if it has
+    /// none: the group-committed offset can be one another consumer of the group
+    /// committed past the messages the acceleration holds. A later assignment starts
+    /// from the group-committed offset.
+    Restore {
+        offsets: HashMap<(String, i32), i64>,
+        assigned: HashSet<(String, i32)>,
+    },
     /// Each partition starts after the last offset this consumer stored for it, or at
     /// the beginning of its topic if it has stored none. The group-committed offset is
     /// never used: it can be one an earlier run left ahead of what this run has read,
@@ -362,7 +368,9 @@ impl KafkaConsumerContext {
         assignment: &mut TopicPartitionList,
     ) -> Option<TopicPartitionList> {
         match &mut *self.lock_start_offsets() {
-            StartOffsets::Restore(restore) => self.apply_restore_offsets(restore, assignment),
+            StartOffsets::Restore { offsets, assigned } => {
+                self.apply_restore_offsets(offsets, assigned, assignment)
+            }
             StartOffsets::Stored(stored) => {
                 self.apply_stored_offsets(stored, assignment);
                 None
@@ -404,9 +412,10 @@ impl KafkaConsumerContext {
         }
     }
 
-    /// Sets the restored offset on each partition of `assignment` that has one, so
-    /// librdkafka starts fetching it there instead of at the group-committed offset,
-    /// and returns those partitions with their offsets.
+    /// Sets the start of each partition of `assignment` assigned for the first time:
+    /// its restored offset, or the beginning of its topic if it has none. librdkafka
+    /// then starts fetching it there instead of at the group-committed offset. Returns
+    /// the partitions resumed at a restored offset, with their offsets.
     ///
     /// This has to happen before `assign`: once a partition is assigned without an
     /// offset, librdkafka asks the group coordinator for the committed one and refuses
@@ -417,11 +426,9 @@ impl KafkaConsumerContext {
     fn apply_restore_offsets(
         &self,
         restore: &mut HashMap<(String, i32), i64>,
+        assigned_before: &mut HashSet<(String, i32)>,
         assignment: &mut TopicPartitionList,
     ) -> Option<TopicPartitionList> {
-        if restore.is_empty() {
-            return None;
-        }
         let dataset = &self.dataset;
         let assigned: Vec<(String, i32)> = assignment
             .elements()
@@ -430,7 +437,17 @@ impl KafkaConsumerContext {
             .collect();
         let mut restored = TopicPartitionList::new();
         for (topic, partition) in assigned {
+            if !assigned_before.insert((topic.clone(), partition)) {
+                continue;
+            }
             let Some(offset) = restore.remove(&(topic.clone(), partition)) else {
+                if let Err(e) =
+                    assignment.set_partition_offset(&topic, partition, Offset::Beginning)
+                {
+                    tracing::error!(
+                        "Failed to start dataset '{dataset}' at the beginning of Kafka topic '{topic}' partition {partition}, which its acceleration holds no offset for, so it starts at the consumer group's committed offset and may not load the messages before it. Restart Spice to retry. See: https://spiceai.org/docs/components/data-connectors/kafka. Cause: {e}"
+                    );
+                }
                 continue;
             };
             match assignment
@@ -701,12 +718,8 @@ fn parse_non_tombstone_message<K: DeserializeOwned, V: DeserializeOwned>(
 
 impl KafkaConsumer {
     /// Construct a consumer for an existing consumer group, restoring partition
-    /// offsets from the sidecar before any rebalance can fire.
-    ///
-    /// A partition with no entry in `restore_offsets` starts from the
-    /// group-committed offset. For a recorded checkpoint that has stored no
-    /// offsets yet, use [`Self::create_for_checkpoint`]: an empty restore map
-    /// is not "start from the beginning".
+    /// offsets from the sidecar before any rebalance can fire. Pass an empty
+    /// slice for `restore_offsets` when there is nothing to restore.
     pub fn create_with_existing_group_id(
         dataset: &str,
         group_id: impl Into<String>,
@@ -717,28 +730,12 @@ impl KafkaConsumer {
             dataset,
             group_id.into(),
             kafka_config,
-            StartOffsets::Restore(Self::restore_map(restore_offsets)),
+            StartOffsets::Restore {
+                offsets: Self::restore_map(restore_offsets),
+                assigned: HashSet::new(),
+            },
             true,
         )
-    }
-
-    /// Construct a consumer that reads as a recorded checkpoint says.
-    ///
-    /// An empty `offsets` slice means nothing has been read yet: each partition
-    /// starts at the beginning of the topic, even if `group_id` has a committed
-    /// offset. Non-empty offsets are restored before any rebalance can fire.
-    pub fn create_for_checkpoint(
-        dataset: &str,
-        group_id: impl Into<String>,
-        kafka_config: &KafkaConfig,
-        offsets: &[KafkaOffset],
-    ) -> Result<Self> {
-        let group_id = group_id.into();
-        if offsets.is_empty() {
-            Self::create_for_dataset(dataset, Some(group_id), kafka_config)
-        } else {
-            Self::create_with_existing_group_id(dataset, group_id, kafka_config, offsets)
-        }
     }
 
     /// Construct a consumer for a dataset with no stored offsets. Each partition starts
@@ -758,10 +755,10 @@ impl KafkaConsumer {
         )
     }
 
-    /// Construct a consumer that reads a topic from its beginning in a consumer group
-    /// of its own, for sampling messages (to infer a schema) without joining the group
-    /// the dataset reads with. Dropping it leaves its group, which has no committed
-    /// offsets and so no lasting state.
+    /// Construct a consumer that samples a topic's messages (to infer a schema) without
+    /// joining any consumer group, as [`KafkaConsumer::fetch_latest_message`] does: it
+    /// is given its partitions by [`KafkaConsumer::assign_from_beginning`] rather than
+    /// by subscribing, so it needs no permission on a group, and it commits nothing.
     pub fn create_for_sampling(dataset: &str, kafka_config: &KafkaConfig) -> Result<Self> {
         Self::create(
             dataset,
@@ -770,6 +767,78 @@ impl KafkaConsumer {
             StartOffsets::Stored(HashMap::new()),
             true,
         )
+    }
+
+    /// Assign every partition of `topic` to `consumer`, each from its beginning,
+    /// without joining a consumer group. For a consumer made by
+    /// [`KafkaConsumer::create_for_sampling`].
+    ///
+    /// # Errors
+    /// Returns an error if the topic's partitions cannot be listed within `timeout`, or
+    /// the assignment fails.
+    pub async fn assign_from_beginning(
+        consumer: &Arc<Self>,
+        topic: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        // `fetch_metadata` is a synchronous librdkafka call that blocks for up to
+        // `timeout`, so it runs on the blocking pool.
+        let partitions = {
+            let consumer = Arc::clone(consumer);
+            let topic = topic.to_string();
+            tokio::task::spawn_blocking(move || -> Result<Vec<i32>> {
+                let metadata = consumer
+                    .consumer
+                    .fetch_metadata(Some(&topic), timeout)
+                    .context(UnableToRestartTopicSnafu {
+                        message: "Failed to fetch topic metadata".to_string(),
+                    })?;
+                let topic_metadata = metadata
+                    .topics()
+                    .iter()
+                    .find(|t| t.name() == topic)
+                    .context(MetadataTopicNotFoundSnafu {
+                        topic: topic.clone(),
+                    })?;
+                // A topic the broker does not have comes back as an entry with an
+                // error and no partitions. Assigning nothing would leave sampling
+                // waiting for a message that never arrives, so it is an error.
+                if let Some(error) = topic_metadata.error() {
+                    return Err(Error::UnableToSubscribeToTopic {
+                        topic: topic.clone(),
+                        source: KafkaError::MetadataFetch(error.into()),
+                    });
+                }
+                let partitions: Vec<i32> = topic_metadata
+                    .partitions()
+                    .iter()
+                    .map(MetadataPartition::id)
+                    .collect();
+                ensure!(
+                    !partitions.is_empty(),
+                    MetadataTopicNotFoundSnafu {
+                        topic: topic.clone(),
+                    }
+                );
+                Ok(partitions)
+            })
+            .await
+            .context(TaskJoinSnafu)??
+        };
+        let mut assignment = TopicPartitionList::new();
+        for partition in partitions {
+            assignment
+                .add_partition_offset(topic, partition, Offset::Beginning)
+                .context(UnableToRestartTopicSnafu {
+                    message: format!("Failed to configure partition {partition}"),
+                })?;
+        }
+        consumer
+            .consumer
+            .assign(&assignment)
+            .context(UnableToSubscribeToTopicSnafu { topic })?;
+        let _ = consumer.topic.set(topic.to_string());
+        Ok(())
     }
 
     #[must_use]
@@ -1365,7 +1434,10 @@ impl KafkaConsumer {
             dataset,
             temp_group_id,
             &peek_config,
-            StartOffsets::Restore(HashMap::new()),
+            StartOffsets::Restore {
+                offsets: HashMap::new(),
+                assigned: HashSet::new(),
+            },
             false,
         )?);
 
@@ -2206,74 +2278,49 @@ mod tests {
         );
     }
 
-    /// Restore of an empty map does not set [`Offset::Beginning`]. librdkafka then
-    /// starts at the group-committed offset, which is why a recorded checkpoint
-    /// with no offsets must not use [`KafkaConsumer::create_with_existing_group_id`].
+    /// A restored consumer starts each partition at its restored offset, and one it
+    /// has no offset for at the beginning, whatever the group committed: another
+    /// consumer of the group can have committed past what the acceleration holds. A
+    /// re-assignment starts from the group-committed offset.
     #[test]
-    fn restoring_no_offsets_leaves_the_group_committed_start() {
+    fn restored_offsets_start_partitions_without_one_at_the_beginning() {
         let context = KafkaConsumerContext::new(
             Arc::new(KafkaMetrics::new()),
             "ds".to_string(),
-            StartOffsets::Restore(HashMap::new()),
+            StartOffsets::Restore {
+                offsets: HashMap::from([(("t".to_string(), 0), 5)]),
+                assigned: HashSet::new(),
+            },
         );
-        let mut assigned = assignment(&[0]);
-        assert!(context.apply_start_offsets(&mut assigned).is_none());
-        assert_eq!(
-            offsets(&assigned),
-            vec![(0, Offset::Invalid)],
-            "an empty Restore map leaves the assignment unset, so librdkafka uses the group commit"
-        );
-    }
 
-    fn assignment_start_offsets(consumer: &KafkaConsumer) -> Vec<(i32, Offset)> {
-        let mut assigned = assignment(&[0]);
-        let _ = consumer
-            .consumer
-            .context()
-            .apply_start_offsets(&mut assigned);
-        offsets(&assigned)
-    }
-
-    /// A recorded checkpoint with no offsets starts each partition at the beginning,
-    /// even though Restore of an empty map would leave the group-committed offset.
-    #[tokio::test]
-    async fn empty_checkpoint_offsets_start_each_partition_at_the_beginning() {
-        let cluster = cluster_holding_payloads(&[]);
-        let consumer = KafkaConsumer::create_for_checkpoint(
-            "t",
-            "recorded",
-            &mock_cluster_config(&cluster),
-            &[],
-        )
-        .expect("consumer");
+        let mut first = assignment(&[0, 1]);
+        let restored = context
+            .apply_start_offsets(&mut first)
+            .expect("partition 0 resumes at its restored offset");
         assert_eq!(
-            assignment_start_offsets(&consumer),
-            vec![(0, Offset::Beginning)],
-            "an empty checkpoint must start at the beginning, not at the group-committed offset"
+            offsets(&first),
+            vec![(0, Offset::Offset(5)), (1, Offset::Beginning)]
         );
-    }
+        assert_eq!(offsets(&restored), vec![(0, Offset::Offset(5))]);
 
-    /// Offsets stored in the checkpoint are restored onto the assignment, so a
-    /// later rebalance does not fall back to the group commit.
-    #[tokio::test]
-    async fn checkpoint_offsets_are_restored_onto_the_assignment() {
-        let cluster = cluster_holding_payloads(&[]);
-        let consumer = KafkaConsumer::create_for_checkpoint(
-            "t",
-            "recorded",
-            &mock_cluster_config(&cluster),
-            &[KafkaOffset {
-                topic: "t".to_string(),
-                partition: 0,
-                offset: 4,
-            }],
-        )
-        .expect("consumer");
+        let mut second = assignment(&[0, 1]);
+        assert!(context.apply_start_offsets(&mut second).is_none());
         assert_eq!(
-            assignment_start_offsets(&consumer),
-            vec![(0, Offset::Offset(5))],
-            "the assignment must resume one past the committed sidecar offset"
+            offsets(&second),
+            vec![(0, Offset::Invalid), (1, Offset::Invalid)]
         );
+
+        let empty = KafkaConsumerContext::new(
+            Arc::new(KafkaMetrics::new()),
+            "ds".to_string(),
+            StartOffsets::Restore {
+                offsets: HashMap::new(),
+                assigned: HashSet::new(),
+            },
+        );
+        let mut only = assignment(&[0]);
+        assert!(empty.apply_start_offsets(&mut only).is_none());
+        assert_eq!(offsets(&only), vec![(0, Offset::Beginning)]);
     }
 
     fn test_schema() -> Arc<Schema> {

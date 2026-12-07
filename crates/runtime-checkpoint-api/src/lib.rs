@@ -93,6 +93,16 @@ pub enum CheckpointError {
     Store {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// The store does not exist, and the caller asked to open an existing one.
+    #[snafu(display("Checkpoint store does not exist: {source}"))]
+    NotFound {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// The accelerator keeps no such store.
+    #[snafu(display("{source}"))]
+    Unsupported {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// The blob checkpoint table an append refresh keeps the source commit it last loaded

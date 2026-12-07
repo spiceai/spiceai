@@ -79,6 +79,11 @@ pub trait KafkaCheckpointStore: Send + Sync {
     /// first. `Ok(None)` when none is stored and this instance cannot record
     /// one: it does not write the dataset (a replica), and the instance that
     /// does records it.
+    ///
+    /// A recorded checkpoint starts with no offsets: `checkpoint.offsets` must
+    /// be empty, and a store returns an error otherwise. Offsets are advanced
+    /// afterwards with [`Self::upsert_offsets`], so the answer carries the
+    /// stored offsets, not the ones the caller proposed.
     async fn get_or_record(
         &self,
         checkpoint: &KafkaCheckpoint,

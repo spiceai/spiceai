@@ -190,6 +190,9 @@ jobs:
       # The dev runner image has no C toolchain, and rustc links through cc.
       - uses: $/.github/actions/setup-cc
       - uses: $/.github/actions/install-protoc
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - uses: $/.github/actions/setup-pdfium
       - uses: $/.github/actions/setup-nextest
 
       - name: Start RustFS

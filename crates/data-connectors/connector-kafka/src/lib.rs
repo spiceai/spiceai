@@ -227,6 +227,9 @@ impl KafkaFactory {
 
 const KAFKA_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/kafka";
 
+/// How long schema sampling waits for the broker to list the topic's partitions.
+const SAMPLE_ASSIGN_TIMEOUT: Duration = Duration::from_secs(30);
+
 const PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec::component("bootstrap_servers")
         .required()
@@ -496,7 +499,7 @@ async fn init_kafka_consumer(
         InvalidConfigurationNoSourceSnafu {
             dataconnector: "kafka",
             message: format!(
-                "Locally accelerated data belongs to a different Kafka topic (was '{}', now '{topic}'). Remove the acceleration file or rename the dataset to proceed.",
+                "Locally accelerated data belongs to a different Kafka topic (was '{}', now '{topic}'). Remove the acceleration file, and the dataset's snapshots when snapshots are enabled, or rename the dataset to proceed.",
                 metadata.topic
             ),
             connector_component: ConnectorComponent::from(dataset),
@@ -509,7 +512,7 @@ async fn init_kafka_consumer(
             InvalidConfigurationNoSourceSnafu {
                 dataconnector: "kafka",
                 message: format!(
-                    "Locally accelerated data belongs to a different Kafka consumer group (was '{}', now '{group_id}'). Remove the acceleration file or rename the dataset to proceed.",
+                    "Locally accelerated data belongs to a different Kafka consumer group (was '{}', now '{group_id}'). Remove the acceleration file, and the dataset's snapshots when snapshots are enabled, or rename the dataset to proceed.",
                     metadata.consumer_group_id
                 ),
                 connector_component: ConnectorComponent::from(dataset),
@@ -521,15 +524,14 @@ async fn init_kafka_consumer(
 }
 
 /// The consumer that reads `topic` for `dataset` as `metadata`, the dataset's
-/// recorded checkpoint, says: in its consumer group, from its offsets, or from
-/// the beginning of each partition when it has stored none.
+/// recorded checkpoint, says: in its consumer group, from its offsets.
 fn consumer_for_metadata(
     dataset: &DatasetSpec,
     topic: &str,
     kafka_config: &KafkaConfig,
     metadata: KafkaMetadata,
 ) -> DataConnectorResult<(KafkaConsumer, SchemaRef)> {
-    let kafka_consumer = KafkaConsumer::create_for_checkpoint(
+    let kafka_consumer = KafkaConsumer::create_with_existing_group_id(
         &dataset.name.to_string(),
         &metadata.consumer_group_id,
         kafka_config,
@@ -637,17 +639,20 @@ async fn bootstrap_new_kafka_consumer(
     kafka_sys: Option<&dyn KafkaCheckpointStore>,
 ) -> DataConnectorResult<(KafkaConsumer, SchemaRef)> {
     let dataset_name = dataset.name.to_string();
-    // Sample in a consumer group of the sampler's own: the dataset's group is
-    // joined only by the instance that reads the change stream.
-    let sampler = KafkaConsumer::create_for_sampling(&dataset_name, kafka_config)
-        .boxed()
-        .context(UnableToGetReadProviderSnafu {
-            dataconnector: "kafka",
-            connector_component: ConnectorComponent::from(dataset),
-        })?;
+    // Sample from partitions assigned directly, joining no consumer group: the
+    // dataset's group is joined only by the instance that reads the change
+    // stream, and sampling needs no permission on any group.
+    let sampler = Arc::new(
+        KafkaConsumer::create_for_sampling(&dataset_name, kafka_config)
+            .boxed()
+            .context(UnableToGetReadProviderSnafu {
+                dataconnector: "kafka",
+                connector_component: ConnectorComponent::from(dataset),
+            })?,
+    );
 
-    sampler
-        .subscribe(topic)
+    KafkaConsumer::assign_from_beginning(&sampler, topic, SAMPLE_ASSIGN_TIMEOUT)
+        .await
         .boxed()
         .context(UnableToGetReadProviderSnafu {
             dataconnector: "kafka",

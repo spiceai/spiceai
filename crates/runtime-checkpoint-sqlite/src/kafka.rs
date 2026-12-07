@@ -51,8 +51,8 @@ use rusqlite::OptionalExtension;
 
 use crate::{downcast_failed, store_error};
 
-const KAFKA_TABLE_NAME: &str = "spice_sys_kafka";
-const KAFKA_OFFSETS_TABLE_NAME: &str = "spice_sys_kafka_offsets";
+pub(crate) const KAFKA_TABLE_NAME: &str = "spice_sys_kafka";
+pub(crate) const KAFKA_OFFSETS_TABLE_NAME: &str = "spice_sys_kafka_offsets";
 
 /// Kafka checkpoint store backed by a `SQLite` accelerator.
 pub struct SqliteKafkaCheckpointStore {
@@ -80,6 +80,11 @@ impl KafkaCheckpointStore for SqliteKafkaCheckpointStore {
         &self,
         checkpoint: &KafkaCheckpoint,
     ) -> Result<Option<KafkaCheckpoint>, CheckpointError> {
+        if !checkpoint.offsets.is_empty() {
+            return Err(CheckpointError::Store {
+                source: "a recorded Kafka checkpoint starts with no offsets".into(),
+            });
+        }
         if let Some(stored) = self.get().await? {
             return Ok(Some(stored));
         }
@@ -224,7 +229,7 @@ impl KafkaCheckpointStore for SqliteKafkaCheckpointStore {
     }
 }
 
-fn ensure_kafka_tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+pub(crate) fn ensure_kafka_tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let create_metadata = format!(
         "CREATE TABLE IF NOT EXISTS {KAFKA_TABLE_NAME} (
             dataset_name TEXT PRIMARY KEY,

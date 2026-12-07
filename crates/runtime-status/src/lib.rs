@@ -108,6 +108,10 @@ pub struct RuntimeStatus {
     dataset_freshness: Arc<RwLock<HashMap<String, DatasetFreshness>>>,
     /// The parent refresher that schedules each synchronized dataset.
     dataset_refresh_sources: Arc<RwLock<HashMap<TableReference, TableReference>>>,
+    /// For each dataset whose acceleration is built, whether it is shared with
+    /// other instances through one location and, if so, the instance that
+    /// writes it, by instance ID. A dataset with no entry is not known yet.
+    dataset_writers: Arc<RwLock<HashMap<TableReference, WriterEntry>>>,
     /// Tracks if the runtime is in the process of shutting down.
     is_shutdown: Arc<AtomicBool>,
     /// Controls how runtime readiness is computed.
@@ -130,6 +134,85 @@ pub struct RuntimeStatus {
     changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
 }
 
+/// Which instance writes a shared acceleration, by instance ID; `None` while
+/// it is not known.
+pub type DatasetWriter = tokio::sync::watch::Receiver<Option<Arc<str>>>;
+
+/// What [`RuntimeStatus::dataset_writer`] knows about a dataset's writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriterKnown {
+    /// The acceleration is shared through a location; the writer's instance
+    /// ID when it is known.
+    Shared(Option<String>),
+    /// This instance alone writes the dataset.
+    NotShared,
+    /// The dataset's acceleration is not built yet, so whether it is shared,
+    /// and with which writer, is not known.
+    Unknown,
+}
+
+/// The refusal of a write (a SQL write or a push-CDC request) sent to an
+/// instance that does not write `dataset`'s shared acceleration. `writer` is
+/// the instance ID of the one that does, `None` while it is not known. Only
+/// Cayenne shares an acceleration between instances.
+#[must_use]
+pub fn write_refused_off_writer_message(dataset: &str, writer: Option<&str>) -> String {
+    let (writes_it, send_to) = match writer {
+        Some(writer) => (
+            format!("instance '{writer}' writes it"),
+            format!("instance '{writer}'"),
+        ),
+        None => (
+            "another Spice instance writes it".to_string(),
+            "the instance that writes it".to_string(),
+        ),
+    };
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): {writes_it}, so this instance accepts no change to it and nothing was changed. Send the write to {send_to}; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The refusal of a write that this instance stopped while it ran, because
+/// another instance now writes `dataset`'s shared acceleration. Unlike
+/// [`write_refused_off_writer_message`] it cannot say that nothing changed: a
+/// write that commits in parts keeps the parts committed before it stopped.
+#[must_use]
+pub fn write_stopped_off_writer_message(dataset: &str, writer: Option<&str>) -> String {
+    let (writes_it, send_to) = match writer {
+        Some(writer) => (
+            format!("instance '{writer}' writes it now"),
+            format!("instance '{writer}'"),
+        ),
+        None => (
+            "another Spice instance writes it now".to_string(),
+            "the instance that writes it".to_string(),
+        ),
+    };
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): {writes_it}, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on {send_to} before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The refusal of a write that this instance stopped while it ran, because it
+/// can no longer confirm that it writes `dataset`'s shared acceleration, while
+/// no other instance is named its writer yet: it is handing the dataset over,
+/// or could not renew its claim in time. Like
+/// [`write_stopped_off_writer_message`], it does not ask for a retry, which
+/// would repeat the parts already committed.
+#[must_use]
+pub fn write_stopped_unconfirmed_writer_message(dataset: &str) -> String {
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): this instance stopped the write because it can no longer confirm that it writes the dataset: it is handing the dataset to another Spice instance, or it could not reach the dataset's state location in time. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset before you send the write again; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// What [`RuntimeStatus`] records for a dataset whose acceleration is built.
+#[derive(Clone, Debug)]
+enum WriterEntry {
+    Shared(DatasetWriter),
+    NotShared,
+}
+
 /// Status of the outbound Spice Cloud management connection.
 ///
 /// Recorded for diagnostics and tests. Not part of [`RuntimeStatus::is_ready`]:
@@ -148,6 +231,7 @@ impl Default for RuntimeStatus {
             failed_before_first_ready: Arc::new(RwLock::new(HashSet::new())),
             dataset_freshness: Arc::new(RwLock::new(HashMap::new())),
             dataset_refresh_sources: Arc::new(RwLock::new(HashMap::new())),
+            dataset_writers: Arc::new(RwLock::new(HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
             shutdown_token: CancellationToken::new(),
@@ -322,9 +406,53 @@ impl RuntimeStatus {
         None
     }
 
+    /// Follow which instance writes `dataset`'s acceleration, shared with other
+    /// instances through one location: `writer` holds its instance ID, `None`
+    /// while it is not known.
+    pub fn set_dataset_writer(&self, dataset: &TableReference, writer: DatasetWriter) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.clone(), WriterEntry::Shared(writer));
+    }
+
+    /// Note that `dataset`'s acceleration is not shared with other instances,
+    /// so this instance alone writes it.
+    pub fn set_dataset_not_shared(&self, dataset: &TableReference) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.clone(), WriterEntry::NotShared);
+    }
+
+    /// Which instance writes `dataset`'s acceleration: [`WriterKnown::Shared`]
+    /// for one shared through a location, with the writer when it is known;
+    /// [`WriterKnown::NotShared`] for one this instance alone writes; and
+    /// [`WriterKnown::Unknown`] before its acceleration is built, when whether
+    /// it is shared is not known yet.
+    #[must_use]
+    pub fn dataset_writer(&self, dataset: &TableReference) -> WriterKnown {
+        match self
+            .dataset_writers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(dataset)
+        {
+            Some(WriterEntry::Shared(writer)) => {
+                WriterKnown::Shared(writer.borrow().as_deref().map(str::to_string))
+            }
+            Some(WriterEntry::NotShared) => WriterKnown::NotShared,
+            None => WriterKnown::Unknown,
+        }
+    }
+
     /// Forgets `dataset`'s refresh times, when it is unloaded, so a dataset later
     /// registered under the same name starts from its own.
     pub fn remove_dataset_freshness(&self, dataset: &TableReference) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(dataset);
         self.dataset_refresh_sources
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1083,6 +1211,38 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn write_refused_off_writer_message_names_the_writer() {
+        assert_eq!(
+            write_refused_off_writer_message("aa1", Some("spice-b")),
+            "Failed to write dataset 'aa1' (cayenne): instance 'spice-b' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance 'spice-b'; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            write_refused_off_writer_message("aa1", None),
+            "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it, so this instance accepts no change to it and nothing was changed. Send the write to the instance that writes it; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn write_stopped_off_writer_message_does_not_claim_nothing_changed() {
+        assert_eq!(
+            write_stopped_off_writer_message("aa1", Some("spice-b")),
+            "Failed to write dataset 'aa1' (cayenne): instance 'spice-b' writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on instance 'spice-b' before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            write_stopped_off_writer_message("aa1", None),
+            "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on the instance that writes it before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn write_stopped_unconfirmed_writer_message_does_not_ask_for_a_retry() {
+        assert_eq!(
+            write_stopped_unconfirmed_writer_message("aa1"),
+            "Failed to write dataset 'aa1' (cayenne): this instance stopped the write because it can no longer confirm that it writes the dataset: it is handing the dataset to another Spice instance, or it could not reach the dataset's state location in time. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset before you send the write again; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     /// How long a shutdown-aware wait gets before the test calls it hung. Only an
     /// upper bound on a wake-up that should be immediate — before the fix these
@@ -2086,5 +2246,32 @@ mod tests {
             error.is_error(),
             "a held Ready applied on release must not hide a sticky decode error"
         );
+    }
+
+    /// A dataset's writer is unknown until its acceleration is built: only then
+    /// is it recorded as shared (with the location's writer) or not shared, so a
+    /// shared dataset still loading never reports this instance as its writer.
+    #[test]
+    fn dataset_writer_is_unknown_until_the_acceleration_is_built() {
+        let status = RuntimeStatus::new();
+        let shared = TableReference::bare("shared");
+        let alone = TableReference::bare("alone");
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Unknown);
+        assert_eq!(status.dataset_writer(&alone), WriterKnown::Unknown);
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        status.set_dataset_writer(&shared, rx);
+        status.set_dataset_not_shared(&alone);
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Shared(None));
+        assert_eq!(status.dataset_writer(&alone), WriterKnown::NotShared);
+
+        tx.send_replace(Some(Arc::from("writer-a")));
+        assert_eq!(
+            status.dataset_writer(&shared),
+            WriterKnown::Shared(Some("writer-a".to_string()))
+        );
+
+        status.remove_dataset_freshness(&shared);
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Unknown);
     }
 }

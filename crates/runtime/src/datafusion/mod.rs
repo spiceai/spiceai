@@ -430,6 +430,23 @@ pub enum Error {
         change: String,
     },
 
+    #[snafu(display(
+        "{}",
+        shared_schema_recreate_message(dataset_name, reason, *policy, *evolving_policy)
+    ))]
+    SharedSchemaRecreate {
+        dataset_name: String,
+        reason: String,
+        policy: OnSchemaChange,
+        evolving_policy: Option<OnSchemaChange>,
+    },
+
+    #[snafu(display("{}", shared_settings_recreate_message(dataset_name, reason)))]
+    SharedSettingsRecreate {
+        dataset_name: String,
+        reason: String,
+    },
+
     #[snafu(display("The catalog {catalog} is not registered."))]
     CatalogMissing { catalog: String },
 
@@ -820,6 +837,109 @@ async fn read_one_row(
         batch?;
     }
     Ok(())
+}
+
+/// Whether every table `plan` scans still has the columns the plan was built
+/// against: the same names, types and nullability, in the same positions. A
+/// table's schema can change after a plan of it is cached, without the table
+/// being registered again: a live schema evolution from a change stream, or a
+/// replica taking up the schema its writer committed. A cached plan from before
+/// would expand `SELECT *` to the old columns, read a widened column at its old
+/// type, or let the optimizer fold `IS NULL` on a column that became nullable
+/// to `false`. Every lookup in the plans cache checks a hit with this.
+pub(crate) fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    let mut matches = true;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let current = scan.source.schema();
+            let planned = scan.projected_schema.fields();
+            let same =
+                match &scan.projection {
+                    Some(indices) => {
+                        indices.len() == planned.len()
+                            && indices.iter().zip(planned.iter()).all(|(&index, planned)| {
+                                current.fields().get(index).is_some_and(|field| {
+                                    field.name() == planned.name()
+                                        && field.data_type() == planned.data_type()
+                                        && field.is_nullable() == planned.is_nullable()
+                                })
+                            })
+                    }
+                    None => {
+                        current.fields().len() == planned.len()
+                            && current.fields().iter().zip(planned.iter()).all(
+                                |(field, planned)| {
+                                    field.name() == planned.name()
+                                        && field.data_type() == planned.data_type()
+                                        && field.is_nullable() == planned.is_nullable()
+                                },
+                            )
+                    }
+                };
+            if !same {
+                matches = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    matches
+}
+
+fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
+    let reason = util::single_line(reason);
+    format!(
+        "Failed to load dataset '{dataset}' (cayenne): rebuilding the acceleration ({reason}) would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the settings change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The least `on_schema_change` policy that would apply the change from `current` to
+/// `incoming` in place where `policy` does not, so the refusal to rebuild a shared copy can
+/// name a recovery that keeps the copy. `None` when no policy evolves the change in place
+/// (`in_place_supported` is false for an engine or refresh mode without in-place
+/// evolution), or when `policy` already does.
+fn policy_that_evolves_in_place(
+    current: &Schema,
+    incoming: &Schema,
+    ctx: &EvolutionContext<'_>,
+    policy: OnSchemaChange,
+    in_place_supported: bool,
+) -> Option<OnSchemaChange> {
+    if !in_place_supported {
+        return None;
+    }
+    let SchemaEvolution::Widening(plan) =
+        arrow_tools::schema_evolution::classify(current, incoming, ctx)
+    else {
+        return None;
+    };
+    if evolution_allowed(policy, &plan) {
+        return None;
+    }
+    [
+        OnSchemaChange::AppendNewColumns,
+        OnSchemaChange::SyncAllColumns,
+    ]
+    .into_iter()
+    .find(|candidate| evolution_allowed(*candidate, &plan))
+}
+
+fn shared_schema_recreate_message(
+    dataset: &str,
+    reason: &str,
+    policy: OnSchemaChange,
+    evolving_policy: Option<OnSchemaChange>,
+) -> String {
+    let reason = util::single_line(reason);
+    match evolving_policy {
+        Some(evolving_policy) => format!(
+            "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way `on_schema_change: {policy}` does not apply in place ({reason}), and rebuilding the acceleration would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Set `on_schema_change: {evolving_policy}` to apply the change in place, or revert the source schema change, to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+        None => format!(
+            "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way the acceleration cannot apply in place ({reason}), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+    }
 }
 
 /// The line an operator reads when an acceleration is rebuilt: for changed settings its
@@ -1543,6 +1663,7 @@ pub struct DataFusion {
     write_stats_notify: tokio::sync::Notify,
 
     pub(crate) accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    pub(crate) accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     /// Names of datasets whose writer changed (`DataAccelerator::writer_role`),
     /// for the runtime to reload; see [`Self::take_writer_role_changes`].
     writer_role_changes: tokio::sync::mpsc::UnboundedSender<TableReference>,
@@ -2163,13 +2284,26 @@ impl DataFusion {
                     // Sink connectors don't know their schema until the first data is received. Park this registration until the schema is known via the first write.
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
-                    self.pending_sink_tables.write().await.insert(
-                        dataset_table_ref.clone(),
-                        Arc::new(Mutex::new(Some(PendingSinkRegistration {
-                            dataset: Arc::clone(&dataset),
-                            secrets: Arc::clone(&secrets),
-                        }))),
-                    );
+                    let slot = Arc::new(Mutex::new(Some(PendingSinkRegistration {
+                        dataset: Arc::clone(&dataset),
+                        secrets: Arc::clone(&secrets),
+                    })));
+                    self.pending_sink_tables
+                        .write()
+                        .await
+                        .insert(dataset_table_ref.clone(), Arc::clone(&slot));
+                    // An instance that serves an acceleration shared through a location
+                    // another instance writes never writes it itself, so no write here
+                    // ends the wait: the dataset is reloaded once the writer records it.
+                    if matches!(
+                        crate::dataaccelerator::spice_sys::shared_location_id(&dataset).await,
+                        Ok(Some(_))
+                    ) {
+                        self.io_runtime.spawn(reload_when_shared_sink_is_recorded(
+                            Arc::downgrade(&slot),
+                            self.writer_role_changes.clone(),
+                        ));
+                    }
                     None
                 } else {
                     self.register_accelerated_table(
@@ -2395,9 +2529,9 @@ impl DataFusion {
 
     /// Returns the partition expression string for a table by querying the catalog provider.
     ///
-    /// Delegates to the catalog provider's [`PartitionAwareCatalog`] implementation,
-    /// which reads from the catalog's persistent metadata store (e.g. Cayenne's `SQLite`),
-    /// and returns a SQL partition expression as a string.
+    /// Asks the accelerator engine for the partition expression its catalog recorded
+    /// for the table in its persistent metadata store, and returns it as a SQL
+    /// partition expression string.
     ///
     /// This function does not parse or validate the returned string into a `DataFusion`
     /// [`Expr`]; callers that require a parsed expression must perform that parsing
@@ -2412,6 +2546,7 @@ impl DataFusion {
     ) -> Result<Option<String>, DataFusionError> {
         let catalog = self.resolve_catalog_provider(table_reference);
         resolve_table_partition_expr(
+            self.accelerator_engine.as_deref(),
             catalog.as_deref(),
             self.executor_registry().map(Arc::as_ref),
             table_reference,
@@ -2425,6 +2560,7 @@ impl DataFusion {
     /// This is used by `DistributedCayenneInsertExec` which is constructed from the
     /// extension planner and only has access to the session context.
     pub async fn get_table_partition_expr_from_ctx(
+        engine: Option<&dyn data_accelerator_api::DataAccelerator>,
         ctx: &datafusion::prelude::SessionContext,
         executor_registry: &ExecutorRegistry,
         table_reference: &TableReference,
@@ -2432,6 +2568,7 @@ impl DataFusion {
         let catalog_name = table_reference.catalog().unwrap_or(SPICE_DEFAULT_CATALOG);
         let catalog = ctx.catalog(catalog_name);
         let partition_expr = resolve_table_partition_expr(
+            engine,
             catalog.as_deref(),
             Some(executor_registry),
             table_reference,
@@ -2547,138 +2684,22 @@ impl DataFusion {
     /// compaction setup would silently un-cap a fleet of simultaneously-refreshing
     /// tables, and leave a `mode: memory` pod's RAM tier unbounded.
     pub fn install_cayenne_global_budgets(&self) {
-        // These process-global limits must be ready for a Cayenne table added
-        // through DDL. Only announce them at startup when the initial Spicepod
-        // actually configures a Cayenne workload.
-        let cayenne_configured = self.cayenne_workload.is_configured();
-
-        // Cap the aggregate number of concurrent Vortex encode shards across ALL
-        // Cayenne tables. Per-table `cayenne_write_concurrency` is sized in
-        // isolation — its unset default is conservative, but it can be raised per
-        // table — so without this a fleet of tables writing at once would sum their
-        // per-table shard counts and oversubscribe the machine. CPU-bound encode
-        // past the core count buys no throughput, only contention.
-        //
-        // The ceiling is the core count MINUS a query reserve (a quarter of the
-        // cores, at least 2, never reducing the budget below 1): encode shards
-        // run on the same runtime as OLAP query threads, and an HTAP burst that
-        // takes every core measurably starves concurrent scans (the validated
-        // #11170 mechanism — lowering write fan-out yielded 3-11x OLAP latency
-        // wins from CPU-contention relief alone). Compaction is unaffected: it
-        // has its own dedicated runtime and memory carve-out.
-        let encode_budget = cpu_budget::cpu_budget().cayenne_encode_permits();
-        cayenne::set_global_encode_concurrency(encode_budget);
-        if cayenne_configured {
-            tracing::info!(
-                encode_budget,
-                "Cayenne global encode-concurrency budget active (caps aggregate write-encode shards across all tables)"
-            );
-        }
-
-        // Install the process-global query-admission governor so the per-table
-        // adaptive CDC controller can SHED concurrent analytical queries when a
-        // memory-mode table is behind its freshness/lag SLO AND CPU is the
-        // contended resource — handing cores back to the CDC apply — then restore
-        // them when it catches up. Reuses the SAME count-based admission semaphore
-        // the query path acquires from (deadlock-safe: it admits whole queries, not
-        // partitions). A no-op when admission is unbounded
-        // (`runtime.query.max_concurrent_queries` unset → no semaphore).
-        if let Some(semaphore) = self.query_admission_semaphore.as_ref() {
-            // No queries run at install time, so `available_permits()` is the pool's
-            // full capacity (`max_concurrent_queries`).
-            let max = semaphore.available_permits();
-            cayenne::set_query_admission_governor(Arc::clone(semaphore), max);
-            if cayenne_configured {
-                tracing::info!(
-                    max_concurrent_queries = max,
-                    "Cayenne adaptive query-admission throttle active (controller sheds concurrent queries when CDC is behind its freshness/lag SLO under CPU contention)"
-                );
-            }
-        }
-
-        // Install the cgroup-aware memory budget the dynamic auto-tuner uses to
-        // compute memory pressure (so the control loop closes on memory, not just
-        // ingest/query behavior). Mirrors the encode budget: injected here so the
-        // cayenne crate needs no runtime-specific resource detection of its own.
-        // Read from the value captured at build time rather than re-probing:
-        // `get_total_memory` rebuilds a sysinfo System on every call.
-        let memory_budget = self.total_memory;
-        cayenne::set_global_memory_budget(memory_budget);
-        if cayenne_configured {
-            tracing::info!(
-                memory_budget,
-                "Cayenne dynamic-tuning memory budget active (cgroup-aware)"
-            );
-        }
-
         let rt = self.ctx.runtime_env();
-
-        // Install the process-global in-memory CDC tier byte budget: the hard
-        // aggregate RAM ceiling for `cdc_durability: memory` across ALL Cayenne
-        // tables. Per-table `cayenne_cdc_mem_tier_max_bytes` is sized in
-        // isolation; without this global cap a fleet of memory-mode tables would
-        // sum their per-table caps and blow the box (the no-global-cap lesson,
-        // applied to memory). An over-budget append spills to durable Vortex (and,
-        // under sustained overload, falls back to the durable path) rather than
-        // growing the tier. File-mode tables never touch this budget.
-        //
-        // CRITICAL: this budget is COORDINATED with the query + compaction memory
-        // pools (sized in `DataFusionBuilder::build`). The tier lives off-pool, so
-        // sizing it from total RAM in isolation summed with the off-pool tier and
-        // the in-pool query/compaction budgets to >100% of host — the SF1000
-        // process OOM (RSS 242 GiB on a 256 GiB box). `mem_tier_budget_bytes` is
-        // instead the host RAM left after the query pool, the compaction pool, and
-        // a headroom reserve, so the off-pool tier and the on-pool
-        // query/compaction budgets are coordinated against host RAM (see
-        // `coordinated_mem_tier_budget` for the exact bound and its precondition).
-        // The per-table caps and the spill/durable fallbacks stay the OOM
-        // backstops; the dynamic re-partition sampler below may later resize this
-        // budget within the same envelope.
-        //
-        // It belongs with the other process-global budgets rather than with the
-        // compaction runtime because the tier is independent of compaction: a
-        // `mode: memory` table holds its whole dataset in the tier and never
-        // produces a file to compact, so pairing the two would leave exactly that
-        // pod's tier uncapped — with the query pool already shrunk to make room
-        // for it. `mem_tier_budget_bytes` is `None` when no configured table can
-        // reach the tier (and for a non-Cayenne deployment): nothing to bound, so
-        // nothing is installed and no tuning warning is emitted.
-        // Aggregate ceiling on the PK keyset caches. Each table derives its own
-        // from `pk_keyset_cache_mb` — ~1/32 of memory, clamped 256 MiB–8 GiB —
-        // with no view of its siblings, so a seven-table CDC pod on a 96 GiB host
-        // grants 21 GiB in total that no single table can ever exceed. Measured
-        // at SF-1000: ~14.5 GiB resident in keysets and not one over-budget
-        // event, because every table was correctly inside its own limit.
-        //
-        // 1/16 of the coordinated total, the same order as one table's own
-        // ceiling: generous enough that a single-table pod is unaffected (it
-        // clamps to its own figure anyway) while a fleet shares one bound
-        // instead of multiplying it. Over the ceiling a table degrades to its
-        // bloom, which is the fallback an over-budget table already takes.
-        let pk_keyset_budget_bytes = self.total_memory / 16;
-        cayenne::set_global_pk_keyset_bytes(pk_keyset_budget_bytes);
-        if cayenne_configured {
-            tracing::info!(
-                pk_keyset_budget_bytes,
-                total_memory = self.total_memory,
-                "Cayenne global PK keyset byte budget active (bounds the SUM of per-table keyset caches, which are sized independently)"
-            );
-        }
-
-        if let Some(mem_tier_budget_bytes) = self.mem_tier_budget_bytes {
-            cayenne::set_global_mem_tier_bytes(mem_tier_budget_bytes);
-            // Mirror mem-tier `used` into the query MemoryPool so operators and
-            // the planner see CDC RAM as reserved (visibility). Hard bound stays
-            // the byte budget + spill path; the account is infallible resize.
-            // Install AFTER the budget so the seed reads used=0.
-            cayenne::set_global_mem_tier_pool_account(&rt.memory_pool);
-            tracing::info!(
-                mem_tier_budget_bytes,
-                query_memory_pool_bytes = self.query_memory_pool_bytes,
-                compaction_memory_bytes = self.compaction_memory_bytes.unwrap_or(0),
-                total_memory = self.total_memory,
-                "Cayenne global in-memory CDC tier byte budget active (coordinated with the query + compaction pools so their sum stays within host RAM)"
-            );
+        if let Some(engine) = &self.accelerator_engine {
+            engine.install_budgets(&data_accelerator_api::EngineBudgets {
+                encode_budget: cpu_budget::cpu_budget().cayenne_encode_permits(),
+                query_admission: self
+                    .query_admission_semaphore
+                    .as_ref()
+                    .map(|semaphore| (Arc::clone(semaphore), semaphore.available_permits())),
+                memory_budget: self.total_memory,
+                pk_keyset_budget_bytes: self.total_memory / 16,
+                mem_tier_budget_bytes: self.mem_tier_budget_bytes,
+                query_memory_pool: Arc::clone(&rt.memory_pool),
+                query_memory_pool_bytes: self.query_memory_pool_bytes,
+                compaction_memory_bytes: self.compaction_memory_bytes,
+                cayenne_configured: self.cayenne_workload.is_configured(),
+            });
         }
 
         // The memory sampler runs for EVERY deployment, not just CDC ones. It owns
@@ -2696,6 +2717,7 @@ impl DataFusion {
                 .map(|env| Arc::downgrade(&env.memory_pool)),
             self.mem_tier_budget_bytes,
             self.total_memory,
+            self.accelerator_engine.clone(),
         );
     }
 
@@ -2743,10 +2765,8 @@ impl DataFusion {
         // environment into the Cayenne accelerator crate, so background and
         // post-write compaction run isolated from queries and CDC on both CPU
         // (this runtime's threads) and memory (the carved pool).
-        cayenne::set_compaction_runtime_handle(tokio_handle);
-
-        if let Some(env) = &self.compaction_runtime_env {
-            cayenne::set_compaction_runtime_env(Arc::clone(env));
+        if let Some(engine) = &self.accelerator_engine {
+            engine.set_compaction_runtime(tokio_handle, self.compaction_runtime_env.clone());
         }
         if let Some(bytes) = self.compaction_memory_bytes {
             // The compaction metrics (incl. the pool-size gauge) are registered by
@@ -2781,6 +2801,7 @@ impl DataFusion {
         >,
         static_ceiling_bytes: Option<u64>,
         total_memory: u64,
+        accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     ) {
         // Short enough to react to a query-pool spike ahead of the slower per-table
         // controller tick, long enough that the sampling overhead is negligible.
@@ -2797,9 +2818,13 @@ impl DataFusion {
                 // itself, already sized by the coordinated host envelope. Counting
                 // it as "query usage" would double-penalize the tier on every tick.
                 let pool_reserved = u64::try_from(pool.reserved()).unwrap_or(u64::MAX);
-                let mem_tier_in_pool =
-                    u64::try_from(cayenne::global_mem_tier_pool_account_bytes().unwrap_or(0))
-                        .unwrap_or(0);
+                let mem_tier_in_pool = u64::try_from(
+                    accelerator_engine
+                        .as_ref()
+                        .and_then(|engine| engine.mem_tier_pool_account_bytes())
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0);
                 let pool_used = pool_reserved.saturating_sub(mem_tier_in_pool);
                 let compaction_used = compaction_pool
                     .as_ref()
@@ -2818,7 +2843,9 @@ impl DataFusion {
                         compaction_used,
                     )
                     .min(ceiling);
-                    cayenne::update_global_mem_tier_total(dynamic);
+                    if let Some(engine) = &accelerator_engine {
+                        engine.update_mem_tier_total(dynamic);
+                    }
                 }
                 // Publish what this loop already measures. These are the numbers
                 // that reconcile budget against fact: pool gauges describe what
@@ -3302,7 +3329,9 @@ impl DataFusion {
         self.deferred_catalogs.read().await.contains_key(name)
     }
 
-    async fn ensure_sink_dataset(
+    /// Registers a parked `sink` dataset with `schema`, the schema of its first write. Does
+    /// nothing for any other dataset, or for a sink that is already registered.
+    pub(crate) async fn ensure_sink_dataset(
         &self,
         table_reference: TableReference,
         schema: SchemaRef,
@@ -4103,10 +4132,10 @@ impl DataFusion {
                     DataFusionError::External(Box::new(EngineInitialization { source }))
                 })?;
                 // `file_create` recreated the acceleration empty during init. The dataset
-                // checkpoint and append cursor describe the table it replaced: left in
-                // place, a full refresh finds the checkpoint and skips the initial load,
-                // and the dataset serves no rows. A snapshot it bootstrapped from carries
-                // its own state, so that is kept.
+                // checkpoint, append cursor and source positions describe the table it
+                // replaced: left in place, a full refresh finds the checkpoint and skips the
+                // initial load, and a CDC source resumes past every row the table lost. A
+                // snapshot it bootstrapped from carries its own state, so that is kept.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
@@ -5183,16 +5212,30 @@ impl DataFusion {
             Some(engine) => engine.writer_role(dataset).await,
             None => None,
         };
-        let replica = writer_role.as_ref().is_some_and(|role| !*role.borrow());
-        if writer_role.is_some() {
+        let replica = writer_role
+            .as_ref()
+            .is_some_and(|role| !*role.writes.borrow());
+        if let Some(role) = &writer_role {
+            self.runtime_status()
+                .set_dataset_writer(&dataset.name, role.writer.clone());
             // The writer records its completed initial load in the location;
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
                 runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
             } else {
-                runtime_table::accelerated::SharedAcceleration::Writer { initial_load }
+                let reloads = self.writer_role_changes.clone();
+                let name = dataset.name.clone();
+                runtime_table::accelerated::SharedAcceleration::Writer {
+                    initial_load,
+                    writes: role.writes.clone(),
+                    reload: Arc::new(move || {
+                        let _ = reloads.send(name.clone());
+                    }),
+                }
             });
+        } else {
+            accelerated_table_builder.record_not_shared();
         }
         if replica {
             // Never polled: the refresh that would consume it does not start.
@@ -5484,6 +5527,11 @@ impl DataFusion {
         else {
             return Ok(None);
         };
+        // A schema recorded for an acceleration no refresh loaded (a `sink`) is not a load
+        // to reconcile with: the source's schema is the one the refresh loads.
+        if !cp.exists().await {
+            return Ok(None);
+        }
         let Some(existing_schema) = cp.get_schema().await.ok().flatten() else {
             return Ok(None);
         };
@@ -5505,6 +5553,62 @@ impl DataFusion {
             restrict_schema_to(&existing_schema, refresh_schema)
         } else {
             Arc::clone(&existing_schema)
+        };
+
+        // Check the stored placement before any recreate warning, snapshot or drop.
+        // The source schema may still be evolved in place without removing the copy.
+        let accelerator = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+            .ok_or_else(|| Error::ExpectedAccelerationSettings {
+                name: dataset.name.to_string(),
+            })?;
+        let shared_copy = accelerator
+            .stored_data_is_shared(dataset)
+            .await
+            .map_err(|source| dataaccelerator::Error::AccelerationCreationFailed { source })
+            .context(UnableToCreateDataAcceleratorSnafu)?;
+
+        // A copy other instances share takes its schema from its writer, under the
+        // writer's `on_schema_change`. An instance that does not write it registers
+        // with the stored schema and evolves, recreates and reports nothing: it
+        // takes up each widening its writer commits as it follows the copy, and
+        // registers again, under its own policy, if it takes the writer lease over.
+        if shared_copy
+            && accelerator
+                .writer_role(dataset)
+                .await
+                .is_some_and(|role| !*role.writes.borrow())
+        {
+            tracing::debug!(
+                dataset = %dataset.name,
+                "Registering with the schema the copy's writer stored; this instance does not write the copy",
+            );
+            return Ok(Some(Arc::clone(&comparison_schema)));
+        }
+        // Refuses only what would drop the copy: a recreate on a shared copy. When
+        // another policy would evolve the change in place, the refusal names it.
+        let in_place_supported = refresh_mode != RefreshMode::Caching
+            && engine_supports_in_place_evolution(acceleration_settings.engine);
+        let refuse_shared_recreate = |reason: &str| -> Result<()> {
+            if allow_recreate && shared_copy {
+                SharedSchemaRecreateSnafu {
+                    dataset_name: dataset.name.to_string(),
+                    reason: reason.to_string(),
+                    policy,
+                    evolving_policy: policy_that_evolves_in_place(
+                        &comparison_schema,
+                        refresh_schema,
+                        &EvolutionContext { constraint_columns },
+                        policy,
+                        in_place_supported,
+                    ),
+                }
+                .fail()
+            } else {
+                Ok(())
+            }
         };
 
         if policy != OnSchemaChange::Block {
@@ -5539,6 +5643,12 @@ impl DataFusion {
                             change,
                         }
                         .fail();
+                    }
+                    if !evolution_allowed(policy, &plan)
+                        || refresh_mode == RefreshMode::Caching
+                        || !engine_supports_in_place_evolution(acceleration_settings.engine)
+                    {
+                        refuse_shared_recreate(&change)?;
                     }
                     if !evolution_allowed(policy, &plan) {
                         SCHEMA_EVOLUTION_FAILED.add(
@@ -5614,6 +5724,9 @@ impl DataFusion {
                                 return Ok(Some(Arc::clone(&plan.evolved_schema)));
                             }
                             Err(e) => {
+                                // On a shared copy a failed evolution keeps the copy
+                                // rather than drop it: the fallback below drops nothing.
+                                let recreates = allow_recreate && !shared_copy;
                                 SCHEMA_EVOLUTION_FAILED.add(
                                     1,
                                     &schema_evolution_labels(&dataset_name, kind, "apply_error"),
@@ -5621,13 +5734,13 @@ impl DataFusion {
                                 tracing::warn!(
                                     dataset = %dataset.name,
                                     "Failed to apply widening schema evolution ({change}): {e}{fallback}",
-                                    fallback = if allow_recreate {
+                                    fallback = if recreates {
                                         ". The acceleration is dropped and recreated with the new schema"
                                     } else {
                                         ". The new schema is not applied; a restart retries the evolution"
                                     },
                                 );
-                                if !allow_recreate {
+                                if !recreates {
                                     // Evolution failed and we will not drop-recreate: pin
                                     // back to the un-evolved engine-table schema so the
                                     // registered provider matches it. Use `comparison_schema`,
@@ -5665,6 +5778,7 @@ impl DataFusion {
                         .fail();
                     }
                     if allow_recreate {
+                        refuse_shared_recreate(&reason)?;
                         // `drop_and_recreate` (full mode) or `file_update`: the change
                         // cannot be applied in place, so fall through to the snapshot +
                         // drop + recreate path below, which logs and emits the APPLIED
@@ -5704,6 +5818,7 @@ impl DataFusion {
             && let Some(diff) =
                 arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
         {
+            refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
             let trigger = if is_file_update {
                 "file_update mode"
@@ -5925,6 +6040,25 @@ impl DataFusion {
         cause: &str,
     ) -> Result<()> {
         let dataset_name = source.name().to_string();
+        let accelerator = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+            .ok_or_else(|| Error::ExpectedAccelerationSettings {
+                name: dataset_name.clone(),
+            })?;
+        if accelerator
+            .stored_data_is_shared(source)
+            .await
+            .map_err(|source| dataaccelerator::Error::AccelerationCreationFailed { source })
+            .context(UnableToCreateDataAcceleratorSnafu)?
+        {
+            return SharedSettingsRecreateSnafu {
+                dataset_name,
+                reason: cause.to_string(),
+            }
+            .fail();
+        }
         let checkpoint = dataset_checkpointer(
             source,
             self.accelerator_engine_registry(),
@@ -6021,11 +6155,17 @@ impl DataFusion {
             .await?;
 
         // Engine DDL committed; persist the canonical schema (preserving the stored
-        // refresh_sql) so restarts classify against the evolved schema.
-        let refresh_sql = checkpoint.get_refresh_sql().await.ok().flatten();
-        checkpoint
-            .checkpoint(&plan.evolved_schema, refresh_sql.as_deref())
-            .await?;
+        // refresh_sql) so restarts classify against the evolved schema. An acceleration
+        // no refresh has loaded (a `sink`) records the schema alone, so the evolution
+        // does not turn its record into a load.
+        if checkpoint.exists().await {
+            let refresh_sql = checkpoint.get_refresh_sql().await.ok().flatten();
+            checkpoint
+                .checkpoint(&plan.evolved_schema, refresh_sql.as_deref())
+                .await?;
+        } else {
+            checkpoint.record_schema(&plan.evolved_schema).await?;
+        }
         Ok(())
     }
 
@@ -7585,7 +7725,9 @@ impl DataFusion {
             let plans_cache = self.plans_cache_provider();
 
             if let Some(cache) = plans_cache.as_ref()
-                && let Some(plan) = cache.get_raw_key(&cache_key.as_u64()).await
+                && let Some(plan) = cache
+                    .get_raw_key_validated(&cache_key.as_u64(), &plan_matches_scanned_tables)
+                    .await
             {
                 tracing::trace!("using cached plan for {sql}");
                 return Ok(std::sync::Arc::unwrap_or_clone(plan));
@@ -7665,6 +7807,7 @@ impl DataFusion {
             .await?;
 
         let ctx = planner::PlannerContext {
+            accelerator_engine: self.accelerator_engine.clone(),
             catalog_mode: if self.has_cayenne_catalog() {
                 planner::CatalogMode::Cayenne
             } else {
@@ -8005,6 +8148,39 @@ fn strip_outer_parens(s: String) -> String {
     }
 }
 
+/// Resolves a table's partition expression for the engine's distributed DML,
+/// the same way [`DataFusion::get_table_partition_expr`] does.
+pub(crate) struct RuntimePartitionExprResolver {
+    engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+}
+
+impl std::fmt::Debug for RuntimePartitionExprResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimePartitionExprResolver")
+            .field("engine", &self.engine.as_ref().map(|engine| engine.name()))
+            .finish()
+    }
+}
+
+impl RuntimePartitionExprResolver {
+    pub(crate) fn new(engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>) -> Self {
+        Self { engine }
+    }
+}
+
+#[async_trait::async_trait]
+impl data_accelerator_api::catalog::PartitionExprResolver for RuntimePartitionExprResolver {
+    async fn resolve(
+        &self,
+        ctx: &datafusion::prelude::SessionContext,
+        registry: &ExecutorRegistry,
+        table: &TableReference,
+    ) -> Result<Option<String>, DataFusionError> {
+        DataFusion::get_table_partition_expr_from_ctx(self.engine.as_deref(), ctx, registry, table)
+            .await
+    }
+}
+
 /// Shared implementation for resolving a table's partition expression from its catalog
 /// provider and optional [`ExecutorRegistry`] metadata.
 ///
@@ -8012,6 +8188,7 @@ fn strip_outer_parens(s: String) -> String {
 /// partition expressions such as `bucket(3, c_nationkey)`), the original SQL expression
 /// string is resolved from [`TablePartitionMetadata`] stored in the partition manager.
 async fn resolve_table_partition_expr(
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
     catalog: Option<&dyn CatalogProvider>,
     executor_registry: Option<&ExecutorRegistry>,
     table_reference: &TableReference,
@@ -8019,13 +8196,12 @@ async fn resolve_table_partition_expr(
     let schema_name = table_reference.schema().unwrap_or(SPICE_DEFAULT_SCHEMA);
 
     let expr_string = if let Some(catalog) = catalog
-        && let Some(aware) = cayenne_ddl::as_partition_aware(catalog)
-    {
-        aware
-            .table_partition_expr(schema_name, table_reference.table())
+        && let Some(engine) = engine
+        && let Some(recorded) = engine
+            .table_partition_expr(catalog, schema_name, table_reference.table())
             .await
-            .boxed()
-            .map_err(DataFusionError::External)?
+    {
+        recorded.boxed().map_err(DataFusionError::External)?
     } else {
         None
     };
@@ -8360,28 +8536,105 @@ async fn shared_initial_load_record(
     })
 }
 
+/// How often a `sink` dataset waiting for its first write checks whether the
+/// instance that writes its shared acceleration has recorded it.
+const SHARED_SINK_RECORD_POLL: Duration = Duration::from_secs(5);
+
+/// Ask for a `sink` dataset waiting for its first write to be reloaded once its
+/// acceleration, shared through a location, records a schema: the instance that
+/// writes the location wrote it, and the reload registers the stored rows here.
+/// Ends when the wait does: a write here registered the dataset (emptying `slot`),
+/// or a reload or removal dropped the registration. Holds `slot` weakly, so the
+/// wait keeps neither the dataset nor the runtime alive.
+async fn reload_when_shared_sink_is_recorded(
+    slot: std::sync::Weak<Mutex<Option<PendingSinkRegistration>>>,
+    reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
+) {
+    // Whether the previous poll found the schema recorded with this instance writing
+    // the acceleration.
+    let mut seen_writing = false;
+    loop {
+        tokio::time::sleep(SHARED_SINK_RECORD_POLL).await;
+        let Some(slot) = slot.upgrade() else {
+            return;
+        };
+        let Some(dataset) = slot
+            .lock()
+            .await
+            .as_ref()
+            .map(|pending| Arc::clone(&pending.dataset))
+        else {
+            return;
+        };
+        drop(slot);
+        if crate::dataconnector::sink::accelerated_checkpoint_schema(&dataset)
+            .await
+            .is_some()
+        {
+            // A replica reloads at once. The instance that writes the acceleration
+            // registers it with its own first write, which records the schema while
+            // that registration runs, so it waits a poll for that write to empty the
+            // slot. One still waiting then took the acceleration over without a write
+            // of its own, and reloads like a replica. A role not known yet is asked
+            // again on the next poll.
+            match crate::dataaccelerator::spice_sys::writes_shared_acceleration(&dataset).await {
+                Some(false) => {
+                    let _ = reloads.send(dataset.name.clone());
+                    return;
+                }
+                Some(true) if seen_writing => {
+                    let _ = reloads.send(dataset.name.clone());
+                    return;
+                }
+                Some(true) => seen_writing = true,
+                None => seen_writing = false,
+            }
+        }
+    }
+}
+
 /// How often a table that serves the wrong writer role asks again for its
 /// dataset to be reloaded, after a reload that did not replace it.
 const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 
 /// Ask for `dataset` to be reloaded once this instance starts or stops
-/// writing its acceleration: a takeover reopens it from the committed state
-/// and starts its refresh, a handover stops it. `built_as_writer` is the role
-/// the table was built for, so a change between reading the role and starting
-/// this watch reloads it too. The task belongs to the table: while the table
-/// still serves the wrong role, because a reload failed (its source could not
-/// be reached, say), it asks again, and a reload that replaces the table ends
-/// it.
+/// writing its acceleration, or the engine asks for it to be reopened: a
+/// takeover reopens it from the committed state and starts its refresh, a
+/// handover stops it, and a reopen replaces a table whose in-memory view may
+/// differ from what committed with one built from it. `built_as_writer` is the
+/// role the table was built for, and a reopen requested after the role was read
+/// counts, so a change between reading the role and starting this watch reloads
+/// it too. The task belongs to the table: while the table still serves the
+/// wrong role or still needs reopening, because a reload failed (its source
+/// could not be reached, say), it asks again, and a reload that replaces the
+/// table ends it.
 async fn watch_writer_role(
     mut role: data_accelerator_api::WriterRole,
     built_as_writer: bool,
     dataset: TableReference,
     reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
 ) {
+    // Stays set once requested: only the reload that replaces this table ends
+    // the need, and it ends this task with it.
+    let mut reopen = false;
     loop {
-        if *role.borrow_and_update() == built_as_writer {
-            if role.changed().await.is_err() {
-                return;
+        if role.reopens.has_changed().unwrap_or(false) {
+            role.reopens.mark_unchanged();
+            reopen = true;
+        }
+        if *role.writes.borrow_and_update() == built_as_writer && !reopen {
+            tokio::select! {
+                changed = role.writes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = role.reopens.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    reopen = true;
+                }
             }
             continue;
         }
@@ -8389,7 +8642,7 @@ async fn watch_writer_role(
             return;
         }
         tokio::select! {
-            changed = role.changed() => {
+            changed = role.writes.changed() => {
                 if changed.is_err() {
                     tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY).await;
                 }
@@ -8402,6 +8655,95 @@ async fn watch_writer_role(
 impl Drop for DataFusion {
     fn drop(&mut self) {
         tracing::debug!("DataFusion resources cleanup");
+    }
+}
+
+#[cfg(test)]
+mod writer_role_watch_tests {
+    use super::{TableReference, watch_writer_role};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, watch};
+
+    struct Watched {
+        writes: watch::Sender<bool>,
+        reopens: watch::Sender<u64>,
+        reloads: mpsc::UnboundedReceiver<TableReference>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A watch over a table built as the writer. `before_spawn` runs after the
+    /// role was read and before the watch starts, as a request made while the
+    /// table is being built would.
+    fn watched(before_spawn: impl FnOnce(&watch::Sender<bool>, &watch::Sender<u64>)) -> Watched {
+        let (writes, writes_rx) = watch::channel(true);
+        let (reopens, reopens_rx) = watch::channel(0_u64);
+        let role = data_accelerator_api::WriterRole {
+            writes: writes_rx,
+            writer: watch::channel(None).1,
+            reopens: reopens_rx,
+        };
+        before_spawn(&writes, &reopens);
+        let (sender, reloads) = mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_writer_role(
+            role,
+            true,
+            TableReference::bare("orders"),
+            sender,
+        ));
+        Watched {
+            writes,
+            reopens,
+            reloads,
+            task,
+        }
+    }
+
+    async fn next_reload(watched: &mut Watched) -> Option<TableReference> {
+        tokio::time::timeout(Duration::from_millis(500), watched.reloads.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_reopen_reloads_the_dataset_once() {
+        let mut watched = watched(|_, _| {});
+        assert_eq!(next_reload(&mut watched).await, None, "nothing asked yet");
+        watched.reopens.send_modify(|requests| *requests += 1);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a reopen asks for a reload"
+        );
+        assert_eq!(
+            next_reload(&mut watched).await,
+            None,
+            "one request asks once until the retry"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reopen_requested_while_the_table_was_built_reloads_it() {
+        let mut watched = watched(|_, reopens| reopens.send_modify(|requests| *requests += 1));
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a reopen requested after the role was read still reloads"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_change_of_writer_still_reloads() {
+        let mut watched = watched(|_, _| {});
+        watched.writes.send_replace(false);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a handover asks for a reload"
+        );
+        watched.task.abort();
     }
 }
 
@@ -8767,9 +9109,11 @@ mod installation_tests;
 #[cfg(test)]
 mod integer_overflow;
 
-/// Clears `source`'s dataset checkpoint and append cursor after its acceleration was
-/// recreated empty, as [`DataFusion::rebuild_acceleration`] does for a settings
-/// rebuild, so the refresh loads it as on a first start.
+/// Clears `source`'s dataset checkpoint, append cursor and source positions after
+/// its acceleration was recreated empty, so the refresh loads it as on a first start.
+///
+/// It must run before the data connector is built: a connector can read its positions
+/// when it is built, and one built earlier would keep using the positions this removes.
 async fn clear_recreated_acceleration_state(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,
@@ -8787,11 +9131,17 @@ async fn clear_recreated_acceleration_state(
     }
     crate::dataaccelerator::spice_sys::append_cursor_store_for(
         source,
-        registry,
+        Arc::clone(&registry),
         OpenOption::OpenExisting,
     )
     .await
     .clear()
+    .await?;
+    crate::dataaccelerator::spice_sys::clear_source_positions(
+        source,
+        registry,
+        OpenOption::OpenExisting,
+    )
     .await?;
     Ok(())
 }
@@ -8820,6 +9170,165 @@ mod tests {
         );
     }
 
+    /// `mode: file_create` recreates the table empty, so the positions its connector
+    /// resumed from are gone before the connector is built.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreated_acceleration_keeps_no_source_positions() {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            sidecar::OpenOption,
+            testing::TestAccelerationSource,
+        };
+        use runtime_checkpoint_api::kafka::{KafkaCheckpoint, KafkaOffset};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.path().join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.path().join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let runtime = RuntimeBuilder::new().build().await;
+        let registry = runtime.accelerator_engine_registry();
+        let accelerator = registry
+            .get_accelerator_engine(Engine::Cayenne)
+            .await
+            .expect("this build links the Cayenne engine");
+        accelerator.init(&source).await.expect("init");
+        // The offsets the connector of the dropped table recorded.
+        let kafka = accelerator
+            .sidecar(&source, OpenOption::CreateIfNotExists)
+            .await
+            .expect("sidecar")
+            .kafka_checkpoint_store()
+            .expect("kafka store");
+        kafka
+            .upsert(&KafkaCheckpoint {
+                consumer_group_id: "group-1".to_string(),
+                topic: "events".to_string(),
+                schema_json: "{}".to_string(),
+                offsets: vec![KafkaOffset {
+                    topic: "events".to_string(),
+                    partition: 0,
+                    offset: 999,
+                }],
+            })
+            .await
+            .expect("kafka checkpoint");
+
+        clear_recreated_acceleration_state(&source, registry)
+            .await
+            .expect("clear");
+
+        assert!(
+            kafka.get().await.expect("kafka get").is_none(),
+            "the Kafka offsets of the dropped table must not reach the new connector"
+        );
+    }
+
+    /// The Cayenne source of the recreate tests, with its data and metastore under `root`.
+    fn file_create_source(
+        root: &std::path::Path,
+    ) -> runtime_acceleration::testing::TestAccelerationSource {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            testing::TestAccelerationSource,
+        };
+        TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// A first start has no metastore, so no positions to clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_without_a_metastore_has_no_source_positions_to_clear() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect("a missing metastore holds no positions");
+    }
+
+    /// A metastore that exists but does not open fails the recreate: the connector would
+    /// otherwise resume from the positions of the table it dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_does_not_open() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        std::fs::create_dir_all(root.path().join("metadata")).expect("metadata dir");
+        std::fs::write(
+            root.path().join("metadata").join("cayenne.db"),
+            b"not a SQLite database",
+        )
+        .expect("an unreadable metastore");
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect_err("positions that cannot be cleared must not reach the new connector");
+    }
+
+    /// A metastore whose existence cannot be checked fails the recreate: it may hold the
+    /// positions of the table that was dropped.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let metadata = root.path().join("metadata");
+        std::fs::create_dir_all(&metadata).expect("metadata dir");
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o000))
+            .expect("make the metadata dir unsearchable");
+        if std::fs::read_dir(&metadata).is_ok() {
+            // Running as root: permissions do not stop the check.
+            std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the metadata dir");
+            return;
+        }
+        let runtime = RuntimeBuilder::new().build().await;
+
+        let result =
+            clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+                .await;
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the metadata dir");
+
+        result.expect_err("a metastore that cannot be checked is not a missing one");
+    }
+
     #[test]
     fn settings_rebuild_messages_name_the_dataset_the_change_and_the_outcome() {
         let cause = "the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`primary_key`: none -> ['id'])";
@@ -8836,6 +9345,255 @@ mod tests {
             "Failed to rebuild the acceleration of dataset 'trips' for its changed settings, so the dataset does not load until a retry succeeds: its load checkpoint could not be cleared. Cause: database is locked"
         );
         assert!(checkpoint.is_retriable());
+    }
+
+    /// A table source whose schema a test changes after a plan of it is built.
+    #[derive(Debug)]
+    struct ChangingSource(parking_lot::Mutex<SchemaRef>);
+
+    impl datafusion::logical_expr::TableSource for ChangingSource {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.0.lock())
+        }
+    }
+
+    #[test]
+    fn a_cached_plan_is_replanned_once_a_table_it_scans_changes_schema() {
+        use arrow::datatypes::{DataType, Field};
+        use datafusion::logical_expr::LogicalPlanBuilder;
+
+        let narrow = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let added = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+            Field::new("extra", DataType::Utf8, true),
+        ]));
+        let widened = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let relaxed = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        for projection in [None, Some(vec![0, 1])] {
+            let source = Arc::new(ChangingSource(parking_lot::Mutex::new(Arc::clone(&narrow))));
+            let plan = LogicalPlanBuilder::scan(
+                "t",
+                Arc::clone(&source) as Arc<dyn datafusion::logical_expr::TableSource>,
+                projection.clone(),
+            )
+            .expect("scan")
+            .build()
+            .expect("plan");
+            assert!(
+                plan_matches_scanned_tables(&plan),
+                "{projection:?}: unchanged"
+            );
+
+            *source.0.lock() = Arc::clone(&widened);
+            assert!(
+                !plan_matches_scanned_tables(&plan),
+                "{projection:?}: widened"
+            );
+
+            // A column that became nullable: a cached `IS NULL` on it would be
+            // optimized against the old schema and folded to `false`.
+            *source.0.lock() = Arc::clone(&relaxed);
+            assert!(
+                !plan_matches_scanned_tables(&plan),
+                "{projection:?}: relaxed nullability"
+            );
+
+            *source.0.lock() = Arc::clone(&added);
+            // `SELECT *` expanded to the old columns must be replanned; a
+            // projection of the columns that kept their positions still holds.
+            assert_eq!(
+                plan_matches_scanned_tables(&plan),
+                projection.is_some(),
+                "{projection:?}: added"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_settings_recreate_message_names_the_copy_and_recovery() {
+        let expected = "Failed to load dataset 'orders' (cayenne): rebuilding the acceleration (on_conflict changed) would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the settings change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_settings_recreate_message("orders", "on_conflict changed"),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSettingsRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "on_conflict changed".to_string()
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_message_names_the_copy_and_recovery() {
+        let expected = "Failed to load dataset 'orders' (cayenne): the source schema changed in a way the acceleration cannot apply in place (v changed from Int32 to Utf8), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_schema_recreate_message(
+                "orders",
+                "v changed from Int32 to Utf8",
+                OnSchemaChange::Block,
+                None
+            ),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSchemaRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "v changed from Int32 to Utf8".to_string(),
+                policy: OnSchemaChange::Block,
+                evolving_policy: None,
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_message_names_the_policy_that_evolves_in_place() {
+        let expected = "Failed to load dataset 'orders' (cayenne): the source schema changed in a way `on_schema_change: block` does not apply in place (1 added column (note)), and rebuilding the acceleration would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Set `on_schema_change: append_new_columns` to apply the change in place, or revert the source schema change, to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_schema_recreate_message(
+                "orders",
+                "1 added column (note)",
+                OnSchemaChange::Block,
+                Some(OnSchemaChange::AppendNewColumns)
+            ),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSchemaRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "1 added column (note)".to_string(),
+                policy: OnSchemaChange::Block,
+                evolving_policy: Some(OnSchemaChange::AppendNewColumns),
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    fn decide_shared_recreate_recovery(
+        current: Vec<(&str, DataType)>,
+        incoming: Vec<(&str, DataType)>,
+        policy: OnSchemaChange,
+        in_place_supported: bool,
+    ) -> Option<OnSchemaChange> {
+        let schema = |fields: Vec<(&str, DataType)>| {
+            Schema::new(
+                fields
+                    .into_iter()
+                    .map(|(name, data_type)| Field::new(name, data_type, true))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        policy_that_evolves_in_place(
+            &schema(current),
+            &schema(incoming),
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+            policy,
+            in_place_supported,
+        )
+    }
+
+    #[test]
+    fn shared_schema_recreate_added_column_under_block_names_append_new_columns() {
+        // The `file_update` fallback under the default `block` policy.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            Some(OnSchemaChange::AppendNewColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_widening_under_append_new_columns_names_sync_all_columns() {
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int64)],
+                OnSchemaChange::AppendNewColumns,
+                true,
+            ),
+            Some(OnSchemaChange::SyncAllColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_widening_and_added_column_under_block_names_sync_all_columns() {
+        // The least policy that covers the whole change.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int64), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            Some(OnSchemaChange::SyncAllColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_change_no_policy_evolves_names_no_policy() {
+        // A narrowing.
+        for policy in [OnSchemaChange::Block, OnSchemaChange::AppendNewColumns] {
+            assert_eq!(
+                decide_shared_recreate_recovery(
+                    vec![("v", DataType::Int64)],
+                    vec![("v", DataType::Int32)],
+                    policy,
+                    true,
+                ),
+                None
+            );
+        }
+        // A dropped column.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                vec![("v", DataType::Int32)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            None
+        );
+        // An engine or refresh mode without in-place evolution: no policy helps.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                false,
+            ),
+            None
+        );
+        // The policy already evolves the change, so naming one would not help.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::AppendNewColumns,
+                true,
+            ),
+            None
+        );
     }
 
     #[test]

@@ -39,6 +39,9 @@ pub use routes::get_api_doc;
 #[cfg(feature = "models")]
 mod gemini_tests;
 pub(crate) mod host_policy;
+#[cfg(test)]
+#[cfg(feature = "mcp")]
+mod mcp_session_tests;
 #[cfg(feature = "mcp")]
 mod mcp_transport;
 #[cfg(test)]
@@ -174,6 +177,10 @@ where
         &cors_config,
         tls_config.is_some(),
     ));
+    // A runtime that does not require authentication may receive a request without
+    // credentials; this listener's bind address decides how it is served.
+    let serves_anonymous_requests = !requires_auth;
+    let anonymous_listener = config.http_bind_address;
     let auth_layer = auth_provider.map(AuthLayer::new);
     let routes = routes::routes(
         &rt,
@@ -190,6 +197,9 @@ where
         .await
         .context(UnableToBindServerToPortSnafu)?;
     tracing::info!("Spice Runtime HTTP listening on {bind_address:?}");
+    if serves_anonymous_requests {
+        log_anonymous_access("HTTP", &anonymous_listener);
+    }
 
     runtime_metrics::spiced_runtime::HTTP_SERVER_START.add(1, &[]);
 
@@ -246,6 +256,19 @@ where
     tracing::debug!("Stopped");
 
     Ok(())
+}
+
+/// Logs how `listener` (`HTTP`, `Flight`), bound to `bind_address`, serves requests without
+/// credentials on a runtime without `runtime.auth`: as the local operator (INFO), or read-only
+/// (WARN).
+pub(crate) fn log_anonymous_access(listener: &str, bind_address: &std::net::SocketAddr) {
+    let access = runtime_auth::AnonymousAccess::of_listener(bind_address);
+    let line = access.startup_line(listener, bind_address);
+    if access.startup_line_warns() {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
 }
 
 /// Disables Nagle's algorithm on an accepted connection.

@@ -1,5 +1,5 @@
 name: object-native-replicas-takeover
-duration: 422s
+duration: 303s
 tags: [long]
 description: >
   The setup of object-native-replicas.yaml, over each change source a writer
@@ -20,14 +20,14 @@ sources:
   lake: { kind: rustfs }
   # A forwarder that instance A alone reaches the state location through, so
   # pausing it cuts A off from the location while B and the sources stay
-  # reachable. Started by the first step. On the host's network, so it reaches
-  # the store's port published on the host's loopback on Linux too; it listens
-  # on both 9000 and the host port spicescript gives that port, since only
-  # one of them is reachable from the host on each platform.
+  # reachable. Started by the first step. It listens on its published port
+  # 9000 and dials the store's own port 9000 at the store's address on
+  # Docker's bridge, which every daemon routes between containers, rootless
+  # ones included; a host-network container under a rootless daemon is
+  # unreachable from `spiced` on the host's loopback.
   cut:
     kind: docker
     image: docker.io/library/python:3.12-alpine
-    host-network: true
     ports: [9000]
     command: [sleep, infinity]
     ready: 'true'
@@ -113,17 +113,11 @@ steps:
         '    ur, uw = await asyncio.open_connection(sys.argv[1], int(sys.argv[2]))'
         '    await asyncio.gather(pipe(r, uw), pipe(ur, w), return_exceptions=True)'
         'async def main():'
-        '    servers = []'
-        '    for port in {9000, int(sys.argv[3])}:'
-        '        try:'
-        '            servers.append(await asyncio.start_server(handle, "0.0.0.0", port))'
-        '        except OSError as e:'
-        '            print(f"not listening on {port}: {e}", flush=True)'
-        '    if not servers:'
-        '        sys.exit("no port to listen on")'
-        '    await asyncio.gather(*(s.serve_forever() for s in servers))'
+        '    server = await asyncio.start_server(handle, "0.0.0.0", 9000)'
+        '    await server.serve_forever()'
         'asyncio.run(main())' > /tmp/forward.py &&
-        nohup python3 /tmp/forward.py ${sources.cut.host_from_container} $(echo '${sources.lake.endpoint}' | sed 's#.*:##; s#/.*##') ${sources.cut.port.9000} > /tmp/forward.log 2>&1 < /dev/null &
+        nohup python3 /tmp/forward.py ${sources.lake.container_ip} 9000 > /tmp/forward.log 2>&1 < /dev/null &
+        for i in $(seq 50); do nc -z 127.0.0.1 9000 && exit 0; sleep 0.1; done; cat /tmp/forward.log; exit 1
     only: a
 
   # ---------------------------------------------------------------- postgres
@@ -289,11 +283,12 @@ steps:
   # A, still writing, is cut off from the location but not from the source.
   # It can no longer commit, so it must acknowledge nothing more; B takes over
   # once A's lease lapses and resumes the slot from the last commit.
-  # Expected to fail for now (recordings/expected-failures.json): A only learns
-  # it lost the lease once it reaches the location again, so it keeps the slot
-  # and B cannot stream until then (#16757); and A, demoted, cannot replace its
-  # writer table, so it serves the rows it applied but never committed beside
-  # B's.
+  # A serves only committed rows, so it never answers with rows B also holds
+  # (#16931). Expected to fail (recordings/expected-failures.json) until
+  # #17086: B finds the slot acknowledged past the recorded position and
+  # rebuilds the acceleration from the source (the `acknowledged_past` check
+  # at the end). B's checks below are may-pass because that rebuild may still
+  # be loading when they run.
   - pause-source: cut
     when: { src: postgres }
   - source-exec:
@@ -338,11 +333,14 @@ steps:
     eventually: 120s
     only: b
     when: { src: postgres }
-  - query: SELECT batch, count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events GROUP BY batch ORDER BY batch
+  # Each batch inserts the contiguous ids lo..hi with v = id, so a distinct
+  # count of hi - lo + 1 and no row with another value fix its exact rows:
+  # a missing id, a stray one or a stale value fails here, never waived.
+  - query: SELECT batch, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, sum(CASE WHEN v = id THEN 0 ELSE 1 END) AS wrong FROM events GROUP BY batch ORDER BY batch
     eventually: 180s
     only: a
     when: { src: postgres }
-  - query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch
+  - query: SELECT batch, count(*) - count(DISTINCT id) AS duplicate_rows FROM events GROUP BY batch ORDER BY batch
     eventually: 180s
     only: a
     when: { src: postgres }
@@ -571,9 +569,10 @@ steps:
   # its own transaction; B takes over from the offsets in the location.
   # Expected to fail at times (recordings/expected-failures.json, may-pass): in
   # 1 of 7 runs B, writing within seconds of taking over, kept two rows for
-  # some keys of this primary-keyed dataset. Only that shape is waived: the key
-  # set is checked first and never waived, so a waived row-count mismatch can
-  # only be extra copies of keys the source has.
+  # some keys of this primary-keyed dataset. Only that shape is waived: the
+  # exact distinct (id, v) rows are checked first and never waived, and the
+  # waived check counts duplicate rows alone, so the waiver covers extra copies
+  # of rows the source has and never a missing key or a stale value.
   - source-exec:
       src: |
         DO $$ BEGIN FOR i IN 1..300 LOOP
@@ -596,11 +595,11 @@ steps:
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events
+  - query: SELECT DISTINCT id, v FROM events ORDER BY id
     eventually: 180s
     only: b
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 180s
     only: b
     when: { src: debezium }
@@ -615,19 +614,19 @@ steps:
         DELETE FROM events WHERE id % 23 = 0;
     only: b
     when: { src: debezium }
-  - query: SELECT count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events
+  - query: SELECT DISTINCT id, v FROM events ORDER BY id
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events
+  - query: SELECT DISTINCT id, v FROM events ORDER BY id
     eventually: 120s
     only: a
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 120s
     only: a
     when: { src: debezium }

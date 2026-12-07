@@ -34,8 +34,8 @@ use tower::ServiceExt;
 
 use crate::{Runtime, config::Config};
 
-const READ_ONLY_KEY: &str = "read-only-test-key";
-const READ_WRITE_KEY: &str = "read-write-test-key";
+pub(super) const READ_ONLY_KEY: &str = "read-only-test-key";
+pub(super) const READ_WRITE_KEY: &str = "read-write-test-key";
 const WRITE_REFUSAL: &str = "API key does not allow write access";
 
 /// Every route that needs write access, with whether its handler parses a JSON body.
@@ -56,11 +56,6 @@ fn write_routes() -> Vec<(Method, &'static str, bool)> {
             true,
         ),
         (Method::PATCH, "/v1/datasets/missing/acceleration", true),
-        (
-            Method::POST,
-            "/v1/datasets/missing/acceleration/snapshots/current",
-            true,
-        ),
         (Method::POST, "/v1/packages/generate", true),
         (Method::POST, "/v1/queries/missing/cancel", false),
     ]
@@ -74,8 +69,15 @@ const WRONG_CONTENT_TYPE: (&str, &str) = ("text/plain", "not json");
 /// naming it.
 const EMPTY_OBJECT: (&str, &str) = ("application/json", "{}");
 
-/// The runtime's HTTP routes, with API key authentication when `auth` is set.
-async fn routes(auth: bool) -> Router {
+/// The runtime's HTTP routes, with API key authentication when `auth` is set, on a listener
+/// bound only to loopback.
+pub(super) async fn routes(auth: bool) -> Router {
+    routes_on(auth, "127.0.0.1:8090").await
+}
+
+/// The runtime's HTTP routes, with API key authentication when `auth` is set, on a listener
+/// bound to `bind_address`.
+async fn routes_on(auth: bool, bind_address: &str) -> Router {
     let rt = Arc::new(
         Runtime::builder()
             .with_app(app::AppBuilder::new("write_access").build())
@@ -103,7 +105,9 @@ async fn routes(auth: bool) -> Router {
     ));
     super::routes::routes(
         &rt,
-        Arc::new(Config::new()),
+        Arc::new(
+            Config::new().with_http_bind_address(bind_address.parse().expect("a socket address")),
+        ),
         search,
         auth_layer,
         &CorsConfig::default(),
@@ -117,6 +121,17 @@ async fn send(
     method: &Method,
     path: &str,
     api_key: Option<&str>,
+    body: (&str, &'static str),
+) -> (StatusCode, String) {
+    send_with_headers(routes, method, path, api_key, &[], body).await
+}
+
+async fn send_with_headers(
+    routes: &Router,
+    method: &Method,
+    path: &str,
+    api_key: Option<&str>,
+    headers: &[(&str, &str)],
     (content_type, body): (&str, &'static str),
 ) -> (StatusCode, String) {
     let mut request = Request::builder()
@@ -125,6 +140,9 @@ async fn send(
         .header(header::CONTENT_TYPE, content_type);
     if let Some(api_key) = api_key {
         request = request.header("x-api-key", api_key);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
     let request = request.body(Body::from(body)).expect("request");
     let response = routes.clone().oneshot(request).await.expect("response");
@@ -175,8 +193,51 @@ async fn anonymous_caller_is_refused_before_the_body_is_parsed() {
     }
 }
 
+/// The refusal of a write route for a request without credentials on a runtime without
+/// `runtime.auth` that the listener serves read-only.
+const ANONYMOUS_WRITE_REFUSAL: &str = "This route changes data, and the request has no credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth";
+
+/// Without `runtime.auth`, a listener beyond loopback serves a request without credentials
+/// read-only, and so does a loopback-only listener when the request came through a proxy:
+/// every write route refuses it with `403` before reading the body.
+#[tokio::test]
+async fn anonymous_caller_beyond_loopback_is_read_only() {
+    let beyond_loopback = [
+        routes_on(false, "0.0.0.0:8090").await,
+        routes_on(false, "[::]:8090").await,
+    ];
+    let loopback = routes(false).await;
+    for (method, path, _) in write_routes() {
+        let mut answers = Vec::new();
+        for routes in &beyond_loopback {
+            answers.push(send(routes, &method, path, None, EMPTY_OBJECT).await);
+        }
+        for forwarded in [
+            ("x-forwarded-for", "192.0.2.60"),
+            ("forwarded", "for=192.0.2.60"),
+            ("x-real-ip", "192.0.2.60"),
+            ("via", "1.1 proxy.example"),
+        ] {
+            answers.push(
+                send_with_headers(&loopback, &method, path, None, &[forwarded], EMPTY_OBJECT).await,
+            );
+        }
+        for (status, text) in answers {
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value["message"].as_str().map(ToString::to_string));
+            assert_eq!(
+                (status, message.as_deref()),
+                (StatusCode::FORBIDDEN, Some(ANONYMOUS_WRITE_REFUSAL)),
+                "{method} {path} without credentials answered {status}: {text}",
+            );
+        }
+    }
+}
+
 /// A read-write caller gets exactly the answer the same request gets when the runtime has no
-/// authentication, including the JSON extractor's 400, 415 and 422.
+/// authentication and listens only on loopback (the local operator), including the JSON
+/// extractor's 400, 415 and 422.
 #[tokio::test]
 async fn read_write_caller_gets_the_unauthenticated_answer() {
     let authenticated = routes(true).await;
@@ -213,11 +274,16 @@ async fn read_write_caller_gets_the_unauthenticated_answer() {
         }
     }
 
-    for (path, field) in [
-        ("/v1/packages/generate", "from"),
+    let missing = |field: &str| {
+        format!(
+            "Failed to deserialize the JSON body into the target type: missing field `{field}` at line 1 column 2"
+        )
+    };
+    for (path, expected_body) in [
+        // `/v1/packages/generate` answers every error with a JSON `{"error": …}` body.
         (
-            "/v1/datasets/missing/acceleration/snapshots/current",
-            "snapshot_id",
+            "/v1/packages/generate",
+            serde_json::json!({ "error": missing("from") }).to_string(),
         ),
     ] {
         let answer = send(
@@ -230,12 +296,7 @@ async fn read_write_caller_gets_the_unauthenticated_answer() {
         .await;
         assert_eq!(
             answer,
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "Failed to deserialize the JSON body into the target type: missing field `{field}` at line 1 column 2"
-                )
-            ),
+            (StatusCode::UNPROCESSABLE_ENTITY, expected_body),
             "POST {path} with a read-write key and `{{}}`"
         );
     }
@@ -258,4 +319,107 @@ async fn read_only_caller_still_reads() {
         (StatusCode::OK, "[]"),
         "GET /v1/datasets with a read-only key"
     );
+}
+
+/// Every response to the deprecated `POST /v1/packages/generate` carries its `Deprecation` and
+/// `Link` headers, the refusals of the layers in front of its handler included: authentication
+/// (401), write access (403) and the request body limit (413). Another route carries neither.
+#[tokio::test]
+async fn every_package_generate_response_carries_the_deprecation_headers() {
+    const DEPRECATION: &str = "@1794873600";
+    const LINK: &str = "<https://spiceai.org/docs/api/http/packages#deprecation>; rel=\"deprecation\"; type=\"text/html\"";
+    // One byte over the 128 MiB limit on authenticated request bodies. The limit refuses a
+    // declared length before it reads the body.
+    let over_the_body_limit = (128 * 1024 * 1024 + 1).to_string();
+
+    let routes = routes(true).await;
+    let cases = [
+        (
+            "/v1/packages/generate",
+            None,
+            None,
+            StatusCode::UNAUTHORIZED,
+            Some((DEPRECATION, LINK)),
+        ),
+        (
+            "/v1/packages/generate",
+            Some("wrong-key"),
+            None,
+            StatusCode::UNAUTHORIZED,
+            Some((DEPRECATION, LINK)),
+        ),
+        (
+            "/v1/packages/generate",
+            Some(READ_ONLY_KEY),
+            None,
+            StatusCode::FORBIDDEN,
+            Some((DEPRECATION, LINK)),
+        ),
+        (
+            "/v1/packages/generate",
+            Some(READ_WRITE_KEY),
+            None,
+            StatusCode::BAD_REQUEST,
+            Some((DEPRECATION, LINK)),
+        ),
+        (
+            "/v1/packages/generate",
+            Some(READ_WRITE_KEY),
+            Some(over_the_body_limit.as_str()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Some((DEPRECATION, LINK)),
+        ),
+        (
+            "/v1/datasets/missing/acceleration/refresh",
+            None,
+            None,
+            StatusCode::UNAUTHORIZED,
+            None,
+        ),
+        (
+            "/v1/datasets/missing/acceleration/refresh",
+            Some(READ_WRITE_KEY),
+            Some(over_the_body_limit.as_str()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            None,
+        ),
+    ];
+    let mut answers = Vec::new();
+    let mut expected = Vec::new();
+    for (path, api_key, content_length, status, headers) in cases {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(api_key) = api_key {
+            request = request.header("x-api-key", api_key);
+        }
+        if let Some(content_length) = content_length {
+            request = request.header(header::CONTENT_LENGTH, content_length);
+        }
+        let request = request.body(Body::from("{")).expect("request");
+        let response = routes.clone().oneshot(request).await.expect("response");
+        let value_of = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().expect("an ASCII header").to_string())
+        };
+        let request =
+            format!("POST {path} with key {api_key:?} and Content-Length {content_length:?}");
+        answers.push((
+            request.clone(),
+            response.status(),
+            value_of("deprecation"),
+            value_of("link"),
+        ));
+        expected.push((
+            request,
+            status,
+            headers.map(|(deprecation, _)| deprecation.to_string()),
+            headers.map(|(_, link)| link.to_string()),
+        ));
+    }
+    // Compared all at once, so a failure lists every request that answered differently.
+    assert_eq!(answers, expected);
 }

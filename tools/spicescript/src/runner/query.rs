@@ -231,7 +231,14 @@ pub(super) async fn answer_attempt(
     {
         Ok(batches) => batches,
         Err(e) if q.expect_error => {
-            check_error_text(&e, q.error_contains.as_deref())?;
+            check_error_text(
+                &e,
+                q.error_contains
+                    .as_deref()
+                    .map(|text| instance.sql(text))
+                    .transpose()?
+                    .as_deref(),
+            )?;
             return Ok(None);
         }
         Err(e) if q.protocols.is_some() => {
@@ -349,6 +356,7 @@ pub(super) async fn answer_attempt(
         &schema,
         expected,
         q.expect_empty,
+        q.comparison,
     )
     .await?
     {
@@ -383,12 +391,31 @@ pub(super) async fn check_sent(instance: &mut Instance, q: &QueryStep, sql: &str
     if here.is_empty() {
         return Ok(());
     }
-    let plan = arrow::util::pretty::pretty_format_batches(
-        &instance.spiced.query(&format!("EXPLAIN {sql}")).await?,
-    )?
-    .to_string();
+    let batches = instance.spiced.query(&format!("EXPLAIN {sql}")).await?;
+    let plan = arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
     let sent = sent_sql(&plan).join("\n");
     for check in here {
+        if let Some(evaluation) = check.evaluation {
+            let mut physical = None;
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    if arrow::util::display::array_value_to_string(batch.column(0).as_ref(), row)?
+                        == "physical_plan"
+                    {
+                        physical = Some(arrow::util::display::array_value_to_string(
+                            batch.column(1).as_ref(),
+                            row,
+                        )?);
+                    }
+                }
+            }
+            super::plan::check(
+                &physical.context("EXPLAIN has no physical_plan")?,
+                evaluation,
+                &check.fragment,
+            )?;
+            continue;
+        }
         let (text, what) = if check.whole_plan {
             (plan.as_str(), "the plan")
         } else {

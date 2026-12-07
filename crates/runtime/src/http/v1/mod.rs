@@ -25,7 +25,6 @@ pub mod gemini;
 pub mod iceberg;
 pub mod messages;
 pub mod responses;
-pub mod snapshots;
 
 pub mod models;
 pub mod nsql;
@@ -67,7 +66,7 @@ use crate::{
             schema_has_union_columns, single_line, transaction_statements, write_to_json_string,
         },
     },
-    egress::{EgressAccount, collect_reserved},
+    egress::{CollectError, EgressAccount, collect_reserved},
     http::server_timing::ServerTiming,
     status::ComponentStatus,
 };
@@ -145,26 +144,41 @@ pub(crate) fn principal_has_write_access(principal: &AuthPrincipalRef) -> bool {
         .any(|group| *group == "write" || *group == "read_write")
 }
 
-/// Whether the current request may only read: its principal lacks write access,
-/// or it has none and comes to an executor from a cluster node other than the
-/// scheduler.
+/// Whether the request may only read: its principal lacks write access, or it has none and
+/// [`crate::cluster::peer::request_without_credentials_is_read_only`] says so. A request
+/// without credentials has no principal unless it is the local operator, on a loopback-only
+/// listener of a runtime without `runtime.auth` (see `runtime_auth::anonymous`).
 pub(crate) async fn current_principal_requires_read_only() -> bool {
     let context = RequestContext::current(AsyncMarker::new().await);
     match runtime_auth::AuthRequestContext::auth_principal(context.as_ref()) {
         Some(principal) => !principal_has_write_access(principal),
-        None => crate::cluster::peer::is_from_peer_executor(&context),
+        None => crate::cluster::peer::request_without_credentials_is_read_only(&context),
     }
 }
 
-/// Denies an OTLP gRPC export from a read-only API key. The OTLP gRPC services run on the
-/// Flight server, outside the [`require_write_access`] route layer, so each export handler
-/// calls this before it reads the request. With authentication disabled there is no
-/// principal, and the export is allowed.
+/// Why the current request may not write, for a route that changes data: a read-only API key,
+/// or a request without credentials that may only read
+/// ([`crate::cluster::peer::request_without_credentials_is_read_only`]): it is not the local
+/// operator's, because it reached Spice over the network or through a proxy. `None` when it
+/// may write.
+pub(crate) async fn write_access_refusal() -> Option<String> {
+    let context = RequestContext::current(AsyncMarker::new().await);
+    match runtime_auth::AuthRequestContext::auth_principal(context.as_ref()) {
+        Some(principal) if principal_has_write_access(principal) => None,
+        Some(_) => Some("API key does not allow write access".to_string()),
+        None if crate::cluster::peer::request_without_credentials_is_read_only(&context) => {
+            Some(runtime_auth::anonymous::write_route_refusal())
+        }
+        None => None,
+    }
+}
+
+/// Denies an OTLP gRPC export from a caller without write access. The OTLP gRPC services run on
+/// the Flight server, outside the [`require_write_access`] route layer, so each export handler
+/// calls this before it reads the request.
 pub(crate) async fn ensure_otlp_grpc_write_access() -> Result<(), tonic::Status> {
-    if current_principal_requires_read_only().await {
-        return Err(tonic::Status::permission_denied(
-            "API key does not allow write access",
-        ));
+    if let Some(refusal) = write_access_refusal().await {
+        return Err(tonic::Status::permission_denied(refusal));
     }
     Ok(())
 }
@@ -176,18 +190,23 @@ pub(crate) async fn ensure_otlp_grpc_write_access() -> Result<(), tonic::Status>
 /// (415, 422) before the handler body runs, which would tell a read-only caller the
 /// route's request schema instead of answering 403.
 pub(crate) async fn require_write_access(req: Request<Body>, next: Next) -> Response {
-    if current_principal_requires_read_only().await {
+    if let Some(refusal) = write_access_refusal().await {
         return (
             StatusCode::FORBIDDEN,
-            axum::Json(json!({ "message": "API key does not allow write access" })),
+            axum::Json(json!({ "message": refusal })),
         )
             .into_response();
     }
     next.run(req).await
 }
 
+/// `403` for a query refused because its caller may only read: a read-only key, or a request
+/// without credentials, whose every refusal (a write, a remote function) gives the reason
+/// [`runtime_auth::anonymous::READ_ONLY_BECAUSE`]. `400` for any other error.
 fn status_for_sql_error(message: &str) -> StatusCode {
-    if message.contains("read-only SQL context") {
+    if message.contains("read-only SQL context")
+        || message.contains(runtime_auth::anonymous::READ_ONLY_BECAUSE)
+    {
         StatusCode::FORBIDDEN
     } else {
         StatusCode::BAD_REQUEST
@@ -424,10 +443,10 @@ async fn transaction_to_http_response(
 fn transaction_error_to_response(error: TransactionError) -> Response {
     match error {
         TransactionError::Rejected(message) => sql_error_response(message, SqlErrorKind::General),
-        TransactionError::Plan(e) => {
+        TransactionError::Plan(e) | TransactionError::Stream(e) => {
             sql_error_response(e.to_string(), SqlErrorKind::of_datafusion_error(&e))
         }
-        TransactionError::Stream(e) => buffered_error_response(&e),
+        TransactionError::ResultTooLarge(e) => too_large_to_buffer_response(&e),
         TransactionError::Query(e) => {
             sql_error_response(e.to_string(), SqlErrorKind::of_query_error(&e))
         }
@@ -585,7 +604,10 @@ where
 {
     match collect_buffered(data_stream, format, memory_pool).await {
         Ok((data, reservation)) => render_reserved(data, reservation, cache_status, format).await,
-        Err(e) => buffered_error_response(&e),
+        Err(CollectError::Refused(e)) => too_large_to_buffer_response(&e),
+        Err(CollectError::Stream(e)) => {
+            sql_error_response(e.to_string(), SqlErrorKind::of_datafusion_error(&e))
+        }
     }
 }
 
@@ -597,14 +619,16 @@ async fn collect_buffered<S, B>(
     data_stream: S,
     format: ResponseMimeType,
     memory_pool: &Arc<dyn MemoryPool>,
-) -> Result<(Vec<RecordBatch>, MemoryReservation), DataFusionError>
+) -> Result<(Vec<RecordBatch>, MemoryReservation), CollectError>
 where
     S: Stream<Item = Result<B, DataFusionError>>,
     B: Borrow<RecordBatch>,
 {
     let reservation = MemoryConsumer::new("http_buffered_response").register(memory_pool);
     let data = collect_reserved(data_stream, &reservation).await?;
-    reservation.try_grow(rendered_bytes(format, &data))?;
+    reservation
+        .try_grow(rendered_bytes(format, &data))
+        .map_err(CollectError::Refused)?;
     Ok((data, reservation))
 }
 
@@ -633,14 +657,12 @@ async fn render_reserved(
     response
 }
 
-fn buffered_error_response(e: &DataFusionError) -> Response {
-    let kind = SqlErrorKind::of_datafusion_error(e);
-    let message = if matches!(kind, SqlErrorKind::ResourcesExhausted) {
-        too_large_to_buffer_message(e)
-    } else {
-        e.to_string()
-    };
-    sql_error_response(message, kind)
+/// The response for a result the query memory pool refused to buffer.
+fn too_large_to_buffer_response(e: &DataFusionError) -> Response {
+    sql_error_response(
+        too_large_to_buffer_message(e),
+        SqlErrorKind::of_datafusion_error(e),
+    )
 }
 
 /// The message for a result the query memory pool refused to buffer.
@@ -1179,6 +1201,27 @@ mod tests {
         status::RuntimeStatus,
     };
 
+    /// A query refused because its caller may only read answers `403`, whichever check refused
+    /// it; any other failed query answers `400`.
+    #[test]
+    fn read_only_refusals_answer_forbidden() {
+        for message in [
+            "Error during planning: Insert Into operations are not allowed in read-only SQL context.",
+            "Error during planning: INSERT operations are not allowed for a request without credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth",
+            "Execution error: remote function 'remote_rows' needs write access, and the request has no credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth",
+        ] {
+            assert_eq!(
+                status_for_sql_error(message),
+                StatusCode::FORBIDDEN,
+                "{message}"
+            );
+        }
+        assert_eq!(
+            status_for_sql_error("Error during planning: table 'nope' not found"),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     /// A query the results cache refuses (e.g. one calling `random()` or
     /// `now()`) reports `CacheDisabled`, which must emit no `X-Cache` or
     /// `Results-Cache-Status` header rather than a misleading HIT/MISS.
@@ -1543,6 +1586,48 @@ mod tests {
         assert_eq!(body.as_ref(), br#"[{"value":42}]"#);
     }
 
+    /// A query that runs out of memory while it executes, before any result is
+    /// buffered, reports its own error in every format, alone or in a
+    /// transaction: the response buffer was not what the pool refused.
+    #[tokio::test]
+    async fn a_query_out_of_memory_is_not_reported_as_a_result_too_large_to_buffer() {
+        let join = "SELECT count(*) AS n FROM generate_series(1, 200000) AS a(x) \
+                    JOIN generate_series(1, 200000) AS b(y) ON a.x = b.y";
+        for sql in [join.to_string(), format!("BEGIN; {join}; COMMIT")] {
+            for format in [ResponseMimeType::Plain, ResponseMimeType::Json] {
+                let df = Arc::new(
+                    DataFusionBuilder::new(
+                        RuntimeStatus::new(),
+                        Arc::new(AcceleratorEngineRegistry::new()),
+                        tokio::runtime::Handle::current(),
+                    )
+                    .memory_limit(Some(1 << 20))
+                    .build(),
+                );
+                let response =
+                    sql_to_http_response(df, Arc::from(sql.as_str()), None, format, false).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 64 << 10)
+                    .await
+                    .expect("body");
+                let body = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{format:?} `{sql}`: {body}"
+                );
+                assert!(
+                    body.contains("Resources exhausted") && body.contains("HashJoin"),
+                    "{format:?} `{sql}`: the error names the operator: `{body}`"
+                );
+                assert!(
+                    !body.contains("too large to buffer"),
+                    "{format:?} `{sql}`: `{body}`"
+                );
+            }
+        }
+    }
+
     /// A transaction's final result is reserved from the query memory pool: a
     /// 600 KB value fits a 1 MiB pool as JSON, but not with its rendered
     /// `text/plain` table, and not as JSON in a 256 KiB pool.
@@ -1579,7 +1664,7 @@ mod tests {
         .await;
         assert!(matches!(
             refused,
-            Err(TransactionError::Stream(
+            Err(TransactionError::ResultTooLarge(
                 DataFusionError::ResourcesExhausted(_)
             ))
         ));

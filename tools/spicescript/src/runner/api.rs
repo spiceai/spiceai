@@ -25,18 +25,27 @@ use serde_json::Value;
 
 use crate::script::{HttpStep, Tier, Timing};
 
-use super::{Instance, Sources, max_wait, metric_value, namespace, one_line, settled};
+use super::{
+    Instance, Sources, container_host, max_wait, metric_value, namespace, one_line, settled,
+};
 
 /// Triggers a refresh and waits for it to finish. The endpoint only starts a
 /// refresh, so the outcome is read from the dataset's status: a new
-/// `last_refresh` (recorded only on success) or a new `Error`.
+/// `last_refresh` (recorded only on success) or a new `Error`, polled every
+/// `poll`. Returns how long it took, from the trigger until its outcome was
+/// seen.
 pub(super) async fn refresh(
     instance: &mut Instance,
     dataset: &str,
     expect_error: bool,
     refresh_sql: Option<&str>,
-) -> Result<()> {
+    poll: Duration,
+) -> Result<Duration> {
     const TIMEOUT: Duration = Duration::from_mins(5);
+    // Executor logs and `/metrics` are costly to read, so however often the
+    // status is polled, they are read at most every 100 ms: a timed refresh
+    // must not load the `spiced` it measures.
+    const COSTLY_EVERY: Duration = Duration::from_millis(100);
     let field = |info: &Value, key: &str| info.get(key).and_then(Value::as_str).map(str::to_string);
     // A runtime that does not report `last_refresh` (releases before it was
     // added) still publishes the time of the last refresh as a metric.
@@ -94,9 +103,11 @@ pub(super) async fn refresh(
     let executors_before = executor_loads(instance);
     let failures_before = executor_failures(instance).len();
     let error_before = field(&before, "error_message");
+    let triggered = Instant::now();
     instance.spiced.refresh(dataset, refresh_sql).await?;
     let limit = max_wait(TIMEOUT);
     let deadline = Instant::now() + limit;
+    let mut costly_at: Option<Instant> = None;
     let outcome = loop {
         let info = instance.spiced.dataset_info(dataset).await?;
         let last = field(&info, "last_refresh");
@@ -104,7 +115,11 @@ pub(super) async fn refresh(
         if last.is_some() && last != last_before {
             break Ok(());
         }
-        if !instance.executors.is_empty() {
+        let costly = costly_at.is_none_or(|at| at.elapsed() >= COSTLY_EVERY);
+        if costly {
+            costly_at = Some(Instant::now());
+        }
+        if costly && !instance.executors.is_empty() {
             if executor_loads(instance) > executors_before {
                 break Ok(());
             }
@@ -113,7 +128,7 @@ pub(super) async fn refresh(
                 break Err(format!("an executor: {failure}"));
             }
         }
-        if by_metric {
+        if costly && by_metric {
             let at = refreshed_at(instance).await?;
             if at.is_some() && at != metric_before {
                 break Ok(());
@@ -128,13 +143,14 @@ pub(super) async fn refresh(
                 field(&info, "status").unwrap_or_default()
             );
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(poll).await;
     };
+    let took = triggered.elapsed();
     match (outcome, expect_error) {
-        (Ok(()), false) => Ok(()),
+        (Ok(()), false) => Ok(took),
         (Err(e), true) => {
             say!("        refresh failed as expected: {}", one_line(&e, 160));
-            Ok(())
+            Ok(took)
         }
         (Ok(()), true) => {
             bail!("refresh of '{dataset}' succeeded, but the script expected it to fail")
@@ -166,6 +182,10 @@ pub(super) async fn spice_cli(
         .map(|a| instance.sql(a))
         .collect::<Result<Vec<_>>>()?;
     let input = input.map(|i| instance.sql(i)).transpose()?;
+    // `--set`/`--file`/`--stdin` are the command's inputs; compute this before
+    // `input` is moved into the process.
+    let assigned =
+        container_host::assigned_host_list(&args, input.as_deref(), &instance.spiced.dir);
     // Before the first start the directory holds no spicepod yet; a command
     // that edits one needs the instance's to be there.
     let spicepod_path = instance.spiced.dir.join("spicepod.yaml");
@@ -223,7 +243,10 @@ pub(super) async fn spice_cli(
     .with_context(|| format!("`spice {}` did not exit within 120s", args.join(" ")))?;
     written.with_context(|| format!("Failed to write the input of `spice {}`", args.join(" ")))?;
     let out = exited?;
-    adopt_spicepod(instance, tier, &spicepod_path, &before)?;
+    // A command that failed assigned nothing, whatever its flags said; a
+    // change it still made to the file is adopted as usual.
+    let assigned = assigned.if_succeeded(out.status.success());
+    adopt_spicepod(instance, tier, &spicepod_path, &before, assigned)?;
     let output = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -277,27 +300,55 @@ fn adopt_spicepod(
     tier: Tier,
     path: &std::path::Path,
     before: &str,
+    assigned: container_host::Assigned,
 ) -> Result<()> {
     let on_disk = std::fs::read_to_string(path)?;
-    if on_disk == before {
-        return Ok(());
-    }
+    let unchanged = on_disk == before;
     // A cluster's executors were started from the spicepod as it was, in
     // directories of their own: they would get the edit without the files it
     // references (`datasets/<name>/dataset.yaml`) and without the cluster's
     // partitioning of new accelerations.
     ensure!(
-        tier == Tier::Sidecar || instance.executors.is_empty(),
-        "`spice` changed the spicepod of a cluster instance, which its executors cannot \
-         follow; set `defaults.single-node` with the reason so --cluster skips the script"
+        unchanged || tier == Tier::Sidecar || instance.executors.is_empty(),
+        "`spice` changed the spicepod of a cluster instance, which its executors cannot          follow; set `defaults.single-node` with the reason so --cluster skips the script"
     );
     match tier {
         Tier::Upstream => {
-            instance.spicepod = yaml::from_str(&on_disk)
-                .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
-            instance.spicepod_yaml = on_disk;
+            // `spice` rewrote the spicepod `spiced` was served, which may let in
+            // the host-network containers' name; the instance's own does not,
+            // so that a later patch can serve it without that name again. Only
+            // an entry the file really carries is forgotten: a list the script
+            // or the command set itself (`--set`, `--file`, or `--stdin`) stays
+            // as written, and is no longer tracked as injected. An unchanged
+            // file with no assignment is left as it was, including a command
+            // that assigned a list the file already held (such as the entry
+            // `start` injected): the list is the command's now and no longer
+            // the runner's to drop.
+            let Some(adopted) = container_host::adopt_rewrite(
+                instance.served_container_host(),
+                instance.served_entry,
+                &on_disk,
+                before,
+                assigned,
+            )?
+            else {
+                return Ok(());
+            };
+            instance.served_entry = adopted.served_entry;
+            instance.spicepod_yaml = adopted.spicepod_yaml;
+            instance.spicepod = adopted.spicepod;
+            if adopted.forgot && assigned.any() {
+                // The command assigned the other host list, so the file holds
+                // both, which `spiced` refuses: serve it again with the entry
+                // in the list the command left.
+                let served = instance.served_spicepod_yaml()?;
+                instance.spiced.write_spicepod(&served)?;
+            }
         }
         Tier::Sidecar => {
+            if unchanged && !assigned.any() {
+                return Ok(());
+            }
             instance
                 .sidecar
                 .as_mut()
@@ -309,8 +360,8 @@ fn adopt_spicepod(
 }
 
 /// Sends the step's request, retrying as its timing asks, until the response
-/// carries what the step expects.
-pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<String> {
+/// carries what the step expects, then keeps the values it captures.
+pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Result<String> {
     let started = Instant::now();
     let headers = step
         .headers
@@ -323,16 +374,29 @@ pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<St
         .iter()
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
-    let path = with_query(&step.path, &query);
-    loop {
+    let path = with_query(&instance.sql(&step.path)?, &query);
+    let json = step
+        .json
+        .iter()
+        .map(|a| a.substituted(&|text: &str| instance.sql(text)))
+        .collect::<Result<Vec<_>>>()?;
+    let body_contains = step
+        .body_contains
+        .as_deref()
+        .map(|text| instance.sql(text))
+        .transpose()?;
+    let instance_ref = &*instance;
+    let outcome = loop {
         let result = async {
-            let response = instance
+            let response = instance_ref
                 .spiced
                 .http(&step.method, &path, &headers, body.as_deref(), &step.key)
                 .await;
             if step.refused {
                 return match response {
-                    Err(e) if is_connection_refused(&e) => Ok("connection refused".to_string()),
+                    Err(e) if is_connection_refused(&e) => {
+                        Ok(("connection refused".to_string(), String::new()))
+                    }
                     Err(e) => Err(e.context("expected the connection to be refused")),
                     Ok((status, _, text)) => Err(anyhow!(
                         "spiced answered {status}, expected the connection to be refused: {}",
@@ -362,7 +426,7 @@ pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<St
                     problems.push(format!("header {name} should be absent, got '{v}'"));
                 }
             }
-            if let Some(needle) = &step.body_contains
+            if let Some(needle) = &body_contains
                 && !text.contains(needle.as_str())
             {
                 problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
@@ -383,7 +447,7 @@ pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<St
                     ));
                 }
             }
-            problems.extend(crate::json_assert::check_all(&step.json, &text));
+            problems.extend(crate::json_assert::check_all(&json, &text));
             ensure!(problems.is_empty(), "{}", problems.join("; "));
             let shown: Vec<String> = step
                 .expect_headers
@@ -394,14 +458,46 @@ pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<St
                         .map(|(k, v)| format!("{k}: {v}"))
                 })
                 .collect();
-            Ok(format!("{status} {}", shown.join(", ")))
+            Ok((format!("{status} {}", shown.join(", ")), text))
         }
         .await;
         if let Some(outcome) = settled(step.timing, started, result) {
-            return outcome;
+            break outcome;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let (shown, text) = outcome?;
+    capture(instance, &step.capture, &text)?;
+    Ok(shown)
+}
+
+/// Keeps the values of the JSON body `text` that `pointers` names, as
+/// `${captured.<name>}` for later steps.
+fn capture(instance: &mut Instance, pointers: &[(String, String)], text: &str) -> Result<()> {
+    if pointers.is_empty() {
+        return Ok(());
     }
+    let body: Value = serde_json::from_str(text)
+        .with_context(|| format!("`capture` needs a JSON body, got {}", one_line(text, 200)))?;
+    let Value::Object(context) = &mut instance.context else {
+        bail!("the instance's placeholders are not a mapping");
+    };
+    let Value::Object(captured) = context
+        .entry("captured")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+    else {
+        bail!("`captured` is not a mapping");
+    };
+    for (name, pointer) in pointers {
+        let value = body.pointer(pointer).with_context(|| {
+            format!(
+                "`capture` {name}: {pointer} reaches nothing in {}",
+                one_line(text, 200)
+            )
+        })?;
+        captured.insert(name.clone(), value.clone());
+    }
+    Ok(())
 }
 
 /// Whether `error` is a request that no listener accepted.

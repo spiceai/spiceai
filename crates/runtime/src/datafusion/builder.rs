@@ -33,17 +33,8 @@ use crate::{
 };
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
-use cayenne::optimizer_rules::{
-    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
-    CayenneMaintainedAggregateRewriter, CayenneOptimizerConfig, CayenneStatsAggregateRewriter,
-};
-use cayenne::{
-    CayenneCteMaterialization, CayenneCteMaterializationPlanner, CayenneTableProvider,
-    logical_optimizer::{
-        CayenneInListToRangeRewrite, CayennePropagateFilterAcrossEquiJoinKeys,
-        CayennePushDownSemiJoin, CayenneReassociateCrossJoin,
-    },
-};
+pub(crate) use data_accelerator_api::CayenneOptimizerRules;
+use data_accelerator_api::DataAccelerator;
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
@@ -79,7 +70,6 @@ use datafusion_optimizer_rules::{
         flightsql::broadcast_join::{ExecutorAddressProvider, FlightSQLBroadcastJoinPushdown},
     },
 };
-use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
 use runtime_datafusion::optimizer_rule::RegexpMatchNullCheckRewrite;
 use runtime_datafusion::{
     extension::{ExtensionPlanQueryPlanner, bytes_processed::BytesProcessedPhysicalOptimizer},
@@ -98,224 +88,6 @@ use tokio::{
     sync::{RwLock as TokioRwLock, Semaphore},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CayenneOptimizerRules {
-    logical: CayenneLogicalOptimizerRules,
-    physical: CayennePhysicalOptimizerRules,
-}
-
-// Each field toggles one Cayenne logical optimizer rule; a flag bag is the
-// natural shape here, so the >3-bools pedantic lint does not apply.
-#[expect(clippy::struct_excessive_bools)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CayenneLogicalOptimizerRules {
-    filter_propagation: bool,
-    cross_join_reassociation: bool,
-    inlist_to_range: bool,
-    semi_join_pushdown: bool,
-    join_reorder: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CayennePhysicalOptimizerRules {
-    enabled_rules: u8,
-}
-
-impl CayennePhysicalOptimizerRules {
-    const DYNAMIC_FILTER_SHARING: u8 = 1 << 0;
-    const MAINTAINED_AGGREGATE: u8 = 1 << 1;
-    const ANTI_JOIN_SORT_MERGE: u8 = 1 << 2;
-    const EXACT_JOIN_FILTER: u8 = 1 << 3;
-    const STATS_AGGREGATE: u8 = 1 << 4;
-
-    const fn auto_enabled() -> Self {
-        Self {
-            enabled_rules: Self::DYNAMIC_FILTER_SHARING
-                | Self::MAINTAINED_AGGREGATE
-                | Self::ANTI_JOIN_SORT_MERGE
-                | Self::STATS_AGGREGATE,
-        }
-    }
-
-    const fn all_enabled() -> Self {
-        Self {
-            enabled_rules: Self::DYNAMIC_FILTER_SHARING
-                | Self::MAINTAINED_AGGREGATE
-                | Self::ANTI_JOIN_SORT_MERGE
-                | Self::EXACT_JOIN_FILTER
-                | Self::STATS_AGGREGATE,
-        }
-    }
-
-    const fn none() -> Self {
-        Self { enabled_rules: 0 }
-    }
-
-    const fn is_enabled(self, rule: u8) -> bool {
-        self.enabled_rules & rule != 0
-    }
-
-    fn set(&mut self, rule: u8, enabled: bool) {
-        if enabled {
-            self.enabled_rules |= rule;
-        } else {
-            self.enabled_rules &= !rule;
-        }
-    }
-}
-
-impl CayenneOptimizerRules {
-    #[must_use]
-    pub const fn auto_enabled() -> Self {
-        Self {
-            logical: CayenneLogicalOptimizerRules {
-                filter_propagation: false,
-                cross_join_reassociation: true,
-                inlist_to_range: false,
-                semi_join_pushdown: true,
-                join_reorder: true,
-            },
-            physical: CayennePhysicalOptimizerRules::auto_enabled(),
-        }
-    }
-
-    #[must_use]
-    pub const fn all_enabled() -> Self {
-        Self {
-            logical: CayenneLogicalOptimizerRules {
-                filter_propagation: true,
-                cross_join_reassociation: true,
-                inlist_to_range: true,
-                semi_join_pushdown: true,
-                join_reorder: true,
-            },
-            physical: CayennePhysicalOptimizerRules::all_enabled(),
-        }
-    }
-
-    #[must_use]
-    pub const fn none() -> Self {
-        Self {
-            logical: CayenneLogicalOptimizerRules {
-                filter_propagation: false,
-                cross_join_reassociation: false,
-                inlist_to_range: false,
-                semi_join_pushdown: false,
-                join_reorder: false,
-            },
-            physical: CayennePhysicalOptimizerRules::none(),
-        }
-    }
-
-    #[must_use]
-    pub const fn filter_propagation(self) -> bool {
-        self.logical.filter_propagation
-    }
-
-    pub fn set_filter_propagation(&mut self, enabled: bool) {
-        self.logical.filter_propagation = enabled;
-    }
-
-    #[must_use]
-    pub const fn cross_join_reassociation(self) -> bool {
-        self.logical.cross_join_reassociation
-    }
-
-    pub fn set_cross_join_reassociation(&mut self, enabled: bool) {
-        self.logical.cross_join_reassociation = enabled;
-    }
-
-    #[must_use]
-    pub const fn inlist_to_range(self) -> bool {
-        self.logical.inlist_to_range
-    }
-
-    pub fn set_inlist_to_range(&mut self, enabled: bool) {
-        self.logical.inlist_to_range = enabled;
-    }
-
-    #[must_use]
-    pub const fn semi_join_pushdown(self) -> bool {
-        self.logical.semi_join_pushdown
-    }
-
-    pub fn set_semi_join_pushdown(&mut self, enabled: bool) {
-        self.logical.semi_join_pushdown = enabled;
-    }
-
-    #[must_use]
-    pub const fn join_reorder(self) -> bool {
-        self.logical.join_reorder
-    }
-
-    pub fn set_join_reorder(&mut self, enabled: bool) {
-        self.logical.join_reorder = enabled;
-    }
-
-    #[must_use]
-    pub const fn dynamic_filter_sharing(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::DYNAMIC_FILTER_SHARING)
-    }
-
-    pub fn set_dynamic_filter_sharing(&mut self, enabled: bool) {
-        self.physical.set(
-            CayennePhysicalOptimizerRules::DYNAMIC_FILTER_SHARING,
-            enabled,
-        );
-    }
-
-    #[must_use]
-    pub const fn maintained_aggregate(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::MAINTAINED_AGGREGATE)
-    }
-
-    pub fn set_maintained_aggregate(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::MAINTAINED_AGGREGATE, enabled);
-    }
-
-    #[must_use]
-    pub const fn stats_aggregate(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::STATS_AGGREGATE)
-    }
-
-    pub fn set_stats_aggregate(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::STATS_AGGREGATE, enabled);
-    }
-
-    #[must_use]
-    pub const fn anti_join_sort_merge(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::ANTI_JOIN_SORT_MERGE)
-    }
-
-    pub fn set_anti_join_sort_merge(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::ANTI_JOIN_SORT_MERGE, enabled);
-    }
-
-    #[must_use]
-    pub const fn exact_join_filter(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::EXACT_JOIN_FILTER)
-    }
-
-    pub fn set_exact_join_filter(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::EXACT_JOIN_FILTER, enabled);
-    }
-}
-
-impl Default for CayenneOptimizerRules {
-    fn default() -> Self {
-        Self::auto_enabled()
-    }
-}
-
 /// Whether queries build the output preview that `runtime.task_history` records in its
 /// `captured_output` column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +105,7 @@ pub struct DataFusionBuilder {
     config: SessionConfig,
     status: Arc<status::RuntimeStatus>,
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     memory_limit: Option<u64>,
     target_partitions: Option<usize>,
     role: Role,
@@ -439,6 +212,16 @@ pub(crate) fn registered_spark_scalar_functions()
 }
 
 impl DataFusionBuilder {
+    /// Supplies the engine resolved from the registry for lifecycle and budget calls.
+    #[must_use]
+    pub fn accelerator_engine(
+        mut self,
+        engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+    ) -> Self {
+        self.accelerator_engine = engine;
+        self
+    }
+
     /// Creates a new `DataFusionBuilder` with the runtime defaults.
     ///
     /// # Panics
@@ -461,6 +244,7 @@ impl DataFusionBuilder {
             config: df_config,
             status,
             accelerator_engine_registry,
+            accelerator_engine: None,
             memory_limit: None,
             target_partitions: None,
             role: Role::default(),
@@ -1030,12 +814,17 @@ impl DataFusionBuilder {
         // the `exact_join_filter` rule is registered below.
         let exact_join_filter_memory_limit = exact_join_filter_memory_limit(effective_memory_limit);
 
-        config = config.with_option_extension(cayenne_optimizer_config(
-            self.cayenne_sort_merge_min_rows,
-            self.cayenne_sort_merge_memory_pool_fraction,
-            effective_memory_limit,
-            exact_join_filter_memory_limit,
-        ));
+        if let Some(engine) = &self.accelerator_engine {
+            config = engine.with_optimizer_config(
+                config,
+                data_accelerator_api::OptimizerConfigSettings {
+                    sort_merge_min_rows: self.cayenne_sort_merge_min_rows,
+                    sort_merge_memory_pool_fraction: self.cayenne_sort_merge_memory_pool_fraction,
+                    effective_memory_limit,
+                    exact_join_filter_memory_limit,
+                },
+            );
+        }
 
         let datafusion_ref = super::iceberg_ddl::new_shared_datafusion_ref();
 
@@ -1056,6 +845,7 @@ impl DataFusionBuilder {
                 ExtensionPlanQueryPlanner::from_extension_planners(default_extension_planners(
                     self.executor_registry.clone(),
                     self.io_runtime.clone(),
+                    self.accelerator_engine.as_ref(),
                 )),
             ))
             .with_runtime_env(Arc::clone(&query_runtime_env));
@@ -1076,6 +866,7 @@ impl DataFusionBuilder {
             state,
             self.cayenne_optimizer_rules,
             self.cte_materialization,
+            self.accelerator_engine.as_ref(),
         );
 
         // By default the ordinary inner-join probe filter is handled by
@@ -1084,34 +875,12 @@ impl DataFusionBuilder {
         // in `configure_hash_join_memory_limits` above. The opt-in
         // `CayenneJoinRewriter` below (gated on `exact_join_filter`) restores
         // the forked exact in-list accumulator path on top of that default.
-        if self.cayenne_optimizer_rules.dynamic_filter_sharing() {
-            state =
-                state.with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()));
-        }
-        if self.cayenne_optimizer_rules.maintained_aggregate() {
-            state = state
-                .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()));
-        }
-        if self.cayenne_optimizer_rules.stats_aggregate() {
-            state =
-                state.with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()));
-        }
-        if self.cayenne_optimizer_rules.anti_join_sort_merge() {
-            state = state
-                .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()));
-        }
-        // Opt-in: restores the forked exact in-list join accumulator seam
-        // (`ExactLeftAccumulator`). Off by default — the default path uses
-        // DataFusion 53's native hash-join dynamic-filter pushdown sized by
-        // `configure_hash_join_memory_limits` above. When enabled, clamp the
-        // process-wide shared in-list reservation and register the rewriter
-        // after the sort-merge rewrite so it only touches remaining
-        // `HashJoinExec` nodes.
-        if self.cayenne_optimizer_rules.exact_join_filter() {
-            clamp_maximum_shared_inlist_memory_bytes(exact_join_filter_memory_limit);
-            state = state.with_physical_optimizer_rule(Arc::new(CayenneJoinRewriter::new()));
-        } else {
-            let _ = exact_join_filter_memory_limit;
+        if let Some(engine) = &self.accelerator_engine {
+            state = engine.install_physical_rules(
+                state,
+                self.cayenne_optimizer_rules,
+                exact_join_filter_memory_limit,
+            );
         }
 
         state = state.with_physical_optimizer_rule(Arc::new(BytesProcessedPhysicalOptimizer::new(
@@ -1353,14 +1122,16 @@ impl DataFusionBuilder {
 
                 // Distributed Cayenne DDL analyzer rule.
                 Some(
-                    Arc::new(super::cayenne_ddl::DistributedCayenneDdlHandler::new(
-                        Arc::clone(executor_registry),
-                    )) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                    self.accelerator_engine.as_ref().map_or_else(
+                        || Arc::new(MissingEngineDdlHandler) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                        |engine| engine.distributed_ddl_handler(Arc::clone(executor_registry)),
+                    ),
                 )
             } else {
-                // Single node spice uses default [`cayenne::CayenneDdlHandler`].
-                Some(Arc::new(cayenne::CayenneDdlHandler {})
-                    as Arc<dyn datafusion_ddl::CatalogDdlHandler>)
+                Some(self.accelerator_engine.as_ref().map_or_else(
+                    || Arc::new(MissingEngineDdlHandler) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                    |engine| engine.ddl_handler(),
+                ))
             };
 
         if let Some(ref cayenne_ddl_handler) = cayenne_ddl_handler {
@@ -1447,6 +1218,7 @@ impl DataFusionBuilder {
             ),
             dataset_placements: dashmap::DashMap::new(),
             accelerator_engine_registry: self.accelerator_engine_registry,
+            accelerator_engine: self.accelerator_engine,
             writer_role_changes,
             writer_role_changes_rx: parking_lot::Mutex::new(Some(writer_role_changes_rx)),
             acceleration_refresh_semaphore: self.accelerated_refresh_semaphore,
@@ -1487,6 +1259,7 @@ fn with_spice_logical_optimizers(
     mut state: SessionStateBuilder,
     cayenne_optimizer_rules: CayenneOptimizerRules,
     cte_materialization: CteMaterialization,
+    accelerator_engine: Option<&Arc<dyn DataAccelerator>>,
 ) -> SessionStateBuilder {
     let trailing_rules = state.optimizer_rules().take().unwrap_or_default();
     let mut optimizer_rules = state
@@ -1495,22 +1268,15 @@ fn with_spice_logical_optimizers(
         .map_or_else(|| Optimizer::new().rules, |optimizer| optimizer.rules);
 
     insert_regexp_match_null_check_rewrite(&mut optimizer_rules);
-    if cte_materialization.is_auto() {
-        insert_cayenne_cte_materialization(&mut optimizer_rules);
+    if let Some(engine) = accelerator_engine {
+        engine.install_logical_rules(
+            &mut optimizer_rules,
+            cayenne_optimizer_rules,
+            cte_materialization,
+            Arc::new(is_cayenne_accelerated_table_provider),
+        );
     }
-    if cayenne_optimizer_rules.filter_propagation() {
-        insert_cayenne_filter_propagation_rule(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.cross_join_reassociation() {
-        insert_cayenne_cross_join_reassociation_rule(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.inlist_to_range() {
-        insert_cayenne_inlist_to_range_rewrite(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.semi_join_pushdown() {
-        insert_cayenne_push_down_semi_join(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.join_reorder() {
+    if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
         insert_cayenne_join_reorder_rule(&mut optimizer_rules);
     }
     runtime_datafusion::checked_arithmetic::install_checked_single_distinct(&mut optimizer_rules);
@@ -1518,24 +1284,6 @@ fn with_spice_logical_optimizers(
     // Leaf-expression pushdown would move a model call below the filters that decide
     // which rows it runs on; the decision functions' own rule runs last and places it.
     state.with_optimizer_rules(runtime_decide::guard_async_calls(optimizer_rules))
-}
-
-fn insert_cayenne_cte_materialization(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    // Run first so the two inlined CTE copies are still identical, before
-    // projection/filter pushdown specializes each reference.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_cte_materialization")
-    {
-        rules.insert(
-            0,
-            Arc::new(
-                CayenneCteMaterialization::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
 }
 
 fn insert_regexp_match_null_check_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
@@ -1552,116 +1300,6 @@ fn insert_regexp_match_null_check_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule 
             .position(|rule| rule.name() == "simplify_expressions")
             .unwrap_or(rules.len());
         rules.insert(insert_at, Arc::new(RegexpMatchNullCheckRewrite::new()));
-    }
-}
-
-fn insert_cayenne_filter_propagation_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_propagate_filter_across_equi_join_keys")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "decorrelate_predicate_subquery")
-            .unwrap_or_else(|| {
-                rules
-                    .iter()
-                    .position(|rule| rule.name() == "push_down_filter")
-                    .unwrap_or(rules.len())
-            });
-        rules.insert(
-            insert_at,
-            Arc::new(
-                CayennePropagateFilterAcrossEquiJoinKeys::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
-}
-
-fn insert_cayenne_cross_join_reassociation_rule(
-    rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-) {
-    // Run after DataFusion has extracted join predicates from SQL `FROM`-order
-    // cross joins, but before filter pushdown/physical planning consume the
-    // left-deep tree shape.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_reassociate_cross_join")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "eliminate_cross_join")
-            .map_or_else(
-                || {
-                    rules
-                        .iter()
-                        .position(|rule| rule.name() == "push_down_filter")
-                        .unwrap_or(rules.len())
-                },
-                |position| position + 1,
-            );
-        rules.insert(
-            insert_at,
-            Arc::new(
-                CayenneReassociateCrossJoin::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
-}
-
-fn insert_cayenne_inlist_to_range_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    // Run the IN-list → BETWEEN rewrite ahead of `simplify_expressions` so the
-    // downstream simplifier can fold the resulting `Expr::Between` the same way
-    // it folds a SQL-parsed BETWEEN.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_inlist_to_range_rewrite")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "simplify_expressions")
-            .unwrap_or(rules.len());
-        rules.insert(
-            insert_at,
-            Arc::new(
-                CayenneInListToRangeRewrite::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
-}
-
-fn insert_cayenne_push_down_semi_join(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    // Run after `decorrelate_predicate_subquery` has turned `col IN (subquery)`
-    // into the `LeftSemi` join this rule pushes down, and before `push_down_filter`
-    // consumes the rewritten tree.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_push_down_semi_join")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "decorrelate_predicate_subquery")
-            .map_or_else(
-                || {
-                    rules
-                        .iter()
-                        .position(|rule| rule.name() == "push_down_filter")
-                        .unwrap_or(rules.len())
-                },
-                |position| position + 1,
-            );
-        rules.insert(
-            insert_at,
-            Arc::new(CayennePushDownSemiJoin::new_with_table_provider_predicate(
-                is_cayenne_accelerated_table_provider,
-            )),
-        );
     }
 }
 
@@ -1697,7 +1335,8 @@ fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
 }
 
 fn is_cayenne_table_provider(provider: &dyn TableProvider) -> bool {
-    if provider.is::<CayenneTableProvider>() || has_cayenne_accelerator_metadata(provider) {
+    if data_accelerator_api::is_engine_table(provider) || has_cayenne_accelerator_metadata(provider)
+    {
         return true;
     }
 
@@ -1932,27 +1571,6 @@ pub(crate) fn coordinated_mem_tier_budget(
     remainder.clamp(floor, ceiling)
 }
 
-fn cayenne_optimizer_config(
-    sort_merge_min_rows: Option<usize>,
-    sort_merge_memory_pool_fraction: Option<f64>,
-    effective_memory_limit: u64,
-    exact_join_filter_memory_limit: usize,
-) -> CayenneOptimizerConfig {
-    let mut config = CayenneOptimizerConfig::default();
-    if let Some(sort_merge_min_rows) = sort_merge_min_rows {
-        config.sort_merge_min_rows = sort_merge_min_rows;
-    }
-    if let Some(sort_merge_memory_pool_fraction) = sort_merge_memory_pool_fraction {
-        config.sort_merge_memory_pool_fraction = sort_merge_memory_pool_fraction;
-    }
-    config.sort_merge_memory_pool_bytes = Some(match usize::try_from(effective_memory_limit) {
-        Ok(limit) => limit,
-        Err(_) => usize::MAX,
-    });
-    config.exact_join_filter_max_bytes = exact_join_filter_memory_limit;
-    config
-}
-
 /// Fraction (1/N) of the runtime memory limit budgeted for the opt-in
 /// `CayenneJoinRewriter` exact in-list join accumulator.
 const EXACT_JOIN_FILTER_MEMORY_POOL_FRACTION_DENOMINATOR: u64 = 8;
@@ -2111,8 +1729,9 @@ fn build_compaction_runtime_env(
 pub(crate) fn default_extension_planners(
     _executor_registry: Option<Arc<ExecutorRegistry>>,
     _io_runtime: tokio::runtime::Handle,
+    accelerator_engine: Option<&Arc<dyn DataAccelerator>>,
 ) -> Vec<Arc<dyn ExtensionPlanner + Send + Sync>> {
-    let planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
+    let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
         Arc::new(IndexTableScanExtensionPlanner::new()),
         Arc::new(FederatedPlanner::new()),
         Arc::new(CacheInvalidationExtensionPlanner::new()),
@@ -2120,8 +1739,10 @@ pub(crate) fn default_extension_planners(
         Arc::new(datafusion_ddl::DdlExtensionPlanner),
         // One stateless DML planner handles all DmlExtensionNodes from any handler.
         Arc::new(datafusion_dml::DmlExtensionPlanner),
-        Arc::new(CayenneCteMaterializationPlanner),
     ];
+    if let Some(engine) = accelerator_engine {
+        planners.extend(engine.extension_planners());
+    }
     planners
 }
 
@@ -2381,8 +2002,65 @@ fn decide_spark_collision(
     *keep
 }
 
+#[derive(Debug)]
+struct MissingEngineDdlHandler;
+
+impl datafusion_ddl::CatalogDdlHandler for MissingEngineDdlHandler {
+    fn name(&self) -> &'static str {
+        "cayenne"
+    }
+    fn is_target_catalog(
+        &self,
+        catalog_name: &str,
+        catalog_list: &Arc<dyn datafusion::catalog::CatalogProviderList>,
+    ) -> bool {
+        catalog_list
+            .catalog(catalog_name)
+            .is_some_and(|catalog| super::cayenne_ddl::is_cayenne_catalog(catalog.as_ref()))
+    }
+    fn create_table_exec(
+        &self,
+        _: datafusion_ddl::CreateTableParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        _: &datafusion::execution::SessionState,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "create a table in a Cayenne catalog",
+        ))
+    }
+    fn drop_table_exec(
+        &self,
+        _: datafusion_ddl::DropTableParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "drop a table from a Cayenne catalog",
+        ))
+    }
+    fn create_schema_exec(
+        &self,
+        _: datafusion_ddl::CreateSchemaParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        _: &datafusion::execution::SessionState,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "create a schema in a Cayenne catalog",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn cayenne_datafusion_builder(
+        status: Arc<status::RuntimeStatus>,
+        registry: Arc<AcceleratorEngineRegistry>,
+        handle: tokio::runtime::Handle,
+    ) -> DataFusionBuilder {
+        DataFusionBuilder::new(status, registry, handle).accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::default(),
+        )))
+    }
+
     use arrow::datatypes::{DataType, Field, Schema};
     use cayenne::logical_optimizer::PROPAGATED_FILTER_ALIAS_PREFIX;
     use cayenne::optimizer_rules::CayenneOptimizerConfig;
@@ -2877,7 +2555,7 @@ mod tests {
     /// with the skip deleted.
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_date_trunc() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -2938,7 +2616,7 @@ mod tests {
     /// `factorial(CAST(5 AS INT))` did (regression test for #14361).
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_factorial() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -2972,7 +2650,7 @@ mod tests {
     /// Spark's `length` is kept, and registers it itself.)
     #[tokio::test]
     async fn a_spark_only_name_resolves_to_the_kept_built_in() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3024,7 +2702,7 @@ mod tests {
     /// units (`month`, `isodow`) must not move with this binding.
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_date_part() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3201,7 +2879,7 @@ mod tests {
     /// loop's skip, or listed here once it is meant to ship.
     #[tokio::test]
     async fn the_built_session_registers_exactly_the_shipped_spark_functions() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3216,7 +2894,9 @@ mod tests {
                 if state
                     .scalar_functions()
                     .get(name)
-                    .is_some_and(|registered| **registered == *udf)
+                    .is_some_and(|registered| {
+                        crate::datafusion::output_reservation::runs(registered, &udf)
+                    })
                 {
                     resolved_to_spark.insert(format!("scalar {name}"));
                 }
@@ -3367,7 +3047,7 @@ mod tests {
     /// answered `3.9`.
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_math_and_string_functions() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3441,7 +3121,7 @@ mod tests {
     async fn the_built_session_keeps_spark_length_for_binary() {
         use arrow::array::Int32Array;
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3479,7 +3159,7 @@ mod tests {
     /// skip the NULL (#13875, unresolved).
     #[tokio::test]
     async fn the_built_session_keeps_spark_concat_over_the_built_in() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3513,7 +3193,7 @@ mod tests {
     /// rather than a function error (regression test for #14361).
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_ceil_type() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3542,7 +3222,7 @@ mod tests {
     /// field, so this is what fails when one of these entries is flipped.
     #[tokio::test]
     async fn the_built_session_answers_each_collision_as_decided() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3599,7 +3279,7 @@ mod tests {
     async fn the_built_session_concatenates_an_untyped_null() {
         use arrow::array::{ArrayRef, RecordBatch, StringArray};
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3852,7 +3532,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -3884,7 +3564,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -3904,7 +3584,7 @@ mod tests {
         );
 
         // Sanity check the inverse — None sizes the fan-out from the CPU budget.
-        let df_default = DataFusionBuilder::new(
+        let df_default = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -3934,7 +3614,7 @@ mod tests {
 
         // Default: spiced enables eager aggregation even though DataFusion's own
         // default is off.
-        let df_default = DataFusionBuilder::new(
+        let df_default = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -3952,7 +3632,7 @@ mod tests {
         );
 
         // An explicit `false` disables the rule.
-        let df_off = DataFusionBuilder::new(
+        let df_off = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -3971,7 +3651,7 @@ mod tests {
         );
 
         // The two tuning knobs wire through to the optimizer options.
-        let df_tuned = DataFusionBuilder::new(
+        let df_tuned = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4026,7 +3706,7 @@ mod tests {
     async fn plan_an_aggregate_over_a_join(eager_aggregation: bool) -> (bool, String, String) {
         use arrow::array::{Int32Array, RecordBatch, StringArray};
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -4217,7 +3897,7 @@ mod tests {
         writer.close().expect("close the parquet file");
         let path = path.to_str().expect("utf-8 path");
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -4364,7 +4044,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4398,7 +4078,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4447,7 +4127,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df_disabled = DataFusionBuilder::new(
+        let df_disabled = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -4463,7 +4143,7 @@ mod tests {
             "default cte_materialization=disabled must not register the Cayenne CTE rewrite"
         );
 
-        let df_auto = DataFusionBuilder::new(
+        let df_auto = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4487,7 +4167,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4521,7 +4201,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4558,7 +4238,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4685,7 +4365,7 @@ mod tests {
         let mut rules = CayenneOptimizerRules::none();
         rules.set_inlist_to_range(true);
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4727,7 +4407,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4778,7 +4458,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4832,7 +4512,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4914,7 +4594,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5003,7 +4683,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5083,7 +4763,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5156,7 +4836,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5222,7 +4902,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,

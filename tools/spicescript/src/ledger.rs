@@ -29,7 +29,7 @@ limitations under the License.
 //! is always a reviewed change to the file.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -41,6 +41,11 @@ use serde::{Deserialize, Serialize};
 use crate::{runner::Failure, script::Script};
 
 pub const FILE: &str = "expected-failures.json";
+
+/// How a failed log check ends the lines it lists when it matched more than
+/// it lists. A `with` entry cannot vouch for lines it never saw, so a failure
+/// that says this is not explained by its cause.
+pub const UNLISTED_LINES: &str = "more matched lines not listed";
 const UNASSIGNED: &str = "unassigned";
 
 /// One expected failure.
@@ -75,6 +80,66 @@ pub struct Entry {
     /// way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_pass: bool,
+    /// A failure that follows from another check's: expected only alongside
+    /// it, and only for what it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
+}
+
+/// Ties an expected failure to another check of the same run and instance,
+/// for a failure the other one causes (a rebuild that also reloads a
+/// dataset). The failure is expected only when the other check failed too in
+/// the same run, `capture` finds at least one value in this failure's
+/// message, and every value it finds is among those `cause-capture` finds in
+/// the other failure's message. Each regex's first group is the value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct With {
+    /// The other check's ledger key.
+    pub key: String,
+    pub capture: String,
+    pub cause_capture: String,
+}
+
+impl With {
+    /// Why `failure` is not explained by the other check's failure among
+    /// `failures`, or `None` when it is.
+    fn unexplained(&self, failure: &Failure, failures: &[Failure]) -> Option<String> {
+        let Some(other) = failures
+            .iter()
+            .find(|f| f.run == failure.run && f.who == failure.who && f.key == self.key)
+        else {
+            return Some(format!(
+                "it is expected only with `{}`, which did not fail",
+                self.key
+            ));
+        };
+        let values = |pattern: &str, message: &str| -> BTreeSet<String> {
+            Regex::new(pattern).map_or_else(
+                |_| BTreeSet::new(),
+                |re| {
+                    re.captures_iter(message)
+                        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                        .collect()
+                },
+            )
+        };
+        if failure.message.contains(UNLISTED_LINES) {
+            return Some("it lists only part of the lines it matched".to_string());
+        }
+        let these = values(&self.capture, &failure.message);
+        if these.is_empty() {
+            return Some(format!("/{}/ found nothing in it", self.capture));
+        }
+        let allowed = values(&self.cause_capture, &other.message);
+        let unexplained: Vec<&String> = these.difference(&allowed).collect();
+        (!unexplained.is_empty()).then(|| {
+            format!(
+                "{unexplained:?} are not among what `{}` names ({allowed:?})",
+                self.key
+            )
+        })
+    }
 }
 
 impl Entry {
@@ -110,6 +175,9 @@ pub struct Verdict {
     pub expected: usize,
     /// Expected failures that failed another way: (now, recorded).
     pub changed: Vec<(Failure, Entry)>,
+    /// Expected failures with the recorded signature that their `with`
+    /// check does not explain: (now, recorded, why).
+    pub unexplained: Vec<(Failure, Entry, String)>,
     pub new: Vec<Failure>,
     /// Entries whose check did not fail.
     pub gone: Vec<Entry>,
@@ -138,6 +206,12 @@ impl Verdict {
                 was.signature,
                 kind(&now.message),
                 signature(&now.message)
+            ));
+        }
+        for (now, was, why) in &self.unexplained {
+            out.push(format!(
+                "{now}\nThis expected failure ({}) is expected only alongside another check, but {why}.",
+                was.group
             ));
         }
         for failure in &self.new {
@@ -205,6 +279,18 @@ impl Ledger {
                 }
             };
             for entry in entries.values().flatten() {
+                if let Some(with) = &entry.with {
+                    for pattern in [&with.capture, &with.cause_capture] {
+                        Regex::new(pattern).with_context(|| {
+                            format!(
+                                "Invalid `with` capture for {} {} in {}",
+                                entry.run,
+                                entry.key,
+                                path.display()
+                            )
+                        })?;
+                    }
+                }
                 if let Some(pattern) = &entry.pattern {
                     Regex::new(pattern).with_context(|| {
                         format!(
@@ -237,10 +323,18 @@ impl Ledger {
             match entries.iter().position(|e| e.id() == failure_id(failure)) {
                 Some(i) => {
                     matched[i] = true;
-                    if entries[i].matches(&normalized(&failure.message)) {
-                        verdict.expected += 1;
-                    } else {
+                    if !entries[i].matches(&normalized(&failure.message)) {
                         verdict.changed.push((failure.clone(), entries[i].clone()));
+                    } else if let Some(why) = entries[i]
+                        .with
+                        .as_ref()
+                        .and_then(|with| with.unexplained(failure, failures))
+                    {
+                        verdict
+                            .unexplained
+                            .push((failure.clone(), entries[i].clone(), why));
+                    } else {
+                        verdict.expected += 1;
                     }
                 }
                 None => verdict.new.push(failure.clone()),
@@ -333,6 +427,7 @@ impl Ledger {
                     group,
                     labels: f.labels.clone(),
                     may_pass: previous.is_some_and(|e| e.may_pass),
+                    with: previous.and_then(|e| e.with.clone()),
                 }
             })
             .collect();
@@ -477,13 +572,22 @@ fn normalized(message: &str) -> String {
     const DETAIL: &[&str] = &[" --- ", " with top memory consumers"];
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
-            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
-            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
-            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
+            // A UUID first: its tail (`abcd-7000-8000-123456789012`) has the
+            // shape of an instance name.
             (
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                 "<id>",
             ),
+            // The `SPICE_INSTANCE_ID` the runner gives each process:
+            // `<script>-<combination>[-repetition-<r>]-<pid>-<index>`, plus
+            // `-<name>` for an executor or sidecar. The pid varies per run.
+            (
+                r"\b[a-z][a-z0-9_]*-\d+(?:-repetition-\d+)?-\d+-\d+(?:-(?:executor(?:-\d+)?|sidecar))?\b",
+                "<instance>",
+            ),
+            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
+            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
+            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
             (r"spicescript-[a-z0-9_-]+", "<container>"),
             (r"\bi\d+[_-][a-z0-9_-]+", "<namespace>"),
             (r"\b\d+ attempts", "<n> attempts"),
@@ -607,6 +711,41 @@ fn sorted_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_drops_the_instance_name_spicescript_generates() {
+        // `SPICE_INSTANCE_ID` is `<script>-<combination>[-repetition-<r>]-<pid>-<index>`,
+        // and an executor's adds `-<name>`; the pid changes every run.
+        assert_eq!(
+            signature(
+                r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"mysql_cdc_parity-0-494-4"}]"#
+            ),
+            r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"<instance>"}]"#
+        );
+        assert_eq!(
+            signature("held by mysql_cdc_parity-2-repetition-3-81234-0-executor-1, not by x"),
+            "held by <instance>, not by x"
+        );
+        assert_eq!(
+            signature("held by feed_chaos-1-555-2-executor and feed_chaos-1-555-2-sidecar"),
+            "held by <instance> and <instance>"
+        );
+        // A date or a plain hyphenated word is not an instance name.
+        assert_eq!(
+            signature("on 2026-11-29 in run-1-2"),
+            "on 2026-11-29 in run-1-2"
+        );
+    }
+
+    #[test]
+    fn signature_replaces_a_uuid_whose_tail_looks_like_an_instance_name() {
+        // The tail of a UUID (`abcd-7000-8000-123456789012`) has the shape of
+        // an instance name; the whole UUID is still one id.
+        assert_eq!(
+            signature("object 019b0001-abcd-7000-8000-123456789012 missing"),
+            "object <id> missing"
+        );
+    }
 
     #[test]
     fn signature_keeps_the_failure_and_drops_what_varies() {
@@ -738,6 +877,7 @@ mod tests {
             group: "g".into(),
             labels: Vec::new(),
             may_pass,
+            with: None,
         }
     }
 
@@ -958,5 +1098,109 @@ mod tests {
             Some("clickhouse".into())
         );
         assert_eq!(known_failing_group(Path::new("test/spicescript")), None);
+    }
+
+    /// A rebuild check and the reload check its rebuild trips, on one instance.
+    fn log_failure(key: &str, message: &str) -> Failure {
+        Failure {
+            key: key.into(),
+            what: "assert-log".into(),
+            message: message.into(),
+            ..failure("c")
+        }
+    }
+
+    #[test]
+    fn a_with_entry_is_expected_only_for_what_its_cause_names() {
+        let script = script_in("t");
+        let rebuild_key = "assert-log: rebuild";
+        let reload_key = "assert-log: reload";
+        let rebuild = |datasets: &[&str]| {
+            let lines: Vec<String> = datasets
+                .iter()
+                .map(|d| {
+                    format!("WARN Dataset '{d}' will have its acceleration rebuilt from the source")
+                })
+                .collect();
+            log_failure(
+                rebuild_key,
+                &format!(
+                    "1 log problem in <path>:\n/rebuilt/ matched:\n  {}",
+                    lines.join("\n  ")
+                ),
+            )
+        };
+        let reload = |datasets: &[&str]| {
+            let lines: Vec<String> = datasets
+                .iter()
+                .map(|d| format!("INFO Loaded 200 rows (3.12 kiB) for dataset {d} in 26ms."))
+                .collect();
+            log_failure(
+                reload_key,
+                &format!(
+                    "1 log problem in <path>:\n/Loaded/ matched {} lines, expected 0\n  {}",
+                    datasets.len(),
+                    lines.join("\n  ")
+                ),
+            )
+        };
+        let mut reload_entry = entry("c", true);
+        reload_entry.key = reload_key.into();
+        reload_entry.signature = signature(&reload(&["s1"]).message);
+        reload_entry.with = Some(With {
+            key: rebuild_key.into(),
+            capture: r"for dataset (\S+) in".into(),
+            cause_capture: r"Dataset '([^']+)' will have its acceleration rebuilt".into(),
+        });
+        let mut rebuild_entry = entry("c", true);
+        rebuild_entry.key = rebuild_key.into();
+        rebuild_entry.signature = signature(&rebuild(&["s1"]).message);
+        let ledger = ledger(&script, vec![rebuild_entry, reload_entry]);
+
+        let both = ledger.judge(
+            &script,
+            &[rebuild(&["orders", "s1", "s2"]), reload(&["s2", "s1"])],
+        );
+        assert_eq!(
+            (both.expected, both.problems()),
+            (2, Vec::<String>::new()),
+            "reloads of rebuilt datasets"
+        );
+
+        let alone = ledger.judge(&script, &[reload(&["s1"])]);
+        assert_eq!(
+            (alone.expected, alone.unexplained.len()),
+            (0, 1),
+            "a reload with no rebuild: {:?}",
+            alone.problems()
+        );
+        assert!(
+            alone.problems()[0].contains("which did not fail"),
+            "{:?}",
+            alone.problems()
+        );
+
+        let other = ledger.judge(&script, &[rebuild(&["s1"]), reload(&["s1", "d4"])]);
+        assert_eq!(
+            (other.expected, other.unexplained.len()),
+            (1, 1),
+            "a reload of a dataset not rebuilt: {:?}",
+            other.problems()
+        );
+        assert!(
+            other.problems()[0].contains(r#"["d4"]"#),
+            "{:?}",
+            other.problems()
+        );
+
+        let mut partial = reload(&["s1"]);
+        partial.message = format!("{}\n  … and 3 {UNLISTED_LINES}", partial.message);
+        let capped = ledger.judge(&script, &[rebuild(&["s1"]), partial]);
+        assert_eq!(
+            (capped.expected, capped.unexplained.len()),
+            (1, 1),
+            "a reload listing only part of its lines: {:?}",
+            capped.problems()
+        );
     }
 }

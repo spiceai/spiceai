@@ -77,10 +77,13 @@ mod api;
 mod background;
 mod checks;
 mod cluster;
+mod container_host;
 mod generators;
 mod load;
+mod plan;
 mod query;
 mod steps;
+mod timing;
 
 use api::{http_step, refresh, source_query, spice_cli};
 use background::{start_background, stop_background};
@@ -478,10 +481,47 @@ impl std::fmt::Display for QueryFailures {
 
 impl std::error::Error for QueryFailures {}
 
+/// The latency samples of a timed step that passed, for `--results`.
+#[derive(Debug, Clone)]
+pub struct StepTiming {
+    /// The script and matrix combination, as `name[key=value,…]`.
+    pub run: String,
+    /// The instance.
+    pub who: String,
+    pub step: usize,
+    pub what: String,
+    pub samples: Samples,
+}
+
+/// What a timed step measured.
+#[derive(Debug, Clone, Default)]
+pub struct Samples {
+    /// Every latency, in the order taken.
+    pub all: Vec<Duration>,
+    /// A load's latencies again, by query, in the load's query order.
+    pub by_query: Vec<(String, Vec<Duration>)>,
+    /// A load's right answers per second, or a background's successful
+    /// iterations per second.
+    pub per_second: Option<f64>,
+    /// A background paced by `every:`, whose rate is that pace, not capacity.
+    pub paced_every: Option<Duration>,
+}
+
+impl From<Vec<Duration>> for Samples {
+    fn from(all: Vec<Duration>) -> Self {
+        Self {
+            all,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub passed: usize,
     pub failures: Vec<Failure>,
+    /// Every timed step's samples, in the order the steps finished.
+    pub timings: Vec<StepTiming>,
     /// How long the script held slots: its run time, without the time it
     /// waited for them.
     pub ran: Duration,
@@ -506,6 +546,17 @@ struct Instance {
     spicepod_yaml: String,
     /// The rendered spicepod, which `patch:` on a start changes.
     spicepod: Value,
+    /// The name and port host-network source containers reach `spiced` at,
+    /// when it is a name, which the spicepod a `spiced` with the HTTP `Host`
+    /// policy is served lets in (see [`container_host`]).
+    container_host: Option<container_host::ContainerHost>,
+    /// The host list the spicepod file on disk carries `container_host`'s
+    /// entry in, because the runner wrote it served; none before the first
+    /// served write and once a `spice` rewrite dropped it.
+    served_entry: Option<container_host::Joined>,
+    /// The binaries this instance runs (its target, and the one it starts on)
+    /// that have the HTTP `Host` policy, when `container_host` is set.
+    host_policy_binaries: Vec<PathBuf>,
     /// Where its bridged executors reach this machine (see
     /// [`crate::spiced::ContainerRun::bridge`]); every rendering of the
     /// spicepod names sources there.
@@ -529,6 +580,9 @@ struct Instance {
     cache_dir: PathBuf,
     /// Work running in the background, by id, until a `stop-background`.
     background: BTreeMap<String, Background>,
+    /// The iteration latencies of each background stopped so far, by id, for
+    /// a `lag` sampler to show beside its lags the writer that stamped them.
+    stopped_background: BTreeMap<String, Vec<Duration>>,
     /// `/metrics` scrapes taken by `mark-metrics`, by id.
     metric_marks: BTreeMap<String, String>,
     /// Files recorded by `mark-files`, by id.
@@ -538,6 +592,8 @@ struct Instance {
     corpus_started: BTreeMap<usize, Instant>,
     /// The application sidecar in front of `spiced` (`sidecar:`).
     sidecar: Option<Sidecar>,
+    /// The latencies the step running now timed, which `record` takes.
+    samples: Option<Samples>,
 }
 
 /// An instance's application sidecar: a `spiced --role sidecar` whose
@@ -576,19 +632,57 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    measure: Option<crate::script::Measure>,
+    /// What a `lag` sampler has seen.
+    lag: Option<Arc<background::LagSampler>>,
+    started: Instant,
+    /// `every:`: each loop runs at most once per this long, so its rate is
+    /// set by the script rather than measured.
+    every: Option<Duration>,
 }
 
 #[derive(Default)]
 struct BackgroundStats {
     iterations: u64,
+    /// How long each iteration that succeeded took.
     latencies: Vec<Duration>,
     /// Every failure's time and message, in order.
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
+    /// The `measure` column's value in each answer.
+    measured: Vec<f64>,
 }
 
 impl Instance {
     fn sql(&self, text: &str) -> Result<String> {
         template::substitute_text(text, &self.context)
+    }
+
+    /// The spicepod `spiced` is given when it starts or its spicepod is
+    /// rewritten: the instance's, letting in the name host-network containers
+    /// post to it by. A `spiced` without the HTTP `Host` policy, such as a
+    /// release before it, is given the instance's as it is: it refuses a
+    /// spicepod that sets `runtime.allowed_hosts`.
+    /// Records which host list, if any, the written file carries the entry in,
+    /// so that a `spice` command's rewrite of it forgets only an entry that is
+    /// really there.
+    fn served_spicepod_yaml(&mut self) -> Result<String> {
+        let (yaml, joined) = container_host::served_with_entry(
+            &self.spicepod,
+            &self.spicepod_yaml,
+            self.served_container_host(),
+            self.spiced.extra_args(),
+        )?;
+        let yaml = yaml.into_owned();
+        self.served_entry = joined;
+        Ok(yaml)
+    }
+
+    /// The container host the spicepod is served with: none for a `spiced`
+    /// without the HTTP `Host` policy.
+    fn served_container_host(&self) -> Option<&container_host::ContainerHost> {
+        self.container_host
+            .as_ref()
+            .filter(|_| self.host_policy_binaries.contains(&self.spiced.binary))
     }
 
     /// The `spiced` a step reaches: the one its `on:` names, else the one its
@@ -738,6 +832,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
         say!("{}", out.trim_end_matches('\n'));
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
     report.ran = script_busy.total();
     Ok(report)
@@ -1182,6 +1277,10 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // Whether each binary has the HTTP `Host` policy, read once per binary.
+    let mut host_policy: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    // The `--spiced` target of each instance, in `instances` order.
+    let mut instance_targets: Vec<String> = Vec::new();
     // A shared source's namespace, created by the first instance.
     let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
@@ -1217,6 +1316,11 @@ async fn create_instances(
                 };
                 let mut entry = created.extra;
                 entry.insert("namespace".into(), json!(namespace));
+                if let Some(container) = src.container()
+                    && let Some(ip) = container.bridge_ip().await?
+                {
+                    entry.insert("container_ip".into(), json!(ip));
+                }
                 let kind = sources.kinds.get(name).map_or("", String::as_str);
                 let (from_prefix, from_suffix, file_based) = table_from(kind, &entry);
                 let mut table_params = created.params.clone();
@@ -1230,30 +1334,30 @@ async fn create_instances(
                 source_ctx.insert(name.clone(), Value::Object(entry));
                 namespaces.insert(name.clone(), namespace);
             }
-            // `spiced` serves HTTP on every interface when `rootless_reach`
-            // is set, so its port must be free on the wildcard address too.
-            // A port served beyond loopback must be free there too: a loopback
-            // probe misses a listener on another address. Bridged nodes serve
-            // the scheduler and executor ports at the routable address.
-            let wide_ip: std::net::IpAddr = std::net::Ipv4Addr::UNSPECIFIED.into();
-            let loopback_ip: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
-            let http_port = crate::docker::free_port_on(if rootless_reach || bridge.is_some() {
-                wide_ip
+            let probe = ProbeAddresses::new(rootless_reach, bridge.is_some(), variant.listen);
+            // A read-write API key of this instance's own, for a client that cannot be told
+            // the script's (a CDC sink). `spiced` requires it when this runner binds it beyond
+            // loopback; see `wide_listener` below.
+            let instance_api_key = format!("spicescript-{run_id}-{index}");
+            // The HTTP port is picked here, on the address `ProbeAddresses` gives it, so the
+            // host list entry a host-network source container is let in by names the port
+            // `spiced` really serves.
+            let http_port = crate::docker::free_port_on(probe.http)?;
+            let container_host = if script.sources.values().any(|s| s.host_network) {
+                container_host::ContainerHost::named(&host_from_container, http_port)
             } else {
-                loopback_ip
-            })?;
-            let node_ip = if bridge.is_some() {
-                wide_ip
-            } else {
-                loopback_ip
+                None
             };
+            // Spice derives replication slot names from this, so instances
+            // sharing a source do not take each other's slots.
+            let instance_id = format!("{run_id}-{index}");
             let context = json!({
                 "sources": source_ctx,
                 "matrix": combo,
                 "variant": { "name": variant_name },
-                "instance": { "name": label, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
-                    "executor_port": crate::docker::free_port_on(node_ip)?, "http_port": http_port,
-                    "flight_port": crate::docker::free_port_on(node_ip)?,
+                "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "api_key": instance_api_key, "port": crate::docker::free_port_on(probe.node)?,
+                    "executor_port": crate::docker::free_port_on(probe.node)?, "http_port": http_port,
+                    "flight_port": crate::docker::free_port_on(probe.flight)?,
                     "host_from_container": host_from_container },
                 "script": { "dir": std::path::absolute(&script.dir)?.display().to_string() },
                 "pki": { "dir": options.pki.display().to_string() },
@@ -1263,6 +1367,19 @@ async fn create_instances(
                 .with_context(|| format!("variant '{variant_name}'"))?;
             let mut spicepod = template::substitute(&spicepod, &context)?;
             disable_results_cache_unless_configured(&mut spicepod);
+            // This runner binds `spiced` beyond loopback where a container could not reach it
+            // otherwise (a rootless daemon, a bridge container). Without `runtime.auth` such a
+            // listener serves a caller without credentials read-only, so the runner configures
+            // the instance's own read-write key there, as a user exposing `spiced` would, and
+            // sends it with every step that names no other. A `listen: every-interface` variant
+            // binds beyond loopback to check what such a caller is served there, so it gets no
+            // key, though its ports are probed on every interface (see `ProbeAddresses`).
+            let api_key = default_api_key(
+                &mut spicepod,
+                runner_configures_auth(rootless_reach, bridge.is_some(), variant.listen),
+                &instance_api_key,
+                script.defaults.api_key.as_deref(),
+            );
             let spiced_args = template::substitute(&json!(script.defaults.spiced_args), &context)?;
             let mut spiced_args: Vec<String> = serde_json::from_value(spiced_args)?;
             let cluster = runs_cluster(script, options);
@@ -1339,15 +1456,28 @@ async fn create_instances(
                     );
                 }
             }
-            // Spice derives replication slot names from this, so instances
-            // sharing a source do not take each other's slots.
-            env.insert("SPICE_INSTANCE_ID".into(), format!("{run_id}-{index}"));
+            env.insert("SPICE_INSTANCE_ID".into(), instance_id.clone());
             let first_binary = options
                 .from_override
                 .as_ref()
                 .or(release_binary)
                 .cloned()
                 .unwrap_or_else(|| target.binary.clone());
+            let mut host_policy_binaries = Vec::new();
+            if container_host.is_some() {
+                for binary in [&first_binary, &target.binary] {
+                    let has = if let Some(has) = host_policy.get(binary) {
+                        *has
+                    } else {
+                        let has = container_host::has_host_policy(binary).await;
+                        host_policy.insert(binary.clone(), has);
+                        has
+                    };
+                    if has && !host_policy_binaries.contains(binary) {
+                        host_policy_binaries.push(binary.clone());
+                    }
+                }
+            }
             let executor_count = script.defaults.cluster.as_ref().map_or(1, |c| c.executors);
             let spare_count = script.defaults.cluster.as_ref().map_or(0, |c| c.spare);
             let cluster_args = if cluster {
@@ -1423,6 +1553,10 @@ async fn create_instances(
                 .transpose()
                 .context("the sidecar")?;
             let mut spiced = Spiced::new(first_binary.clone(), dir, env)?;
+            // Widen the listeners first, so the ports the script was told in advance, set
+            // below and probed where they are served, are served as given.
+            spiced.set_http_on_every_interface(rootless_reach)?;
+            spiced.set_every_interface(variant.listen == crate::script::Listen::EveryInterface)?;
             let port = |name: &str| {
                 context["instance"][name]
                     .as_u64()
@@ -1431,18 +1565,16 @@ async fn create_instances(
             if let Some(port) = port("http_port") {
                 spiced.set_http_port(port);
             }
-            spiced.set_http_on_every_interface(
-                rootless_reach || variant.http_bind == crate::script::HttpBind::EveryInterface,
-            );
             if let Some(port) = port("flight_port") {
                 spiced.set_flight_port(port);
             }
-            spiced.set_api_key(script.defaults.api_key.clone())?;
+            spiced.set_api_key(api_key)?;
             spiced.set_tls(script.defaults.tls.as_ref().map(|t| script.dir.join(&t.ca)))?;
             if let Some((scheduler, _)) = &cluster_args {
                 spiced_args.extend(scheduler.iter().cloned());
             }
             spiced.set_extra_args(spiced_args);
+            instance_targets.push(target.name.clone());
             instances.push(Instance {
                 label,
                 variant: variant_name.clone(),
@@ -1454,6 +1586,9 @@ async fn create_instances(
                 executors,
                 spicepod_yaml,
                 spicepod,
+                container_host,
+                served_entry: None,
+                host_policy_binaries,
                 bridge,
                 namespaces,
                 broken: None,
@@ -1464,14 +1599,93 @@ async fn create_instances(
                 context: context_for_steps,
                 spice_cli: options.spice_cli.clone(),
                 background: BTreeMap::new(),
+                stopped_background: BTreeMap::new(),
                 cache_dir: options.work_dir.join("cache"),
                 corpus_started: BTreeMap::new(),
                 sidecar,
                 key_room: None,
+                samples: None,
             });
         }
     }
+    // Every instance's steps can name every instance's `SPICE_INSTANCE_ID`,
+    // as `${instances.<name>.id}`.
+    let contexts = {
+        let identities: Vec<InstanceIdentity<'_>> = instances
+            .iter()
+            .zip(&instance_targets)
+            .map(|(instance, target)| InstanceIdentity {
+                target,
+                variant: &instance.variant,
+                id: &instance.context["instance"]["id"],
+            })
+            .collect();
+        instances_contexts(&identities)
+    };
+    for (instance, context) in instances.iter_mut().zip(contexts) {
+        instance.context["instances"] = context;
+    }
     Ok(instances)
+}
+
+/// The address each port a script is told in advance (`${instance.http_port}` and its
+/// siblings) is probed on before it is given out: the address its listener binds, because a
+/// loopback probe misses a listener on another address (see `docker::free_port_on`).
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeAddresses {
+    http: std::net::IpAddr,
+    flight: std::net::IpAddr,
+    /// The scheduler and executor ports of a cluster node.
+    node: std::net::IpAddr,
+}
+
+impl ProbeAddresses {
+    /// HTTP binds every interface behind a rootless Docker daemon, which cannot reach this
+    /// machine's loopback; a bridged cluster's nodes serve at the routable address; and
+    /// `listen: every-interface` binds HTTP and Flight on every interface.
+    fn new(rootless_reach: bool, bridged: bool, listen: crate::script::Listen) -> Self {
+        let every_interface = listen == crate::script::Listen::EveryInterface;
+        let at = |wide: bool| -> std::net::IpAddr {
+            if wide {
+                std::net::Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            }
+        };
+        Self {
+            http: at(rootless_reach || bridged || every_interface),
+            flight: at(bridged || every_interface),
+            node: at(bridged),
+        }
+    }
+}
+
+/// What `${instances.<name>.id}` resolves against for one instance.
+struct InstanceIdentity<'a> {
+    /// The `--spiced` target the instance runs.
+    target: &'a str,
+    variant: &'a str,
+    id: &'a Value,
+}
+
+/// Each instance's `instances` placeholder mapping, in `identities` order:
+/// its own target's instances, by variant name. A script that names another
+/// instance runs one `--spiced` target at a time (see
+/// [`crate::script::Script::shares_state_across_instances`]), so a name never
+/// reaches another target's instance.
+fn instances_contexts(identities: &[InstanceIdentity<'_>]) -> Vec<Value> {
+    identities
+        .iter()
+        .map(|own| {
+            Value::Object(
+                identities
+                    .iter()
+                    .filter(|other| other.target == own.target)
+                    .map(|other| (other.variant.to_string(), json!({ "id": other.id })))
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// The sidecar of the instance whose placeholders are `context`, in a
@@ -1547,7 +1761,7 @@ async fn run_lockstep(
     for step in steps {
         if is_source_step(&step.action) {
             let outcome = run_source_step(&step.action, sources).await;
-            record(report, run_label, "all", step, outcome);
+            record(report, run_label, "all", step, outcome, None);
             continue;
         }
         let shared: &Sources = sources;
@@ -1563,7 +1777,8 @@ async fn run_lockstep(
         .await;
         for (instance, mut outcome) in outcomes {
             note_broken(instance, step, &mut outcome).await;
-            record(report, run_label, &instance.label, step, outcome);
+            let samples = instance.samples.take();
+            record(report, run_label, &instance.label, step, outcome, samples);
         }
     }
 }
@@ -1586,7 +1801,8 @@ async fn run_sequential(
             run_instance_step(script, instance, step, sources).await
         };
         note_broken(instance, step, &mut outcome).await;
-        record(report, run_label, &instance.label, step, outcome);
+        let samples = instance.samples.take();
+        record(report, run_label, &instance.label, step, outcome, samples);
     }
 }
 
@@ -1640,7 +1856,15 @@ async fn run_independent(
                     _ => run_instance_step(script, instance, step, sources).await,
                 };
                 note_broken(instance, step, &mut outcome).await;
-                record(&mut part, run_label, &instance.label, step, outcome);
+                let samples = instance.samples.take();
+                record(
+                    &mut part,
+                    run_label,
+                    &instance.label,
+                    step,
+                    outcome,
+                    samples,
+                );
             }
             stop_processes(instance).await;
             part
@@ -1652,6 +1876,7 @@ async fn run_independent(
         }
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
 }
 
@@ -1779,11 +2004,27 @@ fn base_release_feature_gap(log: &str, version: &str, spec: &str) -> Option<Stri
     ))
 }
 
-fn record(report: &mut Report, run_label: &str, who: &str, step: &Step, outcome: Result<String>) {
+fn record(
+    report: &mut Report,
+    run_label: &str,
+    who: &str,
+    step: &Step,
+    outcome: Result<String>,
+    samples: Option<Samples>,
+) {
     let what = describe_step(step);
     match outcome {
         Ok(detail) => {
             report.passed += 1;
+            if let Some(samples) = samples {
+                report.timings.push(StepTiming {
+                    run: run_label.to_string(),
+                    who: who.to_string(),
+                    step: step.index,
+                    what: what.clone(),
+                    samples,
+                });
+            }
             say!("   ok   {who:<20} {:>3} {what}{detail}", step.index);
         }
         Err(e) => {
@@ -1874,9 +2115,15 @@ fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
 /// The value of a `--role` in `spiced` arguments, given as `--role <role>` or
 /// `--role=<role>`.
 fn role_arg(args: &[String]) -> Option<&str> {
+    arg_value(args, "--role")
+}
+
+/// The value of the first `flag` in `spiced` arguments, given as
+/// `<flag> <value>` or `<flag>=<value>`.
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
         .enumerate()
-        .find_map(|(i, arg)| match arg.strip_prefix("--role") {
+        .find_map(|(i, arg)| match arg.strip_prefix(flag) {
             Some("") => args.get(i + 1).map(String::as_str),
             Some(value) => value.strip_prefix('='),
             None => None,
@@ -1916,6 +2163,56 @@ fn disable_results_cache_unless_configured(spicepod: &mut Value) {
         .or_insert_with(|| json!({ "enabled": false }));
 }
 
+/// The API key sent with each step that names none, for an instance whose spicepod is
+/// `spicepod`. When this runner binds `spiced` beyond loopback (`wide_listener`) and the
+/// spicepod configures no `runtime.auth`, the runner configures it with the instance's own
+/// read-write key, `instance_api_key`, the only key `spiced` then accepts, so that key is sent
+/// even when the script sets `defaults.api-key`, which nothing configured. The script's
+/// `defaults.api-key`, `script_api_key`, is sent otherwise.
+fn default_api_key(
+    spicepod: &mut Value,
+    wide_listener: bool,
+    instance_api_key: &str,
+    script_api_key: Option<&str>,
+) -> Option<String> {
+    if wide_listener && spicepod.pointer("/runtime/auth").is_none_or(Value::is_null) {
+        require_api_key(spicepod, instance_api_key);
+        return Some(instance_api_key.to_string());
+    }
+    script_api_key.map(str::to_string)
+}
+
+/// Whether this runner configures the instance's own key in `runtime.auth`: where it binds
+/// `spiced` beyond loopback only so that a container can reach it (a rootless daemon, a bridge
+/// container). A `listen: every-interface` variant binds beyond loopback to check what a caller
+/// without credentials is served there, so it is left without a key.
+fn runner_configures_auth(
+    rootless_reach: bool,
+    bridged: bool,
+    listen: crate::script::Listen,
+) -> bool {
+    (rootless_reach || bridged) && listen != crate::script::Listen::EveryInterface
+}
+
+/// Configures `runtime.auth` on `spicepod` with one read-write API key, `key`.
+fn require_api_key(spicepod: &mut Value, key: &str) {
+    let Value::Object(root) = spicepod else {
+        return;
+    };
+    let runtime = root
+        .entry("runtime")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !runtime.is_object() {
+        *runtime = Value::Object(Map::new());
+    }
+    if let Value::Object(runtime) = runtime {
+        runtime.insert(
+            "auth".to_string(),
+            json!({ "api-key": { "enabled": true, "keys": [format!("{key}:rw")] } }),
+        );
+    }
+}
+
 /// Applies a start's `patch:` to the instance's spicepod, for this and every
 /// later start.
 fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<()> {
@@ -1927,8 +2224,8 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
         "a start's `patch` cannot change `env`; an instance's environment is fixed when it is created"
     );
     ensure!(
-        patch.http_bind == crate::script::HttpBind::Loopback,
-        "a start's `patch` cannot change `http-bind`; an instance's listeners are fixed when it is created"
+        patch.listen == crate::script::Listen::Loopback,
+        "a start's `patch` cannot change `listen`; set it on a variant"
     );
     let resolved = VariantSpec {
         spicepod: patch
@@ -1947,7 +2244,7 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
             .map(|(k, v)| Ok((k.clone(), template::substitute(v, &instance.context)?)))
             .collect::<Result<_>>()?,
         env: patch.env.clone(),
-        http_bind: crate::script::HttpBind::Loopback,
+        listen: patch.listen,
         when: Map::new(),
     };
     template::apply_variant(&mut instance.spicepod, &resolved)?;
@@ -2000,8 +2297,15 @@ async fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) =
-                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            if let Some(diff) = compare::compare_mode_async(
+                label,
+                &q.sql,
+                answer,
+                base,
+                q.expect_empty,
+                q.comparison,
+            )
+            .await?
             {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
@@ -2046,6 +2350,122 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Each port a script is told in advance is probed where its listener binds: on every
+    /// interface for `listen: every-interface`, for HTTP behind a rootless daemon, and for a
+    /// bridged cluster, and otherwise at loopback.
+    #[test]
+    fn a_port_is_probed_where_its_listener_binds() {
+        use crate::script::Listen;
+        let every: std::net::IpAddr = std::net::Ipv4Addr::UNSPECIFIED.into();
+        let loopback: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let probe = |http, flight, node| ProbeAddresses { http, flight, node };
+        for (rootless_reach, bridged, listen, expected) in [
+            (
+                false,
+                false,
+                Listen::Loopback,
+                probe(loopback, loopback, loopback),
+            ),
+            (
+                false,
+                false,
+                Listen::EveryInterface,
+                probe(every, every, loopback),
+            ),
+            (
+                true,
+                false,
+                Listen::Loopback,
+                probe(every, loopback, loopback),
+            ),
+            (
+                true,
+                false,
+                Listen::EveryInterface,
+                probe(every, every, loopback),
+            ),
+            (false, true, Listen::Loopback, probe(every, every, every)),
+        ] {
+            assert_eq!(
+                ProbeAddresses::new(rootless_reach, bridged, listen),
+                expected,
+                "rootless reach: {rootless_reach}, bridged: {bridged}, {listen:?}"
+            );
+        }
+    }
+
+    /// The runner configures the instance's own key only where it widened the listener so a
+    /// container can reach it; a `listen: every-interface` variant keeps serving callers
+    /// without credentials, which is what it checks.
+    #[test]
+    fn an_every_interface_variant_is_left_without_a_key() {
+        use crate::script::Listen;
+        for (rootless_reach, bridged, listen, expected) in [
+            (false, false, Listen::Loopback, false),
+            (false, false, Listen::EveryInterface, false),
+            (true, false, Listen::Loopback, true),
+            (true, false, Listen::EveryInterface, false),
+            (false, true, Listen::Loopback, true),
+            (false, true, Listen::EveryInterface, false),
+        ] {
+            assert_eq!(
+                runner_configures_auth(rootless_reach, bridged, listen),
+                expected,
+                "rootless reach: {rootless_reach}, bridged: {bridged}, {listen:?}"
+            );
+        }
+    }
+
+    /// A step that names no API key is sent one the instance's `runtime.auth` accepts. Where
+    /// this runner binds `spiced` beyond loopback and the spicepod configures no `runtime.auth`,
+    /// the runner configures the instance's own key, the only one `spiced` then accepts, so that
+    /// key is sent whatever the script's `defaults.api-key`. Otherwise the spicepod is left as
+    /// the script wrote it, and the script's own key is sent.
+    #[test]
+    fn a_step_naming_no_key_is_sent_one_the_instance_accepts() {
+        let instance = "spicescript-run-0";
+        let no_auth = json!({ "datasets": [] });
+        let own_auth = json!({ "runtime": { "auth": { "api-key": { "enabled": true, "keys": ["writer:rw"] } } } });
+        for (wide_listener, spicepod, script_key, sent, accepted) in [
+            (
+                true,
+                &no_auth,
+                Some("writer"),
+                Some(instance),
+                Some(json!(["spicescript-run-0:rw"])),
+            ),
+            (
+                true,
+                &no_auth,
+                None,
+                Some(instance),
+                Some(json!(["spicescript-run-0:rw"])),
+            ),
+            (
+                true,
+                &own_auth,
+                Some("writer"),
+                Some("writer"),
+                Some(json!(["writer:rw"])),
+            ),
+            (false, &no_auth, Some("writer"), Some("writer"), None),
+            (false, &no_auth, None, None, None),
+        ] {
+            let case =
+                format!("wide listener: {wide_listener}, script key: {script_key:?}, {spicepod}");
+            let mut spicepod = spicepod.clone();
+            let key = default_api_key(&mut spicepod, wide_listener, instance, script_key);
+            assert_eq!(
+                (
+                    key.as_deref(),
+                    spicepod.pointer("/runtime/auth/api-key/keys").cloned()
+                ),
+                (sent, accepted),
+                "{case}"
+            );
+        }
+    }
 
     /// An executor gives back its share of the combination's reservation the
     /// first time it starts, and only then: a restart (after `kill-executor`)
@@ -2139,6 +2559,47 @@ steps: [{ start: {} }]
                 .contains("unknown placeholder '${instance.flight_port}'"),
             "{err}"
         );
+    }
+
+    /// `${instances.<variant>.id}` names that variant's instance on the
+    /// instance's own target, and never another target's.
+    #[test]
+    fn instance_names_resolve_within_the_own_target() {
+        let ids = [
+            json!("rel-a"),
+            json!("rel-b"),
+            json!("dev-a"),
+            json!("dev-b"),
+        ];
+        let identities = [
+            ("release", "a"),
+            ("release", "b"),
+            ("dev", "a"),
+            ("dev", "b"),
+        ]
+        .iter()
+        .zip(&ids)
+        .map(|(&(target, variant), id)| InstanceIdentity {
+            target,
+            variant,
+            id,
+        })
+        .collect::<Vec<_>>();
+        let contexts = instances_contexts(&identities);
+        assert_eq!(
+            contexts[1],
+            json!({ "a": { "id": "rel-a" }, "b": { "id": "rel-b" } })
+        );
+        assert_eq!(
+            contexts[3],
+            json!({ "a": { "id": "dev-a" }, "b": { "id": "dev-b" } })
+        );
+        let render = |at: usize, text: &str| {
+            crate::template::substitute_text(text, &json!({ "instances": contexts[at] }))
+                .expect("placeholder resolves")
+        };
+        assert_eq!(render(1, "${instances.a.id}"), "rel-a");
+        assert_eq!(render(3, "${instances.a.id}"), "dev-a");
     }
 
     #[test]
