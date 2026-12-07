@@ -458,6 +458,9 @@ async fn query_fails_when_a_partition_has_no_ready_executor() -> Result<(), anyh
 /// An acceleration without `partition_by` gets no partition acks: each executor loads all
 /// of it, and a query reads it from one executor. The scheduler must still report it ready,
 /// or `/v1/ready` never answers ready on a cluster with such a dataset.
+///
+/// The cluster has two executors, so the test also fails if the scheduler shards the table
+/// across them: the plan then has a scan per executor, and the count doubles.
 #[tokio::test(flavor = "multi_thread")]
 async fn unpartitioned_acceleration_reaches_ready_on_the_scheduler() -> Result<(), anyhow::Error> {
     let _ = tracing_subscriber::fmt()
@@ -503,7 +506,7 @@ async fn unpartitioned_acceleration_reaches_ready_on_the_scheduler() -> Result<(
 
             let harness = ClusterHarness::builder()
                 .scheduler(app)
-                .executors(1)
+                .executors(2)
                 .start()
                 .await?;
             harness.wait_for_executors(Duration::from_secs(15)).await?;
@@ -522,11 +525,12 @@ async fn unpartitioned_acceleration_reaches_ready_on_the_scheduler() -> Result<(
             }
 
             // Ready on the scheduler means the executors serve the table: poll until
-            // the executor has loaded it, then expect every row.
+            // an executor has loaded it, then expect every row exactly once.
+            let count_sql = "SELECT COUNT(*) AS cnt FROM test_data";
             let start = std::time::Instant::now();
             let row_count = loop {
                 let result = harness
-                    .query("SELECT COUNT(*) AS cnt FROM test_data")
+                    .query(count_sql)
                     .await
                     .and_then(|batches| {
                         let column = batches
@@ -548,8 +552,24 @@ async fn unpartitioned_acceleration_reaches_ready_on_the_scheduler() -> Result<(
                     _ => sleep(Duration::from_millis(200)).await,
                 }
             };
+
+            // A partitioned table plans a `UnionExec` over one scan per executor. An
+            // unpartitioned table must plan exactly one scan, which reads one executor.
+            let plan = harness.explain(count_sql).await?;
+            let plan_fmt = arrow::util::pretty::pretty_format_batches(&plan)
+                .expect("format explain")
+                .to_string();
             harness.shutdown().await;
             assert_eq!(row_count, 10);
+            assert_eq!(
+                plan_fmt.matches("FlightSqlExec").count(),
+                1,
+                "expected one executor scan for an unpartitioned acceleration:\n{plan_fmt}"
+            );
+            assert!(
+                !plan_fmt.contains("UnionExec"),
+                "expected no union over executor scans for an unpartitioned acceleration:\n{plan_fmt}"
+            );
             Ok(())
         })
         .await
