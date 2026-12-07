@@ -88,7 +88,7 @@ pub struct TraceArgs {
     pub include_output: bool,
 
     /// Truncate input/output data (default 80 when set without value)
-    #[arg(long, default_missing_value = "80")]
+    #[arg(long, num_args = 0..=1, default_missing_value = "80")]
     pub truncate: Option<usize>,
 
     /// Output format
@@ -520,6 +520,31 @@ mod tests {
             truncate_string("hello", Some(2)),
             "he... (3 characters omitted)"
         );
+    }
+
+    #[derive(clap::Parser)]
+    struct TraceCommand {
+        #[command(flatten)]
+        args: TraceArgs,
+    }
+
+    #[test]
+    fn truncate_without_a_value_keeps_80_characters() {
+        use clap::Parser;
+        let truncate = |argv: &[&str]| {
+            TraceCommand::try_parse_from(argv)
+                .map(|command| command.args.truncate)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            truncate(&["trace", "sql_query", "--truncate"]),
+            Ok(Some(80))
+        );
+        assert_eq!(
+            truncate(&["trace", "sql_query", "--truncate", "10"]),
+            Ok(Some(10))
+        );
+        assert_eq!(truncate(&["trace", "sql_query"]), Ok(None));
     }
 
     fn task(span_id: &str, parent_span_id: Option<&str>, task: &str, start_ms: i64) -> TaskHistory {
