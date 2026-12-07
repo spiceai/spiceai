@@ -23710,6 +23710,57 @@ impl CayenneTableProvider {
         self.context.integrity_checksums()
     }
 
+    /// Whether this table records a content digest for each data file it
+    /// publishes: always with `integrity_checksums` on, and by default for a
+    /// table whose data files sit in a local snapshot directory, where opening
+    /// the table verifies them (see
+    /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
+    /// reads the file back, so an object-store table does it only on request.
+    pub(crate) fn records_data_file_digests(&self) -> bool {
+        self.context.integrity_checksums()
+            || (self.context.data_file_digests() && !self.table_metadata.path.starts_with("s3://"))
+    }
+
+    /// The content digest of a published data file (see
+    /// [`super::file_digest`]), or `None` when it cannot be read. A local file
+    /// is hashed in chunks rather than read into memory whole.
+    pub(crate) async fn data_file_digest(
+        &self,
+        snapshot_id: &str,
+        file_name: &str,
+    ) -> Option<String> {
+        let digest = if self.table_metadata.path.starts_with("s3://") {
+            self.read_data_file_bytes(snapshot_id, file_name)
+                .await
+                .map(|bytes| super::file_digest::compute(&bytes))
+        } else {
+            let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
+            tokio::task::spawn_blocking(move || {
+                super::file_digest::compute_reader(std::fs::File::open(path)?)
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|digest| digest)
+            .map_err(Error::from)
+        };
+        match digest {
+            Ok(digest) => Some(digest),
+            // A digest is a best-effort integrity aid; a transient read-back
+            // failure must not abort the commit. Leave it unset (the file stays
+            // unverifiable) and surface the miss.
+            Err(error) => {
+                tracing::warn!(
+                    table = self.table_metadata.table_name.as_str(),
+                    snapshot_id,
+                    file = file_name,
+                    %error,
+                    "could not read data file to compute integrity digest; leaving it unset",
+                );
+                None
+            }
+        }
+    }
+
     /// Read the full bytes of a published data file, for integrity-digest
     /// compute (at flush) or verification (before first read). `file_name` is
     /// the snapshot-relative name as returned by
@@ -23912,22 +23963,52 @@ impl CayenneTableProvider {
         // existing ranges could clobber a compaction-authored merged `[min, max]`
         // with the per-file fallback and overstate `min_sequence` (an unsafe
         // reference-in-place input for the seq-prefix bake).
-        let existing: std::collections::HashMap<String, (i64, i64, Option<String>)> = match tag {
-            ManifestSequenceTag::PreserveOrUniform { .. } => self
-                .catalog
-                .get_snapshot_files(&table_id, snapshot_id)
-                .await?
-                .into_iter()
-                .map(|f| (f.file_path, (f.min_sequence, f.max_sequence, f.digest)))
-                .collect(),
-            ManifestSequenceTag::Uniform { .. } => std::collections::HashMap::new(),
-        };
+        //
+        // A table that records digests reads it for `Uniform` too, so a
+        // re-listed file keeps the digest of its bytes as written: recomputing
+        // one from a file damaged since would record the damage as its true
+        // contents.
+        let compute_digests = self.records_data_file_digests();
+        let read_existing =
+            matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. }) || compute_digests;
+        let existing: std::collections::HashMap<String, (i64, i64, Option<String>)> =
+            if read_existing {
+                self.catalog
+                    .get_snapshot_files(&table_id, snapshot_id)
+                    .await?
+                    .into_iter()
+                    .map(|f| (f.file_path, (f.min_sequence, f.max_sequence, f.digest)))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
 
-        // Compute a per-file integrity digest only when the feature is enabled.
-        // Vortex data files are immutable once published, so a digest already
-        // recorded for this (snapshot, file) is reused rather than recomputed —
-        // bounding the whole-file read-back to a file's first appearance.
-        let compute_digests = self.context.integrity_checksums();
+        // A compaction links the files it keeps into a snapshot with no manifest
+        // yet, under the names they had. Their bytes are the ones already
+        // recorded, so they keep the digest recorded for that name and size in
+        // the snapshot they came from instead of being hashed again: hashing a
+        // file damaged since it was recorded would accept the damage.
+        // A file written before digests were recorded is in the same state in the
+        // new snapshot: it has no digest, and is not hashed here.
+        let known_digests: std::collections::HashMap<(String, i64), Option<String>> =
+            // Only a snapshot with no manifest yet (a compaction's or an
+            // overwrite's output, a new protected snapshot) can hold a linked
+            // file, so a snapshot that has one, as the current snapshot an append
+            // adds to does, never pays for the lookup.
+            if compute_digests && existing.is_empty() && !files.is_empty() {
+                let mut known = std::collections::HashMap::new();
+                for file in self.catalog.get_all_snapshot_files(&table_id).await? {
+                    let entry = known
+                        .entry((file.file_path, file.file_size_bytes))
+                        .or_insert(None);
+                    if file.digest.is_some() {
+                        *entry = file.digest;
+                    }
+                }
+                known
+            } else {
+            std::collections::HashMap::new()
+        };
 
         let mut replacement = Vec::with_capacity(files.len());
         for (file_name, size) in &files {
@@ -23944,6 +24025,9 @@ impl CayenneTableProvider {
                 .map_or(0, |stats| stats.num_rows);
 
             let existing_entry = existing.get(file_name);
+            let known_digest = known_digests
+                .get(&(file_name.clone(), i64::try_from(*size).unwrap_or(i64::MAX)))
+                .cloned();
             let (min_sequence, max_sequence) = match tag {
                 ManifestSequenceTag::Uniform { min, max } => (min, max),
                 // Preserve a compaction-authored merged range; for a brand-new
@@ -23958,31 +24042,21 @@ impl CayenneTableProvider {
                     }),
             };
 
-            // Reuse a digest a prior flush already recorded for this immutable
-            // file (preserved even when the feature is now off, so toggling off
-            // never wipes it); otherwise compute one from the file bytes when
-            // the feature is on.
-            let digest = if let Some(existing_digest) =
-                existing_entry.and_then(|(_, _, digest)| digest.clone())
+            // What is already recorded for this file settles its digest,
+            // including that it has none: a row without one is a file written
+            // before digests were recorded, and hashing it now would take
+            // whatever it holds at this moment as its true contents, on the
+            // commit path. Only a file no row names, in this snapshot or in the
+            // one a compaction linked it from, is hashed. A recorded digest is
+            // preserved even when the feature is now off, so toggling off never
+            // wipes it.
+            let digest = if let Some(recorded_digest) = existing_entry
+                .map(|(_, _, digest)| digest.clone())
+                .or(known_digest)
             {
-                Some(existing_digest)
+                recorded_digest
             } else if compute_digests {
-                match self.read_data_file_bytes(snapshot_id, file_name).await {
-                    Ok(bytes) => Some(super::file_digest::compute(&bytes)),
-                    // A digest is a best-effort integrity aid; a transient
-                    // read-back failure must not abort the commit. Leave it
-                    // unset (the file stays unverifiable) and surface the miss.
-                    Err(error) => {
-                        tracing::warn!(
-                            table = self.table_metadata.table_name.as_str(),
-                            snapshot_id,
-                            file = file_name.as_str(),
-                            %error,
-                            "could not read data file to compute integrity digest; leaving it unset",
-                        );
-                        None
-                    }
-                }
+                self.data_file_digest(snapshot_id, file_name).await
             } else {
                 None
             };
@@ -61926,6 +62000,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A file a compaction keeps, linked under its name into a snapshot with no
+    /// manifest yet, keeps the digest recorded for it, though it is damaged by
+    /// then: the new snapshot's row must not take the damaged bytes as the file's
+    /// true contents. The damage is then found on the open that follows. Fails if
+    /// the lookup of a recorded digest by file name and size is removed.
+    #[tokio::test]
+    async fn a_kept_file_linked_into_a_new_snapshot_keeps_its_recorded_digest() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog created"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let options = CreateTableOptions {
+            table_name: "kept_file_digest".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_dir,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        };
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .create(options)
+            .await
+            .expect("table created");
+        let ids: Vec<i64> = (0..20_000).collect();
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &ids)).await;
+        let table_id = provider.table_metadata.table_id.clone();
+        {
+            let _guard = provider.compaction_lock.write().await;
+            provider.rebuild_live_snapshot_manifests().await;
+        }
+        let (kept_snapshot, sequence) = provider
+            .protected_snapshots
+            .load_full()
+            .iter()
+            .next()
+            .map(|(id, sequence)| (id.clone(), *sequence))
+            .expect("the upsert's protected snapshot");
+        let rows = catalog
+            .get_snapshot_files(&table_id, &kept_snapshot)
+            .await
+            .expect("manifest rows");
+        let kept = rows.first().expect("a data file").clone();
+        let recorded = kept.digest.clone().expect("the digest recorded at write");
+
+        // The file is damaged without changing its size, as bit rot does.
+        let kept_path = provider
+            .snapshot_dir_path_for(&kept_snapshot)
+            .join(&kept.file_path);
+        let mut bytes = std::fs::read(&kept_path).expect("read the file");
+        let size = bytes.len();
+        let start = size / 3;
+        for byte in &mut bytes[start..(start + 4096).min(size)] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&kept_path, &bytes).expect("damage the file");
+
+        // A compaction keeps it: linked under its name into a fresh snapshot.
+        let new_snapshot = uuid::Uuid::now_v7().to_string();
+        provider
+            .link_or_copy_snapshot_files(&kept_snapshot, &new_snapshot, &[&kept.file_path])
+            .await
+            .expect("link the kept file");
+        assert_ne!(
+            provider
+                .data_file_digest(&new_snapshot, &kept.file_path)
+                .await,
+            Some(recorded.clone()),
+            "premise: the linked file's bytes are no longer the ones recorded"
+        );
+        provider
+            .upsert_snapshot_manifest_from_listing(
+                &new_snapshot,
+                ManifestSequenceTag::Uniform {
+                    min: sequence,
+                    max: sequence,
+                },
+            )
+            .await
+            .expect("record the new snapshot");
+        let linked = catalog
+            .get_snapshot_files(&table_id, &new_snapshot)
+            .await
+            .expect("the new snapshot's rows");
+        assert_eq!(
+            linked
+                .iter()
+                .map(|row| row.digest.clone())
+                .collect::<Vec<_>>(),
+            vec![Some(recorded)],
+            "the kept file keeps the digest recorded for its bytes as written"
+        );
+
+        // The table opens on the new snapshot as it would after the compaction.
+        catalog
+            .set_current_snapshot(
+                &table_id,
+                &provider.get_current_snapshot_id(),
+                &new_snapshot,
+            )
+            .await
+            .expect("make it current");
+        let error = catalog
+            .verify_existing_stored_data_files("kept_file_digest", true)
+            .await
+            .expect_err("the damaged kept file is rejected on open");
+        assert!(
+            error.to_string().contains(&kept.file_path),
+            "the error names the damaged file: {error}"
+        );
     }
 
     /// The keep/delete decision both sweeps share. Covers the grace, the
