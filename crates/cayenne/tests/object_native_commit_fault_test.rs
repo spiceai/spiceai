@@ -1131,6 +1131,232 @@ mod data_path {
         panic!("{what} within 15 s");
     }
 
+    async fn rows(ctx: &SessionContext) -> Vec<(i64, i64)> {
+        ctx.sql("SELECT id, v FROM orders ORDER BY id")
+            .await
+            .expect("query rows")
+            .collect()
+            .await
+            .expect("read rows")
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("ids");
+                let values = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("values");
+                (0..batch.num_rows())
+                    .map(|row| (ids.value(row), values.value(row)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    async fn overwrite_with_lost_response(landed: bool, inline: bool, resolve: bool, last: i64) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let mut placed = place_with_config(
+            &store,
+            &shared,
+            "orders",
+            true,
+            None,
+            false,
+            VortexConfig {
+                inline_max_rows: if inline { 1000 } else { 0 },
+                inline_max_bytes: if inline { 1_000_000 } else { 0 },
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        placed
+            .ctx
+            .sql("INSERT OVERWRITE orders SELECT value AS id, value * 10 AS v FROM generate_series(1, 10)")
+            .await
+            .expect("plan original overwrite")
+            .collect()
+            .await
+            .expect("original rows");
+        assert_eq!(
+            count(&placed.ctx, "orders").await.expect("warm the view"),
+            10
+        );
+        let input = placed
+            .ctx
+            .sql(&format!(
+                "SELECT value AS id, value * 10 AS v FROM generate_series(101, {last})"
+            ))
+            .await
+            .expect("replacement rows")
+            .execute_stream()
+            .await
+            .expect("replacement stream");
+        let prepared = placed
+            .table
+            .begin_overwrite(input, 1)
+            .await
+            .expect("prepare overwrite");
+        let replacement = prepared.new_snapshot_id().to_string();
+        let mut reopens = native.reopen_watch("orders").expect("reopen requests");
+        let head = dataset_head(&native, "orders");
+        let cas_head = head.clone();
+        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Hold);
+        let write = tokio::spawn(async move {
+            prepared.apply_owned_txn().await?;
+            Ok::<_, cayenne::catalog::CatalogError>(prepared)
+        });
+        let request =
+            tokio::time::timeout(std::time::Duration::from_secs(15), faults.wait_held(None))
+                .await
+                .expect("the overwrite attempts a head CAS");
+        let get_head = head.clone();
+        faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
+        if landed {
+            faults.deliver(request).await.expect("the overwrite lands");
+        } else {
+            let retry_head = head.clone();
+            faults.fail_while(Op::Cas, move |path: &Path| path == &retry_head);
+        }
+        faults.drop_response(request).expect("the response is lost");
+        eventually("the log reads its state back", || async {
+            native.is_reading_back("orders")
+        })
+        .await;
+        if resolve {
+            faults.clear_rules();
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(70), write)
+            .await
+            .expect("the overwrite resolves")
+            .expect("the write task");
+        let reported_success = match outcome {
+            Ok(prepared) => {
+                assert!(
+                    resolve && landed,
+                    "only an overwrite known to have landed may publish"
+                );
+                prepared.finish().await.expect("publish the overwrite");
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "RESULT overwrite landed={landed}, inline={inline}, resolve={resolve}: {error}"
+                );
+                false
+            }
+        };
+        if !resolve {
+            let refused = count(&placed.ctx, "orders")
+                .await
+                .expect_err("an unresolved overwrite refuses queries")
+                .to_string();
+            assert!(
+                refused.contains("writes and queries are refused until the dataset reloads"),
+                "{refused}"
+            );
+            let refused = insert(&placed.ctx, "orders", 201, 201)
+                .await
+                .expect_err("an unresolved overwrite refuses writes")
+                .to_string();
+            assert!(
+                refused.contains("writes and queries are refused until the dataset reloads"),
+                "{refused}"
+            );
+            faults.clear_rules();
+            tokio::time::timeout(std::time::Duration::from_secs(30), reopens.changed())
+                .await
+                .expect("the dataset asks to reload once its log serves reads")
+                .expect("the log is open");
+            placed = place(&store, &shared, "orders", false, Some(placed.data_url)).await;
+        }
+        let current = shared
+            .get_table("orders")
+            .await
+            .expect("committed metadata");
+        assert_eq!(current.current_snapshot_id == replacement, landed);
+        let row_count = if landed { (last - 100).max(0) } else { 10 };
+        let inline_rows: i64 = shared
+            .get_inlined_data(placed.table.table_id())
+            .await
+            .expect("inline storage")
+            .iter()
+            .map(|data| data.record_count)
+            .sum();
+        let file_rows: i64 = shared
+            .get_snapshot_files(placed.table.table_id(), &current.current_snapshot_id)
+            .await
+            .expect("file storage")
+            .iter()
+            .map(|file| file.row_count)
+            .sum();
+        assert_eq!(
+            inline_rows,
+            if inline { row_count } else { 0 },
+            "exercise the intended inline path"
+        );
+        assert_eq!(
+            file_rows,
+            if inline { 0 } else { row_count },
+            "exercise the intended file path"
+        );
+        let expected: Vec<(i64, i64)> = if landed { 101..=last } else { 1..=10 }
+            .map(|id| (id, id * 10))
+            .collect();
+        let served = rows(&placed.ctx).await;
+        eprintln!(
+            "RESULT overwrite landed={landed}, inline={inline}, resolve={resolve} serves {served:?}"
+        );
+        assert_eq!(
+            served, expected,
+            "landed={landed}, inline={inline}: recovered rows"
+        );
+        assert_eq!(
+            count(&placed.ctx, "orders")
+                .await
+                .expect("optimizer row count"),
+            row_count
+        );
+        assert_eq!(
+            reported_success,
+            resolve && landed,
+            "only a known committed overwrite succeeds"
+        );
+        let reopened: Arc<dyn MetadataCatalog> = Arc::new(catalog(&store).await);
+        let restarted = place(&store, &reopened, "orders", false, Some(placed.data_url)).await;
+        assert_eq!(
+            rows(&restarted.ctx).await,
+            expected,
+            "a restart serves the same rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_whose_commit_response_is_lost_serves_its_durable_outcome() {
+        for inline in [false, true] {
+            for landed in [true, false] {
+                overwrite_with_lost_response(landed, inline, true, 105).await;
+            }
+            overwrite_with_lost_response(true, inline, true, 100).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_whose_commit_response_is_lost_and_unreadable_refuses_work_until_reload() {
+        tokio::join!(
+            overwrite_with_lost_response(true, false, false, 105),
+            overwrite_with_lost_response(true, true, false, 105),
+            overwrite_with_lost_response(false, false, false, 105),
+            overwrite_with_lost_response(false, true, false, 105),
+        );
+    }
+
     /// A commit whose outcome stays unknown after its retries, because its
     /// head CAS landed with the response lost and every read of the head fails:
     /// the write is not acknowledged, the dataset accepts nothing meanwhile, and
