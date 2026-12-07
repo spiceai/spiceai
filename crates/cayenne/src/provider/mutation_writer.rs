@@ -703,15 +703,15 @@ impl<'a> AppendMutationWriter<'a> {
                     } else {
                         // Published by `apply_under_barrier`, which reads the
                         // current snapshot under the locks a compaction's flip
-                        // takes, so on a table whose appends may follow a
-                        // replaced snapshot it commits into whichever is current
-                        // then, and holds no compaction off meanwhile.
+                        // takes, so on a table whose appends may follow a rewrite
+                        // it commits into the snapshot a rewrite published
+                        // meanwhile, and holds no rewrite off.
                         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
                         let (target_snapshot_id, final_key_write) = self
                             .table
                             .begin_append_into_current_snapshot(
                                 &staging_snapshot_id,
-                                FinalKeyTarget::FollowsCurrent,
+                                FinalKeyTarget::FollowsRewrites,
                             )
                             .await;
                         (
@@ -2011,12 +2011,16 @@ impl<'a> AppendMutationWriter<'a> {
         estimated_bytes: Option<u64>,
     ) -> Result<StagedPlainAppend> {
         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
-        // It holds `write_lock` from here through its publish, so no pass that
-        // replaces the snapshot commits meanwhile on a table that takes the lock
-        // to commit; it stays pinned to that snapshot.
+        // It holds `write_lock` from here through its publish, which a
+        // compaction rewrite may commit without, so it may follow a rewrite: it
+        // then commits into the rewrite's snapshot rather than holding the pass
+        // off.
         let (_, final_key_write) = self
             .table
-            .begin_append_into_current_snapshot(&staging_snapshot_id, FinalKeyTarget::Pinned)
+            .begin_append_into_current_snapshot(
+                &staging_snapshot_id,
+                FinalKeyTarget::FollowsRewrites,
+            )
             .await;
         if final_key_write.is_none() {
             self.table

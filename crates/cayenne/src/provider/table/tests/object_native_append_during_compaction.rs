@@ -1,0 +1,505 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! In the object-native location an append writes each file once, at its final
+//! key, while the snapshot it started against is current. On a
+//! `deletion_mode: key` table the subset and the full rewrite replace the
+//! current snapshot without holding writers off, so one can commit while such
+//! an append is still writing (regression tests for #16957). Compaction must not
+//! wait for appends, nor appends for compaction: in these tests a write starts while each rewrite encodes and is
+//! still in flight when the rewrite commits; the rewrite commits, then the write
+//! commits into the snapshot the rewrite published, and every row is there, now
+//! and after the table is reopened from the store.
+
+use super::*;
+use crate::metadata::{CdcDurability, DeletionMode, ObjectStoreConfig};
+use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::provider::uncommitted_files::FinalKeyTarget;
+use arrow::array::Int64Array;
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use object_store::memory::InMemory;
+
+const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
+const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+const ROWS_PER_WRITE: i64 = 100;
+const SEEDED_WRITES: i64 = 3;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]))
+}
+
+fn rows(start: i64, n: i64) -> RecordBatch {
+    let ids: Vec<i64> = (start..start + n).collect();
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// The rows of the write that races each rewrite.
+fn racing_rows() -> RecordBatch {
+    rows(SEEDED_WRITES * ROWS_PER_WRITE, ROWS_PER_WRITE)
+}
+
+/// A keyed table (`deletion_mode: key`, no `on_conflict`) in the object-native
+/// location of an in-memory store, with one file per append, no compaction it
+/// did not ask for, and one append per statement, seeded with
+/// [`SEEDED_WRITES`] appends.
+struct Placed {
+    name: &'static str,
+    bucket: Arc<dyn ObjectStore>,
+    data_url: String,
+    provider: CayenneTableProvider,
+}
+
+impl Placed {
+    async fn seeded(name: &'static str) -> Self {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Self::open_catalog(&bucket).await;
+        catalog.init().await.expect("init the catalog");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(name)
+        );
+        let ctx = SessionContext::new();
+        let provider = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    deletion_mode: DeletionMode::Key,
+                    cdc_durability: CdcDurability::File,
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    inline_max_buffer_bytes: 0,
+                    compaction_background_interval_ms: 3_600_000,
+                    // No pass runs unprompted: each test drives its own rewrite.
+                    compaction_trigger_files: 1_000,
+                    // One append per statement, which starts writing at its first
+                    // batch rather than at a segment's age.
+                    stream_publish_interval_ms: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the placed table");
+        assert!(
+            provider.writes_at_final_keys() && !provider.pk_deletion_strategy.is_position_based(),
+            "precondition: a key-delete table whose appends write at final keys"
+        );
+        for k in 0..SEEDED_WRITES {
+            insert_batch(&provider, rows(k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+        }
+        Self {
+            name,
+            bucket,
+            data_url,
+            provider,
+        }
+    }
+
+    async fn open_catalog(bucket: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(bucket),
+            ObjectStorePath::from(CATALOG_PREFIX),
+            LOCATION,
+        )
+        .await
+        .expect("open the object-native catalog")
+    }
+
+    fn builder(
+        bucket: &Arc<dyn ObjectStore>,
+        data_url: &str,
+        catalog: Arc<dyn MetadataCatalog>,
+        ctx: &SessionContext,
+    ) -> CayenneTableProviderBuilder {
+        CayenneTableProviderBuilder::new(catalog, ctx.runtime_env()).with_object_store(
+            ObjectStoreConfig {
+                url: url::Url::parse(data_url).expect("data url"),
+                store: Arc::clone(bucket),
+            },
+        )
+    }
+
+    /// The table as a new process opens it from the store alone.
+    async fn reopen(&self) -> CayenneTableProvider {
+        self.provider.quiesce().await;
+        let catalog = Self::open_catalog(&self.bucket).await;
+        let ctx = SessionContext::new();
+        Self::builder(&self.bucket, &self.data_url, Arc::new(catalog), &ctx)
+            .open(self.name)
+            .await
+            .expect("reopen the placed table")
+    }
+
+    /// The subset rewrite of the first two of the current snapshot's files,
+    /// as a task that runs it on a clone of the table.
+    async fn subset_rewrite(&self) -> futures::future::BoxFuture<'static, Result<bool>> {
+        let table = self.provider.clone_for_write();
+        let source = table.get_current_snapshot_id();
+        let generation = table.current_dir_generation.load(Ordering::Relaxed);
+        let files = table
+            .list_snapshot_files_with_sizes(&source)
+            .await
+            .expect("list the seeded files");
+        assert_eq!(
+            files.len(),
+            usize::try_from(SEEDED_WRITES).expect("fits"),
+            "precondition: one file per append"
+        );
+        Box::pin(async move {
+            let candidate = CompactionCandidate {
+                tier: crate::provider::compaction::Tier::Small,
+                paths: files
+                    .iter()
+                    .take(2)
+                    .map(|(path, _)| path.as_str())
+                    .collect(),
+                total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
+            };
+            table
+                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .await
+        })
+    }
+
+    /// The full rewrite, as a task that runs it on a clone of the table.
+    fn full_rewrite(&self) -> futures::future::BoxFuture<'static, Result<bool>> {
+        let table = self.provider.clone_for_write();
+        Box::pin(async move { table.force_full_compaction().await })
+    }
+}
+
+/// A source that yields its rows, then stays open until `release` fires: an
+/// `INSERT` reading it has started writing and cannot finish.
+#[derive(Debug)]
+struct HeldOpen {
+    batch: RecordBatch,
+    release: ParkingMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl PartitionStream for HeldOpen {
+    fn schema(&self) -> &SchemaRef {
+        self.batch.schema_ref()
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let release = self.release.lock().take().expect("executed once");
+        let rows = futures::stream::iter([Ok(self.batch.clone())]);
+        let held = futures::stream::once(async move {
+            let _ = release.await;
+        })
+        .filter_map(|()| async { None });
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                self.batch.schema(),
+                rows.chain(held),
+            ),
+        )
+    }
+}
+
+/// An `INSERT` held open mid-write, and its task.
+type HeldInsert = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<datafusion::error::Result<Vec<RecordBatch>>>,
+);
+
+/// Starts an `INSERT` of `batch` whose source stays open until the returned
+/// sender fires, and waits until it is writing at final keys while
+/// `snapshot_id` is current.
+async fn start_held_insert(
+    provider: &CayenneTableProvider,
+    batch: RecordBatch,
+    snapshot_id: &str,
+) -> HeldInsert {
+    let (release, held) = tokio::sync::oneshot::channel();
+    let source: Arc<dyn PartitionStream> = Arc::new(HeldOpen {
+        batch,
+        release: ParkingMutex::new(Some(held)),
+    });
+    let input = Arc::new(
+        StreamingTableExec::try_new(schema(), vec![source], None, Vec::new(), false, None)
+            .expect("source plan"),
+    );
+    let ctx = SessionContext::new();
+    let insert = provider
+        .insert_into(&ctx.state(), input, InsertOp::Append)
+        .await
+        .expect("insert plan");
+    let task = tokio::spawn(collect(insert, ctx.task_ctx()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !provider.uncommitted_files.holds_snapshot(snapshot_id) {
+        assert!(
+            !task.is_finished() && Instant::now() < deadline,
+            "precondition: the INSERT starts writing while snapshot '{snapshot_id}' is current"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (release, task)
+}
+
+/// `(count(*), sum(v))` of the table, through a full scan.
+async fn count_and_sum(provider: &CayenneTableProvider) -> (i64, i64) {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT count(*), coalesce(sum(v), 0) FROM t")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    let column = |i: usize| {
+        batches[0]
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("an Int64 column")
+            .value(0)
+    };
+    (column(0), column(1))
+}
+
+/// Every seeded and racing row.
+fn every_row() -> (i64, i64) {
+    let rows = (SEEDED_WRITES + 1) * ROWS_PER_WRITE;
+    (rows, (0..rows).map(|id| id * 10).sum())
+}
+
+/// Runs `rewrite` with an `INSERT` of [`racing_rows`] started from its
+/// pre-commit hook, so after the encode, and still writing when the rewrite
+/// commits. Requires that the rewrite commits without waiting for the
+/// `INSERT`, that the `INSERT` then commits, and that every row is there, now
+/// and after a reopen.
+async fn rewrite_with_an_insert_in_flight(
+    placed: &Placed,
+    rewrite: futures::future::BoxFuture<'static, Result<bool>>,
+) {
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let held: Arc<ParkingMutex<Option<HeldInsert>>> = Arc::new(ParkingMutex::new(None));
+    let racer = provider.clone_for_write();
+    let racer_source = source.clone();
+    let racer_held = Arc::clone(&held);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let insert = start_held_insert(&racer, racing_rows(), &racer_source).await;
+            *racer_held.lock() = Some(insert);
+        })
+    }));
+
+    assert!(
+        rewrite.await.expect("the rewrite runs"),
+        "the rewrite commits without waiting for the INSERT"
+    );
+    let (release, insert) = held
+        .lock()
+        .take()
+        .expect("the INSERT started inside the rewrite");
+    assert_ne!(
+        provider.get_current_snapshot_id(),
+        source,
+        "precondition: the rewrite replaced the snapshot the INSERT started against"
+    );
+
+    release.send(()).expect("the INSERT is still reading");
+    insert
+        .await
+        .expect("the INSERT task ran")
+        .expect("the INSERT commits into the snapshot the rewrite published");
+    assert_eq!(count_and_sum(provider).await, every_row(), "every row");
+    assert_eq!(
+        count_and_sum(&placed.reopen().await).await,
+        every_row(),
+        "every row after a reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_commits_into_the_snapshot_a_subset_rewrite_published_while_it_wrote() {
+    let placed = Placed::seeded("subset_vs_held_insert").await;
+    let rewrite = placed.subset_rewrite().await;
+    rewrite_with_an_insert_in_flight(&placed, rewrite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_commits_into_the_snapshot_a_full_rewrite_published_while_it_wrote() {
+    let placed = Placed::seeded("full_vs_held_insert").await;
+    rewrite_with_an_insert_in_flight(&placed, placed.full_rewrite()).await;
+}
+
+/// A change-stream append writes its files, then publishes once its receipt
+/// finishes. A rewrite that commits in between leaves it to publish into the
+/// snapshot the rewrite published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_stream_append_publishes_into_the_snapshot_a_rewrite_published_after_it_wrote() {
+    let placed = Placed::seeded("subset_vs_cdc_append").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let rewrite = placed.subset_rewrite().await;
+
+    let written = Arc::new(ParkingMutex::new(None));
+    let racer = provider.clone_for_write();
+    let racer_written = Arc::clone(&written);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let stream: SendableRecordBatchStream = Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema(),
+                    futures::stream::iter([Ok(racing_rows())]),
+                ),
+            );
+            let ctx = SessionContext::new();
+            let write = racer
+                .write_cdc_append_stream(stream, &ctx.task_ctx())
+                .await
+                .expect("write the change-stream append");
+            *racer_written.lock() = Some(write);
+        })
+    }));
+
+    assert!(
+        rewrite.await.expect("the rewrite runs"),
+        "the rewrite commits without waiting for the append"
+    );
+    let write = written
+        .lock()
+        .take()
+        .expect("the append wrote inside the rewrite");
+    assert_ne!(
+        provider.get_current_snapshot_id(),
+        source,
+        "precondition: the rewrite replaced the snapshot the append started against"
+    );
+    write
+        .finish()
+        .await
+        .expect("the append publishes into the snapshot the rewrite published");
+    assert_eq!(count_and_sum(provider).await, every_row(), "every row");
+    assert_eq!(
+        count_and_sum(&placed.reopen().await).await,
+        every_row(),
+        "every row after a reopen"
+    );
+}
+
+/// An append at its final keys may move to the snapshot a rewrite published
+/// while it wrote, which keeps the rows it extends, and to no other: after an
+/// overwrite, an append that publishes a new snapshot or a reload from the
+/// catalog, the snapshot it wrote against no longer holds the rows it was
+/// appended to, so its commit must conflict. The write lock keeps those
+/// replacements from landing between a write and its commit on today's paths;
+/// this pins the check that refuses the move if one ever does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
+    let placed = Placed::seeded("follows_only_a_rewrite").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let mut writes = Vec::new();
+    let mut begin = async |key: &str, target: FinalKeyTarget| {
+        let (snapshot, write) = provider
+            .begin_append_into_current_snapshot(key, target)
+            .await;
+        writes.push(write.expect("precondition: the table writes at final keys"));
+        snapshot
+    };
+    assert_eq!(
+        begin("_staging/after_rewrite", FinalKeyTarget::FollowsRewrites).await,
+        source,
+        "an append begins against the current snapshot"
+    );
+
+    provider.update_current_snapshot_id_after_rewrite("rewritten");
+    assert!(
+        provider.final_key_write_may_follow("_staging/after_rewrite", "rewritten"),
+        "an append follows a rewrite to its new snapshot"
+    );
+    assert_eq!(
+        begin(
+            "_staging/after_replacement",
+            FinalKeyTarget::FollowsRewrites
+        )
+        .await,
+        "rewritten"
+    );
+    assert_eq!(
+        begin("_staging/pinned", FinalKeyTarget::Pinned).await,
+        "rewritten"
+    );
+    let stale = provider
+        .begin_append_into_new_snapshot("_staging/stale", &source)
+        .expect("precondition: the table writes at final keys");
+    assert!(
+        !provider.final_key_write_may_follow("_staging/stale", "rewritten"),
+        "an append that began against a snapshot no longer current never moves"
+    );
+    provider.update_current_snapshot_id_after_rewrite("rewritten_again");
+    assert!(
+        provider.final_key_write_may_follow("_staging/after_replacement", "rewritten_again"),
+        "an append follows every rewrite while it writes"
+    );
+    assert!(
+        !provider.final_key_write_may_follow("_staging/pinned", "rewritten_again"),
+        "an append pinned to the snapshot it writes into never follows a rewrite"
+    );
+    assert!(
+        provider.pinned_final_key_append_open_into("rewritten")
+            && !provider.pinned_final_key_append_open_into("rewritten_again"),
+        "only the pinned append holds a rewrite of its snapshot off"
+    );
+    provider.update_current_snapshot_id("replaced");
+    assert!(
+        !provider.final_key_write_may_follow("_staging/after_rewrite", "replaced"),
+        "an append does not follow a replacement after a rewrite"
+    );
+    assert!(
+        !provider.final_key_write_may_follow("_staging/after_replacement", "replaced"),
+        "an append does not follow a replacement"
+    );
+    assert!(
+        !provider.final_key_write_may_follow("_staging/unknown", "replaced"),
+        "a write not at final keys never moves"
+    );
+    assert!(
+        provider.pinned_final_key_append_open_into("rewritten"),
+        "an append that can no longer follow holds off a rewrite of its snapshot"
+    );
+    drop(stale);
+    drop(writes);
+    assert!(
+        !provider
+            .uncommitted_files
+            .has_final_key_write_into("rewritten"),
+        "dropping the guards ends the writes"
+    );
+}

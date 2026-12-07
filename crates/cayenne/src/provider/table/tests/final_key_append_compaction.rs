@@ -15,26 +15,27 @@ limitations under the License.
 */
 
 //! In the object-native location an append writes each data file once, at its
-//! final key in the directory of the snapshot that was current when it began,
-//! and commits into that snapshot and no other. A compaction that replaced that
-//! snapshot while the append was still writing would leave the append's files
-//! outside the table and its commit refused, failing the write. These tests
-//! begin a real append inside a compaction's encode, hold its file upload until
-//! the compaction has had time to commit, and require the append to succeed
-//! with every row visible once, for the full rewrite and the subset rewrite of
-//! a table with a primary key. A CDC append that staged its files and publishes
-//! later holds no lock in between, so it is covered on its own.
+//! final key in the directory of the snapshot that was current when it began.
+//! A compaction rewrite keeps that snapshot's rows, and every snapshot's files
+//! share the table's one directory, so an append still writing when a rewrite
+//! commits commits into the rewrite's snapshot. These tests begin a real append
+//! inside a compaction's encode, hold its file upload until the compaction has
+//! had time to commit, and require the compaction to commit and the append to
+//! succeed with every row visible once, for the full rewrite and the subset
+//! rewrite of a table with a primary key. A CDC append that staged its files
+//! and publishes later holds no lock in between, so it is covered on its own.
 //!
-//! An append whose write at final keys is open blocks compaction of its
-//! snapshot, so an append that stops before it commits must end that write:
-//! the cancellation tests cancel appends mid-upload, and drop a staged append,
-//! and then require the compaction to commit.
+//! An append pinned to its snapshot, such as a staged append a cross-partition
+//! append's log names, blocks compaction of that snapshot while its write at
+//! final keys is open, and every open write keeps its files from the orphan
+//! sweep, so an append that stops before it commits must end that write: the
+//! cancellation tests cancel appends mid-upload, and drop a staged append, and
+//! then require the write to end and the compaction to commit.
 //!
-//! On a table without a primary key a streamed append instead commits into
-//! whichever snapshot is current when it publishes, so a stream that always
-//! keeps an append open cannot hold compaction off: the keyless tests compact
-//! while such an append is open and require the compaction to commit and the
-//! append's rows to join its snapshot.
+//! A stream that always keeps an append open therefore cannot hold compaction
+//! off, with or without a primary key: the keyless tests compact while such an
+//! append is open and require the compaction to commit and the append's rows to
+//! join its snapshot.
 //!
 //! A publish, or a compaction, can be cancelled after the catalog accepted its
 //! commit, while the commit's checkpoint uploads, and before this process
@@ -394,7 +395,7 @@ fn begin_append_inside_the_commit(
             let task = tokio::spawn(append(writer.clone_for_write(), rows(appended)));
             let mut open = false;
             for _ in 0..5_000 {
-                if writer.pinned_final_key_append_open_into(&snapshot) {
+                if writer.uncommitted_files.has_final_key_write_into(&snapshot) {
                     open = true;
                     break;
                 }
@@ -446,8 +447,8 @@ async fn assert_the_append_survives_the_compaction(
         "the append that was writing during the compaction's commit succeeds (compaction committed: {compacted}): {append:?}"
     );
     assert!(
-        !compacted,
-        "an append to a table with a primary key is pinned to the snapshot it writes into, so the compaction does not replace that snapshot while it is open"
+        compacted,
+        "a rewrite keeps the rows an append to a table with a primary key was written against, so the compaction commits while the append is open and the append joins its snapshot"
     );
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = written.chain(appended).collect();
@@ -455,7 +456,7 @@ async fn assert_the_append_survives_the_compaction(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_rewrite_does_not_replace_a_snapshot_an_append_is_writing_into() {
+async fn a_full_rewrite_commits_while_an_append_writes_into_its_snapshot() {
     let (provider, uploads) = keyed_table("full_rewrite_open_append").await;
     for i in 0..4 {
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
@@ -477,7 +478,7 @@ async fn a_full_rewrite_does_not_replace_a_snapshot_an_append_is_writing_into() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subset_rewrite_does_not_replace_a_snapshot_an_append_is_writing_into() {
+async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
     let (provider, uploads) = keyed_table("subset_rewrite_open_append").await;
     for i in 0..4 {
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
@@ -530,7 +531,7 @@ fn stage_cdc_append_inside_the_commit(
                 .await
                 .expect("stage the CDC append");
             assert!(
-                writer.pinned_final_key_append_open_into(&snapshot)
+                writer.uncommitted_files.has_final_key_write_into(&snapshot)
                     && writer.write_lock_arc().try_lock().is_ok(),
                 "premise: the staged append writes into the snapshot the compaction replaces and holds no lock"
             );
@@ -563,8 +564,8 @@ async fn assert_the_staged_append_publishes_after_the_compaction(
         "the staged append publishes after the compaction (compaction committed: {compacted}): {published:?}"
     );
     assert!(
-        !compacted,
-        "an append to a table with a primary key is pinned to the snapshot it writes into, so the compaction does not replace that snapshot while it is open"
+        compacted,
+        "a rewrite keeps the rows an append to a table with a primary key was written against, so the compaction commits while the append is open and the append joins its snapshot"
     );
     // Expected rows come from the generated ids, never from the table.
     let expected: Vec<i64> = written.chain(appended).collect();
@@ -572,7 +573,7 @@ async fn assert_the_staged_append_publishes_after_the_compaction(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_rewrite_does_not_replace_a_snapshot_a_staged_append_publishes_into() {
+async fn a_full_rewrite_commits_while_a_staged_append_waits_to_publish_into_its_snapshot() {
     let (provider, _uploads) = keyed_table("full_rewrite_staged_append").await;
     for i in 0..4 {
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
@@ -589,7 +590,7 @@ async fn a_full_rewrite_does_not_replace_a_snapshot_a_staged_append_publishes_in
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subset_rewrite_does_not_replace_a_snapshot_a_staged_append_publishes_into() {
+async fn a_subset_rewrite_commits_while_a_staged_append_waits_to_publish_into_its_snapshot() {
     let (provider, _uploads) = keyed_table("subset_rewrite_staged_append").await;
     for i in 0..4 {
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
@@ -625,10 +626,11 @@ async fn a_subset_rewrite_does_not_replace_a_snapshot_a_staged_append_publishes_
 /// An append reads the snapshot it writes into and begins its write at final
 /// keys under the listing fence, which a compaction holds from its check for
 /// such writes through its flip. A compaction run between the append's read
-/// and its begin therefore cannot replace the snapshot the append chose: it
-/// waits for the begin, then sees the write. The subset rewrite of a table with
-/// a primary key takes no `write_lock`, which the append holds, so only the
-/// fence holds it off.
+/// and its begin therefore cannot replace the snapshot the append chose before
+/// the write begins: it waits for the begin, and the append, which may follow
+/// a rewrite, then commits into whichever of the two snapshots is current. The
+/// subset rewrite of a table with a primary key takes no `write_lock`, which
+/// the append holds, so only the fence holds it off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begins_writing() {
     let (provider, _uploads) = keyed_table("compaction_between_choice_and_begin").await;
@@ -726,7 +728,10 @@ async fn cancel_mid_upload(
     uploads.armed.send_replace(true);
     let task = tokio::spawn(write);
     assert!(
-        holds_soon(|| provider.pinned_final_key_append_open_into(&snapshot)).await,
+        holds_soon(|| provider
+            .uncommitted_files
+            .has_final_key_write_into(&snapshot))
+        .await,
         "premise: the write is writing at final keys into the current snapshot"
     );
     assert!(
@@ -756,9 +761,13 @@ async fn assert_the_compaction_commits_after_the_stopped_write(
     // Polled within a bound, so the check does not depend on which task drops
     // the stopped write's guard, or when.
     assert!(
-        holds_soon(|| !provider.pinned_final_key_append_open_into(snapshot)).await,
-        "an append that stopped before it committed ends its write at final keys, or every \
-         compaction of its snapshot aborts for the life of the process"
+        holds_soon(|| !provider
+            .uncommitted_files
+            .has_final_key_write_into(snapshot))
+        .await,
+        "an append that stopped before it committed ends its write at final keys, or its files \
+         are kept from the orphan sweep, and a pinned one aborts every compaction of its \
+         snapshot, for the life of the process"
     );
     let compacted = provider
         .rewrite_current_snapshot_for_compaction_tracked(None)
@@ -855,8 +864,8 @@ async fn keyless_table(name: &str) -> (CayenneTableProvider, Arc<HeldUploads>) {
     )
     .await;
     assert!(
-        provider.appends_follow_snapshot_replacement(),
-        "premise: the table's appends follow the current snapshot"
+        provider.appends_follow_rewrites(),
+        "premise: the table's appends follow rewrites"
     );
     hold_off_scheduled_compaction(&provider);
     (provider, uploads)
@@ -1822,8 +1831,8 @@ async fn keyless_table_checkpointing_each_commit(
     )
     .await;
     assert!(
-        provider.appends_follow_snapshot_replacement(),
-        "premise: the table's appends follow the current snapshot"
+        provider.appends_follow_rewrites(),
+        "premise: the table's appends follow rewrites"
     );
     (provider, checkpoints)
 }
