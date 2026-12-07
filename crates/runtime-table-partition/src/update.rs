@@ -26,6 +26,11 @@ limitations under the License.
 //!   gives rows of two partitions the same key, which each partition's own check
 //!   (against its own rows only) cannot see, so the table would hold the key
 //!   twice.
+//!
+//! The second check computes the new keys apart from the partitions' writes, so
+//! an `UPDATE` that assigns a key while its assignments or filters call a
+//! volatile function (`random()`) is refused too: its writes would compute other
+//! keys than the ones checked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -79,6 +84,35 @@ pub(crate) fn assigns_key(primary_key: &[String], assignments: &[(String, Expr)]
     assignments
         .iter()
         .any(|(name, _)| primary_key.contains(name))
+}
+
+/// The primary-key column an `UPDATE` with `assignments` and `filters` sets
+/// while a volatile function (`random()`) appears in an assignment or a filter,
+/// if any. The cross-partition key check evaluates the statement apart from the
+/// partitions' writes, which evaluate it again, so it would check keys other
+/// than the ones written.
+pub(crate) fn volatile_key_assignment(
+    primary_key: &[String],
+    assignments: &[(String, Expr)],
+    filters: &[Expr],
+) -> Option<String> {
+    let volatile = assignments.iter().any(|(_, expr)| expr.is_volatile())
+        || filters.iter().any(Expr::is_volatile);
+    if !volatile {
+        return None;
+    }
+    assignments
+        .iter()
+        .find(|(name, _)| primary_key.contains(name))
+        .map(|(name, _)| name.clone())
+}
+
+/// The refusal of an `UPDATE` of `dataset` that sets primary-key column
+/// `column` while it calls a volatile function.
+pub(crate) fn volatile_key_update_message(dataset: &str, column: &str) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) cannot run an UPDATE that sets '{column}' while it calls a volatile function such as random(), because its partitions would write other keys than the ones checked for duplicates, so nothing was changed. Set '{column}' from constants or columns instead. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+    )
 }
 
 /// Checks the new keys of an `UPDATE` that assigns a primary-key column against
@@ -268,6 +302,62 @@ mod tests {
                 ]
             ),
             Some("region".to_string())
+        );
+    }
+
+    /// Only a statement that sets a key and calls a volatile function, in an
+    /// assignment or a filter, is refused; a volatile non-key assignment beside
+    /// no key assignment is not.
+    #[test]
+    fn only_a_key_assignment_beside_a_volatile_function_is_refused() {
+        use datafusion::functions::math::expr_fn::random;
+        let key = ["id".to_string()];
+        let set = |pairs: &[(&str, Expr)]| -> Vec<(String, Expr)> {
+            pairs
+                .iter()
+                .map(|(name, expr)| ((*name).to_string(), expr.clone()))
+                .collect()
+        };
+        let none: [Expr; 0] = [];
+        assert_eq!(
+            volatile_key_assignment(&key, &set(&[("id", lit(100_i64) + random())]), &none),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            volatile_key_assignment(
+                &key,
+                &set(&[("id", lit(100_i64))]),
+                &[random().lt(lit(0.5_f64))]
+            ),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            volatile_key_assignment(
+                &key,
+                &set(&[("v", random()), ("id", col("id") + lit(1_i64))]),
+                &none
+            ),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            volatile_key_assignment(&key, &set(&[("v", random())]), &[random().lt(lit(0.5_f64))]),
+            None
+        );
+        assert_eq!(
+            volatile_key_assignment(
+                &key,
+                &set(&[("id", col("id") + lit(1_i64))]),
+                &[col("v").gt(lit(1_i64))]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_volatile_key_message_names_the_dataset_the_column_and_the_fix() {
+        assert_eq!(
+            volatile_key_update_message("ev", "id"),
+            "Dataset 'ev' (cayenne) cannot run an UPDATE that sets 'id' while it calls a volatile function such as random(), because its partitions would write other keys than the ones checked for duplicates, so nothing was changed. Set 'id' from constants or columns instead. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
         );
     }
 

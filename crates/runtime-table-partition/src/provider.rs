@@ -581,6 +581,19 @@ impl TableProvider for PartitionTableProvider {
             ));
         }
 
+        // The cross-partition key check evaluates the statement apart from the
+        // partitions' writes, so a volatile function would make it check keys
+        // other than the ones written.
+        if let Some(column) = crate::update::volatile_key_assignment(
+            self.creator.primary_key(),
+            &assignments,
+            &filters,
+        ) {
+            return Err(DataFusionError::Execution(
+                crate::update::volatile_key_update_message(self.creator.dataset_name(), &column),
+            ));
+        }
+
         let update_sink = Arc::new(PartitionedUpdateSink {
             assigns_key: crate::update::assigns_key(self.creator.primary_key(), &assignments),
             creator: Arc::clone(&self.creator),
