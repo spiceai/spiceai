@@ -85,6 +85,7 @@ limitations under the License.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -95,6 +96,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(feature = "test-util")]
 use futures::future::BoxFuture;
+use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
 use snafu::{OptionExt, ResultExt, ensure};
 
@@ -106,7 +108,6 @@ use super::{
 };
 use crate::Result;
 use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu, OtherVersionSnafu};
-use crate::lru::Lru;
 use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
 /// Default slab size.
@@ -116,7 +117,7 @@ pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;
 /// Open slab descriptors kept.
-const FD_CACHE: usize = 512;
+const FD_CACHE: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 const IDX_MAGIC: [u8; 4] = *b"OSCI";
 const IDX_VERSION: u16 = 5;
 /// Most blocking tasks one `get_parts` call spreads its independent reads
@@ -393,7 +394,7 @@ pub struct SlabStore {
     objects: Arc<Mutex<Objects>>,
     slabs: Arc<Mutex<Slabs>>,
     /// Open slab files, the least recently used closed first.
-    fds: Arc<Mutex<Lru<u32, Arc<File>>>>,
+    fds: Arc<Mutex<LruCache<u32, Arc<File>>>>,
     /// Held across each batch of tombstone appends, so an append that finds
     /// a slab's `.del` already there knows the append that created it synced
     /// its directory entry.
@@ -560,7 +561,7 @@ fn discarded_error(dat: PathBuf) -> crate::Error {
 }
 
 fn open_slab(
-    fds: &Mutex<Lru<u32, Arc<File>>>,
+    fds: &Mutex<LruCache<u32, Arc<File>>>,
     root: &Path,
     id: u32,
     create: bool,
@@ -578,18 +579,20 @@ fn open_slab(
     // A reclaim unlinks the slab before it drops the slab's descriptor from
     // the cache (`drop_files`), so a file still linked here is either cached
     // before that drop or not at all. A descriptor of an unlinked file kept in
-    // the cache would hold its space on the volume.
+    // the cache would hold its space on the volume. The check
+    // therefore runs under the lock: before it, a reclaim could unlink and drop
+    // in between, and this insert would then cache the unlinked file.
     if file.metadata()?.nlink() == 0 {
         return Ok(file);
     }
     if let Some(cached) = map.get(&id) {
         return Ok(Arc::clone(cached));
     }
-    map.insert(id, Arc::clone(&file));
+    map.put(id, Arc::clone(&file));
     Ok(file)
 }
 
-/// The `.idx` format (version 4), little-endian:
+/// The `.idx` format (version 5), little-endian:
 ///
 /// ```text
 /// magic "OSCI", version u16, reserved u16, entry count u32, object count u32
@@ -1192,7 +1195,7 @@ impl SlabStore {
             index: Arc::new(RwLock::new(index)),
             objects: Arc::new(Mutex::new(objects)),
             slabs: Arc::new(Mutex::new(slabs)),
-            fds: Arc::new(Mutex::new(Lru::new(FD_CACHE))),
+            fds: Arc::new(Mutex::new(LruCache::new(FD_CACHE))),
             tombstones: Arc::new(Mutex::new(())),
             resident: AtomicU64::new(resident),
             disk: Arc::new(DiskUse {
@@ -1470,7 +1473,7 @@ impl SlabStore {
             action: "remove",
             path,
         })?;
-        self.fds.lock().remove(&id);
+        self.fds.lock().pop(&id);
         Ok(())
     }
 
@@ -2007,7 +2010,7 @@ fn coalesce(plans: Vec<PartPlan>) -> Vec<Vec<PartPlan>> {
     runs
 }
 
-fn read_one_run(fds: &Mutex<Lru<u32, Arc<File>>>, root: &Path, run: Vec<PartPlan>) -> RunRead {
+fn read_one_run(fds: &Mutex<LruCache<u32, Arc<File>>>, root: &Path, run: Vec<PartPlan>) -> RunRead {
     let Some(slab) = run.first().map(|plan| plan.loc.slab) else {
         return RunRead {
             plans: run,
@@ -2194,7 +2197,7 @@ impl BlockStore for SlabStore {
                 if slabs.lock().map.get(&id).is_none_or(|s| s.discarded) {
                     drop(file);
                     let _ = std::fs::remove_file(&dat);
-                    fds.lock().remove(&id);
+                    fds.lock().pop(&id);
                     return Err(discarded_error(dat));
                 }
                 file.write_all_at(&entry, offset).context(IoSnafu {
@@ -2565,7 +2568,7 @@ mod tests {
         assert_ne!(bad_slab, good_slab, "the entries are in two slabs");
         // A directory where the slab file was: opening it fails, and not
         // as a missing file.
-        store.fds.lock().remove(&bad_slab);
+        store.fds.lock().pop(&bad_slab);
         let bad_path = dat_path(&store.root, bad_slab);
         std::fs::rename(&bad_path, tmp.path().join("moved.dat")).expect("move slab");
         std::fs::create_dir(&bad_path).expect("dir in place of slab");

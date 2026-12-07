@@ -41,7 +41,6 @@ mod block_store;
 mod dir_lock;
 mod error;
 mod frequency;
-mod lru;
 mod node_cache;
 mod store;
 mod util;

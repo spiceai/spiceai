@@ -16,6 +16,7 @@ chrono.workspace = true
 crc-fast.workspace = true
 fs4.workspace = true
 futures.workspace = true
+lru.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
 snafu.workspace = true

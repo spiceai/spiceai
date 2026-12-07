@@ -365,6 +365,7 @@ logos = "0.16.1"
 # tests; compiled only under `RUSTFLAGS="--cfg cayenne_loom"` (a cfg-gated
 # dev-dependency), so it never enters normal builds.
 loom = "0.7"
+lru = "0.16.4"
 mailparse = "0.16.1"
 moka = { version = "0.12", features = ["future"] }
 mongodb = { version = "3.5.2", features = ["openssl-tls"] }
