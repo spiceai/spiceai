@@ -704,6 +704,98 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
     assert_eq!(scan_sorted_ids(&provider).await, expected, "every row once");
 }
 
+/// A pinned append reads the snapshot it writes into and begins its write at
+/// final keys under the listing fence, which a compaction holds from its check
+/// for pinned writes through its flip. A compaction run between the append's
+/// read and its begin therefore cannot finish before the write begins, and
+/// once the write is open it declines, leaving the snapshot the append chose
+/// current. The subset rewrite of a table with a primary key takes no
+/// `write_lock`, so only the fence holds it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_it_began_writing() {
+    let (provider, _uploads) = keyed_table("pinned_choice_and_begin").await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let snapshot_id = provider.get_current_snapshot_id();
+    let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot_id)
+        .await
+        .expect("list the current snapshot");
+    assert_eq!(files.len(), 4, "premise: one file per append");
+    let compactor = provider.clone_for_write();
+    let source = snapshot_id.clone();
+    // Signals once the compaction has encoded its output and is about to take
+    // the fence, so the window below starts at its commit, not its encode.
+    let (at_commit_tx, at_commit_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = at_commit_tx.send(());
+        })
+    }));
+    let (compaction_tx, compaction_rx) = tokio::sync::oneshot::channel();
+    *provider.test_append_target_chosen_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let mut compaction = tokio::spawn(async move {
+                let candidate = CompactionCandidate {
+                    tier: crate::provider::compaction::Tier::Small,
+                    paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
+                    total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
+                };
+                compactor
+                    .rewrite_current_snapshot_small_file_subset(
+                        &candidate, &files, &source, generation,
+                    )
+                    .await
+            });
+            let reached_commit =
+                tokio::time::timeout(std::time::Duration::from_secs(30), at_commit_rx)
+                    .await
+                    .is_ok_and(|reached| reached.is_ok());
+            // A compaction the fence does not hold off commits well within the
+            // window; one it holds off is still waiting when the window ends.
+            let finished_inside = tokio::time::timeout(COMMIT_WINDOW, &mut compaction)
+                .await
+                .ok();
+            let _ = compaction_tx.send((reached_commit, finished_inside, compaction));
+        })
+    }));
+    let (target, write) = provider
+        .begin_append_into_current_snapshot(
+            "_staging/pinned_choice",
+            crate::provider::uncommitted_files::FinalKeyTarget::Pinned,
+        )
+        .await;
+    let write = write.expect("premise: the table writes at final keys");
+    let (reached_commit, finished_inside, compaction) = compaction_rx
+        .await
+        .expect("the append chose its snapshot and the hook started a compaction");
+    let finished_before_the_write_began = finished_inside.is_some();
+    let compacted = match finished_inside {
+        Some(result) => result,
+        None => compaction.await,
+    }
+    .expect("the compaction task ran")
+    .expect("the compaction pass runs");
+    let current = provider.get_current_snapshot_id();
+    let held_off = provider.pinned_final_key_append_open_into(&target);
+    drop(write);
+    assert_eq!(
+        (
+            target == snapshot_id,
+            reached_commit,
+            finished_before_the_write_began,
+            compacted,
+            current == snapshot_id,
+            held_off,
+        ),
+        (true, true, false, false, true, true),
+        "(chose the current snapshot, compaction reached its commit, finished before the write \
+         began, committed, snapshot unchanged, the pinned write holds it off)"
+    );
+}
+
 /// Whether `condition` holds within five seconds, polled every millisecond.
 async fn holds_soon(condition: impl Fn() -> bool) -> bool {
     for _ in 0..5_000 {
@@ -844,8 +936,103 @@ async fn a_dropped_staged_append_does_not_block_compaction_of_its_snapshot() {
     assert_the_compaction_commits_after_the_stopped_write(&provider, &snapshot, 0..200).await;
 }
 
-/// A table without a primary key, whose streamed appends follow the current
-/// snapshot. Four small files qualify a small-file pass.
+/// A staged append, as a dual write begins one, writes at final keys into the
+/// current snapshot and stays pinned to it until it commits. A rewrite run
+/// while it is open does not replace that snapshot under it: the rewrite
+/// declines, or waits for the `write_lock` the append holds, and once the
+/// append commits every row is there once, now and after a reopen.
+async fn assert_a_rewrite_leaves_a_staged_append_its_snapshot(name: &str, rewrite: Rewrite) {
+    // `begin_staged_append` takes tables on position deletes: no primary key.
+    let (provider, _uploads) = table_with(
+        name,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let snapshot = provider.get_current_snapshot_id();
+    let staged = provider
+        .begin_staged_append(single_batch_stream(rows(1_000..1_050)), 1)
+        .await
+        .expect("stage the append");
+    assert!(
+        provider.pinned_final_key_append_open_into(&snapshot),
+        "premise: the staged append is pinned to the current snapshot"
+    );
+    let compactor = provider.clone_for_write();
+    let mut compaction = tokio::spawn(async move {
+        match rewrite {
+            Rewrite::Full => {
+                compactor
+                    .rewrite_current_snapshot_for_compaction_tracked(None)
+                    .await
+            }
+            Rewrite::Subset => rewrite_the_first_two_files(&compactor).await,
+        }
+    });
+    let finished_while_open = tokio::time::timeout(COMMIT_WINDOW, &mut compaction)
+        .await
+        .ok()
+        .map(|joined| {
+            joined
+                .expect("the compaction task ran")
+                .expect("the compaction pass runs")
+        });
+    let kept_while_open = provider.get_current_snapshot_id() == snapshot;
+    let committed = staged.commit().await;
+    let compacted_while_open = match finished_while_open {
+        Some(compacted) => compacted,
+        None => {
+            compaction
+                .await
+                .expect("the compaction task ran")
+                .expect("the compaction pass runs");
+            false
+        }
+    };
+    assert!(
+        committed.is_ok(),
+        "the staged append commits after the {rewrite:?} rewrite: {committed:?}"
+    );
+    assert_eq!(
+        (kept_while_open, compacted_while_open),
+        (true, false),
+        "(the snapshot stays current while the staged append is open, the {rewrite:?} rewrite \
+         committed while it was open)"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).chain(1_000..1_050).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, expected, "every row once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_rewrite_leaves_a_staged_append_its_snapshot() {
+    assert_a_rewrite_leaves_a_staged_append_its_snapshot(
+        "full_rewrite_pinned_staged",
+        Rewrite::Full,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_leaves_a_staged_append_its_snapshot() {
+    assert_a_rewrite_leaves_a_staged_append_its_snapshot(
+        "subset_rewrite_pinned_staged",
+        Rewrite::Subset,
+    )
+    .await;
+}
+
+/// A table without a primary key, whose streamed appends follow rewrites. Four
+/// small files qualify a small-file pass.
 async fn keyless_table(name: &str) -> (CayenneTableProvider, Arc<HeldUploads>) {
     let (provider, uploads) = table_with(
         name,

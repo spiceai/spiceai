@@ -425,17 +425,19 @@ async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
     let placed = Placed::seeded("follows_only_a_rewrite").await;
     let provider = &placed.provider;
     let source = provider.get_current_snapshot_id();
-    let mut writes = Vec::new();
-    let mut begin = async |key: &str, target: FinalKeyTarget| {
+    let begin = async |key: &str, target: FinalKeyTarget| {
         let (snapshot, write) = provider
             .begin_append_into_current_snapshot(key, target)
             .await;
-        writes.push(write.expect("precondition: the table writes at final keys"));
-        snapshot
+        (
+            snapshot,
+            write.expect("precondition: the table writes at final keys"),
+        )
     };
+    let (target, after_rewrite) =
+        begin("_staging/after_rewrite", FinalKeyTarget::FollowsRewrites).await;
     assert_eq!(
-        begin("_staging/after_rewrite", FinalKeyTarget::FollowsRewrites).await,
-        source,
+        target, source,
         "an append begins against the current snapshot"
     );
 
@@ -444,18 +446,14 @@ async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
         provider.final_key_write_may_follow("_staging/after_rewrite", "rewritten"),
         "an append follows a rewrite to its new snapshot"
     );
-    assert_eq!(
-        begin(
-            "_staging/after_replacement",
-            FinalKeyTarget::FollowsRewrites
-        )
-        .await,
-        "rewritten"
-    );
-    assert_eq!(
-        begin("_staging/pinned", FinalKeyTarget::Pinned).await,
-        "rewritten"
-    );
+    let (target, after_replacement) = begin(
+        "_staging/after_replacement",
+        FinalKeyTarget::FollowsRewrites,
+    )
+    .await;
+    assert_eq!(target, "rewritten");
+    let (target, pinned) = begin("_staging/pinned", FinalKeyTarget::Pinned).await;
+    assert_eq!(target, "rewritten");
     let stale = provider
         .begin_append_into_new_snapshot("_staging/stale", &source)
         .expect("precondition: the table writes at final keys");
@@ -464,9 +462,11 @@ async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
         "an append that began against a snapshot no longer current never moves"
     );
     provider.update_current_snapshot_id_after_rewrite("rewritten_again");
+    // A reload that finds the snapshot it already serves replaces no rows.
+    provider.update_current_snapshot_id("rewritten_again");
     assert!(
         provider.final_key_write_may_follow("_staging/after_replacement", "rewritten_again"),
-        "an append follows every rewrite while it writes"
+        "an append follows every rewrite while it writes, and a reload to the same snapshot"
     );
     assert!(
         !provider.final_key_write_may_follow("_staging/pinned", "rewritten_again"),
@@ -490,16 +490,94 @@ async fn an_append_follows_only_a_rewrite_to_a_new_snapshot() {
         !provider.final_key_write_may_follow("_staging/unknown", "replaced"),
         "a write not at final keys never moves"
     );
+    drop(pinned);
     assert!(
         provider.pinned_final_key_append_open_into("rewritten"),
-        "an append that can no longer follow holds off a rewrite of its snapshot"
+        "an append the replacement left unable to follow holds off a rewrite of its snapshot"
     );
-    drop(stale);
-    drop(writes);
+    drop((stale, after_rewrite, after_replacement));
     assert!(
         !provider
             .uncommitted_files
             .has_final_key_write_into("rewritten"),
         "dropping the guards ends the writes"
+    );
+}
+
+/// An append asked to commit into a snapshot it cannot follow into fails with
+/// a write conflict, which its caller may retry, when it began to follow
+/// rewrites and a replacement other than a rewrite landed since; a pinned
+/// append asked to commit elsewhere is a caller's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_a_replacement_left_unable_to_follow_conflicts() {
+    let placed = Placed::seeded("unable_to_follow_conflicts").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let (_, following) = provider
+        .begin_append_into_current_snapshot("_staging/following", FinalKeyTarget::FollowsRewrites)
+        .await;
+    let (_, pinned) = provider
+        .begin_append_into_current_snapshot("_staging/pinned", FinalKeyTarget::Pinned)
+        .await;
+    provider.update_current_snapshot_id("replaced");
+    let following_outcome = provider
+        .commit_final_key_write("_staging/following", &source, "replaced")
+        .await;
+    let pinned_outcome = provider
+        .commit_final_key_write("_staging/pinned", &source, "replaced")
+        .await;
+    assert!(
+        matches!(following_outcome, Err(Error::WriteConflict { .. })),
+        "a following append the replacement stranded conflicts: {following_outcome:?}"
+    );
+    assert!(
+        matches!(pinned_outcome, Err(Error::Internal { .. })),
+        "a pinned append asked to commit elsewhere is an internal error: {pinned_outcome:?}"
+    );
+    drop((following, pinned));
+}
+
+/// A provider opened over another's pins, as a reload's replacement is, shares
+/// its record of the files writes have uploaded, so it sees the other
+/// provider's open writes. Such a write publishes through the provider that
+/// began it, whose current snapshot the replacement's rewrites never move, so
+/// the replacement counts it as pinned, even while its own snapshot lineage
+/// reads the same as the other provider's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_opened_over_anothers_pins_counts_its_open_writes_as_pinned() {
+    let placed = Placed::seeded("replacement_counts_writes_pinned").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let (target, write) = provider
+        .begin_append_into_current_snapshot("_staging/replaced", FinalKeyTarget::FollowsRewrites)
+        .await;
+    let write = write.expect("precondition: the table writes at final keys");
+    assert_eq!(
+        target, source,
+        "precondition: the write began in the current snapshot"
+    );
+    let followed_before = !provider.pinned_final_key_append_open_into(&source);
+    provider.quiesce().await;
+    let catalog = Placed::open_catalog(&placed.bucket).await;
+    let ctx = SessionContext::new();
+    let replacement = Placed::builder(&placed.bucket, &placed.data_url, Arc::new(catalog), &ctx)
+        .with_snapshot_dir_pins(provider.snapshot_dir_pins())
+        .open(placed.name)
+        .await
+        .expect("open the replacement over the pins");
+    let same_snapshot = replacement.get_current_snapshot_id() == source;
+    let pinned_in_replacement = replacement.pinned_final_key_append_open_into(&source);
+    drop(write);
+    let pinned_after_it_ends = replacement.pinned_final_key_append_open_into(&source);
+    assert_eq!(
+        (
+            followed_before,
+            same_snapshot,
+            pinned_in_replacement,
+            pinned_after_it_ends
+        ),
+        (true, true, true, false),
+        "(the write may follow its own provider's rewrites, the replacement serves the same \
+         snapshot, the replacement counts the write as pinned, and not once it ends)"
     );
 }

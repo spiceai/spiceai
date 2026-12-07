@@ -91,7 +91,7 @@ use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
 };
 use crate::provider::sink::CayenneDataSink;
-use crate::provider::{Error, InternalSnafu, Result};
+use crate::provider::{Error, InternalSnafu, Result, WriteConflictSnafu};
 use crate::resource_starvation::ResourceStarvationTracker;
 use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Int64Array};
 use arrow::record_batch::RecordBatch;
@@ -3972,7 +3972,8 @@ pub struct CayenneTableProvider {
     /// append at its final keys may commit into a snapshot a rewrite published
     /// while it wrote, but not into one that replaced the rows it was appended
     /// to ([`Self::final_key_write_may_follow`]). Bumped after the id changes,
-    /// under the id's write lock.
+    /// under the id's write lock; a reload that finds the snapshot already
+    /// current replaces nothing and leaves it.
     snapshot_lineage: Arc<AtomicU64>,
     /// Side-channel carrying `(snapshot_id, ObjectMeta of moved files)` from a
     /// current-snapshot staged move, so the next
@@ -8598,7 +8599,7 @@ impl CayenneTableProvider {
             let current = self.current_snapshot_id.read();
             (
                 current.clone(),
-                self.snapshot_lineage.load(Ordering::Acquire),
+                super::uncommitted_files::SnapshotLineageStamp::read(&self.snapshot_lineage),
             )
         };
         #[cfg(test)]
@@ -8649,10 +8650,8 @@ impl CayenneTableProvider {
     /// seen, or after the flip, where it writes into the new snapshot, and waits
     /// for no writer.
     pub(crate) fn pinned_final_key_append_open_into(&self, source_snapshot_id: &str) -> bool {
-        self.uncommitted_files.has_pinned_final_key_write_into(
-            source_snapshot_id,
-            self.snapshot_lineage.load(Ordering::Acquire),
-        )
+        self.uncommitted_files
+            .has_pinned_final_key_write_into(source_snapshot_id, &self.snapshot_lineage)
     }
 
     /// Whether the append `staging_snapshot_id`, writing at its final keys, may
@@ -8679,7 +8678,8 @@ impl CayenneTableProvider {
     /// ([`Self::is_flat`]), and every replacement of the current snapshot since
     /// it began was a rewrite, which keeps the rows it appends to
     /// ([`Self::snapshot_lineage`]). False for a write pinned to its snapshot,
-    /// and once the write ends.
+    /// for one another provider began, whose rewrites this table does not
+    /// publish, and once the write ends.
     fn final_key_write_follows_rewrites(&self, staging_snapshot_id: &str) -> bool {
         let Some(directory) = self
             .uncommitted_files
@@ -8690,8 +8690,7 @@ impl CayenneTableProvider {
         Self::is_flat(&self.table_metadata.path, &directory)
             && self
                 .uncommitted_files
-                .final_key_lineage(staging_snapshot_id)
-                == Some(self.snapshot_lineage.load(Ordering::Acquire))
+                .final_key_write_follows(staging_snapshot_id, &self.snapshot_lineage)
     }
 
     /// Whether the staged append `staging_snapshot_id` writes at final keys and
@@ -12952,16 +12951,28 @@ impl CayenneTableProvider {
         directory: &str,
         target_snapshot_id: &str,
     ) -> Result<()> {
-        ensure!(
-            directory == target_snapshot_id
-                || self.final_key_write_may_follow(write_key, target_snapshot_id),
-            InternalSnafu {
+        if directory != target_snapshot_id
+            && !self.final_key_write_may_follow(write_key, target_snapshot_id)
+        {
+            // A write begun to follow rewrites that a replacement other than a
+            // rewrite has stranded conflicts, and its caller retries it; any
+            // other mismatch is a caller's error.
+            ensure!(
+                !self
+                    .uncommitted_files
+                    .final_key_write_began_following(write_key),
+                WriteConflictSnafu {
+                    table: self.table_metadata.table_name.clone(),
+                }
+            );
+            return InternalSnafu {
                 table: self.table_metadata.table_name.clone(),
                 message: format!(
                     "An append wrote its data files into snapshot '{directory}' but was asked to commit them to snapshot '{target_snapshot_id}'"
                 ),
             }
-        );
+            .fail();
+        }
         // Under the listing fence, which a commit marked unknown held until it
         // was marked: the catalog may have replaced the snapshot this table
         // still serves as current, and a commit into it would name files no
@@ -39879,9 +39890,9 @@ impl CayenneTableProvider {
             let mut guard = self.current_snapshot_id.write();
             if guard.as_str() != new_snapshot_id {
                 *guard = new_snapshot_id.to_string();
-            }
-            if new_lineage {
-                self.snapshot_lineage.fetch_add(1, Ordering::Release);
+                if new_lineage {
+                    self.snapshot_lineage.fetch_add(1, Ordering::Release);
+                }
             }
         }
 

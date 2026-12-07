@@ -54,6 +54,7 @@ limitations under the License.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::RecordBatch;
 use datafusion::scalar::ScalarValue;
@@ -97,17 +98,47 @@ pub(crate) enum FinalKeyTarget {
     FollowsRewrites,
 }
 
+/// The snapshot lineage of the table that began a write which may follow
+/// rewrites ([`FinalKeyTarget::FollowsRewrites`]), as it read when the write
+/// began. The write publishes through that table, so only that table's
+/// rewrites publish snapshots it may commit into. The stamp therefore names
+/// the table's counter as well as its value: a provider opened over the same
+/// pins, which shares this record but keeps a counter of its own, never takes
+/// the write for one that may follow its rewrites, whatever its counter reads.
+/// See `CayenneTableProvider::final_key_write_may_follow`.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotLineageStamp {
+    counter: Arc<AtomicU64>,
+    value: u64,
+}
+
+impl SnapshotLineageStamp {
+    /// The value `counter` reads now.
+    pub(crate) fn read(counter: &Arc<AtomicU64>) -> Self {
+        Self {
+            counter: Arc::clone(counter),
+            value: counter.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether `counter` is the counter stamped and still reads the value
+    /// stamped.
+    fn is_current_in(&self, counter: &Arc<AtomicU64>) -> bool {
+        Arc::ptr_eq(&self.counter, counter) && self.value == counter.load(Ordering::Acquire)
+    }
+}
+
 /// One append writing its files at their final keys in `directory`.
 #[derive(Debug)]
 struct FinalKeyWrite {
     /// The snapshot directory the files are written into: the snapshot that was
     /// current when the write began, or the new snapshot it creates.
     directory: String,
-    /// The table's snapshot lineage when the write began, for a write that may
-    /// follow a rewrite of the snapshot it writes into
+    /// The snapshot lineage of the table that began the write, for a write that
+    /// may follow a rewrite of the snapshot it writes into
     /// ([`FinalKeyTarget::FollowsRewrites`]); `None` for a write pinned to that
-    /// snapshot. See `CayenneTableProvider::final_key_write_may_follow`.
-    lineage: Option<u64>,
+    /// snapshot.
+    lineage: Option<SnapshotLineageStamp>,
     files: BTreeMap<String, HeldFile>,
     /// The commit naming the files was accepted: discarding the write must
     /// not delete them.
@@ -174,7 +205,7 @@ impl FinalKeyWriteGuard {
         files: Arc<UncommittedFiles>,
         write_key: &str,
         directory: &str,
-        lineage: Option<u64>,
+        lineage: Option<SnapshotLineageStamp>,
     ) -> Self {
         files.begin_final_key_write(write_key, directory, lineage);
         Self {
@@ -270,14 +301,14 @@ impl UncommittedFiles {
     /// Starts the write `write_key`, which puts its files at their final keys in
     /// `directory`'s directory: from now on the files it closes are held under
     /// `write_key` (see [`Self::note`]) until it commits or is discarded.
-    /// `lineage` is the table's snapshot lineage when the write began, for a
-    /// write that may follow a rewrite of `directory`
+    /// `lineage` is the snapshot lineage of the table that began the write, as
+    /// it read then, for a write that may follow a rewrite of `directory`
     /// ([`FinalKeyTarget::FollowsRewrites`]), and `None` for one pinned to it.
     pub(crate) fn begin_final_key_write(
         &self,
         write_key: &str,
         directory: &str,
-        lineage: Option<u64>,
+        lineage: Option<SnapshotLineageStamp>,
     ) {
         self.final_key_writes.lock().insert(
             write_key.to_string(),
@@ -292,18 +323,27 @@ impl UncommittedFiles {
 
     /// Whether a write that puts its files at their final keys in `directory`'s
     /// directory, and can commit into that snapshot only, has begun and not yet
-    /// ended: one begun pinned to it ([`FinalKeyTarget::Pinned`]), or one begun
-    /// to follow rewrites at a lineage other than `lineage`, the table's now,
-    /// because a replacement other than a rewrite landed since. A pass that
-    /// replaces the snapshot while one is open leaves the write's files outside
-    /// the table and its commit refused. A write that may still follow a rewrite
-    /// ([`FinalKeyTarget::FollowsRewrites`]) is not counted: it commits into the
+    /// ended, as the table whose snapshot lineage is `lineage` sees it: one
+    /// begun pinned to it ([`FinalKeyTarget::Pinned`]), one begun to follow
+    /// rewrites at an earlier value of `lineage`, because a replacement other
+    /// than a rewrite landed since, and one another table began, which
+    /// `lineage`'s table does not publish. A pass that replaces the snapshot
+    /// while one is open leaves the write's files outside the table and its
+    /// commit refused. A write that may still follow the table's rewrites
+    /// ([`Self::final_key_write_follows`]) is not counted: it commits into the
     /// pass's snapshot.
-    pub(crate) fn has_pinned_final_key_write_into(&self, directory: &str, lineage: u64) -> bool {
-        self.final_key_writes
-            .lock()
-            .values()
-            .any(|write| write.directory == directory && write.lineage != Some(lineage))
+    pub(crate) fn has_pinned_final_key_write_into(
+        &self,
+        directory: &str,
+        lineage: &Arc<AtomicU64>,
+    ) -> bool {
+        self.final_key_writes.lock().values().any(|write| {
+            write.directory == directory
+                && !write
+                    .lineage
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.is_current_in(lineage))
+        })
     }
 
     /// Whether any write that puts its files at their final keys in
@@ -325,13 +365,29 @@ impl UncommittedFiles {
             .map(|write| write.directory.clone())
     }
 
-    /// The table's snapshot lineage the write `write_key` began at, when it
-    /// may follow a rewrite of the snapshot it writes into.
-    pub(crate) fn final_key_lineage(&self, write_key: &str) -> Option<u64> {
+    /// Whether the write `write_key` is open, began to follow rewrites of the
+    /// snapshot it writes into ([`FinalKeyTarget::FollowsRewrites`]) on the
+    /// table whose snapshot lineage is `lineage`, and that lineage reads now
+    /// what it read then.
+    pub(crate) fn final_key_write_follows(
+        &self,
+        write_key: &str,
+        lineage: &Arc<AtomicU64>,
+    ) -> bool {
         self.final_key_writes
             .lock()
             .get(write_key)
-            .and_then(|write| write.lineage)
+            .and_then(|write| write.lineage.as_ref())
+            .is_some_and(|stamp| stamp.is_current_in(lineage))
+    }
+
+    /// Whether the write `write_key` is open and began to follow rewrites
+    /// ([`FinalKeyTarget::FollowsRewrites`]), whether or not it still may.
+    pub(crate) fn final_key_write_began_following(&self, write_key: &str) -> bool {
+        self.final_key_writes
+            .lock()
+            .get(write_key)
+            .is_some_and(|write| write.lineage.is_some())
     }
 
     /// The commit naming the files of the write `write_key` was accepted.
@@ -664,27 +720,37 @@ mod tests {
     }
 
     /// Only a write that can commit into the snapshot it writes into and no
-    /// other holds off a pass that replaces that snapshot: one begun pinned, or
-    /// one begun to follow rewrites at a lineage the table has left. One that
-    /// may still follow a rewrite does not, and keeps its lineage until it
-    /// ends.
+    /// other holds off a pass that replaces that snapshot: one begun pinned,
+    /// one begun to follow rewrites at a lineage the table has left, and one
+    /// another table began, even while both tables' lineages read the same.
+    /// One that may still follow the table's rewrites does not, until it ends.
     #[test]
     fn only_a_final_key_write_that_cannot_follow_holds_off_its_snapshot() {
         let files = UncommittedFiles::default();
-        files.begin_final_key_write("_staging/f", "cur", Some(7));
-        assert!(!files.has_pinned_final_key_write_into("cur", 7));
-        assert!(files.has_pinned_final_key_write_into("cur", 8));
-        assert!(!files.has_pinned_final_key_write_into("other", 8));
-        assert_eq!(files.final_key_lineage("_staging/f"), Some(7));
+        let lineage = Arc::new(AtomicU64::new(7));
+        let other_table = Arc::new(AtomicU64::new(7));
+        files.begin_final_key_write(
+            "_staging/f",
+            "cur",
+            Some(SnapshotLineageStamp::read(&lineage)),
+        );
+        assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(files.final_key_write_follows("_staging/f", &lineage));
+        assert!(files.has_pinned_final_key_write_into("cur", &other_table));
+        assert!(!files.final_key_write_follows("_staging/f", &other_table));
+        assert!(!files.has_pinned_final_key_write_into("other", &other_table));
         files.begin_final_key_write("_staging/p", "cur", None);
-        assert!(files.has_pinned_final_key_write_into("cur", 7));
-        assert!(!files.has_pinned_final_key_write_into("other", 7));
-        assert_eq!(files.final_key_lineage("_staging/p"), None);
+        assert!(files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.has_pinned_final_key_write_into("other", &lineage));
+        assert!(!files.final_key_write_follows("_staging/p", &lineage));
         files.end_final_key_write("_staging/p");
-        assert!(!files.has_pinned_final_key_write_into("cur", 7));
+        assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        lineage.fetch_add(1, Ordering::Release);
+        assert!(files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.final_key_write_follows("_staging/f", &lineage));
         files.end_final_key_write("_staging/f");
-        assert!(!files.has_pinned_final_key_write_into("cur", 8));
-        assert_eq!(files.final_key_lineage("_staging/f"), None);
+        assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.final_key_write_follows("_staging/f", &lineage));
     }
 
     #[test]
