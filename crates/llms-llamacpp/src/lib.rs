@@ -5585,6 +5585,9 @@ mod tests {
         content: serde_json::Value,
     ) -> std::result::Result<String, OpenAIError> {
         let mut request = weather_tools("auto");
+        // gpt-oss's template renders each tool's description and fails on a tool without one.
+        request["tools"][0]["function"]["description"] =
+            serde_json::json!("Gets the weather in a city.");
         request["model"] = serde_json::json!("templated");
         request["messages"] = serde_json::json!([
             { "role": "user", "content": "Weather in Paris?" },
