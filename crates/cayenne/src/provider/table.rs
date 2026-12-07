@@ -1895,7 +1895,7 @@ pub(crate) async fn reserve_sequences_in(
     // wrote the dataset) refuses before it changes anything.
     if !allocator.writes.allows() {
         return Err(CatalogError::InvalidOperationNoSource {
-            message: crate::metastore::object_native::not_writer_message(table_name),
+            message: allocator.writes.refusal_during_write(table_name),
         });
     }
 
@@ -4102,6 +4102,10 @@ pub struct CayenneTableProvider {
     /// so CDC catch-up bursts do not synchronously pay metastore/listing work
     /// on every append.
     post_write_maintenance: Arc<PostWriteMaintenance>,
+    /// Digests of a new snapshot's files computed before its commit takes the
+    /// publication locks (see [`Self::prehash_new_snapshot_digests`]), by
+    /// `(snapshot id, file name)`, taken by the commit that names the files.
+    prehashed_digests: Arc<parking_lot::Mutex<HashMap<(String, String), String>>>,
     /// Holds the single superseded-snapshot-dir sweep slot: set before the task
     /// spawns and released when it finishes, so a burst of commits produces one
     /// sweep.
@@ -10375,7 +10379,8 @@ impl CayenneTableProvider {
     /// The manifest of `snapshot_id`, a protected snapshot this write has just
     /// written under a new id and publishes at `sequence`, for the commit that
     /// makes it live to name; empty for a table outside the object-native
-    /// location, which the post-write rebuild records. Such a table scans only
+    /// location that records no data-file digests, which the post-write rebuild
+    /// records. A table in the object-native location scans only
     /// its manifest, so the files must be named no later than that commit. The
     /// range is `[sequence, sequence]`, as the post-write rebuild tags a
     /// protected snapshot, and the files are the ones this write put there (see
@@ -10386,11 +10391,42 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         sequence: i64,
     ) -> CatalogResult<Vec<SnapshotFile>> {
-        if !self.data_in_object_native_location() {
+        if self.data_in_object_native_location() {
+            return self
+                .uniform_snapshot_manifest_rows(snapshot_id, sequence, sequence)
+                .await;
+        }
+        if !self.records_data_file_digests() {
             return Ok(Vec::new());
         }
-        self.uniform_snapshot_manifest_rows(snapshot_id, sequence, sequence)
+        // A table that records digests names the files in the same commit too,
+        // each with the digest of the bytes this write just put there, so a crash
+        // before the post-write rebuild leaves no file for a later rebuild to
+        // hash as its baseline after it may have been damaged. The snapshot is
+        // new, so its directory holds only this write's files, none of which any
+        // snapshot records yet.
+        let files = self
+            .list_snapshot_files_with_sizes(snapshot_id)
             .await
+            .map_err(|e| CatalogError::InvalidOperation {
+                message: format!("Failed to list snapshot '{snapshot_id}' files for its manifest"),
+                source: Box::new(e),
+            })?;
+        let mut rows = Vec::with_capacity(files.len());
+        for (file_name, size) in &files {
+            rows.push(
+                self.manifest_row(
+                    snapshot_id,
+                    file_name,
+                    *size,
+                    (sequence, sequence),
+                    None,
+                    None,
+                )
+                .await,
+            );
+        }
+        Ok(rows)
     }
 
     /// Whether the commit that records `files` in `snapshot_id`'s manifest
@@ -10436,24 +10472,27 @@ impl CayenneTableProvider {
             .await
             .map_err(|source| Error::Catalog { source })?
             .unwrap_or(0);
-        let rows: Vec<SnapshotFile> = files
-            .iter()
-            .map(|(file_path, size)| {
-                let (row_count, recorded_statistics) =
-                    self.file_statistics_to_record(file_path, None);
-                SnapshotFile {
-                    table_id: table_id.clone(),
-                    snapshot_id: snapshot_id.to_string(),
-                    file_path: file_path.clone(),
-                    row_count,
-                    file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
-                    min_sequence: 0,
-                    max_sequence,
-                    digest: None,
-                    recorded_statistics,
-                }
-            })
-            .collect();
+        let records_digests = self.records_data_file_digests();
+        let mut rows: Vec<SnapshotFile> = Vec::with_capacity(files.len());
+        for (file_path, size) in files {
+            let (row_count, recorded_statistics) = self.file_statistics_to_record(file_path, None);
+            let digest = if records_digests {
+                self.data_file_digest(snapshot_id, file_path).await
+            } else {
+                None
+            };
+            rows.push(SnapshotFile {
+                table_id: table_id.clone(),
+                snapshot_id: snapshot_id.to_string(),
+                file_path: file_path.clone(),
+                row_count,
+                file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
+                min_sequence: 0,
+                max_sequence,
+                digest,
+                recorded_statistics,
+            });
+        }
         self.catalog
             .upsert_snapshot_files(&rows)
             .await
@@ -13481,6 +13520,7 @@ impl CayenneTableProvider {
             in_memory_sample_gate: Arc::new(SampleGate::default()),
             last_write_shape: Arc::new(AtomicU64::new(0)),
             post_write_maintenance: Arc::new(PostWriteMaintenance::default()),
+            prehashed_digests: Arc::default(),
             snapshot_cleanup_scheduled: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_pending: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_retry_scheduled: Arc::new(AtomicBool::new(false)),
@@ -16059,6 +16099,7 @@ impl CayenneTableProvider {
             in_memory_sample_gate: Arc::clone(&self.in_memory_sample_gate),
             last_write_shape: Arc::clone(&self.last_write_shape),
             post_write_maintenance: Arc::clone(&self.post_write_maintenance),
+            prehashed_digests: Arc::clone(&self.prehashed_digests),
             snapshot_cleanup_scheduled: Arc::clone(&self.snapshot_cleanup_scheduled),
             manifest_rebuild_pending: Arc::clone(&self.manifest_rebuild_pending),
             manifest_rebuild_retry_scheduled: Arc::clone(&self.manifest_rebuild_retry_scheduled),
@@ -28628,6 +28669,167 @@ impl CayenneTableProvider {
         self.context.integrity_checksums()
     }
 
+    /// Whether this table records a content digest for each data file it
+    /// publishes: always with `integrity_checksums` on, and by default for a
+    /// table whose data files sit in a local snapshot directory, where opening
+    /// the table verifies them (see
+    /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
+    /// reads the file back, so an object-store table does it only on request.
+    pub(crate) fn records_data_file_digests(&self) -> bool {
+        self.context.integrity_checksums()
+            || (self.context.data_file_digests()
+                && !self.data_in_store()
+                && !self.data_in_object_native_location())
+    }
+
+    /// The content digest of a published data file (see
+    /// [`super::file_digest`]), or `None` when it cannot be read. A local file
+    /// is hashed in chunks rather than read into memory whole.
+    pub(crate) async fn data_file_digest(
+        &self,
+        snapshot_id: &str,
+        file_name: &str,
+    ) -> Option<String> {
+        if let Some(digest) = self
+            .prehashed_digests
+            .lock()
+            .remove(&(snapshot_id.to_string(), file_name.to_string()))
+        {
+            return Some(digest);
+        }
+        let digest = if self.data_in_store() {
+            self.read_data_file_bytes(snapshot_id, file_name)
+                .await
+                .map(|bytes| super::file_digest::compute(&bytes))
+        } else {
+            let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
+            tokio::task::spawn_blocking(move || {
+                super::file_digest::compute_reader(Self::open_local_data_file(&path)?)
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|digest| digest)
+            .map_err(Error::from)
+        };
+        match digest {
+            Ok(digest) => Some(digest),
+            // A digest is a best-effort integrity aid; a transient read-back
+            // failure must not abort the commit. Leave it unset (the file stays
+            // unverifiable) and surface the miss.
+            Err(error) => {
+                tracing::warn!(
+                    table = self.table_metadata.table_name.as_str(),
+                    snapshot_id,
+                    file = file_name,
+                    %error,
+                    "could not read data file to compute integrity digest; leaving it unset",
+                );
+                None
+            }
+        }
+    }
+
+    /// Hash the files of `snapshot_id`, a new protected snapshot this write
+    /// commits next, before the commit takes the publication locks, so the
+    /// commit that names them with their digests
+    /// ([`Self::new_protected_snapshot_manifest`]) reads each digest from memory
+    /// instead of hashing while scans wait on the listing fence. Does nothing for
+    /// a table that does not name a protected snapshot's digested files in its
+    /// commit.
+    #[must_use = "the digests are dropped when the returned guard is"]
+    pub(crate) async fn prehash_new_snapshot_digests(&self, snapshot_id: &str) -> PrehashedDigests {
+        let guard = PrehashedDigests {
+            digests: Arc::clone(&self.prehashed_digests),
+            snapshot_id: snapshot_id.to_string(),
+        };
+        if self.data_in_object_native_location() || !self.records_data_file_digests() {
+            return guard;
+        }
+        let Ok(files) = self.list_snapshot_files_with_sizes(snapshot_id).await else {
+            return guard;
+        };
+        for (file_name, _) in files {
+            if let Some(digest) = self.data_file_digest(snapshot_id, &file_name).await {
+                self.prehashed_digests
+                    .lock()
+                    .insert((snapshot_id.to_string(), file_name), digest);
+            }
+        }
+        guard
+    }
+
+    /// The digests of the files a plain append staged in `staging_snapshot_id`,
+    /// as `(file name, size, digest)`, computed before the append takes the
+    /// publication locks. Empty unless the table records digests for files in
+    /// a local snapshot directory and the append moves its files at publish
+    /// (an append written at its final keys records its own manifest rows).
+    pub(crate) async fn hash_staged_plain_append(
+        &self,
+        staging_snapshot_id: &str,
+    ) -> Vec<(String, u64, String)> {
+        if self.data_in_store()
+            || self.data_in_object_native_location()
+            || !self.records_data_file_digests()
+            || self
+                .uncommitted_files
+                .final_key_directory(staging_snapshot_id)
+                .is_some()
+        {
+            return Vec::new();
+        }
+        let Ok(files) = self
+            .list_snapshot_dir_files_with_sizes(staging_snapshot_id)
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut hashed = Vec::with_capacity(files.len());
+        for (file_name, size) in files {
+            if let Some(digest) = self.data_file_digest(staging_snapshot_id, &file_name).await {
+                hashed.push((file_name, size, digest));
+            }
+        }
+        hashed
+    }
+
+    /// Records the files a plain append just moved into `snapshot_id` with the
+    /// digests [`Self::hash_staged_plain_append`] computed for them, before the
+    /// append is acknowledged, so a crash before post-write maintenance does
+    /// not leave an acknowledged file that no digest names. A rename keeps a
+    /// file's bytes, so its digest from staging is its digest here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error recording the rows reports.
+    pub(crate) async fn record_staged_plain_append_digests(
+        &self,
+        snapshot_id: &str,
+        hashed: Vec<(String, u64, String)>,
+    ) -> Result<()> {
+        if hashed.is_empty() {
+            return Ok(());
+        }
+        let _prehashed = PrehashedDigests {
+            digests: Arc::clone(&self.prehashed_digests),
+            snapshot_id: snapshot_id.to_string(),
+        };
+        let mut files = Vec::with_capacity(hashed.len());
+        {
+            let mut prehashed = self.prehashed_digests.lock();
+            for (file_name, size, digest) in hashed {
+                prehashed.insert((snapshot_id.to_string(), file_name.clone()), digest);
+                files.push((file_name, size));
+            }
+        }
+        self.record_files_in_manifest(snapshot_id, &files).await
+    }
+
+    /// Open a local data file for a read that streams or collects its bytes:
+    /// the one place a local dataset's data-file bytes are read for a digest.
+    fn open_local_data_file(path: &std::path::Path) -> std::io::Result<impl std::io::Read> {
+        std::fs::File::open(path)
+    }
+
     /// Read the full bytes of a published data file, for integrity-digest
     /// compute (at flush) or verification (before first read). `file_name` is
     /// the snapshot-relative name as returned by
@@ -28662,7 +28864,14 @@ impl CayenneTableProvider {
             Ok(bytes.to_vec())
         } else {
             let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
-            Ok(tokio::fs::read(path).await?)
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut Self::open_local_data_file(&path)?, &mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            Ok(bytes)
         }
     }
 
@@ -28870,8 +29079,12 @@ impl CayenneTableProvider {
         // A catalog that records footer statistics with the files reads it for
         // `Uniform` too: a file the snapshot already names keeps the statistics
         // its writer recorded.
+        // A table that records digests reads it too, so a re-listed file keeps
+        // the digest of its bytes as written: recomputing one from a file
+        // damaged since would record the damage as its true contents.
         let read_existing = matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. })
-            || self.records_file_statistics();
+            || self.records_file_statistics()
+            || self.records_data_file_digests();
         let existing: std::collections::HashMap<String, SnapshotFile> = if read_existing {
             self.catalog
                 .get_snapshot_files(&table_id, snapshot_id)
@@ -28888,9 +29101,39 @@ impl CayenneTableProvider {
         // already recorded for this (snapshot, file) is reused rather than
         // recomputed — bounding the whole-file read-back to a file's first
         // appearance.
+        // A compaction links the files it keeps into a snapshot with no manifest
+        // yet, under the names they had. Their bytes are the ones already
+        // recorded, so they keep the digest recorded for that name and size in
+        // the snapshot they came from instead of being hashed again: hashing a
+        // file damaged since it was recorded would accept the damage.
+        // A file written before digests were recorded is in the same state in the
+        // new snapshot: it has no digest, and is not hashed here. Only a snapshot
+        // with no manifest yet (a compaction's or an overwrite's output, a new
+        // protected snapshot) can hold a linked file, so a snapshot that has one,
+        // as the current snapshot an append adds to does, never pays for the
+        // lookup.
+        let known_digests: std::collections::HashMap<(String, i64), Option<String>> =
+            if self.records_data_file_digests() && existing.is_empty() && !files.is_empty() {
+                let mut known = std::collections::HashMap::new();
+                for file in self.catalog.get_all_snapshot_files(&table_id).await? {
+                    let entry = known
+                        .entry((file.file_path, file.file_size_bytes))
+                        .or_insert(None);
+                    if file.digest.is_some() {
+                        *entry = file.digest;
+                    }
+                }
+                known
+            } else {
+                std::collections::HashMap::new()
+            };
+
         let mut replacement = Vec::with_capacity(files.len());
         for (file_name, size) in &files {
             let existing_entry = existing.get(file_name);
+            let known_digest = known_digests
+                .get(&(file_name.clone(), i64::try_from(*size).unwrap_or(i64::MAX)))
+                .cloned();
             let (min_sequence, max_sequence) = match tag {
                 ManifestSequenceTag::Uniform { min, max } => (min, max),
                 // Preserve a compaction-authored merged range; for a brand-new
@@ -28911,6 +29154,7 @@ impl CayenneTableProvider {
                     *size,
                     (min_sequence, max_sequence),
                     existing_entry,
+                    known_digest,
                 )
                 .await,
             );
@@ -28945,7 +29189,14 @@ impl CayenneTableProvider {
 
     /// The manifest row of `file_name` (`size` bytes) in `snapshot_id`, tagged
     /// with the commit-sequence range `sequences`. `existing` is the snapshot's
-    /// committed row for the file, if it names it already.
+    /// committed row for the file, if it names it already. `known_digest` is
+    /// another snapshot's record for a file of this name and size: `None` when no
+    /// snapshot records one, `Some(None)` for a file written before digests were
+    /// recorded.
+    #[expect(
+        clippy::option_option,
+        reason = "no record, a record without a digest, and a digest are three different cases"
+    )]
     async fn manifest_row(
         &self,
         snapshot_id: &str,
@@ -28953,9 +29204,16 @@ impl CayenneTableProvider {
         size: u64,
         (min_sequence, max_sequence): (i64, i64),
         existing: Option<&SnapshotFile>,
+        known_digest: Option<Option<String>>,
     ) -> SnapshotFile {
         let table_id = self.table_metadata.table_id.clone();
-        let existing_digest = existing.and_then(|row| row.digest.clone());
+        // What is already recorded for this file settles its digest, including
+        // that it has none: a row without one is a file written before digests
+        // were recorded, and hashing it now would take whatever it holds at this
+        // moment as its true contents, on the commit path. Only a file no row
+        // names, in this snapshot or in the one a compaction linked it from, is
+        // hashed.
+        let recorded_digest = existing.map(|row| row.digest.clone()).or(known_digest);
         // Any table but one whose writers record statistics reuses the count
         // the scan path persisted for this exact (snapshot, file); the manifest
         // entry is a hint until the manifest becomes the scan's file source, so
@@ -28977,25 +29235,10 @@ impl CayenneTableProvider {
         // file (preserved even when the feature is now off, so toggling off
         // never wipes it); otherwise compute one from the file bytes when
         // the feature is on.
-        let digest = if let Some(existing_digest) = existing_digest {
-            Some(existing_digest)
-        } else if self.context.integrity_checksums() {
-            match self.read_data_file_bytes(snapshot_id, file_name).await {
-                Ok(bytes) => Some(super::file_digest::compute(&bytes)),
-                // A digest is a best-effort integrity aid; a transient
-                // read-back failure must not abort the commit. Leave it
-                // unset (the file stays unverifiable) and surface the miss.
-                Err(error) => {
-                    tracing::warn!(
-                        table = self.table_metadata.table_name.as_str(),
-                        snapshot_id,
-                        file = file_name,
-                        %error,
-                        "could not read data file to compute integrity digest; leaving it unset",
-                    );
-                    None
-                }
-            }
+        let digest = if let Some(recorded_digest) = recorded_digest {
+            recorded_digest
+        } else if self.records_data_file_digests() {
+            self.data_file_digest(snapshot_id, file_name).await
         } else {
             None
         };
@@ -29054,8 +29297,15 @@ impl CayenneTableProvider {
         let mut rows = Vec::with_capacity(files.len());
         for (file_name, size) in files {
             rows.push(
-                self.manifest_row(snapshot_id, file_name, *size, (sequence, sequence), None)
-                    .await,
+                self.manifest_row(
+                    snapshot_id,
+                    file_name,
+                    *size,
+                    (sequence, sequence),
+                    None,
+                    None,
+                )
+                .await,
             );
         }
         rows
@@ -37411,6 +37661,26 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// Refuse a write this table may not make now, before any of it is
+    /// planned: another instance writes the dataset, or this one may not write
+    /// from this table yet (see [`crate::catalog::DataWriteGate::refusal`]).
+    /// Refused here, the write changes nothing and leaves nothing behind;
+    /// later checks (sequence reservation, the gated store) stay for a gate
+    /// that closes after planning.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, as an execution error, when this table may not write now.
+    pub fn ensure_writes_allowed(&self) -> datafusion_common::Result<()> {
+        if self.table_writes.allows() {
+            Ok(())
+        } else {
+            Err(DataFusionError::Execution(
+                self.table_writes.refusal(&self.table_metadata.table_name),
+            ))
+        }
+    }
+
     /// How long a replica's scan view serves queries before a query confirms
     /// the head again. Zero by default: every query serves at least each commit
     /// acknowledged before it started, waiting for the first view whose head
@@ -41018,6 +41288,17 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
+            // A write that holds this table's `write_lock` and reads the table
+            // (an UPDATE rereads its rows under the lock) may not write it now:
+            // refuse the write rather than wait for the lock it holds. The
+            // write is already running, and a dual-write has changed its
+            // source by now, so the refusal does not say nothing changed.
+            if super::write_lock_held::holds(&self.write_lock) {
+                return Err(DataFusionError::Execution(
+                    self.table_writes
+                        .refusal_during_write(&self.table_metadata.table_name),
+                ));
+            }
             let guard = self.write_lock.lock().await;
             // A confirmation that found the location unreachable after this
             // query arrived answers this query too: its read went unanswered
@@ -50597,6 +50878,7 @@ impl TableProvider for CayenneTableProvider {
         input: Arc<dyn ExecutionPlan>,
         overwrite: InsertOp,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.ensure_writes_allowed()?;
         let is_s3 = self.data_in_store();
 
         if is_s3 {
@@ -50655,6 +50937,7 @@ impl TableProvider for CayenneTableProvider {
         _state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.ensure_writes_allowed()?;
         if self.file_based_deletes_preferred(&filters) {
             // Inline checkpoint and protected-snapshot listings are resolved
             // inside `FileBasedDeletionSink::delete_from`'s `write_lock` hold —
@@ -50705,6 +50988,10 @@ impl TableProvider for CayenneTableProvider {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        // Before anything else: on a table that may not write, the scan below
+        // confirms the dataset head under `write_lock`, which the update's
+        // execution already holds.
+        self.ensure_writes_allowed()?;
         let schema = self.schema();
         let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
             self.clone_for_write(),
@@ -52439,6 +52726,23 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
 
     fn mem_tier_checkpoint_target_name(&self) -> &str {
         &self.table_metadata.table_name
+    }
+}
+
+/// The digests [`CayenneTableProvider::prehash_new_snapshot_digests`] computed
+/// for one snapshot. Dropping it drops whichever of them no commit took, on
+/// every exit of the commit, an error included, so an abandoned snapshot
+/// leaves nothing in the table's cache.
+pub(crate) struct PrehashedDigests {
+    digests: Arc<parking_lot::Mutex<HashMap<(String, String), String>>>,
+    snapshot_id: String,
+}
+
+impl Drop for PrehashedDigests {
+    fn drop(&mut self) {
+        self.digests
+            .lock()
+            .retain(|(snapshot, _), _| *snapshot != self.snapshot_id);
     }
 }
 
@@ -73536,6 +73840,291 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A plain append on a local table names the files it moved into the
+    /// current snapshot, with their digests, before it is acknowledged, so a
+    /// crash before post-write maintenance leaves no acknowledged file that no
+    /// digest names.
+    #[tokio::test]
+    async fn a_plain_append_records_its_digests_before_post_write_maintenance() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog created"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let options = CreateTableOptions {
+            table_name: "plain_append_digest".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: data_dir,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        };
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .create(options)
+            .await
+            .expect("table created");
+        // The post-write maintenance never runs, as after a crash right after
+        // the append is acknowledged.
+        let _hold = provider
+            .hold_post_write_maintenance()
+            .expect("no maintenance is scheduled yet");
+        let ids: Vec<i64> = (0..20_000).collect();
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &ids)).await;
+        let table_id = provider.table_metadata.table_id.clone();
+        let snapshot = provider.get_current_snapshot_id();
+        let listed = provider
+            .list_snapshot_dir_files_with_sizes(&snapshot)
+            .await
+            .expect("list the current snapshot");
+        assert!(!listed.is_empty(), "premise: the append wrote data files");
+        let rows = catalog
+            .get_snapshot_files(&table_id, &snapshot)
+            .await
+            .expect("manifest rows");
+        for (file_name, _) in &listed {
+            let row = rows
+                .iter()
+                .find(|row| &row.file_path == file_name)
+                .unwrap_or_else(|| panic!("the acknowledged file {file_name} is named: {rows:?}"));
+            assert!(row.digest.is_some(), "{file_name} has a digest: {row:?}");
+        }
+    }
+
+    /// A keyed append on a local table names its protected snapshot's files,
+    /// with their digests, in the commit that makes the snapshot live, so a crash
+    /// before the post-write rebuild leaves nothing for a later rebuild to hash
+    /// as its baseline after the files may have been damaged: the damage is found
+    /// on the open that follows.
+    #[tokio::test]
+    async fn a_keyed_append_commits_its_digests_before_post_write_maintenance() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog created"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let options = CreateTableOptions {
+            table_name: "keyed_commit_digest".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_dir,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        };
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .create(options)
+            .await
+            .expect("table created");
+        // The post-write maintenance never runs, as after a crash right after
+        // the commit.
+        let _hold = provider
+            .hold_post_write_maintenance()
+            .expect("no maintenance is scheduled yet");
+        let ids: Vec<i64> = (0..20_000).collect();
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &ids)).await;
+        let table_id = provider.table_metadata.table_id.clone();
+        let snapshot = provider
+            .protected_snapshots
+            .load_full()
+            .keys()
+            .next()
+            .cloned()
+            .expect("the upsert's protected snapshot");
+        let rows = catalog
+            .get_snapshot_files(&table_id, &snapshot)
+            .await
+            .expect("manifest rows");
+        assert!(!rows.is_empty(), "the commit names the snapshot's files");
+        assert!(
+            rows.iter().all(|row| row.digest.is_some()),
+            "every named file has a digest: {rows:?}"
+        );
+
+        let path = provider
+            .snapshot_dir_path_for(&snapshot)
+            .join(&rows[0].file_path);
+        let mut bytes = std::fs::read(&path).expect("read the file");
+        let size = bytes.len();
+        let start = size / 3;
+        for byte in &mut bytes[start..(start + 4096).min(size)] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&path, &bytes).expect("damage the file");
+        let error = catalog
+            .verify_existing_stored_data_files("keyed_commit_digest", true)
+            .await
+            .expect_err("the damaged file is rejected on open");
+        assert!(
+            error.to_string().contains(&rows[0].file_path),
+            "the error names the damaged file: {error}"
+        );
+    }
+
+    /// A file a compaction keeps, linked under its name into a snapshot with no
+    /// manifest yet, keeps the digest recorded for it, though it is damaged by
+    /// then: the new snapshot's row must not take the damaged bytes as the file's
+    /// true contents. The damage is then found on the open that follows. Fails if
+    /// the lookup of a recorded digest by file name and size is removed.
+    #[tokio::test]
+    async fn a_kept_file_linked_into_a_new_snapshot_keeps_its_recorded_digest() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog created"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let options = CreateTableOptions {
+            table_name: "kept_file_digest".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_dir,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        };
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .create(options)
+            .await
+            .expect("table created");
+        let ids: Vec<i64> = (0..20_000).collect();
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &ids)).await;
+        let table_id = provider.table_metadata.table_id.clone();
+        {
+            let _guard = provider.compaction_lock.write().await;
+            provider.rebuild_live_snapshot_manifests().await;
+        }
+        let (kept_snapshot, sequence) = provider
+            .protected_snapshots
+            .load_full()
+            .iter()
+            .next()
+            .map(|(id, sequence)| (id.clone(), *sequence))
+            .expect("the upsert's protected snapshot");
+        let rows = catalog
+            .get_snapshot_files(&table_id, &kept_snapshot)
+            .await
+            .expect("manifest rows");
+        let kept = rows.first().expect("a data file").clone();
+        let recorded = kept.digest.clone().expect("the digest recorded at write");
+
+        // The file is damaged without changing its size, as bit rot does.
+        let kept_path = provider
+            .snapshot_dir_path_for(&kept_snapshot)
+            .join(&kept.file_path);
+        let mut bytes = std::fs::read(&kept_path).expect("read the file");
+        let size = bytes.len();
+        let start = size / 3;
+        for byte in &mut bytes[start..(start + 4096).min(size)] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&kept_path, &bytes).expect("damage the file");
+
+        // A compaction keeps it: linked under its name into a fresh snapshot.
+        let new_snapshot = uuid::Uuid::now_v7().to_string();
+        provider
+            .link_or_copy_snapshot_files(&kept_snapshot, &new_snapshot, &[&kept.file_path])
+            .await
+            .expect("link the kept file");
+        assert_ne!(
+            provider
+                .data_file_digest(&new_snapshot, &kept.file_path)
+                .await,
+            Some(recorded.clone()),
+            "premise: the linked file's bytes are no longer the ones recorded"
+        );
+        provider
+            .upsert_snapshot_manifest_from_files(
+                &new_snapshot,
+                ManifestSequenceTag::Uniform {
+                    min: sequence,
+                    max: sequence,
+                },
+            )
+            .await
+            .expect("record the new snapshot");
+        let linked = catalog
+            .get_snapshot_files(&table_id, &new_snapshot)
+            .await
+            .expect("the new snapshot's rows");
+        assert_eq!(
+            linked
+                .iter()
+                .map(|row| row.digest.clone())
+                .collect::<Vec<_>>(),
+            vec![Some(recorded)],
+            "the kept file keeps the digest recorded for its bytes as written"
+        );
+
+        // The table opens on the new snapshot as it would after the compaction.
+        catalog
+            .set_current_snapshot(
+                &table_id,
+                &provider.get_current_snapshot_id(),
+                &new_snapshot,
+            )
+            .await
+            .expect("make it current");
+        let error = catalog
+            .verify_existing_stored_data_files("kept_file_digest", true)
+            .await
+            .expect_err("the damaged kept file is rejected on open");
+        assert!(
+            error.to_string().contains(&kept.file_path),
+            "the error names the damaged file: {error}"
+        );
     }
 
     /// The keep/delete decision both sweeps share. Covers the grace, the

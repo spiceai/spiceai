@@ -290,6 +290,14 @@ pub enum CatalogError {
         remedy: String,
     },
 
+    /// A table a Cayenne catalog reloads has data files that do not match the
+    /// files the metastore records for it, so serving it would answer queries
+    /// with wrong or missing rows. A catalog table has no source to reload from.
+    #[snafu(display(
+        "Cayenne catalog table '{table_name}' is not loaded: its data files do not match its Cayenne metastore ({damage}). Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
+    ))]
+    CatalogTableDataFilesDamaged { table_name: String, damage: String },
+
     #[snafu(display(
         "Failed to load table {table_name}: the datalake location changed from '{stored}' to '{configured}' while published datalake files exist. Revert 'cayenne_datalake_location' to '{stored}', or delete the acceleration and re-register the dataset to publish to the new location."
     ))]
@@ -324,6 +332,27 @@ pub enum CatalogError {
         "Failed to load table '{table_name}': it was created with 'cayenne_pk_conflict_detection: none', so it can hold more than one row per primary key, and the setting is now 'auto'. Applying 'auto' rebuilds the table from its source, which cannot be read on the table's schema yet. To keep using the existing data, set 'cayenne_pk_conflict_detection' back to 'none'. To apply 'auto', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     ))]
     PkConflictDetectionChangeHeld { table_name: String },
+
+    /// The table's partitions were written under different `partition_by` expressions
+    /// than the requested ones, and the caller keeps such a table rather than rebuilding
+    /// it. Its partitions cannot be served under the requested expressions, whose pruning
+    /// would skip rows, so the open is refused. The Cayenne accelerator reports this as
+    /// its own partitioning error, which names the data directories to rebuild from.
+    #[snafu(display(
+        "Failed to load table '{table_name}': its acceleration data was written partitioned by [{}], but `partition_by` is now [{}], and Cayenne does not re-partition existing acceleration data. Restore the `partition_by` it was written with, or rebuild the acceleration from its source. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        crate::metadata::stored_partition_by_entries(stored, stored_labels).join(", "),
+        requested.iter().map(|expression| crate::metadata::yaml_string(expression)).collect::<Vec<_>>().join(", ")
+    ))]
+    PartitionExpressionsChanged {
+        table_name: String,
+        /// The expressions the stored partitions were written with.
+        stored: Vec<String>,
+        /// The labels the stored partitions record, one per expression in `stored`;
+        /// empty when they are not known one to one (the table has no partitions).
+        stored_labels: Vec<String>,
+        /// The requested `partition_by` expressions.
+        requested: Vec<String>,
+    },
 
     #[snafu(display(
         "Table '{table_name}' metadata is invalid or corrupted. Delete the acceleration, and try again. {source}"
@@ -402,6 +431,17 @@ struct GateState {
     valid_until_ns: std::sync::atomic::AtomicU64,
     /// Whether writes are allowed, for whoever waits for a change of writer.
     changes: tokio::sync::watch::Sender<bool>,
+    /// Which instance writes the table and which this one is, for a leased
+    /// log ([`DataWriteGate::name_writers`]), so a refusal can name the writer.
+    names: std::sync::OnceLock<WriterNames>,
+}
+
+#[derive(Debug)]
+struct WriterNames {
+    /// The instance the lease names as the writer; `None` while not known.
+    writer: tokio::sync::watch::Receiver<Option<std::sync::Arc<str>>>,
+    /// This instance's identity in the lease.
+    own: std::sync::Arc<str>,
 }
 
 impl DataWriteGate {
@@ -413,6 +453,7 @@ impl DataWriteGate {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 valid_until_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
                 changes: tokio::sync::watch::Sender::new(allowed),
+                names: std::sync::OnceLock::new(),
             }),
             bound: None,
         }
@@ -474,6 +515,83 @@ impl DataWriteGate {
                     .valid_until_ns
                     .load(std::sync::atomic::Ordering::Acquire)
             })
+    }
+
+    /// Follow which instance writes the table (`writer`, by the identity its
+    /// lease names) and which identity is this instance's (`own`), so a
+    /// refusal names where to send the write. Set once, when the log opens.
+    pub fn name_writers(
+        &self,
+        writer: tokio::sync::watch::Receiver<Option<std::sync::Arc<str>>>,
+        own: std::sync::Arc<str>,
+    ) {
+        let named = self.state.names.set(WriterNames { writer, own });
+        debug_assert!(
+            named.is_ok(),
+            "a gate's writers are named once, as its log opens"
+        );
+    }
+
+    /// The error for a write this gate does not allow now, to `dataset`,
+    /// refused before any of it ran.
+    ///
+    /// While another instance writes the dataset, it names that instance: the
+    /// write never runs here, so the caller sends it there. Otherwise this
+    /// instance is the writer but may not write from this table now: it took
+    /// the dataset over after the table opened, or its lease could have lapsed
+    /// and it has not renewed it yet. A retry then succeeds once the table
+    /// reloads or the lease renews.
+    #[must_use]
+    pub fn refusal(&self, dataset: &str) -> String {
+        self.refusal_with(
+            dataset,
+            runtime_status::write_refused_off_writer_message,
+            crate::metastore::object_native::not_writer_message,
+        )
+    }
+
+    /// The error for a write this gate stopped while it ran, to `dataset`: a
+    /// check after planning, such as a sequence reservation, a data upload, or
+    /// an UPDATE's reread under the table's write lock. Unlike
+    /// [`Self::refusal`] it neither says that nothing changed nor asks for a
+    /// retry, because the write may already have changed something: a write
+    /// that commits in parts (a segmented streaming insert) may have committed
+    /// some of them, and a dual-write changes its source first.
+    #[must_use]
+    pub fn refusal_during_write(&self, dataset: &str) -> String {
+        self.refusal_with(
+            dataset,
+            runtime_status::write_stopped_off_writer_message,
+            runtime_status::write_stopped_unconfirmed_writer_message,
+        )
+    }
+
+    /// `off_writer` words the refusal while another instance writes `dataset`
+    /// (named when known), and `unconfirmed` while this instance is still
+    /// named its writer but may not write now.
+    fn refusal_with(
+        &self,
+        dataset: &str,
+        off_writer: fn(&str, Option<&str>) -> String,
+        unconfirmed: fn(&str) -> String,
+    ) -> String {
+        use std::sync::atomic::Ordering;
+        let another_writes = !self.state.allowed.load(Ordering::Acquire)
+            && !self.state.suspended.load(Ordering::Acquire);
+        if !another_writes {
+            return unconfirmed(dataset);
+        }
+        // A log with no lease that refuses writes is a replica.
+        let Some(names) = self.state.names.get() else {
+            return off_writer(dataset, None);
+        };
+        let writer = names.writer.borrow().clone();
+        match writer {
+            // This instance took the dataset over and opens its writes once
+            // every log of its write unit is ready.
+            Some(writer) if writer == names.own => unconfirmed(dataset),
+            writer => off_writer(dataset, writer.as_deref()),
+        }
     }
 
     /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]
@@ -1595,7 +1713,24 @@ pub trait MetadataCatalog: Send + Sync {
     /// are still on disk, with the non-rebuildable (`KeepStored`) handling:
     /// a missing snapshot directory or a resized file is an error, and files
     /// that are only missing are logged at WARN.
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()>;
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()>;
+
+    /// [`Self::verify_existing_stored_data_files`] for a table a Cayenne catalog
+    /// loads, worded for a table that has no source: damage that leaves rows
+    /// unreadable is [`CatalogError::CatalogTableDataFilesDamaged`], and files
+    /// that are only missing are logged at WARN.
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        self.verify_existing_stored_data_files(table_name, verify_digests)
+            .await
+    }
 
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured
