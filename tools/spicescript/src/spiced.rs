@@ -41,6 +41,11 @@ const ERROR_GRACE: Duration = Duration::from_secs(20);
 /// reported as loading.
 const SETTLE_AFTER_READY: Duration = Duration::from_secs(30);
 
+/// How long a `/metrics` scrape waits out `spiced`'s scrape limit (100 a
+/// minute) before failing: past a full minute's refill, a `429` is not a
+/// burst the harness caused.
+const METRICS_THROTTLE_WAIT: Duration = Duration::from_secs(90);
+
 pub struct Spiced {
     pub binary: PathBuf,
     pub dir: PathBuf,
@@ -669,9 +674,41 @@ impl Spiced {
     }
 
     /// The Prometheus exposition from `/metrics`.
+    ///
+    /// `spiced` limits `/metrics` to 100 scrapes a minute and answers past it
+    /// with `429` and a plain-text body, which reads as a scrape with no series
+    /// at all: a `mark-metrics` taken then records every counter as 0. A `429`
+    /// therefore waits for its `Retry-After` and scrapes again, for up to
+    /// [`METRICS_THROTTLE_WAIT`]; any other failure status is an error.
     pub async fn metrics(&self) -> Result<String> {
         let url = format!("{}://127.0.0.1:{}/metrics", self.scheme(), self.metrics);
-        Ok(self.http_client.get(url).send().await?.text().await?)
+        let deadline = tokio::time::Instant::now() + METRICS_THROTTLE_WAIT;
+        loop {
+            let response = self.http_client.get(&url).send().await?;
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map_or(Duration::from_secs(1), Duration::from_secs)
+                    .max(Duration::from_millis(100));
+                ensure!(
+                    tokio::time::Instant::now() + retry_after <= deadline,
+                    "spiced still refused /metrics with 429 Too Many Requests after {METRICS_THROTTLE_WAIT:?}"
+                );
+                tokio::time::sleep(retry_after).await;
+                continue;
+            }
+            let body = response.text().await?;
+            ensure!(
+                status.is_success(),
+                "spiced answered /metrics with {status}: {}",
+                body.trim()
+            );
+            return Ok(body);
+        }
     }
 
     /// Waits until the Flight port accepts connections. `spiced` answers HTTP
@@ -1707,6 +1744,94 @@ mod wait_exit_tests {
         assert!(
             waited < Duration::from_secs(5),
             "`exits:` with a 500ms timeout waited {waited:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod metrics_scrape_tests {
+    use super::Spiced;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves each of `responses` (a status line plus headers and body, as
+    /// sent) to one connection in turn, then stops accepting.
+    async fn serve(responses: Vec<&'static str>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a listener");
+        let port = listener.local_addr().expect("listener address").port();
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept a scrape");
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.expect("read the request");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write the response");
+                let _ = stream.shutdown().await;
+            }
+        });
+        port
+    }
+
+    fn instance(port: u16) -> Spiced {
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-metrics-scrape-{}-{port}",
+            std::process::id()
+        ));
+        let mut spiced = Spiced::new("spiced-not-run".into(), dir, BTreeMap::new())
+            .expect("create the instance");
+        spiced.metrics = port;
+        spiced
+    }
+
+    const THROTTLED: &str = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: text/plain\r\nretry-after: 1\r\ncontent-length: 42\r\nconnection: close\r\n\r\nToo many requests. Retry after 1 seconds.\n";
+
+    /// Regression test: a scrape `spiced` throttles is retried after its
+    /// `Retry-After`, never returned as an exposition with no series, which a
+    /// `mark-metrics` would record as every counter at 0.
+    #[tokio::test]
+    async fn a_throttled_scrape_waits_and_returns_the_next_exposition() {
+        let port = serve(vec![
+            THROTTLED,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 25\r\nconnection: close\r\n\r\nresults_cache_requests 1\n",
+        ])
+        .await;
+        let started = tokio::time::Instant::now();
+        let text = instance(port)
+            .metrics()
+            .await
+            .expect("the scrape after the throttle succeeds");
+        assert_eq!(text, "results_cache_requests 1\n");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the retry waited out Retry-After"
+        );
+    }
+
+    /// Any other failure status fails the scrape instead of being read as one.
+    #[tokio::test]
+    async fn a_failed_scrape_is_an_error() {
+        let port = serve(vec![
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 5\r\nconnection: close\r\n\r\nboom\n",
+        ])
+        .await;
+        let error = instance(port)
+            .metrics()
+            .await
+            .expect_err("a 500 is not an exposition");
+        assert_eq!(
+            error.to_string(),
+            "spiced answered /metrics with 500 Internal Server Error: boom"
         );
     }
 }
