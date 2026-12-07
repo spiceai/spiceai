@@ -123,7 +123,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `3e94f006304cd312674c2b7d841aeb0842ec3bfa` | `phillip/rest-oauth2-token-renewal` (TEMPORARY: spiceai/iceberg-rust#64) |
+| [iceberg-rust](#iceberg-rust) | `e346482a8afec23659874ad51d110332e51facda` | `spiceai-0.11.0-df-55` |
 | [llama.cpp](#llamacpp) | `75f065a6a4942bef1b1bf5bdef459102c98204e1` | `spiceai-v1.1.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
