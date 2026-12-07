@@ -91,7 +91,7 @@ use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
 };
 use crate::provider::sink::CayenneDataSink;
-use crate::provider::{Error, InternalSnafu, Result};
+use crate::provider::{Error, InternalSnafu, Result, WriteConflictSnafu};
 use crate::resource_starvation::ResourceStarvationTracker;
 use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Int64Array};
 use arrow::record_batch::RecordBatch;
@@ -3966,6 +3966,15 @@ pub struct CayenneTableProvider {
     /// Unlike [`Self::new_files_since_last_compaction`] this tracks ONLY
     /// current-dir changes.
     current_dir_generation: Arc<AtomicU64>,
+    /// Counts replacements of the current snapshot by anything other than a
+    /// compaction rewrite, which keeps the snapshot's rows (an overwrite, an
+    /// append that publishes a new snapshot, a reload from the catalog). An
+    /// append at its final keys may commit into a snapshot a rewrite published
+    /// while it wrote, but not into one that replaced the rows it was appended
+    /// to ([`Self::final_key_write_may_follow`]). Bumped after the id changes,
+    /// under the id's write lock; a reload that finds the snapshot already
+    /// current replaces nothing and leaves it.
+    snapshot_lineage: Arc<AtomicU64>,
     /// Side-channel carrying `(snapshot_id, ObjectMeta of moved files)` from a
     /// current-snapshot staged move, so the next
     /// `publish_current_snapshot_files_changed_under_held_fence` can DELTA-APPLY
@@ -8635,22 +8644,22 @@ impl CayenneTableProvider {
         self.data_in_store()
     }
 
-    /// Whether an append that writes at final keys may commit into whichever
-    /// snapshot is current when it publishes, rather than the one it began in
-    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsCurrent`]).
+    /// Whether an append that writes at final keys into the current snapshot may
+    /// commit into a snapshot a compaction rewrite published in its place while
+    /// it wrote ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]).
     ///
-    /// Two things tie an append to the snapshot it began in, and such a table
-    /// has neither. Its files' location: on a table in the object-native
-    /// location every snapshot's files are directly under the table's directory,
-    /// so the files an append wrote are where any snapshot's files are. Its
-    /// rows' dependence on the rows it began over: a table without a primary key
-    /// holds no key for an append to supersede, so an append's rows are the
-    /// same whichever snapshot they join, and committing them after a pass that
-    /// replaced the snapshot is the order in which they commit.
-    pub(crate) fn appends_follow_snapshot_replacement(&self) -> bool {
-        self.writes_at_final_keys()
-            && self.data_in_object_native_location()
-            && self.table_metadata.primary_key.is_empty()
+    /// Two things tie an append to the snapshot it began in, and a rewrite
+    /// changes neither on such a table. Its files' location: on a table in the
+    /// object-native location every snapshot's files are directly under the
+    /// table's directory, under keys that name no snapshot
+    /// ([`Self::data_file_key`]), so the files an append wrote are already where
+    /// the rewrite's snapshot names its files, and the rewrite neither named nor
+    /// retired them. The rows it was appended to: a rewrite keeps the current
+    /// snapshot's rows, so the append's rows mean the same in its output. Any
+    /// other replacement changes those rows, and an append that began before
+    /// one conflicts ([`Self::final_key_write_may_follow`]).
+    pub(crate) fn appends_follow_rewrites(&self) -> bool {
+        self.writes_at_final_keys() && self.data_in_object_native_location()
     }
 
     /// The snapshot the staged append `staging_snapshot_id` commits into: the
@@ -8660,12 +8669,15 @@ impl CayenneTableProvider {
     /// before it commits. Call it before the append writes its first file; with
     /// no guard returned, the append stages its files.
     ///
-    /// `target` is the snapshot the append's publish commits into. An append
+    /// `target` is the snapshots the append's publish may commit into. An append
     /// whose publish reads the current snapshot when it applies asks to follow
-    /// it ([`super::uncommitted_files::FinalKeyTarget::FollowsCurrent`]); it
-    /// does so only on a table whose appends may
-    /// ([`Self::appends_follow_snapshot_replacement`]), and is pinned to the
-    /// snapshot returned otherwise.
+    /// a rewrite of the snapshot returned
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]); it does
+    /// so only on a table whose appends may ([`Self::appends_follow_rewrites`]),
+    /// and is pinned to the snapshot returned otherwise. The snapshot's id and
+    /// the table's snapshot lineage the write follows from are read together,
+    /// under the id's lock: a lineage read apart from the id could follow a
+    /// replacement that landed in between ([`Self::final_key_write_may_follow`]).
     ///
     /// The snapshot is read and the write begun under `listing_fence.read()`.
     /// A compaction checks for writes pinned to the snapshot it replaces and
@@ -8682,21 +8694,23 @@ impl CayenneTableProvider {
         if !self.writes_at_final_keys() {
             return (self.get_current_snapshot_id(), None);
         }
-        let target = match target {
-            FinalKeyTarget::FollowsCurrent if self.appends_follow_snapshot_replacement() => {
-                FinalKeyTarget::FollowsCurrent
-            }
-            FinalKeyTarget::FollowsCurrent | FinalKeyTarget::Pinned => FinalKeyTarget::Pinned,
-        };
+        let follows_rewrites =
+            target == FinalKeyTarget::FollowsRewrites && self.appends_follow_rewrites();
         let _fence = self.listing_fence.read().await;
-        let target_snapshot_id = self.get_current_snapshot_id();
+        let (target_snapshot_id, lineage) = {
+            let current = self.current_snapshot_id.read();
+            (
+                current.clone(),
+                super::uncommitted_files::SnapshotLineageStamp::read(&self.snapshot_lineage),
+            )
+        };
         #[cfg(test)]
         self.run_test_append_target_chosen_hook().await;
         let write = super::uncommitted_files::FinalKeyWriteGuard::begin(
             Arc::clone(&self.uncommitted_files),
             staging_snapshot_id,
             &target_snapshot_id,
-            target,
+            follows_rewrites.then_some(lineage),
         );
         (target_snapshot_id, Some(write))
     }
@@ -8717,7 +8731,7 @@ impl CayenneTableProvider {
                 Arc::clone(&self.uncommitted_files),
                 staging_snapshot_id,
                 target_snapshot_id,
-                super::uncommitted_files::FinalKeyTarget::Pinned,
+                None,
             )
         })
     }
@@ -8726,9 +8740,9 @@ impl CayenneTableProvider {
     /// now, because an append pinned to that snapshot is writing at final keys
     /// into its directory: such an append commits into that snapshot and no
     /// other, so the replacement would leave its files outside the table and
-    /// refuse its commit. An append that follows the current snapshot
-    /// ([`Self::appends_follow_snapshot_replacement`]) does not hold the
-    /// compaction off: it commits into the compaction's snapshot.
+    /// refuse its commit. An append that may follow a rewrite
+    /// ([`Self::final_key_write_may_follow`]) does not hold the compaction off:
+    /// it commits into the compaction's snapshot.
     ///
     /// An append chooses the current snapshot as its directory and begins its
     /// final-key write under `listing_fence.read()`
@@ -8739,7 +8753,46 @@ impl CayenneTableProvider {
     /// for no writer.
     pub(crate) fn pinned_final_key_append_open_into(&self, source_snapshot_id: &str) -> bool {
         self.uncommitted_files
-            .has_pinned_final_key_write_into(source_snapshot_id)
+            .has_pinned_final_key_write_into(source_snapshot_id, &self.snapshot_lineage)
+    }
+
+    /// Whether the append `staging_snapshot_id`, writing at its final keys, may
+    /// commit into `target_snapshot_id`, the current snapshot, rather than the
+    /// snapshot whose directory it wrote into: it may still follow a rewrite
+    /// ([`Self::final_key_write_follows_rewrites`]), and `target_snapshot_id`
+    /// shares the table's one directory too ([`Self::is_flat`]). After an
+    /// overwrite, an append that published a new snapshot, or a reload, the
+    /// write conflicts, and is retried.
+    pub(crate) fn final_key_write_may_follow(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> bool {
+        self.final_key_write_follows_rewrites(staging_snapshot_id)
+            && Self::is_flat(&self.table_metadata.path, target_snapshot_id)
+    }
+
+    /// Whether the append `staging_snapshot_id`, writing at its final keys, may
+    /// still commit into a snapshot a compaction rewrite publishes in place of
+    /// the one it writes into: it began to follow rewrites
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]), in a
+    /// layout where every snapshot shares the table's one directory
+    /// ([`Self::is_flat`]), and every replacement of the current snapshot since
+    /// it began was a rewrite, which keeps the rows it appends to
+    /// ([`Self::snapshot_lineage`]). False for a write pinned to its snapshot,
+    /// for one another provider began, whose rewrites this table does not
+    /// publish, and once the write ends.
+    fn final_key_write_follows_rewrites(&self, staging_snapshot_id: &str) -> bool {
+        let Some(directory) = self
+            .uncommitted_files
+            .final_key_directory(staging_snapshot_id)
+        else {
+            return false;
+        };
+        Self::is_flat(&self.table_metadata.path, &directory)
+            && self
+                .uncommitted_files
+                .final_key_write_follows(staging_snapshot_id, &self.snapshot_lineage)
     }
 
     /// Whether the staged append `staging_snapshot_id` writes at final keys and
@@ -8932,10 +8985,10 @@ impl CayenneTableProvider {
 
     /// Whether an append is staged and not yet published that commits into the
     /// snapshot it began in. A pass that replaces the current snapshot waits for
-    /// such an append, or declines; an append that follows the current snapshot
-    /// ([`Self::appends_follow_snapshot_replacement`]) commits into the pass's
-    /// snapshot instead, so it is not counted. An append counted before it
-    /// begins its write is counted as pinned.
+    /// such an append, or declines; an append that may follow a rewrite
+    /// ([`Self::final_key_write_follows_rewrites`]) commits into the pass's
+    /// snapshot instead, so it is not counted. Every such pass is a rewrite. An
+    /// append counted before it begins its write is counted as pinned.
     pub(crate) fn has_inflight_staging_appends_pinned_to_their_snapshot(&self) -> bool {
         let staged: Vec<String> = self
             .inflight_staging_appends
@@ -8943,11 +8996,9 @@ impl CayenneTableProvider {
             .keys()
             .cloned()
             .collect();
-        staged.iter().any(|staging| {
-            !self
-                .uncommitted_files
-                .final_key_write_follows_current(staging)
-        })
+        staged
+            .iter()
+            .any(|staging| !self.final_key_write_follows_rewrites(staging))
     }
 
     /// Whether a write that tombstones keys waits for the appends staged before
@@ -9084,9 +9135,9 @@ impl CayenneTableProvider {
     }
 
     /// [`Self::drain_inflight_staged_writes`] for a pass that replaces the
-    /// current snapshot: it leaves out the appends that follow the current
-    /// snapshot ([`Self::appends_follow_snapshot_replacement`]), which commit
-    /// into the pass's snapshot and so need not be waited for.
+    /// current snapshot by a rewrite: it leaves out the appends that may follow
+    /// a rewrite ([`Self::final_key_write_follows_rewrites`]), which commit into
+    /// the pass's snapshot and so need not be waited for.
     pub(crate) async fn drain_staged_writes_pinned_to_their_snapshot(
         &self,
         timeout: Duration,
@@ -13023,9 +13074,19 @@ impl CayenneTableProvider {
     /// keys in `directory`, to `target_snapshot_id`: one commit records the files
     /// in that snapshot's manifest, which is what makes them part of the table.
     /// Nothing is copied, moved, listed or deleted. The target is the snapshot
-    /// the append wrote into, or for an append that follows the current snapshot
-    /// ([`Self::appends_follow_snapshot_replacement`]) the one current now, whose
-    /// files are where the append's are.
+    /// the append wrote into, or for an append that may follow a rewrite
+    /// ([`Self::final_key_write_may_follow`]) the one current now, whose files
+    /// are where the append's are.
+    ///
+    /// `target_snapshot_id` is the snapshot current at commit, which may not be
+    /// `directory`: a rewrite that encodes without holding writers off can
+    /// replace the current snapshot while the append writes. In the object-native
+    /// location that is no obstacle, because every snapshot's files share the
+    /// table's one directory and a file's key does not name its snapshot
+    /// ([`Self::data_file_key`]): the files already sit where the new snapshot
+    /// names them, and the rewrite neither named nor retired them. Any other
+    /// replacement, and a layout with a directory per snapshot, requires the
+    /// two to match ([`Self::final_key_write_may_follow`]).
     ///
     /// When the commit fails, its outcome may still be that it landed, so the
     /// files are neither deleted nor held any longer: from then on the table's
@@ -13042,26 +13103,34 @@ impl CayenneTableProvider {
         directory: &str,
         target_snapshot_id: &str,
     ) -> Result<()> {
-        let table_id = self.table_metadata.table_id.as_str();
-        ensure!(
-            directory == target_snapshot_id
-                || (self
+        // Under the listing fence, which a commit marked unknown held until it
+        // was marked: the catalog may have replaced the snapshot this table
+        // still serves as current, and a commit into it would name files no
+        // reader of the catalog sees. Checked first, so a table that refuses
+        // work until it reloads says so rather than inviting a retry.
+        self.ensure_publication_outcome_known()?;
+        if directory != target_snapshot_id
+            && !self.final_key_write_may_follow(write_key, target_snapshot_id)
+        {
+            // A write this table began to follow its rewrites, which a
+            // replacement other than a rewrite has since stranded, conflicts,
+            // and its caller retries it; any other mismatch is a caller's error.
+            ensure!(
+                !self
                     .uncommitted_files
-                    .final_key_write_follows_current(write_key)
-                    && Self::snapshot_dir_url(self.data_root(), table_id, directory)
-                        == Self::snapshot_dir_url(self.data_root(), table_id, target_snapshot_id)),
-            InternalSnafu {
+                    .final_key_write_stranded(write_key, &self.snapshot_lineage),
+                WriteConflictSnafu {
+                    table: self.table_metadata.table_name.clone(),
+                }
+            );
+            return InternalSnafu {
                 table: self.table_metadata.table_name.clone(),
                 message: format!(
                     "An append wrote its data files into snapshot '{directory}' but was asked to commit them to snapshot '{target_snapshot_id}'"
                 ),
             }
-        );
-        // Under the listing fence, which a commit marked unknown held until it
-        // was marked: the catalog may have replaced the snapshot this table
-        // still serves as current, and a commit into it would name files no
-        // reader of the catalog sees.
-        self.ensure_publication_outcome_known()?;
+            .fail();
+        }
         let files = self.uncommitted_files.files(write_key);
         // Its caller publishes the commit in memory without suspending once
         // this returns, so this covers the commit until its publish.
@@ -14737,6 +14806,7 @@ impl CayenneTableProvider {
                 LastSmallFileCompactPath::None as u8,
             )),
             current_dir_generation: Arc::new(AtomicU64::new(0)),
+            snapshot_lineage: Arc::new(AtomicU64::new(0)),
             last_moved_snapshot_files: Arc::new(ParkingMutex::new(None)),
             compaction_lock: Arc::default(),
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -17381,6 +17451,7 @@ impl CayenneTableProvider {
             new_files_since_last_compaction: Arc::clone(&self.new_files_since_last_compaction),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
+            snapshot_lineage: Arc::clone(&self.snapshot_lineage),
             // Shared so a writer clone's move records the published files where the
             // (same-table) publish on any clone can delta-apply them.
             last_moved_snapshot_files: Arc::clone(&self.last_moved_snapshot_files),
@@ -26122,8 +26193,8 @@ impl CayenneTableProvider {
         // A staged append is mid-finalization, or a write's publish waits for
         // its record's commit; files would be neither cleanly in nor out of
         // our scan, and the deletes would not yet be in the deletion index. An
-        // append that follows the current snapshot publishes into this pass's
-        // snapshot if the pass commits first, so it does not hold the pass off.
+        // append that may follow a rewrite publishes into this pass's snapshot
+        // if the pass commits first, so it does not hold the pass off.
         if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
         {
             maintenance_metrics::track_compaction(
@@ -27209,7 +27280,7 @@ impl CayenneTableProvider {
             }
 
             self.listing_table.store(new_listing_table);
-            self.update_current_snapshot_id(&new_snapshot_id);
+            self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             outcome.disarm();
             // As for a subset merge of protected snapshots: the tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
@@ -27317,9 +27388,9 @@ impl CayenneTableProvider {
     ///   between would have replaced. So the commit takes `write_lock` only once no such
     ///   append is in flight, waiting them out first (they cannot publish while it holds the
     ///   lock); the pass aborts if they keep it from that within
-    ///   [`STAGED_WRITE_DRAIN_TIMEOUT`]. An append that follows the current snapshot
-    ///   ([`Self::appends_follow_snapshot_replacement`]) is not waited for: it publishes into
-    ///   whichever snapshot is current then, this pass's once it commits;
+    ///   [`STAGED_WRITE_DRAIN_TIMEOUT`]. An append that may follow a rewrite
+    ///   ([`Self::final_key_write_follows_rewrites`]) is not waited for: it publishes into
+    ///   this pass's snapshot once it commits;
     /// - a position delete or a replacement that landed during the encode aborts the pass,
     ///   and so does a listed file that is gone, which a file-unlinking retention delete
     ///   removes: the encode read the rows it held;
@@ -32642,7 +32713,7 @@ impl CayenneTableProvider {
             self.run_test_post_catalog_commit_hook().await;
 
             self.listing_table.store(new_listing_table);
-            self.update_current_snapshot_id(&new_snapshot_id);
+            self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             // As for the bake: a tombstone recorded meanwhile only shrinks the
             // difference, which overstates the yield.
             let held_before_clear = self.pk_deletion_snapshot().delete_len();
@@ -39949,6 +40020,17 @@ impl CayenneTableProvider {
     /// in sync with the catalog.
     ///
     pub(crate) fn update_current_snapshot_id(&self, new_snapshot_id: &str) {
+        self.replace_current_snapshot_id(new_snapshot_id, true);
+    }
+
+    /// [`Self::update_current_snapshot_id`] for a compaction rewrite, which
+    /// keeps the current snapshot's rows: it leaves [`Self::snapshot_lineage`]
+    /// as it is, so an append writing meanwhile commits into the new snapshot.
+    fn update_current_snapshot_id_after_rewrite(&self, new_snapshot_id: &str) {
+        self.replace_current_snapshot_id(new_snapshot_id, false);
+    }
+
+    fn replace_current_snapshot_id(&self, new_snapshot_id: &str, new_lineage: bool) {
         self.spawn_lookup_index_reconcile();
         // [sound output_ordering] Any snapshot-id change invalidates the
         // sorted-snapshot attestation. The sorted compaction rewrite re-sets it
@@ -39959,6 +40041,9 @@ impl CayenneTableProvider {
             let mut guard = self.current_snapshot_id.write();
             if guard.as_str() != new_snapshot_id {
                 *guard = new_snapshot_id.to_string();
+                if new_lineage {
+                    self.snapshot_lineage.fetch_add(1, Ordering::Release);
+                }
             }
         }
 
@@ -41464,11 +41549,9 @@ impl CayenneTableProvider {
                 .cloned()
                 .collect()
         };
-        staged.iter().any(|staging| {
-            !self
-                .uncommitted_files
-                .final_key_write_follows_current(staging)
-        })
+        staged
+            .iter()
+            .any(|staging| !self.final_key_write_follows_rewrites(staging))
     }
 
     /// Keep `keys`, which a write whose publish waits for its scope's commit
@@ -48159,7 +48242,7 @@ impl CayenneTableProvider {
                     Arc::clone(&self.uncommitted_files),
                     &write_key,
                     &current_snapshot_id,
-                    super::uncommitted_files::FinalKeyTarget::Pinned,
+                    None,
                 );
                 (write_key, write)
             });
@@ -101593,6 +101676,7 @@ mod tests {
 
     mod final_key_append_compaction;
     mod layered_upsert_state;
+    mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod object_native_unknown_outcome_reopen;

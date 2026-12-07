@@ -168,9 +168,9 @@ impl CayenneStagedAppend {
         staging_snapshot_id: String,
         row_count: u64,
     ) -> Self {
-        // An append at its final keys commits to the snapshot it wrote into, or,
-        // when it follows the current snapshot, to whichever is current when it
-        // applies (`PreparedStagedAppend::snapshot_to_commit_into`).
+        // An append at its final keys commits to the snapshot it wrote into, or
+        // to one a compaction rewrite published in its place while it wrote
+        // (`PreparedStagedAppend::snapshot_to_commit_into`).
         let target_snapshot_id = table
             .uncommitted_files()
             .final_key_directory(&staging_snapshot_id)
@@ -889,12 +889,12 @@ impl PreparedStagedAppend {
     }
 
     /// The snapshot this append commits into, read under the caller's
-    /// `write_lock` and listing fence, which every pass that replaces the
-    /// current snapshot takes to commit: its target, or for a current-snapshot
-    /// append that follows a replaced snapshot
-    /// ([`CayenneTableProvider::appends_follow_snapshot_replacement`]) the
+    /// `write_lock` and listing fence: its target, or for a current-snapshot
+    /// append at its final keys whose target a compaction rewrite replaced while
+    /// it wrote ([`CayenneTableProvider::final_key_write_may_follow`]) the
     /// snapshot current now. A current-snapshot append whose target was
-    /// replaced and that cannot follow it is refused.
+    /// replaced any other way is refused: one at its final keys conflicts and
+    /// can be retried, and one with a staging WAL needs it resolved.
     fn snapshot_to_commit_into(&self) -> Result<String> {
         if self.target_kind != StagingWalTargetKind::CurrentSnapshot {
             return Ok(self.target_snapshot_id.clone());
@@ -904,16 +904,17 @@ impl PreparedStagedAppend {
         if current_snapshot_id == self.target_snapshot_id {
             return Ok(current_snapshot_id);
         }
-        if self
-            .table
-            .uncommitted_files()
-            .final_key_write_follows_current(&self.staging_snapshot_id)
-        {
-            return Ok(current_snapshot_id);
-        }
-        // An append at its final keys has no staging WAL to resolve: it is not
-        // committed, its files are orphans, and it can be retried.
+        // An append at its final keys has no staging WAL to resolve. It commits
+        // into a snapshot a rewrite published while it wrote; after any other
+        // replacement it is not committed, its files are orphans, and it can be
+        // retried.
         if self.table.is_final_key_write(&self.staging_snapshot_id) {
+            if self
+                .table
+                .final_key_write_may_follow(&self.staging_snapshot_id, &current_snapshot_id)
+            {
+                return Ok(current_snapshot_id);
+            }
             return Err(Error::WriteConflict {
                 table: self.table.table_name().to_string(),
             });
@@ -1029,10 +1030,10 @@ impl PreparedStagedAppend {
     }
 
     /// The snapshot containing this prepared append's complete post-commit
-    /// contents. A current-snapshot append that follows a replaced snapshot
-    /// commits into the one current when it applies instead; no caller that
-    /// reads this publishes one (only an append with no primary key follows, and
-    /// the cross-partition barrier pins its appends).
+    /// contents. A current-snapshot append at its final keys that may follow a
+    /// rewrite commits into the snapshot a rewrite published meanwhile instead
+    /// (`Self::snapshot_to_commit_into`); the cross-partition barrier, which
+    /// records this snapshot, pins its appends to it.
     #[must_use]
     pub fn target_snapshot_id(&self) -> &str {
         &self.target_snapshot_id
