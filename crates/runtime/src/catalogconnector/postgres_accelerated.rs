@@ -553,9 +553,7 @@ fn report_unshared_slot_drop(
 /// catalog.
 fn retired_table_message(catalog: &str, schema_name: &str, table_name: &str) -> String {
     format!(
-        "Catalog '{catalog}': table {}.{} was dropped, renamed or recreated at the source, so it is no longer served from its acceleration; a table now under that name is accelerated afresh from the source.",
-        quote_identifier(schema_name),
-        quote_identifier(table_name),
+        "Catalog '{catalog}': table '{schema_name}.{table_name}' was dropped, renamed or recreated at the source, so it is no longer served from its acceleration; a table now under that name is accelerated afresh from the source."
     )
 }
 
@@ -1880,7 +1878,7 @@ mod tests {
     fn retired_table_line_names_the_catalog_and_table() {
         assert_eq!(
             retired_table_message("pg", "public", "Orders"),
-            "Catalog 'pg': table public.\"Orders\" was dropped, renamed or recreated at the source, so it is no longer served from its acceleration; a table now under that name is accelerated afresh from the source."
+            "Catalog 'pg': table 'public.Orders' was dropped, renamed or recreated at the source, so it is no longer served from its acceleration; a table now under that name is accelerated afresh from the source."
         );
     }
 

@@ -1191,7 +1191,15 @@ impl Runtime {
         // of any throttling. The permit is held ONLY around init and dropped before
         // `load_dataset` (which acquires its own permit) -- holding both at once
         // would deadlock once `dataset_load_parallelism` tasks each await a second.
-        let bootstrap_status = {
+        // Registered before the permit is awaited, so a catalog that retires the
+        // table while this load is still queued or initializing stops it here
+        // (`DatasetLoads::supersede`), rather than finding no load to stop and
+        // having this one register the dataset after it was unloaded.
+        let load = self.dataset_loads.begin(&ds.name);
+        let initialize = async {
+            // Held through initialization, so a supersede waits for an
+            // initialization under way to finish or be dropped.
+            let _attempt = load.start_attempt().await?;
             let Ok(_init_permit) = self.dataset_load_semaphore.acquire().await else {
                 unreachable!("Semaphore is never closed.");
             };
@@ -1203,14 +1211,11 @@ impl Runtime {
                 Some(Ok(status)) => {
                     self.status
                         .update_dataset(&ds.name, status::ComponentStatus::Initializing);
-                    status
+                    Some(status)
                 }
                 // Error already logged in initialize_datasets_accelerators. The
                 // table keeps its error status while its load task retries.
-                Some(Err(err)) => match self.retried_initialization(&ds, &err) {
-                    Some(bootstrap) => bootstrap,
-                    None => return,
-                },
+                Some(Err(err)) => self.retried_initialization(&ds, &err),
                 None => {
                     let message = format!(
                         "Dataset {} missing from accelerator initialization results",
@@ -1221,13 +1226,19 @@ impl Runtime {
                         &ds.name,
                         status::ComponentStatus::error_with_message(message),
                     );
-                    return;
+                    None
                 }
             }
         };
+        let bootstrap_status = tokio::select! {
+            status = initialize => status,
+            () = load.superseded() => None,
+        };
+        let Some(bootstrap_status) = bootstrap_status else {
+            return;
+        };
 
         let semaphore = Arc::clone(&self.dataset_load_semaphore);
-        let load = self.dataset_loads.begin(&ds.name);
         self.load_dataset(ds, bootstrap_status, semaphore, load)
             .await;
     }

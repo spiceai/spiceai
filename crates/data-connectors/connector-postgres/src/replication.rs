@@ -181,9 +181,7 @@ fn source_identity(params: &ReplicationParams, schema: &str, table: &str) -> Str
 /// that was dropped and created again under the same name.
 fn replaced_table_message(schema: &str, table: &str) -> String {
     format!(
-        "The source table {}.{} was dropped and created again since this acceleration recorded how far it had been advanced, so the acceleration holds the dropped table's rows; it will be rebuilt from the source rather than resumed.",
-        datafusion::common::utils::quote_identifier(schema),
-        datafusion::common::utils::quote_identifier(table),
+        "The source table '{schema}.{table}' was dropped and created again since this acceleration recorded how far it had been advanced, so the acceleration holds the dropped table's rows; it will be rebuilt from the source rather than resumed."
     )
 }
 
@@ -242,13 +240,17 @@ impl AppliedLsnStore for SidecarAppliedLsnStore {
         &self,
         applied: AppliedLsn,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The OID `load` read, or, when that read failed, read now: a position
+        // recorded without one would be trusted as one from before OIDs were
+        // recorded, and resumed onto a table created again under the name. A
+        // source that cannot be reached fails the save, which leaves the position
+        // unrecorded and the slot holding the changes since the last one, rather
+        // than writing a record that cannot be checked.
+        let relation = self.relation.oid().await?;
         let payload = serde_json::to_string(&StoredAppliedLsn {
             lsn: applied.lsn,
             source: Some(self.identity.clone()),
-            // The OID `load` read: a save never reaches the source, so recording a
-            // position cannot fail on it. Without one (nothing loaded yet) the
-            // record carries none and is trusted as a record from before OIDs.
-            relation: self.relation.oid.get().copied(),
+            relation,
         })?;
         self.blobs.upsert(&payload).await?;
         Ok(())
@@ -1588,7 +1590,7 @@ mod tests {
     fn the_replaced_table_line_names_the_table_and_the_rebuild() {
         assert_eq!(
             replaced_table_message("public", "Orders"),
-            "The source table public.\"Orders\" was dropped and created again since this acceleration recorded how far it had been advanced, so the acceleration holds the dropped table's rows; it will be rebuilt from the source rather than resumed."
+            "The source table 'public.Orders' was dropped and created again since this acceleration recorded how far it had been advanced, so the acceleration holds the dropped table's rows; it will be rebuilt from the source rather than resumed."
         );
     }
 
