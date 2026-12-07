@@ -6274,7 +6274,7 @@ impl DataAccelerator for CayenneAccelerator {
         // Closed after the compaction drain and the writer handover, which read
         // through the cache; a clean close seals the slab being written, so the
         // next start reads only indexes.
-        cayenne::disk_cache::close_process_disk_cache(cayenne::disk_cache::CLOSE_FLOOR).await;
+        cayenne::disk_cache::close_process_disk_cache(cayenne::disk_cache::CLOSE_AT_SHUTDOWN).await;
         if result.is_ok() {
             tracing::debug!("Cayenne accelerator shutdown: complete");
         }

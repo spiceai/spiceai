@@ -47,7 +47,13 @@ const ERROR_REPORT_PERIOD: Duration = Duration::from_secs(60);
 
 /// The least time a shutdown gives the cache to close, however little of its
 /// timeout is left: closing writes one index file.
-pub const CLOSE_FLOOR: Duration = Duration::from_secs(1);
+const CLOSE_FLOOR: Duration = Duration::from_secs(1);
+
+/// How long the accelerator's shutdown gives the cache to close: the runtime's
+/// default shutdown timeout (`RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT`, 30 s). A clean
+/// close takes milliseconds; the bound only stops a stuck disk from hanging
+/// shutdown.
+pub const CLOSE_AT_SHUTDOWN: Duration = Duration::from_secs(30);
 
 /// How often a table's failed reconciliation rounds are reported, at most once.
 const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
