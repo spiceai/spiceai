@@ -105,23 +105,28 @@ fn evaluates_differently_again(expr: &Expr) -> bool {
 }
 
 /// The primary-key column an `UPDATE` with `assignments` and `filters` sets
-/// from a value, or under a filter, that calls a volatile function (`random()`)
+/// while any value it sets, or a filter, calls a volatile function (`random()`)
 /// or reads a subquery, if any. The cross-partition key check evaluates the
-/// new keys and the rows they replace apart from the partitions' writes, which
-/// evaluate them again, so it would check keys other than the ones written.
-/// Other assignments change no key, so they are not looked at.
+/// statement apart from the partitions' writes, which evaluate it again, so it
+/// would check keys other than the ones written. A value of another column is
+/// looked at too: the partitions write one after another, so one whose value
+/// fails when evaluated again would stop the statement after an earlier
+/// partition has moved its keys.
 pub(crate) fn unrepeatable_key_assignment(
     primary_key: &[String],
     assignments: &[(String, Expr)],
     filters: &[Expr],
 ) -> Option<String> {
-    let mut keys = assignments
+    let unrepeatable = assignments
         .iter()
-        .filter(|(name, _)| primary_key.contains(name));
-    if filters.iter().any(evaluates_differently_again) {
-        return keys.next().map(|(name, _)| name.clone());
+        .any(|(_, expr)| evaluates_differently_again(expr))
+        || filters.iter().any(evaluates_differently_again);
+    if !unrepeatable {
+        return None;
     }
-    keys.find(|(_, expr)| evaluates_differently_again(expr))
+    assignments
+        .iter()
+        .find(|(name, _)| primary_key.contains(name))
         .map(|(name, _)| name.clone())
 }
 
@@ -129,7 +134,7 @@ pub(crate) fn unrepeatable_key_assignment(
 /// `column` while it calls a volatile function or reads a subquery.
 pub(crate) fn unrepeatable_key_update_message(dataset: &str, column: &str) -> String {
     format!(
-        "Failed to update dataset '{dataset}' (cayenne): the new '{column}' or the rows it is set on depend on a volatile function such as random() or on a subquery, so its partitions would write other keys than the ones checked for duplicates. Nothing was changed. Set '{column}' from constants and columns, with a WHERE clause that uses neither. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+        "Failed to update dataset '{dataset}' (cayenne): it sets '{column}' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery, so its partitions could write other keys than the ones checked for duplicates. Nothing was changed. Set '{column}' in a statement of its own whose values and WHERE clause use neither. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
     )
 }
 
@@ -323,9 +328,9 @@ mod tests {
         );
     }
 
-    /// Only a statement that sets a key from a value, or under a filter, that
-    /// calls a volatile function or reads a subquery is refused; a volatile
-    /// value of another column changes no key, so it is not.
+    /// Only a statement that sets a key while a value it sets, or a filter,
+    /// calls a volatile function or reads a subquery is refused; the same
+    /// beside no key assignment is not.
     #[test]
     fn only_a_key_assignment_beside_an_unrepeatable_expression_is_refused() {
         use datafusion::functions::math::expr_fn::random;
@@ -364,7 +369,7 @@ mod tests {
                 &set(&[("v", random()), ("id", col("id") + lit(1_i64))]),
                 &none
             ),
-            None
+            Some("id".to_string())
         );
         assert_eq!(
             unrepeatable_key_assignment(
@@ -412,7 +417,7 @@ mod tests {
     fn the_unrepeatable_key_message_names_the_dataset_the_column_and_the_fix() {
         assert_eq!(
             unrepeatable_key_update_message("ev", "id"),
-            "Failed to update dataset 'ev' (cayenne): the new 'id' or the rows it is set on depend on a volatile function such as random() or on a subquery, so its partitions would write other keys than the ones checked for duplicates. Nothing was changed. Set 'id' from constants and columns, with a WHERE clause that uses neither. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery, so its partitions could write other keys than the ones checked for duplicates. Nothing was changed. Set 'id' in a statement of its own whose values and WHERE clause use neither. See: https://spiceai.org/docs/features/data-acceleration/partitioning"
         );
     }
 

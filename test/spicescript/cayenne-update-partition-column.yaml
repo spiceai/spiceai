@@ -69,17 +69,23 @@ steps:
   # (floor(random() * 1) is always 0, yet volatile).
   - spice-exec: "UPDATE ev SET id = id + 100 + CAST(floor(random() * 1) AS BIGINT) WHERE id = 1"
     only: [partitioned]
-    expect-error: "Failed to update dataset 'ev' (cayenne): the new 'id' or the rows it is set on depend on a volatile function such as random() or on a subquery, so its partitions would write other keys than the ones checked for duplicates. Nothing was changed."
+    expect-error: "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery, so its partitions could write other keys than the ones checked for duplicates. Nothing was changed."
   - spice-exec: "UPDATE ev SET id = id + (SELECT 100) WHERE id = 1"
     only: [partitioned]
-    expect-error: "Failed to update dataset 'ev' (cayenne): the new 'id' or the rows it is set on depend on a volatile function such as random() or on a subquery, so its partitions would write other keys than the ones checked for duplicates. Nothing was changed."
+    expect-error: "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery, so its partitions could write other keys than the ones checked for duplicates. Nothing was changed."
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
-  # A volatile value of another column changes no key, so the key moves.
+  # A volatile value of another column beside a key set from columns is
+  # refused too: the partitions write one after another, so a value that fails
+  # when evaluated again could stop the statement after one partition moved
+  # its keys. An unpartitioned table applies it.
   - spice-exec: "UPDATE ev SET v = v + CAST(floor(random() * 1) AS BIGINT), id = id + 1000 WHERE id = 2"
-    only: [plain, object-native-plain, partitioned]
+    only: [partitioned]
+    expect-error: "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery"
+  - spice-exec: "UPDATE ev SET v = v + CAST(floor(random() * 1) AS BIGINT), id = id + 1000 WHERE id = 2"
+    only: [plain, object-native-plain]
   - source-exec: { src: "UPDATE model SET id = id + 1000 WHERE id = 2" }
-    only: [plain, object-native-plain, partitioned]
+    only: [plain, object-native-plain]
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
 
