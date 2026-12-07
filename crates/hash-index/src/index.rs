@@ -129,6 +129,27 @@ pub fn hash_key_128(key: &[u8]) -> u128 {
     XxHash3_128::oneshot_with_seed(HASH_SEED, key)
 }
 
+/// Streaming XXH3-128 of everything `reader` yields, with the same seed as
+/// [`hash_key_128`], so `hash_reader_128(bytes)` equals `hash_key_128(bytes)`.
+/// Reads in fixed-size chunks, so hashing a large file never holds it in memory.
+///
+/// # Errors
+///
+/// Returns any I/O error `reader` reports, other than an interrupted read,
+/// which is retried.
+pub fn hash_reader_128(mut reader: impl std::io::Read) -> std::io::Result<u128> {
+    let mut hasher = XxHash3_128::with_seed(HASH_SEED);
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hasher.finish_128()),
+            Ok(read) => hasher.write(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// One-shot XXH3-64 of an `i64` key. Produces the same value as
 /// [`hash_key`]`(&key)` — both hash the value's native-endian bytes with the
 /// crate seed — but skips the streaming hasher construction, which dominates
