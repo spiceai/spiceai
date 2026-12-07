@@ -114,18 +114,29 @@ pub(crate) struct InlinedCache {
     /// with the queue's current seq (it captured every tombstone via
     /// `load_inlined_deletion_maps`). `0` for the empty sentinel.
     pub(crate) tombstone_delta_seq: u64,
-    /// Flattened `RecordBatch`es across all entries. Each batch shares Arrow
-    /// buffer ownership via `Arc`, so cloning the `Vec` is cheap.
-    pub(crate) batches: Arc<Vec<RecordBatch>>,
-    /// Per-entry view used by the upsert-rewrite path to avoid a second
-    /// metastore round-trip and re-decode.
+    /// The visible inline rows, one element per metastore entry, in sequence
+    /// order. Scans, the upsert-rewrite path and [`Self::batches`] all read
+    /// this one structure.
     ///
     /// `Arc<InlinedViewEntry>` per element, not by value: extending this cache
-    /// with new entries (`CayenneTableProvider::extend_inlined_cache_delta`)
-    /// clones the outer `Vec`, and an element clone that is itself a refcount
-    /// bump is what keeps that an O(entries)-pointers operation instead of
-    /// O(entries)-allocations.
+    /// with new entries (`CayenneTableProvider::extend_inlined_cache_delta`, and
+    /// each inline append's own publish) clones the outer `Vec`, and an element
+    /// clone that is itself a refcount bump is what keeps that an
+    /// O(entries)-pointers operation instead of O(entries)-allocations.
+    ///
+    /// The cache keeps no flattened copy of the entries' batches beside it:
+    /// building one is a `RecordBatch` clone (an allocation and a refcount bump
+    /// per column) for every batch in the cache, and an append's publish would
+    /// pay that for the whole cache on the write path. A caller that needs one
+    /// flat list builds it with [`Self::batches`].
     pub(crate) view: Arc<Vec<Arc<InlinedViewEntry>>>,
+}
+
+impl InlinedCache {
+    /// Every cached batch, entry by entry, in sequence order.
+    pub(crate) fn batches(&self) -> impl Iterator<Item = &RecordBatch> {
+        self.view.iter().flat_map(|entry| entry.batches.iter())
+    }
 }
 
 /// Outcome of a durable inlined-data commit that has not yet been published to the in-memory caches.
@@ -158,7 +169,7 @@ pub(crate) struct InlinedDurableCommit {
 /// to carry one. `cayenne_inline_cache_batches` beside it is what that cost
 /// tracks: bytes far below what the batch count implies is a cache paying per
 /// batch rather than per row.
-pub(crate) fn resident_bytes(batches: &[RecordBatch]) -> usize {
+pub(crate) fn resident_bytes<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> usize {
     let mut bytes = RetainedBytes::new();
     for batch in batches {
         bytes.add(batch);

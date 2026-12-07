@@ -7990,7 +7990,7 @@ impl CayenneTableProvider {
         if self.cached_inlined_row_count() <= 0 {
             return;
         }
-        if let Err(error) = self.read_inlined_batches().await {
+        if let Err(error) = self.materialize_inlined_cache().await {
             tracing::warn!(
                 table = self.table_metadata.table_name.as_str(),
                 %error,
@@ -12698,7 +12698,6 @@ impl CayenneTableProvider {
                 structural_epoch: u64::MAX,
                 materialized_through_sequence: i64::MIN,
                 tombstone_delta_seq: 0,
-                batches: Arc::new(Vec::new()),
                 view: Arc::new(Vec::new()),
             }))),
             mem_tier: Arc::new(crate::provider::mem_tier::ShardedMemTier::empty(
@@ -14374,17 +14373,20 @@ impl CayenneTableProvider {
     async fn sample_inline_cache_metrics(&self) {
         // One `Arc`, so the byte figure and the batch count cannot come from
         // either side of a concurrent cache swap and manufacture a per-batch
-        // size that no cache ever held. Cloning it is a refcount bump — which
-        // is what `InlinedCache::batches` is `Arc`'d for — so handing the
-        // corpus to another thread costs nothing.
-        let batches = Arc::clone(&self.inlined_cache.load().batches);
-        let count = u64::try_from(batches.len()).unwrap_or(u64::MAX);
+        // size that no cache ever held. Cloning it is a refcount bump, so
+        // handing the corpus to another thread costs nothing.
+        let cache = self.inlined_cache.load_full();
         // Off the runtime. The walk is O(buffers in the corpus) — 477 µs over a
         // 57-batch corpus, and the corpus reaches `INLINE_FLUSH_MAX_ROWS` — well
         // past the ~100 µs an async task may hold a worker before it starves
         // `/health`, and paid per table on every tick.
-        let Ok(bytes) =
-            tokio::task::spawn_blocking(move || inlined_cache::resident_bytes(&batches)).await
+        let Ok((bytes, count)) = tokio::task::spawn_blocking(move || {
+            (
+                inlined_cache::resident_bytes(cache.batches()),
+                cache.batches().count(),
+            )
+        })
+        .await
         else {
             // The blocking pool is gone (shutdown). Publish nothing rather than
             // a figure for a cache that was never walked.
@@ -14392,7 +14394,7 @@ impl CayenneTableProvider {
         };
         telemetry::cayenne::track_inline_cache(
             u64::try_from(bytes).unwrap_or(u64::MAX),
-            count,
+            u64::try_from(count).unwrap_or(u64::MAX),
             &[telemetry::KeyValue::new(
                 "table",
                 self.table_metadata.table_name.clone(),
@@ -14414,7 +14416,7 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn inline_cache_resident_bytes(&self) -> u64 {
         u64::try_from(inlined_cache::resident_bytes(
-            &self.inlined_cache.load().batches,
+            self.inlined_cache.load().batches(),
         ))
         .unwrap_or(u64::MAX)
     }
@@ -35382,7 +35384,6 @@ impl CayenneTableProvider {
             structural_epoch: u64::MAX,
             materialized_through_sequence: i64::MIN,
             tombstone_delta_seq: 0,
-            batches: Arc::new(Vec::new()),
             view: Arc::new(Vec::new()),
         }));
     }
@@ -35398,7 +35399,6 @@ impl CayenneTableProvider {
             structural_epoch: u64::MAX,
             materialized_through_sequence: i64::MIN,
             tombstone_delta_seq: 0,
-            batches: Arc::new(Vec::new()),
             view: Arc::new(Vec::new()),
         }));
         self.notify_scan_input_change();
@@ -37448,12 +37448,6 @@ impl CayenneTableProvider {
         self.inlined_cache.load().materialized_through_sequence
     }
 
-    fn try_read_inlined_batches_cached(&self) -> Option<Vec<RecordBatch>> {
-        let current_gen = self.inlined_generation.load(Ordering::Acquire);
-        let cached = self.inlined_cache.load();
-        (cached.generation == current_gen).then(|| (*cached.batches).clone())
-    }
-
     fn try_read_inlined_view_cached(&self) -> Option<Arc<Vec<Arc<InlinedViewEntry>>>> {
         let current_gen = self.inlined_generation.load(Ordering::Acquire);
         let cached = self.inlined_cache.load();
@@ -37480,26 +37474,37 @@ impl CayenneTableProvider {
     ///
     /// # Caching
     ///
-    /// The result is cached keyed by `inlined_generation`. Writers bump the
-    /// generation (with `Release` ordering) after every successful catalog
-    /// commit, so a cache hit requires no metastore I/O and no Arrow IPC
-    /// decode — it is one atomic load and one `Arc::clone`.
-    ///
-    /// On a cache miss the function rebuilds from the metastore and stores the
-    /// decoded batches in `inlined_cache`. Concurrent misses are safe: each
-    /// produces identical results for the same generation, and the last
-    /// `ArcSwap::store` wins without corrupting data.
+    /// The decoded rows are cached keyed by `inlined_generation` (see
+    /// [`Self::materialize_inlined_cache`]), so a cache hit requires no
+    /// metastore I/O and no Arrow IPC decode. The list this returns is built
+    /// from the cached view, one `RecordBatch` clone per cached batch; a caller
+    /// that only needs the cache current, and not the rows, calls
+    /// [`Self::materialize_inlined_cache`] and skips that copy.
     pub(crate) async fn read_inlined_batches(&self) -> Result<Vec<RecordBatch>> {
-        if let Some(batches) = self.try_read_inlined_batches_cached() {
-            return Ok(batches);
-        }
+        let cache = self.materialize_inlined_cache().await?;
+        Ok(cache.batches().cloned().collect())
+    }
 
+    /// The inline cache for the current `inlined_generation`: the shared slot's
+    /// on a hit, built from the metastore on a miss.
+    ///
+    /// Writers bump the generation (with `Release` ordering) after every
+    /// successful catalog commit, so a hit is one atomic load and one
+    /// `Arc::clone`. On a miss this returns the cache built for that
+    /// generation, not the shared slot's: the slot may already hold another
+    /// reader's view of an older generation (the last store wins), and a caller
+    /// that acts on the rows, such as a flush that then clears them, must get
+    /// the ones it read. Concurrent misses are safe: each produces identical
+    /// results for the same generation, and the last `ArcSwap::store` wins
+    /// without corrupting data.
+    async fn materialize_inlined_cache(&self) -> Result<Arc<InlinedCache>> {
         let current_gen = self.inlined_generation.load(Ordering::Acquire);
-        // Cache miss: populate both `batches` and `view` together, and return the
-        // view built for `current_gen`. The shared slot may already hold another
-        // reader's view of an older generation (the last store wins), and a caller
-        // that acts on the rows, such as a flush that then clears them, must get
-        // the ones it read.
+        {
+            let cached = self.inlined_cache.load();
+            if cached.generation == current_gen {
+                return Ok(Arc::clone(&cached));
+            }
+        }
         let built = self.populate_inlined_cache(current_gen).await?;
         #[cfg(test)]
         {
@@ -37508,7 +37513,7 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
-        Ok((*built.batches).clone())
+        Ok(built)
     }
 
     /// The inline rows a key-set rebuild folds in: inside a same-record scope
@@ -37854,8 +37859,8 @@ impl CayenneTableProvider {
             self.with_replaced_inlined_entries(new_entries, base.materialized_through_sequence);
 
         // Nothing appended AND no tombstone removal ⇒ the visible set is unchanged.
-        // Restamp the existing payload under the new generation/epoch/seq without
-        // re-deriving the flat batch list or re-reading the deletion maps. (An
+        // Restamp the existing view under the new generation/epoch/seq without
+        // copying it or re-reading the deletion maps. (An
         // empty append delta means the watermark cannot have advanced — a watermark
         // advance is always paired with a freshly appended entry above the old
         // boundary.)
@@ -37865,7 +37870,6 @@ impl CayenneTableProvider {
                 structural_epoch,
                 materialized_through_sequence: base.materialized_through_sequence,
                 tombstone_delta_seq: new_tombstone_seq,
-                batches: Arc::clone(&base.batches),
                 view: Arc::clone(&base.view),
             });
         }
@@ -38088,8 +38092,9 @@ impl CayenneTableProvider {
         })
     }
 
-    /// Flatten a per-entry view into the cached [`InlinedCache`] (shared tail of
-    /// both the full and delta paths).
+    /// Stamp a per-entry view as the cached [`InlinedCache`] (shared tail of
+    /// the full and delta paths, an append's own publish and a flush's carried
+    /// cache). O(1): the view is moved in, not copied.
     fn assemble_inlined_cache(
         generation: u64,
         structural_epoch: u64,
@@ -38097,16 +38102,11 @@ impl CayenneTableProvider {
         tombstone_delta_seq: u64,
         view: Vec<Arc<InlinedViewEntry>>,
     ) -> InlinedCache {
-        let batches: Vec<RecordBatch> = view
-            .iter()
-            .flat_map(|e| e.batches.iter().cloned())
-            .collect();
         InlinedCache {
             generation,
             structural_epoch,
             materialized_through_sequence,
             tombstone_delta_seq,
-            batches: Arc::new(batches),
             view: Arc::new(view),
         }
     }
@@ -38551,7 +38551,7 @@ impl CayenneTableProvider {
         // writer invalidates the cache after this point, the guarded capture below
         // drops the guard, rebuilds, and retries.
         if self.cached_inlined_row_count() > 0 {
-            self.read_inlined_batches().await.map_err(|e| {
+            self.materialize_inlined_cache().await.map_err(|e| {
                 datafusion_common::DataFusionError::Execution(format!(
                     "Failed to warm inlined data cache for table {}: {e}",
                     self.table_metadata.table_name
