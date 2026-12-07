@@ -564,9 +564,7 @@ impl VortexFormat {
     /// [`FileMetadataCache`](datafusion_execution::cache::cache_manager::FileMetadataCache)
     /// — evicting the ones it can reach before returning.
     ///
-    /// Callers pass the paths of objects a retirement has confirmed absent, or
-    /// whose delete's outcome it could not learn. Such an object, if it is still
-    /// present, is immutable, so what either half keeps or drops still matches it.
+    /// Callers pass the paths of objects a retirement has confirmed absent.
     /// Neither cache has a TTL or any invalidation of its own, so a retired
     /// artifact leaves only when another `put` pushes it out under capacity
     /// pressure. Both outcomes cost something: pressure that does arrive
@@ -601,9 +599,8 @@ impl VortexFormat {
     /// side the same coordination is tracked in
     /// <https://github.com/spiceai/spiceai/issues/13447>.
     ///
-    /// No entry either half leaves behind can serve stale data: every caller has
-    /// deleted the underlying file, or cannot tell whether its delete landed and
-    /// the file, if present, is immutable.
+    /// No entry either half leaves behind can serve stale data, because every
+    /// caller has already deleted the underlying file.
     ///
     /// Both caches key on the object-store location, so one path set addresses
     /// both; taking them together is what stops a caller releasing one and
