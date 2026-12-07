@@ -4093,7 +4093,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "clickhouse-rs"
 version = "1.1.0-alpha.1"
-source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=d93e350575d4be2f56f37d513bfbfc672d128528#d93e350575d4be2f56f37d513bfbfc672d128528"
+source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=9637abb68a4b492f2a8a3d78301b5e97cddc3943#9637abb68a4b492f2a8a3d78301b5e97cddc3943"
 dependencies = [
  "byteorder",
  "cfg-if",
@@ -4123,7 +4123,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-rs-cityhash-sys"
 version = "0.1.2"
-source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=d93e350575d4be2f56f37d513bfbfc672d128528#d93e350575d4be2f56f37d513bfbfc672d128528"
+source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=9637abb68a4b492f2a8a3d78301b5e97cddc3943#9637abb68a4b492f2a8a3d78301b5e97cddc3943"
 dependencies = [
  "cc",
 ]
@@ -4378,6 +4378,7 @@ dependencies = [
  "runtime-udfs-api",
  "secrecy",
  "snafu",
+ "tokio",
  "url",
  "uuid 1.23.2",
 ]
@@ -6306,6 +6307,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "data-connector-types",
  "data_components",
+ "datafusion-common",
  "fundu",
  "governor",
  "object_store 0.13.2",
