@@ -317,8 +317,7 @@ impl Runtime {
         self.initialize_views_accelerators(&valid_views).await;
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
-        self.refuse_invalid_datasets(&app, &valid_datasets, &[])
-            .await;
+        self.refuse_invalid_datasets(&app, &valid_datasets).await;
         let startup_datasets = valid_datasets;
 
         // An executor runs the scheduler's spicepod, whose own startup logs these warnings.
@@ -1008,20 +1007,16 @@ impl Runtime {
     }
 
     /// Tell the accelerator engines that each dataset of `app` missing from
-    /// `valid` (its configuration is invalid) will not open, unless it is in
-    /// `serving`, which a Spicepod edit leaves loaded. Datasets an engine
-    /// writes together with it then stop waiting for it.
-    async fn refuse_invalid_datasets(
-        &self,
-        app: &App,
-        valid: &[Arc<Dataset>],
-        serving: &[Arc<Dataset>],
-    ) {
-        let opening: HashSet<&TableReference> =
-            valid.iter().chain(serving).map(|ds| &ds.name).collect();
+    /// `valid` (its configuration is invalid) will not open, unless a table
+    /// for it is still registered, as one a Spicepod edit made invalid keeps
+    /// serving. Datasets an engine writes together with it then stop waiting
+    /// for it.
+    async fn refuse_invalid_datasets(&self, app: &App, valid: &[Arc<Dataset>]) {
+        let opening: HashSet<&TableReference> = valid.iter().map(|ds| &ds.name).collect();
         for spicepod_ds in &app.datasets {
             if let Ok(name) = Dataset::parse_table_reference(&spicepod_ds.name)
                 && !opening.contains(&name)
+                && !self.df.table_exists(&name)
             {
                 self.accelerator_engine_registry
                     .dataset_will_not_open(&name)
@@ -2958,8 +2953,7 @@ impl Runtime {
         let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
         let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
-        self.refuse_invalid_datasets(new_app, &valid_datasets, &existing_datasets)
-            .await;
+        self.refuse_invalid_datasets(new_app, &valid_datasets).await;
 
         // Only the datasets this diff loads or updates are initialized: `mode: file_create`
         // deletes the acceleration state on init, and an unchanged dataset keeps serving from
