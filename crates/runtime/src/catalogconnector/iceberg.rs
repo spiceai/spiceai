@@ -2052,7 +2052,7 @@ mod tests {
             http::{HeaderMap, StatusCode},
             routing::{get, post},
         };
-        use iceberg::Catalog;
+        use iceberg::{Catalog, NamespaceIdent};
         use parking_lot::Mutex;
         use serde_json::json;
 
@@ -2135,15 +2135,22 @@ mod tests {
             .await
             .expect("build the REST catalog");
 
-            catalog
-                .list_namespaces(None)
-                .await
-                .expect("list namespaces with the first token");
+            let listed = vec![NamespaceIdent::new("db".to_string())];
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces with the first token"),
+                listed
+            );
             tokio::time::sleep(TOKEN_LIFETIME + Duration::from_millis(100)).await;
-            catalog
-                .list_namespaces(None)
-                .await
-                .expect("list namespaces after the first token expired");
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces after the first token expired"),
+                listed
+            );
         }
     }
 
