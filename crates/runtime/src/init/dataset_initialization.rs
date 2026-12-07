@@ -1198,6 +1198,10 @@ mod tests {
             self.inner.release_writer_leases().await;
         }
 
+        fn dataset_will_not_open(&self, dataset: &datafusion::common::TableReference) {
+            self.inner.dataset_will_not_open(dataset);
+        }
+
         async fn declare_change_consumer(
             &self,
             source: &dyn AccelerationSource,

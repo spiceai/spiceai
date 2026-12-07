@@ -1244,6 +1244,16 @@ impl ObjectNativeCatalog {
         }
     }
 
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// it, or stopped retrying its load. The datasets that share its change
+    /// source consumer stop waiting for it and are written without it. A no-op
+    /// where no lease is held.
+    pub fn refuse_dataset(&self, dataset: &str) {
+        if let Some(units) = &self.units {
+            units.refuse(dataset);
+        }
+    }
+
     /// Follow which instance writes dataset `name`, by the identity its write
     /// unit's lease names: this instance's own while it writes the dataset.
     /// `None` for a dataset that is not open, or whose log has no writer
