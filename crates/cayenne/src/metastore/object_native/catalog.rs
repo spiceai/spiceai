@@ -628,9 +628,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_snapshot_files(table_id, snapshot_id, file_names)
             .await
     }
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         self.for_name(table_name)
-            .verify_existing_stored_data_files(table_name)
+            .verify_existing_stored_data_files(table_name, verify_digests)
             .await
     }
     async fn clear_snapshot_files(&self, table_id: &str) -> CatalogResult<()> {

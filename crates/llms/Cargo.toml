@@ -47,7 +47,8 @@ runtime-rate-control = { path = "../runtime-rate-control" }
 schemars.workspace = true
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+# `raw_value`: an upstream chunk is parsed twice when it names its reasoning `reasoning`.
+serde_json = { workspace = true, features = ["raw_value"] }
 spicepod = { path = "../spicepod" }
 tokenizers.workspace = true
 tokio.workspace = true

@@ -82,6 +82,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.is_durable_write_back()
     }
 
+    fn ensure_writes_allowed(&self) -> datafusion::error::Result<()> {
+        self.0.ensure_writes_allowed()
+    }
+
     async fn takes_versioned_append(&self) -> bool {
         self.0.takes_versioned_append().await
     }
