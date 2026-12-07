@@ -990,7 +990,7 @@ fn partition_lookup_uses_read_lock_fast_path() {
 // bound.
 //
 // The fix wraps each per-file deletion vector in `Arc<PositionDeletionVector>`
-// (type alias `PositionBitmap`). The outer HashMap clone now only iterates
+// (the map inside `PositionBitmap`). The outer HashMap clone now only iterates
 // `Arc` pointers (O(F) cheap Arc::clones), not the bitmap/access-plan data.
 // Per-batch cost becomes O(F + K_new) where K_new is the number of files
 // actually touched by THIS commit.
@@ -1000,14 +1000,14 @@ const POSITION_BASED_SINK_SRC: &str = include_str!("../src/provider/delete/sink/
 
 #[test]
 fn position_bitmap_type_wraps_bitmap_in_arc() {
-    // The shared type alias MUST hold an Arc-wrapped per-file deletion vector.
+    // The shared position cache MUST hold an Arc-wrapped per-file deletion vector.
     // Storing bare `RoaringBitmap` re-introduces the O(total deleted rows)
     // deep-clone on every position-based delete commit and loses the prebuilt
     // scan-time access plan.
-    let expected = "type PositionBitmap = HashMap<String, Arc<PositionDeletionVector>>;";
+    let expected = "pub(crate) struct PositionBitmap {\n    by_file: HashMap<String, Arc<PositionDeletionVector>>,\n}";
     assert!(
         DELETION_STRATEGY_SRC.contains(expected),
-        "PositionBitmap must be `HashMap<String, Arc<PositionDeletionVector>>`. \
+        "PositionBitmap must wrap a `HashMap<String, Arc<PositionDeletionVector>>`. \
          The per-file deletion vector wrap in `Arc` is what lets \
          `cached_deleted_row_ids.store(Arc::new(updated_map))` publish a fresh \
          snapshot without deep-cloning every bitmap/access-plan. A bare \
