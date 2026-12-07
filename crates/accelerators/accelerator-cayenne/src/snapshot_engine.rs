@@ -3508,6 +3508,9 @@ mod tests {
             async fn set_schema(&self, _: &arrow_schema::SchemaRef) -> Result<()> {
                 Ok(())
             }
+            async fn record_schema(&self, _: &arrow_schema::SchemaRef) -> Result<()> {
+                Ok(())
+            }
             async fn delete(&self) -> Result<()> {
                 Ok(())
             }

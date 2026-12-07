@@ -51,7 +51,7 @@ limitations under the License.
 //!   without waiting for the leases to lapse.
 
 use super::{Domain, LeaseSettings, invalid, subject};
-use crate::catalog::CatalogResult;
+use crate::catalog::{CatalogError, CatalogResult};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, UpdateVersion, path::Path};
 use object_store_occ::lease::{Acquired, Holder, Lease, Role};
 use parking_lot::Mutex;
@@ -62,7 +62,9 @@ use std::time::Instant;
 
 /// Which datasets share a change source's consumer, so one writer holds them
 /// together: each dataset name, to its consumer's identity. Derived from the
-/// Spicepod, so every instance running it computes the same groups.
+/// Spicepod, so every instance running it computes the same groups, and from
+/// the tables a catalog finds, which it declares before any of them opens
+/// ([`super::ObjectNativeCatalog::declare_consumer`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteUnits {
     consumers: BTreeMap<String, Arc<str>>,
@@ -99,6 +101,20 @@ impl WriteUnits {
     }
 }
 
+/// The change source consumer a dataset's log is written with, recorded in
+/// the log's folder so an instance opening it finds its group before anything
+/// declares it (a catalog declares its tables only once it has discovered
+/// them, after the location's persisted logs are open).
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+struct ConsumerRecord {
+    consumer: String,
+}
+
+fn consumer_record_path(prefix: &Path) -> Path {
+    prefix.clone().join("consumer.json")
+}
+
 /// A handoff request, as stored beside a unit's lease.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -128,7 +144,14 @@ pub(super) struct Units {
     leases: Path,
     settings: LeaseSettings,
     identity: Arc<str>,
-    groups: WriteUnits,
+    /// Set by the Spicepod, and by each catalog declaring the tables it finds.
+    /// A declaration replaces the members it discovered and keeps those the
+    /// Spicepod configures; a dataset's open log keeps the unit it opened
+    /// under until it is reopened.
+    groups: parking_lot::RwLock<WriteUnits>,
+    /// The datasets the Spicepod groups with a consumer, which a catalog's
+    /// declaration never releases.
+    configured: BTreeSet<String>,
     by_key: Mutex<HashMap<String, Weak<UnitLease>>>,
     /// Set by a graceful shutdown: no unit is acquired or renewed again.
     closing: AtomicBool,
@@ -153,7 +176,8 @@ impl Units {
             leases,
             settings,
             identity,
-            groups,
+            configured: groups.consumers.keys().cloned().collect(),
+            groups: parking_lot::RwLock::new(groups),
             by_key: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             requested: Mutex::new(None),
@@ -164,14 +188,15 @@ impl Units {
     /// consumer's, when it shares one, or else its own. The registry (`""`)
     /// is a unit of its own that is never balanced.
     pub(super) fn unit_for(self: &Arc<Self>, dataset: &str, prefix: &Path) -> Arc<UnitLease> {
-        let shared = self.groups.consumer_of(dataset).is_some();
-        let (key, path, expected, label, balanced) = match self.groups.consumer_of(dataset) {
+        let groups = self.groups.read();
+        let shared = groups.consumer_of(dataset).is_some();
+        let (key, path, expected, label, balanced) = match groups.consumer_of(dataset) {
             Some(consumer) => {
                 let file = consumer_file(consumer);
                 (
-                    format!("consumer:{consumer}"),
+                    consumer_key(consumer),
                     self.leases.clone().join(format!("{file}.json")),
-                    self.groups.members_of(consumer),
+                    groups.members_of(consumer),
                     Arc::<str>::from(consumer.as_ref()),
                     true,
                 )
@@ -184,6 +209,8 @@ impl Units {
                 !dataset.is_empty(),
             ),
         };
+        // `groups` stays held until the unit is registered, so a declaration
+        // changing its members either precedes `expected` or finds the unit.
         let mut by_key = self.by_key.lock();
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
@@ -197,7 +224,7 @@ impl Units {
             path,
             request,
             label,
-            expected,
+            expected: Mutex::new(expected),
             balanced,
             prefixes: Mutex::new(BTreeSet::new()),
             member_leases: Mutex::new(BTreeMap::new()),
@@ -213,7 +240,159 @@ impl Units {
         });
         by_key.retain(|_, unit| unit.strong_count() > 0);
         by_key.insert(key, Arc::downgrade(&unit));
+        drop(by_key);
+        drop(groups);
         unit
+    }
+
+    /// Group dataset `dataset` with the consumer recorded for its log at
+    /// `prefix`, unless it is already grouped. Called for every persisted log
+    /// before any opens, so each opens under its consumer's unit and the unit
+    /// expects all of them.
+    /// # Errors
+    /// Returns an error when the record cannot be read.
+    pub(super) async fn adopt_recorded_consumer(
+        &self,
+        dataset: &str,
+        prefix: &Path,
+    ) -> CatalogResult<()> {
+        let path = consumer_record_path(prefix);
+        let bytes = match self.store.get(&path).await {
+            Ok(found) => found.bytes().await,
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| {
+            invalid(format!(
+                "{} could not read the change source consumer recorded at {path}: {error}",
+                subject(dataset)
+            ))
+        })?;
+        let record: ConsumerRecord = serde_json::from_slice(&bytes).map_err(|error| {
+            invalid(format!(
+                "{} has an unreadable change source consumer record at {path}: {error}",
+                subject(dataset)
+            ))
+        })?;
+        self.declare_consumer(&record.consumer, &[dataset.to_string()]);
+        Ok(())
+    }
+
+    /// Record the consumer dataset `dataset` is grouped with beside its log at
+    /// `prefix`, when it is grouped and the record does not already name it.
+    /// # Errors
+    /// Returns an error when the record cannot be read or written.
+    pub(super) async fn record_consumer(&self, dataset: &str, prefix: &Path) -> CatalogResult<()> {
+        let Some(consumer) = self.groups.read().consumer_of(dataset).cloned() else {
+            return Ok(());
+        };
+        let record = ConsumerRecord {
+            consumer: consumer.to_string(),
+        };
+        let path = consumer_record_path(prefix);
+        let failed = |error: &dyn std::fmt::Display| {
+            invalid(format!(
+                "{} could not record its change source consumer at {path}: {error}",
+                subject(dataset)
+            ))
+        };
+        match self.store.get(&path).await {
+            Ok(found) => {
+                let bytes = found.bytes().await.map_err(|e| failed(&e))?;
+                if serde_json::from_slice::<ConsumerRecord>(&bytes)
+                    .ok()
+                    .as_ref()
+                    == Some(&record)
+                {
+                    return Ok(());
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(failed(&error)),
+        }
+        let body = serde_json::to_vec(&record).map_err(|e| failed(&e))?;
+        self.store
+            .put(&path, PutPayload::from(body))
+            .await
+            .map_err(|e| failed(&e))?;
+        Ok(())
+    }
+
+    /// Datasets `datasets` read from the consumer `consumer` too, and are
+    /// written with the datasets already reading from it. Called before any
+    /// of them opens, so each opens under the consumer's unit; the consumer's
+    /// writes open only once every one of them is written. A dataset already
+    /// in another consumer's group stays there.
+    pub(super) fn declare_consumer(&self, consumer: &str, datasets: &[String]) {
+        let mut groups = self.groups.write();
+        let members = {
+            let shared: Arc<str> = groups
+                .consumers
+                .values()
+                .find(|of| of.as_ref() == consumer)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(consumer));
+            for dataset in datasets {
+                groups
+                    .consumers
+                    .entry(dataset.clone())
+                    .or_insert_with(|| Arc::clone(&shared));
+            }
+            groups.members_of(consumer)
+        };
+        self.set_expected(consumer, members, &groups);
+    }
+
+    /// The datasets reading from the consumer `consumer` are now exactly
+    /// `datasets`: each is grouped with it unless already in another
+    /// consumer's group, and a dataset no longer among them is released from
+    /// it, so its writes stop waiting for one that will not open. A dataset
+    /// the Spicepod groups with it stays. A released dataset already open
+    /// stays written with the others.
+    pub(super) fn set_consumer_members(&self, consumer: &str, datasets: &[String]) {
+        let mut groups = self.groups.write();
+        let members = {
+            let configured = &self.configured;
+            groups.consumers.retain(|dataset, of| {
+                of.as_ref() != consumer
+                    || datasets.contains(dataset)
+                    || configured.contains(dataset)
+            });
+            let shared: Arc<str> = groups
+                .consumers
+                .values()
+                .find(|of| of.as_ref() == consumer)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(consumer));
+            for dataset in datasets {
+                groups
+                    .consumers
+                    .entry(dataset.clone())
+                    .or_insert_with(|| Arc::clone(&shared));
+            }
+            groups.members_of(consumer)
+        };
+        self.set_expected(consumer, members, &groups);
+    }
+
+    /// The live unit of the consumer `consumer` now expects `members`. Takes
+    /// `groups` held, so membership and `expected` change together: a
+    /// declaration racing another publishes its `expected` in the same order
+    /// as its membership.
+    fn set_expected(
+        &self,
+        consumer: &str,
+        members: BTreeSet<String>,
+        _groups: &parking_lot::RwLockWriteGuard<'_, WriteUnits>,
+    ) {
+        let unit = self
+            .by_key
+            .lock()
+            .get(&consumer_key(consumer))
+            .and_then(Weak::upgrade);
+        if let Some(unit) = unit {
+            *unit.expected.lock() = members;
+        }
     }
 
     fn live_units(&self) -> Vec<Arc<UnitLease>> {
@@ -339,6 +518,11 @@ impl Units {
 }
 
 /// A file name for a consumer's lease: readable, and unique to the consumer.
+/// The key of a consumer's unit among this instance's units.
+fn consumer_key(consumer: &str) -> String {
+    format!("consumer:{consumer}")
+}
+
 fn consumer_file(consumer: &str) -> String {
     let slug: String = consumer
         .chars()
@@ -407,8 +591,9 @@ pub(super) struct UnitLease {
     request: Path,
     /// The dataset of a dataset unit, or the consumer of a shared one.
     label: Arc<str>,
-    /// Every dataset the unit holds, by name.
-    expected: BTreeSet<String>,
+    /// Every dataset the unit holds, by name: those the Spicepod names, and
+    /// each one a prefix names once it opens.
+    expected: Mutex<BTreeSet<String>>,
     /// Counted when spreading units over instances.
     balanced: bool,
     /// The log prefix of every member opened, for the generation's floor.
@@ -454,15 +639,16 @@ enum Found {
 
 impl UnitLease {
     fn subject(&self) -> String {
-        if self.expected.len() == 1
-            && let Some(dataset) = self.expected.first()
+        let expected = self.expected.lock();
+        if expected.len() == 1
+            && let Some(dataset) = expected.first()
         {
             return subject(dataset);
         }
         format!(
             "The change source consumer '{}' of datasets {} (cayenne)",
             self.label,
-            self.expected
+            expected
                 .iter()
                 .map(|dataset| format!("'{dataset}'"))
                 .collect::<Vec<_>>()
@@ -533,11 +719,12 @@ impl UnitLease {
                 |previous| self.next_generation(previous, also),
             )
             .await
-            .map_err(|error| {
-                invalid(format!(
-                    "{} could not read or write its writer lease: {error}",
+            .map_err(|error| CatalogError::InvalidOperation {
+                message: format!(
+                    "{} could not read or write its writer lease:",
                     self.subject()
-                ))
+                ),
+                source: Box::new(error),
             })?;
         let valid_until_boot_ns = started_boot_ns.map_or(0, |started| {
             holder_deadline_boot_ns(started, self.lease.duration())
@@ -981,7 +1168,8 @@ impl UnitLease {
             return false;
         }
         let members = self.members();
-        for dataset in &self.expected {
+        let expected = self.expected.lock().clone();
+        for dataset in &expected {
             let mut written = false;
             for member in members.iter().filter(|m| m.dataset_name() == dataset) {
                 written |= member.writer_generation().await == Some(generation);
@@ -1530,6 +1718,159 @@ mod tests {
                 "the unit was not handed to the instance that asked for it"
             );
             let _ = (holder_units, asker_units);
+        }
+
+        /// Datasets declared on a consumer after the instance opened (a
+        /// catalog's tables) share one unit: none is written until all are,
+        /// and they move to another instance together, never one alone.
+        #[tokio::test]
+        async fn declared_datasets_share_one_unit_and_move_together() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let holder_units = units(&store, "w", WriteUnits::default());
+            let asker_units = units(&store, "r", WriteUnits::default());
+            let tables = ["cat_a".to_string(), "cat_b".to_string()];
+            holder_units.declare_consumer("s", &tables);
+            asker_units.declare_consumer("s", &tables);
+            let held_a = open(&store, &holder_units, "w", "cat_a", true).await;
+            let unit = held_a.unit.as_ref().expect("a leased log has a unit");
+            assert_eq!(
+                (unit.expected.lock().clone(), held_a.data_writes.allows()),
+                (std::collections::BTreeSet::from(tables.clone()), false),
+                "a declared dataset that has not opened keeps the others' writes closed"
+            );
+            let held_b = open(&store, &holder_units, "w", "cat_b", true).await;
+            assert!(
+                Arc::ptr_eq(unit, held_b.unit.as_ref().expect("a leased log has a unit")),
+                "the declared datasets are written under one lease"
+            );
+            keep(&held_a).await;
+            assert_eq!(
+                (held_a.data_writes.allows(), held_b.data_writes.allows()),
+                (true, true),
+                "once every declared dataset is open, all are written"
+            );
+            let asker_a = open(&store, &asker_units, "r", "cat_a", false).await;
+            let asker_b = open(&store, &asker_units, "r", "cat_b", false).await;
+            store
+                .put(
+                    &request_path(&unit.path),
+                    PutPayload::from(
+                        serde_json::to_vec(&HandoffRequest::new("r")).expect("serialize"),
+                    ),
+                )
+                .await
+                .expect("write the handoff request");
+            keep(&held_a).await;
+            keep(&asker_a).await;
+            assert_eq!(
+                (
+                    held_a.writer_generation().await,
+                    held_b.writer_generation().await,
+                    asker_a.writer_generation().await,
+                    asker_b.writer_generation().await,
+                ),
+                (None, None, Some(2), Some(2)),
+                "the datasets did not move to the instance that asked, together"
+            );
+            let _ = (holder_units, asker_units);
+        }
+
+        /// An instance that opens a group's logs before anything declares the
+        /// group, as a restart opens a location's persisted logs before a
+        /// catalog discovers its tables, finds the group recorded beside each
+        /// log and writes them together.
+        #[tokio::test]
+        async fn a_recorded_group_is_found_before_it_is_declared() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let tables = ["cat_a".to_string(), "cat_b".to_string()];
+            let first = units(&store, "w", WriteUnits::default());
+            first.set_consumer_members("s", &tables);
+            let a = open(&store, &first, "w", "cat_a", true).await;
+            let b = open(&store, &first, "w", "cat_b", true).await;
+            keep(&a).await;
+            first.release_all().await;
+            drop((a, b, first));
+
+            let restarted = units(&store, "r", WriteUnits::default());
+            for table in &tables {
+                restarted
+                    .adopt_recorded_consumer(table, &Path::from(table.as_str()))
+                    .await
+                    .expect("read the record");
+            }
+            let a = open(&store, &restarted, "r", "cat_a", false).await;
+            let b = open(&store, &restarted, "r", "cat_b", false).await;
+            let unit = a.unit.as_ref().expect("a leased log has a unit");
+            assert!(
+                Arc::ptr_eq(unit, b.unit.as_ref().expect("a leased log has a unit")),
+                "the recorded group is written under one lease"
+            );
+            assert_eq!(
+                (unit.label.as_ref(), unit.expected.lock().clone()),
+                ("s", std::collections::BTreeSet::from(tables.clone())),
+            );
+            // A log with no record opens on its own.
+            let lone = open(&store, &restarted, "r", "lone", true).await;
+            assert!(!Arc::ptr_eq(
+                unit,
+                lone.unit.as_ref().expect("a leased log has a unit")
+            ));
+        }
+
+        /// A declared dataset that never opens stops holding the others'
+        /// writes once a later declaration leaves it out.
+        #[tokio::test]
+        async fn a_dataset_left_out_of_a_declaration_is_no_longer_waited_for() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(&store, "w", WriteUnits::default());
+            units.set_consumer_members("s", &["cat_a".to_string(), "cat_gone".to_string()]);
+            let a = open(&store, &units, "w", "cat_a", true).await;
+            keep(&a).await;
+            assert!(
+                !a.data_writes.allows(),
+                "a declared dataset that has not opened keeps the others' writes closed"
+            );
+            units.set_consumer_members("s", &["cat_a".to_string()]);
+            keep(&a).await;
+            assert!(
+                a.data_writes.allows(),
+                "the dataset left out no longer holds the others' writes"
+            );
+        }
+
+        /// A declaration that leaves out a dataset the Spicepod groups with
+        /// the consumer keeps waiting for it: only declared datasets are
+        /// released.
+        #[tokio::test]
+        async fn a_declaration_keeps_a_configured_slot_mate() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["configured"]),
+            );
+            units.set_consumer_members("s", &["cat_a".to_string()]);
+            let a = open(&store, &units, "w", "cat_a", true).await;
+            keep(&a).await;
+            assert_eq!(
+                (
+                    a.unit
+                        .as_ref()
+                        .expect("a leased log has a unit")
+                        .expected
+                        .lock()
+                        .clone(),
+                    a.data_writes.allows()
+                ),
+                (
+                    std::collections::BTreeSet::from([
+                        "cat_a".to_string(),
+                        "configured".to_string()
+                    ]),
+                    false
+                ),
+                "the configured slot mate is still waited for"
+            );
         }
 
         /// Two instances that disagree on whether a dataset shares a consumer

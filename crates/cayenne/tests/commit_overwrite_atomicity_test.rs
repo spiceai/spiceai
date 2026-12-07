@@ -960,11 +960,12 @@ fn statistics_of(table_id: &str, num_rows: i64) -> TableStatistics {
 
 /// An overwrite of `table_a` given statistics that name `table_b` is rejected
 /// before it changes anything: `table_a` keeps its snapshot and both tables
-/// keep their statistics.
+/// keep their statistics. `is_expected` names the catalog's error variant.
 async fn overwrite_rejects_statistics_of_another_table(
     catalog: &dyn MetadataCatalog,
     (name_a, table_a): (&str, &str),
     table_b: &str,
+    is_expected: fn(&cayenne::catalog::CatalogError) -> bool,
 ) {
     catalog
         .upsert_table_statistics(&statistics_of(table_a, 42))
@@ -991,12 +992,11 @@ async fn overwrite_rejects_statistics_of_another_table(
             Some(&statistics_of(table_b, 10)),
         )
         .await;
-    assert!(
-        matches!(
-            result,
-            Err(cayenne::catalog::CatalogError::InvalidOperationNoSource { .. })
-        ),
-        "an overwrite of table A with table B's statistics is rejected: {result:?}"
+    let error = result.expect_err("an overwrite of table A with table B's statistics is rejected");
+    assert!(is_expected(&error), "unexpected error variant: {error:?}");
+    assert_eq!(
+        error.to_string(),
+        format!("Invalid operation: Overwrite statistics must belong to table '{table_a}'"),
     );
 
     assert_eq!(
@@ -1031,6 +1031,12 @@ async fn commit_overwrite_rejects_statistics_of_another_table() {
         catalog.as_ref(),
         ("stats_owner_a", &table_a),
         &table_b,
+        |error| {
+            matches!(
+                error,
+                cayenne::catalog::CatalogError::InvalidOperationNoSource { .. }
+            )
+        },
     )
     .await;
 }
@@ -1066,6 +1072,17 @@ async fn object_native_commit_overwrite_rejects_statistics_of_another_table() {
                 .expect("create table"),
         );
     }
-    overwrite_rejects_statistics_of_another_table(&catalog, ("stats_owner_a", &ids[0]), &ids[1])
-        .await;
+    // The object-native catalog keeps the message as the error's source.
+    overwrite_rejects_statistics_of_another_table(
+        &catalog,
+        ("stats_owner_a", &ids[0]),
+        &ids[1],
+        |error| {
+            matches!(
+                error,
+                cayenne::catalog::CatalogError::InvalidOperationCausedBy { .. }
+            )
+        },
+    )
+    .await;
 }
