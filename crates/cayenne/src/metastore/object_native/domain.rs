@@ -571,6 +571,9 @@ impl Domain {
         if let Some(until) = valid_until_boot_ns {
             data_writes.hold_until_boot_ns(until);
         }
+        if let Some(unit) = &unit {
+            data_writes.name_writers(writer.subscribe(), Arc::from(unit.identity()));
+        }
         let (inner, opened) = Inner::open(
             store,
             prefix,
@@ -1158,6 +1161,7 @@ impl Inner {
             &table,
             options.vortex_config.memory_mode,
             options.vortex_config.settings_change,
+            options.vortex_config.verifies_data_file_digests(),
             async { Ok(self.reader.get_all_snapshot_sequences(&table.table_id)) },
             |snapshot_id| {
                 std::future::ready(Ok(self

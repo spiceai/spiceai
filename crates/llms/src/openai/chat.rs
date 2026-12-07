@@ -26,9 +26,10 @@ use async_openai::types::chat::{
     CreateChatCompletionRequest, CreateChatCompletionResponse,
 };
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use tracing_futures::Instrument;
 
+use super::reasoning::{UpstreamChunk, UpstreamResponse, split_reasoning};
 use super::{ChatBackend, Openai, responses_adapter};
 
 #[async_trait]
@@ -67,18 +68,32 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
             .await
             .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?;
 
-        let stream = self.client.chat().create_stream(inner_req).await?;
+        // Parsed as `UpstreamChunk`, so that an upstream's `reasoning` reaches the client as
+        // `reasoning_content`.
+        let stream = self
+            .client
+            .chat()
+            .create_stream_byot::<_, UpstreamChunk>(inner_req)
+            .await?;
 
         drop(permit); // drop the permit after acquiring the stream, instead of after receiving the response
-        // semaphore permits aren't `Copy`, so we can't move it into the closure in `.map_ok`
+        // semaphore permits aren't `Copy`, so we can't move it into the closure in `.flat_map`
 
-        Ok(Box::pin(stream.map_ok(move |mut s| {
-            s.model.clone_from(&outer_model);
-            s
+        Ok(Box::pin(stream.flat_map(move |chunk| {
+            let (first, second) = match chunk {
+                Ok(UpstreamChunk(mut s)) => {
+                    s.model.clone_from(&outer_model);
+                    let (first, second) = split_reasoning(s);
+                    (Ok(first), second.map(Ok))
+                }
+                Err(e) => (Err(e), None),
+            };
+            futures::stream::iter(std::iter::once(first).chain(second))
         })))
     }
 
-    // Custom healthcheck for OpenAI because Azure dosn't support `max_completion_tokens`.
+    // Custom health check that caps the reply length. Reasoning models refuse the deprecated
+    // `max_tokens`, so send `max_completion_tokens` wherever the endpoint accepts it.
     #[expect(deprecated)]
     async fn health(&self) -> Result<(), crate::chat::Error> {
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "health", input = "health");
@@ -135,7 +150,13 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
             .await
             .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?;
 
-        let mut resp = self.client.chat().create(inner_req).await?;
+        // Parsed as `UpstreamResponse`, so that an upstream's `reasoning` reaches the client as
+        // `reasoning_content`.
+        let UpstreamResponse(mut resp) = self
+            .client
+            .chat()
+            .create_byot::<_, UpstreamResponse>(inner_req)
+            .await?;
 
         drop(permit);
 
@@ -215,16 +236,16 @@ mod service_tier_tests {
     /// A tier the pinned types do not name.
     const UNNAMED_TIER: &str = "fast";
 
-    const TIMEOUT: Duration = Duration::from_secs(20);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(20);
 
-    struct ReceivedRequest {
+    pub(super) struct ReceivedRequest {
         request_line: String,
         body: Value,
     }
 
     /// Answer one request with `reply`, sent as `content_type`, then close. Returns the base URL
     /// and a channel carrying the request that arrived.
-    fn serve_one(
+    pub(super) fn serve_one(
         content_type: &'static str,
         reply: String,
     ) -> (String, mpsc::Receiver<ReceivedRequest>) {
@@ -274,7 +295,7 @@ mod service_tier_tests {
         (format!("http://127.0.0.1:{port}/v1"), rx)
     }
 
-    fn client(backend: ChatBackend, api_base: &str) -> Openai<OpenAIConfig> {
+    pub(super) fn client(backend: ChatBackend, api_base: &str) -> Openai<OpenAIConfig> {
         new_openai_client_with_chat_backend(
             "gpt-4o-mini".to_string(),
             Some(api_base),
@@ -566,5 +587,117 @@ mod service_tier_tests {
                 json!(UNNAMED_TIER)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    //! An upstream that names its reasoning `reasoning` (vLLM, Ollama, `OpenRouter`) reaches the
+    //! client as `reasoning_content`, the same in both modes. The replies are synthetic.
+
+    use std::fmt::Write as _;
+
+    use async_openai::types::chat::CreateChatCompletionRequest;
+    use futures::TryStreamExt as _;
+    use serde_json::json;
+
+    use super::super::ChatBackend;
+    use super::service_tier_tests::{TIMEOUT, client, serve_one};
+    use crate::chat::Chat as _;
+
+    const REASONING: &str = "The user asks for 17 + 25. That is 42.";
+    const ANSWER: &str = "17 + 25 = 42";
+
+    fn request(stream: bool) -> CreateChatCompletionRequest {
+        serde_json::from_value(json!({
+            "model": "gpt-oss-20b",
+            "messages": [{"role": "user", "content": "What is 17 + 25?"}],
+            "stream": stream
+        }))
+        .expect("the request deserializes")
+    }
+
+    fn stream_reply() -> String {
+        let deltas = [
+            json!({"role": "assistant", "reasoning": "The user asks"}),
+            json!({"reasoning": " for 17 + 25."}),
+            // A delta that carries both, which the client must receive as two chunks.
+            json!({"reasoning": " That is 42.", "content": "17 + 25"}),
+            json!({"content": " = 42"}),
+        ];
+        let mut body = String::new();
+        for delta in deltas {
+            let chunk = json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 1_755_639_134,
+                "model": "gpt-oss-20b",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+            });
+            write!(body, "data: {chunk}\n\n").expect("write to a String");
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    fn reply() -> String {
+        json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1_755_639_134,
+            "model": "gpt-oss-20b",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": ANSWER, "reasoning": REASONING},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 12, "total_tokens": 15}
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn an_upstream_reasoning_arrives_as_reasoning_content_in_both_modes() {
+        let (api_base, _rx) = serve_one("application/json", reply());
+        let response = tokio::time::timeout(
+            TIMEOUT,
+            client(ChatBackend::ChatCompletions, &api_base).chat_request(request(false)),
+        )
+        .await
+        .expect("the request finished")
+        .expect("the request succeeded");
+        let message = &response.choices[0].message;
+        assert_eq!(message.reasoning_content.as_deref(), Some(REASONING));
+        assert_eq!(message.content.as_deref(), Some(ANSWER));
+
+        let (api_base, _rx) = serve_one("text/event-stream", stream_reply());
+        let chunks: Vec<_> = tokio::time::timeout(TIMEOUT, async {
+            client(ChatBackend::ChatCompletions, &api_base)
+                .chat_stream(request(true))
+                .await
+                .expect("the stream opened")
+                .try_collect()
+                .await
+        })
+        .await
+        .expect("the stream finished")
+        .expect("the stream succeeded");
+
+        let deltas: Vec<_> = chunks.iter().map(|c| &c.choices[0].delta).collect();
+        assert_eq!(deltas.len(), 5, "the combined delta is split in two");
+        for delta in &deltas {
+            assert!(
+                delta.reasoning_content.is_none() || delta.content.is_none(),
+                "a chunk carries both: {delta:?}"
+            );
+        }
+        let reasoning: String = deltas
+            .iter()
+            .filter_map(|d| d.reasoning_content.as_deref())
+            .collect();
+        let content: String = deltas.iter().filter_map(|d| d.content.as_deref()).collect();
+        assert_eq!(reasoning, REASONING);
+        assert_eq!(content, ANSWER);
+        assert_eq!(chunks[0].model, "gpt-oss-20b");
     }
 }

@@ -68,6 +68,9 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteUnits {
     consumers: BTreeMap<String, Arc<str>>,
+    /// Datasets that will not open in this process ([`Units::refuse`]): they
+    /// stay grouped with their consumer, but its unit does not wait for them.
+    refused: BTreeSet<String>,
 }
 
 impl WriteUnits {
@@ -92,10 +95,14 @@ impl WriteUnits {
         self.consumers.get(dataset)
     }
 
+    /// The datasets the unit of consumer `consumer` waits for: every one
+    /// grouped with it, except those that will not open in this process.
     fn members_of(&self, consumer: &str) -> BTreeSet<String> {
         self.consumers
             .iter()
-            .filter(|(_, of)| of.as_ref() == consumer)
+            .filter(|(dataset, of)| {
+                of.as_ref() == consumer && !self.refused.contains(dataset.as_str())
+            })
             .map(|(dataset, _)| dataset.clone())
             .collect()
     }
@@ -188,6 +195,17 @@ impl Units {
     /// consumer's, when it shares one, or else its own. The registry (`""`)
     /// is a unit of its own that is never balanced.
     pub(super) fn unit_for(self: &Arc<Self>, dataset: &str, prefix: &Path) -> Arc<UnitLease> {
+        // A dataset refused earlier that opens now, as after a Spicepod edit,
+        // is waited for again.
+        if self.groups.read().refused.contains(dataset) {
+            let mut groups = self.groups.write();
+            if groups.refused.remove(dataset)
+                && let Some(consumer) = groups.consumer_of(dataset).cloned()
+            {
+                let members = groups.members_of(&consumer);
+                self.set_expected(&consumer, members, &groups);
+            }
+        }
         let groups = self.groups.read();
         let shared = groups.consumer_of(dataset).is_some();
         let (key, path, expected, label, balanced) = match groups.consumer_of(dataset) {
@@ -373,6 +391,22 @@ impl Units {
             groups.members_of(consumer)
         };
         self.set_expected(consumer, members, &groups);
+    }
+
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// it, or stopped retrying its load. The unit of the consumer it shares
+    /// stops waiting for it, so the datasets sharing that consumer are written
+    /// without it. It stays grouped with the consumer, so if it opens later it
+    /// opens under the same unit, and is waited for again.
+    pub(super) fn refuse(&self, dataset: &str) {
+        let mut groups = self.groups.write();
+        if !groups.refused.insert(dataset.to_string()) {
+            return;
+        }
+        if let Some(consumer) = groups.consumer_of(dataset).cloned() {
+            let members = groups.members_of(&consumer);
+            self.set_expected(&consumer, members, &groups);
+        }
     }
 
     /// The live unit of the consumer `consumer` now expects `members`. Takes
@@ -1870,6 +1904,64 @@ mod tests {
                     false
                 ),
                 "the configured slot mate is still waited for"
+            );
+        }
+
+        /// A slot mate the runtime refuses is not waited for: the unit opens
+        /// the writes of the members that did open at its next renewal,
+        /// without a new generation. The refused dataset stays grouped, so
+        /// when it opens after all it joins the same unit and is waited for
+        /// again (regression test for #17191).
+        #[tokio::test]
+        async fn a_refused_slot_mate_does_not_hold_back_the_others() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["ctl", "refused"]),
+            );
+            let ctl = open(&store, &units, "w", "ctl", true).await;
+            keep(&ctl).await;
+            let unit = ctl.unit.as_ref().expect("a leased log has a unit");
+            assert_eq!(
+                (unit.expected.lock().clone(), ctl.data_writes.allows()),
+                (
+                    std::collections::BTreeSet::from(["ctl".to_string(), "refused".to_string()]),
+                    false
+                ),
+                "before the refusal the unit waits for its slot mate"
+            );
+            let generation = ctl.writer_generation().await;
+
+            units.refuse("refused");
+            keep(&ctl).await;
+            let after = ctl.writer_generation().await;
+            assert_eq!(
+                (
+                    unit.expected.lock().clone(),
+                    ctl.data_writes.allows(),
+                    after
+                ),
+                (
+                    std::collections::BTreeSet::from(["ctl".to_string()]),
+                    true,
+                    generation
+                ),
+                "once refused, the slot mate is no longer waited for"
+            );
+
+            let refused = open(&store, &units, "w", "refused", true).await;
+            assert!(
+                Arc::ptr_eq(
+                    unit,
+                    refused.unit.as_ref().expect("a leased log has a unit")
+                ),
+                "a refused dataset that opens joins its consumer's unit"
+            );
+            assert_eq!(
+                unit.expected.lock().clone(),
+                std::collections::BTreeSet::from(["ctl".to_string(), "refused".to_string()]),
+                "and is waited for again"
             );
         }
 
