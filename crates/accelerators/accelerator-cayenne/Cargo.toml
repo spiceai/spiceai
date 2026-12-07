@@ -111,6 +111,8 @@ prost.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-prometheus.workspace = true
 prometheus.workspace = true
+# Parses a refusal's `partition_by` hint as a Spicepod does.
+yaml = { path = "../../yaml" }
 
 [[test]]
 name = "integration"
