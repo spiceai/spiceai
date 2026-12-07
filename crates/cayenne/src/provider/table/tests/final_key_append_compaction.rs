@@ -936,12 +936,16 @@ async fn a_dropped_staged_append_does_not_block_compaction_of_its_snapshot() {
     assert_the_compaction_commits_after_the_stopped_write(&provider, &snapshot, 0..200).await;
 }
 
-/// A staged append, as a dual write begins one, writes at final keys into the
-/// current snapshot and stays pinned to it until it commits. A rewrite run
-/// while it is open does not replace that snapshot under it: the rewrite
-/// declines, or waits for the `write_lock` the append holds, and once the
-/// append commits every row is there once, now and after a reopen.
-async fn assert_a_rewrite_leaves_a_staged_append_its_snapshot(name: &str, rewrite: Rewrite) {
+/// A table on position deletes (no primary key) holding four small files, and
+/// a staged append, as a dual write begins one, open on it: it writes at final
+/// keys into the current snapshot and stays pinned to it until it commits.
+async fn staged_append_open_over_four_files(
+    name: &str,
+) -> (
+    CayenneTableProvider,
+    String,
+    crate::provider::CayenneStagedAppend,
+) {
     // `begin_staged_append` takes tables on position deletes: no primary key.
     let (provider, _uploads) = table_with(
         name,
@@ -967,17 +971,91 @@ async fn assert_a_rewrite_leaves_a_staged_append_its_snapshot(name: &str, rewrit
         provider.pinned_final_key_append_open_into(&snapshot),
         "premise: the staged append is pinned to the current snapshot"
     );
+    (provider, snapshot, staged)
+}
+
+/// Signals once a rewrite on `provider` has encoded its output and reached its
+/// commit point.
+fn signal_at_the_rewrite_commit_point(
+    provider: &CayenneTableProvider,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (at_commit_tx, at_commit_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = at_commit_tx.send(());
+        })
+    }));
+    at_commit_rx
+}
+
+/// Every row once, now and after a reopen. Expected rows come from the
+/// generated ids, never from the table.
+async fn assert_every_staged_row_once(provider: &CayenneTableProvider, name: &str) {
+    let expected: Vec<i64> = (0..200).chain(1_000..1_050).collect();
+    assert_eq!(
+        (
+            scan_sorted_ids(provider).await,
+            ids_after_reopen(provider, name).await
+        ),
+        (expected.clone(), expected),
+        "every row once (now, after a reopen)"
+    );
+}
+
+/// The full rewrite of a table on position deletes takes `write_lock`, which
+/// a staged append holds while it writes. Its commit lets the lock go between
+/// recording its intent (`prepare`) and publishing (`apply_under_barrier`),
+/// with the append still pinned to the snapshot: a full rewrite run there
+/// reaches its commit point and declines, and the append then publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_rewrite_leaves_a_staged_append_its_snapshot() {
+    let name = "full_rewrite_pinned_staged";
+    let (provider, snapshot, staged) = staged_append_open_over_four_files(name).await;
+    let mut at_commit_rx = signal_at_the_rewrite_commit_point(&provider);
+    let prepared = staged.prepare().await.expect("record the append's intent");
+    let pinned_once_prepared = provider.pinned_final_key_append_open_into(&snapshot);
+    let compacted = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        provider.rewrite_current_snapshot_for_compaction_tracked(None),
+    )
+    .await
+    .expect("the full rewrite does not wait on the prepared append")
+    .expect("the full rewrite runs");
+    let reached_commit = at_commit_rx.try_recv().is_ok();
+    let kept = provider.get_current_snapshot_id() == snapshot;
+    let applied = prepared.apply_under_barrier().await;
+    let finished = prepared.finish().await;
+    assert!(
+        applied.is_ok() && finished.is_ok(),
+        "the staged append publishes after the full rewrite: {applied:?}, {finished:?}"
+    );
+    assert_eq!(
+        (pinned_once_prepared, reached_commit, compacted, kept),
+        (true, true, false, true),
+        "(the prepared append is still pinned, the full rewrite reached its commit point, it \
+         committed, the snapshot stayed current)"
+    );
+    assert_every_staged_row_once(&provider, name).await;
+}
+
+/// The subset rewrite reaches its commit point while a staged append is open,
+/// then waits for it. It does not commit while the append is open, so the
+/// append keeps its snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_leaves_a_staged_append_its_snapshot() {
+    let name = "subset_rewrite_pinned_staged";
+    let (provider, snapshot, staged) = staged_append_open_over_four_files(name).await;
+    let mut at_commit_rx = signal_at_the_rewrite_commit_point(&provider);
     let compactor = provider.clone_for_write();
-    let mut compaction = tokio::spawn(async move {
-        match rewrite {
-            Rewrite::Full => {
-                compactor
-                    .rewrite_current_snapshot_for_compaction_tracked(None)
-                    .await
-            }
-            Rewrite::Subset => rewrite_the_first_two_files(&compactor).await,
-        }
-    });
+    let mut compaction = tokio::spawn(async move { rewrite_the_first_two_files(&compactor).await });
+    // The window below starts at the commit point, so a slow encode is not
+    // taken for a rewrite held off.
+    let reached_commit_while_open =
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut at_commit_rx)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+    // A rewrite the open append does not hold off commits well within the
+    // window; one it holds off has declined, or is still waiting, by its end.
     let finished_while_open = tokio::time::timeout(COMMIT_WINDOW, &mut compaction)
         .await
         .ok()
@@ -987,9 +1065,6 @@ async fn assert_a_rewrite_leaves_a_staged_append_its_snapshot(name: &str, rewrit
                 .expect("the compaction pass runs")
         });
     let kept_while_open = provider.get_current_snapshot_id() == snapshot;
-    // A rewrite still running when the window ends and not held off would
-    // replace the snapshot before this commit, which would then fail: the
-    // pinned append cannot commit anywhere else.
     let committed = staged.commit().await;
     let (compacted_while_open, compacted_late) = match finished_while_open {
         Some(compacted) => (compacted, None),
@@ -1005,36 +1080,20 @@ async fn assert_a_rewrite_leaves_a_staged_append_its_snapshot(name: &str, rewrit
     };
     assert!(
         committed.is_ok(),
-        "the staged append commits after the {rewrite:?} rewrite (which committed after the \
-         window: {compacted_late:?}): {committed:?}"
+        "the staged append commits after the subset rewrite (which committed after the append \
+         did: {compacted_late:?}): {committed:?}"
     );
     assert_eq!(
-        (kept_while_open, compacted_while_open),
-        (true, false),
-        "(the snapshot stays current while the staged append is open, the {rewrite:?} rewrite \
-         committed while it was open)"
+        (
+            reached_commit_while_open,
+            kept_while_open,
+            compacted_while_open
+        ),
+        (true, true, false),
+        "(the subset rewrite reached its commit point while the staged append was open, the \
+         snapshot stayed current, the rewrite committed while the append was open)"
     );
-    // Expected rows come from the generated ids, never from the table.
-    let expected: Vec<i64> = (0..200).chain(1_000..1_050).collect();
-    assert_eq!(scan_sorted_ids(&provider).await, expected, "every row once");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_rewrite_leaves_a_staged_append_its_snapshot() {
-    assert_a_rewrite_leaves_a_staged_append_its_snapshot(
-        "full_rewrite_pinned_staged",
-        Rewrite::Full,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subset_rewrite_leaves_a_staged_append_its_snapshot() {
-    assert_a_rewrite_leaves_a_staged_append_its_snapshot(
-        "subset_rewrite_pinned_staged",
-        Rewrite::Subset,
-    )
-    .await;
+    assert_every_staged_row_once(&provider, name).await;
 }
 
 /// A table without a primary key, whose streamed appends follow rewrites. Four

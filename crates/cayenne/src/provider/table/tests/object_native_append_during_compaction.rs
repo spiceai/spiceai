@@ -163,6 +163,15 @@ impl Placed {
     /// The subset rewrite of the first two of the current snapshot's files,
     /// as a task that runs it on a clone of the table.
     async fn subset_rewrite(&self) -> futures::future::BoxFuture<'static, Result<bool>> {
+        self.subset_rewrite_of(usize::try_from(SEEDED_WRITES).expect("fits"))
+            .await
+    }
+
+    /// As [`Self::subset_rewrite`], over a snapshot of `appends` files.
+    async fn subset_rewrite_of(
+        &self,
+        appends: usize,
+    ) -> futures::future::BoxFuture<'static, Result<bool>> {
         let table = self.provider.clone_for_write();
         let source = table.get_current_snapshot_id();
         let generation = table.current_dir_generation.load(Ordering::Relaxed);
@@ -170,11 +179,7 @@ impl Placed {
             .list_snapshot_files_with_sizes(&source)
             .await
             .expect("list the seeded files");
-        assert_eq!(
-            files.len(),
-            usize::try_from(SEEDED_WRITES).expect("fits"),
-            "precondition: one file per append"
-        );
+        assert_eq!(files.len(), appends, "precondition: one file per append");
         Box::pin(async move {
             let candidate = CompactionCandidate {
                 tier: crate::provider::compaction::Tier::Small,
@@ -607,11 +612,30 @@ async fn a_provider_opened_over_anothers_pins_counts_its_open_writes_as_pinned()
 /// serves the rewrite's snapshot. Its own rewrite of that snapshot must not
 /// leave the `INSERT`'s rows out of the table: either the rewrite waits for
 /// the `INSERT` and declines, or the `INSERT`'s commit lands where the table's
-/// readers see it, now and after a reopen from the store. The replacement
-/// shares the first provider's catalog, as the accelerator's replacement does.
+/// readers see it, once the replacement reloads from the catalog and after a
+/// reopen from the store. The replacement shares the first provider's
+/// catalog, as the accelerator's replacement does. Its rewrite is the full
+/// rewrite here, and a subset of the snapshot's files below; each checks
+/// pinned writes at its own commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_keeps_the_rows_of_an_insert_that_followed_the_provider_it_replaced() {
-    replacement_with_a_followed_insert_open("replacement_vs_followed_insert", true).await;
+    replacement_with_a_followed_insert_open(
+        "replacement_vs_followed_insert",
+        true,
+        ReplacementRewrite::Full,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacements_subset_rewrite_keeps_the_rows_of_an_insert_that_followed_the_provider_it_replaced()
+ {
+    replacement_with_a_followed_insert_open(
+        "replacement_subset_vs_followed_insert",
+        true,
+        ReplacementRewrite::Subset,
+    )
+    .await;
 }
 
 /// As above, with the replacement on a catalog of its own, which takes the
@@ -619,16 +643,95 @@ async fn a_replacement_keeps_the_rows_of_an_insert_that_followed_the_provider_it
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_on_its_own_catalog_keeps_the_rows_of_an_insert_that_followed_the_provider_it_replaced()
  {
-    replacement_with_a_followed_insert_open("replacement_own_catalog_vs_followed_insert", false)
-        .await;
+    replacement_with_a_followed_insert_open(
+        "replacement_own_catalog_vs_followed_insert",
+        false,
+        ReplacementRewrite::Full,
+    )
+    .await;
 }
 
-async fn replacement_with_a_followed_insert_open(name: &'static str, shared_catalog: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacements_subset_rewrite_on_its_own_catalog_keeps_the_rows_of_an_insert_that_followed_the_provider_it_replaced()
+ {
+    replacement_with_a_followed_insert_open(
+        "replacement_subset_own_catalog_vs_followed_insert",
+        false,
+        ReplacementRewrite::Subset,
+    )
+    .await;
+}
+
+/// Which rewrite the replacement runs over the snapshot it serves.
+#[derive(Clone, Copy, Debug)]
+enum ReplacementRewrite {
+    Full,
+    /// The first two of the snapshot's three files.
+    Subset,
+}
+
+/// The fixture's `(id, v)` rows for the ids in `ranges`, sorted.
+fn rows_with_ids(ranges: &[std::ops::Range<i64>]) -> Vec<(i64, i64)> {
+    let mut rows: Vec<(i64, i64)> = ranges
+        .iter()
+        .cloned()
+        .flatten()
+        .map(|id| (id, id * 10))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// Every `(id, v)` row of the table, through a full scan, sorted.
+async fn sorted_rows(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT id, v FROM t ORDER BY id, v")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    let column = |batch: &RecordBatch, i: usize| {
+        batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("an Int64 column")
+            .clone()
+    };
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let (ids, values) = (column(batch, 0), column(batch, 1));
+            (0..batch.num_rows()).map(move |row| (ids.value(row), values.value(row)))
+        })
+        .collect()
+}
+
+async fn replacement_with_a_followed_insert_open(
+    name: &'static str,
+    shared_catalog: bool,
+    rewrite: ReplacementRewrite,
+) {
     let placed = Placed::seeded(name).await;
     let provider = &placed.provider;
+    // A fourth file, so the first provider's rewrite of two leaves three in
+    // the snapshot it publishes, and a subset of those is not all of them.
+    // Written before the INSERT opens: the table's writes queue behind it.
+    let later_write = 500..600;
+    insert_batch(
+        provider,
+        rows(later_write.start, later_write.end - later_write.start),
+    )
+    .await;
     let source = provider.get_current_snapshot_id();
     let (release, insert) = start_held_insert(provider, racing_rows(), &source).await;
-    let first_rewrite = placed.subset_rewrite().await;
+    let first_rewrite = placed
+        .subset_rewrite_of(usize::try_from(SEEDED_WRITES + 1).expect("fits"))
+        .await;
     assert!(
         first_rewrite.await.expect("the first rewrite runs"),
         "premise: the first provider's rewrite commits while the INSERT writes"
@@ -654,34 +757,52 @@ async fn replacement_with_a_followed_insert_open(name: &'static str, shared_cata
         .await
         .expect("open the replacement over the pins");
     let replacement_serves_the_rewrite = replacement.get_current_snapshot_id() == rewritten;
-    let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
     let files = replacement
         .list_snapshot_files_with_sizes(&rewritten)
         .await
         .expect("list the rewritten snapshot");
-    let candidate = CompactionCandidate {
-        tier: crate::provider::compaction::Tier::Small,
-        paths: files.iter().map(|(path, _)| path.as_str()).collect(),
-        total_bytes: files.iter().map(|(_, size)| *size).sum(),
-    };
-    let replacement_compacted = replacement
-        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &rewritten, generation)
-        .await
-        .expect("the replacement's rewrite runs");
+    let replacement_compacted = match rewrite {
+        ReplacementRewrite::Full => replacement.force_full_compaction().await,
+        ReplacementRewrite::Subset => {
+            let candidate = CompactionCandidate {
+                tier: crate::provider::compaction::Tier::Small,
+                paths: files
+                    .iter()
+                    .take(2)
+                    .map(|(path, _)| path.as_str())
+                    .collect(),
+                total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
+            };
+            let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
+            replacement
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &rewritten, generation,
+                )
+                .await
+        }
+    }
+    .expect("the replacement's rewrite runs");
     release.send(()).expect("the INSERT is still reading");
     let inserted = insert.await.expect("the INSERT task ran");
-    let rows_now = count_and_sum(&replacement).await;
+    // The replacement lists its snapshot's files in memory, so a commit
+    // another provider makes after it opened shows once it reloads.
+    let rows_before_reload = count_and_sum(&replacement).await;
+    replacement
+        .refresh(&replacement)
+        .await
+        .expect("reload the replacement from the catalog");
+    let rows_now = sorted_rows(&replacement).await;
     replacement.quiesce().await;
-    let rows_after_reopen = count_and_sum(&placed.reopen().await).await;
+    let rows_after_reopen = sorted_rows(&placed.reopen().await).await;
     assert_eq!(
         (
             quiesced_with_the_insert_open,
             replacement_serves_the_rewrite,
             files.len()
         ),
-        (true, true, 2),
+        (true, true, 3),
         "premise: (the first provider quiesces while its INSERT is open, the replacement \
-         serves the rewrite's snapshot, which holds two files)"
+         serves the rewrite's snapshot, which holds three files)"
     );
     // On the shared catalog the INSERT commits, once the replacement left its
     // snapshot alone; a replacement on a catalog of its own took the dataset's
@@ -693,22 +814,39 @@ async fn replacement_with_a_followed_insert_open(name: &'static str, shared_cata
             .to_string()
             .contains("is now written by another instance")
     });
+    // Expected rows come from the generated ids, never from the table.
+    let seeded = 0..SEEDED_WRITES * ROWS_PER_WRITE;
+    let racing = seeded.end..seeded.end + ROWS_PER_WRITE;
     let expected = if committed {
-        every_row()
+        rows_with_ids(&[seeded, racing, later_write])
     } else {
-        let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
-        (seeded, (0..seeded).map(|id| id * 10).sum())
+        rows_with_ids(&[seeded, later_write])
     };
     assert_eq!(
         (
             replacement_compacted,
             committed,
             fenced,
-            rows_now,
-            rows_after_reopen
+            rows_now.len(),
+            rows_after_reopen.len()
         ),
-        (false, shared_catalog, !shared_catalog, expected, expected),
-        "(the replacement's rewrite committed under the open INSERT, the INSERT committed, its \
-         commit was fenced, rows now, rows after a reopen): {inserted:?}"
+        (
+            false,
+            shared_catalog,
+            !shared_catalog,
+            expected.len(),
+            expected.len()
+        ),
+        "(the {rewrite:?} rewrite of the replacement committed under the open INSERT, the \
+         INSERT committed, its commit was fenced, rows once the replacement reloads, rows after \
+         a reopen; (count, sum) the replacement served before it reloaded: \
+         {rows_before_reload:?}): {inserted:?}"
     );
+    // Each acknowledged row once, by its key and value: a count alone would
+    // not see a lost row beside a duplicated one.
+    assert_eq!(
+        rows_now, expected,
+        "the rows the replacement serves once it reloads"
+    );
+    assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
 }
