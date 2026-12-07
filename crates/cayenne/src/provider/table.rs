@@ -4323,6 +4323,13 @@ pub struct CayenneTableProvider {
     /// every `cold_tier_gc_interval_ms` regardless of the (finer) promotion tick
     /// cadence. `None` until the first sweep.
     cold_gc_last_run: Arc<ParkingMutex<Option<Instant>>>,
+    /// This provider's hold on its table's cold-tier GC marks
+    /// ([`COLD_GC_MARKS`]), taken by its first pass and released when the
+    /// provider and every clone of it are dropped. Locked before
+    /// [`COLD_GC_MARKS`] ([`ColdGcMarksRegistry`] gives the order).
+    cold_gc_marks: Arc<ParkingMutex<Option<ColdGcMarksLease>>>,
+    /// The clock this provider's cold-tier GC passes read, shared by its clones.
+    pub(crate) cold_gc_clock: ColdGcClock,
     /// `DataFusion` table constraints advertising the primary key (unverified),
     /// so runtime features gated on `TableProvider::constraints()` — e.g.
     /// append-mode refresh's primary-key dedup path — can see it. `None` when
@@ -8156,19 +8163,92 @@ struct ColdGcMarksKey {
     prefix_url: String,
 }
 
-struct ColdGcMarksEntry {
+/// One table's marks while at least one live provider holds them.
+struct HeldColdGcMarks {
     marks: ColdGcMarks,
-    last_used: Instant,
+    /// How many leases hold the marks: one per live provider whose pass took
+    /// them. Changed only under the [`COLD_GC_MARKS`] lock, so the release that
+    /// leaves none is the one that records it, however many providers are
+    /// dropped at once.
+    holders: usize,
 }
 
-/// How long a table's cold-tier GC marks outlive the last pass that used them.
+/// One table's marks once no provider holds them, when they are not empty.
+struct ReleasedColdGcMarks {
+    marks: ColdGcMarks,
+    /// When the last hold on the marks was released, on [`Self::clock`].
+    released_at: Instant,
+    /// The clock of the provider that released them.
+    clock: ColdGcClock,
+}
+
+impl ReleasedColdGcMarks {
+    /// Whether the marks have gone unheld for [`COLD_GC_MARKS_IDLE_EXPIRY`] at
+    /// `now`, read on the real clock and measured on the marks' own clock.
+    fn expired(&self, now: Instant) -> bool {
+        self.clock
+            .at(now)
+            .saturating_duration_since(self.released_at)
+            >= COLD_GC_MARKS_IDLE_EXPIRY
+    }
+}
+
+/// The clock a table's cold-tier GC reads: the real one, which a test sets
+/// ahead to stand for time passing for that table alone.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ColdGcClock {
+    #[cfg(test)]
+    ahead: Arc<ParkingMutex<Duration>>,
+}
+
+impl ColdGcClock {
+    fn now(&self) -> Instant {
+        self.at(Instant::now())
+    }
+
+    /// The instant `real`, read on the real clock, on this clock.
+    #[cfg(test)]
+    fn at(&self, real: Instant) -> Instant {
+        real + *self.ahead.lock()
+    }
+
+    /// The instant `real`, read on the real clock, on this clock.
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "only a test sets a table's clock ahead of the real one"
+    )]
+    fn at(&self, real: Instant) -> Instant {
+        real
+    }
+
+    /// Sets this clock `by` ahead of the real one.
+    #[cfg(test)]
+    pub(crate) fn set_ahead(&self, by: Duration) {
+        *self.ahead.lock() = by;
+    }
+}
+
+/// How long a table's cold-tier GC marks outlive the last provider that held
+/// them.
 ///
-/// Far longer than a hand-over between a table's providers takes, so the
-/// replacement finds them; short enough that the marks of a dropped table, or
-/// of one whose datalake tier was turned off or moved, do not stay for the
-/// life of the process. Losing marks only delays deletion: each orphan is
-/// marked again and waits one more grace.
+/// A provider holds its table's marks for as long as it lives, so this never
+/// cuts short the wait between two passes of a live table, however far apart
+/// its interval sets them. It is far longer than a hand-over between a table's
+/// providers takes, so the replacement finds them; short enough that the marks
+/// of a dropped table, or of one whose datalake tier was turned off or moved,
+/// do not stay for the life of the process. Losing marks only delays deletion:
+/// each orphan is marked again and waits one more grace.
 const COLD_GC_MARKS_IDLE_EXPIRY: Duration = Duration::from_hours(24);
+
+/// How often the cold-tier GC passes of any table sweep the marks no provider
+/// holds for those past [`COLD_GC_MARKS_IDLE_EXPIRY`]. Passes run for every
+/// table, so sweeping on each would cost every pass the number of released
+/// tables. While any table's GC runs, expired marks stay at most this much
+/// longer; once no table with a datalake tier is left to run one, they stay
+/// until one runs again. A provider taking a table's marks checks that
+/// table's expiry itself, so expired marks are never handed over.
+const COLD_GC_MARKS_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Every table's cold-tier GC marks, for the life of the process.
 ///
@@ -8183,63 +8263,187 @@ const COLD_GC_MARKS_IDLE_EXPIRY: Duration = Duration::from_hours(24);
 /// the old provider's failed deletes removed, and each orphan keeps its age,
 /// so a table handed over more often than the GC grace still collects its
 /// orphans.
-static COLD_GC_MARKS: LazyLock<ParkingMutex<HashMap<ColdGcMarksKey, ColdGcMarksEntry>>> =
+static COLD_GC_MARKS: LazyLock<ParkingMutex<ColdGcMarksRegistry>> =
     LazyLock::new(ParkingMutex::default);
 
-/// A cold-tier GC pass's hold on its table's marks in [`COLD_GC_MARKS`].
+/// [`COLD_GC_MARKS`]: each table's marks, kept apart by whether a provider
+/// holds them, so that only the marks no provider holds are ever scanned and
+/// no pass scans the marks of the tables live providers hold.
+///
+/// Lock order: a provider's lease slot ([`CayenneTableProvider`]'s
+/// `cold_gc_marks`), then [`COLD_GC_MARKS`], then one table's marks. A pass
+/// holds its marks' lock only while it plans or prunes them, and takes no
+/// other lock meanwhile.
+#[derive(Default)]
+struct ColdGcMarksRegistry {
+    /// Marks a live provider holds. They never expire, and a provider reaches
+    /// its table's by key.
+    held: HashMap<ColdGcMarksKey, HeldColdGcMarks>,
+    /// Marks no provider holds, until [`COLD_GC_MARKS_IDLE_EXPIRY`] after their
+    /// last release. A table's marks are in `held` or here, never both.
+    released: HashMap<ColdGcMarksKey, ReleasedColdGcMarks>,
+    /// When `released` was last swept, on the real clock.
+    released_swept_at: Option<Instant>,
+}
+
+impl ColdGcMarksRegistry {
+    /// Takes a hold on the marks under `key`: those live providers hold, else
+    /// those released less than [`COLD_GC_MARKS_IDLE_EXPIRY`] before `now`,
+    /// read on the real clock, else new empty ones.
+    fn hold(&mut self, key: &ColdGcMarksKey, now: Instant) -> ColdGcMarks {
+        let released = &mut self.released;
+        let held = self
+            .held
+            .entry(key.clone())
+            .or_insert_with(|| HeldColdGcMarks {
+                marks: released
+                    .remove(key)
+                    .filter(|released| !released.expired(now))
+                    .map(|released| released.marks)
+                    .unwrap_or_default(),
+                holders: 0,
+            });
+        held.holders += 1;
+        Arc::clone(&held.marks)
+    }
+
+    /// Gives up one hold on `marks` under `key`. The release that leaves none
+    /// drops the marks if they are empty, and otherwise keeps them as released
+    /// now on `clock`: no provider holds them then, so no pass is using them,
+    /// since a pass uses the marks only through its provider's lease.
+    fn release(&mut self, key: &ColdGcMarksKey, marks: &ColdGcMarks, clock: &ColdGcClock) {
+        let Some(held) = self.held.get_mut(key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&held.marks, marks) {
+            return;
+        }
+        debug_assert!(held.holders > 0, "held marks have a holder");
+        held.holders = held.holders.saturating_sub(1);
+        if held.holders > 0 {
+            return;
+        }
+        let Some(held) = self.held.remove(key) else {
+            return;
+        };
+        if held.marks.lock().is_empty() {
+            // A provider that takes the table's marks after this starts from
+            // none, which is what the empty ones hold.
+            return;
+        }
+        // Marks no provider holds expire a day after this release, not a day
+        // after their last pass, which a table whose passes run a day or more
+        // apart may have made long before: a replacement opened now takes them
+        // over with its first pass.
+        self.released.insert(
+            key.clone(),
+            ReleasedColdGcMarks {
+                marks: held.marks,
+                released_at: clock.now(),
+                clock: clock.clone(),
+            },
+        );
+    }
+
+    /// Drops the released marks that have expired at `now`, read on the real
+    /// clock ([`ReleasedColdGcMarks::expired`]).
+    fn expire_released(&mut self, now: Instant) {
+        self.released.retain(|_, released| !released.expired(now));
+    }
+
+    /// As [`Self::expire_released`], unless the last sweep was less than
+    /// [`COLD_GC_MARKS_SWEEP_INTERVAL`] before `now`.
+    fn sweep_released(&mut self, now: Instant) {
+        if self.released_swept_at.is_some_and(|swept| {
+            now.saturating_duration_since(swept) < COLD_GC_MARKS_SWEEP_INTERVAL
+        }) {
+            return;
+        }
+        self.released_swept_at = Some(now);
+        self.expire_released(now);
+    }
+
+    /// The marks under `key`, held or released.
+    #[cfg(test)]
+    fn marks(&self, key: &ColdGcMarksKey) -> Option<&ColdGcMarks> {
+        self.held
+            .get(key)
+            .map(|held| &held.marks)
+            .or_else(|| self.released.get(key).map(|released| &released.marks))
+    }
+}
+
+/// A provider's hold on its table's marks in [`COLD_GC_MARKS`], taken by its
+/// first cold-tier GC pass and kept for as long as the provider lives.
 ///
 /// Releasing the last hold on marks that are empty removes the table's entry,
-/// so the registry keeps only tables with something marked.
+/// so the registry keeps only tables with a live provider or something marked.
 struct ColdGcMarksLease {
     key: ColdGcMarksKey,
     marks: ColdGcMarks,
+    clock: ColdGcClock,
+    /// Run once this lease's release has left the registry, before its
+    /// fields drop: a test drops another provider there.
+    #[cfg(test)]
+    after_release: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ColdGcMarksLease {
-    fn acquire(key: ColdGcMarksKey, now: Instant) -> Self {
-        let mut registry = COLD_GC_MARKS.lock();
-        expire_idle_cold_gc_marks(&mut registry, now);
-        let entry = registry
-            .entry(key.clone())
-            .or_insert_with(|| ColdGcMarksEntry {
-                marks: Arc::default(),
-                last_used: now,
-            });
-        entry.last_used = now;
-        let marks = Arc::clone(&entry.marks);
-        Self { key, marks }
+    fn acquire(key: ColdGcMarksKey, clock: &ColdGcClock) -> Self {
+        let marks = {
+            let mut registry = COLD_GC_MARKS.lock();
+            let now = Instant::now();
+            registry.sweep_released(now);
+            registry.hold(&key, now)
+        };
+        Self {
+            key,
+            marks,
+            clock: clock.clone(),
+            #[cfg(test)]
+            after_release: None,
+        }
+    }
+
+    /// Sweeps the marks no provider holds, as a pass of a provider that already
+    /// holds its table's marks does ([`ColdGcMarksRegistry::sweep_released`]).
+    fn sweep_released() {
+        COLD_GC_MARKS.lock().sweep_released(Instant::now());
     }
 }
 
 impl Drop for ColdGcMarksLease {
     fn drop(&mut self) {
-        let mut registry = COLD_GC_MARKS.lock();
-        // Two holders, the registry and this lease, means no other pass holds
-        // the marks: a lease takes its share only under the registry lock. A
-        // pass that acquires after the removal starts from no marks, which is
-        // what the empty ones hold.
-        let unused = registry.get(&self.key).is_some_and(|entry| {
-            Arc::ptr_eq(&entry.marks, &self.marks)
-                && Arc::strong_count(&entry.marks) == 2
-                && entry.marks.lock().is_empty()
-        });
-        if unused {
-            registry.remove(&self.key);
+        COLD_GC_MARKS
+            .lock()
+            .release(&self.key, &self.marks, &self.clock);
+        #[cfg(test)]
+        if let Some(after_release) = self.after_release.take() {
+            after_release();
         }
     }
 }
 
-/// Drops the registry entries that no pass holds and that no pass has used for
-/// [`COLD_GC_MARKS_IDLE_EXPIRY`].
-fn expire_idle_cold_gc_marks(
-    registry: &mut HashMap<ColdGcMarksKey, ColdGcMarksEntry>,
-    now: Instant,
-) {
-    registry.retain(|_, entry| {
-        Arc::strong_count(&entry.marks) > 1
-            || now.saturating_duration_since(entry.last_used) < COLD_GC_MARKS_IDLE_EXPIRY
-    });
+/// Gives back the spare capacity of a table's marks once a pass has pruned
+/// them to a quarter of it or less. A provider holds its table's marks for as
+/// long as it lives, so a large backlog it has swept must not keep its peak
+/// allocation until the provider is dropped; the floor spares a small table
+/// the reallocation on each pass.
+fn shrink_cold_gc_marks(first_seen: &mut HashMap<String, Instant>) {
+    if first_seen.capacity()
+        > COLD_GC_MARKS_SPARE_FACTOR * first_seen.len().max(COLD_GC_MARKS_SPARE_FLOOR)
+    {
+        first_seen.shrink_to_fit();
+    }
 }
+
+/// [`shrink_cold_gc_marks`] gives back the marks' capacity above this many
+/// times their length, or above this many times
+/// [`COLD_GC_MARKS_SPARE_FLOOR`].
+const COLD_GC_MARKS_SPARE_FACTOR: usize = 4;
+
+/// The length [`shrink_cold_gc_marks`] treats marks shorter than as this long.
+const COLD_GC_MARKS_SPARE_FLOOR: usize = 16;
 
 /// The line an operator reads when the datalake tier's cleanup could not
 /// delete an object no snapshot references any more.
@@ -9994,18 +10198,16 @@ impl CayenneTableProvider {
         // Mark newly-seen orphans, and select those that have aged past the
         // grace for deletion (pure, testable — see `plan_cold_gc_deletions`).
         // The marks are the table's, not this provider's ([`COLD_GC_MARKS`]).
-        let now = Instant::now();
-        let marks = ColdGcMarksLease::acquire(
-            ColdGcMarksKey {
-                table_id: self.table_metadata.table_id.clone(),
-                prefix_url: cold_prefix_url.clone(),
-            },
-            now,
-        );
+        let now = self.cold_gc_clock.now();
+        let marks = self.hold_cold_gc_marks(ColdGcMarksKey {
+            table_id: self.table_metadata.table_id.clone(),
+            prefix_url: cold_prefix_url.clone(),
+        });
         let (plan, orphans_tracked) = {
-            let mut first_seen = marks.marks.lock();
+            let mut first_seen = marks.lock();
             let planned =
                 Self::plan_cold_gc_deletions(&on_store, &live, &mut first_seen, now, grace);
+            shrink_cold_gc_marks(&mut first_seen);
             (planned, first_seen.len())
         };
         tracing::debug!(
@@ -10033,6 +10235,10 @@ impl CayenneTableProvider {
         let mut deleted = 0u64;
         let mut skipped_errors = 0u64;
         let mut retired_cache_paths = HashSet::new();
+        // Objects whose delete succeeded. Their marks, like a gone orphan's, go
+        // only once their caches are evicted below.
+        let mut deleted_urls = Vec::new();
+        let mut touched_dirs = HashSet::new();
         // Key-delete scans build one `ListingTable` per live cold directory. A
         // directory can hold both live manifest files and an orphan from an
         // earlier generation, so removing only the orphan leaves the directory
@@ -10054,6 +10260,7 @@ impl CayenneTableProvider {
             retired_cache_paths.extend(store_path(full_url));
             if let Some(dir) = listing_dir(full_url) {
                 Self::invalidate_list_files_cache(self.context.runtime_env(), &dir);
+                touched_dirs.insert(dir);
             }
         }
         for full_url in plan.delete {
@@ -10079,14 +10286,15 @@ impl CayenneTableProvider {
             // object, and dropping the entry costs one re-list.
             if let Some(dir) = listing_dir(&full_url) {
                 Self::invalidate_list_files_cache(self.context.runtime_env(), &dir);
+                touched_dirs.insert(dir);
             }
             match outcome {
                 // `NotFound` is the goal state (already gone — raced with
                 // another sweep or manual cleanup), not a retryable failure.
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {
                     deleted += 1;
-                    marks.marks.lock().remove(&full_url);
                     retired_cache_paths.insert(path);
+                    deleted_urls.push(full_url);
                 }
                 // A failed delete keeps the object's mark and its cached
                 // segments and footer: evicting them scans the process-wide
@@ -10116,14 +10324,26 @@ impl CayenneTableProvider {
         // superseded generations cannot occupy the bounded segment cache, which
         // is process-wide: what they hold is taken from every other table too.
         self.invalidate_retired_paths(retired_cache_paths).await;
-        // A gone orphan's mark goes only now, after its caches are evicted: a
-        // pass that stops before this point leaves it for the next pass to
-        // report again.
-        if !plan.gone.is_empty() {
-            let mut first_seen = marks.marks.lock();
-            for full_url in &plan.gone {
+        // A scan that listed a directory before one of these deletes can cache
+        // its listing after the eviction above, while this pass awaits a later
+        // delete or the segment cache. After the last await, evict every
+        // directory this pass touched once more. A scan whose listing outlives
+        // the pass itself can still cache one; key-delete scans list whole
+        // directories, which only building them from the manifest's files
+        // would rule out.
+        for dir in &touched_dirs {
+            Self::invalidate_list_files_cache(self.context.runtime_env(), dir);
+        }
+        // A deleted or gone object's mark goes only now, after its caches are
+        // evicted: a pass that stops before this point leaves it marked, and the
+        // next pass, whose listing no longer holds it, reports it gone and
+        // evicts them.
+        if !plan.gone.is_empty() || !deleted_urls.is_empty() {
+            let mut first_seen = marks.lock();
+            for full_url in plan.gone.iter().chain(&deleted_urls) {
                 first_seen.remove(full_url);
             }
+            shrink_cold_gc_marks(&mut first_seen);
         }
         if deleted > 0 || skipped_errors > 0 {
             tracing::info!(
@@ -10133,6 +10353,26 @@ impl CayenneTableProvider {
                 skipped_errors,
                 "Cold-tier GC swept superseded datalake objects"
             );
+        }
+    }
+
+    /// This table's cold-tier GC marks under `key`, held by this provider from
+    /// its first pass for as long as it lives ([`ColdGcMarksLease`]), so they
+    /// are never expired idle between two of its passes, however far apart the
+    /// table's interval sets them.
+    fn hold_cold_gc_marks(&self, key: ColdGcMarksKey) -> ColdGcMarks {
+        let mut held = self.cold_gc_marks.lock();
+        match held.as_ref() {
+            Some(lease) if lease.key == key => {
+                ColdGcMarksLease::sweep_released();
+                Arc::clone(&lease.marks)
+            }
+            _ => {
+                let lease = ColdGcMarksLease::acquire(key, &self.cold_gc_clock);
+                let marks = Arc::clone(&lease.marks);
+                *held = Some(lease);
+                marks
+            }
         }
     }
 
@@ -10146,23 +10386,43 @@ impl CayenneTableProvider {
         )
     }
 
-    /// How many objects this table's cold-tier GC has marked, or `None` when
-    /// the registry holds no entry for the table.
+    /// The key of this table's entry in [`COLD_GC_MARKS`], or `None` without a
+    /// datalake tier.
     #[cfg(test)]
-    fn cold_gc_marks_entry(&self) -> Option<usize> {
+    fn cold_gc_marks_key(&self) -> Option<ColdGcMarksKey> {
         let cold_location = self
             .table_metadata
             .vortex_config
             .cold_tier_location
             .as_deref()?;
-        let key = ColdGcMarksKey {
+        Some(ColdGcMarksKey {
             table_id: self.table_metadata.table_id.clone(),
             prefix_url: self.cold_tier_prefix_url(cold_location),
-        };
+        })
+    }
+
+    /// How many objects this table's cold-tier GC has marked, or `None` when
+    /// the registry holds no entry for the table.
+    #[cfg(test)]
+    fn cold_gc_marks_entry(&self) -> Option<usize> {
+        let key = self.cold_gc_marks_key()?;
         COLD_GC_MARKS
             .lock()
-            .get(&key)
-            .map(|entry| entry.marks.lock().len())
+            .marks(&key)
+            .map(|marks| marks.lock().len())
+    }
+
+    /// How many marks this table's cold-tier GC marks have room for.
+    #[cfg(test)]
+    fn cold_gc_marks_capacity(&self) -> usize {
+        self.cold_gc_marks_key()
+            .and_then(|key| {
+                COLD_GC_MARKS
+                    .lock()
+                    .marks(&key)
+                    .map(|marks| marks.lock().capacity())
+            })
+            .unwrap_or(0)
     }
 
     /// How many objects this table's cold-tier GC has marked.
@@ -14845,6 +15105,8 @@ impl CayenneTableProvider {
             background_mem_tier_checkpointer: Arc::new(std::sync::OnceLock::new()),
             background_cold_tier_promoter: Arc::new(std::sync::OnceLock::new()),
             cold_gc_last_run: Arc::new(ParkingMutex::new(None)),
+            cold_gc_marks: Arc::default(),
+            cold_gc_clock: ColdGcClock::default(),
             pk_constraints,
         };
 
@@ -17500,6 +17762,8 @@ impl CayenneTableProvider {
             background_mem_tier_checkpointer: Arc::clone(&self.background_mem_tier_checkpointer),
             background_cold_tier_promoter: Arc::clone(&self.background_cold_tier_promoter),
             cold_gc_last_run: Arc::clone(&self.cold_gc_last_run),
+            cold_gc_marks: Arc::clone(&self.cold_gc_marks),
+            cold_gc_clock: self.cold_gc_clock.clone(),
             pk_constraints: self.pk_constraints.clone(),
         }
     }
@@ -56018,7 +56282,7 @@ mod tests {
         let l = url("s3://b/l.vortex");
         let live_l: HashSet<String> = [l.clone()].into_iter().collect();
         CayenneTableProvider::plan_cold_gc_deletions(
-            &[g.clone(), l.clone()],
+            &[g.clone(), l],
             &live_l,
             &mut first_seen,
             t0,
@@ -56035,10 +56299,14 @@ mod tests {
         );
     }
 
-    /// The cold-tier GC mark registry drops an entry only when no pass holds it
-    /// and none has used it for a day: a replacement provider's first pass then
-    /// finds a table's marks after a hand-over, and a dropped table's marks do
-    /// not stay for the life of the process.
+    /// The cold-tier GC mark registry drops a table's marks only once no
+    /// provider holds them and a day has passed since the last one released
+    /// them: a replacement provider's first pass then finds a table's marks
+    /// after a hand-over, and a dropped table's marks do not stay for the life
+    /// of the process. Each table's idle time is read on its own clock, so a
+    /// table whose clock runs ahead expires no other table's marks early. A
+    /// provider taking a table's marks checks their expiry itself, and passes
+    /// sweep the rest at most once per sweep interval.
     #[test]
     fn cold_gc_marks_expire_only_when_idle_and_unheld() {
         let t0 = Instant::now();
@@ -56046,36 +56314,131 @@ mod tests {
             table_id: table.to_string(),
             prefix_url: format!("s3://b/{table}/data/"),
         };
-        let entry = |last_used| ColdGcMarksEntry {
+        let released = |released_at| ReleasedColdGcMarks {
             marks: Arc::default(),
-            last_used,
+            released_at,
+            clock: ColdGcClock::default(),
         };
-        let kept = |registry: &HashMap<ColdGcMarksKey, ColdGcMarksEntry>| {
-            let mut kept: Vec<String> = registry.keys().map(|key| key.table_id.clone()).collect();
+        let kept = |registry: &ColdGcMarksRegistry| {
+            let mut kept: Vec<String> = registry
+                .held
+                .keys()
+                .chain(registry.released.keys())
+                .map(|key| key.table_id.clone())
+                .collect();
             kept.sort();
             kept
         };
-        let mut registry = HashMap::new();
-        registry.insert(key("idle"), entry(t0));
-        registry.insert(key("recent"), entry(t0 + Duration::from_hours(1)));
-        let held = entry(t0);
-        let lease_share = Arc::clone(&held.marks);
-        registry.insert(key("held"), held);
-
-        expire_idle_cold_gc_marks(&mut registry, t0 + COLD_GC_MARKS_IDLE_EXPIRY);
-        let at_expiry = kept(&registry);
-        drop(lease_share);
-        expire_idle_cold_gc_marks(
-            &mut registry,
-            t0 + COLD_GC_MARKS_IDLE_EXPIRY + Duration::from_hours(1),
+        let mut registry = ColdGcMarksRegistry::default();
+        registry.released.insert(key("idle"), released(t0));
+        registry
+            .released
+            .insert(key("recent"), released(t0 + Duration::from_hours(1)));
+        // As recent by the time it was released, on a clock an hour ahead: a
+        // day idle at the first sweep.
+        let ahead = released(t0 + Duration::from_hours(1));
+        ahead.clock.set_ahead(Duration::from_hours(1));
+        registry.released.insert(key("ahead"), ahead);
+        registry.held.insert(
+            key("held"),
+            HeldColdGcMarks {
+                marks: Arc::default(),
+                holders: 1,
+            },
         );
+
+        registry.expire_released(t0 + COLD_GC_MARKS_IDLE_EXPIRY);
+        let at_expiry = kept(&registry);
+        registry.expire_released(t0 + COLD_GC_MARKS_IDLE_EXPIRY + Duration::from_hours(1));
+        let an_hour_later = kept(&registry);
+
+        // Expired marks no sweep has reached are not handed over.
+        let stale = released(t0);
+        let stale_marks = Arc::clone(&stale.marks);
+        registry.released.insert(key("stale"), stale);
+        let taken = registry.hold(&key("stale"), t0 + COLD_GC_MARKS_IDLE_EXPIRY);
+        let stale_handed_over = Arc::ptr_eq(&taken, &stale_marks);
+
+        let swept_at = t0 + 2 * COLD_GC_MARKS_IDLE_EXPIRY;
+        registry.sweep_released(swept_at);
+        registry.released.insert(key("late"), released(t0));
+        let just_short_of_the_interval = COLD_GC_MARKS_SWEEP_INTERVAL
+            .checked_sub(Duration::from_secs(1))
+            .expect("the sweep interval is longer than a second");
+        registry.sweep_released(swept_at + just_short_of_the_interval);
+        let within_the_sweep_interval = kept(&registry);
+        registry.sweep_released(swept_at + COLD_GC_MARKS_SWEEP_INTERVAL);
+        let at_the_sweep_interval = kept(&registry);
+
         assert_eq!(
-            (at_expiry, kept(&registry)),
+            (
+                at_expiry,
+                an_hour_later,
+                stale_handed_over,
+                within_the_sweep_interval,
+                at_the_sweep_interval
+            ),
             (
                 vec!["held".to_string(), "recent".to_string()],
-                Vec::<String>::new()
+                vec!["held".to_string()],
+                false,
+                vec!["held".to_string(), "late".to_string(), "stale".to_string()],
+                vec!["held".to_string(), "stale".to_string()],
             ),
-            "an entry goes once a day idle and unheld, and not before"
+            "(kept at a day after the first releases, an hour later, expired marks handed over, \
+             kept by a sweep within the interval, kept by the sweep at the interval)"
+        );
+    }
+
+    /// Every lease on a table shares its marks until the last one is released,
+    /// however long the holders go without a pass. The last release starts
+    /// their idle expiry, so a lease taken a day after their last pass but
+    /// less than a day after that release still finds them, and the last
+    /// release of empty marks removes the table's entry.
+    #[test]
+    fn cold_gc_marks_are_shared_while_any_lease_holds_them() {
+        let day = Duration::from_hours(24);
+        let key = ColdGcMarksKey {
+            table_id: "cold_gc_lease_holders".to_string(),
+            prefix_url: "s3://b/cold_gc_lease_holders/data/".to_string(),
+        };
+        let clock = ColdGcClock::default();
+        let first = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let second = ColdGcMarksLease::acquire(key.clone(), &clock);
+        drop(first);
+        let third = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let shared_after_a_release = Arc::ptr_eq(&second.marks, &third.marks);
+
+        clock.set_ahead(day + Duration::from_hours(1));
+        let fourth = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let shared_a_day_later = Arc::ptr_eq(&second.marks, &fourth.marks);
+        second.marks.lock().insert(
+            "s3://b/cold_gc_lease_holders/data/o.vortex".to_string(),
+            clock.now(),
+        );
+        drop(second);
+        drop(third);
+
+        clock.set_ahead(2 * day + Duration::from_hours(2));
+        drop(fourth);
+        clock.set_ahead(3 * day + Duration::from_hours(1));
+        let fifth = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let marked_after_the_release = fifth.marks.lock().len();
+        fifth.marks.lock().clear();
+        drop(fifth);
+        let entry_left = COLD_GC_MARKS.lock().marks(&key).is_some();
+
+        assert_eq!(
+            (
+                shared_after_a_release,
+                shared_a_day_later,
+                marked_after_the_release,
+                entry_left
+            ),
+            (true, true, 1, false),
+            "(shared after one of two leases goes, shared after a day without a pass, marks \
+             found 23 hours after the last release, entry left after the last release of empty \
+             marks)"
         );
     }
 
@@ -59877,6 +60240,24 @@ mod tests {
         String,
         tempfile::TempDir,
     ) {
+        cold_tier_table_with_orphans_swept_every(table_name, root, orphans, 0).await
+    }
+
+    /// As [`cold_tier_table_with_orphans`], with a GC interval, and so a grace,
+    /// of `gc_interval_ms`.
+    async fn cold_tier_table_with_orphans_swept_every(
+        table_name: &str,
+        root: &str,
+        orphans: usize,
+        gc_interval_ms: u64,
+    ) -> (
+        CayenneTableProvider,
+        Arc<GatedColdStore>,
+        Arc<dyn ObjectStore>,
+        Vec<ObjectStorePath>,
+        String,
+        tempfile::TempDir,
+    ) {
         use crate::metadata::ObjectStoreConfig;
         use object_store::memory::InMemory;
 
@@ -59916,7 +60297,7 @@ mod tests {
                 vortex_config: VortexConfig {
                     inline_max_rows: 0,
                     cold_tier_location: Some(format!("s3://cold-gc-close/{root}")),
-                    cold_tier_gc_interval_ms: 0,
+                    cold_tier_gc_interval_ms: gc_interval_ms,
                     cold_tier_background_interval_ms: 3_600_000,
                     ..VortexConfig::default()
                 },
@@ -60142,23 +60523,29 @@ mod tests {
             .await
             .is_ok_and(|joined| joined.is_ok());
         let marked_after = provider.cold_gc_marked();
+        let deletes = gated.deletes.load(Ordering::SeqCst);
+        let present_after = objects_present(&inner, &paths).await;
+        let listing_cached = cold_listing_cached(&provider, &listing);
+        let footers_after = footers_cached(&provider, &inner, &paths).await;
+        assert_eq!(
+            (marked, footers_before, held, present_while_held),
+            (3, (0, 3), true, 2),
+            "premise: (the first pass marks every orphan, each footer is cached, the second \
+             delete is held, the first has removed its object)"
+        );
         assert_eq!(
             (
-                marked,
-                footers_before,
-                held,
-                present_while_held,
                 waited,
                 tick_pending_while_waited,
                 quiesced,
                 returned,
-                gated.deletes.load(Ordering::SeqCst),
-                objects_present(&inner, &paths).await,
+                deletes,
+                present_after,
                 marked_after,
-                cold_listing_cached(&provider, &listing),
-                footers_cached(&provider, &inner, &paths).await,
+                listing_cached,
+                footers_after,
             ),
-            (3, (0, 3), true, 2, true, true, true, true, 2, 1, 1, false, (0, 1)),
+            (true, true, true, true, 2, 1, 1, false, (0, 1)),
             "quiesce waits for the issued delete, the GC issues no third one, and the \
              directory's cached listing and the deleted objects' footers are evicted"
         );
@@ -60233,6 +60620,10 @@ mod tests {
         let returned = tokio::time::timeout(Duration::from_secs(10), tick)
             .await
             .is_ok_and(|joined| joined.is_ok());
+        let entry_while_held = provider.cold_gc_marks_entry();
+        let key = provider.cold_gc_marks_key().expect("a datalake tier");
+        drop(provider);
+        let entry_once_dropped = COLD_GC_MARKS.lock().marks(&key).is_some();
         assert_eq!(
             (
                 marked,
@@ -60243,11 +60634,13 @@ mod tests {
                 returned,
                 gated.deletes.load(Ordering::SeqCst),
                 objects_present(&inner, &paths).await,
-                provider.cold_gc_marks_entry(),
+                entry_while_held,
+                entry_once_dropped,
             ),
-            (3, true, false, true, false, true, 2, 0, None),
+            (3, true, false, true, false, true, 2, 0, Some(0), false),
             "the gone orphan's listing is evicted before the first delete, the first \
-             delete's before the second, and the drained marks leave the registry"
+             delete's before the second, the provider holds its drained marks, and they \
+             leave the registry once it is dropped"
         );
     }
 
@@ -60295,6 +60688,318 @@ mod tests {
             (2, true, true, 2, false, 2, 0, 0),
             "the cut-short pass keeps the gone orphan's mark, and the next pass evicts its \
              listing and deletes the other orphan"
+        );
+    }
+
+    /// A cold-tier GC pass stopped after one delete succeeded, before it evicts
+    /// that object's caches, leaves the object marked, so the next pass finds it
+    /// gone and evicts its footer: no later listing names it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_pass_cut_short_after_a_delete_leaves_its_caches_to_the_next() {
+        let (provider, gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_cut_after_delete", "root", 2).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        cache_stub_footers(&provider, &paths);
+        let footers_before = footers_cached(&provider, &inner, &paths).await;
+        gated.step_deletes.store(true, Ordering::SeqCst);
+        let mut waiting = gated.delete_waiting.subscribe();
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move { ticking.run_cold_tier_gc_tick().await });
+        let first_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 1),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        gated.deletes_released.send_replace(1);
+        // The second delete is issued only once the first has returned and the
+        // pass has handled its outcome.
+        let second_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 2),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        tick.abort();
+        let cut_short = tick.await.is_err_and(|error| error.is_cancelled());
+        let present_after_cut = objects_present(&inner, &paths).await;
+        gated.step_deletes.store(false, Ordering::SeqCst);
+        provider.run_cold_tier_gc_tick().await;
+        let footers_after = footers_cached(&provider, &inner, &paths).await;
+        assert_eq!(
+            (
+                marked,
+                footers_before,
+                first_out,
+                second_out,
+                cut_short,
+                present_after_cut
+            ),
+            (2, (0, 2), true, true, true, 1),
+            "premise: (the first pass marks both orphans, both footers are cached, the first \
+             delete runs, the second is issued, the pass is cut short there, one object is gone)"
+        );
+        assert_eq!(
+            (
+                footers_after,
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked()
+            ),
+            ((0, 0), 0, 0),
+            "the next pass evicts the footer of the object the cut-short pass deleted, deletes \
+             the other, and leaves no mark"
+        );
+    }
+
+    /// A key-delete scan that listed a datalake directory before the GC deleted
+    /// its orphan can cache that listing after the GC evicted the directory,
+    /// while the GC waits on a delete in another directory. The pass evicts
+    /// every directory it touched once more after its last await, so the stale
+    /// listing does not outlive it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_evicts_a_listing_cached_during_a_later_delete() {
+        let (provider, gated, inner, mut paths, dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_late_listing", "root", 1).await;
+        // A second orphan in a subdirectory, which the store lists after the
+        // first, so its delete comes second.
+        let segment = provider.table_metadata.datalake_dir_segment();
+        let other = ObjectStorePath::parse(format!("root/{segment}/data/z/orphan-z.vortex"))
+            .expect("orphan key parses");
+        inner
+            .put(&other, b"orphan".to_vec().into())
+            .await
+            .expect("put an orphan object");
+        paths.push(other);
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        gated.step_deletes.store(true, Ordering::SeqCst);
+        let mut waiting = gated.delete_waiting.subscribe();
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move { ticking.run_cold_tier_gc_tick().await });
+        let first_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 1),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        gated.deletes_released.send_replace(1);
+        let second_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 2),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        let first_deleted = objects_present(&inner, &paths[..1]).await == 0;
+        // The scan's listing, taken before the first delete, lands now.
+        let listing = cache_cold_listing(&provider, &dir, &paths[..1]);
+        gated.deletes_released.send_replace(2);
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        assert_eq!(
+            (marked, first_out, second_out, first_deleted, returned),
+            (2, true, true, true, true),
+            "premise: (the first pass marks both orphans, the first delete runs and removes \
+             its object, the second is issued, the pass returns)"
+        );
+        assert_eq!(
+            (
+                cold_listing_cached(&provider, &listing),
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked()
+            ),
+            (false, 0, 0),
+            "the listing cached while the second delete was out is evicted by the end of the pass"
+        );
+    }
+
+    /// A table whose GC runs a day or more apart, as `cold_tier_gc_interval_ms`
+    /// allows, keeps its marks from one pass to the next while its provider
+    /// lives, so an orphan marked by one pass is deleted by the next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_run_a_day_apart_deletes_the_orphans_it_marked() {
+        let day = Duration::from_hours(24);
+        let (provider, _gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans_swept_every(
+                "cold_gc_a_day_apart",
+                "root",
+                1,
+                u64::try_from(day.as_millis()).expect("fits"),
+            )
+            .await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        provider
+            .cold_gc_clock
+            .set_ahead(day + Duration::from_mins(1));
+        provider.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked()
+            ),
+            (1, 0, 0),
+            "(the first pass marks the orphan, the store holds it after the pass a day later, \
+             marks left)"
+        );
+    }
+
+    /// A table whose GC runs a day or more apart can be handed over to a
+    /// replacement more than a day after its last pass. The marks its provider
+    /// held expire a day after that provider releases them, not a day after
+    /// the pass, so the replacement's first pass takes them over with their
+    /// ages and deletes the orphan they marked, rather than marking it again
+    /// for another grace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replacement_takes_over_marks_released_more_than_a_day_after_their_last_pass() {
+        use crate::metadata::ObjectStoreConfig;
+
+        const NAME: &str = "cold_gc_released_a_day_later";
+        let day = Duration::from_hours(24);
+        let (provider, gated, inner, paths, _dir, _tmp) = cold_tier_table_with_orphans_swept_every(
+            NAME,
+            "root",
+            1,
+            u64::try_from(day.as_millis()).expect("fits"),
+        )
+        .await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        let later = day + Duration::from_hours(1);
+        provider.cold_gc_clock.set_ahead(later);
+        provider.quiesce().await;
+        let catalog = Arc::clone(provider.catalog());
+        let context = Arc::clone(provider.context());
+        let runtime_env = Arc::clone(context.runtime_env());
+        drop(provider);
+        let replacement = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .with_context(context)
+            .with_cold_object_store(ObjectStoreConfig {
+                url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            })
+            .open(NAME)
+            .await
+            .expect("replacement provider opened");
+        replacement.cold_gc_clock.set_ahead(later);
+        replacement.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                objects_present(&inner, &paths).await,
+                replacement.cold_gc_marked()
+            ),
+            (1, 0, 0),
+            "(the first provider's pass marks the orphan, the store holds it after the \
+             replacement's first pass, marks left)"
+        );
+    }
+
+    /// Two providers of one table that are dropped at the same time, as a
+    /// reload drops the provider it replaced while the replacement goes too,
+    /// still release the marks they held as their last holder: the marks
+    /// expire a day after that release, so a provider opened more than a day
+    /// after their last pass takes them over and deletes the orphan they
+    /// marked. The first provider's release finishes before the second's
+    /// begins, and its lease is dropped only after the second's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_dropped_together_release_their_marks_to_the_next_provider() {
+        use crate::metadata::ObjectStoreConfig;
+
+        const NAME: &str = "cold_gc_dropped_together";
+        let day = Duration::from_hours(24);
+        let (first, gated, inner, paths, _dir, _tmp) = cold_tier_table_with_orphans_swept_every(
+            NAME,
+            "root",
+            1,
+            u64::try_from(day.as_millis()).expect("fits"),
+        )
+        .await;
+        let catalog = Arc::clone(first.catalog());
+        let context = Arc::clone(first.context());
+        let open = || {
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog),
+                Arc::clone(context.runtime_env()),
+            )
+            .with_context(Arc::clone(&context))
+            .with_cold_object_store(ObjectStoreConfig {
+                url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            })
+            .open(NAME)
+        };
+        first.run_cold_tier_gc_tick().await;
+        let marked = first.cold_gc_marked();
+        let second = open().await.expect("second provider opened");
+        second.run_cold_tier_gc_tick().await;
+        let marked_by_both = (first.cold_gc_marked(), second.cold_gc_marked());
+
+        let later = day + Duration::from_hours(1);
+        first.cold_gc_clock.set_ahead(later);
+        second.cold_gc_clock.set_ahead(later);
+        first.quiesce().await;
+        second.quiesce().await;
+        let second_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::clone(&second_dropped);
+        first
+            .cold_gc_marks
+            .lock()
+            .as_mut()
+            .expect("the first provider's pass holds the marks")
+            .after_release = Some(Box::new(move || {
+            drop(second);
+            dropped.store(true, Ordering::SeqCst);
+        }));
+        drop(first);
+        let dropped_inside_the_first_release = second_dropped.load(Ordering::SeqCst);
+
+        let next = open().await.expect("next provider opened");
+        next.cold_gc_clock.set_ahead(later);
+        next.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                marked_by_both,
+                dropped_inside_the_first_release,
+                objects_present(&inner, &paths).await,
+                next.cold_gc_marked()
+            ),
+            (1, (1, 1), true, 0, 0),
+            "(the first provider's pass marks the orphan, both providers share the mark, the \
+             second provider is dropped inside the first's release, the store holds it after \
+             the next provider's first pass, marks left)"
+        );
+    }
+
+    /// A provider holds its table's marks for as long as it lives, so a pass
+    /// that sweeps a large backlog of orphans gives back the marks' allocation
+    /// rather than keeping its peak until the provider is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swept_backlog_gives_back_the_allocation_of_its_marks() {
+        const ORPHANS: usize = 1000;
+        let empty_table_room = COLD_GC_MARKS_SPARE_FACTOR * COLD_GC_MARKS_SPARE_FLOOR;
+        let (provider, _gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_swept_backlog", "root", ORPHANS).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        let room_marked = provider.cold_gc_marks_capacity();
+        provider.run_cold_tier_gc_tick().await;
+        let room_swept = provider.cold_gc_marks_capacity();
+        assert_eq!(
+            (
+                marked,
+                room_marked > empty_table_room,
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked(),
+                room_swept <= empty_table_room
+            ),
+            (ORPHANS, true, 0, 0, true),
+            "(the first pass marks every orphan, its marks hold more room than an empty table's, \
+             the store holds none after the second pass, marks left, the swept marks hold no more \
+             room than an empty table's: {room_swept} after {room_marked}, of {empty_table_room})"
         );
     }
 
