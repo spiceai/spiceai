@@ -655,7 +655,8 @@ async fn test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed(
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, false),
     ]));
-    let (table, ctx) = create_table(&fixture, "inline_segment_cap_race", Arc::clone(&schema)).await?;
+    let (table, ctx) =
+        create_table(&fixture, "inline_segment_cap_race", Arc::clone(&schema)).await?;
     let table_id = fixture
         .catalog
         .get_table("inline_segment_cap_race")
@@ -680,9 +681,12 @@ async fn test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed(
     common::insert_batch(&table, row(63)?).await?;
     // The pass that 64th segment scheduled finds the corpus at the cap and ends,
     // held before it frees its slot.
-    tokio::time::timeout(std::time::Duration::from_secs(10), pass_end.wait_until_reached())
-        .await
-        .map_err(|_| "the checkpoint pass never reached its end")??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        pass_end.wait_until_reached(),
+    )
+    .await
+    .map_err(|_| "the checkpoint pass never reached its end")??;
 
     // The 65th segment crosses the cap while that pass still holds its slot.
     common::insert_batch(&table, row(64)?).await?;
@@ -699,7 +703,11 @@ async fn test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed(
         "the 65th segment crossed the cap after the pass read the corpus, so the pass must look again"
     );
     ctx.register_table("inline_segment_cap_race", Arc::new(table))?;
-    let got = collect_sorted(&ctx, "SELECT id, name FROM inline_segment_cap_race ORDER BY id").await?;
+    let got = collect_sorted(
+        &ctx,
+        "SELECT id, name FROM inline_segment_cap_race ORDER BY id",
+    )
+    .await?;
     let ids = got
         .column(0)
         .as_any()
