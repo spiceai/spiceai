@@ -69,6 +69,7 @@ rmcp = { workspace = true, optional = true, features = [
 runtime-acceleration = { path = "../runtime-acceleration" }
 runtime-api-types = { path = "../runtime-api-types" }
 runtime-auth = { path = "../runtime-auth" }
+runtime-component = { path = "../runtime-component" }
 runtime-cluster = { path = "../runtime-cluster" }
 runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-metrics = { path = "../runtime-metrics" }
