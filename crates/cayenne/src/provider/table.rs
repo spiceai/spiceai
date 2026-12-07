@@ -91,6 +91,7 @@ use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
 };
 use crate::provider::sink::CayenneDataSink;
+use crate::provider::staging_wal::StagingWalTargetKind;
 use crate::provider::{Error, InternalSnafu, Result, WriteConflictSnafu};
 use crate::resource_starvation::ResourceStarvationTracker;
 use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Int64Array};
@@ -2404,6 +2405,20 @@ type ScanViewBuild = futures::future::Shared<
         std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
     >,
 >;
+
+/// What a rewrite of the current snapshot captured for its commit: its output
+/// stream and scope, the current-dir generation and statistics epoch before it,
+/// the snapshot it rewrites, its plan, and the files of that snapshot it read
+/// ([`CayenneTableProvider::rewrite_read_files`]).
+type RewriteCapture = (
+    SendableRecordBatchStream,
+    RewriteScope,
+    u64,
+    u64,
+    String,
+    Arc<dyn ExecutionPlan>,
+    Option<Vec<String>>,
+);
 
 /// An in-flight build shared by every scan that keyed to the same identity.
 struct InFlightScanView {
@@ -9618,6 +9633,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         scope: &RewriteScope,
         cold_cap: Option<i64>,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         let clear_through = Self::rewrite_tombstone_clear_bound(scope, cold_cap);
         let cleared_delete_files: Vec<_> = match self
@@ -9663,6 +9679,7 @@ impl CayenneTableProvider {
                 new_snapshot_id,
                 scope,
                 clear_through,
+                read_files,
             )
             .await;
         if committed.is_ok() {
@@ -9688,6 +9705,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         scope: &RewriteScope,
         clear_through: Option<i64>,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         match scope {
             RewriteScope::AllTombstonesFoldedSnapshots { folded } => {
@@ -9706,6 +9724,7 @@ impl CayenneTableProvider {
                         // to the datalake cap when the table has datalake files.
                         clear_through.unwrap_or(i64::MAX),
                         &folded_ids,
+                        read_files,
                     )
                     .await
             }
@@ -9722,6 +9741,7 @@ impl CayenneTableProvider {
                         new_snapshot_id,
                         clear_through.unwrap_or(*cutoff),
                         &folded_ids,
+                        read_files,
                     )
                     .await
             }
@@ -11966,6 +11986,44 @@ impl CayenneTableProvider {
             .map_err(|source| Error::Catalog { source })
     }
 
+    /// Records `files` as [`Self::record_files_in_manifest`] does, in the
+    /// manifest of `snapshot_id`, the snapshot this table serves as current, in
+    /// a commit that lands only while the catalog still points at it. Named in
+    /// a snapshot another writer has since replaced, the files' rows would be in
+    /// no snapshot a reader of the catalog scans, so the commit fails instead,
+    /// changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteConflict`], which the caller may retry, when the catalog
+    /// points at another snapshot; otherwise the catalog's error.
+    pub(crate) async fn record_files_in_current_snapshot(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let rows = self.manifest_rows_of(snapshot_id, files).await?;
+        self.catalog
+            .upsert_current_snapshot_files(&self.table_metadata.table_id, snapshot_id, &rows)
+            .await
+            .map_err(|source| self.current_snapshot_commit_error(source))
+    }
+
+    /// The error of a commit into the current snapshot that the catalog
+    /// refused: a write conflict when another writer replaced the snapshot.
+    fn current_snapshot_commit_error(&self, source: crate::catalog::CatalogError) -> Error {
+        if matches!(source, crate::catalog::CatalogError::SnapshotReplaced { .. }) {
+            Error::WriteConflict {
+                table: self.table_metadata.table_name.clone(),
+            }
+        } else {
+            Error::Catalog { source }
+        }
+    }
+
     /// The manifest rows [`Self::record_files_in_manifest`] records for `files`,
     /// for a caller that commits them with other changes in one mutation.
     async fn manifest_rows_of(
@@ -13304,25 +13362,39 @@ impl CayenneTableProvider {
     ) -> Result<()> {
         let target_snapshot = self.get_current_snapshot_id();
 
-        self.move_staged_files_to_snapshot(staging_snapshot_id, &target_snapshot)
-            .await
+        self.move_staged_files_to_snapshot(
+            staging_snapshot_id,
+            &target_snapshot,
+            StagingWalTargetKind::CurrentSnapshot,
+        )
+        .await
     }
 
+    /// Commits the staged append `staging_snapshot_id` into `target_snapshot_id`,
+    /// which is the snapshot the table serves as current when `target_kind` is
+    /// [`StagingWalTargetKind::CurrentSnapshot`]: a table that scans its manifest
+    /// then commits the append only while its catalog still points there.
     pub(crate) async fn move_staged_files_to_snapshot(
         &self,
         staging_snapshot_id: &str,
         target_snapshot_id: &str,
+        target_kind: StagingWalTargetKind,
     ) -> Result<()> {
         if let Some(directory) = self
             .uncommitted_files
             .final_key_directory(staging_snapshot_id)
         {
             return self
-                .commit_final_key_write(staging_snapshot_id, &directory, target_snapshot_id)
+                .commit_final_key_write(
+                    staging_snapshot_id,
+                    &directory,
+                    target_snapshot_id,
+                    target_kind,
+                )
                 .await;
         }
         if self.data_in_store() {
-            self.move_staging_files_s3(staging_snapshot_id, target_snapshot_id)
+            self.move_staging_files_s3(staging_snapshot_id, target_snapshot_id, target_kind)
                 .await
         } else {
             self.move_staging_files_local(staging_snapshot_id, target_snapshot_id)
@@ -13362,6 +13434,7 @@ impl CayenneTableProvider {
         write_key: &str,
         directory: &str,
         target_snapshot_id: &str,
+        target_kind: StagingWalTargetKind,
     ) -> Result<()> {
         // Under the listing fence, which a commit marked unknown held until it
         // was marked: the catalog may have replaced the snapshot this table
@@ -13395,11 +13468,23 @@ impl CayenneTableProvider {
         // Its caller publishes the commit in memory without suspending once
         // this returns, so this covers the commit until its publish.
         let outcome = CommitOutcomeGuard::arm(self);
-        if let Err(error) = self
-            .record_files_in_manifest(target_snapshot_id, &files)
-            .await
-        {
-            if !self.data_in_object_native_location() {
+        let recorded = match target_kind {
+            StagingWalTargetKind::CurrentSnapshot => {
+                self.record_files_in_current_snapshot(target_snapshot_id, &files)
+                    .await
+            }
+            StagingWalTargetKind::ProtectedSnapshot => {
+                self.record_files_in_manifest(target_snapshot_id, &files)
+                    .await
+            }
+        };
+        if let Err(error) = recorded {
+            // A conflict is the catalog's refusal, before it changed anything,
+            // to name the files in a snapshot it no longer serves: the write did
+            // not land, and there is no outcome to read back.
+            if !self.data_in_object_native_location()
+                || matches!(error, Error::WriteConflict { .. })
+            {
                 self.uncommitted_files.end_final_key_write(write_key);
                 outcome.disarm();
                 return Err(error);
@@ -13694,6 +13779,7 @@ impl CayenneTableProvider {
         &self,
         staging_snapshot_id: &str,
         current_snapshot: &str,
+        target_kind: StagingWalTargetKind,
     ) -> Result<()> {
         let config = self.require_object_store()?;
 
@@ -13828,8 +13914,16 @@ impl CayenneTableProvider {
         // crash before it leaves copies no scan reads, which recovery does not
         // adopt and the orphan sweep reclaims.
         if self.scans_from_manifest() {
-            self.record_files_in_manifest(current_snapshot, &moved_files)
-                .await?;
+            match target_kind {
+                StagingWalTargetKind::CurrentSnapshot => {
+                    self.record_files_in_current_snapshot(current_snapshot, &moved_files)
+                        .await?;
+                }
+                StagingWalTargetKind::ProtectedSnapshot => {
+                    self.record_files_in_manifest(current_snapshot, &moved_files)
+                        .await?;
+                }
+            }
         }
         self.uncommitted_files.forget(staging_snapshot_id);
 
@@ -23659,6 +23753,8 @@ impl CayenneTableProvider {
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
+                // The files are a protected snapshot's, which is not current.
+                requires_current_snapshot: None,
             },
             deletion_update,
         ))
@@ -27363,6 +27459,10 @@ impl CayenneTableProvider {
         //
         // An append-only table holds writers off from here through the flip, and reconciles
         // the source snapshot with what the pass listed (`hold_writers_and_carry_appends`).
+        // The source snapshot's files this pass read: the ones it listed, and
+        // any it carries into its snapshot. Its commit lands only while the
+        // source snapshot names no other file with rows.
+        let mut read_files: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
         let (writer_guards, carried_files, generation_before) = if append_only {
             match self
                 .hold_writers_and_carry_appends(files, source_snapshot_id, &new_snapshot_id, is_s3)
@@ -27370,6 +27470,7 @@ impl CayenneTableProvider {
             {
                 Ok(Some(carry)) => {
                     let count = carry.files.len();
+                    read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
                     carried.extend(carry.rows);
                     (Some(carry.guards), count, carry.generation)
                 }
@@ -27516,6 +27617,8 @@ impl CayenneTableProvider {
                     &self.table_metadata.table_id,
                     source_snapshot_id,
                     &new_snapshot_id,
+                    self.data_in_object_native_location()
+                        .then_some(read_files.as_slice()),
                 )
                 .await
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
@@ -27538,6 +27641,10 @@ impl CayenneTableProvider {
                         "Aborting subset small-file rewrite: the catalog moved to another \
                          snapshot during the rewrite; discarding output and retrying"
                     );
+                    return Ok(false);
+                }
+                if let CatalogError::SnapshotFilesChanged { file, .. } = &e {
+                    self.abort_rewrite_of_snapshot_that_gained(source_snapshot_id, file);
                     return Ok(false);
                 }
                 return Err(Error::Catalog { source: e });
@@ -32349,14 +32456,15 @@ impl CayenneTableProvider {
         // is the ordered one: executing it executes the scan, so the rewrite
         // pins its inputs exactly where the fenced scan does.
 
-        let (stream, scope, generation_before, input_epoch, snapshot_id_before, rewrite_plan): (
-            SendableRecordBatchStream,
-            RewriteScope,
-            u64,
-            u64,
-            String,
-            Arc<dyn ExecutionPlan>,
-        ) = if uses_position_deletes {
+        let (
+            stream,
+            scope,
+            generation_before,
+            input_epoch,
+            snapshot_id_before,
+            rewrite_plan,
+            read_files,
+        ): RewriteCapture = if uses_position_deletes {
             let snapshot_id_before = self.get_current_snapshot_id();
             // Drain the RAM tier and the inline memtable FIRST, for the same
             // reason the key-delete arm does: `visible_file_stream_for_rewrite` also
@@ -32370,7 +32478,7 @@ impl CayenneTableProvider {
                 self.checkpoint_inlined_data().await?;
             }
             let folded_before = self.protected_snapshot_ids();
-            let (stream, generation_before, input_epoch, rewrite_plan) =
+            let (stream, generation_before, input_epoch, rewrite_plan, read_files) =
                 self.visible_file_stream_for_rewrite(&ctx, &order).await?;
             if folded_before != self.protected_snapshot_ids() {
                 tracing::debug!(
@@ -32395,6 +32503,7 @@ impl CayenneTableProvider {
                 input_epoch,
                 snapshot_id_before,
                 rewrite_plan,
+                read_files,
             )
         } else {
             let (scan_view, scope, generation_before, input_epoch, snapshot_id_before) = {
@@ -32490,6 +32599,7 @@ impl CayenneTableProvider {
             }
             #[cfg(test)]
             self.test_mem_tier_step("FullRewriteCapture").await;
+            let read_files = self.rewrite_read_files(&scan_view)?;
             let (stream, rewrite_plan) = self
                 .rewrite_stream_from_view(&ctx, &order, scan_view)
                 .await?;
@@ -32500,6 +32610,7 @@ impl CayenneTableProvider {
                 input_epoch,
                 snapshot_id_before,
                 rewrite_plan,
+                read_files,
             )
         };
 
@@ -32912,7 +33023,13 @@ impl CayenneTableProvider {
             let cold_cap = self.cold_tombstone_prune_cap().await;
             let outcome = CommitOutcomeGuard::arm(self);
             if let Err(e) = self
-                .commit_snapshot_rewrite(&snapshot_id_before, &new_snapshot_id, &scope, cold_cap)
+                .commit_snapshot_rewrite(
+                    &snapshot_id_before,
+                    &new_snapshot_id,
+                    &scope,
+                    cold_cap,
+                    read_files.as_deref(),
+                )
                 .await
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
@@ -32935,6 +33052,15 @@ impl CayenneTableProvider {
                         "Aborting current-snapshot compaction: the catalog moved to another \
                          snapshot during the re-encode; discarding output and retrying"
                     );
+                    maintenance_metrics::track_compaction(
+                        table_name,
+                        CompactionKind::Full,
+                        CompactionOutcome::AbortedConcurrentChange,
+                    );
+                    return Ok(false);
+                }
+                if let crate::catalog::CatalogError::SnapshotFilesChanged { file, .. } = &e {
+                    self.abort_rewrite_of_snapshot_that_gained(&snapshot_id_before, file);
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::Full,
@@ -33197,26 +33323,92 @@ impl CayenneTableProvider {
         &self,
         ctx: &SessionContext,
         order: &RewriteOrder,
-    ) -> Result<(SendableRecordBatchStream, u64, u64, Arc<dyn ExecutionPlan>)> {
+    ) -> Result<(
+        SendableRecordBatchStream,
+        u64,
+        u64,
+        Arc<dyn ExecutionPlan>,
+        Option<Vec<String>>,
+    )> {
         let (scan_view, generation_before, input_epoch) = self.rewrite_scan_view(ctx, true).await?;
+        let read_files = self.rewrite_read_files(&scan_view)?;
         let (stream, ordered) = self.rewrite_stream_from_view(ctx, order, scan_view).await?;
-        Ok((stream, generation_before, input_epoch, ordered))
+        Ok((stream, generation_before, input_epoch, ordered, read_files))
     }
 
-    /// The full visible scan plan of the datalake move, and the current-dir
-    /// generation sampled before it listed its files. Flushes the inline
-    /// memtable first, so the plan covers every visible row. Starts no
-    /// statistics epoch.
+    /// The current snapshot's files `view` reads, named as the snapshot's
+    /// manifest records them, for a rewrite of the snapshot: its commit lands
+    /// only while the manifest names no other file with rows
+    /// ([`MetadataCatalog::commit_compaction_fenced`]'s `read_files`). `None`
+    /// for a table outside the object-native location, whose manifest is not
+    /// its live file set.
+    fn rewrite_read_files(&self, view: &ScanView) -> Result<Option<Vec<String>>> {
+        if !self.data_in_object_native_location() {
+            return Ok(None);
+        }
+        // The scan reads each manifest row joined onto this prefix
+        // (`manifest_files_as_partitioned_files`), so the path under it is the
+        // row's name.
+        let url = Self::snapshot_listing_url(
+            self.data_root(),
+            &self.table_metadata.table_id,
+            &view.raw.current_snapshot_id,
+        )
+        .map_err(|source| Error::DataFusion { source })?;
+        let prefix = url.prefix();
+        Ok(Some(
+            view.raw
+                .warm_files
+                .files
+                .iter()
+                .map(|file| {
+                    let location = &file.object_meta.location;
+                    location.prefix_match(prefix).map_or_else(
+                        || location.to_string(),
+                        |parts| {
+                            parts
+                                .map(|part| part.as_ref().to_string())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    /// Discard a rewrite of `snapshot_id` that another writer's commit of
+    /// `file` into it overtook, and drop the snapshot's cached listing: the
+    /// listing this table serves and rewrites from lacks the file, and the
+    /// next scan, and the next rewrite, read the snapshot's manifest again.
+    fn abort_rewrite_of_snapshot_that_gained(&self, snapshot_id: &str, file: &str) {
+        self.drop_cached_snapshot_listing();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            snapshot_id,
+            file,
+            "Aborting a rewrite: another writer committed a file into the snapshot it read; \
+             discarding output and retrying"
+        );
+    }
+
+    /// The full visible scan plan of the datalake move, with the snapshot it
+    /// reads and the files of it it reads ([`Self::rewrite_read_files`]).
+    /// Flushes the inline memtable first, so the plan covers every visible
+    /// row. Starts no statistics epoch.
     async fn rewrite_scan_plan(
         &self,
         ctx: &SessionContext,
-    ) -> Result<(Arc<dyn ExecutionPlan>, u64)> {
-        let generation_before = self.prepare_rewrite_scan(ctx).await?;
+    ) -> Result<(Arc<dyn ExecutionPlan>, String, Option<Vec<String>>)> {
+        self.prepare_rewrite_scan(ctx).await?;
         let scan_view = self
             .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
             .await?;
+        let snapshot_id = scan_view.raw.current_snapshot_id.clone();
+        let read_files = self.rewrite_read_files(&scan_view)?;
         let plan = self.rewrite_plan_from_view(ctx, scan_view).await?;
-        Ok((plan, generation_before))
+        Ok((plan, snapshot_id, read_files))
     }
 
     /// The unordered scan plan of a rewrite over `scan_view`.
@@ -34236,7 +34428,7 @@ impl CayenneTableProvider {
                 super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
             )),
         );
-        let (plan, _generation_before) = self.rewrite_scan_plan(&ctx).await?;
+        let (plan, replaced_snapshot_id, read_files) = self.rewrite_scan_plan(&ctx).await?;
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
@@ -34335,6 +34527,8 @@ impl CayenneTableProvider {
         // tens of ms of sleep), and conflicts are rare here — promotion
         // already serializes with this table's writers via `write_lock`.
         // Briefly blocked scans beat the double-count.
+        #[cfg(test)]
+        self.run_test_pre_rewrite_commit_hook().await;
         let new_listing_table = self.build_overwrite_listing_table(&new_snapshot_id)?;
         tracing::debug!(
             target: "cayenne::compaction",
@@ -34383,9 +34577,11 @@ impl CayenneTableProvider {
                 .catalog
                 .commit_overwrite_to_cold(
                     &self.table_metadata.table_id,
+                    &replaced_snapshot_id,
                     &new_snapshot_id,
                     &cold_files,
                     keep,
+                    read_files.as_deref(),
                 )
                 .await
             {
@@ -34401,7 +34597,32 @@ impl CayenneTableProvider {
                     )
                     .await;
                 }
-                return Err(error.into());
+                // Another writer replaced the warm snapshot the move read, or
+                // committed a file into it: the move's output lacks those rows,
+                // so it is dropped and the next cycle moves the table as it is
+                // then. The written datalake files are unregistered, as after
+                // any failed commit.
+                match &error {
+                    crate::catalog::CatalogError::SnapshotFilesChanged { file, .. } => {
+                        self.abort_rewrite_of_snapshot_that_gained(&replaced_snapshot_id, file);
+                    }
+                    crate::catalog::CatalogError::SnapshotReplaced { current, .. } => {
+                        tracing::debug!(
+                            target: "cayenne::compaction",
+                            table = self.table_metadata.table_name.as_str(),
+                            replaced_snapshot_id,
+                            current,
+                            "Aborting a datalake move: another writer replaced the snapshot it read"
+                        );
+                    }
+                    _ => return Err(error.into()),
+                }
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Datalake,
+                    CompactionOutcome::AbortedConcurrentChange,
+                );
+                return Ok(false);
             }
             // Cold graduation's content is the registered cold files; the overwrite
             // clear drops the warm tier's inline corpus with nothing to replace it,
@@ -46383,7 +46604,7 @@ impl CayenneTableProvider {
             // before its rows leave memory.
             if self.data_in_object_native_location() {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
-                self.record_files_in_manifest(&current_snapshot_id, &written)
+                self.record_files_in_current_snapshot(&current_snapshot_id, &written)
                     .await?;
                 self.uncommitted_files.forget(&current_snapshot_id);
             }
@@ -48582,6 +48803,7 @@ impl CayenneTableProvider {
                             table_id: self.table_metadata.table_id.clone(),
                             clear_inlined: true,
                             manifest_files,
+                            requires_current_snapshot: Some(current_snapshot_id.clone()),
                             ..MemTierDurableCommit::default()
                         })
                         .await?;
@@ -48600,6 +48822,13 @@ impl CayenneTableProvider {
                                 &self.table_metadata.table_id,
                             )
                             .await
+                    }
+                    // Refused when it was checked, before anything was buffered:
+                    // another writer replaced the snapshot the files are in,
+                    // nothing landed, and the rows stay inline for a later flush.
+                    Err(source @ crate::catalog::CatalogError::SnapshotReplaced { .. }) => {
+                        outcome.disarm();
+                        return Err(self.current_snapshot_commit_error(source));
                     }
                     Err(error) => Err(error),
                 };
@@ -59496,6 +59725,7 @@ mod tests {
                 &RewriteScope::AllTombstonesFoldedSnapshots {
                     folded: folded.clone(),
                 },
+                None,
                 None,
             )
             .await

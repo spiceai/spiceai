@@ -1448,9 +1448,11 @@ async fn datalake_catalog_contracts(
     catalog
         .commit_overwrite_to_cold(
             &table_id,
+            &catalog.get_table("datalake_contracts_t").await?.current_snapshot_id,
             &uuid::Uuid::now_v7().to_string(),
             &[cold("s3://b/a.vortex", 1), cold("s3://b/b.vortex", 2)],
             ColdTombstoneKeep::Above(10),
+            None,
         )
         .await?;
     assert_eq!(
@@ -1520,12 +1522,14 @@ async fn datalake_catalog_contracts(
     catalog
         .commit_overwrite_to_cold(
             &table_id,
+            &catalog.get_table("datalake_contracts_t").await?.current_snapshot_id,
             &uuid::Uuid::now_v7().to_string(),
             &[cold("s3://b/a.vortex", 1), cold("s3://b/b.vortex", 2)],
             ColdTombstoneKeep::Rewritten {
                 delete_files: std::slice::from_ref(&rewritten),
                 insert_records_above: 13,
             },
+            None,
         )
         .await?;
     let kept: Vec<(String, i64, Option<i64>)> = catalog
@@ -1553,6 +1557,7 @@ async fn datalake_catalog_contracts(
     catalog
         .commit_overwrite_to_cold(
             &table_id,
+            &catalog.get_table("datalake_contracts_t").await?.current_snapshot_id,
             &uuid::Uuid::now_v7().to_string(),
             &[
                 cold("s3://b/a.vortex", 1),
@@ -1560,6 +1565,7 @@ async fn datalake_catalog_contracts(
                 cold("s3://b/c.vortex", 3),
             ],
             ColdTombstoneKeep::Nothing,
+            None,
         )
         .await?;
     assert_eq!(deletion_vectors(&catalog, &table_id).await?, vec![]);

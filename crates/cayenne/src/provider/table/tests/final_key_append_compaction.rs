@@ -6177,3 +6177,91 @@ async fn a_refused_source_position_is_saved_by_the_periodic_tick_of_an_idle_tier
         "every row once after a reopen"
     );
 }
+
+/// A table without a primary key flushes its inline rows into the snapshot it
+/// serves as current, in one commit that names the flush's files there and
+/// clears the rows from its catalog. Once another writer has replaced that
+/// snapshot in the catalog, the commit would name the files where no reader of
+/// the catalog looks and clear rows the catalog holds nowhere else. It fails as
+/// a write conflict instead and changes nothing: the catalog still holds every
+/// inline row and names none of the flush's files, and the table keeps serving
+/// the rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_flush_into_a_snapshot_another_writer_replaced_conflicts_and_keeps_its_rows() {
+    const NAME: &str = "inline_flush_into_a_replaced_snapshot";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 100_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            inline_max_buffer_bytes: 64 * 1024 * 1024,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    seed(&provider).await;
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let inline_rows_in_catalog = || async {
+        catalog
+            .get_inlined_data(&table_id)
+            .await
+            .expect("read the inline rows")
+            .iter()
+            .map(|data| data.record_count)
+            .sum::<i64>()
+    };
+    let served = provider.get_current_snapshot_id();
+    let named_before = catalog
+        .get_snapshot_files(&table_id, &served)
+        .await
+        .expect("read the manifest")
+        .len();
+    assert_eq!(
+        (
+            provider.cached_inlined_row_count(),
+            inline_rows_in_catalog().await,
+            named_before
+        ),
+        (200, 200, 0),
+        "premise: (rows inline in the table, in its catalog, files the served snapshot names)"
+    );
+    let replacement = uuid::Uuid::now_v7().to_string();
+    catalog
+        .set_current_snapshot(&table_id, &served, &replacement, None)
+        .await
+        .expect("another writer replaces the snapshot");
+
+    let flushed = provider.checkpoint_inlined_data().await;
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    let named_after = catalog
+        .get_snapshot_files(&table_id, &served)
+        .await
+        .expect("read the manifest")
+        .len()
+        + catalog
+            .get_snapshot_files(&table_id, &replacement)
+            .await
+            .expect("read the manifest")
+            .len();
+    assert_eq!(
+        (
+            matches!(flushed, Err(Error::WriteConflict { .. })),
+            provider.cached_inlined_row_count(),
+            inline_rows_in_catalog().await,
+            named_after,
+            ids_served(&provider).await
+        ),
+        (true, 200, 200, 0, Ok(expected)),
+        "(the flush failed as a write conflict, rows inline in the table, in its catalog, files \
+         either snapshot names, rows served): {flushed:?}"
+    );
+}

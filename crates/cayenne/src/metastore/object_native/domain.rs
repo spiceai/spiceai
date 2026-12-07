@@ -816,16 +816,61 @@ impl Inner {
                 table_name: id.to_string(),
             })
     }
-    pub(super) fn check_snapshot(&self, id: &str, expected: &str) -> CatalogResult<()> {
-        let current = &self.table(id)?.current_snapshot_id;
-        if current != expected {
-            return Err(CatalogError::SnapshotReplaced {
-                table_id: id.to_string(),
-                replaced: expected.to_string(),
-                current: current.clone(),
-            });
+    /// [`crate::catalog::ensure_snapshot_files_read`] against the manifest of
+    /// `snapshot_id` as this state holds it: one range of the table's files,
+    /// which are ordered by snapshot. The check runs when called; the returned
+    /// future yields its result, once a test's hook has run after a check that
+    /// passed, so the hook runs wherever a commit makes the check.
+    pub(super) fn check_snapshot_files_read(
+        &self,
+        id: &str,
+        snapshot_id: &str,
+        read: &[String],
+    ) -> impl Future<Output = CatalogResult<()>> + use<> {
+        let checked = self.table(id).and_then(|table| {
+            let snapshot: Arc<str> = Arc::from(snapshot_id);
+            let manifest = table
+                .files
+                .range((Arc::clone(&snapshot), Arc::from(""))..)
+                .take_while(|((file_snapshot, _), _)| **file_snapshot == *snapshot_id)
+                .map(|((_, path), entry)| (&**path, entry.size));
+            crate::catalog::ensure_snapshot_files_read(id, snapshot_id, manifest, read)
+        });
+        async move {
+            checked?;
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(
+                crate::catalog::SnapshotCheck::FilesRead,
+            )
+            .await;
+            Ok(())
         }
-        Ok(())
+    }
+    /// Fails with [`CatalogError::SnapshotReplaced`] unless table `id` points at
+    /// `expected`. Runs and yields as [`Self::check_snapshot_files_read`] does.
+    pub(super) fn check_snapshot(
+        &self,
+        id: &str,
+        expected: &str,
+    ) -> impl Future<Output = CatalogResult<()>> + use<> {
+        let checked = self.table(id).and_then(|table| {
+            if table.current_snapshot_id == expected {
+                Ok(())
+            } else {
+                Err(CatalogError::SnapshotReplaced {
+                    table_id: id.to_string(),
+                    replaced: expected.to_string(),
+                    current: table.current_snapshot_id.clone(),
+                })
+            }
+        });
+        async move {
+            checked?;
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::Current)
+                .await;
+            Ok(())
+        }
     }
     pub(super) async fn blob(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
         // A log that accepts no change could never commit a reference to the

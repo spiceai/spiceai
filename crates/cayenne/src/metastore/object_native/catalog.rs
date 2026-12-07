@@ -347,9 +347,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id)
+            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
             .await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
@@ -499,6 +500,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction_fenced(
@@ -507,6 +509,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 new_snapshot_id,
                 cutoff,
                 protected_snapshot_ids_to_clear,
+                read_files,
             )
             .await
     }
@@ -641,12 +644,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite_to_cold(table_id, new_snapshot_id, cold_files, keep)
+            .commit_overwrite_to_cold(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                cold_files,
+                keep,
+                read_files,
+            )
             .await
     }
     async fn swap_cold_tier_files(
@@ -820,5 +832,15 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 .await?;
         }
         Ok(())
+    }
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .upsert_current_snapshot_files(table_id, snapshot_id, files)
+            .await
     }
 }

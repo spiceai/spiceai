@@ -626,3 +626,249 @@ async fn object_native_checkpoint_atomicity(data_bearing: bool) {
     let (catalog, table_id) = native_atomicity(commit, HeadFailure::Unknown).await;
     assert_checkpointed(&catalog, &table_id, data_bearing, &snapshot_id).await;
 }
+
+/// A manifest row naming `file` in `snapshot_id`.
+fn manifest_row(table_id: &str, snapshot_id: &str, file: &str) -> cayenne::metadata::SnapshotFile {
+    cayenne::metadata::SnapshotFile {
+        table_id: table_id.to_string(),
+        snapshot_id: snapshot_id.to_string(),
+        file_path: file.to_string(),
+        row_count: 1,
+        file_size_bytes: 10,
+        min_sequence: 0,
+        max_sequence: 0,
+        digest: None,
+        recorded_statistics: None,
+        partition_values: None,
+    }
+}
+
+/// The names of the files `snapshot_id`'s manifest holds, sorted.
+async fn manifest_names(
+    catalog: &dyn MetadataCatalog,
+    table_id: &str,
+    snapshot_id: &str,
+) -> Vec<String> {
+    let mut names: Vec<String> = catalog
+        .get_snapshot_files(table_id, snapshot_id)
+        .await
+        .expect("read the manifest")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// A commit that names files in the snapshot the table serves as current,
+/// through either entry point (the manifest upsert or a mem-tier commit),
+/// lands while the table points there. Once another writer moves the table to
+/// a new snapshot, the same commits fail with `SnapshotReplaced` and change
+/// nothing: their files are named in neither snapshot, and the inline row a
+/// refused checkpoint would clear is still there. Returns the snapshots
+/// `(replaced, current)` for a caller that checks the state again after a
+/// reopen.
+async fn commits_into_the_current_snapshot_conflict_once_it_is_replaced(
+    catalog: &dyn MetadataCatalog,
+    table_id: &str,
+) -> (String, String) {
+    let first = catalog
+        .get_table(TABLE)
+        .await
+        .expect("read the table")
+        .current_snapshot_id;
+    let into_first = |file: &str| vec![manifest_row(table_id, &first, file)];
+    catalog
+        .upsert_current_snapshot_files(table_id, &first, &into_first("a.vortex"))
+        .await
+        .expect("an upsert into the current snapshot lands");
+    catalog
+        .commit_mem_tier_durable(MemTierDurableCommit {
+            table_id: table_id.to_string(),
+            manifest_files: into_first("b.vortex"),
+            requires_current_snapshot: Some(first.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("a mem-tier commit into the current snapshot lands");
+
+    let second = uuid::Uuid::now_v7().to_string();
+    catalog
+        .set_current_snapshot(table_id, &first, &second, None)
+        .await
+        .expect("another writer replaces the snapshot");
+
+    let upsert = catalog
+        .upsert_current_snapshot_files(table_id, &first, &into_first("c.vortex"))
+        .await;
+    let checkpoint = catalog
+        .commit_mem_tier_durable(MemTierDurableCommit {
+            table_id: table_id.to_string(),
+            manifest_files: into_first("d.vortex"),
+            clear_inlined: true,
+            requires_current_snapshot: Some(first.clone()),
+            ..Default::default()
+        })
+        .await;
+    let mismatched = catalog
+        .upsert_current_snapshot_files(table_id, &second, &into_first("e.vortex"))
+        .await;
+    let refused = |result: &cayenne::CatalogResult<()>| match result {
+        Err(cayenne::CatalogError::SnapshotReplaced {
+            table_id: refused_table,
+            replaced,
+            current,
+        }) => refused_table == table_id && *replaced == first && *current == second,
+        _ => false,
+    };
+    assert_eq!(
+        (
+            refused(&upsert),
+            refused(&checkpoint),
+            matches!(
+                mismatched,
+                Err(cayenne::CatalogError::InvalidOperationNoSource { .. })
+            )
+        ),
+        (true, true, true),
+        "(the upsert into the replaced snapshot is refused as replaced, so is the mem-tier \
+         commit, and a row naming another snapshot is invalid): {upsert:?}, {checkpoint:?}, \
+         {mismatched:?}"
+    );
+
+    // A mem-tier commit checked against the new current snapshot that names
+    // another one, or rows of another table, is invalid and changes nothing:
+    // landed, it would change a snapshot no check covered and clear the
+    // inline row with it.
+    let fenced_on_second = || MemTierDurableCommit {
+        table_id: table_id.to_string(),
+        clear_inlined: true,
+        requires_current_snapshot: Some(second.clone()),
+        ..Default::default()
+    };
+    let naming_another = [
+        (
+            "a manifest row in the replaced snapshot",
+            MemTierDurableCommit {
+                manifest_files: into_first("g.vortex"),
+                ..fenced_on_second()
+            },
+        ),
+        (
+            "the replaced snapshot registered as protected",
+            MemTierDurableCommit {
+                snapshot_sequence: Some(SnapshotSequenceCommit {
+                    snapshot_id: first.clone(),
+                    sequence_number: 7,
+                }),
+                ..fenced_on_second()
+            },
+        ),
+        (
+            "the replaced snapshot's file statistics kept",
+            MemTierDurableCommit {
+                keep_file_statistics_of: Some(first.clone()),
+                ..fenced_on_second()
+            },
+        ),
+        (
+            "a manifest row of another table",
+            MemTierDurableCommit {
+                manifest_files: vec![manifest_row("another", &second, "h.vortex")],
+                ..fenced_on_second()
+            },
+        ),
+        (
+            "a manifest row of another table, with no snapshot required",
+            MemTierDurableCommit {
+                manifest_files: vec![manifest_row("another", &second, "i.vortex")],
+                requires_current_snapshot: None,
+                ..fenced_on_second()
+            },
+        ),
+    ];
+    let mut not_refused = Vec::new();
+    for (case, commit) in naming_another {
+        let result = catalog.commit_mem_tier_durable(commit).await;
+        // The object-native metastore reports its own row checks with a
+        // source, the shared checks without one; both are invalid operations.
+        if !matches!(
+            result,
+            Err(cayenne::CatalogError::InvalidOperationNoSource { .. }
+                | cayenne::CatalogError::InvalidOperationCausedBy { .. })
+        ) {
+            not_refused.push(format!("{case}: {result:?}"));
+        }
+    }
+    assert_eq!(
+        not_refused,
+        Vec::<String>::new(),
+        "mem-tier commits naming another snapshot or table that were not refused as invalid"
+    );
+    assert_current_snapshot_commits(catalog, table_id, &first, &second).await;
+    catalog
+        .upsert_current_snapshot_files(
+            table_id,
+            &second,
+            &[manifest_row(table_id, &second, "f.vortex")],
+        )
+        .await
+        .expect("an upsert into the new current snapshot lands");
+    assert_eq!(
+        manifest_names(catalog, table_id, &second).await,
+        vec!["f.vortex".to_string()],
+        "the new current snapshot's manifest"
+    );
+    (first, second)
+}
+
+/// Only the commits made while `first` was current are named, in `first`, and
+/// the planted inline row is still there.
+async fn assert_current_snapshot_commits(
+    catalog: &dyn MetadataCatalog,
+    table_id: &str,
+    first: &str,
+    second: &str,
+) {
+    let inline_rows: Vec<Vec<u8>> = catalog
+        .get_inlined_data(table_id)
+        .await
+        .expect("inline")
+        .into_iter()
+        .map(|row| row.data_ipc)
+        .collect();
+    assert_eq!(
+        (
+            manifest_names(catalog, table_id, first).await,
+            manifest_names(catalog, table_id, second)
+                .await
+                .into_iter()
+                .filter(|name| name != "f.vortex")
+                .collect::<Vec<_>>(),
+            inline_rows
+        ),
+        (
+            vec!["a.vortex".to_string(), "b.vortex".to_string()],
+            Vec::<String>::new(),
+            vec![vec![1, 2, 3]]
+        ),
+        "(the replaced snapshot's files, the new snapshot's files from the refused commits, \
+         the inline rows)"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_commits_into_the_current_snapshot_conflict_once_it_is_replaced() {
+    let (catalog, _tmp, table_id) = setup().await;
+    commits_into_the_current_snapshot_conflict_once_it_is_replaced(&catalog, &table_id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn object_native_commits_into_the_current_snapshot_conflict_once_it_is_replaced() {
+    let native = Native::setup().await;
+    let (first, second) =
+        commits_into_the_current_snapshot_conflict_once_it_is_replaced(&native.catalog, &native.table_id)
+            .await;
+    let (reopened, table_id) = native.reopen().await;
+    assert_current_snapshot_commits(&reopened, &table_id, &first, &second).await;
+}

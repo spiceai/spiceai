@@ -111,6 +111,21 @@ pub enum CatalogError {
         missing: usize,
     },
 
+    /// A rewrite's commit found that the snapshot it replaces names a file the
+    /// rewrite did not read: a writer committed it into the snapshot after the
+    /// rewrite read the snapshot's files, so the rewrite's output lacks its rows.
+    #[snafu(display(
+        "Snapshot {snapshot_id} of table {table_id} names file {file}, which its rewrite did not read, so the rewritten snapshot was not committed"
+    ))]
+    SnapshotFilesChanged {
+        /// The table the rewrite ran on
+        table_id: String,
+        /// The snapshot the rewrite replaces
+        snapshot_id: String,
+        /// A file the snapshot names that the rewrite did not read
+        file: String,
+    },
+
     /// IO error
     #[snafu(display("IO error: {source}"))]
     Io {
@@ -559,6 +574,43 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
+    /// The snapshot the table must still serve as current for the commit to
+    /// land, when it names files in that snapshot's manifest: the commit fails
+    /// with [`CatalogError::SnapshotReplaced`], changing nothing, once another
+    /// writer has replaced it. Every snapshot the commit names, in its manifest
+    /// rows, `snapshot_sequence` and `keep_file_statistics_of`, must be this
+    /// one, or the commit fails as invalid.
+    pub requires_current_snapshot: Option<String>,
+}
+
+impl MemTierDurableCommit {
+    /// Fails unless a commit that requires a current snapshot names no other
+    /// snapshot: its manifest rows, the snapshot it registers as protected and
+    /// the one whose per-file statistics it keeps are all the one it is
+    /// checked against, so that check covers every snapshot the commit
+    /// changes.
+    pub(crate) fn ensure_names_only_the_required_snapshot(&self) -> CatalogResult<()> {
+        let Some(snapshot_id) = &self.requires_current_snapshot else {
+            return Ok(());
+        };
+        ensure_manifest_rows_match(&self.table_id, snapshot_id, &self.manifest_files)?;
+        if let Some(other) = self
+            .snapshot_sequence
+            .as_ref()
+            .map(|sequence| sequence.snapshot_id.as_str())
+            .into_iter()
+            .chain(self.keep_file_statistics_of.as_deref())
+            .find(|named| named != snapshot_id)
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "A commit that requires {}/{snapshot_id} to be current also names snapshot {other}",
+                    self.table_id
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One table's durable append publication. A slice is one atomic transaction.
@@ -590,6 +642,52 @@ pub struct CatalogPublication<'a> {
     pub files: &'a [SnapshotFile],
 }
 
+/// Fails with [`CatalogError::SnapshotFilesChanged`] when `manifest`, the
+/// `(path, size)` of every file `snapshot_id`'s manifest names, names a file
+/// outside `read`, the files a rewrite of the snapshot read. A file of zero
+/// bytes is not counted: it holds no rows, and a scan of the snapshot never
+/// reads it.
+pub(crate) fn ensure_snapshot_files_read<'a>(
+    table_id: &str,
+    snapshot_id: &str,
+    manifest: impl IntoIterator<Item = (&'a str, i64)>,
+    read: &[String],
+) -> CatalogResult<()> {
+    let read: std::collections::HashSet<&str> = read.iter().map(String::as_str).collect();
+    if let Some((file, _)) = manifest
+        .into_iter()
+        .find(|(path, size)| *size > 0 && !read.contains(path))
+    {
+        return Err(CatalogError::SnapshotFilesChanged {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            file: file.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Fails unless every row of `files` belongs to `table_id` and `snapshot_id`,
+/// for a commit that names files in one snapshot's manifest.
+pub(crate) fn ensure_manifest_rows_match(
+    table_id: &str,
+    snapshot_id: &str,
+    files: &[SnapshotFile],
+) -> CatalogResult<()> {
+    if let Some(file) = files
+        .iter()
+        .find(|file| file.table_id != table_id || file.snapshot_id != snapshot_id)
+    {
+        return Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "A manifest row does not match the snapshot it is recorded in: expected {table_id}/{snapshot_id}, found {}/{}",
+                file.table_id, file.snapshot_id
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// How the metastore changes of the current task commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitScope {
@@ -605,6 +703,40 @@ tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
     static AFTER_COMMIT: Arc<AfterCommit>;
     static SCOPE_CHANGES: Arc<ScopeChanges>;
+}
+
+/// A check a commit makes of a snapshot, inside the transaction or state
+/// lease that records the commit's change.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotCheck {
+    /// The table still points at the snapshot the commit names.
+    Current,
+    /// The snapshot's manifest names no file its rewrite did not read.
+    FilesRead,
+}
+
+/// A step a test runs right after a commit's [`SnapshotCheck`] passes.
+#[cfg(test)]
+pub(crate) type SnapshotCheckHook =
+    Arc<dyn Fn(SnapshotCheck) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Run by each snapshot check right after it passes, from inside the check
+    /// itself: wherever a commit makes the check, the hook runs there, still
+    /// holding the transaction or state lease the check ran in when the
+    /// commit made it inside them. A test starts a competing commit from it.
+    pub(crate) static AFTER_SNAPSHOT_CHECK: SnapshotCheckHook;
+}
+
+/// Runs the [`AFTER_SNAPSHOT_CHECK`] hook of the current task, if any.
+#[cfg(test)]
+pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
+    let hook = AFTER_SNAPSHOT_CHECK.try_with(Arc::clone).ok();
+    if let Some(hook) = hook {
+        hook(check).await;
+    }
 }
 
 /// What a catalog that buffers changes tells the deferred scope it buffered
@@ -1076,11 +1208,20 @@ pub trait MetadataCatalog: Send + Sync {
     /// Changes nothing and returns [`CatalogError::SnapshotReplaced`] when the
     /// table no longer points at `replaced_snapshot_id`, as
     /// [`Self::commit_compaction`] does.
+    ///
+    /// `read_files` is `Some` for a replacement that keeps the replaced
+    /// snapshot's rows: the names, as its manifest records them, of the files
+    /// it read of that snapshot. The commit then also changes nothing and
+    /// returns [`CatalogError::SnapshotFilesChanged`] when the replaced
+    /// snapshot's manifest names a file with rows outside them, one another
+    /// writer committed after the replacement read the snapshot. Checked in
+    /// the same transaction or state lease as the pointer.
     async fn set_current_snapshot(
         &self,
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()>;
 
     /// Increment the table's sequence number and return the new value.
@@ -1435,7 +1576,8 @@ pub trait MetadataCatalog: Send + Sync {
     /// commit changes nothing and returns
     /// [`CatalogError::ProtectedSnapshotsReplaced`] when one is not, because a
     /// writer that merged or removed it since the rewrite folded it would
-    /// otherwise leave the rewritten rows registered twice.
+    /// otherwise leave the rewritten rows registered twice. `read_files` is
+    /// checked as in [`Self::set_current_snapshot`].
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
@@ -1443,6 +1585,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -1578,6 +1721,25 @@ pub trait MetadataCatalog: Send + Sync {
         Ok(())
     }
 
+    /// Upsert rows of the manifest of `snapshot_id`, the snapshot `table_id`
+    /// serves as current, in one commit that lands only while it is still the
+    /// current one. An append into the current snapshot commits here: named in a
+    /// snapshot another writer has since replaced, its rows would be in no
+    /// snapshot a reader of the catalog scans, so it fails instead and may be
+    /// retried. Every row must belong to `table_id` and `snapshot_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::SnapshotReplaced`], changing nothing, when `table_id`
+    /// points at another snapshot; [`CatalogError::InvalidOperationNoSource`]
+    /// when a row names another table or snapshot.
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()>;
+
     /// Atomically replace the complete manifest for one snapshot. Readers see
     /// either the old complete set or the new complete set, never a partial
     /// prefix if an insert fails.
@@ -1693,12 +1855,23 @@ pub trait MetadataCatalog: Send + Sync {
     /// carried-forward cold files survive, the rest are cleared. Every
     /// position-based delete file is cleared regardless — those name warm files
     /// the overwrite clear retires.
+    ///
+    /// `replaced_snapshot_id` is the warm snapshot the move read, and
+    /// `read_files` the files of it the move read, as in
+    /// [`Self::set_current_snapshot`]: the commit changes nothing and returns
+    /// [`CatalogError::SnapshotReplaced`] when the table no longer points at the
+    /// snapshot, or [`CatalogError::SnapshotFilesChanged`] when its manifest
+    /// names a file with rows the move did not read, checked in the commit's
+    /// transaction or state lease. Either way another writer's rows would be
+    /// in neither tier once the overwrite clear retired the snapshot.
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()>;
 
     /// Atomically replace datalake (cold) files: remove the manifest rows of
@@ -2074,6 +2247,9 @@ pub trait CatalogFactory: Send + Sync {
     /// Returns an error if the catalog cannot be created.
     fn create(&self, connection_string: &str) -> CatalogResult<Arc<dyn MetadataCatalog>>;
 }
+
+#[cfg(test)]
+mod current_snapshot_fence_tests;
 
 #[cfg(test)]
 mod after_commit_tests {

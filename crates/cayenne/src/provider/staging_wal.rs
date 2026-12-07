@@ -268,7 +268,11 @@ impl CayenneStagedAppend {
                 .await
         } else {
             self.table
-                .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+                .move_staged_files_to_snapshot(
+                    &self.staging_snapshot_id,
+                    &self.target_snapshot_id,
+                    self.target_kind,
+                )
                 .await
         }
     }
@@ -964,7 +968,11 @@ impl PreparedStagedAppend {
         let _fence = self.table.lock_listing_fence_write_owned().await;
         let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target_snapshot_id,
+                self.target_kind,
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -1004,7 +1012,11 @@ impl PreparedStagedAppend {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
         let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target_snapshot_id,
+                self.target_kind,
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -2515,7 +2527,11 @@ impl CayenneTableProvider {
             );
 
             match self
-                .move_staged_files_to_snapshot(&staging_snapshot_id, &wal.target_snapshot)
+                .move_staged_files_to_snapshot(
+                    &staging_snapshot_id,
+                    &wal.target_snapshot,
+                    wal.target_kind,
+                )
                 .await
             {
                 Ok(()) => {
