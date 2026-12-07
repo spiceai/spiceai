@@ -63,6 +63,7 @@ use vortex::layout::scan::split_by::SplitBy;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
+use vortex::scan::selection::Selection;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
@@ -557,16 +558,25 @@ impl FileOpener for VortexOpener {
                 .transpose()
                 .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))?;
 
-            // A point read needs the whole filter in Vortex form and no row selection: a
-            // planning-time or runtime access plan (deleted rows, say) is applied by the
-            // scan builder, which a point read does not use.
+            // A runtime plan narrows the planning-time plan rather than replacing
+            // it, so rows the planning-time plan excludes (deleted rows, say) stay
+            // excluded whatever the runtime provider returns. A point read and a scan
+            // apply the same plan.
+            let access_plan = match (
+                file.extensions.get::<VortexAccessPlan>(),
+                runtime_access_plan.as_deref(),
+            ) {
+                (Some(planned), Some(runtime)) => Some(planned.intersect(runtime)),
+                (Some(plan), None) | (None, Some(plan)) => Some(plan.clone()),
+                (None, None) => None,
+            };
+
+            // A point read needs the whole filter in Vortex form.
             let point_read = key_ranges.filter(|ranges| {
                 filter.is_some()
                     && ranges.len() <= POINT_READ_MAX_RANGES
                     && ranges.iter().map(|range| range.end - range.start).sum::<u64>()
                         <= POINT_READ_MAX_ROWS
-                    && file.extensions.get::<VortexAccessPlan>().is_none()
-                    && runtime_access_plan.is_none()
             });
 
             let stream_target_field = Field::new_struct("", stream_schema.fields().clone(), false);
@@ -579,6 +589,7 @@ impl FileOpener for VortexOpener {
                     layout_reader,
                     session,
                     ranges,
+                    access_plan.as_ref().and_then(VortexAccessPlan::selection).cloned(),
                     predicate,
                     &scan_projection,
                     stream_target_field,
@@ -635,20 +646,8 @@ impl FileOpener for VortexOpener {
 
                 let mut scan_builder = ScanBuilder::new(session.clone(), layout_reader);
 
-                // A runtime plan narrows the planning-time plan rather than replacing
-                // it, so rows the planning-time plan excludes (deleted rows, say) stay
-                // excluded whatever the runtime provider returns.
-                match (
-                    file.extensions.get::<VortexAccessPlan>(),
-                    runtime_access_plan.as_deref(),
-                ) {
-                    (Some(planned), Some(runtime)) => {
-                        scan_builder = planned.intersect(runtime).apply_to_builder(scan_builder);
-                    }
-                    (Some(plan), None) | (None, Some(plan)) => {
-                        scan_builder = plan.apply_to_builder(scan_builder);
-                    }
-                    (None, None) => {}
+                if let Some(plan) = access_plan.as_ref() {
+                    scan_builder = plan.apply_to_builder(scan_builder);
                 }
 
                 if let Some(row_range) = row_range {
@@ -783,7 +782,8 @@ fn key_equality(predicate: &PhysicalExprRef, column: &str, schema: &Schema) -> O
 }
 
 /// Reads the rows of `ranges` that satisfy `filter` straight from `reader`, one
-/// range at a time and in row order.
+/// range at a time and in row order. Rows `selection` leaves out (deleted rows,
+/// say) are never returned, as in a scan built with that selection.
 ///
 /// Each range is evaluated the way a scan split is — every filter conjunct over
 /// the range, then the projection of the rows that pass — without the work a
@@ -794,10 +794,12 @@ fn point_read_stream(
     reader: Arc<dyn LayoutReader>,
     session: VortexSession,
     ranges: Vec<Range<u64>>,
+    selection: Option<Selection>,
     filter: &Expression,
     projection: &Expression,
     target: Field,
 ) -> VortexResult<BoxStream<'static, VortexResult<RecordBatch>>> {
+    let selection = selection.map(Arc::new);
     let dtype = reader.dtype();
     let conjuncts: Arc<[BoundExpression]> =
         bound_conjuncts(&filter.bind(dtype)?.optimize_recursive()?).into();
@@ -814,6 +816,7 @@ fn point_read_stream(
             Arc::clone(&reader),
             session.clone(),
             range,
+            selection.clone(),
             Arc::clone(&conjuncts),
             projection.clone(),
             target.clone(),
@@ -864,14 +867,22 @@ async fn read_range(
     reader: Arc<dyn LayoutReader>,
     session: VortexSession,
     range: Range<u64>,
+    selection: Option<Arc<Selection>>,
     conjuncts: Arc<[BoundExpression]>,
     projection: BoundExpression,
     target: Field,
 ) -> VortexResult<Option<RecordBatch>> {
     let rows = usize::try_from(range.end - range.start)
         .map_err(|_| vortex_err!("Vortex point read range exceeds usize"))?;
-    // Each evaluation returns its input mask narrowed to the rows that pass.
-    let mut mask = Mask::new_true(rows);
+    // Each evaluation returns its input mask narrowed to the rows that pass,
+    // starting from the rows the selection keeps.
+    let mut mask = match selection.as_deref() {
+        Some(selection) => selection.row_mask(&range).mask().clone(),
+        None => Mask::new_true(rows),
+    };
+    if mask.all_false() {
+        return Ok(None);
+    }
     for conjunct in conjuncts.iter() {
         mask = reader
             .filter_evaluation(&range, conjunct, MaskFuture::ready(mask))?
@@ -1733,12 +1744,13 @@ mod tests {
         Ok(())
     }
 
-    /// A point read does not apply row selections, so a file carrying one (deleted
-    /// rows, say) must keep the scan; so must a key more blocks can hold than a
-    /// point read serves.
+    /// A key more blocks can hold than a point read serves keeps the scan. A file
+    /// carrying a row selection (deleted rows, say) is still point read, and the
+    /// rows the selection leaves out are not returned, as in the scan.
     #[tokio::test]
-    async fn key_lookups_leave_selections_and_wide_keys_to_the_scan() -> anyhow::Result<()> {
+    async fn key_lookups_apply_selections_and_leave_wide_keys_to_the_scan() -> anyhow::Result<()> {
         use vortex::buffer::Buffer;
+        use vortex::scan::selection::Selection;
 
         const BLOCK: i64 = 8_192;
 
@@ -1748,7 +1760,7 @@ mod tests {
             .map(|row| Some(row % BLOCK + (row / BLOCK % 2) * BLOCK))
             .collect();
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let path = "key_lookups_leave_selections_and_wide_keys_to_the_scan.vortex";
+        let path = "key_lookups_apply_selections_and_leave_wide_keys_to_the_scan.vortex";
         let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
         let file = PartitionedFile::new(path.to_string(), size);
 
@@ -1765,27 +1777,55 @@ mod tests {
             "five candidate ranges exceed what a point read serves"
         );
 
-        // Key BLOCK + 5 is in the four odd blocks, which a point read serves —
-        // unless the file carries a selection, here dropping the first match.
+        // Key BLOCK + 5 is at rows 8197, 24581, 40965 and 57349, in the four odd
+        // blocks, which a point read serves. Each selection below names the rows it
+        // drops, so the expected rows come from the selection, not from the read.
         let predicate = col("a").eq(lit(BLOCK + 5));
-        let mut selected = file.clone();
-        let keep: Vec<u64> = (0..9 * 8_192_u64).filter(|row| *row != 8_197).collect();
-        selected.extensions.insert(
-            VortexAccessPlan::default()
-                .with_selection(crate::include_by_index(&Buffer::from_iter(keep))),
-        );
-        let scanned = read_keyed(&object_store, &schema, &selected, &predicate, None).await?;
-        take_scans_built();
-        take_point_reads();
-        let looked_up =
-            read_keyed(&object_store, &schema, &selected, &predicate, Some("a")).await?;
-        assert_eq!(looked_up, scanned);
-        assert_eq!(
-            looked_up.len(),
-            3,
-            "the selection drops row 8197: {looked_up:?}"
-        );
-        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
+        let matches = [8_197_u64, 24_581, 40_965, 57_349];
+        let all_rows = 0..9 * 8_192_u64;
+        let selections = [
+            (
+                "include-by-index dropping row 8197",
+                crate::include_by_index(&Buffer::from_iter(
+                    all_rows.clone().filter(|row| *row != 8_197),
+                )),
+                vec![8_197_u64],
+            ),
+            (
+                "exclude-roaring dropping rows 24581 and 57349",
+                Selection::ExcludeRoaring([24_581_u64, 57_349, 3].into_iter().collect()),
+                vec![24_581, 57_349],
+            ),
+            (
+                "exclude-roaring dropping every match",
+                Selection::ExcludeRoaring(matches.into_iter().collect()),
+                matches.to_vec(),
+            ),
+        ];
+        for (name, selection, dropped) in selections {
+            let mut selected = file.clone();
+            selected
+                .extensions
+                .insert(VortexAccessPlan::default().with_selection(selection));
+            let scanned = read_keyed(&object_store, &schema, &selected, &predicate, None).await?;
+            take_scans_built();
+            take_point_reads();
+            let looked_up =
+                read_keyed(&object_store, &schema, &selected, &predicate, Some("a")).await?;
+            assert_eq!(looked_up, scanned, "{name}");
+            let mut expected: Vec<(Option<i64>, String)> = matches
+                .iter()
+                .filter(|row| !dropped.contains(row))
+                .map(|row| (Some(BLOCK + 5), format!("row-{row}")))
+                .collect();
+            expected.sort();
+            assert_eq!(looked_up, expected, "{name}");
+            assert_eq!(
+                (take_point_reads(), take_scans_built()),
+                (1, 0),
+                "{name}: a selection must not force a scan"
+            );
+        }
 
         take_point_reads();
         let looked_up = read_keyed(&object_store, &schema, &file, &predicate, Some("a")).await?;

@@ -73,6 +73,7 @@ limitations under the License.
 //!   coordinator (feature-gated).
 pub(crate) mod append_commit;
 pub(crate) mod append_stage;
+pub(crate) mod bake_positions;
 pub(crate) mod clustering;
 mod cold_file_stats;
 pub(crate) mod cold_partition;

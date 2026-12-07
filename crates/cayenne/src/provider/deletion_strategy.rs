@@ -114,7 +114,27 @@ impl fmt::Debug for PositionDeletionVector {
     }
 }
 
-/// Position-based deletion cache keyed by data file path.
+/// The identity a position deletion vector is keyed by: the data file's name,
+/// the last segment of its path.
+///
+/// A data file keeps its name for its whole life. Its directory changes when
+/// a rewrite carries it into a new snapshot by hard link or copy, but its rows,
+/// and so the positions a vector masks, do not. Keyed by name, a file's vector
+/// follows it into every snapshot that holds it, and carrying the file needs no
+/// new vector. Names are unique within a table: every write names its files
+/// with a fresh random `write_id`, and a partition is a table of its own.
+#[must_use]
+pub(crate) fn position_file_key(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// Position-based deletion cache keyed by data file name (see
+/// [`position_file_key`]).
+///
+/// Every method takes a file's path, or its name, and keys it by name, so no
+/// caller can key an entry by a path a lookup will not find. Two entries for
+/// one name (vectors written while the file sat in different snapshots) are
+/// unioned: they mask positions of the same file.
 ///
 /// The per-file deletion state is `Arc`-wrapped so that publishing a fresh
 /// snapshot through `ArcSwap` only clones a `HashMap<String, Arc<…>>`
@@ -124,7 +144,115 @@ impl fmt::Debug for PositionDeletionVector {
 /// turning the write into O(total deleted rows) per call. The shared inner type
 /// lets readers and writers share unchanged entries for free; only entries that
 /// the writer actually updates allocate a new `Arc`.
-pub(crate) type PositionBitmap = HashMap<String, Arc<PositionDeletionVector>>;
+#[derive(Clone, Default)]
+pub(crate) struct PositionBitmap {
+    by_file: HashMap<String, Arc<PositionDeletionVector>>,
+}
+
+impl PositionBitmap {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            by_file: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// The vector of the file at `path`.
+    #[must_use]
+    pub(crate) fn get(&self, path: &str) -> Option<&Arc<PositionDeletionVector>> {
+        self.by_file.get(position_file_key(path))
+    }
+
+    /// Replace the vector of the file at `path`.
+    pub(crate) fn insert(
+        &mut self,
+        path: &str,
+        vector: Arc<PositionDeletionVector>,
+    ) -> Option<Arc<PositionDeletionVector>> {
+        self.by_file
+            .insert(position_file_key(path).to_string(), vector)
+    }
+
+    /// Add `positions` to the vector of the file at `path`.
+    pub(crate) fn union(&mut self, path: &str, positions: impl IntoIterator<Item = u32>) {
+        let key = position_file_key(path);
+        let mut bitmap = self
+            .by_file
+            .get(key)
+            .map_or_else(RoaringBitmap::new, |vector| vector.to_bitmap());
+        let before = bitmap.len();
+        bitmap.extend(positions);
+        if bitmap.len() != before || !self.by_file.contains_key(key) {
+            self.by_file.insert(
+                key.to_string(),
+                Arc::new(PositionDeletionVector::new(bitmap)),
+            );
+        }
+    }
+
+    /// Keep the vectors whose file name `keep` accepts.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.by_file.retain(|name, _| keep(name));
+    }
+
+    /// Each file's name and vector.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Arc<PositionDeletionVector>)> {
+        self.by_file
+            .iter()
+            .map(|(name, vector)| (name.as_str(), vector))
+    }
+
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_file.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Arc<PositionDeletionVector>> {
+        self.by_file.values()
+    }
+}
+
+impl fmt::Debug for PositionBitmap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.by_file.iter()).finish()
+    }
+}
+
+impl<P: AsRef<str>> FromIterator<(P, Arc<PositionDeletionVector>)> for PositionBitmap {
+    fn from_iter<I: IntoIterator<Item = (P, Arc<PositionDeletionVector>)>>(iter: I) -> Self {
+        let mut bitmap = Self::new();
+        bitmap.extend(iter);
+        bitmap
+    }
+}
+
+impl<P: AsRef<str>> Extend<(P, Arc<PositionDeletionVector>)> for PositionBitmap {
+    fn extend<I: IntoIterator<Item = (P, Arc<PositionDeletionVector>)>>(&mut self, iter: I) {
+        for (path, vector) in iter {
+            let key = position_file_key(path.as_ref());
+            match self.by_file.get(key) {
+                // The same file under two paths: one vector of both.
+                Some(existing) => {
+                    let mut bitmap = existing.to_bitmap();
+                    bitmap |= vector.to_bitmap();
+                    self.by_file.insert(
+                        key.to_string(),
+                        Arc::new(PositionDeletionVector::new(bitmap)),
+                    );
+                }
+                None => {
+                    self.by_file.insert(key.to_string(), vector);
+                }
+            }
+        }
+    }
+}
 
 fn approx_position_bitmap_bytes(bitmap: &PositionBitmap) -> usize {
     const POSITION_BITMAP_ENTRY_OVERHEAD_BYTES: usize = 64;
@@ -463,6 +591,59 @@ impl PkDeletionStrategyWithCache {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn vector(positions: &[u32]) -> Arc<PositionDeletionVector> {
+        Arc::new(PositionDeletionVector::new(
+            positions.iter().copied().collect(),
+        ))
+    }
+
+    fn positions(bitmap: &PositionBitmap, path: &str) -> Vec<u32> {
+        bitmap
+            .get(path)
+            .map(|vector| vector.to_bitmap().iter().collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_position_vector_is_found_under_any_directory_of_its_file() {
+        let mut bitmap = PositionBitmap::new();
+        bitmap.insert("data/t/snap-a/f_00000.vortex", vector(&[1, 4]));
+        assert_eq!(
+            positions(&bitmap, "data/t/snap-b/f_00000.vortex"),
+            vec![1, 4],
+            "the file linked into another snapshot keeps its vector"
+        );
+        assert!(
+            bitmap.get("data/t/snap-a/g_00000.vortex").is_none(),
+            "another file of the same snapshot has none"
+        );
+    }
+
+    #[test]
+    fn vectors_of_one_file_under_two_directories_are_unioned() {
+        let bitmap: PositionBitmap = [
+            ("data/t/snap-a/f_00000.vortex", vector(&[1, 4])),
+            ("data/t/snap-b/f_00000.vortex", vector(&[4, 9])),
+            ("data/t/snap-b/g_00000.vortex", vector(&[2])),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(positions(&bitmap, "f_00000.vortex"), vec![1, 4, 9]);
+        assert_eq!(positions(&bitmap, "g_00000.vortex"), vec![2]);
+    }
+
+    #[test]
+    fn union_adds_positions_and_retain_drops_by_name() {
+        let mut bitmap = PositionBitmap::new();
+        bitmap.union("data/t/snap-a/f_00000.vortex", [3]);
+        bitmap.union("data/t/snap-b/f_00000.vortex", [3, 7]);
+        bitmap.union("data/t/snap-b/g_00000.vortex", [0]);
+        assert_eq!(positions(&bitmap, "f_00000.vortex"), vec![3, 7]);
+        bitmap.retain(|name| name != "f_00000.vortex");
+        assert!(bitmap.get("data/t/snap-b/f_00000.vortex").is_none());
+        assert_eq!(positions(&bitmap, "data/t/snap-c/g_00000.vortex"), vec![0]);
+    }
 
     /// Regression test for the `deletion_snapshot` lost-update race that the
     /// `rcu`-based publishing fixes. The old pattern (`load_full()` + `store()`)

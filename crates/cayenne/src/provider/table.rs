@@ -31,6 +31,7 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+use super::bake_positions;
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -173,7 +174,7 @@ use super::deletion_index::{
 };
 use super::deletion_strategy::{
     Int64PkDeletionSnapshot, PkDeletionStrategy, PkDeletionStrategyWithCache, PositionBitmap,
-    PositionDeletionVector, RowConverterDeletionSnapshot,
+    PositionDeletionVector, RowConverterDeletionSnapshot, position_file_key,
 };
 use super::memory_account::CayenneMemoryAccount;
 use super::staging_wal::PreparedStagedAppend;
@@ -240,6 +241,12 @@ struct BakeInputFiles {
     /// The files the filter removes no row from, by file name. The bake links
     /// them into its output instead of re-encoding them.
     keep_names: Vec<String>,
+    /// Kept files whose dead rows include some no position delete masks yet,
+    /// with those positions. Position deletes are keyed by file name, so what
+    /// already masks a file's rows applies to its linked copy as it is; the
+    /// bake commits only these new positions, before it publishes, so pruning
+    /// the tombstones that hid those rows cannot bring them back.
+    keep_masked: Vec<(object_store::path::Path, Vec<u32>)>,
 }
 
 /// The files of every input of a seq-prefix bake that keeps some of them.
@@ -247,6 +254,18 @@ struct BakeFilePartition {
     inputs: Vec<BakeInputFiles>,
     rewritten_bytes: u64,
     kept_bytes: u64,
+    /// Rows of kept files this bake's filter removes that no deletion vector
+    /// masked before: the rows it takes out of the deletion index's probe work
+    /// without rewriting them, which its yield counts as removed.
+    rows_newly_masked: u64,
+    /// Files whose key column the bake never read: their footer key range
+    /// holds no tombstoned key.
+    files_unread: u64,
+    /// Files the keep-masked path rewrote only because their keys were out of
+    /// order (see [`BAKE_KEEP_MAX_KEY_RUNS`]).
+    files_out_of_order: u64,
+    /// Distinct keys the deletion index held when the bake attributed them.
+    tombstoned_keys: usize,
 }
 
 impl BakeFilePartition {
@@ -316,6 +335,12 @@ pub(crate) struct TestBakeFiles {
     pub(crate) last: Option<(usize, usize)>,
     /// In place of [`BAKE_LINK_MIN_FILE_BYTES`].
     pub(crate) link_min_file_bytes: Option<u64>,
+    /// In place of the keep-dead-fraction experiment switch.
+    pub(crate) keep_dead_fraction: Option<f64>,
+    /// Rows the last committed bake masked in files it kept.
+    pub(crate) last_masked: u64,
+    /// Files the last committed bake checked by their key range alone.
+    pub(crate) last_unread: u64,
 }
 
 /// An on-conflict deletion update with the deletion index it extends to, built
@@ -3366,6 +3391,13 @@ pub struct CayenneTableProvider {
     /// Highest delete sequence a prune has dropped from the in-memory deletion
     /// index, or 0. See [`Self::protected_merge_delete_fence`].
     pruned_delete_sequence: Arc<AtomicI64>,
+    /// Held by every reload of the deletion caches from the catalog across its
+    /// read and its publish (`refresh_deletion_cache`, `reload_from_catalog`,
+    /// `publish_recovered_visibility`), and by a bake across committing and
+    /// publishing the position deletes of the files it keeps. A reload that
+    /// read the catalog before such a commit cannot then publish over the
+    /// vectors it missed. Never taken while holding `listing_fence`.
+    position_delete_reload_lock: Arc<tokio::sync::Mutex<()>>,
     /// This table's own inputs to its reclaims' yield, which its context's
     /// shared yield cannot hold for sibling partitions (see
     /// [`super::deletion_yield`]).
@@ -5064,6 +5096,72 @@ const BAKE_KEEP_RECENT_SNAPSHOTS: usize = 3;
 /// the consolidation; a file of a megabyte or more is already worth reading as
 /// it is.
 const BAKE_LINK_MIN_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Experiment switch: the largest fraction of a file's rows a seq-prefix bake
+/// may leave dead in a file it keeps, masking them with a position deletion
+/// vector instead of re-encoding the file. Unset keeps the bake's behavior of
+/// keeping only files that hold no dead row.
+fn bake_keep_dead_fraction() -> Option<f64> {
+    static FRACTION: LazyLock<Option<f64>> = LazyLock::new(|| {
+        std::env::var("SPICE_EXP_BAKE_KEEP_DEAD_FRACTION")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|fraction| fraction.is_finite() && *fraction > 0.0 && *fraction < 1.0)
+    });
+    *FRACTION
+}
+
+/// Whether a file of `rows` rows of which `masked` are dead is kept rather
+/// than rewritten: it holds a row, and at most `fraction` of its rows are dead.
+/// Most ascending key runs a file the bake masks rows in, rather than rewrites,
+/// may hold.
+///
+/// The bake's rewrite sorts each output by the key, so a lookup on it reads one
+/// block per run instead of scanning the file. A file written in arrival order
+/// holds a run per write it merged, and its blocks' key ranges overlap, so a
+/// lookup on it scans: keeping it in place of the rewrite would trade the
+/// rewrite's bytes for a slower lookup on every query. A block straddling two
+/// runs can hold any key, so `r` runs give a lookup up to `2r - 1` candidate
+/// blocks; two runs stay within the few a point read serves. A file the
+/// bake's writer produced holds one or two (its runs are larger than a file).
+const BAKE_KEEP_MAX_KEY_RUNS: u64 = 2;
+
+/// What a bake on the keep-masked path does with one file it read the keys of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BakeKeepVerdict {
+    /// Keep the file, masking the rows it newly found dead.
+    Keep,
+    /// Rewrite it: masked, too large a share of its rows would be dead.
+    RewriteDead,
+    /// Rewrite it: it has rows to mask, and its keys are not in order (see
+    /// [`BAKE_KEEP_MAX_KEY_RUNS`]).
+    RewriteOutOfOrder,
+}
+
+/// Whether a file of `rows` rows, `masked` of them dead once this bake masks
+/// what it found, is kept or rewritten. A file with nothing new to mask is one
+/// the bake would keep without the keep path too, so its key order does not
+/// matter; one with rows to mask is kept only when its `key_runs` are few.
+fn bake_keep_verdict(
+    rows: u64,
+    masked: &RoaringBitmap,
+    fraction: f64,
+    masks_new_rows: bool,
+    key_runs: u64,
+) -> BakeKeepVerdict {
+    if rows == 0 {
+        return BakeKeepVerdict::RewriteDead;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "a ratio of row counts")]
+    let dead_fraction = masked.len() as f64 / rows as f64;
+    if dead_fraction > fraction {
+        BakeKeepVerdict::RewriteDead
+    } else if masks_new_rows && key_runs > BAKE_KEEP_MAX_KEY_RUNS {
+        BakeKeepVerdict::RewriteOutOfOrder
+    } else {
+        BakeKeepVerdict::Keep
+    }
+}
 
 /// Triggered seq-prefix bakes a table skips in a row, while other tables hold
 /// the process-wide bake slot, before its next one waits for the slot (see
@@ -13353,6 +13451,7 @@ impl CayenneTableProvider {
             )),
             protected_snapshots: Arc::new(ArcSwap::from_pointee(protected_snapshots)),
             pruned_delete_sequence: Arc::new(AtomicI64::new(0)),
+            position_delete_reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             reclaim_yield_inputs,
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
                 BoundedFifoSet::with_capacity(PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT),
@@ -15955,6 +16054,7 @@ impl CayenneTableProvider {
             test_rewrite_post_capture_hook: Arc::clone(&self.test_rewrite_post_capture_hook),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
+            position_delete_reload_lock: Arc::clone(&self.position_delete_reload_lock),
             reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
             protected_snapshot_age_warning_keys: Arc::clone(
                 &self.protected_snapshot_age_warning_keys,
@@ -18031,7 +18131,7 @@ impl CayenneTableProvider {
                     .map_err(|err| invalid(format!("invalid file URL for {location}: {err}")))?,
             );
             deletions.insert(
-                location.clone(),
+                location,
                 Arc::new(PositionDeletionVector::new(
                     positions.iter().copied().collect(),
                 )),
@@ -18533,6 +18633,7 @@ impl CayenneTableProvider {
             _scan_guard,
             deleted_pk_i64,
             deleted_row_keys,
+            positions,
         ) = {
             let _fence = self.listing_fence.read().await;
             let mem_snapshots: Vec<Arc<crate::provider::mem_tier::MemTier>> = self
@@ -18624,6 +18725,10 @@ impl CayenneTableProvider {
                 scan_guard,
                 deleted_pk_i64,
                 deleted_row_keys,
+                // The position deletes join the same instant as the tombstones: a
+                // compaction that commits after this capture retires the vectors of
+                // the files it rewrote, which the scans below still read.
+                self.pk_deletion_strategy.position_cache().load_full(),
             )
         };
         #[cfg(test)]
@@ -18635,12 +18740,11 @@ impl CayenneTableProvider {
 
         // Scan the current snapshot directly from its listed Vortex files.
         let scan_plan = self
-            .create_snapshot_scan_plan(
+            .create_snapshot_scan_plan_with_positions(
                 &ctx.state(),
                 &current_snapshot_id,
                 Some(&pk_projection),
-                &[],
-                None,
+                &positions,
             )
             .await?;
 
@@ -18685,12 +18789,11 @@ impl CayenneTableProvider {
         // scan()'s apply_partial_deletion_filter().
         for (snapshot_id, max_delete_seq_at_creation) in protected_snapshots.iter() {
             let snapshot_plan = self
-                .create_snapshot_scan_plan(
+                .create_snapshot_scan_plan_with_positions(
                     &ctx.state(),
                     snapshot_id,
                     Some(&pk_projection),
-                    &[],
-                    None,
+                    &positions,
                 )
                 .await?;
 
@@ -22416,7 +22519,7 @@ impl CayenneTableProvider {
             }
         }
         let snapshot_sequence = prepared.snapshot_sequence;
-        self.publish_staged_position_deletion_cache(std::mem::take(
+        self.publish_staged_position_deletion_cache(&std::mem::take(
             &mut prepared.position_deletions,
         ));
 
@@ -22562,27 +22665,21 @@ impl CayenneTableProvider {
 
     fn publish_staged_position_deletion_cache(
         &self,
-        position_deletions: HashMap<String, Vec<u32>>,
+        position_deletions: &HashMap<String, Vec<u32>>,
     ) {
         if position_deletions.is_empty() {
             return;
         }
 
-        let cached_deleted_row_ids = self.pk_deletion_strategy.position_cache();
-        let current = cached_deleted_row_ids.load_full();
-        let mut updated = (*current).clone();
-
-        for (file_path, row_ids) in position_deletions {
-            let mut bitmap = current
-                .get(&file_path)
-                .map_or_else(RoaringBitmap::new, |deletion_vector| {
-                    deletion_vector.to_bitmap()
-                });
-            bitmap.extend(row_ids);
-            updated.insert(file_path, Arc::new(PositionDeletionVector::new(bitmap)));
-        }
-
-        cached_deleted_row_ids.store(Arc::new(updated));
+        // `rcu`, not load-then-store: another publisher of position deletes (a
+        // bake masking the rows of a file it keeps) must not be overwritten.
+        self.pk_deletion_strategy.position_cache().rcu(|current| {
+            let mut updated = PositionBitmap::clone(current);
+            for (file_path, row_ids) in position_deletions {
+                updated.union(file_path, row_ids.iter().copied());
+            }
+            updated
+        });
         self.refresh_deletion_memory_accounting();
     }
 
@@ -30553,6 +30650,17 @@ impl CayenneTableProvider {
         self.run_test_pre_rewrite_commit_hook().await;
         // Read before the fence: the check can walk the deletion index.
         let held_tombstones_from_open = self.holds_tombstones_from_open();
+        // The files this rewrite retires, by name, listed before the fence; only
+        // the key-delete scope keeps position deletes it must then retire.
+        let rewritten_file_names = match &scope {
+            RewriteScope::Fenced { folded, .. } => {
+                self.position_deleted_file_names_of(
+                    std::iter::once(&snapshot_id_before).chain(folded.iter()),
+                )
+                .await
+            }
+            RewriteScope::AllTombstonesFoldedSnapshots { .. } => std::collections::HashSet::new(),
+        };
         {
             let listing_guard = self.listing_fence.write().await;
             let snapshot_id_now = self.get_current_snapshot_id();
@@ -30694,9 +30802,7 @@ impl CayenneTableProvider {
                     // The rewritten files are gone, and the rows any position delete
                     // on them hid were left out of the new file; a scan planned
                     // before this flip carries its own copy of each bitmap.
-                    self.retire_position_deletions_of(
-                        std::iter::once(&snapshot_id_before).chain(folded.iter()),
-                    );
+                    self.retire_position_deletions_for(&rewritten_file_names);
                 }
             }
             let reclaimed =
@@ -34143,6 +34249,37 @@ impl CayenneTableProvider {
             return Err(error);
         }
 
+        let rows_masked = match &partition {
+            Some(partition) => {
+                match Box::pin(self.commit_bake_kept_file_masks(partition, fence_max_delete_seq))
+                    .await
+                {
+                    Ok(masked) => masked,
+                    Err(error) => {
+                        self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                            .await;
+                        return Err(error);
+                    }
+                }
+            }
+            None => 0,
+        };
+        let (files_unread, files_out_of_order, tombstoned_keys) =
+            partition.as_ref().map_or((0, 0, 0), |partition| {
+                (
+                    partition.files_unread,
+                    partition.files_out_of_order,
+                    partition.tombstoned_keys,
+                )
+            });
+        let files_kept_masked = partition.as_ref().map_or(0, |partition| {
+            partition
+                .inputs
+                .iter()
+                .map(|input| input.keep_masked.len())
+                .sum::<usize>()
+        });
+
         let old_ids: Vec<String> = selected.iter().map(|(id, _)| id.clone()).collect();
 
         // AUTHOR the merged output's manifest with its true merged commit-seq
@@ -34160,6 +34297,24 @@ impl CayenneTableProvider {
                 "seq-prefix-bake",
             )
             .await?;
+
+        // The files the swap retires, by name: every input file the bake did not
+        // keep. Their position deletes hide rows the rewrite left out, and no
+        // other snapshot holds them, so once the swap commits nothing reads them.
+        // Read before the swap, while the inputs still list.
+        let retired_names = if !self.holds_position_deletes() {
+            None
+        } else if let Some(partition) = &partition {
+            Some(
+                partition
+                    .inputs
+                    .iter()
+                    .flat_map(|input| input.rewrite_names.iter().cloned())
+                    .collect::<std::collections::HashSet<String>>(),
+            )
+        } else {
+            Some(self.position_deleted_file_names_of(old_ids.iter()).await)
+        };
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
         let swapped = match self
@@ -34265,6 +34420,14 @@ impl CayenneTableProvider {
                 Arc::new(new_map)
             });
         }
+        // The rewritten files are in no snapshot a new scan plans, and the rows
+        // their position deletes hid are not in the output. A scan planned before
+        // the swap carries its own copy of each vector. Kept files keep theirs:
+        // the output holds them under the same names.
+        if let Some(names) = &retired_names {
+            self.retire_position_deletions_for(names);
+            self.reclaim_position_deletion_vectors_of(names).await;
+        }
         if clean_prefix_holds {
             // Capped at the delete fence: every tombstone at or below it was applied,
             // by this merge or by an earlier prune, so it hides no row of the merged
@@ -34287,11 +34450,28 @@ impl CayenneTableProvider {
             .await?;
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
-            let rows_counted = self.record_reclaim_yield(
-                &bake_plan,
-                bake_position_deletes || held_tombstones_from_open,
-                reclaimed,
-            );
+            // Rows a deletion vector now masks leave the probe work exactly as the
+            // rows the rewrite drops do. With the keep-masked path on, a table's
+            // position deletes are this path's own, so the yield stays measurable.
+            let rows_counted = if self.bake_keep_dead_fraction().is_some() {
+                let tombstones = u64::try_from(reclaimed).unwrap_or(u64::MAX);
+                self.reclaim_yield_inputs
+                    .rows_for_reclaim(
+                        rows_deleted_by(&bake_plan)
+                            .saturating_add(partition.as_ref().map_or(0, |p| p.rows_newly_masked)),
+                        tombstones,
+                        held_tombstones_from_open,
+                    )
+                    .inspect(|rows| {
+                        self.context.record_deletion_index_yield(*rows, tombstones);
+                    })
+            } else {
+                self.record_reclaim_yield(
+                    &bake_plan,
+                    bake_position_deletes || held_tombstones_from_open,
+                    reclaimed,
+                )
+            };
             self.context.record_bake_prune(held_before_prune, reclaimed);
             tracing::debug!(
                 target: "cayenne::compaction",
@@ -34357,9 +34537,12 @@ impl CayenneTableProvider {
         }
         #[cfg(test)]
         {
-            self.test_bake_files.lock().last = partition
+            let mut knobs = self.test_bake_files.lock();
+            knobs.last = partition
                 .as_ref()
                 .map(|partition| (partition.rewritten_files(), partition.kept_files()));
+            knobs.last_masked = rows_masked;
+            knobs.last_unread = files_unread;
         }
 
         // The bake writes as much as any other merge, so it belongs in the same
@@ -34412,6 +34595,11 @@ impl CayenneTableProvider {
             files_rewritten,
             bytes_rewritten = total_input_bytes,
             files_kept,
+            files_kept_masked,
+            rows_masked,
+            files_unread,
+            files_out_of_order,
+            tombstoned_keys,
             bytes_kept,
             bytes_written = written_bytes,
             rows_written = total_rows,
@@ -34452,8 +34640,20 @@ impl CayenneTableProvider {
         if self.test_bake_files.lock().rewrite_all {
             return None;
         }
+        // The key ranges files are attributed by, and the encoding the exact
+        // positions a kept file that still holds dead rows needs masked are
+        // read with: the bake's own filter's, for either key kind.
+        let bake_keys = self.bake_keys(pk_indices, deletion_snapshot).map(Arc::new);
+        let keep_masked = self
+            .bake_keep_dead_fraction()
+            .filter(|_| !self.table_metadata.vortex_config.cold_tier_enabled())
+            .zip(bake_keys.clone());
+        // A file linked into the output keeps its name, which is what position
+        // deletes are keyed by, so a vector on it applies there unchanged. A
+        // table holding position deletes still links a file only on the
+        // keep-masked path, the one path that accounts for them in its verdict.
         if self.lookup_index.is_some()
-            || self.holds_position_deletes()
+            || (self.holds_position_deletes() && keep_masked.is_none())
             || self.context.has_cluster_by()
             || self.context.sort_columns_are_authoritative()
             || self.data_in_object_native_location()
@@ -34461,6 +34661,8 @@ impl CayenneTableProvider {
         {
             return None;
         }
+        // Sorted once per bake: each file's key range is checked against it.
+        let tombstoned_keys = bake_keys;
         #[cfg(test)]
         let link_min_file_bytes = self
             .test_bake_files
@@ -34471,6 +34673,9 @@ impl CayenneTableProvider {
         let link_min_file_bytes = BAKE_LINK_MIN_FILE_BYTES;
         let mut inputs = Vec::with_capacity(selected.len());
         let (mut rewritten_bytes, mut kept_bytes) = (0_u64, 0_u64);
+        let mut rows_newly_masked = 0_u64;
+        let mut files_unread = 0_u64;
+        let mut files_out_of_order = 0_u64;
         for (snapshot_id, threshold) in selected {
             let captured = match self.capture_snapshot_files_under_fence(snapshot_id).await {
                 Ok(captured) => captured,
@@ -34487,34 +34692,133 @@ impl CayenneTableProvider {
             };
             let mut rewrite: Vec<PartitionedFile> = Vec::new();
             let (mut rewrite_names, mut keep_names) = (Vec::new(), Vec::new());
+            let mut keep_masked_files = Vec::new();
+            let store = match &tombstoned_keys {
+                Some(_) => match self.bake_input_store(state, snapshot_id) {
+                    Ok(store) => Some(store),
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "cayenne::compaction",
+                            table = self.table_name(),
+                            snapshot_id = snapshot_id.as_str(),
+                            %error,
+                            "Seq-prefix bake rewrites every file: an input's store could not be resolved"
+                        );
+                        return None;
+                    }
+                },
+                None => None,
+            };
             for file in captured.files.iter() {
                 let name = file.object_meta.location.filename()?.to_string();
-                // A small file is rewritten whatever it holds (see
-                // `BAKE_LINK_MIN_FILE_BYTES`), so it needs no check.
-                let holds = file.object_meta.size < link_min_file_bytes
-                    || match Box::pin(self.bake_file_holds_deleted_rows(
-                        state,
-                        snapshot_id,
-                        &captured,
-                        file,
-                        *threshold,
-                        pk_indices,
-                        deletion_snapshot,
-                    ))
-                    .await
-                    {
-                        Ok(holds) => holds,
-                        Err(error) => {
-                            tracing::debug!(
-                                target: "cayenne::compaction",
-                                table = self.table_name(),
-                                file = name.as_str(),
-                                %error,
-                                "Seq-prefix bake rewrites a file it could not check for deleted rows"
-                            );
-                            true
+                if let (Some((fraction, keys)), Some(store)) = (&keep_masked, &store) {
+                    // A small file is rewritten whatever it holds (see
+                    // `BAKE_LINK_MIN_FILE_BYTES`), and so is one whose dead rows
+                    // could not be read.
+                    let verdict = if file.object_meta.size < link_min_file_bytes {
+                        None
+                    } else {
+                        match keys
+                            .dead_positions(store, &file.object_meta.location, *threshold)
+                            .await
+                        {
+                            Ok(read) => {
+                                if !read.key_read {
+                                    files_unread += 1;
+                                }
+                                // The positions the input's scan already masks, as
+                                // captured with the file it lists.
+                                let mut masked = captured
+                                    .positions
+                                    .get(file.object_meta.location.as_ref())
+                                    .map_or_else(RoaringBitmap::new, |vector| vector.to_bitmap());
+                                let newly: Vec<u32> = read
+                                    .dead
+                                    .into_iter()
+                                    .filter(|position| !masked.contains(*position))
+                                    .collect();
+                                masked.extend(newly.iter().copied());
+                                match bake_keep_verdict(
+                                    read.rows,
+                                    &masked,
+                                    *fraction,
+                                    !newly.is_empty(),
+                                    read.key_runs,
+                                ) {
+                                    BakeKeepVerdict::Keep => Some(newly),
+                                    BakeKeepVerdict::RewriteDead => None,
+                                    BakeKeepVerdict::RewriteOutOfOrder => {
+                                        files_out_of_order += 1;
+                                        None
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "cayenne::compaction",
+                                    table = self.table_name(),
+                                    file = name.as_str(),
+                                    %error,
+                                    "Seq-prefix bake rewrites a file whose dead rows it could not read"
+                                );
+                                None
+                            }
                         }
                     };
+                    if let Some(newly) = verdict {
+                        rows_newly_masked = rows_newly_masked.saturating_add(newly.len() as u64);
+                        kept_bytes = kept_bytes.saturating_add(file.object_meta.size);
+                        if !newly.is_empty() {
+                            keep_masked_files.push((file.object_meta.location.clone(), newly));
+                        }
+                        keep_names.push(name);
+                    } else {
+                        rewritten_bytes = rewritten_bytes.saturating_add(file.object_meta.size);
+                        rewrite.push(file.clone());
+                        rewrite_names.push(name);
+                    }
+                    continue;
+                }
+                // A small file is rewritten whatever it holds (see
+                // `BAKE_LINK_MIN_FILE_BYTES`), so it needs no check. A file whose
+                // key range holds no tombstoned key holds no row the filter
+                // removes, which its footer alone shows.
+                let clear_by_range = match (&store, &tombstoned_keys) {
+                    (Some(store), Some(keys)) if file.object_meta.size >= link_min_file_bytes => {
+                        keys.file_clear_of(store, &file.object_meta.location)
+                            .await
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if clear_by_range {
+                    files_unread += 1;
+                }
+                let holds = !clear_by_range
+                    && (file.object_meta.size < link_min_file_bytes
+                        || match Box::pin(self.bake_file_holds_deleted_rows(
+                            state,
+                            snapshot_id,
+                            &captured,
+                            file,
+                            *threshold,
+                            pk_indices,
+                            deletion_snapshot,
+                        ))
+                        .await
+                        {
+                            Ok(holds) => holds,
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "cayenne::compaction",
+                                    table = self.table_name(),
+                                    file = name.as_str(),
+                                    %error,
+                                    "Seq-prefix bake rewrites a file it could not check for deleted rows"
+                                );
+                                true
+                            }
+                        });
                 if holds {
                     rewritten_bytes = rewritten_bytes.saturating_add(file.object_meta.size);
                     rewrite.push(file.clone());
@@ -34530,14 +34834,142 @@ impl CayenneTableProvider {
                 rewrite: captured.narrowed_to(rewrite),
                 rewrite_names,
                 keep_names,
+                keep_masked: keep_masked_files,
             });
         }
         let partition = BakeFilePartition {
             inputs,
             rewritten_bytes,
             kept_bytes,
+            rows_newly_masked,
+            files_unread,
+            files_out_of_order,
+            tombstoned_keys: tombstoned_keys.map_or(0, |keys| keys.len()),
         };
         (partition.kept_files() > 0).then_some(partition)
+    }
+
+    /// What a bake attributes dead rows to files with: the tombstones of
+    /// `deletion_snapshot` and the encoding its filter probes them by, or
+    /// `None` when that filter is not a key filter.
+    fn bake_keys(
+        &self,
+        pk_indices: &[usize],
+        deletion_snapshot: &PkDeletionSnapshot,
+    ) -> Option<bake_positions::BakeKeys> {
+        let schema = self.table_schema();
+        match deletion_snapshot {
+            PkDeletionSnapshot::Int64Pk { tombstones } if pk_indices.len() == 1 => {
+                Some(bake_positions::BakeKeys::int64(
+                    schema.field(pk_indices[0]).name().clone(),
+                    Arc::clone(tombstones),
+                ))
+            }
+            // The converter the bake's filter encodes with
+            // (`apply_partial_deletion_filter`); without one that filter
+            // removes nothing, and nothing is attributed.
+            PkDeletionSnapshot::RowConverterBased { tombstones } => {
+                let converter = self.pk_row_converter.as_ref()?;
+                let leading = self.build_pk_converter(pk_indices.get(..1)?).ok()?;
+                let columns = pk_indices
+                    .iter()
+                    .map(|&index| {
+                        let field = schema.field(index);
+                        bake_positions::KeyColumn {
+                            name: field.name().clone(),
+                            data_type: field.data_type().clone(),
+                        }
+                    })
+                    .collect();
+                Some(bake_positions::BakeKeys::row(
+                    columns,
+                    Arc::clone(tombstones),
+                    Arc::clone(converter),
+                    leading,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// The largest fraction of a file's rows a bake may leave dead in a file it
+    /// keeps (see [`bake_keep_dead_fraction`]).
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests override it per table")
+    )]
+    fn bake_keep_dead_fraction(&self) -> Option<f64> {
+        #[cfg(test)]
+        if let Some(fraction) = self.test_bake_files.lock().keep_dead_fraction {
+            return Some(fraction);
+        }
+        bake_keep_dead_fraction()
+    }
+
+    /// The object store a bake input's files are read from.
+    fn bake_input_store(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+    ) -> DataFusionResult<Arc<dyn ObjectStore>> {
+        let table_url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            &self.table_metadata.path,
+            &self.table_metadata.table_id,
+            snapshot_id,
+        ))?;
+        state.runtime_env().object_store(&table_url)
+    }
+
+    /// Write, commit, and publish a position deletion vector holding the newly
+    /// dead positions of each kept file of `partition` that has some. Vectors
+    /// are keyed by file name, so the file's linked copy in `new_snapshot_id`
+    /// and the input's copy share them, and what already masked the file needs
+    /// no rewrite. Runs before the bake publishes that snapshot, so every
+    /// vector is in place, in the catalog and in memory, before any scan can
+    /// see the file there or the prune can drop the tombstones that hid those
+    /// rows. Until then each masks a row the input's tombstones already hide.
+    /// Returns the rows masked.
+    async fn commit_bake_kept_file_masks(
+        &self,
+        partition: &BakeFilePartition,
+        sequence: i64,
+    ) -> Result<u64> {
+        let mut specs: HashMap<Arc<str>, Vec<u64>> = HashMap::new();
+        let mut masked = 0_u64;
+        for input in &partition.inputs {
+            for (location, positions) in &input.keep_masked {
+                masked += positions.len() as u64;
+                specs.insert(
+                    Arc::from(location.as_ref()),
+                    positions.iter().copied().map(u64::from).collect(),
+                );
+            }
+        }
+        if specs.is_empty() {
+            return Ok(0);
+        }
+        // Held across the commit and the publish, so a reload of the caches that
+        // read the catalog before the commit cannot publish over them.
+        let _reload = self.position_delete_reload_lock.lock().await;
+        let (delete_files, positions) = self
+            .write_position_deletion_vectors_for_staged_on_conflict(specs, sequence)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        self.catalog
+            .add_delete_files(delete_files)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        // Merge with `rcu`, not load-then-store: a concurrent publisher of
+        // position deletes must not be overwritten by a stale map.
+        self.pk_deletion_strategy.position_cache().rcu(|current| {
+            let mut next = PositionBitmap::clone(current);
+            for (file_path, row_ids) in &positions {
+                next.union(file_path, row_ids.iter().copied());
+            }
+            next
+        });
+        self.refresh_deletion_memory_accounting();
+        Ok(masked)
     }
 
     /// Whether the bake's deletion filter for an input at `threshold` removes a
@@ -35960,6 +36392,8 @@ impl CayenneTableProvider {
     ///
     /// Returns an error if deletion vectors cannot be loaded from the catalog.
     async fn refresh_deletion_cache(&self) -> CatalogResult<()> {
+        // Across the read and the publish: see `position_delete_reload_lock`.
+        let _reload = self.position_delete_reload_lock.lock().await;
         let current_snapshot_id = self.get_current_snapshot_id();
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
@@ -36248,7 +36682,7 @@ impl CayenneTableProvider {
             PkDeletionStrategyWithCache::PositionBased {
                 cached_deleted_row_ids,
             } => {
-                cached_deleted_row_ids.store(Arc::new(HashMap::new()));
+                cached_deleted_row_ids.store(Arc::new(PositionBitmap::new()));
             }
             PkDeletionStrategyWithCache::Int64Pk {
                 deletion_snapshot,
@@ -36403,24 +36837,119 @@ impl CayenneTableProvider {
         Some(rows_counted)
     }
 
-    /// Drop the position deletes that target files of `snapshot_ids` — snapshots
-    /// a committed rewrite replaced, whose files no scan planned after it reads.
-    /// Left in place they would hide no row, but they would still mark the table's
-    /// file statistics inexact.
-    fn retire_position_deletions_of<'a>(&self, snapshot_ids: impl Iterator<Item = &'a String>) {
+    /// Drop the position deletes of the files named in `names` — files a
+    /// committed rewrite retired, which no scan planned after it reads. Left in
+    /// place they would hide no row, but they would still mark the table's file
+    /// statistics inexact. A file a rewrite carried into its output keeps its
+    /// name and its vector, so it must not be named here.
+    fn retire_position_deletions_for(&self, names: &std::collections::HashSet<String>) {
         let cache = self.pk_deletion_strategy.position_cache();
-        if cache.load().is_empty() {
+        if names.is_empty() || cache.load().is_empty() {
             return;
         }
-        let dirs: Vec<String> = snapshot_ids
-            .map(|snapshot_id| format!("/{}/{snapshot_id}/", self.table_metadata.table_id))
-            .collect();
         cache.rcu(|current| {
             let mut next = PositionBitmap::clone(current);
-            next.retain(|path, _| !dirs.iter().any(|dir| path.contains(dir.as_str())));
+            next.retain(|name| !names.contains(name));
             next
         });
         self.refresh_deletion_memory_accounting();
+    }
+
+    /// The names of the files of `snapshot_ids`, for
+    /// [`Self::retire_position_deletions_for`]; empty when the table holds no
+    /// position delete, or a listing fails (a vector left in place costs memory,
+    /// never a row).
+    async fn position_deleted_file_names_of(
+        &self,
+        snapshot_ids: impl Iterator<Item = &String>,
+    ) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        if !self.holds_position_deletes() {
+            return names;
+        }
+        for snapshot_id in snapshot_ids {
+            match self.list_snapshot_files_with_sizes(snapshot_id).await {
+                Ok(files) => names.extend(
+                    files
+                        .into_iter()
+                        .map(|(name, _)| position_file_key(&name).to_string()),
+                ),
+                Err(error) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_name(),
+                        snapshot_id = snapshot_id.as_str(),
+                        %error,
+                        "Keeping the position deletes of a rewritten snapshot that could not be listed"
+                    );
+                    return std::collections::HashSet::new();
+                }
+            }
+        }
+        names
+    }
+
+    /// Remove the catalog rows, and then the files, of the position deletion
+    /// vectors of the files named in `names`, which a committed rewrite retired.
+    /// Rows first: the loader treats a missing position vector file as an error,
+    /// so a crash between the two leaves an unreferenced file, never a row whose
+    /// file is gone. Best effort: a row left behind masks a file no snapshot
+    /// holds, and file names are never reused.
+    async fn reclaim_position_deletion_vectors_of(
+        &self,
+        names: &std::collections::HashSet<String>,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        let table_id = &self.table_metadata.table_id;
+        let dropped: Vec<crate::metadata::DeleteFile> = match self
+            .catalog
+            .get_table_delete_files(table_id)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| {
+                    row.source_data_file_path
+                        .as_deref()
+                        .is_some_and(|path| names.contains(position_file_key(path)))
+                })
+                .collect(),
+            Err(error) => {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_name(),
+                    %error,
+                    "Leaving the position deletes of retired files in the catalog: they could not be listed"
+                );
+                return;
+            }
+        };
+        if dropped.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = dropped
+            .iter()
+            .map(|row| row.delete_file_id.clone())
+            .collect();
+        match self.catalog.remove_delete_files(table_id, &ids).await {
+            Ok(()) => {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_name(),
+                    vectors = ids.len(),
+                    "Reclaimed the position deletes of retired files"
+                );
+                self.remove_dropped_deletion_vector_files(dropped);
+            }
+            Err(error) => tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_name(),
+                %error,
+                "Leaving the position deletes of retired files in the catalog: their removal failed"
+            ),
+        }
     }
 
     /// Lowest commit sequence any datalake (cold) file was written at, when
@@ -37580,6 +38109,8 @@ impl CayenneTableProvider {
         // Reload deletion vectors from the catalog (SQLite) — the source of truth.
         // This picks up any deletions committed by writes that completed after the
         // source provider was opened.
+        // Across the read and the publish: see `position_delete_reload_lock`.
+        let reload = self.position_delete_reload_lock.lock().await;
         let current_snapshot_id = self.get_current_snapshot_id();
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
@@ -37597,6 +38128,7 @@ impl CayenneTableProvider {
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        drop(reload);
         self.record_reloaded_tombstones(&fresh_strategy);
         self.clear_cached_pk_keyset();
 
@@ -37974,6 +38506,9 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         replaces_current: bool,
     ) -> Result<()> {
+        // Across the read and the publish: see `position_delete_reload_lock`.
+        // Taken before the listing fence below, as a bake takes it, never under it.
+        let _reload = self.position_delete_reload_lock.lock().await;
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             snapshot_id,
@@ -46748,6 +47283,42 @@ impl CayenneTableProvider {
             false,
             // Internal reads (compaction, keyset) also benefit from keeping small
             // groups whole: merging N small runs otherwise pays N × tp footer opens.
+            Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+            Some(&captured),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_snapshot_scan_plan`] with no filter or limit, applying the
+    /// position deletes in `positions` instead of those live when the files are
+    /// listed: for a reader that captured them with the rest of its deletion
+    /// state, under the listing fence that captured the snapshot ids it reads.
+    async fn create_snapshot_scan_plan_with_positions(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        projection: Option<&Vec<usize>>,
+        positions: &Arc<PositionBitmap>,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let captured = CapturedSnapshotFiles {
+            positions: Arc::clone(positions),
+            with_statistics: Arc::new(OnceCell::new()),
+            ..self.capture_snapshot_files_under_fence(snapshot_id).await?
+        };
+        self.create_snapshot_scan_plan_with_config(
+            state,
+            snapshot_id,
+            projection,
+            &[],
+            None,
+            state.config(),
+            false,
+            None,
+            self.table_schema(),
+            false,
             Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
             Some(&captured),
             None,
@@ -71310,7 +71881,7 @@ mod tests {
         provider
             .pk_deletion_strategy
             .position_cache()
-            .store(Arc::new(HashMap::from([(
+            .store(Arc::new(PositionBitmap::from_iter([(
                 "/elsewhere/file.vortex".to_string(),
                 Arc::new(PositionDeletionVector::new(
                     roaring::RoaringBitmap::from_iter([0u32]),

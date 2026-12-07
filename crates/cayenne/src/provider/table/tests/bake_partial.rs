@@ -22,6 +22,7 @@ limitations under the License.
 use super::*;
 use arrow::array::StringArray;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Rows per checkpoint: about 4 MiB, four 1 MiB files routed on `ts`.
 const ROWS_PER_CHECKPOINT: i64 = 20_000;
@@ -46,6 +47,9 @@ enum Key {
     /// `ts` alone: a single Int64 key, whose probe can skip a file outright when
     /// the file's key range misses every tombstoned key.
     Int64,
+    /// `sk`, a string that sorts as `ts` does and is longer than the encoding
+    /// prefix the deletion index keeps per key, probed by its encoded bytes.
+    Utf8,
 }
 
 impl Key {
@@ -53,18 +57,29 @@ impl Key {
         match self {
             Self::Composite => vec!["ts".to_string(), "h".to_string()],
             Self::Int64 => vec!["ts".to_string()],
+            Self::Utf8 => vec!["sk".to_string()],
         }
     }
 }
 
 fn schema(key: Key) -> SchemaRef {
-    let mut fields = vec![Field::new("ts", DataType::Int64, false)];
+    let mut fields = Vec::new();
+    if key == Key::Utf8 {
+        fields.push(Field::new("sk", DataType::Utf8, false));
+    }
+    fields.push(Field::new("ts", DataType::Int64, false));
     if key == Key::Composite {
         fields.push(Field::new("h", DataType::Int64, false));
     }
     fields.push(Field::new("v", DataType::Int64, false));
     fields.push(Field::new("pad", DataType::Utf8, false));
     Arc::new(Schema::new(fields))
+}
+
+/// The string key of `ts`: sorts as `ts` does, and runs past the 16 bytes of
+/// its encoding the deletion index keeps.
+fn string_key(ts: i64) -> String {
+    format!("{ts:010}-order-line-key-xx")
 }
 
 fn hash_of(ts: i64) -> i64 {
@@ -168,6 +183,11 @@ async fn reopen(
 }
 
 fn key_columns(key: Key, keys: &[i64]) -> Vec<ArrayRef> {
+    if key == Key::Utf8 {
+        return vec![Arc::new(StringArray::from_iter_values(
+            keys.iter().map(|ts| string_key(*ts)),
+        ))];
+    }
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.to_vec()))];
     if key == Key::Composite {
         columns.push(Arc::new(Int64Array::from_iter_values(
@@ -181,6 +201,9 @@ fn key_columns(key: Key, keys: &[i64]) -> Vec<ArrayRef> {
 async fn upsert(provider: &CayenneTableProvider, key: Key, rows: &[(i64, i64)]) {
     let keys: Vec<i64> = rows.iter().map(|(ts, _)| *ts).collect();
     let mut columns = key_columns(key, &keys);
+    if key == Key::Utf8 {
+        columns.push(Arc::new(Int64Array::from(keys.clone())));
+    }
     columns.push(Arc::new(Int64Array::from_iter_values(
         rows.iter().map(|(_, v)| *v),
     )));
@@ -200,10 +223,16 @@ async fn upsert(provider: &CayenneTableProvider, key: Key, rows: &[(i64, i64)]) 
 
 /// Delete the rows keyed by `keys` from `provider`.
 async fn delete(provider: &CayenneTableProvider, key: Key, keys: &[i64]) {
+    let table_schema = schema(key);
     let fields: Vec<Field> = key
         .columns()
         .into_iter()
-        .map(|name| Field::new(name, DataType::Int64, false))
+        .map(|name| {
+            table_schema
+                .field_with_name(&name)
+                .expect("key column")
+                .clone()
+        })
         .collect();
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), key_columns(key, keys))
         .expect("key batch");
@@ -271,7 +300,7 @@ async fn rows_of(provider: &CayenneTableProvider, name: &str, key: Key) -> Vec<(
         .expect("table registered");
     let sql = match key {
         Key::Composite => format!("SELECT ts, h, v FROM {name} ORDER BY ts, h, v"),
-        Key::Int64 => format!("SELECT ts, v FROM {name} ORDER BY ts, v"),
+        Key::Int64 | Key::Utf8 => format!("SELECT ts, v FROM {name} ORDER BY ts, v"),
     };
     let batches = ctx
         .sql(&sql)
@@ -293,7 +322,7 @@ async fn rows_of(provider: &CayenneTableProvider, name: &str, key: Key) -> Vec<(
         let ts = column(0);
         let (h, v) = match key {
             Key::Composite => (Some(column(1)), column(2)),
-            Key::Int64 => (None, column(1)),
+            Key::Int64 | Key::Utf8 => (None, column(1)),
         };
         for row in 0..batch.num_rows() {
             let ts_value = ts.value(row);
@@ -404,8 +433,10 @@ async fn partial_bake_matches_full_bake(
     key: Key,
     partial_name: &'static str,
     full_name: &'static str,
+    keep_dead_fraction: Option<f64>,
 ) {
     let partial = table_keyed(partial_name, key, false).await;
+    partial.provider.test_bake_files.lock().keep_dead_fraction = keep_dead_fraction;
     let full = table_keyed(full_name, key, true).await;
     let mut model = Model::new();
 
@@ -430,10 +461,24 @@ async fn partial_bake_matches_full_bake(
             .lock()
             .last
             .expect("the partial table's bake split its inputs");
+        if keep_dead_fraction.is_some() {
+            let masked = partial.provider.test_bake_files.lock().last_masked;
+            assert!(
+                kept > 0 && masked > 0,
+                "round {round}: the bake keeps files that hold replayed or deleted keys and \
+                 masks those rows (kept {kept}, rows masked {masked})"
+            );
+        } else {
+            assert!(
+                rewritten > 0 && kept > 0,
+                "round {round}: the bake rewrites the files holding replayed or deleted keys \
+                 and keeps the rest (rewritten {rewritten}, kept {kept})"
+            );
+        }
         assert!(
-            rewritten > 0 && kept > 0,
-            "round {round}: the bake rewrites the files holding replayed or deleted keys \
-             and keeps the rest (rewritten {rewritten}, kept {kept})"
+            partial.provider.test_bake_files.lock().last_unread > 0,
+            "round {round}: the bake keeps files whose key range holds no tombstoned key \
+             without reading them"
         );
         assert_eq!(
             full.provider.test_bake_files.lock().last,
@@ -447,6 +492,12 @@ async fn partial_bake_matches_full_bake(
         );
 
         sweep_retired(&partial.provider, partial.name, key).await;
+        assert_position_deletes_name_live_files(
+            &partial.provider,
+            &partial.catalog,
+            &format!("round {round}"),
+        )
+        .await;
         assert_rows(
             &rows_of(&full.provider, full.name, key).await,
             &model,
@@ -482,6 +533,7 @@ async fn partial_bake_matches_full_bake(
     } = partial;
     drop(provider);
     let reopened = reopen(&catalog, &tmp, name, key).await;
+    reopened.test_bake_files.lock().keep_dead_fraction = keep_dead_fraction;
     assert_rows(
         &rows_of(&reopened, name, key).await,
         &model,
@@ -492,6 +544,7 @@ async fn partial_bake_matches_full_bake(
     write_checkpoints_keyed(&[(&reopened, key)], &mut model, 14..17, true).await;
     bake(&reopened, "after the restart").await;
     sweep_retired(&reopened, name, key).await;
+    assert_position_deletes_name_live_files(&reopened, &catalog, "after the restart").await;
     assert_rows(
         &rows_of(&reopened, name, key).await,
         &model,
@@ -499,9 +552,59 @@ async fn partial_bake_matches_full_bake(
     );
 }
 
+/// Every position deletion vector, in the catalog and in memory, names a file a
+/// live snapshot holds: a bake retires and reclaims the vectors of the files it
+/// rewrote, and the files it keeps carry theirs under the same names.
+async fn assert_position_deletes_name_live_files(
+    provider: &CayenneTableProvider,
+    catalog: &Arc<dyn MetadataCatalog>,
+    what: &str,
+) {
+    let mut live = std::collections::HashSet::new();
+    let mut ids = vec![provider.get_current_snapshot_id()];
+    ids.extend(provider.protected_snapshots.load().keys().cloned());
+    for id in &ids {
+        live.extend(
+            provider
+                .list_snapshot_files_with_sizes(id)
+                .await
+                .expect("live snapshot listed")
+                .into_iter()
+                .map(|(name, _)| name),
+        );
+    }
+    let rows = catalog
+        .get_table_delete_files(&provider.table_metadata.table_id)
+        .await
+        .expect("delete files listed");
+    for row in &rows {
+        if let Some(path) = row.source_data_file_path.as_deref() {
+            let name = crate::provider::deletion_strategy::position_file_key(path);
+            assert!(
+                live.contains(name),
+                "{what}: the catalog holds a position deletion vector for '{name}', which no \
+                 live snapshot holds"
+            );
+        }
+    }
+    for (name, _) in provider.pk_deletion_strategy.position_cache().load().iter() {
+        assert!(
+            live.contains(name),
+            "{what}: memory holds a position deletion vector for '{name}', which no live \
+             snapshot holds"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partial_bake_returns_the_rows_a_full_bake_does() {
-    partial_bake_matches_full_bake(Key::Composite, "bake_partial_kept", "bake_partial_full").await;
+    partial_bake_matches_full_bake(
+        Key::Composite,
+        "bake_partial_kept",
+        "bake_partial_full",
+        None,
+    )
+    .await;
 }
 
 /// As [`a_partial_bake_returns_the_rows_a_full_bake_does`] on a single Int64
@@ -513,6 +616,62 @@ async fn a_partial_bake_on_an_int64_key_returns_the_rows_a_full_bake_does() {
         Key::Int64,
         "bake_partial_int64_kept",
         "bake_partial_int64_full",
+        None,
+    )
+    .await;
+}
+
+/// As [`a_partial_bake_on_an_int64_key_returns_the_rows_a_full_bake_does`] with
+/// the bake keeping files that hold dead rows, which position deletes keyed by
+/// file name then mask: in the bake's output, after its inputs are swept, after
+/// a restart that loads vectors written while the file sat in other snapshots,
+/// and in a bake after it. No vector outlives the file it masks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_keeping_dead_rows_returns_the_rows_a_full_bake_does() {
+    partial_bake_matches_full_bake(
+        Key::Int64,
+        "bake_masked_int64_kept",
+        "bake_masked_int64_full",
+        Some(0.5),
+    )
+    .await;
+}
+
+/// As [`a_partial_bake_returns_the_rows_a_full_bake_does`] on a string key,
+/// attributed to files by the prefix of its encoding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_bake_on_a_string_key_returns_the_rows_a_full_bake_does() {
+    partial_bake_matches_full_bake(
+        Key::Utf8,
+        "bake_partial_utf8_kept",
+        "bake_partial_utf8_full",
+        None,
+    )
+    .await;
+}
+
+/// As [`a_bake_keeping_dead_rows_returns_the_rows_a_full_bake_does`] on a
+/// string key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_keeping_dead_rows_on_a_string_key_returns_the_rows_a_full_bake_does() {
+    partial_bake_matches_full_bake(
+        Key::Utf8,
+        "bake_masked_utf8_kept",
+        "bake_masked_utf8_full",
+        Some(0.5),
+    )
+    .await;
+}
+
+/// As [`a_bake_keeping_dead_rows_returns_the_rows_a_full_bake_does`] on a
+/// composite key, attributed to files by its leading column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_keeping_dead_rows_on_a_composite_key_returns_the_rows_a_full_bake_does() {
+    partial_bake_matches_full_bake(
+        Key::Composite,
+        "bake_masked_composite_kept",
+        "bake_masked_composite_full",
+        Some(0.5),
     )
     .await;
 }
@@ -927,4 +1086,203 @@ async fn a_bake_in_the_object_native_location_rewrites_every_file() {
         &model,
         "after a bake in the object-native location",
     );
+}
+
+/// The keep verdict: a file is rewritten for too many dead rows, or for keys
+/// out of order when it has rows to mask, and kept otherwise. A file with no new
+/// rows to mask is kept whatever its key order, as the bake keeps it without the
+/// keep path.
+#[test]
+fn a_bake_keeps_a_file_with_rows_to_mask_only_when_its_keys_are_in_order() {
+    use super::super::{BAKE_KEEP_MAX_KEY_RUNS, BakeKeepVerdict, bake_keep_verdict};
+    use roaring::RoaringBitmap;
+    let masked: RoaringBitmap = (0..10_u32).collect();
+    let many = BAKE_KEEP_MAX_KEY_RUNS + 1;
+    for (rows, masks_new, runs, expected) in [
+        (100, true, 1, BakeKeepVerdict::Keep),
+        (100, true, BAKE_KEEP_MAX_KEY_RUNS, BakeKeepVerdict::Keep),
+        (100, true, many, BakeKeepVerdict::RewriteOutOfOrder),
+        (100, false, many, BakeKeepVerdict::Keep),
+        (100, false, 0, BakeKeepVerdict::Keep),
+        (20, true, 1, BakeKeepVerdict::RewriteDead),
+        (20, true, many, BakeKeepVerdict::RewriteDead),
+        (0, false, 0, BakeKeepVerdict::RewriteDead),
+    ] {
+        assert_eq!(
+            bake_keep_verdict(rows, &masked, 0.2, masks_new, runs),
+            expected,
+            "{rows} rows, 10 masked, new rows to mask {masks_new}, {runs} key runs"
+        );
+    }
+}
+
+/// A table keyed by `ts` alone whose first bake keeps files that hold deleted
+/// rows, masking them with position deletes once it prunes their tombstones,
+/// then takes four more checkpoints for a second bake to fold that output into.
+async fn table_with_masked_kept_files(name: &'static str) -> (Table, Model) {
+    let t = table_keyed(name, Key::Int64, false).await;
+    t.provider.test_bake_files.lock().keep_dead_fraction = Some(0.5);
+    let mut model = Model::new();
+    write_checkpoints_keyed(&[(&t.provider, t.key)], &mut model, 0..6, true).await;
+    bake(&t.provider, "first bake").await;
+    assert!(
+        t.provider.test_bake_files.lock().last_masked > 0,
+        "precondition: the first bake kept files and masked their deleted rows"
+    );
+    write_checkpoints_keyed(&[(&t.provider, t.key)], &mut model, 6..10, true).await;
+    (t, model)
+}
+
+/// The position deletes in memory, by file name, sorted.
+fn position_deletes(provider: &CayenneTableProvider) -> BTreeMap<String, Vec<u32>> {
+    provider
+        .pk_deletion_strategy
+        .position_cache()
+        .load()
+        .iter()
+        .map(|(name, vector)| (name.to_string(), vector.to_bitmap().iter().collect()))
+        .collect()
+}
+
+/// A keyset rebuild reads the position deletes it captured with the snapshots
+/// it reads. A bake that commits after that capture and rewrites a file an
+/// earlier bake kept retires the file's vector from memory, while the rebuild
+/// still reads the file in the snapshot the bake retired; read with the live
+/// vectors, the rows the vector masked come back as live keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyset_rebuild_masks_rows_by_the_position_deletes_it_captured() {
+    let (t, model) = table_with_masked_kept_files("bake_masked_keyset_race").await;
+    t.provider.test_bake_files.lock().rewrite_all = true;
+    let baked = Arc::new(AtomicBool::new(false));
+    {
+        let baking = t.provider.clone_for_write();
+        let baked = Arc::clone(&baked);
+        *t.provider.test_post_keyset_capture_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let did_bake = baking
+                    .bake_seq_prefix_protected_snapshots()
+                    .await
+                    .expect("second bake runs");
+                baked.store(did_bake, Ordering::SeqCst);
+            })
+        }));
+    }
+    let masked_before = position_deletes(&t.provider);
+    let pk_indices = t.provider.pk_column_indices.clone();
+    let converter = t
+        .provider
+        .build_pk_converter(&pk_indices)
+        .expect("primary-key converter");
+    let rebuilt = t
+        .provider
+        .load_existing_pk_index(&pk_indices, &converter, false, None, 1)
+        .await
+        .expect("keyset rebuild");
+    assert!(
+        baked.load(Ordering::SeqCst),
+        "precondition: the second bake committed inside the rebuild"
+    );
+    let masked_after = position_deletes(&t.provider);
+    assert!(
+        masked_before
+            .keys()
+            .any(|name| !masked_after.contains_key(name)),
+        "precondition: the second bake retired a kept file's position deletes"
+    );
+    let ShardedPkIndex::Exact(keysets) = rebuilt else {
+        panic!("the rebuild fits an exact keyset");
+    };
+    assert_eq!(
+        keysets.iter().map(CachedPkKeyset::len).sum::<usize>(),
+        model.len(),
+        "the rebuilt keyset holds every live key and no masked one"
+    );
+}
+
+/// How a racing reload of the deletion caches from the catalog is started.
+#[derive(Clone, Copy)]
+enum Reload {
+    /// After retention deleted rows.
+    Refresh,
+    /// After an ambiguous commit outcome, publishing what the catalog holds.
+    Recovery,
+}
+
+/// A reload of the deletion caches that read the catalog before a bake
+/// committed the position deletes of the files it keeps does not publish over
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_cache_reload_keeps_the_position_deletes_a_bake_commits_meanwhile() {
+    reload_races_a_bake("bake_masked_reload_race", Reload::Refresh).await;
+}
+
+/// As [`a_deletion_cache_reload_keeps_the_position_deletes_a_bake_commits_meanwhile`]
+/// for the reload that publishes a recovered commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_reload_keeps_the_position_deletes_a_bake_commits_meanwhile() {
+    reload_races_a_bake("bake_masked_recovery_race", Reload::Recovery).await;
+}
+
+async fn reload_races_a_bake(name: &'static str, how: Reload) {
+    let (t, _model) = table_with_masked_kept_files(name).await;
+    let table_id = t.provider.table_metadata.table_id.clone();
+    let (rows_read_tx, rows_read_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    TEST_POST_DELETION_ROWS_READ_HOOKS.lock().insert(
+        table_id,
+        Box::new(move || {
+            Box::pin(async move {
+                let _ = rows_read_tx.send(());
+                let _ = release_rx.await;
+            })
+        }),
+    );
+    let reloading = t.provider.clone_for_write();
+    let reload = tokio::spawn(async move {
+        match how {
+            Reload::Refresh => reloading.refresh_deletion_cache().await.expect("reload"),
+            Reload::Recovery => reloading
+                .publish_recovered_protected_snapshots()
+                .await
+                .expect("recovery reload"),
+        }
+    });
+    rows_read_rx
+        .await
+        .expect("the reload read the delete-file rows");
+    let baking = t.provider.clone_for_write();
+    let mut bake = tokio::spawn(async move {
+        baking
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("second bake runs")
+    });
+    // The bake commits and publishes while the reload waits, unless it waits
+    // for the reload.
+    let finished_first = tokio::time::timeout(std::time::Duration::from_secs(5), &mut bake)
+        .await
+        .ok();
+    let _ = release_tx.send(());
+    reload.await.expect("reload task");
+    let committed = match finished_first {
+        Some(result) => result.expect("bake task"),
+        None => bake.await.expect("bake task"),
+    };
+    assert!(committed, "precondition: the second bake committed");
+    assert!(
+        t.provider.test_bake_files.lock().last_masked > 0,
+        "precondition: the second bake masked rows of files it kept"
+    );
+    let published = position_deletes(&t.provider);
+    t.provider
+        .refresh_deletion_cache()
+        .await
+        .expect("a reload with nothing racing it");
+    for (name, positions) in position_deletes(&t.provider) {
+        assert_eq!(
+            published.get(&name),
+            Some(&positions),
+            "memory held the position deletes the catalog holds for '{name}'"
+        );
+    }
 }

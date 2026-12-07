@@ -551,6 +551,18 @@ where
         .and_then(Tombstone::from_entry)
     }
 
+    /// Every key the tiers hold, newest tier first, without fusing: a key held
+    /// by several tiers is yielded once per tier, and nothing is allocated. For
+    /// a walk that probes each key's fused value itself and may stop early.
+    fn keys_unfused(&self) -> impl Iterator<Item = K> + '_ {
+        self.active.iter().map(|(key, _)| *key).chain(
+            self.runs
+                .iter()
+                .rev()
+                .flat_map(|run| run.map.keys().copied()),
+        )
+    }
+
     /// All effective entries, each key once with its fully-fused (all-runs +
     /// active) value. O(N) into a temp map — used by listing-time consumers that
     /// scan every entry anyway (e.g. `tombstone_exclusion_filter`).
@@ -1457,6 +1469,14 @@ impl DeletionIndex {
         self.core.iter_entries()
     }
 
+    /// Every key the index holds, without fusing tiers: a key recorded in
+    /// several tiers is yielded more than once. Allocates nothing, so a caller
+    /// that probes each key with [`Self::get`] can stop as soon as it has
+    /// enough, where [`Self::iter_entries`] first builds the whole fused map.
+    pub(crate) fn keys_unfused(&self) -> impl Iterator<Item = i64> + '_ {
+        self.core.keys_unfused()
+    }
+
     /// Build a new index from `self`'s entries plus delete-only `additions`
     /// (`pk -> delete_sequence`), taking the per-key max sequence on conflict.
     /// Used by writers to publish a new snapshot via `ArcSwap::store`.
@@ -1625,13 +1645,101 @@ fn bloom_half(hash: u128) -> u64 {
     (hash >> 64) as u64
 }
 
+/// Bytes of a row key's encoding [`RowKeyId::prefix`] keeps.
+const ROW_KEY_PREFIX_BYTES: usize = 16;
+
+/// A row key's identity in [`KeyDeletionIndex`]: the seeded XXH3-128 hash of its
+/// encoded bytes, which alone decides equality, hashing and order, plus the
+/// first [`ROW_KEY_PREFIX_BYTES`] of those bytes, carried so the index can say
+/// which key ranges hold a tombstoned key without retaining the keys.
+///
+/// The row encoding compares bytewise in key order, so the prefix, read as a
+/// big-endian integer, never decreases as the key grows: a key range whose
+/// prefix range holds no tombstoned prefix holds no tombstoned key. The prefix
+/// is a function of the bytes, as the hash is, so two ids of one key agree on
+/// both, and a probe that knows only the hash finds the entry
+/// ([`Self::probe`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowKeyId {
+    hash: u128,
+    prefix: u128,
+}
+
+impl RowKeyId {
+    /// The identity of the encoded key `key`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn of(key: &[u8]) -> Self {
+        Self {
+            hash: hash_key_128(key),
+            prefix: row_key_prefix(key, 0x00),
+        }
+    }
+
+    /// An id to look an entry up by when only the key's hash is at hand. It
+    /// equals the stored id of that key; its prefix is not the key's.
+    #[inline]
+    #[must_use]
+    fn probe(hash: u128) -> Self {
+        Self { hash, prefix: 0 }
+    }
+
+    /// The first [`ROW_KEY_PREFIX_BYTES`] of the key's encoding, big-endian,
+    /// zero-padded when the encoding is shorter.
+    #[must_use]
+    pub(crate) fn prefix(&self) -> u128 {
+        self.prefix
+    }
+}
+
+/// The first [`ROW_KEY_PREFIX_BYTES`] of `bytes` as a big-endian integer, padded
+/// with `pad` when `bytes` is shorter: `0x00` for the prefix of a key, or of
+/// the least key starting with `bytes`; `0xFF` for an upper bound on every key
+/// starting with `bytes`.
+#[inline]
+#[must_use]
+pub(crate) fn row_key_prefix(bytes: &[u8], pad: u8) -> u128 {
+    let mut prefix = [pad; ROW_KEY_PREFIX_BYTES];
+    let len = bytes.len().min(ROW_KEY_PREFIX_BYTES);
+    prefix[..len].copy_from_slice(&bytes[..len]);
+    u128::from_be_bytes(prefix)
+}
+
+impl PartialEq for RowKeyId {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
+}
+
+impl Eq for RowKeyId {}
+
+impl Hash for RowKeyId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Through `write_u128`, which `PrehashedBuildHasher` takes as the hash.
+        state.write_u128(self.hash);
+    }
+}
+
+impl PartialOrd for RowKeyId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RowKeyId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hash.cmp(&other.hash)
+    }
+}
+
 /// Frozen deletion index for tables with a composite or non-integer primary key.
 /// Probe keys are the byte-encoded form produced by `crate::row_converter::RowConverter`.
 ///
 /// Entries are keyed by the **seeded XXH3-128 hash of the key bytes**
 /// ([`hash_key_128`]) rather than the bytes themselves: the hash is the key's
-/// identity and the bytes are not retained. This fixes the per-entry footprint
-/// at 32 bytes regardless of composite-key width, removes byte comparisons
+/// identity and the bytes are not retained beyond the 16-byte order-preserving
+/// prefix each [`RowKeyId`] carries for key-range attribution. This fixes the
+/// per-entry footprint at 48 bytes regardless of composite-key width, removes byte comparisons
 /// from probes, and (via [`PrehashedBuildHasher`]) lets the maps reuse the
 /// hash's own entropy instead of re-hashing per probe — one hash computation
 /// serves the bloom filter and the maps together.
@@ -1645,7 +1753,7 @@ fn bloom_half(hash: u128) -> u64 {
 /// and shared-filter contracts.
 #[derive(Debug, Clone)]
 pub struct KeyDeletionIndex {
-    core: LayeredRuns<u128, PrehashedBuildHasher>,
+    core: LayeredRuns<RowKeyId, PrehashedBuildHasher>,
 }
 
 impl Default for KeyDeletionIndex {
@@ -1691,11 +1799,11 @@ impl KeyDeletionIndex {
             core: LayeredRuns::from_iters(
                 deleted
                     .into_iter()
-                    .map(|(key, seq)| (hash_key_128(&key), seq)),
+                    .map(|(key, seq)| (RowKeyId::of(&key), seq)),
                 insert_records
                     .into_iter()
-                    .map(|(key, seq)| (hash_key_128(&key), seq)),
-                |key_hash| bloom_half(*key_hash),
+                    .map(|(key, seq)| (RowKeyId::of(&key), seq)),
+                |id| bloom_half(id.hash),
             ),
         }
     }
@@ -1733,7 +1841,7 @@ impl KeyDeletionIndex {
     }
 
     /// Approximate resident bytes for memory accounting. Base entries are
-    /// flat-table slots (`u128 -> (i64, i64)` payload plus `SwissTable` load
+    /// flat-table slots (`RowKeyId -> (i64, i64)` payload plus `SwissTable` load
     /// factor and control bytes); delta entries carry HAMT node/bitmap/Arc
     /// overhead. Key bytes are not retained (hash-keyed identity), so the
     /// estimate no longer depends on composite-key width. Shared structure
@@ -1741,8 +1849,8 @@ impl KeyDeletionIndex {
     /// charged to the latest snapshot again.
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        const APPROX_KEY_BASE_ENTRY_BYTES: usize = 40;
-        const APPROX_KEY_DELTA_ENTRY_BYTES: usize = 88;
+        const APPROX_KEY_BASE_ENTRY_BYTES: usize = 56;
+        const APPROX_KEY_DELTA_ENTRY_BYTES: usize = 104;
         self.core
             .approx_bytes(APPROX_KEY_BASE_ENTRY_BYTES, APPROX_KEY_DELTA_ENTRY_BYTES)
     }
@@ -1767,10 +1875,11 @@ impl KeyDeletionIndex {
     }
 
     // NOTE: there is deliberately NO `deleted_key_range()` here. The core's
-    // `min_deleted_key`/`max_deleted_key` are over the XXH3-128 *hash* of the
-    // PK bytes (the original bytes are not retained — see the module docs), so a
-    // min/max over them is meaningless for PK value-range pruning and could
-    // wrongly report a hash-window as disjoint from a scan's value window. The
+    // `min_deleted_key`/`max_deleted_key` order ids by the XXH3-128 *hash* of the
+    // PK bytes, so a min/max over them is meaningless for PK value-range pruning
+    // and could wrongly report a hash-window as disjoint from a scan's value
+    // window. Key ranges are attributed from the prefixes instead
+    // ([`Self::key_prefixes_unfused`]). The
     // composite-PK read-tax is instead attacked by the batch-level bloom sweep
     // in `KeyBasedDeletionFilterStream` (b3 sub-lever 2), which is sound because
     // `might_contain` has no false negatives.
@@ -1803,8 +1912,8 @@ impl KeyDeletionIndex {
     #[inline]
     #[must_use]
     pub fn get_with_min_seq(&self, key: &[u8], min_delete_seq: Option<i64>) -> Option<Tombstone> {
-        let key_hash = hash_key_128(key);
-        let bloom_hash = bloom_half(key_hash);
+        let id = RowKeyId::of(key);
+        let bloom_hash = bloom_half(id.hash);
         // Global bloom is a safe superset over every run's deletion keys, so a
         // miss means no tombstone at any sequence — `None` for any cutoff,
         // including a protected `Some(S)` probe. Apply the fast-reject
@@ -1813,8 +1922,7 @@ impl KeyDeletionIndex {
         if !self.core.bloom.might_contain(bloom_hash) {
             return None;
         }
-        self.core
-            .tombstone_of(&key_hash, bloom_hash, min_delete_seq)
+        self.core.tombstone_of(&id, bloom_hash, min_delete_seq)
     }
 
     /// Batched bloom-prefiltered lookup over row-encoded keys: invokes
@@ -1891,7 +1999,7 @@ impl KeyDeletionIndex {
             // retained hash identity; false positives resolve to "absent").
             for &i in candidates.iter() {
                 if let Some(tombstone) = self.core.tombstone_of(
-                    &hashes[i as usize],
+                    &RowKeyId::probe(hashes[i as usize]),
                     bloom_half(hashes[i as usize]),
                     None,
                 ) {
@@ -1905,7 +2013,14 @@ impl KeyDeletionIndex {
     /// Iterate all effective entries, keyed by the XXH3-128 hash of the
     /// original key bytes. Each key yields exactly once with its newest value.
     pub fn iter_entries(&self) -> impl Iterator<Item = (u128, TombstoneEntry)> + '_ {
-        self.core.iter_entries()
+        self.core.iter_entries().map(|(id, entry)| (id.hash, entry))
+    }
+
+    /// The [`RowKeyId::prefix`] of every key the tiers hold, unfused like
+    /// [`DeletionIndex::keys_unfused`]: a key held by several tiers is yielded
+    /// once per tier, and nothing is allocated.
+    pub(crate) fn key_prefixes_unfused(&self) -> impl Iterator<Item = u128> + '_ {
+        self.core.keys_unfused().map(|id| id.prefix())
     }
 
     /// Build a new index from `self`'s entries plus delete-only `additions`,
@@ -1922,9 +2037,9 @@ impl KeyDeletionIndex {
         Self {
             core: self.core.extend(
                 additions.into_iter().map(|(key, delete_seq)| {
-                    (hash_key_128(key.as_ref()), delete_seq, SEQUENCE_ABSENT)
+                    (RowKeyId::of(key.as_ref()), delete_seq, SEQUENCE_ABSENT)
                 }),
-                |key_hash| bloom_half(*key_hash),
+                |id| bloom_half(id.hash),
             ),
         }
     }
@@ -1941,8 +2056,8 @@ impl KeyDeletionIndex {
         Self {
             core: self.core.extend(
                 keys.into_iter()
-                    .map(|key| (hash_key_128(key.as_ref()), delete_sequence, insert_sequence)),
-                |key_hash| bloom_half(*key_hash),
+                    .map(|key| (RowKeyId::of(key.as_ref()), delete_sequence, insert_sequence)),
+                |id| bloom_half(id.hash),
             ),
         }
     }
@@ -1960,12 +2075,12 @@ impl KeyDeletionIndex {
             core: self.core.extend(
                 pure.into_iter()
                     .map(|(key, delete_seq)| {
-                        (hash_key_128(key.as_ref()), delete_seq, SEQUENCE_ABSENT)
+                        (RowKeyId::of(key.as_ref()), delete_seq, SEQUENCE_ABSENT)
                     })
                     .chain(conflicts.into_iter().map(|(key, delete_seq, insert_seq)| {
-                        (hash_key_128(key.as_ref()), delete_seq, insert_seq)
+                        (RowKeyId::of(key.as_ref()), delete_seq, insert_seq)
                     })),
-                |key_hash| bloom_half(*key_hash),
+                |id| bloom_half(id.hash),
             ),
         }
     }
@@ -1977,7 +2092,7 @@ impl KeyDeletionIndex {
         Self {
             core: self
                 .core
-                .prune_deletes_at_or_below(cutoff, |key_hash| bloom_half(*key_hash)),
+                .prune_deletes_at_or_below(cutoff, |id| bloom_half(id.hash)),
         }
     }
 
@@ -1989,8 +2104,8 @@ impl KeyDeletionIndex {
         Self {
             core: self.core.prune_deletes_retaining(
                 cutoff,
-                |key_hash| hashes.contains(key_hash),
-                |key_hash| bloom_half(*key_hash),
+                |id| hashes.contains(&id.hash),
+                |id| bloom_half(id.hash),
             ),
         }
     }
@@ -2001,7 +2116,7 @@ impl KeyDeletionIndex {
         PrunedKeyDeletionPrefix {
             core: self
                 .core
-                .prune_frozen_prefix(cutoff, |key_hash| bloom_half(*key_hash)),
+                .prune_frozen_prefix(cutoff, |id| bloom_half(id.hash)),
         }
     }
 
@@ -2009,7 +2124,7 @@ impl KeyDeletionIndex {
     #[must_use]
     pub fn with_pruned_prefix(&self, prefix: &PrunedKeyDeletionPrefix) -> Option<Self> {
         self.core
-            .with_pruned_prefix(&prefix.core, |key_hash| bloom_half(*key_hash))
+            .with_pruned_prefix(&prefix.core, |id| bloom_half(id.hash))
             .map(|core| Self { core })
     }
 }
@@ -2018,7 +2133,7 @@ impl KeyDeletionIndex {
 /// [`KeyDeletionIndex::prune_frozen_prefix`].
 #[derive(Debug)]
 pub struct PrunedKeyDeletionPrefix {
-    core: PrunedPrefix<u128, PrehashedBuildHasher>,
+    core: PrunedPrefix<RowKeyId, PrehashedBuildHasher>,
 }
 
 #[cfg(test)]

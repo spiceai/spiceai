@@ -50,7 +50,7 @@ limitations under the License.
 use super::super::Error;
 use super::super::deletion_index::{DeletionIndex, KeyDeletionIndex};
 use super::super::deletion_strategy::{
-    Int64PkDeletionSnapshot, PkDeletionStrategyWithCache, PositionDeletionVector,
+    Int64PkDeletionSnapshot, PkDeletionStrategyWithCache, PositionBitmap, PositionDeletionVector,
     RowConverterDeletionSnapshot,
 };
 use super::super::memory_account::CayenneMemoryAccount;
@@ -303,13 +303,13 @@ impl PreparedDeletionPublish {
             PreparedDeletionCache::Positions { vectors } => {
                 // Unchanged files keep sharing their vectors with the previous
                 // snapshot through the inner `Arc`s; only the outer map is copied.
+                // Each vector holds every position of its file, so it replaces
+                // the file's entry.
                 self.strategy.position_cache().rcu(|current| {
-                    let mut next = HashMap::clone(current);
-                    next.extend(
-                        vectors
-                            .iter()
-                            .map(|(path, vector)| (path.clone(), Arc::clone(vector))),
-                    );
+                    let mut next = PositionBitmap::clone(current);
+                    for (path, vector) in &vectors {
+                        next.insert(path, Arc::clone(vector));
+                    }
                     Arc::new(next)
                 });
             }
