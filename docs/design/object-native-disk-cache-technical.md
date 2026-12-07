@@ -30,7 +30,7 @@ A Cayenne query reads data through three places. Hot, warm and cold name how
 fast a copy is reached. The data's home is always the object store; the other
 two are copies, and losing them costs only refetches.
 
-| Where | Holds | Size | After a restart | Point lookups, data 5.6× the memory cache |
+| Where | Holds | Size | After a restart | Point lookups, data 5.7× the memory cache |
 |---|---|---|---|---|
 | **Memory (hot):** footer cache and segment cache | Decoded Vortex footers and column segments | Segment cache 1/64 of memory, 256 MiB–2 GiB by default | Empty | 4,509 q/s with all data in memory |
 | **Local disk (warm):** this cache | Raw 1 MiB blocks of data files and deletion vectors | GiB to TB, automatic ([sizing](#sizing)) | Kept | 3,908 q/s, P99 6.4 ms |
@@ -58,13 +58,13 @@ flowchart TB
 
 The cache sits between each dataset's scoped store and the metered location
 store, so it sees only byte-range reads and writes of objects; the Vortex
-reader and its memory caches are unchanged. Above the meter,
-`state_store_request_duration_ms{feature="cayenne_data"}` counts only real
-store traffic: misses. The metastore's own store (heads, batches,
+reader and its memory caches are unchanged. Because the cache sits above the
+meter, `state_store_request_duration_ms{feature="cayenne_data"}` counts only
+real store traffic: misses. The metastore's own store (heads, batches,
 checkpoints) is separate and does not pass through the cache.
 
 One cache serves the whole process: one directory, one budget and one
-frequency sketch, shared by every dataset. It is called a cache, not a tier,
+read-frequency estimate, shared by every dataset. It is called a cache, not a tier,
 because it is a disposable copy; in Cayenne "tier" names where a dataset's
 authoritative files live.
 
@@ -103,14 +103,14 @@ Non-goals for v1:
 
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
-| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk and format knowledge in memory. Cost: warm lookups 3,908 against 4,236 q/s with data 5.6× memory (one run each), 2,833–2,943 against 3,516–3,735 q/s at 92× (three runs each). The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
+| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: warm lookups 3,908 against 4,236 q/s with data 5.7× memory (one run each), 2,833–2,943 against 3,516–3,735 q/s at 92× (three runs each). The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
 | **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
-| **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
+| **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
 | **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the cache; leaving it to space eviction | What the cache holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
 | **Free space a whole slab at a time, the slab worth least per byte by a read-frequency estimate** | Per-block LRU or W-TinyLFU (`moka`) | Slabs can only be freed whole, so per-block verdicts would be advice. Frequency and LRU were within noise (refetch ratio 1.127 against 1.125, spread 0.013; prototype harness) | [Budget and eviction](#budget-and-eviction) |
 | **Admit every block a read fetches** | A scan rule that streams large reads past the cache | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB cache, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and eviction](#budget-and-eviction) |
-| **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the measured cases; prefetch is held until measured through `spiced` | [Open decisions](#open-decisions-and-next-steps) |
+| **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | [Open decisions](#open-decisions-and-next-steps) |
 | **Off by default, one switch** | On by default | The cache matures behind `cayenne_vnext_disk_cache: enabled` | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## How it works
@@ -160,9 +160,10 @@ GET. A slow or failing cache disk sends the read to the store.
 
 1. **Size.** The object's size comes from its record, which every entry
    carries and which survives a restart. With no size on record, the read
-   looks nothing up: it sends the block-aligned GET it would send anyway, the
-   store clamps it, and the answer's size becomes the read's. A cold read
-   sends no HEAD. `get_opts` also returns a modification time; a read served
+   sends the block-aligned GET it would send anyway, the store clamps it, and
+   the answer's size becomes the read's; it looks blocks up first only when
+   another read recorded the size while this one was claiming them. A cold
+   read sends no HEAD. `get_opts` also returns a modification time; a read served
    wholly from disk whose record has none (an upload reports none) sends one
    HEAD and keeps the answer. A modification time is never made up.
 2. **Ticket and claim.** The read takes a ticket recording the object's
@@ -309,6 +310,7 @@ per byte.
 | `cayenne_disk_cache_mb` set | That value; `0` turns the cache off |
 | `cayenne_disk_cache_path` set, no size | The whole volume less the reserve |
 | Neither set, not in a container | Half the volume |
+| Size not set, volume size unreadable | An eighth of memory, clamped to 2–16 GiB |
 | Neither set, in a container | An eighth of memory, clamped to 2–16 GiB |
 
 A container sees the node's disk, not its own ephemeral-storage limit, and a
@@ -367,8 +369,8 @@ oldest first on ties; a slab of dead entries is worth 0. When no sealed slab
 can go, the active slab is taken once no write is pending in it.
 
 The estimate is a count-min sketch, TinyLFU's frequency filter: four rows of
-4-bit counters indexed by the block digest, sized to the budget in blocks (at
-most 16 MiB). Every query read counts each block; after `10 × width` reads
+counters that saturate at 15, a byte each, indexed by the block digest, sized
+to the budget in blocks (at most 16 MiB). Every query read counts each block; after `10 × width` reads
 every counter is halved on a blocking thread, so the estimate follows recent
 reads. It remembers blocks that are not resident, so a block evicted and read
 again is valued at once. Hot blocks are not moved before their slab goes: a
@@ -403,30 +405,36 @@ never a failed query or a wrong row.
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched |
 | Corrupt index or tombstone file at open | That slab is dropped; the others open; one WARN counts them |
 | Store returns another size or version | The read goes to the store; the object is evicted |
-| Store outage | Resident blocks are served with their size from disk, no HEAD; misses fail with the store's error. Writer only in v1 |
+| Store outage | Resident blocks are served with their size from disk and no HEAD, except the first read of a file this instance uploaded and has not read since: that read needs one HEAD for the modification time and fails with the store's error. Misses fail with the store's error. Writer only in v1 |
 | Live file deleted from the store out of band | A resident copy is still served until reconciliation evicts it; a node without it fails with the existing missing-file error |
 | Crash or kill | The unsealed slab is rescanned and its torn tail dropped: only refetches |
 | Eviction cannot be made durable | The cache turns off for that namespace and writes the discard marker; the change proceeds |
-| Close at shutdown fails or takes over 1 s | One WARN; the next open rescans the last slab |
+| Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the last slab |
 
 ## Performance
 
 All `spiced` figures: release builds against a local S3-compatible store
 (RustFS) with added latency, on one Apple Silicon machine (16 cores, 64 GiB),
 every answer checked against an independent source (0 wrong in every run).
-None is real S3.
+None is real S3. Every build named here includes the footer-cache fix
+(#16862: a node keeps the footer of a file it did not write), so that change
+is in both arms of every cache measurement.
 
-**Read-through**, `spiced` study build of 2026-12-01 (before path-keyed slabs
-and write-through), 20 ms added latency, 20 M rows in 8 files (1,468 MiB),
-memory segment cache 256 MiB (data 5.6× larger), one run per arm:
+Figures marked "prototype harness" come from a benchmark of an earlier
+prototype of this design, outside `spiced`, before the slab format and the
+current eviction rule. They are kept only where no newer figure exists.
+
+**Read-through**, `spiced` study build of 2026-12-01 (before the current on-disk
+format and write-through), 20 ms added latency, 20 M rows in 8 files (1,468 MiB),
+memory segment cache 256 MiB (data about 5.7× larger), one run per arm:
 
 | Case | No disk cache | Disk cache | All data in memory |
 |---|---|---|---|
 | Point lookups, 16 clients, q/s (P99) | 646 (35 ms) | 3,908 (6.4 ms) | 4,509 (6.5 ms) |
 | Analytical queries under about 2,100 inserts, updates and deletes per second, writer / reader, q/s | 6.3 / 5.1 | 98 / 37 | not measured |
-| Store reads, writer, same workload | 69,899 | 3,456 (−95 %) | |
+| Store reads on the writer, lookup and analytical phases of that run | 69,899 | 3,456 (−95 %) | |
 
-With the memory cache at 16 MiB (data about 90× larger), `spiced` `7b9c90b450`,
+With the memory cache at 16 MiB (data 92× larger), `spiced` `7b9c90b450`,
 four runs per arm: 372 → 2,466 q/s, P99 63.7 → 10.8 ms, store reads
 117,136 per minute → 0.
 
@@ -498,6 +506,9 @@ cache against without, and the current code's numbers for the cases above
   the metastore before it serves, so a store outage stops a reader whatever
   is resident. The reader role is not reachable from a Spicepod today (the
   writer lease cannot be configured).
+- **A file this instance uploaded needs one HEAD on its first read**, for its
+  modification time, so that read fails during a store outage even though its
+  blocks are on disk.
 - **Nodes can differ for a file deleted out of band** until reconciliation.
 - **Compaction reads fill the writer's cache**, and its retired inputs hold
   budget until the next reconcile.
@@ -507,7 +518,8 @@ cache against without, and the current code's numbers for the cases above
 - **Index memory is not bounded by the instance's memory** (about 170 bytes
   per entry).
 - **Platforms.** Unix only; elsewhere the cache reports it is unsupported.
-  Filesystem detection is Linux-only. One cache decision per process.
+  Filesystem detection is Linux-only. A second runtime in one process keeps
+  the first runtime's cache.
 - **Backups** of `.spice/data` should exclude `cache/`.
 
 ## Open decisions and next steps
@@ -522,7 +534,7 @@ cache against without, and the current code's numbers for the cases above
 | Real S3, including a tail policy (first-attempt timeout or hedged GET) | In-region S3 with at least 10,000 samples; required before `cayenne_vnext` is on by default |
 | Checkpoint pages (#16923) | A second path rule, the metastore's store wrapped, and reconciliation told which pages are live |
 | Exact segment reads from the cache (the "hybrid" reader hook) | Measured at 3,419–3,530 q/s against 2,833–2,943 with data 92× memory; the first follow-up after release |
-| Prefetch on a new node or reader | One experiment showing a gain over read-through plus write-through; if so, automatic background warm-up with no setting |
+| Prefetch on a new node or reader | A `spiced` run showing a gain over read-through plus write-through. On the prototype harness, fetching footer ranges at open took the first point lookup's median from 318 to 237 ms; not measured through `spiced`. If it holds, automatic background warm-up with no setting |
 | Sizing from the container's disk entitlement (downward API) | Its own review of the surface |
 | Bounding index memory by the instance's memory | Needed before very large entry counts |
 | Keep-local | Its own Enhancement |
@@ -648,7 +660,7 @@ Opening the cache rebuilds the in-memory index from the slabs:
 A clean close skips queued writes, waits for running ones, seals the active
 slab and writes its index, so the next open reads indexes only. The runtime
 closes the cache at shutdown, after compaction drains and the catalogs close,
-within 1 s (`CLOSE_FLOOR`). A kill skips the close and the next open rescans
+within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
 one slab (at most 256 MiB).
 
 ### Concurrency
@@ -682,7 +694,7 @@ the entry written.
 
 | Alternative | Why not |
 |---|---|
-| Memory caches only (today) | 646 against 3,908 q/s with data 5.6× memory; every restart refetches the working set |
+| Memory caches only (today) | 646 against 3,908 q/s with data 5.7× memory; every restart refetches the working set |
 | A full mirror of the location | No size bound; a node holds every dataset, hot or not |
 | Foyer as the disk engine | Dropped 99.8 % of a burst of puts in its default mode and kept nothing after SIGKILL; capacity fixed at build time (prototype harness) |
 | A shared S3 Express tier | Adds infrastructure and a user decision; point P99 31–80 ms without a disk tier, so it does not replace one (prototype harness) |
