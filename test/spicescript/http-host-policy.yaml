@@ -15,7 +15,7 @@ sources:
 
 variants:
   loopback: {}
-  every-interface: { http-bind: every-interface }
+  every-interface: { listen: every-interface }
   api-key:
     spicepod: { runtime: { auth: { api-key: { enabled: true, keys: ['host-key:rw'] } } } }
 
