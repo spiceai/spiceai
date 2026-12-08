@@ -143,27 +143,54 @@ async fn test_do_put_stream_error() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A `DoPut` without credentials that reached Spice through a proxy is refused. The test app
+/// listens only on loopback and has no `runtime.auth`, so a direct request without credentials
+/// is the local operator and may write; these carry a forwarding header (`X-Forwarded-For`,
+/// `Forwarded`, `X-Real-IP` or `Via`) as gRPC metadata, which a loopback listener serves
+/// read-only.
 #[tokio::test]
 async fn test_flight_do_put_no_auth() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
 
-    test_request_context()
-        .scope_retry(3, || async {
-            let (channel, _df) = start_spice_test_app(None, None, None).await?;
+    for (name, value) in [
+        ("x-forwarded-for", "203.0.113.7"),
+        ("forwarded", "for=203.0.113.7"),
+        ("x-real-ip", "203.0.113.7"),
+        ("via", "1.1 proxy.example"),
+    ] {
+        test_request_context()
+            .scope_retry(3, || async {
+                let (channel, _df) = start_spice_test_app(None, None, None).await?;
 
-            let mut client = create_flight_client(channel, None)?;
+                let mut client = create_flight_client(channel, None)?;
+                client.add_header(name, value)?;
 
-            let response =
-                write_record_batches(&mut client, vec![test_record_batch()?].into_iter()).await;
+                let response =
+                    write_record_batches(&mut client, vec![test_record_batch()?].into_iter()).await;
 
-            assert!(
-                response.is_err(),
-                "Expected an error but got a successful result"
-            );
+                match response {
+                    Err(FlightError::Tonic(status)) => {
+                        assert_eq!(
+                            status.code(),
+                            tonic::Code::PermissionDenied,
+                            "{name}: {status}"
+                        );
+                        assert_eq!(
+                            status.message(),
+                            runtime_auth::anonymous::write_route_refusal(),
+                            "{name}"
+                        );
+                    }
+                    other => {
+                        panic!("expected the DoPut with `{name}` to be refused, got {other:?}")
+                    }
+                }
 
-            Ok(())
-        })
-        .await
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -306,7 +333,7 @@ async fn test_metrics_endpoint_rate_limit_e2e() -> Result<(), anyhow::Error> {
                 .expect("to create quota")
                 .allow_burst(NonZeroU32::new(1).expect("should convert 1 to NonZeroU32"));
 
-            let (_channel, _df, metrics_port) = start_spice_test_app_with_metrics_port(
+            let (_channel, _df, ports) = start_spice_test_app_with_metrics_port(
                 None,
                 Some(RateLimits::new().with_metrics_endpoint_limit(metrics_quota)),
                 None,
@@ -314,8 +341,8 @@ async fn test_metrics_endpoint_rate_limit_e2e() -> Result<(), anyhow::Error> {
             )
             .await?;
 
-            let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
-            let health_url = format!("http://127.0.0.1:{metrics_port}/health");
+            let metrics_url = format!("http://127.0.0.1:{}/metrics", ports.metrics);
+            let health_url = format!("http://127.0.0.1:{}/health", ports.metrics);
             let http_client = reqwest::Client::new();
 
             // First /metrics request consumes the only token in the bucket.

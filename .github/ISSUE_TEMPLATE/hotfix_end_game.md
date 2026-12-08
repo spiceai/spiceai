@@ -62,4 +62,10 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 
 ## Post-Release Housekeeping
 
+- [ ] Bump `release/X.Y` to the next patch `-unstable` version (e.g. after `v2.4.3`, bump to `2.4.4-unstable`). Update all of:
+  - `version.txt`
+  - `[workspace.package] version` in `Cargo.toml`
+  - `Cargo.lock` (workspace crate versions and any workspace-crate dependency refs)
+  - Helm `deploy/chart/Chart.yaml` `version` and `deploy/chart/values.yaml` `image.tag`
+  - `.schema/openapi.json` `info.version`
 - [ ] Update `SECURITY.md`: the latest open-source release, and the versions Spice.ai Enterprise currently supports (pre-release, latest, previous minor release line, LTS).

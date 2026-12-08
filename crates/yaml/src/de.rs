@@ -19,7 +19,9 @@ use serde::de::{
     Visitor,
 };
 use serde::forward_to_deserialize_any;
-use yaml_rust2::{Yaml, YamlLoader};
+use std::collections::HashMap;
+use yaml_rust2::parser::{EventReceiver, Parser};
+use yaml_rust2::{Event, Yaml, YamlLoader};
 
 use crate::error::{Error, Result};
 use crate::value::{Mapping, Number, Value};
@@ -73,7 +75,7 @@ fn yaml_hash_to_value(hash: yaml_rust2::yaml::Hash) -> Value {
             && s == MERGE_KEY
         {
             // Handle merge key - value can be a mapping or array of mappings
-            collect_merge_values(&v, &mut merge_values);
+            collect_merge_values(v, &mut merge_values);
             continue;
         }
         // Regular key-value pair
@@ -95,11 +97,11 @@ fn yaml_hash_to_value(hash: yaml_rust2::yaml::Hash) -> Value {
 }
 
 /// Collect mappings to merge from a merge key value.
-fn collect_merge_values(yaml: &Yaml, merge_values: &mut Vec<Mapping>) {
+fn collect_merge_values(yaml: Yaml, merge_values: &mut Vec<Mapping>) {
     match yaml {
         Yaml::Hash(hash) => {
             // Single mapping to merge
-            if let Value::Mapping(m) = yaml_hash_to_value(hash.clone()) {
+            if let Value::Mapping(m) = yaml_hash_to_value(hash) {
                 merge_values.push(m);
             }
         }
@@ -115,6 +117,74 @@ fn collect_merge_values(yaml: &Yaml, merge_values: &mut Vec<Mapping>) {
     }
 }
 
+/// The most that loading a YAML stream may copy for its anchors and aliases.
+/// Loading copies the anchored node for every alias and keeps a copy of each
+/// anchored node until it finishes, so without a limit a few nested aliases can
+/// grow a small file past the memory of the host. A node counts one, plus the
+/// length of its text for a scalar.
+const MAX_ALIAS_COPIES: u64 = 1_000_000;
+
+/// Load the documents in `s`, refusing a stream that would copy more than
+/// [`MAX_ALIAS_COPIES`] for its anchors and aliases.
+fn load_documents(s: &str) -> Result<Vec<Yaml>> {
+    if alias_copies(s)? > MAX_ALIAS_COPIES {
+        return Err(Error::deserialize(format!(
+            "loading the YAML would copy more than {MAX_ALIAS_COPIES} nodes and characters for its anchors and aliases: anchor smaller nodes or use fewer aliases"
+        )));
+    }
+    Ok(YamlLoader::load_from_str(s)?)
+}
+
+/// How much loading `s` copies for its anchors and aliases, counted from the
+/// parser's events without making the copies.
+fn alias_copies(s: &str) -> Result<u64> {
+    let mut copies = AliasCopies::default();
+    Parser::new_from_str(s).load(&mut copies, true)?;
+    Ok(copies.total)
+}
+
+/// Counts what `YamlLoader` copies: each anchored node once, and the node an
+/// alias names once per alias.
+#[derive(Default)]
+struct AliasCopies {
+    /// The size of each anchored node, its aliases expanded.
+    anchors: HashMap<usize, u64>,
+    /// The anchor and size so far of each collection that is open.
+    open: Vec<(usize, u64)>,
+    total: u64,
+}
+
+impl EventReceiver for AliasCopies {
+    fn on_event(&mut self, event: Event) {
+        let (node, anchor) = match event {
+            Event::Scalar(text, _, anchor, _) => {
+                (1 + u64::try_from(text.len()).unwrap_or(u64::MAX), anchor)
+            }
+            Event::Alias(id) => {
+                let node = self.anchors.get(&id).copied().unwrap_or(1);
+                self.total = self.total.saturating_add(node);
+                (node, 0)
+            }
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                self.open.push((anchor, 1));
+                return;
+            }
+            Event::SequenceEnd | Event::MappingEnd => match self.open.pop() {
+                Some((anchor, node)) => (node, anchor),
+                None => return,
+            },
+            _ => return,
+        };
+        if anchor != 0 {
+            self.anchors.insert(anchor, node);
+            self.total = self.total.saturating_add(node);
+        }
+        if let Some((_, parent)) = self.open.last_mut() {
+            *parent = parent.saturating_add(node);
+        }
+    }
+}
+
 /// Parse a YAML string into a Value.
 ///
 /// # Errors
@@ -123,7 +193,7 @@ fn collect_merge_values(yaml: &Yaml, merge_values: &mut Vec<Mapping>) {
 /// Multi-document YAML is not supported to avoid silent data loss.
 /// Use `parse_yaml_multi` to parse multi-document YAML files.
 pub(crate) fn parse_yaml(s: &str) -> Result<Value> {
-    let docs = YamlLoader::load_from_str(s)?;
+    let docs = load_documents(s)?;
     match docs.len() {
         0 => Ok(Value::Null),
         1 => {
@@ -146,7 +216,7 @@ pub(crate) fn parse_yaml(s: &str) -> Result<Value> {
 /// Returns an error if the YAML string is invalid.
 #[cfg(test)]
 pub(crate) fn parse_yaml_multi(s: &str) -> Result<Vec<Value>> {
-    let docs = YamlLoader::load_from_str(s)?;
+    let docs = load_documents(s)?;
     Ok(docs.into_iter().map(yaml_to_value).collect())
 }
 
@@ -1112,5 +1182,60 @@ simple: shallow
         let result: String = serde::Deserialize::deserialize(ValueDeserializer::new(value))
             .expect("should deserialize integer as string");
         assert_eq!(result, "42");
+    }
+
+    /// The anchored `abc` (4) is copied once for its anchor and once per alias.
+    #[test]
+    fn alias_copies_count_the_anchor_and_each_alias() {
+        assert_eq!(alias_copies("[&a abc, *a, *a]").expect("valid YAML"), 12);
+        assert_eq!(alias_copies("[abc, abc, abc]").expect("valid YAML"), 0);
+    }
+
+    /// `&a` is 5 and `&b`, holding two copies of `&a`, is 11: copies are
+    /// 5 (anchor a) + 10 (two `*a`) + 11 (anchor b) + 22 (two `*b`).
+    #[test]
+    fn alias_copies_count_an_anchor_with_its_aliases_expanded() {
+        assert_eq!(
+            alias_copies("{a: &a [x, x], b: &b [*a, *a], c: [*b, *b]}").expect("valid YAML"),
+            48
+        );
+    }
+
+    #[test]
+    fn an_alias_cannot_name_an_anchor_in_another_document() {
+        // Were `&a` resolved in the second document, its aliases would copy past
+        // the limit; anchors belong to their document, so `*a` is unknown there.
+        let yaml = format!(
+            "---\na: &a {}\n---\nb: [{}]\n",
+            "x".repeat(10_000),
+            vec!["*a"; 100].join(", ")
+        );
+        let err = parse_yaml_multi(&yaml).expect_err("unknown anchor");
+        assert!(err.to_string().contains("unknown anchor"), "{err}");
+    }
+
+    #[test]
+    fn from_str_refuses_yaml_whose_aliases_copy_past_the_limit() {
+        // A 10,000-character scalar (10,001) copied for its anchor and each alias.
+        let yaml = |aliases: usize| {
+            format!(
+                "a: &a {}\nb: [{}]\n",
+                "x".repeat(10_000),
+                vec!["*a"; aliases].join(", ")
+            )
+        };
+        // 99 copies: 990,099.
+        let value: Value = crate::from_str(&yaml(98)).expect("98 aliases are within the limit");
+        assert_eq!(
+            value.get("b").and_then(Value::as_sequence).map(Vec::len),
+            Some(98)
+        );
+        // 100 copies: 1,000,100.
+        let err = crate::from_str::<Value>(&yaml(99)).expect_err("99 aliases are past the limit");
+        assert!(
+            err.to_string()
+                .contains("more than 1000000 nodes and characters"),
+            "{err}"
+        );
     }
 }
