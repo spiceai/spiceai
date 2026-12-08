@@ -189,6 +189,12 @@ pub enum Error {
     ))]
     ManualRefreshIsNotSupported {},
 
+    #[snafu(display("{}", replica_refresh_message(writer.as_deref(), own_instance)))]
+    RefreshOnReplica {
+        writer: Option<Arc<str>>,
+        own_instance: String,
+    },
+
     #[snafu(display(
         "Failed to refresh dataset {dataset_name}: a refresh cannot run in refresh_mode '{mode}'. Valid modes are 'full' or 'append'."
     ))]
@@ -394,6 +400,9 @@ pub struct AcceleratedTable {
     /// For an acceleration shared through one location: `true` while this
     /// instance may write it, which a table built as a replica never may.
     shared_writes: Option<tokio::sync::watch::Receiver<bool>>,
+    /// For a table built as a replica of a dataset its writer refreshes on
+    /// request: the instance that writes the acceleration, by instance ID.
+    replica_writer: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
@@ -518,7 +527,29 @@ pub enum SharedAcceleration {
     /// writer's record.
     Replica {
         initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+        /// The instance that writes it, by instance ID; `None` while unknown.
+        writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
     },
+}
+
+/// Why a refresh is refused on a dataset this instance serves as a replica.
+/// `writer` is the instance that writes it and `own_instance` this one, by
+/// instance ID; `writer` is `None` while no writer is known. The writer is this
+/// instance's own ID while writing under that ID has not started here, for
+/// example while a writer lease a previous run left has not lapsed.
+fn replica_refresh_message(writer: Option<&str>, own_instance: &str) -> String {
+    const DOCS: &str = "https://spiceai.org/docs/components/data-accelerators/cayenne";
+    match writer {
+        Some(writer) if writer == own_instance => format!(
+            "This instance does not write the dataset yet under its instance ID '{own_instance}', for example while a writer lease a previous run left has not lapsed. Retry the refresh once this instance writes the dataset; it logs when it does. See: {DOCS}"
+        ),
+        Some(writer) => format!(
+            "Instance '{writer}' writes the dataset, and this instance only serves what it commits. Refresh the dataset on instance '{writer}'. See: {DOCS}"
+        ),
+        None => format!(
+            "This instance does not write the dataset; it only serves what the instance that writes it commits. Refresh the dataset on the instance that writes it. See: {DOCS}"
+        ),
+    }
 }
 
 /// Abort the refresh of a shared acceleration this instance writes as soon as
@@ -1651,6 +1682,9 @@ impl Builder {
             None
         };
 
+        // Whether the writer of this dataset takes manual refreshes, which a
+        // replica then refuses by naming that writer.
+        let manually_refreshed = refresh_trigger.is_some();
         let (refresh_handle, refresh_trigger) = if replica || loaded_by_executors {
             // A replica starts no refresh: the instance that writes the
             // acceleration refreshes it, and the replica is ready once that
@@ -1704,7 +1738,7 @@ impl Builder {
             handlers.push(refresh_handle);
         }
         match &self.shared {
-            Some(SharedAcceleration::Replica { initial_load }) => {
+            Some(SharedAcceleration::Replica { initial_load, .. }) => {
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
@@ -1900,6 +1934,13 @@ impl Builder {
                     Some(tokio::sync::watch::channel(false).1)
                 }
                 None => None,
+            },
+            replica_writer: match &self.shared {
+                Some(SharedAcceleration::Replica { writer, .. }) if manually_refreshed => {
+                    Some(writer.clone())
+                }
+                Some(SharedAcceleration::Replica { .. } | SharedAcceleration::Writer { .. })
+                | None => None,
             },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
             changes_drain: std::sync::OnceLock::new(),
@@ -2176,6 +2217,13 @@ impl AcceleratedTable {
             if let Some(synchronized_with) = &self.synchronized_with {
                 RefreshNotSupportedForChildTableSnafu {
                     parent_dataset: synchronized_with.parent_dataset_name(),
+                }
+                .fail()?;
+            }
+            if let Some(writer) = &self.replica_writer {
+                RefreshOnReplicaSnafu {
+                    writer: writer.borrow().clone(),
+                    own_instance: util::instance_id::instance_id(),
                 }
                 .fail()?;
             }
@@ -3659,6 +3707,35 @@ impl Retention {
 mod construction_tests;
 #[cfg(test)]
 mod drain_tests;
+
+#[cfg(test)]
+mod replica_refresh_message_tests {
+    use super::replica_refresh_message;
+
+    #[test]
+    fn our_own_id_as_writer_names_the_wait_and_when_to_retry() {
+        assert_eq!(
+            replica_refresh_message(Some("spice-0"), "spice-0"),
+            "This instance does not write the dataset yet under its instance ID 'spice-0', for example while a writer lease a previous run left has not lapsed. Retry the refresh once this instance writes the dataset; it logs when it does. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn another_writer_is_named_as_where_to_refresh() {
+        assert_eq!(
+            replica_refresh_message(Some("spice-1"), "spice-0"),
+            "Instance 'spice-1' writes the dataset, and this instance only serves what it commits. Refresh the dataset on instance 'spice-1'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn an_unknown_writer_is_not_named() {
+        assert_eq!(
+            replica_refresh_message(None, "spice-0"),
+            "This instance does not write the dataset; it only serves what the instance that writes it commits. Refresh the dataset on the instance that writes it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

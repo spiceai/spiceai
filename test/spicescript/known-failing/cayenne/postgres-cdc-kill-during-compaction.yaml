@@ -97,6 +97,17 @@ steps:
   - source-exec:
       src: UPDATE orders SET grp = grp + 1 WHERE o_id % 11 = 0
   - start: {}
+  # With object-native data the restarted process has the killed one's
+  # instance ID but is a new process, so it serves each dataset as a replica
+  # until the killed process's writer lease lapses, then writes it again. Only
+  # a replica reports `dataset_acceleration_replica_lag_ms`. `--max-wait` does
+  # not shorten a `timeout`, so the wait outlasts the lease.
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, above: -1, timeout: 10s }
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 120s }
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: snap_full }, absent: true, timeout: 120s }
+    except: as-written
   - query: SELECT count(*), count(DISTINCT o_id), sum(v), sum(grp), count(note) FROM orders
     eventually: 120s
   - query: SELECT * FROM orders WHERE o_id % 997 = 0
@@ -168,7 +179,28 @@ steps:
                OR (min(batch) = 2 AND count(*) = 250000 AND min(id) = 100001 AND max(id) = 350000) AS whole_batch
       FROM snap_full
     expect: { rows: [['1', '0', '1', 'true']] }
+  # With object-native data a refresh before the restarted instance writes
+  # again is refused with the reason, and runs once it writes.
+  - http: { method: POST, path: /v1/datasets/snap_full/acceleration/refresh }
+    expect:
+      body-contains: "Failed to refresh the dataset snap_full. This instance does not write the dataset yet under its instance ID '${instance.id}'"
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: snap_full }, absent: true, timeout: 120s }
+    except: as-written
+  # The replica series goes just before the instance takes refreshes, so the
+  # one refresh is retried until accepted, then waited for.
+  - mark-metrics: before-refresh
+    except: as-written
+  - http: { method: POST, path: /v1/datasets/snap_full/acceleration/refresh }
+    expect: { status: 201 }
+    eventually: 30s
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_refresh_duration_ms_count, labels: { dataset: snap_full }, increased-by: 1, since: before-refresh, timeout: 60s }
+    except: as-written
+  - wait-metric: { name: dataset_acceleration_refresh_errors, labels: { dataset: snap_full }, increased-at-most: 0, since: before-refresh }
+    except: as-written
   - refresh: snap_full
+    only: as-written
   - query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, min(payload) AS payload FROM snap_full GROUP BY batch
     oracle-sql: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, min(payload) AS payload FROM snap GROUP BY batch
   - query: SELECT id, batch, payload FROM snap_full WHERE id % 997 = 0
