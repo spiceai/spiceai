@@ -373,6 +373,23 @@ check "…and neither got past the disk preflight" \
   "$(holds_not grep -qs "Checked out" "$W/box/.spiceai-signoff/runs/$id1/log" "$W/box/.spiceai-signoff/runs/$id2/log")" \
   "$(cat "$W/box/.spiceai-signoff/runs/$id1/log" 2>&1)"
 
+# SIGNOFF_AMBER_CARGO_JOBS reaches the box (the stub's box inherits this
+# machine's environment, so the launch's own --env is what is checked). The
+# local CARGO_BUILD_JOBS, sized for this machine, is not sent. A count that
+# is not a positive whole number is refused before a box is chosen.
+reset_logs
+(export SIGNOFF_AMBER_MIN_DISK_GIB=999999 SIGNOFF_AMBER_CARGO_JOBS=2; cd "$W/repo" && bash "$subject" --detach >"$W/out" 2>&1); rc=$?
+check "SIGNOFF_AMBER_CARGO_JOBS is forwarded to the box" \
+  "$(holds grep -q 'box exec .*--env SIGNOFF_AMBER_CARGO_JOBS=2 --' "$W/amber.log")" "rc=$rc $(grep 'box exec' "$W/amber.log")"
+reset_logs
+(export SIGNOFF_AMBER_MIN_DISK_GIB=999999 CARGO_BUILD_JOBS=16; unset SIGNOFF_AMBER_CARGO_JOBS; cd "$W/repo" && bash "$subject" --detach >"$W/out" 2>&1); rc=$?
+check "…and this machine's CARGO_BUILD_JOBS is not" \
+  "$(if [ "$rc" -eq 0 ] && grep -q 'box exec .*--detach' "$W/amber.log" && ! grep -q 'CARGO' "$W/amber.log"; then echo 0; else echo 1; fi)" "rc=$rc $(grep 'box exec' "$W/amber.log")"
+reset_logs
+(export SIGNOFF_AMBER_CARGO_JOBS=0; cd "$W/repo" && bash "$subject" --detach >"$W/out" 2>&1); rc=$?
+check "…and SIGNOFF_AMBER_CARGO_JOBS=0 is refused before a box is chosen" \
+  "$(if [ "$rc" -ne 0 ] && grep -q 'must be a positive whole number' "$W/out" && ! grep -q '^--json box\|^--human box' "$W/amber.log"; then echo 0; else echo 1; fi)" "rc=$rc $(cat "$W/out"; cat "$W/amber.log")"
+
 # Every pin is KIND NAME SHA256 URL, the hash 64 hex digits, the URL https.
 bash -c "source '$subject'; runner_script" | awk '/^pins\(\) \{/,/^PINS$/' | sed '1,2d;$d' >"$W/pins"
 bad=$(awk 'NF != 4 || length($3) != 64 || $3 ~ /[^0-9a-f]/ || $4 !~ /^https:\/\// || $1 !~ /^(rust-|protoc-|nextest-|deb-)/' "$W/pins")
@@ -386,7 +403,7 @@ reset_logs
 (unset AMBER_URL; cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1; rc=$?
 check "a door with AMBER_SITE_URL and no AMBER_URL is accepted" "$(holds [ "$rc" -eq 0 ])" "rc=$rc $(cat "$W/out")"
 (unset AMBER_URL; rm -f "$W/home/.amber/door"; cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1; rc=$?
-check "…and no door at all is refused" "$(holds [ "$rc" -ne 0 ] && grep -q "no Amber door" "$W/out")" "rc=$rc $(cat "$W/out")"
+check "…and no door at all is refused" "$(if [ "$rc" -ne 0 ] && grep -q "no Amber door" "$W/out"; then echo 0; else echo 1; fi)" "rc=$rc $(cat "$W/out")"
 
 # status where the service has no build template and there is no box.
 : >"$W/boxes.list"; : >"$W/keys"; reset_logs
@@ -539,6 +556,18 @@ else
   # Back to the suite's own tools, as the tests below were built with.
   runner R16 "$s"
 
+  # The checks build with SIGNOFF_AMBER_CARGO_JOBS when the launcher sent
+  # one, and otherwise one job per 4 GiB of the box's memory (at most one per
+  # CPU), whatever CARGO_BUILD_JOBS the box's own environment holds.
+  s=$(commit_signoff 'echo "checks ran with jobs=${CARGO_BUILD_JOBS:-unset}"; exit 0')
+  SIGNOFF_AMBER_CARGO_JOBS=5 CARGO_BUILD_JOBS=64 runner R19 "$s"
+  check "the checks build with the launcher's SIGNOFF_AMBER_CARGO_JOBS" \
+    "$(holds grep -q "checks ran with jobs=5$" "$W/box/.spiceai-signoff/runs/R19/log")" "$(grep -i jobs "$W/box/.spiceai-signoff/runs/R19/log")"
+  want=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 4194304 )); (( want <= $(nproc) )) || want=$(nproc); (( want >= 1 )) || want=1
+  CARGO_BUILD_JOBS=64 runner R20 "$s"
+  check "…and otherwise one job per 4 GiB of memory (${want} here), not the box's CARGO_BUILD_JOBS" \
+    "$(holds grep -q "checks ran with jobs=${want}$" "$W/box/.spiceai-signoff/runs/R20/log")" "$(grep -i jobs "$W/box/.spiceai-signoff/runs/R20/log")"
+
   SIGNOFF_AMBER_MIN_DISK_GIB=999999 runner R8 "$s"; rc=$?
   if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R8/verdict" ]; then ok=0; else ok=1; fi
   check "a box with too small a disk is refused before the checks, with no verdict" "$ok" \
@@ -573,9 +602,9 @@ else
   check "a download that does not match its pinned SHA-256 is refused, with no verdict" "$ok" \
     "rc=$rc; $(tail -3 "$W/box/.spiceai-signoff/runs/R12/log" 2>&1)"
   check "…fetched from its pinned URL only" \
-    "$(holds [ "$(grep -c . "$W/curl.log")" -eq 1 ] && grep -q "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.89/cargo-nextest-0.9.89-x86_64-unknown-linux-gnu.tar.gz" "$W/curl.log")" "$(cat "$W/curl.log")"
+    "$(if [ "$(grep -c . "$W/curl.log")" -eq 1 ] && grep -q "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.89/cargo-nextest-0.9.89-x86_64-unknown-linux-gnu.tar.gz" "$W/curl.log"; then echo 0; else echo 1; fi)" "$(cat "$W/curl.log")"
   check "…and leaves nothing behind for a later run to trust" \
-    "$(holds [ ! -e "$nx/.pinned" -a ! -e "$nx/cargo-nextest" ] && ! ls "$W/box/.spiceai-signoff/downloads/" 2>/dev/null | grep -q .)" "$(ls -la "$nx" "$W/box/.spiceai-signoff/downloads" 2>&1)"
+    "$(if [ ! -e "$nx/.pinned" ] && [ ! -e "$nx/cargo-nextest" ] && ! ls "$W/box/.spiceai-signoff/downloads/" 2>/dev/null | grep -q .; then echo 0; else echo 1; fi)" "$(ls -la "$nx" "$W/box/.spiceai-signoff/downloads" 2>&1)"
 
   mkdir -p "$W/box/.spiceai-signoff/runs/R5"; runner R5 "$s"; rc=$?
   check "an existing run directory is refused" "$(( rc == 0 ))" "rc=$rc"

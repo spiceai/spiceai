@@ -49,6 +49,11 @@
 #   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
 #                           claude-code-build-* template with the largest size,
 #                           or on a fleet with no templates a box of size l)
+#   SIGNOFF_AMBER_CARGO_JOBS
+#                           Cargo jobs in the box (default: one per 4 GiB of
+#                           its memory, rounded down, at most one per CPU). The
+#                           local CARGO_BUILD_JOBS is not sent: it suits this
+#                           machine, and the box has no swap
 #   SIGNOFF_AMBER_TIMEOUT_MINUTES
 #                           Limit on one run, lease wait included (default: 600)
 #   SIGNOFF_REMOTE          Git remote the branch is pushed to (default: origin)
@@ -723,7 +728,7 @@ fetch_pinned() {
 # given to INSTALL (FILE DEST NAME), then AFTER (DEST), if named, runs once.
 # Nothing happens when DEST already holds exactly what this run would install:
 # its .pinned record names the pins, which of their packages the box has
-# installed (install_deb skips those), and the installer's code. It is written
+# installed (install_deb skips those), and the code (this function's and the installer's). It is written
 # last, so a run cut short, or anything in it that changed, starts again from
 # an empty DEST. Each record is also added to $state/provisioned, which the
 # target/ upkeep counts among the build's inputs.
@@ -739,17 +744,18 @@ install_pinned() {
     [[ "$install" != install_deb ]] || while read -r _ name _ _; do
       [[ "$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null)" != "install ok installed" ]] || echo "installed on the box: ${name} $(dpkg-query -W -f='${Version}' "$name")"
     done <<<"$lines"
-    declare -f "$install" ${after:+"$after"} | sha256sum | cut -d' ' -f1
+    declare -f install_pinned "$install" ${after:+"$after"} | sha256sum | cut -d' ' -f1
   )
   printf '%s %s\n%s\n' "$kind" "$dest" "$record" >>"$state/provisioned"
   [[ "$(cat "${dest}/.pinned" 2>/dev/null)" != "$record" ]] || return 0
   rm -rf "${dest:?}" "${downloads:?}" && mkdir -p "$dest" "$downloads" || return 1
-  while read -r _ name sha url; do
+  # The list comes in on fd 3, so an installer that reads stdin cannot eat it.
+  while read -r -u 3 _ name sha url; do
     file="${downloads}/${url##*/}"
     fetch_pinned "$url" "$sha" "$file" || return 1
     "$install" "$file" "$dest" "$name" || { echo "✗ could not install ${name} from ${url}"; return 1; }
     rm -f "${file:?}"
-  done <<<"$lines"
+  done 3<<<"$lines"
   [[ -z "$after" ]] || "$after" "$dest" || { echo "✗ could not finish installing ${kind} in ${dest}"; return 1; }
   printf '%s\n' "$record" >"${dest}/.pinned"
 }
@@ -813,6 +819,24 @@ provision_tools() {
     [[ ! -e "${CARGO_HOME}/bin/${sub}" ]] \
       || { echo "✗ ${CARGO_HOME}/bin/${sub} would run instead of the pinned one — remove it"; return 1; }
   done
+  # One cargo job per 4 GiB of memory, rounded down (3 on a 16 GiB box,
+  # whose MemTotal is under 16 GiB), at most one per CPU. A box has no swap,
+  # and at one job per CPU the test build (the runtime crate's test binary
+  # and the linkers beside it) outgrew 16 GiB and the kernel killed rustc.
+  # SIGNOFF_AMBER_CARGO_JOBS, the launcher's, replaces it.
+  if [[ -n "${SIGNOFF_AMBER_CARGO_JOBS:-}" ]]; then
+    [[ "$SIGNOFF_AMBER_CARGO_JOBS" =~ ^[1-9][0-9]*$ ]] \
+      || { echo "✗ SIGNOFF_AMBER_CARGO_JOBS must be a positive whole number, not '${SIGNOFF_AMBER_CARGO_JOBS}'"; return 1; }
+    export CARGO_BUILD_JOBS="$SIGNOFF_AMBER_CARGO_JOBS"
+  else
+    local mem_kib jobs
+    mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+    jobs=$(( ${mem_kib:-0} / (4 * 1024 * 1024) ))
+    (( jobs <= $(nproc) )) || jobs=$(nproc)
+    (( jobs >= 1 )) || jobs=1
+    export CARGO_BUILD_JOBS="$jobs"
+  fi
+  echo "Building with ${CARGO_BUILD_JOBS} cargo jobs ($(nproc) CPUs, $(awk '/^MemTotal:/ {printf "%.0f GiB", $2 / 1048576}' /proc/meminfo 2>/dev/null) memory)."
 
   # Rust: the pinned toolchain rust-toolchain.toml names, never the box's own
   # (a rustup proxy there would download one unpinned, and might lack the
@@ -858,12 +882,23 @@ provision_tools() {
     local libs="${native}/usr/lib/${multiarch}:${native}/lib/${multiarch}:${native}/usr/lib"
     export PATH="${native}/usr/bin:$PATH"
     # The linker finds the libraries through LIBRARY_PATH, the test binaries
-    # through LD_LIBRARY_PATH, compilers the headers through CPATH (gcc and
-    # clang, bindgen's libclang among them), and build scripts the rest
-    # through pkg-config and cmake's prefix path.
+    # through LD_LIBRARY_PATH, compilers the headers through the
+    # *_INCLUDE_PATH variables (gcc and clang, bindgen's libclang among them),
+    # and build scripts the rest through pkg-config and cmake's prefix path.
+    # Those variables, unlike CPATH, make the headers system directories, as
+    # /usr/include is on CI: a build script's `-I` for one of them (libz-sys
+    # passes pkg-config's include dir on) is then ignored, so a vendored
+    # library's own headers still come first. With CPATH, libssh2 compiled
+    # libssl-dev's OpenSSL 3.0 headers against openssl-src's configuration.
+    local include="${native}/usr/include/${multiarch}:${native}/usr/include"
     export LIBRARY_PATH="${libs}${LIBRARY_PATH:+:$LIBRARY_PATH}"
     export LD_LIBRARY_PATH="${libs}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export CPATH="${native}/usr/include/${multiarch}:${native}/usr/include${CPATH:+:$CPATH}"
+    export C_INCLUDE_PATH="${include}${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+    export CPLUS_INCLUDE_PATH="${include}${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+    export OBJC_INCLUDE_PATH="${include}${OBJC_INCLUDE_PATH:+:$OBJC_INCLUDE_PATH}"
+    # cc-rs does not track these variables, so how the headers are found is
+    # a build input: a C object compiled another way is not reused.
+    echo "native headers: system include path ${include}" >>"$state/provisioned"
     export PKG_CONFIG_PATH="${native}/usr/lib/${multiarch}/pkgconfig:${native}/usr/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export CMAKE_PREFIX_PATH="${native}/usr${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
     local llvm
@@ -1735,6 +1770,8 @@ cmd_run() {
       *) fail "unknown option: $1 (see: scripts/signoff-amber --help)" ;;
     esac
   done
+  [[ -z "${SIGNOFF_AMBER_CARGO_JOBS:-}" || "$SIGNOFF_AMBER_CARGO_JOBS" =~ ^[1-9][0-9]*$ ]] \
+    || fail "SIGNOFF_AMBER_CARGO_JOBS must be a positive whole number, not '${SIGNOFF_AMBER_CARGO_JOBS}'"
 
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   command -v gh >/dev/null || fail "GitHub CLI (gh) not found — the status is posted from this machine"
@@ -1794,8 +1831,12 @@ cmd_run() {
     fail "could not copy the runner into box ${box}${free:+ (${free} GiB free)}"
   fi
 
+  # The caller's cargo job count, when set, replaces the box's own (one job
+  # per 4 GiB of memory; see provision_tools).
+  local jobs_env=()
+  [[ -z "${SIGNOFF_AMBER_CARGO_JOBS:-}" ]] || jobs_env=(--env "SIGNOFF_AMBER_CARGO_JOBS=${SIGNOFF_AMBER_CARGO_JOBS}")
   answer=$(amber_json box exec "$box" --detach --timeout $((TIMEOUT_MINUTES * 60)) \
-    --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" -- \
+    --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" ${jobs_env[@]+"${jobs_env[@]}"} -- \
     bash "$box_runner" "$id" "$url" "$branch" "$sha" "$skip") || true
   [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
     || fail "could not start the run in ${box}: $(jq -r '.error.message' <<<"$answer")"
