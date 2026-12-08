@@ -736,7 +736,7 @@ install_pinned() {
   record=$(
     printf '%s\n' "$lines"
     while read -r _ name _ _; do
-      [[ "$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null)" != "install ok installed" ]] || echo "installed on the box: ${name}"
+      [[ "$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null)" != "install ok installed" ]] || echo "installed on the box: ${name} $(dpkg-query -W -f='${Version}' "$name")"
     done <<<"$lines"
     declare -f "$install" ${after:+"$after"} | sha256sum | cut -d' ' -f1
   )
@@ -828,6 +828,14 @@ provision_tools() {
     missing=1
     pins_of deb-native 2>/dev/null | awk -v p="$pkg" '$2 == p {f=1} END {exit !f}' || uncovered+=" $pkg"
   done
+  # The box's own C compiler and setup-cc packages, by version: an image
+  # updated in place is a change in the build's inputs.
+  {
+    echo "cc: $(gcc --version 2>/dev/null | head -n 1)"
+    for pkg in $pkgs; do
+      echo "setup-cc package ${pkg}: $(dpkg-query -W -f='${Status} ${Version}' "$pkg" 2>/dev/null)"
+    done
+  } >>"$state/provisioned"
   [[ -z "$uncovered" ]] \
     || { echo "✗ setup-cc installs${uncovered}, which the box lacks and pins() does not pin (it pins for '${DEB_NATIVE_FOR}') — regenerate the deb-native pins in scripts/signoff-amber"; return 1; }
   if (( missing )); then
@@ -857,7 +865,7 @@ provision_tools() {
     chmod +x "$HOME/.local/protoc/36.2/bin/protoc" && export PATH="$HOME/.local/protoc/36.2/bin:$PATH" || return 1
   fi
   PROTOC=$(command -v protoc) && export PROTOC
-  echo "protoc: ${PROTOC}" >>"$state/provisioned"
+  echo "protoc: ${PROTOC} $(protoc --version 2>/dev/null)" >>"$state/provisioned"
   protoc --version 2>/dev/null | grep -q libprotoc || { echo "✗ protoc is not runnable"; return 1; }
   echo "protoc: $(protoc --version)"
 
@@ -870,7 +878,7 @@ provision_tools() {
     install_pinned "nextest-${want_nextest}" "$HOME/.local/nextest/${want_nextest}" install_tarball || return 1
     export PATH="$HOME/.local/nextest/${want_nextest}:$PATH"
   fi
-  echo "cargo-nextest: $(command -v cargo-nextest || echo cargo-managed)" >>"$state/provisioned"
+  echo "cargo-nextest: $(command -v cargo-nextest || echo cargo-managed) $(cargo nextest --version 2>/dev/null | head -n 1)" >>"$state/provisioned"
   cargo nextest --version 2>/dev/null | grep -q " ${want_nextest}\b" \
     || { echo "✗ cargo-nextest ${want_nextest} is not runnable"; return 1; }
 }
@@ -1397,6 +1405,9 @@ run() {
   if ! getent ahosts localhost. >/dev/null 2>&1; then
     local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
     # The box's own when it has the package installed, else the pinned one.
+    # Not a build input (it changes no build output, only how the tests
+    # resolve names), so its record, added after the target/ upkeep read
+    # $state/provisioned, never clears target/.
     nss_lib=$(dpkg-query -L libnss-wrapper 2>/dev/null | grep '/libnss_wrapper\.so$' | head -n 1)
     if [[ -z "$nss_lib" ]]; then
       install_pinned deb-nss "$nss" install_deb relocate_debs \

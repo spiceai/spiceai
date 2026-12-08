@@ -518,9 +518,19 @@ else
   check "a change in the provisioned build tools clears target/" \
     "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R14/log")" "$(tail -n 15 "$W/box/.spiceai-signoff/runs/R14/log")"
   mkdir -p "$W/box/spiceai-signoff/target"
-  PATH="$W/bin2:$PATH" runner R15 "$s"
-  check "…and the same tools again keep it" \
-    "$(holds_not grep -q "Clearing target/" "$W/box/.spiceai-signoff/runs/R15/log")" "$(grep -i -E 'clear|target' "$W/box/.spiceai-signoff/runs/R15/log")"
+  echo kept >"$W/box/spiceai-signoff/target/sentinel"
+  PATH="$W/bin2:$PATH" runner R15 "$s"; rc=$?
+  # Past the upkeep to the checks, with the sentinel kept: an early failure
+  # would also print no "Clearing".
+  if [ "$rc" -eq 0 ] && [ "$(cat "$W/box/spiceai-signoff/target/sentinel" 2>/dev/null)" = kept ] \
+    && grep -q "verify exited 0" "$W/box/.spiceai-signoff/runs/R15/log" \
+    && ! grep -q "Clearing target/" "$W/box/.spiceai-signoff/runs/R15/log"; then ok=0; else ok=1; fi
+  check "…and the same tools again keep it" "$ok" "rc=$rc; $(tail -n 8 "$W/box/.spiceai-signoff/runs/R15/log")"
+  # …and the same protoc path at another version is a change too.
+  printf '#!/bin/sh\necho "libprotoc 37.0"\n' >"$W/bin2/protoc"
+  PATH="$W/bin2:$PATH" runner R17 "$s"
+  check "…as is a tool updated in place (same path, new version)" \
+    "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R17/log")" "$(tail -n 8 "$W/box/.spiceai-signoff/runs/R17/log")"
   # Back to the suite's own tools, as the tests below were built with.
   runner R16 "$s"
 
