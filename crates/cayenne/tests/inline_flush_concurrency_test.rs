@@ -1281,19 +1281,26 @@ async fn a_flush_cancelled_after_its_commit_refuses_writes_until_reopened(
             "precondition: the flush's commit landed before it was cancelled"
         );
 
+        // A table that reads its committed state from the object-native
+        // location refuses queries too, and reloads on its own; another keeps
+        // serving the view it had and waits for a restart.
+        let object_native = matches!(fixture.backend_type, common::BackendType::ObjectNative);
+        let refusal = if object_native {
+            "an earlier write could not confirm whether it committed, so writes and queries are refused until the dataset reloads from its state location, which Spice does on its own once the location answers"
+        } else {
+            "an earlier write could not confirm whether it committed, so writes are refused until the table is reloaded from its catalog. Restart Spice to reload it"
+        };
         let refused = common::insert_batch(&table, logs_batch(&schema, 5_000..5_010)).await;
         assert!(
             refused
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("reloaded")),
+                .is_err_and(|error| error.to_string().contains(refusal)),
             "a write after the cancelled publication must be refused until a reload: {refused:?}"
         );
-        // A table that reads its committed state from the object-native
-        // location refuses queries too; another keeps serving the view it had.
         let read = scan_rows(Arc::clone(&table)).await;
-        if matches!(fixture.backend_type, common::BackendType::ObjectNative) {
+        if object_native {
             assert!(
-                read.as_ref().is_err_and(|error| error.contains("reloaded")),
+                read.as_ref().is_err_and(|error| error.contains(refusal)),
                 "a query must be refused until a reload: {read:?}"
             );
         } else {

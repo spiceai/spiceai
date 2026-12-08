@@ -46933,21 +46933,21 @@ impl CayenneTableProvider {
     }
 
     /// A flush whose commit outcome could not be learned: its staged files are
-    /// kept for recovery, and the table refuses writes until it is reloaded.
+    /// kept for recovery, and the table refuses what [`refused_until_reload`]
+    /// names until it is reloaded.
     fn inline_flush_outcome_unknown(
         &self,
         error: &dyn std::fmt::Display,
         read_error: &dyn std::fmt::Display,
     ) -> Error {
-        self.publication_outcome_unknown
-            .store(true, Ordering::Release);
-        Error::IncompleteWrite {
-            table: self.table_metadata.table_name.clone(),
-            message: format!(
-                "a write's commit failed ({error}), and reading back whether it committed failed too ({read_error}). Its files are kept, and {} until the table is reloaded from its catalog. Restart Spice to reload it",
-                refused_until_reload(self.data_in_object_native_location())
-            ),
-        }
+        self.mark_publication_outcome_unknown();
+        unresolved_commit_error(
+            self.table_metadata.table_name.clone(),
+            "a write",
+            error,
+            read_error,
+            self.data_in_object_native_location(),
+        )
     }
 
     /// Discard a position-based flush's staged file that never committed.
@@ -53204,9 +53204,7 @@ impl Drop for InlineFlushPublication<'_> {
         if self.settled {
             return;
         }
-        self.table
-            .publication_outcome_unknown
-            .store(true, Ordering::Release);
+        self.table.mark_publication_outcome_unknown();
         self.table.clear_cached_pk_keyset();
     }
 }
