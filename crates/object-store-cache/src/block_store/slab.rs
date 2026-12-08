@@ -208,7 +208,7 @@ type Candidate = (u32, u64, Arc<Vec<IdxEntry>>);
 /// sealed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Takes appends: the active slab.
+    /// Takes appends: a stream's active slab.
     #[default]
     Open,
     /// Takes no more appends; its `.idx` is not written yet.
@@ -219,7 +219,7 @@ enum Phase {
 
 #[derive(Debug, Default)]
 struct SlabState {
-    /// End of the reserved region (active slab only grows it).
+    /// End of the reserved region (only an active slab grows it).
     reserved_end: u64,
     /// Reserved writes not yet finished.
     pending: usize,
