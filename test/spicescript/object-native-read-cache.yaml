@@ -36,7 +36,9 @@ variants:
   disk-cache:
     spicepod:
       runtime:
-        params: { cayenne_vnext: enabled, cayenne_vnext_disk_cache: enabled, cayenne_segment_cache_mb: '16' }
+        # A set size, so the cache is on whatever volume the work directory is
+        # on (an emptyDir on CI runners turns the derived size off).
+        params: { cayenne_vnext: enabled, cayenne_vnext_disk_cache: enabled, cayenne_disk_cache_mb: '2048', cayenne_segment_cache_mb: '16' }
         state: *slow-lake
   segment-2g:
     spicepod:
@@ -81,7 +83,7 @@ steps:
         INSERT INTO kv SELECT i, (i * 7919) % 1000, (i * 2654435761) % 1000000007, md5(i::text) FROM generate_series(1::bigint, 2000000::bigint) i;
         ANALYZE kv;
   - start: {}
-  - assert-log: { contains: ["The Cayenne disk cache for data in 's3://[^']+' is on at '[^']+': .*an eighth of memory"] }
+  - assert-log: { contains: ["The Cayenne disk cache for data in 's3://[^']+' is on at '[^']+'"] }
     only: disk-cache
   - assert-log: { lacks: ['The Cayenne disk cache for data in'] }
     except: disk-cache
