@@ -5453,6 +5453,21 @@ impl DataFusion {
             .set_runtime_state_location(location);
     }
 
+    /// Whether `acceleration` is one the cluster's executors serve whole, so this
+    /// scheduler marks it ready once it is registered.
+    ///
+    /// An enabled acceleration without `partition_by` is not partition-sharded: each
+    /// executor loads all of it and a query reads it from one executor. The scheduler
+    /// loads none of it and no partition acks arrive for it (those come only for
+    /// partitions), so without this it would stay `Refreshing` and `/v1/ready` would
+    /// never answer ready.
+    fn executors_serve_unpartitioned(&self, acceleration: Option<&Acceleration>) -> bool {
+        matches!(
+            self.cluster_config.effective_role(),
+            Some(crate::config::ClusterRole::Scheduler)
+        ) && acceleration.is_some_and(|acc| acc.enabled && acc.partition_by.is_empty())
+    }
+
     /// The queue consumers shared by local snapshot bootstrap and refresh.
     pub(crate) fn snapshot_notifications(&self) -> Option<Arc<SnapshotNotifications>> {
         if matches!(
@@ -6678,7 +6693,7 @@ impl DataFusion {
             writers.insert(dataset.name.clone());
         }
         accelerated_tables.insert(dataset.name.clone());
-        if caching_ready {
+        if caching_ready || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
             self.runtime_status
                 .update_dataset(&dataset.name, status::ComponentStatus::Ready);
         }
@@ -7580,6 +7595,7 @@ impl DataFusion {
                 view.ready_state,
                 ReadyState::OnRegistration | ReadyState::OnSchemaResolved
             )
+            || self.executors_serve_unpartitioned(Some(acceleration))
         {
             self.runtime_status
                 .update_view(&view.name, status::ComponentStatus::Ready);
