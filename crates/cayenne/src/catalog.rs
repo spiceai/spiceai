@@ -722,6 +722,69 @@ enum CommitScope {
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
     static AFTER_COMMIT: Arc<AfterCommit>;
+    static READS_BUFFERED: ();
+    static GROUPED_INLINE: Arc<GroupedInline>;
+}
+
+/// Run `work` with its catalog reads served from the writer's buffered state,
+/// which holds changes not yet committed, instead of the committed state
+/// readers see. Only a write's own view of the rows it rewrites reads it: a
+/// cache readers share must never be built inside `work`.
+pub(crate) async fn read_buffered<F: std::future::Future>(work: F) -> F::Output {
+    READS_BUFFERED.scope((), work).await
+}
+
+/// Whether the current task reads the buffered state: inside
+/// [`read_buffered`], or inside a scope whose changes are buffered for its
+/// owner to commit ([`with_deferred_commits`], [`with_same_record_commits`]).
+/// A later write of such a scope decides what it writes from what the
+/// scope's earlier writes changed, which only the buffered state holds: an
+/// upsert that read the committed state would not find the row an earlier
+/// write of its batch stored for the same key, and store a second one.
+pub(crate) fn reads_buffered() -> bool {
+    READS_BUFFERED.try_with(|()| ()).is_ok() || commits_deferred()
+}
+
+/// What an inline write inside [`with_grouped_inline`] left for its caller:
+/// its changes are buffered, and the caller commits them, then publishes them.
+#[derive(Default)]
+pub(crate) struct GroupedInline {
+    after_commit: parking_lot::Mutex<Option<AfterCommit>>,
+}
+
+impl GroupedInline {
+    /// The steps left by the inline write, if it buffered one.
+    pub(crate) fn take(&self) -> Option<AfterCommit> {
+        self.after_commit.lock().take()
+    }
+
+    pub(crate) fn leave(&self, after_commit: AfterCommit) {
+        let mut slot = self.after_commit.lock();
+        match slot.as_ref() {
+            Some(earlier) => earlier.extend(after_commit),
+            None => *slot = Some(after_commit),
+        }
+    }
+}
+
+/// Run `work`, a write that may go inline, so an inline write inside it
+/// buffers its catalog change rather than committing it under the table's
+/// write lock, and leaves its publish in `grouped` for the caller to run after
+/// committing. Writes that do not go inline commit as they would outside it.
+pub(crate) async fn with_grouped_inline<F: std::future::Future>(
+    grouped: Arc<GroupedInline>,
+    work: F,
+) -> F::Output {
+    GROUPED_INLINE.scope(grouped, work).await
+}
+
+/// The [`with_grouped_inline`] an inline write is inside, unless it is in a
+/// deferred scope already, whose owner commits.
+pub(crate) fn grouped_inline() -> Option<Arc<GroupedInline>> {
+    if commits_deferred() {
+        return None;
+    }
+    GROUPED_INLINE.try_with(Arc::clone).ok()
 }
 
 /// One step a write inside [`with_same_record_commits`] left for the scope's
@@ -829,6 +892,11 @@ impl AfterCommit {
         work: F,
     ) -> (F::Output, AfterCommit) {
         same_record_scope(Arc::new(Self::in_scope(self.scope)), work).await
+    }
+
+    /// The scope's id, as the tables it writes know it.
+    pub(crate) fn scope(&self) -> u64 {
+        self.scope
     }
 
     fn take(&self) -> Self {

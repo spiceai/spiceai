@@ -1468,10 +1468,20 @@ impl<'a> AppendMutationWriter<'a> {
         let mut estimated_bytes: Option<u64> = None;
 
         if inline_policy.can_inline() {
-            match self
-                .try_inline_or_restream(prepared_stream, &post_validation)
-                .await?
-            {
+            let attempt = self.try_inline_or_restream(prepared_stream, &post_validation);
+            // Inside a grouped write, an inline write buffers its catalog
+            // change and leaves its publish to the caller, which commits after
+            // releasing the write lock, in one commit with other writes.
+            let outcome = match crate::catalog::grouped_inline() {
+                Some(grouped) => {
+                    let (outcome, after_commit) =
+                        crate::catalog::with_same_record_commits(attempt).await;
+                    grouped.leave(after_commit);
+                    outcome?
+                }
+                None => attempt.await?,
+            };
+            match outcome {
                 InlineMutationOutcome::Inlined {
                     rows,
                     post_validation,

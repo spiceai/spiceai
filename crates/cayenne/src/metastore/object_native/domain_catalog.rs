@@ -47,11 +47,11 @@ impl MetadataCatalog for Domain {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.inner.take().await.flush().await
+        self.group_flush(None).await
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.inner.take().await.flush_table(table_id).await
+        self.group_flush(Some(table_id)).await
     }
 
     fn commits_source_positions(&self) -> bool {

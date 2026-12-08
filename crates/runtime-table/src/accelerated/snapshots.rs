@@ -291,7 +291,7 @@ pub fn spawn_snapshot_interval_task(
     snapshots_create_interval: Option<Duration>,
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
     snapshot_manager: Option<Arc<SnapshotManager>>,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     dataset_name: TableReference,
     checkpoint_schema: Arc<Schema>,
     federated_schema: Arc<Schema>,
@@ -405,7 +405,7 @@ pub fn create_periodic_snapshot_callback(
     batches: i64,
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
     snapshot_manager: Option<Arc<SnapshotManager>>,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     dataset_name: &TableReference,
     checkpoint_schema: Arc<Schema>,
     federated_schema: Arc<Schema>,
@@ -570,7 +570,7 @@ pub async fn create_checkpoint_and_snapshot(
     checkpointer: &Arc<dyn DatasetCheckpointer>,
     snapshot_manager: Option<&Arc<SnapshotManager>>,
     checkpoint_schema: &Arc<Schema>,
-    accelerator_write_mutex: &Arc<Mutex<()>>,
+    accelerator_write_mutex: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     dataset_name: &TableReference,
     last_updated_at: &Arc<AtomicI64>,
     force_create: ForceCreate,
@@ -631,7 +631,7 @@ async fn create_checkpoint_and_snapshot_once(
     checkpointer: &Arc<dyn DatasetCheckpointer>,
     snapshot_manager: Option<&Arc<SnapshotManager>>,
     checkpoint_schema: &Arc<Schema>,
-    accelerator_write_mutex: &Arc<Mutex<()>>,
+    accelerator_write_mutex: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     dataset_name: &TableReference,
     last_updated_at: &Arc<AtomicI64>,
     force_create: ForceCreate,
@@ -995,7 +995,7 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let checkpointer: Arc<dyn DatasetCheckpointer> = Arc::clone(&flaky) as _;
-        let mutex = Arc::new(Mutex::new(()));
+        let mutex = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
         let task = tokio::spawn({
             let mutex = Arc::clone(&mutex);
             async move {

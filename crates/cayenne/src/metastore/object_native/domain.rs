@@ -393,12 +393,21 @@ impl Domain {
     /// The state for a read: as of the last change that returned, without
     /// waiting for one in progress ([`StateSlot::published`]). While nothing is
     /// published it waits for the state ([`Self::take_serving`]).
+    ///
+    /// The state is the committed one, unless the caller reads the buffered
+    /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        if let Some(published) = self.inner.published() {
+        let buffered = crate::catalog::reads_buffered();
+        let published = if buffered {
+            self.inner.published_buffered()
+        } else {
+            self.inner.published()
+        };
+        if let Some(published) = published {
             return Ok(published);
         }
         // A returned lease of a log that serves reads holds the state it published.
-        Ok(Arc::clone(&self.take_serving().await?.reader))
+        Ok(Arc::clone(self.take_serving().await?.state_for_read()))
     }
 
     /// The state, once the log serves reads. A log stopped by a commit whose
@@ -475,10 +484,12 @@ impl Domain {
     /// writer's published state does, so the read does not wait; a replica
     /// takes the state and follows the writer's commits first.
     async fn read_followed(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        if let Some(published) = self.inner.published_by_writer() {
+        if !crate::catalog::reads_buffered()
+            && let Some(published) = self.inner.published_by_writer()
+        {
             return Ok(published);
         }
-        Ok(Arc::clone(&self.take_followed().await?.reader))
+        Ok(Arc::clone(self.take_followed().await?.state_for_read()))
     }
 
     /// The state, after following the writer's commits on a replica. Waits for
@@ -603,9 +614,12 @@ impl Domain {
             reopens: tokio::sync::watch::Sender::new(0),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
+                lending: std::sync::atomic::AtomicBool::new(false),
+                immediate,
                 reserved: std::sync::atomic::AtomicBool::new(false),
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
+                published_buffered: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
                 reading_back: Mutex::new(None),
@@ -858,16 +872,61 @@ impl Inner {
         record: &Record,
         restore: bool,
     ) -> cayenne_metastore_actions::state::Result<()> {
+        // The state readers see stays as it is until the change commits.
+        let first_uncommitted = self.committed.is_none();
+        if first_uncommitted {
+            self.committed = Some(Arc::clone(&self.reader));
+        }
         let state = &mut Arc::make_mut(&mut self.reader).state;
-        if restore {
+        let applied = if restore {
             state.apply(record)
         } else {
             state.apply_in_place(record)
+        };
+        if applied.is_err() && restore && first_uncommitted {
+            self.committed = None;
+        }
+        applied
+    }
+
+    /// The committed state, which reads that readers share are served from.
+    pub(super) fn readers_state(&self) -> &Arc<DatasetStateReader> {
+        self.committed.as_ref().unwrap_or(&self.reader)
+    }
+
+    /// The state a read of the current task is served: the buffered one inside
+    /// [`crate::catalog::read_buffered`], the committed one otherwise.
+    pub(super) fn state_for_read(&self) -> &Arc<DatasetStateReader> {
+        if crate::catalog::reads_buffered() {
+            &self.reader
+        } else {
+            self.readers_state()
+        }
+    }
+
+    /// A commit of `record` was accepted: apply it to the committed state too.
+    /// Once nothing applied here waits for a commit, the state is the
+    /// committed one again.
+    pub(super) fn committed_record(&mut self, record: &Record) {
+        if let Some(committed) = self.committed.as_mut()
+            && let Err(error) = Arc::make_mut(committed).state.apply(record)
+        {
+            // The record applied to the state with every buffered change, and
+            // the log holds it now, so the committed state can no longer be
+            // told apart: stop, as a refused record does, until reopened.
+            self.stop = Some(Stop::Refused);
+            let message = refused_change_message(&self.dataset, &error.to_string());
+            tracing::error!("{message}");
+            return;
+        }
+        if self.pending.is_empty() && self.in_flight.is_none() {
+            self.committed = None;
         }
     }
 
     /// Replace the state with `state`, read back from the log.
     fn replace_state(&mut self, state: DatasetState) {
+        self.committed = None;
         self.reader = Arc::new(
             DatasetStateReader::from_state(
                 state,
@@ -1062,7 +1121,7 @@ impl Domain {
         if let Some(value) = inner.reader.state.positions.get(&position) {
             return Ok(Some(value.clone()));
         }
-        if !matches!(inner.head, Head::Writer(_)) {
+        if !matches!(inner.head, Head::Writer(_) | Head::Lent) {
             return Ok(None);
         }
         let value = make();
@@ -1269,7 +1328,7 @@ impl Inner {
         }
         // Replicas serve the writer's stored settings and schema. Taking the
         // writer lease reloads the dataset and applies this instance's options.
-        if !matches!(self.head, Head::Writer(_)) {
+        if !matches!(self.head, Head::Writer(_) | Head::Lent) {
             return Ok(stored.table_id);
         }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
@@ -1304,7 +1363,7 @@ impl Inner {
         // visible only once committed. A replica applies no change and commits
         // nothing, so it keeps the stored one; it takes the configured one when
         // it reopens as the writer.
-        if matches!(self.head, Head::Writer(_)) {
+        if matches!(self.head, Head::Writer(_) | Head::Lent) {
             stored.vortex_config.cdc_durability = new_vc.cdc_durability;
         }
         stored
@@ -1646,7 +1705,18 @@ impl Inner {
         // follow its commits from what is committed now.
         self.data_writes.set(false);
         self.reread_as_replica().await?;
-        self.pending.clear();
+        let dropped: Vec<u64> = self
+            .pending
+            .drain(..)
+            .flat_map(|buffer| buffer.ids)
+            .collect();
+        self.outcomes.failed(
+            dropped,
+            &format!(
+                "{} The change was not saved: another instance writes the log now.",
+                fenced_message(&self.dataset)
+            ),
+        );
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
@@ -1772,7 +1842,7 @@ impl Inner {
             lease,
         };
         let stop = match head {
-            Head::Writer(_) => None,
+            Head::Writer(_) | Head::Lent => None,
             Head::Replica(_) => Some(Stop::Replica),
         };
         (
@@ -1801,6 +1871,9 @@ impl Inner {
                 staged_checkpoint: 0,
                 checkpoint_upload: None,
                 pending: Vec::new(),
+                in_flight: None,
+                committed: None,
+                outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
             },
             opened,
@@ -1820,6 +1893,7 @@ impl Inner {
         match &self.head {
             Head::Writer(writer) => Ok(writer),
             Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
 
@@ -1827,6 +1901,7 @@ impl Inner {
         match &mut self.head {
             Head::Writer(writer) => Ok(writer),
             Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
 
@@ -1840,7 +1915,7 @@ impl Inner {
         &mut self,
         served: u64,
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
-        if matches!(self.head, Head::Writer(_)) {
+        if matches!(self.head, Head::Writer(_) | Head::Lent) {
             return self.confirm_writer_current(served).await;
         }
         let Head::Replica(reader) = &mut self.head else {
@@ -1869,6 +1944,8 @@ impl Inner {
                     return Err(error);
                 }
                 Arc::make_mut(&mut self.reader).state = state;
+                // A replica's state is what the writer committed.
+                self.committed = None;
             }
             Poll::Reopen => {
                 // The writer checkpointed past this replica's cursor and the
@@ -1994,6 +2071,17 @@ impl Inner {
             }
         }
         Ok(())
+    }
+}
+
+/// Only a caller that buffers takes the state while the head writer is lent
+/// ([`super::slot::StateSlot::take`]), so this is a bug if reached.
+fn lent_error(dataset: &str) -> CatalogError {
+    CatalogError::InvalidOperationNoSource {
+        message: format!(
+            "{} could not commit a change because another commit had its writer; retry the change.",
+            subject(dataset)
+        ),
     }
 }
 

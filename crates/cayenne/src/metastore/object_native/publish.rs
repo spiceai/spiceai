@@ -72,6 +72,7 @@ impl Inner {
         let mut merged = Pending {
             tables: tables.clone(),
             actions: Vec::new(),
+            ids: vec![self.outcomes.allocate()],
         };
         let mut kept = Vec::with_capacity(self.pending.len());
         for buffer in std::mem::take(&mut self.pending) {
@@ -80,6 +81,7 @@ impl Inner {
             } else {
                 merged.tables.extend(buffer.tables);
                 merged.actions.extend(buffer.actions);
+                merged.ids.extend(buffer.ids);
             }
         }
         merged.actions.extend(record.actions);
@@ -119,21 +121,6 @@ impl Inner {
             .collect()
     }
 
-    /// Commit the buffers touching `table_id` as one record, with the changes no
-    /// table owns: a position whose key names no table cannot wait for an
-    /// acknowledgement point of its own.
-    pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
-        // Refused before the buffers are taken out: they are applied to the
-        // state already, and must stay buffered until they commit, or the
-        // state would hold changes no later commit carries.
-        self.ensure_accepting()?;
-        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
-        self.pending = kept;
-        self.publish_buffers(due).await
-    }
-
     /// Commit every buffered change as one record. Nothing that depends on a
     /// buffered change may be acknowledged before this returns `Ok`.
     pub(super) async fn flush(&mut self) -> CatalogResult<()> {
@@ -152,6 +139,10 @@ impl Inner {
         if buffers.is_empty() {
             return Ok(());
         }
+        let ids: Vec<u64> = buffers
+            .iter()
+            .flat_map(|buffer| buffer.ids.iter().copied())
+            .collect();
         let record = Record {
             committed_unix_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -163,6 +154,24 @@ impl Inner {
                 .flat_map(|buffer| buffer.actions)
                 .collect(),
         };
+        let result = self.publish_record(record).await;
+        match &result {
+            Ok(()) => self.outcomes.committed(ids),
+            Err(error) => {
+                let why = error.to_string();
+                let buffered: Vec<u64> = self
+                    .pending
+                    .iter()
+                    .flat_map(|buffer| buffer.ids.iter().copied())
+                    .collect();
+                self.outcomes.failed(ids.into_iter().chain(buffered), &why);
+            }
+        }
+        result
+    }
+
+    /// Commit `record`, and stop the log unless it is accepted.
+    async fn publish_record(&mut self, record: Record) -> CatalogResult<()> {
         // Buffered changes are already applied on this node. If this record does
         // not commit, they must never be acknowledged: the log refuses all
         // further work until it is reopened from what did commit. Set before the
@@ -222,6 +231,7 @@ impl Inner {
     /// leaves the batch index to grow until a later one lands.
     pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
         self.stop = None;
+        self.committed_record(&record);
         self.since_floor.push((commit, vec![record]));
         if let Err(error) = self.maybe_checkpoint().await {
             tracing::warn!(
@@ -245,6 +255,7 @@ impl Inner {
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,
+            ids: Vec::new(),
         }])
         .await
     }
@@ -479,6 +490,9 @@ impl Inner {
         self.pending
             .iter()
             .any(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""))
+            || self.in_flight.as_ref().is_some_and(|flight| {
+                flight.tables.contains(table_id) || flight.tables.contains("")
+            })
     }
     /// Whether an unresolved transaction across datasets reserves `table_id`.
     pub(super) fn reserved(&self, table_id: &str) -> bool {
@@ -490,7 +504,7 @@ impl Inner {
     }
     /// Stop the log for a commit whose outcome is unknown, and the error its
     /// caller gets. The lease's drop starts the background reopen.
-    fn unresolved(&mut self, cause: &str) -> CatalogError {
+    pub(super) fn unresolved(&mut self, cause: &str) -> CatalogError {
         self.stop = Some(Stop::Unresolved);
         tracing::warn!("{}", unresolved_commit_message(&self.dataset, cause));
         CatalogError::InvalidOperationNoSource {

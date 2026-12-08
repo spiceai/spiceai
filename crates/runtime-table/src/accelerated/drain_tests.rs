@@ -25,14 +25,15 @@ use runtime_acceleration::change_sink::{
     ChangeBatch, ChangeSink, ChangeSinkContext, WriteOptions, provider::ProviderChangeSinkBackend,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    runtime::Handle,
-    sync::{Mutex, oneshot},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 
 const WAIT: Duration = Duration::from_secs(5);
 
-pub(super) async fn table() -> (AcceleratedTable, Arc<dyn TableProvider>, Arc<Mutex<()>>) {
+pub(super) async fn table() -> (
+    AcceleratedTable,
+    Arc<dyn TableProvider>,
+    Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+) {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let source = Arc::new(
         data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
@@ -42,7 +43,7 @@ pub(super) async fn table() -> (AcceleratedTable, Arc<dyn TableProvider>, Arc<Mu
         data_components::arrow::write::MemTable::try_new(schema, vec![vec![]])
             .expect("Arrow accelerator"),
     );
-    let write_lock = Arc::new(Mutex::new(()));
+    let write_lock = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
     let mut builder = Builder::new(
         runtime_status::RuntimeStatus::new(),
         TableReference::bare("drain_test"),

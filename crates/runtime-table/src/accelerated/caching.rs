@@ -51,7 +51,7 @@ use datafusion_expr::expr::ExprListDisplay;
 use futures::{StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use runtime_acceleration::acceleration::StaleIfError;
@@ -1859,7 +1859,7 @@ pub fn spawn_batched_cache_write_task(
     mut rx: CacheWriteReceiver,
     accelerator: Arc<dyn TableProvider>,
     dataset: TableReference,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     in_flight_revalidations: InFlightRevalidations,
     last_updated_at: Arc<AtomicI64>,
     runtime_status: Arc<RuntimeStatus>,
@@ -1931,7 +1931,7 @@ async fn flush_cache_writes(
     buffer: &mut Vec<CacheWriteRequest>,
     accelerator: &Arc<dyn TableProvider>,
     dataset_name: &str,
-    accelerator_write_mutex: &Arc<Mutex<()>>,
+    accelerator_write_mutex: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     in_flight_revalidations: &InFlightRevalidations,
     last_updated_at: &Arc<AtomicI64>,
     health: &mut CacheWriteHealth,
@@ -2605,7 +2605,7 @@ impl CacheRefreshHelper {
         session_state: Arc<SessionState>,
         dataset_name: &str,
         ttl: Duration,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
         in_flight_revalidations: InFlightRevalidations,
         cache_write_tx: CacheWriteSender,
     ) -> DataFusionResult<usize> {
@@ -4520,7 +4520,7 @@ pub struct CachingAccelerationScanExec {
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// Tracks in-flight revalidation requests to avoid duplicate upstream requests during SWR window
     in_flight_revalidations: InFlightRevalidations,
     /// Child accelerators that should receive cached data when this parent stores new cache entries
@@ -4546,7 +4546,7 @@ impl CachingAccelerationScanExec {
         filters: Vec<Expr>,
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
         in_flight_revalidations: InFlightRevalidations,
         synchronized_children: SynchronizedChildren,
         batch_write_tx: CacheWriteSender,
@@ -5484,7 +5484,11 @@ mod pool_tests {
     fn target(
         pool: &Arc<dyn MemoryPool>,
         stored: Vec<RecordBatch>,
-    ) -> (SynchronizedCacheTarget, ChangeSink, Arc<Mutex<()>>) {
+    ) -> (
+        SynchronizedCacheTarget,
+        ChangeSink,
+        Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) {
         let accelerator = table(stored);
         let dataset = TableReference::bare("pool_test");
         let backend = ChangeSinkContext::new(dataset.clone(), Arc::clone(&accelerator));
@@ -7272,7 +7276,7 @@ mod tests {
             filters,
             None,
             None,
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             in_flight,
             Arc::new(tokio::sync::RwLock::new(Vec::new())),
             tx,
@@ -7524,7 +7528,8 @@ mod tests {
         in_flight_revalidations: &InFlightRevalidations,
     ) -> (CacheWriteSender, tokio::task::JoinHandle<()>) {
         let (tx, rx) = create_cache_write_channel();
-        let accelerator_write_mutex = Arc::new(Mutex::new(()));
+        let accelerator_write_mutex =
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
         let last_updated_at = Arc::new(AtomicI64::new(0));
         let handle = spawn_batched_cache_write_task(
             rx,
@@ -10253,7 +10258,7 @@ mod tests {
                     test_session_state(),
                     "test_dataset",
                     Duration::from_secs(1),
-                    Arc::new(Mutex::new(())),
+                    Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                     in_flight,
                     create_cache_write_channel().0,
                 )
@@ -10477,7 +10482,7 @@ mod tests {
             test_session_state(),
             "test_dataset",
             Duration::from_secs(1),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             Arc::clone(&in_flight),
             create_cache_write_channel().0,
         )
@@ -10588,7 +10593,7 @@ mod tests {
             test_session_state(),
             "test_dataset",
             Duration::from_secs(1),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             create_cache_write_channel().0,
         )
@@ -10876,7 +10881,7 @@ mod tests {
             filters,
             None,
             None,
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             in_flight,
             Arc::new(tokio::sync::RwLock::new(Vec::new())),
             tx,
@@ -11348,7 +11353,7 @@ mod tests {
                 filters.clone(),
                 None,
                 None,
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                 in_flight,
                 Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 tx,
@@ -11555,7 +11560,7 @@ mod tests {
                 filters,
                 None,
                 None,
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                 Arc::clone(&in_flight_revalidations),
                 Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 batch_write_tx.clone(),
@@ -12059,7 +12064,7 @@ mod write_path_tests {
             rx,
             Arc::clone(accelerator),
             TableReference::bare("test_dataset"),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             Arc::new(AtomicI64::new(0)),
             RuntimeStatus::new(),

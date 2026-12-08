@@ -216,7 +216,8 @@ async fn test_snapshot_interval_serializes_with_accelerator_writes() -> anyhow::
         Arc::new(MemTable::try_new(schema, vec![vec![accelerator_batch]])?);
 
     let refresh = Refresh::new(RefreshMode::Full);
-    let accelerator_write_mutex = Arc::new(Mutex::new(()));
+    let accelerator_write_mutex =
+        Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
     let mut refresher = Refresher::new(
         status::RuntimeStatus::new(),

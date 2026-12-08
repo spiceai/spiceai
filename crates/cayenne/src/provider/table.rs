@@ -3703,6 +3703,12 @@ pub struct CayenneTableProvider {
     ///
     /// Shared across writer clones.
     held_publishes: Arc<tokio::sync::watch::Sender<UnpublishedScopes>>,
+    /// The order inline writes publish in: the order they were made. Readers
+    /// see a write's new rows once `published_inlined_seq` passes them, and
+    /// the entries it replaced until its own publish, so a write publishing
+    /// before an earlier one would show the earlier write's new rows beside
+    /// the rows they replace. Shared across writer clones.
+    publish_order: Arc<PublishOrder>,
     /// Keys that writes whose publish waits for their scope's commit tombstone,
     /// by hold: the deletion index takes them only at the publish, while a later
     /// upsert must treat them as tombstoned already (a re-insert over a
@@ -13527,6 +13533,7 @@ impl CayenneTableProvider {
             inlined_tombstones_awaiting_publish: Arc::new(ParkingMutex::new(HashSet::new())),
             inlined_entries_awaiting_publish: Arc::new(ParkingMutex::new(HashMap::new())),
             held_publishes: Arc::new(tokio::sync::watch::Sender::new(UnpublishedScopes::default())),
+            publish_order: Arc::new(PublishOrder::default()),
             unpublished_key_deletes: Arc::new(ParkingMutex::new(Vec::new())),
             pending_durable_tombstone_flips: Arc::new(ParkingMutex::new(Vec::new())),
             pending_tombstone_deltas: Arc::new(
@@ -16129,6 +16136,7 @@ impl CayenneTableProvider {
             ),
             inlined_entries_awaiting_publish: Arc::clone(&self.inlined_entries_awaiting_publish),
             held_publishes: Arc::clone(&self.held_publishes),
+            publish_order: Arc::clone(&self.publish_order),
             unpublished_key_deletes: Arc::clone(&self.unpublished_key_deletes),
             pending_durable_tombstone_flips: Arc::clone(&self.pending_durable_tombstone_flips),
             pending_tombstone_deltas: Arc::clone(&self.pending_tombstone_deltas),
@@ -27572,6 +27580,7 @@ impl CayenneTableProvider {
             tokio::task::yield_now().await;
             let result = async {
                 let _write_guard = table.write_lock.lock().await;
+                table.wait_for_sealed_publishes().await;
                 table
                     .checkpoint_inlined_data_if_memtable_pressure_exceeded()
                     .await
@@ -39117,18 +39126,23 @@ impl CayenneTableProvider {
         &self,
         publish: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
+        // Taken under the write lock, as the write's sequences were.
+        let turn = Arc::new(PublishTurn::take(&self.publish_order));
         let Some(scope) = crate::catalog::same_record_scope_id()
             .filter(|_| crate::catalog::commit_left_to_scope_owner())
         else {
+            turn.wait().await;
             publish.await;
             return;
         };
         let release = Arc::new(self.hold_unpublished(scope, UnpublishedKind::Publish));
         let run = {
             let release = ReleaseHeldPublish(Arc::clone(&release));
+            let turn = Arc::clone(&turn);
             Box::pin(async move {
                 // Released when the publish ends, or if it is dropped unfinished.
                 let _release = release;
+                turn.wait().await;
                 publish.await;
             })
         };
@@ -39137,6 +39151,7 @@ impl CayenneTableProvider {
             table.mark_publication_outcome_unknown();
             table.clear_cached_pk_keyset();
             release.release();
+            drop(turn);
         });
         if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
             run.await;
@@ -39162,6 +39177,37 @@ impl CayenneTableProvider {
     pub(crate) fn scope_has_unpublished_changes(&self) -> bool {
         crate::catalog::same_record_scope_id()
             .is_some_and(|scope| self.held_publishes.borrow().holds(scope))
+    }
+
+    /// Whether any same-record scope has a change to this table that is
+    /// buffered and not yet published, so the view readers see lacks it.
+    fn any_scope_has_unpublished_changes(&self) -> bool {
+        !self.held_publishes.borrow().by_scope.is_empty()
+    }
+
+    /// Mark `scope` as writing nothing more to this table: what it holds
+    /// unpublished waits only for its commit, which needs no table lock.
+    pub(crate) fn seal_unpublished(&self, scope: u64) {
+        self.held_publishes.send_if_modified(|scopes| {
+            scopes.by_scope.contains_key(&scope) && scopes.sealed.insert(scope)
+        });
+    }
+
+    /// Under `write_lock`, wait for the unpublished changes of sealed scopes
+    /// to publish, so an inline flush under constant grouped writes is not
+    /// deferred forever. No scope adds a change while the lock is held. Returns
+    /// at once when a scope that may still write holds a change, or a staged
+    /// tombstone is unpublished: the flush defers then, as before.
+    async fn wait_for_sealed_publishes(&self) {
+        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let mut scopes = self.held_publishes.subscribe();
+        let _ = tokio::time::timeout(
+            STAGED_WRITE_DRAIN_TIMEOUT,
+            scopes.wait_for(|scopes| scopes.by_scope.is_empty() || !scopes.all_sealed()),
+        )
+        .await;
     }
 
     /// Wait until no other same-record scope has a write whose publish waits
@@ -39340,24 +39386,27 @@ impl CayenneTableProvider {
     }
 
     /// The inline view a write reads to rewrite the entries holding keys it
-    /// replaces. Inside a same-record scope with changes of its own not yet
-    /// published, that is the catalog's buffered state with every tombstone it
-    /// holds applied: what readers see once the scope's earlier writes publish.
-    /// Elsewhere it is the view readers see.
+    /// replaces. While any same-record scope holds a change to this table not
+    /// yet published, that is the catalog's buffered state with every tombstone
+    /// it holds applied: what readers see once those changes commit and
+    /// publish. Elsewhere it is the view readers see, which then holds every
+    /// change: a write outside a scope commits and publishes under the write
+    /// lock this write holds.
     async fn writer_inlined_view(&self) -> Result<Arc<Vec<Arc<InlinedViewEntry>>>> {
-        if !self.scope_has_unpublished_changes() {
+        if !self.any_scope_has_unpublished_changes() {
             return self.cached_inlined_view().await;
         }
-        let entries = self
-            .catalog
-            .get_inlined_data(&self.table_metadata.table_id)
-            .await?;
+        let entries = crate::catalog::read_buffered(
+            self.catalog.get_inlined_data(&self.table_metadata.table_id),
+        )
+        .await?;
         if entries.is_empty() {
             return Ok(Arc::new(Vec::new()));
         }
-        let deletions = self
-            .load_inlined_deletion_maps_for(InlinedViewFor::Writer)
-            .await?;
+        let deletions = crate::catalog::read_buffered(
+            self.load_inlined_deletion_maps_for(InlinedViewFor::Writer),
+        )
+        .await?;
         let mut view = Vec::with_capacity(entries.len());
         for entry in entries {
             view.push(Arc::new(
@@ -39409,12 +39458,16 @@ impl CayenneTableProvider {
 
         // --- Past this point, inlining WILL proceed (all size checks passed). ---
 
-        // The rewrite below reads the inline view readers see, so an inline
-        // write whose publish still waits for its commit must publish first.
-        self.wait_for_held_publishes().await?;
-
         let has_file_deletions =
             !file_deleted_pk_i64.is_empty() || !file_deleted_row_keys.is_empty();
+
+        // The rewrite below reads the writer view, which holds every change
+        // another scope buffered and has not published, so only a write that
+        // also deletes file rows waits for those to publish: its delete reads
+        // the file deletion state, which a change reaches only at its publish.
+        if has_file_deletions {
+            self.wait_for_held_publishes().await?;
+        }
 
         // Lever B2 + I5: allocate the file-deletion sequence and the inline-row
         // sequence from the SAME in-memory allocator as ONE contiguous block, so
@@ -39608,12 +39661,12 @@ impl CayenneTableProvider {
         Ok((*self.inlined_cache.load().batches).clone())
     }
 
-    /// The inline rows a key-set rebuild folds in: inside a same-record scope
-    /// with changes of its own not yet published, the writer view, so the
-    /// scope's unpublished inline rows are in the key set its later writes
-    /// check; elsewhere the rows readers see.
+    /// The inline rows a key-set rebuild folds in: while any same-record scope
+    /// holds a change to this table not yet published, the writer view, so
+    /// those unpublished inline rows are in the key set later writes check;
+    /// elsewhere the rows readers see.
     async fn keyset_inlined_batches(&self) -> Result<Vec<RecordBatch>> {
-        if !self.scope_has_unpublished_changes() {
+        if !self.any_scope_has_unpublished_changes() {
             return self.read_inlined_batches_if_present().await;
         }
         Ok(self
@@ -51459,6 +51512,9 @@ pub(crate) struct UnpublishedScopes {
     /// Inline upserts and key deletes of every scope.
     publishes: u64,
     by_scope: HashMap<u64, ScopeUnpublished>,
+    /// Scopes that write no more and wait only for their commit
+    /// ([`CayenneTableProvider::seal_unpublished`]).
+    sealed: HashSet<u64>,
 }
 
 impl UnpublishedScopes {
@@ -51494,7 +51550,16 @@ impl UnpublishedScopes {
         }
         if own.is_empty() {
             self.by_scope.remove(&scope);
+            self.sealed.remove(&scope);
         }
+    }
+
+    /// Whether every scope with a change not yet published writes no more,
+    /// so each publishes once its commit lands.
+    fn all_sealed(&self) -> bool {
+        self.by_scope
+            .keys()
+            .all(|scope| self.sealed.contains(scope))
     }
 
     /// Whether `scope` has a change not yet published.
@@ -51521,6 +51586,60 @@ impl UnpublishedScopes {
         scope
             .and_then(|scope| self.by_scope.get(&scope))
             .is_some_and(|own| own.staged.iter().any(|held| held == staging))
+    }
+}
+
+/// The order a table's inline writes publish in (`publish_order`).
+#[derive(Debug)]
+pub(crate) struct PublishOrder {
+    next: AtomicU64,
+    /// Every turn up to `.0` has ended, and the turns in `.1` above it.
+    ended: tokio::sync::watch::Sender<(u64, std::collections::BTreeSet<u64>)>,
+}
+
+impl Default for PublishOrder {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(1),
+            ended: tokio::sync::watch::Sender::new((0, std::collections::BTreeSet::new())),
+        }
+    }
+}
+
+/// One write's turn to publish; ends when dropped, published or abandoned, so
+/// a write whose publish never runs does not hold up the writes after it.
+struct PublishTurn {
+    order: Arc<PublishOrder>,
+    turn: u64,
+}
+
+impl PublishTurn {
+    fn take(order: &Arc<PublishOrder>) -> Self {
+        Self {
+            order: Arc::clone(order),
+            turn: order.next.fetch_add(1, Ordering::AcqRel),
+        }
+    }
+
+    /// Wait until every earlier turn has ended.
+    async fn wait(&self) {
+        let mut ended = self.order.ended.subscribe();
+        // The sender lives in `order`, which this turn holds, so it never closes.
+        let _ = ended
+            .wait_for(|(through, _)| *through + 1 >= self.turn)
+            .await;
+    }
+}
+
+impl Drop for PublishTurn {
+    fn drop(&mut self) {
+        let turn = self.turn;
+        self.order.ended.send_modify(|(through, above)| {
+            above.insert(turn);
+            while above.remove(&(*through + 1)) {
+                *through += 1;
+            }
+        });
     }
 }
 

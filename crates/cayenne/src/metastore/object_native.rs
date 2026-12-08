@@ -27,6 +27,7 @@ use std::sync::Arc;
 mod catalog;
 mod domain;
 mod domain_catalog;
+mod group_commit;
 mod publish;
 mod registry;
 mod slot;
@@ -98,6 +99,10 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// It writes the log, and its head writer is lent to the commit in flight
+    /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
+    /// needs the writer runs until the commit returns it.
+    Lent,
 }
 
 /// How a catalog opens its logs. Internal; which instance writes a dataset is
@@ -206,6 +211,14 @@ struct Inner {
     /// next change to one of them made outside a deferred scope; another table's
     /// commit never publishes it.
     pending: Vec<Pending>,
+    /// The changes the commit in flight carries, while the head writer is lent to it.
+    in_flight: Option<group_commit::InFlight>,
+    /// The committed state, while [`Self::reader`] holds changes that have not
+    /// committed yet; `None` when it holds none. Reads that readers share are
+    /// served from it, so no reader sees a change before its commit.
+    committed: Option<Arc<DatasetStateReader>>,
+    /// Whether each buffered change committed, for the writes waiting on it.
+    outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
     /// Deletes the log's objects below its floor, off the commit path: at
@@ -221,6 +234,8 @@ struct Pending {
     /// Table ids, and `""` for changes no table owns.
     tables: std::collections::BTreeSet<String>,
     actions: Vec<Action>,
+    /// The [`group_commit::BufferOutcomes`] ids of the changes merged into it.
+    ids: Vec<u64>,
 }
 
 /// Head-log tuning for a native catalog.

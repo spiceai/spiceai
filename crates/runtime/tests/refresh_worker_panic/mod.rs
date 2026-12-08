@@ -36,7 +36,7 @@ use runtime::component::dataset::acceleration::RefreshMode;
 use runtime::federated::FederatedTable;
 use runtime::status;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Duration, timeout};
 
 /// Distinct, non-sequential request ids: a completion is reported under the id
@@ -167,7 +167,7 @@ async fn refresh_worker_recovers_from_panic() -> Result<(), String> {
         refresh_state,
         accelerator_provider,
         Handle::current(),
-        Arc::new(Mutex::new(())),
+        Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
     )
     .build();
 
@@ -303,7 +303,7 @@ fn append_refresh_runner(
         Arc::new(RwLock::new(refresh)),
         Arc::clone(&accelerator) as Arc<dyn TableProvider>,
         Handle::current(),
-        Arc::new(Mutex::new(())),
+        Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
     )
     .with_semaphore(semaphore)
     .build();

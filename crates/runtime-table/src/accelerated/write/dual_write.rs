@@ -1368,7 +1368,7 @@ mod tests {
         use runtime_component::dataset::acceleration::RefreshMode;
         use runtime_table_partition::expression::PartitionedBy;
         use runtime_table_partition::provider::PartitionTableProvider;
-        use tokio::sync::{Mutex, RwLock, mpsc};
+        use tokio::sync::{RwLock, mpsc};
         use tokio::task::JoinHandle;
         use tokio_stream::wrappers::ReceiverStream;
 
@@ -1523,7 +1523,7 @@ mod tests {
                     None,
                     None,
                     tokio::runtime::Handle::current(),
-                    Arc::new(Mutex::new(())),
+                    Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                 ));
                 match shape {
                     Shape::Partitioned => {

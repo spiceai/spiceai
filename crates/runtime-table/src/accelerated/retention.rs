@@ -37,7 +37,6 @@ use runtime_object_store::registry::default_runtime_env;
 use search::index::compound::{CompoundSearchIndex, CompoundVectorIndex};
 use spice_table::{Index, LayerWalk, peel_to, resolve_keys_matching_predicate};
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
 
 /// Peels to the provider a retention delete must execute against, bypassing
 /// `IndexLayer::delete_from`'s index-aware handling — retention needs the
@@ -213,7 +212,7 @@ impl super::AcceleratedTable {
         retention: Retention,
         caching: Option<Arc<Caching>>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) {
         let mut interval_timer = tokio::time::interval(retention.check_interval);
         interval_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -516,7 +515,7 @@ mod tests {
             retention,
             caching,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         ));
 
         // Wait for retention to run

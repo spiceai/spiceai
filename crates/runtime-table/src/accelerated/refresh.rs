@@ -52,7 +52,6 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
@@ -946,7 +945,7 @@ pub struct Refresher {
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -992,7 +991,7 @@ impl Refresher {
         cpu_runtime: Option<Handle>,
         cdc_apply_runtime: Option<Handle>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -2932,7 +2931,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3218,7 +3217,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3324,7 +3323,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.caching(&Some(Arc::clone(&caching)));
@@ -3464,7 +3463,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.checkpointer(Some(MockCheckpointer::new_arc(
@@ -3662,7 +3661,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.set_initial_status(Some(status::ComponentStatus::Ready));
         refresher
@@ -3727,7 +3726,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
 
         refresher.with_refresh_completion(refresh_completion.clone());
@@ -3936,7 +3935,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4088,7 +4087,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4224,7 +4223,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4430,7 +4429,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());

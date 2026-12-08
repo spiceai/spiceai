@@ -1,0 +1,391 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Group commit: one commit in flight at a time, carrying every buffered
+//! change due when it begins.
+//!
+//! A write buffers its changes, then waits for the commit that carries them.
+//! While a commit is in flight its head writer is lent to it
+//! ([`super::Head::Lent`]), and other writes keep buffering; the next commit
+//! carries everything they buffered meanwhile. So the number of commits no
+//! longer grows with the number of concurrent writes.
+//!
+//! Each buffered change has an id. Every path that commits or drops buffered
+//! changes records their outcome here: a group commit, a commit made at once
+//! outside a deferred scope, a transaction's commit, and a reload that drops
+//! what never committed. A write is acknowledged only once every change it
+//! waited for is recorded as committed. A change with no recorded outcome
+//! that is no longer buffered or in flight fails the write: it is never
+//! taken as committed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use object_store_occ::headlog::{Outcome, PreparedAttempt, Writer};
+use prost::Message;
+use tokio::sync::Notify;
+
+use super::{
+    Domain, Head, Inner, Pending, Stop, UnresolvedAttempt, fenced_message, invalid, subject,
+};
+use crate::catalog::{CatalogError, CatalogResult};
+use cayenne_metastore_actions::Record;
+
+/// How many decided outcomes are kept for writes still waiting on them. A
+/// write that finds its change's outcome dropped fails rather than guess.
+const OUTCOMES_KEPT: usize = 65_536;
+
+/// The outcome of each buffered change, by id.
+pub(super) struct BufferOutcomes {
+    next: u64,
+    /// `None` for committed, `Some(message)` for a change that will never commit.
+    decided: BTreeMap<u64, Option<Arc<str>>>,
+    /// Notified whenever an outcome is recorded.
+    pub(super) changed: Arc<Notify>,
+}
+
+impl Default for BufferOutcomes {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            decided: BTreeMap::new(),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl BufferOutcomes {
+    /// A new id for a buffered change.
+    pub(super) fn allocate(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    pub(super) fn committed(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.record(ids, None.as_ref());
+    }
+
+    pub(super) fn failed(&mut self, ids: impl IntoIterator<Item = u64>, why: &str) {
+        self.record(ids, Some(&Arc::from(why)));
+    }
+
+    fn record(&mut self, ids: impl IntoIterator<Item = u64>, outcome: Option<&Arc<str>>) {
+        let mut any = false;
+        for id in ids {
+            self.decided.insert(id, outcome.cloned());
+            any = true;
+        }
+        while self.decided.len() > OUTCOMES_KEPT {
+            self.decided.pop_first();
+        }
+        if any {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+/// The changes a commit in flight carries.
+pub(super) struct InFlight {
+    pub(super) tables: BTreeSet<String>,
+    pub(super) ids: BTreeSet<u64>,
+}
+
+/// A commit in flight, holding the head writer lent to it.
+struct Flight {
+    record: Record,
+    attempt: PreparedAttempt,
+    writer: Box<Writer>,
+    ids: Vec<u64>,
+}
+
+/// Whether a write's changes are committed yet.
+enum Waited {
+    Committed,
+    Waiting { due: bool },
+}
+
+fn due_for(buffer: &Pending, table: Option<&str>) -> bool {
+    table.is_none_or(|table| buffer.tables.contains(table) || buffer.tables.contains(""))
+}
+
+impl Inner {
+    /// The ids of the changes a flush for `table` commits, buffered or in
+    /// flight: every change of the table, and the changes no table owns.
+    fn due_ids(&self, table: Option<&str>) -> BTreeSet<u64> {
+        let mut ids: BTreeSet<u64> = self
+            .pending
+            .iter()
+            .filter(|buffer| due_for(buffer, table))
+            .flat_map(|buffer| buffer.ids.iter().copied())
+            .collect();
+        if let Some(flight) = &self.in_flight
+            && table.is_none_or(|table| flight.tables.contains(table) || flight.tables.contains(""))
+        {
+            ids.extend(flight.ids.iter().copied());
+        }
+        ids
+    }
+
+    /// Where the changes `ids` stand. A change with no outcome that is
+    /// neither buffered nor in flight was dropped without one recorded, so the
+    /// write fails rather than be acknowledged.
+    fn waited(&self, ids: &BTreeSet<u64>) -> CatalogResult<Waited> {
+        let mut waiting = false;
+        let mut due = false;
+        for id in ids {
+            match self.outcomes.decided.get(id) {
+                Some(None) => {}
+                Some(Some(why)) => {
+                    return Err(CatalogError::InvalidOperationNoSource {
+                        message: why.to_string(),
+                    });
+                }
+                None => {
+                    let buffered = self.pending.iter().any(|b| b.ids.contains(id));
+                    let flying = self
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|flight| flight.ids.contains(id));
+                    if !buffered && !flying {
+                        return Err(CatalogError::InvalidOperationNoSource {
+                            message: format!(
+                                "{} lost track of whether a change committed, so the write was not acknowledged; retry it.",
+                                subject(&self.dataset)
+                            ),
+                        });
+                    }
+                    waiting = true;
+                    due |= buffered;
+                }
+            }
+        }
+        Ok(if waiting {
+            Waited::Waiting { due }
+        } else {
+            Waited::Committed
+        })
+    }
+
+    /// Take the buffers due for `table` into one record, prepare its commit,
+    /// and lend the head writer to it, so changes keep buffering while it is
+    /// in flight. `None` when nothing is due.
+    async fn begin_flight(&mut self, table: Option<&str>) -> CatalogResult<Option<Flight>> {
+        self.ensure_accepting()?;
+        self.writer()?;
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|buffer| due_for(buffer, table));
+        self.pending = kept;
+        if due.is_empty() {
+            return Ok(None);
+        }
+        let mut tables = BTreeSet::new();
+        let mut ids = Vec::new();
+        let mut actions = Vec::new();
+        for buffer in due {
+            tables.extend(buffer.tables);
+            ids.extend(buffer.ids);
+            actions.extend(buffer.actions);
+        }
+        let record = Record {
+            committed_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
+            actions,
+        };
+        let prepared = self
+            .writer_mut()?
+            .prepare_group(vec![record.encode_to_vec().into()])
+            .await;
+        let attempt = match prepared {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                // Nothing was sent. The changes are applied here and will
+                // never commit, so the log stops as an unknown outcome does,
+                // and is reopened from what committed.
+                let error = self.unresolved(&error.to_string());
+                self.fail_all(ids, &error.to_string());
+                return Err(error);
+            }
+        };
+        let Head::Writer(writer) = std::mem::replace(&mut self.head, Head::Lent) else {
+            return Err(invalid("the head writer was not available for a commit"));
+        };
+        self.in_flight = Some(InFlight {
+            tables,
+            ids: ids.iter().copied().collect(),
+        });
+        Ok(Some(Flight {
+            record,
+            attempt,
+            writer,
+            ids,
+        }))
+    }
+
+    /// Return the lent writer and record the commit's outcome.
+    async fn end_flight(&mut self, flight: Flight, outcome: CatalogResult<Outcome>) {
+        let Flight {
+            record,
+            attempt,
+            writer,
+            ids,
+        } = flight;
+        self.head = Head::Writer(writer);
+        self.in_flight = None;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                let error = self.unresolved(&error.to_string());
+                self.fail_all(ids, &error.to_string());
+                return;
+            }
+        };
+        match outcome {
+            Outcome::Accepted { commit } => {
+                self.accepted(commit, record).await;
+                self.outcomes.committed(ids);
+            }
+            Outcome::Unresolved => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                let error = self.unresolved("the outcome was unresolved");
+                self.fail_all(ids, &error.to_string());
+            }
+            Outcome::Fenced { .. } | Outcome::Rejected => {
+                tracing::info!("{}", fenced_message(&self.dataset));
+                self.stop = Some(Stop::Fenced);
+                let message = format!(
+                    "{} The change was not saved (the commit was {outcome:?}).",
+                    fenced_message(&self.dataset)
+                );
+                self.fail_all(ids, &message);
+                if let Err(error) = self.reload_committed().await {
+                    tracing::debug!(
+                        "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
+                        subject(&self.dataset)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A commit failed: its changes, and every change buffered after them,
+    /// which this node applied on top of them, will never commit.
+    fn fail_all(&mut self, ids: Vec<u64>, why: &str) {
+        let buffered: Vec<u64> = self
+            .pending
+            .iter()
+            .flat_map(|buffer| buffer.ids.iter().copied())
+            .collect();
+        self.outcomes.failed(ids.into_iter().chain(buffered), why);
+    }
+
+    /// What a flush with nothing left to wait for returns, as
+    /// [`Self::flush`] and [`Self::flush_table`] do: a full flush on a replica
+    /// succeeds, and otherwise a log that accepts no change refuses.
+    fn flush_settled(&self, table: Option<&str>) -> CatalogResult<()> {
+        if table.is_none() && self.stop == Some(Stop::Replica) {
+            return Ok(());
+        }
+        self.ensure_accepting()
+    }
+}
+
+impl Domain {
+    /// Commit the changes due for `table` (every change when `None`), joining
+    /// the commit in flight or the next one instead of committing alone.
+    /// Returns once every change that was due when it was called committed.
+    pub(super) async fn group_flush(&self, table: Option<&str>) -> CatalogResult<()> {
+        let mut watched: Option<BTreeSet<u64>> = None;
+        loop {
+            let mut inner = self.inner.take_for_flush().await;
+            let changed = Arc::clone(&inner.outcomes.changed);
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let ids = watched.get_or_insert_with(|| inner.due_ids(table));
+            let due = match inner.waited(ids)? {
+                Waited::Committed => return inner.flush_settled(table),
+                Waited::Waiting { due } => due,
+            };
+            if inner.in_flight.is_some() || !due {
+                drop(inner);
+                notified.await;
+                continue;
+            }
+            let Some(flight) = inner.begin_flight(table).await? else {
+                continue;
+            };
+            self.inner.begin_lending();
+            let attempts = inner.config.publish_attempts;
+            let base = inner.config.retry_delay;
+            let dataset = Arc::clone(&inner.dataset);
+            drop(inner);
+            let slot = Arc::clone(&self.inner);
+            // Spawned, so a cancelled caller cannot strand the lent writer.
+            let commit = tokio::spawn(async move {
+                let mut flight = flight;
+                let outcome = publish_lent(
+                    &mut flight.writer,
+                    &flight.attempt,
+                    attempts,
+                    base,
+                    &dataset,
+                )
+                .await;
+                let mut inner = slot.take_for_flush().await;
+                inner.end_flight(flight, outcome).await;
+                drop(inner);
+                slot.end_lending();
+            });
+            if let Err(error) = commit.await {
+                return Err(invalid(format!("a commit did not finish: {error}")));
+            }
+        }
+    }
+}
+
+/// [`Inner::publish`] for a writer lent to a commit in flight: the same
+/// retries of the same bytes under the same condition, without the state.
+async fn publish_lent(
+    writer: &mut Writer,
+    attempt: &PreparedAttempt,
+    attempts: u32,
+    base: std::time::Duration,
+    dataset: &str,
+) -> CatalogResult<Outcome> {
+    let mut outcome = writer.commit(attempt).await;
+    for retry in 1..=attempts {
+        let error = match outcome {
+            Ok(Outcome::Unresolved) => "the outcome was unresolved".to_string(),
+            Ok(final_outcome) => return Ok(final_outcome),
+            Err(error) => error.to_string(),
+        };
+        let delay = base.saturating_mul(2_u32.pow(retry.min(6)));
+        tracing::warn!(
+            "{} could not confirm a commit ({error}), so it is checking whether the commit landed and retrying it in {} ms (attempt {retry} of {attempts})",
+            subject(dataset),
+            delay.as_millis()
+        );
+        tokio::time::sleep(delay).await;
+        outcome = writer.resolve(attempt).await;
+    }
+    outcome.map_err(invalid)
+}

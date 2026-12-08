@@ -331,7 +331,7 @@ fn create_test_accelerator(num_rows: usize) -> anyhow::Result<Arc<dyn TableProvi
 /// Run queries against the accelerator, measuring latency
 async fn run_query_workload(
     accelerator: &Arc<dyn TableProvider>,
-    accelerator_write_mutex: &Arc<Mutex<()>>,
+    accelerator_write_mutex: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     stop_signal: &Arc<AtomicBool>,
     require_lock: bool,
 ) -> ContentionMetrics {
@@ -385,7 +385,7 @@ async fn run_snapshot_workload(
     snapshot_manager: &Arc<SnapshotManager>,
     checkpointer: &Arc<dyn DatasetCheckpointer>,
     accelerator: &Arc<dyn TableProvider>,
-    accelerator_write_mutex: &Arc<Mutex<()>>,
+    accelerator_write_mutex: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     federated_schema: &Arc<Schema>,
     stop_signal: &Arc<AtomicBool>,
     snapshot_interval: Duration,
@@ -488,7 +488,8 @@ async fn test_snapshot_lock_contention_effect_on_queries() -> anyhow::Result<()>
 
     // Create accelerator with 10k rows
     let accelerator = create_test_accelerator(10_000)?;
-    let accelerator_write_mutex = Arc::new(Mutex::new(()));
+    let accelerator_write_mutex =
+        Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
     let snapshot_manager = Arc::new(
         SnapshotManager::try_new(
@@ -786,7 +787,8 @@ async fn run_engine_contention_test(engine_type: EngineType) -> anyhow::Result<(
 
     let checkpointer: Arc<dyn DatasetCheckpointer> =
         Arc::new(DelayedMockCheckpointer::new(Duration::from_millis(5)));
-    let accelerator_write_mutex = Arc::new(Mutex::new(()));
+    let accelerator_write_mutex =
+        Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
     // Run baseline (no snapshots)
     let baseline_duration = Duration::from_secs(3);
