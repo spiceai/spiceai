@@ -1,0 +1,296 @@
+# cache-bench
+
+Measures the Cayenne node disk cache as it ships: `object_store_cache::NodeCache`,
+bound to a location the way `spiced` binds it (`cayenne::disk_cache::DiskCacheBinding`:
+data files and deletion vectors are cached, everything else passes through),
+in front of an object store. Every disk arm runs the shipped code; nothing in
+this crate models the cache.
+
+- `workload <kind>` drives the cache through its `ObjectStore` interface:
+  reads with `get_range`, uploads with `put` and multipart, so read-through and
+  write-through both run as in `spiced`. Load is open loop at a fixed offered
+  rate. One JSON line per phase.
+- `a14` reads synthetic metastore objects and footer regions with the cold-open
+  request pattern, from the modeled store or a filled cache.
+- `suite` runs a TOML suite (arms × steps × repetitions, with an A/A pair) into
+  a results directory; `report` turns results into Markdown tables with ranges
+  and the A/A noise floor.
+- `generate`, `ingest` and `upload` write TPC-H `lineitem` as Vortex files and
+  put them in a bucket (no workload here reads them yet).
+
+`spiced` runs remain the evidence for a change to the product; this tool
+explains them, sweeps settings that are not user surface, and repeats a
+scenario in minutes.
+
+## Quick start
+
+```bash
+cargo build -p cache-bench --release
+B=target/release/cache-bench
+
+# Point lookups: cold (first lookup of each key), warm, after a restart.
+$B workload lookup --store mem --files 8 --file-mib 32 --keys 4096 --secs 10
+
+# Hot lookups with scans of other files running during them, cache 256 MiB.
+$B workload scan-hot --store mem --file-mib 64 --disk-mb 256 --phase-scale 0.3
+
+# The mixed workload at a tenth of its size.
+$B workload mix --store mem --size-scale 0.1 --warm-secs 10 --secs 20 --disk-mb 768
+
+# A recorded access log, 4× faster than recorded.
+$B workload replay --store mem --speed 4 \
+  --log /path/to/access.log
+
+# A suite with its report.
+$B suite tools/cache-bench/suites/canary-slow-read.toml --store mem
+```
+
+Add `--out results.jsonl` to append the lines to a file (stdout always gets
+them), and `--name`, `--label`, `--tag` to label them.
+
+## The store
+
+| `--store` | objects live in | latency added (`--profile`, default) |
+|---|---|---|
+| `mem` | process memory, written at the start of each run | `s3` |
+| `dir` | `--data-dir` (`CACHE_BENCH_DATA_DIR`); kept across runs, rewritten only when a size differs | `s3` |
+| `s3` | an S3-compatible bucket (`--endpoint`, `--bucket`, `--prefix`, `AWS_*` credentials) | `none` |
+
+The latency model (`src/modeled.rs`), per GET: first byte log-normal, then the
+payload at 90 MB/s per request on one 1,250 MB/s link shared in call order.
+
+| profile | first byte | note |
+|---|---|---|
+| `s3` | median 25 ms, P99 100 ms | |
+| `s3tail` | as `s3`, and 1 % of GETs wait 2–10 s | heavy tail |
+| `express` | median 4 ms, P99 10 ms | |
+| `none` | nothing | for a real endpoint, or for counting only |
+
+HEAD and LIST pay the first byte; PUT and multipart pass through unmodeled. The
+model has no throttling, retries or connection setup, so it is kinder than S3
+at the tail. The store layer counts GETs, bytes, HEADs, PUTs, and refetches: a
+GET of a block (at the cache's block size) an earlier GET already fetched.
+
+The cache's volume is fixed and roomy (1 PiB free), so `--disk-mb` alone sets
+its capacity whatever the machine's free space. Its directory is a fresh
+temporary directory per run unless `--cache-dir` is given.
+
+### Against RustFS
+
+```bash
+docker run -d --name cache-bench-rustfs -p 9000:9000 \
+  -e RUSTFS_ACCESS_KEY=cachebench -e RUSTFS_SECRET_KEY=cachebench-secret \
+  rustfs/rustfs:1.0.0 /data
+export AWS_ACCESS_KEY_ID=cachebench AWS_SECRET_ACCESS_KEY=cachebench-secret AWS_REGION=us-east-1
+aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://cache-bench
+$B workload mix --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench \
+  --size-scale 0.1 --warm-secs 10 --secs 20 --disk-mb 768
+```
+
+The first run writes the workload's objects (skipped later when the sizes
+match). Profile `none` is the default on `s3`; put a latency proxy (toxiproxy)
+in front of the endpoint for network latency, or add `--profile s3` for the
+model on top.
+
+## Workloads
+
+Every object's bytes follow from its path, so every byte read is checked
+against the source; a run with a wrong byte fails. Objects are named as
+Cayenne names them (`<root>/cayenne/v1/datasets/<table>/data/g<gen>/<n>.vortex`,
+deletion vectors under `deletions/…arrow`), so the shipped binding decides
+what is cached. A request's latency counts from when it was due, not when it
+was sent. Lookup reads of 4–64 KiB are lookup-class; requests slower than
+`--timeout-ms` (10 s) are counted as timeouts, not samples.
+
+### `lookup`: first and warm lookups
+
+`--keys` (16,384) fixed positions of 4–64 KiB (`--read-kib-min/max`) in
+`--files` (16) files of `--file-mib` (64). Phases:
+
+- `cold`: each key once, in a fresh cache, at `--rate` (2,000/s): every lookup is a first lookup (block-size question: what a miss costs);
+- `warm`: random keys for `--secs` (30);
+- `restart` (`--restart on`): the cache is closed and opened again on its directory (`open_secs`), then as `warm`. `--page-cache evict` drops the cache's files from the OS page cache first (macOS).
+
+Budget default 2,048 MiB.
+
+### `scan-hot`: a scan during hot lookups, cache smaller than the data
+
+`--files` (8) of `--file-mib` (184); 16,384 hot positions of 4–64 KiB in the
+first `--hot-files` (2) files, looked up at `--rate` (2,000/s) from `hot-warm`
+to the end. Phases: `scan-0` (a cold scan of the other files, no lookups),
+`hot-warm` (30 s), `hot-steady` (30 s), then `--scans` (3) times: `scan-<i>`
+(a full scan of the other files, 16 MiB reads, 8 in flight, lookups running),
+`after-<i>` (15 s) and `late-<i>` (30 s). `--phase-scale` multiplies the
+timed phases. Budget default 512 MiB. Refetched MiB per scan phase is the hot
+data the scan pushed out.
+
+### `mix`: several tables, reads and writes together
+
+The layout study's mixed workload. At `--size-scale 1`:
+
+| table | files × size | role |
+|---|---|---|
+| `a` | 12 × 128 MiB | analytical reads (2 of 3 queries) |
+| `b` | 8 × 64 MiB | lookups, analytical reads (1 of 3 queries) |
+| `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
+| `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` (15) by uploads through the cache, then the old generation evicted (`evict_unreferenced`) and deleted |
+| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups on the newest 16 |
+| `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
+
+Lookups at `--lookup-rate` (2,000/s) pick one of `b c d e f g` uniformly and a
+file 90 % of the time in its first quarter; sizes follow the recorded mix (62 %
+4–64 KiB, 35 % 64 KiB–1 MiB, 3 % 1–8 MiB), or 4–64 KiB with `--lookup-sizes
+small`. Analytical queries at `--query-rate` (0.5/s) read 4 runs of 1–16 MiB
+per file of their table, 8 in flight; class `query` is the whole query, class
+`analytical` each read. Uploads share `--write-mib-s` (32; the layout study's
+high rate was 256), half each to `e` and `f`, open loop. Phases `warm`
+(`--warm-secs`, 30) and `measured` (`--secs`, 60). Budget default 6,144 MiB.
+
+### `replay`: a recorded access log
+
+`--log` is an Envoy access log, one JSON object per line (`t` start time in
+seconds, `m`, `p` as `/<bucket>/<key>[?query]`, `r` Range, `in`, `out`, `c`):
+the format of the write-through study's logs
+(`/Volumes/envoy_ssd/agent-tasks/15971-node-disk-cache/write-through/runs/*/access*.log`).
+Replayed at their recorded start times divided by `--speed`: successful
+requests on data files and deletion vectors (ranged and whole GETs, HEADs,
+PUTs, multipart uploads with each part at its time, DELETEs). Metastore
+requests are left out. Objects read before the log uploads them are written
+first, sized by the furthest byte read. `--role writer` uploads through the
+cache; `--role reader` uploads past it (another node's files) and evicts
+deleted files as the reconciler does. `--limit-secs` replays the start only.
+Reads up to 1 MiB are class `lookup`, larger ones `analytical`. Limits: a log
+taken with the cache off holds what reached the store below that run's memory
+cache; open-loop replay cannot slow the requests that depended on a slow one,
+so queueing is understated.
+
+## Knobs (one at a time)
+
+| option | default | changes |
+|---|---|---|
+| `--arm disk\|none` | `disk` | `none`: the store alone, the no-cache baseline |
+| `--disk-mb` | per workload | the cache budget |
+| `--block-kib` | 1024 | block size |
+| `--slab-mib` | quarter of the budget, at most 256 | slab size |
+| `--eviction value-per-byte\|least-recently-read` | `value-per-byte` | which slab a reclaim takes first: least worth per byte by the read-frequency sketch (shipped), or the slab whose newest read is oldest |
+| `--write-through on\|off` | `on` | `off`: uploads through the cache are not copied into it |
+| `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |
+| `--merge on\|off` | `on` | `off`: one block per GET and one GET in flight (no merging of adjacent misses, no read-ahead) |
+
+They set `object_store_cache::testing::Tuning` (feature `test-util`, which
+this crate enables and `spiced` does not); the defaults are the shipped
+behaviour.
+
+## Canaries
+
+`--canary slow-read` adds 100 µs to every blocking read of the cache's disk
+(the slab store's read hook; a lookup reads one block per hook call).
+`--canary refetch` sends every 1,000th lookup to the store past the cache: one
+extra refetch per 1,000 lookups, exactly. Run a suite's canary
+(`suites/canary-*.toml`) before using the suite to decide anything smaller:
+a suite whose canary does not show beyond the A/A floor cannot see the effect.
+
+## Output
+
+One JSON line per run and phase:
+
+| field | meaning |
+|---|---|
+| `kind`, `name`, `arm`, `label`, `tag`, `seed` | the run |
+| `git`, `src` | the workspace commit and this crate's source hash |
+| `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, canary) |
+| `phase`, `secs` | |
+| `classes.<class>` | per request class (`lookup`, `analytical`, `query`, `scan`, `upload`): `offered`, `completed`, `offered_rps`, `achieved_rps`, `n`, `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`, `errors`, `timeouts`, `mib` |
+| `store_gets`, `store_get_bytes`, `store_heads`, `store_puts`, `store_put_bytes` | requests that reached the store in the phase |
+| `refetched_blocks`, `refetched_bytes` | of those GETs, blocks an earlier GET had fetched |
+| `cache` | the cache's counters in the phase (`null` on `--arm none`): `accesses`, `hits`, `hit_ratio` (blocks), `fetched_bytes`, `inserted_read_bytes`, `inserted_write_bytes`, `evicted_size_bytes`, `evicted_unreferenced_bytes`, `dropped_queue_full_bytes`, `dropped_no_room_bytes`, `dropped_changed_bytes`, errors and timeouts by kind; and at the phase's end `resident_bytes`, `used_bytes`, `capacity_bytes`, `entries` |
+| `verified_bytes`, `wrong_reads` | bytes checked against the source so far, reads that did not match (must be 0) |
+| `drained` | the phase's requests all ended before its line was written |
+| `open_secs` | `restart` phases: the reopen |
+
+A phase's line is written once the requests scheduled in it end, so a slow
+request is counted, not dropped at the boundary. The cache's own counters are
+read at phase boundaries, and it counts a read's accesses when the read starts
+and its hits when it ends, so a read in flight across a boundary can put a
+phase's `hit_ratio` slightly above 1 (seen: 1.0003).
+
+## Suites
+
+```toml
+name = "slab-size"
+repetitions = 5          # runs per arm; seeds are `seed + rep`
+aa = "shipped"           # this arm runs twice per repetition: the noise floor
+reference = "shipped"    # the arm the others are compared with
+
+[[arm]]
+name = "shipped"
+
+[[arm]]
+name = "slab16"
+args = ["--slab-mib", "16"]
+# bin = "/path/to/other/cache-bench"   # another build: A/B of a code change
+
+[[step]]
+kind = "scan-hot"
+args = ["--disk-mb", "2048"]
+seed = 1
+```
+
+`cache-bench suite FILE [--store …] [--profile …] [--out-dir …] [--dry-run]`
+runs every step on every arm per repetition, the arm order rotated each
+repetition, one fresh process per run, into
+`<out-dir>/<name>-<timestamp>/`: `results.jsonl`, `suite.toml`,
+`commands.txt`, `runs.log`, `src-<hash>/` and `report.md`.
+`suites/` holds the two canaries and an A/B template (`ab-build.toml`).
+
+## Reading a report
+
+- **Sources**: each source hash in the results against its snapshot.
+- **Wrong reads**: anything but 0 invalidates the results.
+- **Tail latency and counters**: per workload group, phase, class, arm and
+  repetition.
+- **Noise floor (A/A)**: per phase, class and metric (P99, refetched MiB,
+  store GETs), the largest difference between an arm and its A/A copy in the
+  same repetition.
+- **Comparisons**: each arm's median over repetitions (and range) against the
+  reference's, "no change" inside the noise floor.
+
+Counters (store GETs, refetched MiB) are deterministic per seed up to timing
+and are the primary signal for a code A/B; latency is secondary.
+
+## `a14`: cold opens
+
+`a14 gen --dir D` writes synthetic metastore objects (checkpoint root, tail
+batches, pages, deletion vectors, PK-index pages) and Vortex footer regions as
+sparse files; `a14 fill --dir D --cell C --cache-dir X` fills a cache with a
+cell (data files and deletion vectors only, as `spiced` caches);
+`a14 run --dir D --cell C --arm modeled|disk|disk-nopc --opens N --out F`
+reads the cell with the cold-open pattern (head; root and batches in
+parallel; pages; deletion vectors; 16 in flight), one JSON line per open.
+`disk` reopens the filled cache per open; `disk-nopc` drops its files from the
+page cache first. `a14 cells` lists the cells. Unlike `workload`, `a14` opens the cache on
+the real volume, as `spiced` does: on a nearly full disk the cache gives
+itself no room and `fill` reports everything dropped, so put `--cache-dir` on
+a volume with free space.
+
+```bash
+$B a14 gen --dir /tmp/a14 --cell footers-1tb-170
+$B a14 fill --dir /tmp/a14 --cell footers-1tb-170 --cache-dir /tmp/a14-cache
+$B a14 run --dir /tmp/a14 --cell footers-1tb-170 --arm disk --cache-dir /tmp/a14-cache --opens 3 --out /tmp/a14.jsonl
+```
+
+## Test data (`generate`, `ingest`, `upload`)
+
+```bash
+$B generate --sf 10                                   # DuckDB CLI on PATH
+$B ingest --parquet lineitem.parquet --table lineitem # alias: load
+$B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench --table lineitem
+```
+
+## Sources with every result
+
+`build.rs` embeds this crate's files in the binary, plus `BUILD` (the
+workspace commit) and `engine.diff` (uncommitted changes to `crates/vortex`,
+`Cargo.toml` and `Cargo.lock`). A suite writes them next to its results as
+`src-<hash>/`, and every result line carries the hash (`src`); `report`
+recomputes it and marks a mismatch.

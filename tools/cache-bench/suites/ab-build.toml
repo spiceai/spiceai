@@ -1,0 +1,24 @@
+# A/B of a code change: the same workloads on two builds of cache-bench (for
+# example trunk and a branch), interleaved, with an A/A pair. Set `bin` to the
+# other build's binary; an arm without `bin` runs this binary.
+name = "ab-build"
+repetitions = 5
+aa = "trunk"
+reference = "trunk"
+
+[[arm]]
+name = "trunk"
+bin = "/path/to/trunk/target/release/cache-bench"
+
+[[arm]]
+name = "branch"
+
+[[step]]
+kind = "mix"
+args = ["--size-scale", "0.25", "--warm-secs", "20", "--secs", "40", "--disk-mb", "1536"]
+seed = 1
+
+[[step]]
+kind = "scan-hot"
+args = ["--file-mib", "92", "--disk-mb", "256", "--phase-scale", "0.5"]
+seed = 1

@@ -1,0 +1,389 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! `cache-bench report <dir|file.jsonl>...`: Markdown tables of a results
+//! directory (or result files): the source snapshot check, then per workload,
+//! phase and request class the tail latency of every arm per repetition with
+//! its counters, the A/A noise floor, and each arm compared with the reference
+//! arm: "no change" when the difference is inside the noise floor. `a14` lines
+//! get a table of their own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::sources;
+
+/// One result line.
+struct Row {
+    v: Value,
+}
+
+impl Row {
+    fn s(&self, k: &str) -> &str {
+        self.v.get(k).and_then(Value::as_str).unwrap_or("")
+    }
+    fn u(&self, k: &str) -> u64 {
+        self.v.get(k).and_then(Value::as_u64).unwrap_or(0)
+    }
+    /// The arm as tables show it: an A/A copy is told apart from the arm.
+    fn arm(&self) -> String {
+        let mut a = match self.s("name") {
+            "" => self.s("arm").to_string(),
+            n => n.to_string(),
+        };
+        if self.s("tag") == "aa" {
+            a.push_str(" (A/A)");
+        }
+        a
+    }
+    fn rep(&self) -> String {
+        self.s("label").to_string()
+    }
+    fn group(&self) -> String {
+        format!(
+            "{}: store {}, profile {}, disk budget {} MiB",
+            self.s("kind"),
+            self.s("store"),
+            self.s("profile"),
+            self.u("disk_mb")
+        )
+    }
+}
+
+fn ms(v: Option<f64>) -> String {
+    match v {
+        None => "–".to_string(),
+        Some(v) if v >= 100.0 => format!("{v:.0}"),
+        Some(v) => format!("{v:.2}"),
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "byte counts as MiB for display")]
+fn mib(v: u64) -> f64 {
+    v as f64 / f64::from(1u32 << 20)
+}
+
+fn load_rows(paths: &[PathBuf]) -> Result<(Vec<Row>, Vec<PathBuf>)> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            dirs.push(p.clone());
+            let mut found: Vec<PathBuf> = std::fs::read_dir(p)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|f| f.extension().is_some_and(|x| x == "jsonl"))
+                .collect();
+            found.sort();
+            files.extend(found);
+        } else {
+            if let Some(parent) = p.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+            files.push(p.clone());
+        }
+    }
+    let mut rows = Vec::new();
+    for f in &files {
+        let text =
+            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        for (i, line) in text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.trim_start().starts_with('{'))
+        {
+            let v: Value =
+                serde_json::from_str(line).with_context(|| format!("{}:{}", f.display(), i + 1))?;
+            rows.push(Row { v });
+        }
+    }
+    Ok((rows, dirs))
+}
+
+/// Median of the per-repetition values.
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(v[n / 2]),
+        _ => Some(f64::midpoint(v[n / 2 - 1], v[n / 2])),
+    }
+}
+
+fn range(v: &[f64]) -> Option<(f64, f64)> {
+    let lo = v.iter().copied().reduce(f64::min)?;
+    let hi = v.iter().copied().reduce(f64::max)?;
+    Some((lo, hi))
+}
+
+/// The metrics compared between arms: latency at P99 (P50 where P99 lacks
+/// samples is not used), refetched MiB and store GETs per phase.
+const METRICS: &[&str] = &["P99 ms", "refetched MiB", "store GETs"];
+
+/// Per (group, phase, class), per metric, per arm: per-repetition values.
+type Values = BTreeMap<(String, String, String), BTreeMap<&'static str, BTreeMap<String, BTreeMap<String, f64>>>>;
+
+pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
+    let (rows, dirs) = load_rows(paths)?;
+    let mut o = String::new();
+    writeln!(o, "# cache-bench report\n")?;
+    writeln!(
+        o,
+        "{} result lines from {}.\n",
+        rows.len(),
+        paths
+            .iter()
+            .map(|p| format!("`{}`", p.display()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )?;
+    sources_section(&mut o, &rows, &dirs)?;
+
+    let work: Vec<&Row> = rows.iter().filter(|r| !r.s("kind").is_empty()).collect();
+    let arms: BTreeSet<String> = work.iter().map(|r| r.arm()).collect();
+    let reference = reference.map_or_else(
+        || arms.iter().next().cloned().unwrap_or_default(),
+        str::to_string,
+    );
+    let wrong: u64 = work.iter().map(|r| r.u("wrong_reads")).max().unwrap_or(0);
+    writeln!(
+        o,
+        "Reads whose bytes differed from the object's: {wrong}{}.\n",
+        if wrong > 0 { " — RESULTS ARE INVALID" } else { "" }
+    )?;
+
+    let mut values: Values = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
+    for r in &work {
+        groups.entry(r.group()).or_default().push(r);
+    }
+    writeln!(o, "## Tail latency and counters\n")?;
+    writeln!(
+        o,
+        "Per arm and repetition: P99 and P99.9 (nearest rank, only with 10 samples beyond: n ≥ 1,000 and ≥ 10,000), n, max, \
+         errors and timeouts. Counters are per phase: store GETs, refetched MiB, block hit ratio, inserted MiB by cause (read, write), evicted MiB.\n"
+    )?;
+    for (g, rs) in &groups {
+        writeln!(o, "### {g}\n")?;
+        writeln!(
+            o,
+            "| phase | class | arm | rep | n | P50 ms | P99 ms | P99.9 ms | max ms | err/timeout | offered/achieved rps | store GETs | refetched MiB | hit ratio | inserted MiB r/w | evicted MiB |"
+        )?;
+        writeln!(o, "|{}", "---|".repeat(16))?;
+        let mut sorted: Vec<&&Row> = rs.iter().collect();
+        sorted.sort_by_key(|r| (r.s("phase").to_string(), r.arm(), r.rep()));
+        for r in sorted {
+            let cache = r.v.get("cache").filter(|c| !c.is_null());
+            let cu = |k: &str| cache.and_then(|c| c.get(k)).and_then(Value::as_u64).unwrap_or(0);
+            let hit = cache
+                .and_then(|c| c.get("hit_ratio"))
+                .and_then(Value::as_f64)
+                .map_or("–".to_string(), |h| format!("{h:.4}"));
+            let Some(classes) = r.v.get("classes").and_then(Value::as_object) else {
+                continue;
+            };
+            for (c, cv) in classes {
+                let fv = |k: &str| cv.get(k).and_then(Value::as_f64);
+                let uv = |k: &str| cv.get(k).and_then(Value::as_u64).unwrap_or(0);
+                writeln!(
+                    o,
+                    "| {} | {c} | {} | {} | {} | {} | {} | {} | {} | {}/{} | {:.0}/{:.0} | {} | {:.1} | {hit} | {:.0}/{:.0} | {:.0} |",
+                    r.s("phase"),
+                    r.arm(),
+                    r.rep(),
+                    uv("n"),
+                    ms(fv("p50_ms")),
+                    ms(fv("p99_ms")),
+                    ms(fv("p999_ms")),
+                    ms(fv("max_ms")),
+                    uv("errors"),
+                    uv("timeouts"),
+                    fv("offered_rps").unwrap_or(0.0),
+                    fv("achieved_rps").unwrap_or(0.0),
+                    r.u("store_gets"),
+                    mib(r.u("refetched_bytes")),
+                    mib(cu("inserted_read_bytes")),
+                    mib(cu("inserted_write_bytes")),
+                    mib(cu("evicted_size_bytes") + cu("evicted_unreferenced_bytes")),
+                )?;
+                let key = (g.clone(), r.s("phase").to_string(), c.clone());
+                let m = values.entry(key).or_default();
+                if let Some(p99) = fv("p99_ms") {
+                    m.entry(METRICS[0]).or_default().entry(r.arm()).or_default().insert(r.rep(), p99);
+                }
+                m.entry(METRICS[1])
+                    .or_default()
+                    .entry(r.arm())
+                    .or_default()
+                    .insert(r.rep(), mib(r.u("refetched_bytes")));
+                #[expect(clippy::cast_precision_loss, reason = "request counts")]
+                m.entry(METRICS[2])
+                    .or_default()
+                    .entry(r.arm())
+                    .or_default()
+                    .insert(r.rep(), r.u("store_gets") as f64);
+            }
+        }
+        writeln!(o)?;
+    }
+    compare_section(&mut o, &values, &reference)?;
+    a14_section(&mut o, &rows)?;
+    Ok(o)
+}
+
+fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()> {
+    let hashes: BTreeSet<String> = rows
+        .iter()
+        .map(|r| r.s("src").to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let commits: BTreeSet<&str> = rows.iter().map(|r| r.s("git")).filter(|g| !g.is_empty()).collect();
+    writeln!(o, "Commits: {}.\n", commits.into_iter().collect::<Vec<_>>().join(", "))?;
+    writeln!(o, "## Sources\n")?;
+    writeln!(o, "| source hash in results | snapshot | recomputed hash | check |")?;
+    writeln!(o, "|---|---|---|---|")?;
+    for h in &hashes {
+        let found = dirs
+            .iter()
+            .map(|d| d.join(format!("src-{h}")))
+            .find(|d| d.is_dir());
+        match found {
+            Some(d) => {
+                let got = sources::hash_dir(&d)?;
+                let ok = if &got == h { "matches" } else { "MISMATCH" };
+                writeln!(o, "| {h} | `{}` | {got} | {ok} |", d.display())?;
+            }
+            None => writeln!(o, "| {h} | missing | – | no snapshot next to the results |")?,
+        }
+    }
+    writeln!(o)?;
+    Ok(())
+}
+
+/// The noise floor (largest difference between an arm and its A/A copy in
+/// the same repetition, per metric), and each arm against the reference.
+fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<()> {
+    let mut noise = String::new();
+    let mut cmp = String::new();
+    for ((g, phase, class), metrics) in values {
+        for (metric, arms) in metrics {
+            let mut floor: Option<f64> = None;
+            for (arm, per_rep) in arms {
+                let Some(base) = arm.strip_suffix(" (A/A)") else {
+                    continue;
+                };
+                let Some(a) = arms.get(base) else {
+                    continue;
+                };
+                let diffs: Vec<f64> = per_rep
+                    .iter()
+                    .filter_map(|(rep, v2)| a.get(rep).map(|v1| (v1 - v2).abs()))
+                    .collect();
+                if let Some((_, hi)) = range(&diffs) {
+                    floor = Some(floor.map_or(hi, |f: f64| f.max(hi)));
+                    writeln!(noise, "| {g} | {phase} | {class} | {metric} | {base} | {} | {hi:.2} |", diffs.len())?;
+                }
+            }
+            let Some(refv) = arms.get(reference) else {
+                continue;
+            };
+            let ref_vals: Vec<f64> = refv.values().copied().collect();
+            for (arm, per_rep) in arms {
+                if arm == reference || arm.ends_with(" (A/A)") {
+                    continue;
+                }
+                let vals: Vec<f64> = per_rep.values().copied().collect();
+                let (Some(m), Some(rm)) = (median(vals.clone()), median(ref_vals.clone())) else {
+                    continue;
+                };
+                let delta = m - rm;
+                let verdict = match floor {
+                    Some(f) if delta.abs() <= f => format!("no change ({delta:+.2}, inside ±{f:.2})"),
+                    Some(f) => format!(
+                        "{} by {:.2}{}, beyond ±{f:.2}",
+                        if delta < 0.0 { "lower" } else { "higher" },
+                        delta.abs(),
+                        if rm == 0.0 { String::new() } else { format!(" ({:+.0} %)", 100.0 * delta / rm) }
+                    ),
+                    None => format!("{delta:+.2}; no A/A pair, no noise floor"),
+                };
+                let fmt_range = |v: &[f64]| range(v).map_or("–".to_string(), |(lo, hi)| format!("{lo:.2}–{hi:.2}"));
+                writeln!(
+                    cmp,
+                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {m:.2} ({}) | {rm:.2} ({}) | {verdict} |",
+                    fmt_range(&vals),
+                    fmt_range(&ref_vals),
+                )?;
+            }
+        }
+    }
+    writeln!(o, "## Noise floor (A/A)\n")?;
+    if noise.is_empty() {
+        writeln!(o, "No A/A pair in these results.\n")?;
+    } else {
+        writeln!(o, "Largest difference between an arm and its second run in the same repetition.\n")?;
+        writeln!(o, "| group | phase | class | metric | arm | pairs | noise floor |")?;
+        writeln!(o, "|---|---|---|---|---|---|---|")?;
+        writeln!(o, "{noise}")?;
+    }
+    writeln!(o, "## Comparisons with `{reference}`\n")?;
+    if cmp.is_empty() {
+        writeln!(o, "Nothing to compare.\n")?;
+    } else {
+        writeln!(o, "Median over repetitions (range in brackets); \"no change\" when the difference is inside the A/A noise floor.\n")?;
+        writeln!(o, "| group | phase | class | metric | comparison | arm | reference | verdict |")?;
+        writeln!(o, "|---|---|---|---|---|---|---|---|")?;
+        writeln!(o, "{cmp}")?;
+    }
+    Ok(())
+}
+
+fn a14_section(o: &mut String, rows: &[Row]) -> Result<()> {
+    let mut cells: BTreeMap<(String, String), Vec<&Row>> = BTreeMap::new();
+    for r in rows.iter().filter(|r| !r.s("cell").is_empty()) {
+        cells.entry((r.s("cell").to_string(), r.arm())).or_default().push(r);
+    }
+    if cells.is_empty() {
+        return Ok(());
+    }
+    writeln!(o, "## a14 cold opens\n")?;
+    writeln!(o, "| cell | arm | opens | ready ms min–max | total ms min–max | GETs/open |")?;
+    writeln!(o, "|---|---|---|---|---|---|")?;
+    for ((cell, arm), rs) in &cells {
+        let f = |k: &str| -> Vec<f64> { rs.iter().filter_map(|r| r.v.get(k).and_then(Value::as_f64)).collect() };
+        let fmt = |v: Vec<f64>| range(&v).map_or("–".to_string(), |(lo, hi)| format!("{} – {}", ms(Some(lo)), ms(Some(hi))));
+        let gets: u64 = rs.iter().map(|r| r.u("gets")).sum();
+        #[expect(clippy::cast_precision_loss, reason = "request counts")]
+        let per = gets as f64 / rs.len().max(1) as f64;
+        writeln!(o, "| {cell} | {arm} | {} | {} | {} | {per:.1} |", rs.len(), fmt(f("ready_ms")), fmt(f("total_ms")))?;
+    }
+    writeln!(o)?;
+    Ok(())
+}
+
+/// Reads the reference arm from a results directory's `suite.toml`, if any.
+pub fn suite_reference(paths: &[PathBuf]) -> Option<String> {
+    paths
+        .iter()
+        .map(|p| Path::new(p).join("suite.toml"))
+        .find(|p| p.is_file())
+        .and_then(|p| crate::suite::Suite::load(&p).ok())
+        .map(|s| s.reference_arm())
+}

@@ -1,0 +1,18 @@
+# Can the warm-lookup suite see 100 µs added to every read of the cache's
+# disk? Run before trusting the suite with a smaller effect (notes: canaries).
+name = "canary-slow-read"
+repetitions = 3
+aa = "base"
+reference = "base"
+
+[[arm]]
+name = "base"
+
+[[arm]]
+name = "canary"
+args = ["--canary", "slow-read"]
+
+[[step]]
+kind = "lookup"
+args = ["--files", "8", "--file-mib", "32", "--keys", "4096", "--rate", "2000", "--secs", "10", "--restart", "off"]
+seed = 100
