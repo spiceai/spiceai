@@ -56,14 +56,22 @@ case "${1:-}" in --json) shift ;; --human) mode=human; shift ;; esac
 json() { jq -cn "$@"; }
 case "$1 ${2:-}" in
   "template ls")
-    if [[ -n "${STUB_NO_BUILD_TEMPLATE:-}" ]]; then json '{ok:true,data:{templates:[{name:"claude-code"}]}}'
+    # A fleet reached through Amber's site has no templates: boxes are sized.
+    if [[ -n "${STUB_SIZED_FLEET:-}" ]]; then
+      json '{ok:false,error:{code:"usage",message:"`listTemplates` is not a Level 0 fleet command"}}'; exit 2
+    elif [[ -n "${STUB_NO_BUILD_TEMPLATE:-}" ]]; then json '{ok:true,data:{templates:[{name:"claude-code"}]}}'
     else json '{ok:true,data:{templates:[{name:"claude-code"},{name:"claude-code-build-128"}]}}'; fi ;;
   # The account's boxes: the pool (labeled) in $W/boxes.list, plus
   # STUB_OTHER_BOXES unlabeled ones, out of STUB_BOX_LIMIT.
   "status ")
     n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
-    json --argjson c "$(( ${n:-0} + ${STUB_OTHER_BOXES:-0} ))" --argjson l "${STUB_BOX_LIMIT:-6}" \
-      '{ok:true,data:{service:"up",boxes:{count:$c,limit:$l}}}' ;;
+    if [[ -n "${STUB_SIZED_FLEET:-}" ]]; then
+      # The limit under .limits, and no count: the driver counts the listing.
+      json --argjson l "${STUB_BOX_LIMIT:-6}" '{ok:true,data:{service:"up",mode:"level0",limits:{boxes:$l}}}'
+    else
+      json --argjson c "$(( ${n:-0} + ${STUB_OTHER_BOXES:-0} ))" --argjson l "${STUB_BOX_LIMIT:-6}" \
+        '{ok:true,data:{service:"up",boxes:{count:$c,limit:$l}}}'
+    fi ;;
   # Names come from $W/names ("ID NAME"; default: the id); creation times
   # follow the order of $W/boxes.list, listed newest first as a check that the
   # driver orders them itself.
@@ -233,8 +241,12 @@ chmod +x "$W/bin/amber-cli" "$W/bin/gh"
 real_cargo=$(command -v cargo || true)
 printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\nexit 0\n' \
   "${real_cargo:-false}" >"$W/bin/cargo"
-printf '#!/bin/sh\necho "\tlibodbc.so (libc6,x86-64) => /usr/lib/libodbc.so"\n' >"$W/bin/ldconfig"
 printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
+# The toolchain the box has already: rustup does nothing, protoc answers, and
+# apt finds every package installed (its simulated install plans nothing).
+printf '#!/bin/sh\nexit 0\n' >"$W/bin/rustup"
+printf '#!/bin/sh\necho "libprotoc 36.2"\n' >"$W/bin/protoc"
+printf '#!/bin/sh\necho "$*" >>"%s/apt.log"\nexit 0\n' "$W" >"$W/bin/apt-get"
 # The box's disk: 256 GiB, STUB_FREE_GIB (default 200) of it free, so the
 # runner's free-space floor sees a known disk rather than this machine's.
 cat >"$W/bin/df" <<'STUB'
@@ -245,7 +257,7 @@ case "$*" in
   *) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nstub 268435456 %s %s 1%% /\n' "$(((256 - f) * 1048576))" "$((f * 1048576))" ;;
 esac
 STUB
-chmod +x "$W/bin/cargo" "$W/bin/ldconfig" "$W/bin/getent" "$W/bin/df"
+chmod +x "$W/bin/cargo" "$W/bin/getent" "$W/bin/df" "$W/bin/rustup" "$W/bin/protoc" "$W/bin/apt-get"
 # rustup's proxies find their toolchains through HOME, which the suite replaces.
 [ -n "${RUSTUP_HOME:-}" ] || [ ! -d "$HOME/.rustup" ] || export RUSTUP_HOME="$HOME/.rustup"
 [ -n "${CARGO_HOME:-}" ] || [ ! -d "$HOME/.cargo" ] || export CARGO_HOME="$HOME/.cargo"
@@ -267,9 +279,10 @@ for home in "$W/home" "$W/box"; do
   HOME="$home" git config --global user.email tester@example.invalid
 done
 git clone -q "$url" "$W/repo" 2>/dev/null
-mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest"
+mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest" "$W/repo/.github/actions/setup-cc"
 cp "$subject" "$signoff" "$W/repo/scripts/"
 echo 'curl -LsSf https://get.nexte.st/0.9.89/linux | tar zxf -' >"$W/repo/.github/actions/setup-nextest/action.yml"
+printf '      run: |\n        sudo apt-get install -y cmake libssl-dev\n' >"$W/repo/.github/actions/setup-cc/action.yml"
 # A one-crate workspace, so the runner's target/ upkeep reads real cargo
 # profiles, a lockfile and resolved features, as in the repository.
 mkdir -p "$W/repo/src"; : >"$W/repo/src/lib.rs"
@@ -354,6 +367,15 @@ done
 check "…and neither got past the disk preflight" \
   "$(holds_not grep -qs "Checked out" "$W/box/.spiceai-signoff/runs/$id1/log" "$W/box/.spiceai-signoff/runs/$id2/log")" \
   "$(cat "$W/box/.spiceai-signoff/runs/$id1/log" 2>&1)"
+
+# A door that names the service by AMBER_SITE_URL (a fleet reached through
+# Amber's site), with no AMBER_URL: amber-cli reads the door itself.
+mkdir -p "$W/home/.amber"; printf 'AMBER_FLEET=1\nAMBER_SITE_URL=https://site.invalid\n' >"$W/home/.amber/door"
+reset_logs
+(unset AMBER_URL; cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1; rc=$?
+check "a door with AMBER_SITE_URL and no AMBER_URL is accepted" "$(holds [ "$rc" -eq 0 ])" "rc=$rc $(cat "$W/out")"
+(unset AMBER_URL; rm -f "$W/home/.amber/door"; cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1; rc=$?
+check "…and no door at all is refused" "$(holds [ "$rc" -ne 0 ] && grep -q "no Amber door" "$W/out")" "rc=$rc $(cat "$W/out")"
 
 # status where the service has no build template and there is no box.
 : >"$W/boxes.list"; : >"$W/keys"; reset_logs
@@ -757,6 +779,18 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   got=$(STUB_NO_BUILD_TEMPLATE=1 STUB_FORK_FAIL=1 launch t1)
   if [ -z "$got" ] && grep -q "no claude-code-build-\* template" "$W/launch.out" && ! grep -q queueing "$W/launch.out"; then ok=0; else ok=1; fi
   check "a service with no build template (and no fork) ends the launch instead of queueing" "$ok" "got '$got'; $(cat "$W/launch.out")"
+  release
+
+  # A fleet with no templates: the first box is made by size, the largest.
+  pool_setup; reset_logs
+  got=$(STUB_SIZED_FLEET=1 launch z1)
+  if [ "$got" = box_test ] && grep -q -- "box create --size l " "$W/amber.log"; then ok=0; else ok=1; fi
+  check "a fleet with no templates makes a box of size l" "$ok" "got '$got'; $(grep 'box create' "$W/amber.log"); $(cat "$W/launch.out")"
+  # …and the pool grows there: the box limit from .limits, the count from the listing.
+  pool_setup box_a; hold box_a; reset_logs
+  got=$(STUB_SIZED_FLEET=1 STUB_FORK_FAIL=1 launch z2)
+  if [ "$got" = box_2 ] && grep -q -- "box create --size l " "$W/amber.log"; then ok=0; else ok=1; fi
+  check "…and grows there when its box is busy" "$ok" "got '$got'; $(cat "$W/launch.out")"
   release
 
   # Growing by forking: the new box is a copy of the pool's oldest box.

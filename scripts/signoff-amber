@@ -47,17 +47,24 @@
 #                           grow to. Default: auto, two, or fewer when the
 #                           account has fewer to spare
 #   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
-#                           claude-code-build-* template with the largest size)
+#                           claude-code-build-* template with the largest size,
+#                           or on a fleet with no templates a box of size l)
 #   SIGNOFF_AMBER_TIMEOUT_MINUTES
 #                           Limit on one run, lease wait included (default: 600)
 #   SIGNOFF_REMOTE          Git remote the branch is pushed to (default: origin)
-#   AMBER_URL, AMBER_PIN, AMBER_ADDRESS, AMBER_KEY_FILE, AMBER_CLI
+#   AMBER_URL, AMBER_PIN, AMBER_ADDRESS, AMBER_SITE_URL, AMBER_FLEET,
+#   AMBER_KEY_FILE, AMBER_CLI
 #                           The Amber door, as `amber` reads them; ~/.amber/door
 #                           supplies any not set in the environment
 #
 # Requires: git, gh (logged in), jq, and amber-cli (~/.amber/bin/amber-cli).
 # Uses python3 and cargo to find the warmest box; without them, a box is chosen
 # by the branch's rendezvous order alone.
+#
+# A box needs no build tools of its own: each run provisions, under the box
+# user's home, what the box lacks of what the Linux CI jobs install (rustup
+# and the rust-toolchain.toml toolchain, the setup-cc packages, protoc and
+# cargo-nextest), and reuses it on later runs.
 
 set -euo pipefail
 
@@ -66,6 +73,9 @@ readonly BOX_NAME="spiceai-signoff"
 # The pool's default size: two runs at once, without taking every box the
 # account allows (each is a 126 GiB box, and its first run builds from cold).
 readonly DEFAULT_POOL_BOXES=2
+# A new box's size on a fleet that sizes boxes by --size (mu, s, m or l): the
+# largest, 8 vCPU, 16 GiB memory and a 252 GiB disk.
+readonly BOX_SIZE=l
 readonly TIMEOUT_MINUTES="${SIGNOFF_AMBER_TIMEOUT_MINUTES:-600}"
 readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
 readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
@@ -99,12 +109,14 @@ load_door() {
     while IFS= read -r line || [[ -n "$line" ]]; do
       name="${line%%=*}"; value="${line#*=}"
       case "$name" in
-        AMBER_URL|AMBER_PIN|AMBER_ADDRESS|AMBER_KEY_FILE|AMBER_CLI)
+        AMBER_URL|AMBER_PIN|AMBER_ADDRESS|AMBER_KEY_FILE|AMBER_CLI|AMBER_SITE_URL|AMBER_FLEET)
           [[ -n "${!name:-}" || -z "$value" ]] || export "$name=$value" ;;
       esac
     done <"$door"
   fi
-  [[ -n "${AMBER_URL:-}" ]] \
+  # A door names the service by AMBER_URL, or (a fleet reached through Amber's
+  # site) by AMBER_SITE_URL, which amber-cli reads from the door itself.
+  [[ -n "${AMBER_URL:-}" || -n "${AMBER_SITE_URL:-}" ]] \
     || fail "no Amber door configured — set AMBER_URL (and AMBER_PIN) or create ~/.amber/door; see your Amber invite"
   export AMBER_KEY_FILE="${AMBER_KEY_FILE:-$HOME/.amber/key}"
   [[ -f "$AMBER_KEY_FILE" ]] || fail "no Amber key at ${AMBER_KEY_FILE} — run \`amber login --invite\`"
@@ -374,8 +386,14 @@ pool_limit() {
     return
   fi
   answer=$(amber_json status) || true
-  limit=$(jq -r '.data.boxes.limit // empty' <<<"$answer" 2>/dev/null)
+  # A fleet reached through Amber's site gives the limit under .limits and no
+  # count: count the account's boxes from its listing.
+  limit=$(jq -r '.data.boxes.limit // .data.limits.boxes // empty' <<<"$answer" 2>/dev/null)
   count=$(jq -r '.data.boxes.count // empty' <<<"$answer" 2>/dev/null)
+  if [[ -z "$count" && -n "$limit" ]]; then
+    answer=$(amber_json box ls) || true
+    count=$(jq -r 'select(.ok) | [.data.boxes[]?] | length' <<<"$answer" 2>/dev/null)
+  fi
   if [[ "$limit" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]] && (( limit > count )); then
     reach=$(( pool_size + limit - count ))
   else
@@ -454,19 +472,33 @@ create_pool_box() {
     info "Adding sign-off box ${name} from a template instead"
   fi
 
-  if [[ -z "$template" ]]; then
+  local -a shape=()
+  if [[ -n "$template" ]]; then
+    shape=(--template "$template")
+  else
     # The build templates differ by service and are named for their size
     # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
+    # A fleet reached through Amber's site lists no templates (it refuses
+    # `template ls` as a usage error) and sizes a box by --size instead; its
+    # boxes are bare, and the runner provisions the build tools.
     answer=$(amber_json template ls) || true
-    template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
-      | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
-    if [[ -z "$template" ]]; then
-      info "✗ no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
-      return 2
+    if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" \
+        && "$(jq -r '.error.code // empty' <<<"$answer" 2>/dev/null)" == "usage" ]]; then
+      shape=(--size "$BOX_SIZE")
+    else
+      template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
+        | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
+      if [[ -z "$template" ]]; then
+        info "✗ no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+        return 2
+      fi
+      shape=(--template "$template")
     fi
   fi
-  info "Adding sign-off box ${name} from template ${template}; its first run builds from cold…"
-  answer=$(amber_json box create --template "$template" --name "$name" --label "$BOX_LABEL" \
+  local from="from template ${shape[1]}"
+  [[ "${shape[0]}" != --size ]] || from="of size ${shape[1]}"
+  info "Adding sign-off box ${name} ${from}; its first run builds from cold…"
+  answer=$(amber_json box create "${shape[@]}" --name "$name" --label "$BOX_LABEL" \
     --network public --idempotency-key "$key") || true
   new_box_id "$name" "$listing" "$answer"
 }
@@ -592,15 +624,126 @@ trap drop_reservation EXIT
 
 # Download Debian packages as this user and unpack them under DEST, without
 # root: apt's lists and cache live under $HOME, and dpkg -x only extracts.
+# Unpacks PKG... and every package they need that the box does not have, as
+# apt's own resolver chooses them (simulated, which needs no root): one
+# alternative of each choice, never a package the box has, so nothing
+# unpacked shadows a system library. Says why when it fails.
 unpack_debs() {
-  local dest="$1" pkg; shift
+  local dest="$1" pkg plan link target; shift
   local apt_dir="$HOME/.cache/signoff-apt"
   local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
+  local -a need=()
   mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs/$$" "$dest" || return 1
-  { apt-get -qq "${apt_opts[@]}" update \
-      && (cd "${apt_dir}/debs/$$" && apt-get -qq "${apt_opts[@]}" download "$@"); } >/dev/null 2>&1 || return 1
+  apt-get -qq "${apt_opts[@]}" update >/dev/null 2>&1 || { echo "apt-get update failed"; return 1; }
+  plan=$(apt-get -qq "${apt_opts[@]}" -s --no-install-recommends install "$@" 2>&1) \
+    || { echo "apt cannot install $*: $(tail -n 1 <<<"$plan")"; return 1; }
+  while read -r _ pkg _; do [[ -z "$pkg" ]] || need+=("$pkg"); done <<<"$(grep '^Inst ' <<<"$plan")"
+  (( ${#need[@]} > 0 )) || return 0
+  (cd "${apt_dir}/debs/$$" && apt-get -qq "${apt_opts[@]}" download "${need[@]}") >/dev/null 2>&1 \
+    || { echo "could not download ${need[*]}"; return 1; }
   for pkg in "${apt_dir}/debs/$$"/*.deb; do dpkg -x "$pkg" "$dest" || return 1; done
   rm -rf "${apt_dir:?}/debs/$$"
+  # Unpacked, not installed: an absolute link points at the system, which
+  # lacks its target, so point it into DEST; likewise pkg-config's prefixes.
+  while IFS= read -r link; do
+    [[ -n "$link" ]] || continue
+    target=$(readlink "$link")
+    [[ ! -e "${dest}${target}" && ! -L "${dest}${target}" ]] || ln -sfn "${dest}${target}" "$link" || return 1
+  done <<<"$(find "$dest" -type l -lname '/*' ! -lname "${dest}/*")"
+  find "$dest" -name '*.pc' -type f -exec sed -i -E "s#^([A-Za-z_]+)=/usr(/|\$)#\1=${dest}/usr\2#" {} + || return 1
+}
+
+# The build tools the Linux CI jobs set up (setup-rust, setup-cc,
+# install-protoc, setup-nextest), provisioned under $HOME since there is no
+# root, each a no-op when the box already has it. Run in the checkout, before
+# anything runs cargo: a missing tool must end the run with no verdict, never
+# as a `failure` posted on the commit.
+provision_tools() {
+  local native="$HOME/.local/native" multiarch pkgs err="$state/provision.err"
+  local -a pkg_list=()
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+  # Rust: rustup, then the toolchain and components rust-toolchain.toml names.
+  if ! command -v rustup >/dev/null; then
+    echo "Installing rustup…"
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs 2>"$err" \
+      | sh -s -- -y -q --no-modify-path --profile minimal --default-toolchain none >/dev/null 2>>"$err" \
+      || { echo "✗ could not install rustup: $(tail -n 1 "$err")"; return 1; }
+  fi
+  # `toolchain install` with no name reads rust-toolchain.toml (rustup 1.28
+  # and later); an older rustup installs it on `show`.
+  { rustup toolchain install || rustup show; } >/dev/null 2>"$err" \
+    || { echo "✗ could not install the Rust toolchain rust-toolchain.toml names: $(tail -n 1 "$err")"; return 1; }
+  echo "Rust: $(rustc --version 2>/dev/null)"
+
+  # The C toolchain, libraries and headers: the packages the Linux CI jobs
+  # install (.github/actions/setup-cc), with what they need, under $native.
+  pkgs=$(sed -n 's/.*sudo apt-get install -y \(.*\)$/\1/p' .github/actions/setup-cc/action.yml 2>/dev/null | head -n 1)
+  read -r -a pkg_list <<<"$pkgs"
+  (( ${#pkg_list[@]} > 0 )) \
+    || { echo "✗ could not read the Linux packages from .github/actions/setup-cc/action.yml"; return 1; }
+  if [[ "$(cat "$native/.packages" 2>/dev/null)" != "${pkg_list[*]}" ]]; then
+    echo "Unpacking the build packages CI installs into ${native}: ${pkg_list[*]}"
+    unpack_debs "$native" "${pkg_list[@]}" >"$err" 2>&1 \
+      || { echo "✗ could not unpack the build packages: $(tail -n 1 "$err")"; return 1; }
+    printf '%s\n' "${pkg_list[*]}" >"$native/.packages"
+  fi
+  multiarch=$(gcc -print-multiarch 2>/dev/null)
+  [[ -n "$multiarch" ]] || multiarch="$(uname -m)-linux-gnu"
+  local libs="${native}/usr/lib/${multiarch}:${native}/lib/${multiarch}:${native}/usr/lib"
+  export PATH="${native}/usr/bin:$PATH"
+  # The linker finds the libraries through LIBRARY_PATH, the test binaries
+  # through LD_LIBRARY_PATH, compilers the headers through CPATH (gcc and
+  # clang, bindgen's libclang among them), and build scripts the rest through
+  # pkg-config and cmake's prefix path.
+  export LIBRARY_PATH="${libs}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  export LD_LIBRARY_PATH="${libs}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export CPATH="${native}/usr/include/${multiarch}:${native}/usr/include${CPATH:+:$CPATH}"
+  export PKG_CONFIG_PATH="${native}/usr/lib/${multiarch}/pkgconfig:${native}/usr/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  export CMAKE_PREFIX_PATH="${native}/usr${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+  local llvm
+  llvm=$(ls -d "$native"/usr/lib/llvm-*/lib 2>/dev/null | sort -V | tail -n 1)
+  [[ -z "$llvm" ]] || export LIBCLANG_PATH="$llvm"
+
+  # protoc, from its GitHub release as .github/actions/install-protoc takes it
+  # (the latest, when the box first needs one), with its well-known types.
+  if ! command -v protoc >/dev/null; then
+    local dir
+    dir=$(ls -d "$HOME"/.local/protoc/*/bin 2>/dev/null | sort -V | tail -n 1)
+    if [[ -z "$dir" ]]; then
+      local tag zarch zip
+      tag=$(curl -fsSI -o /dev/null -w '%{redirect_url}' https://github.com/protocolbuffers/protobuf/releases/latest 2>"$err" \
+        | sed -n 's#.*/tag/v\([0-9][0-9.]*\)$#\1#p')
+      [[ -n "$tag" ]] || { echo "✗ could not find the latest protoc release: $(tail -n 1 "$err")"; return 1; }
+      case "$(uname -m)" in aarch64) zarch=aarch_64 ;; *) zarch="$(uname -m)" ;; esac
+      echo "Installing protoc ${tag}…"
+      zip="$state/protoc-${tag}.zip"
+      curl -fsSL -o "$zip" "https://github.com/protocolbuffers/protobuf/releases/download/v${tag}/protoc-${tag}-linux-${zarch}.zip" 2>"$err" \
+        && python3 -m zipfile -e "$zip" "$HOME/.local/protoc/${tag}" 2>>"$err" \
+        && chmod +x "$HOME/.local/protoc/${tag}/bin/protoc" \
+        || { echo "✗ could not install protoc ${tag}: $(tail -n 1 "$err")"; rm -rf "$zip" "$HOME/.local/protoc/${tag}"; return 1; }
+      rm -f "$zip"
+      dir="$HOME/.local/protoc/${tag}/bin"
+    fi
+    export PATH="${dir}:$PATH"
+  fi
+  PROTOC=$(command -v protoc) && export PROTOC
+  echo "protoc: $(protoc --version 2>/dev/null)" | grep -q 'libprotoc' \
+    || { echo "✗ protoc is not runnable"; return 1; }
+
+  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
+  local want_nextest
+  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
+    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
+  if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest:-x}\b"; then
+    [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
+    echo "Installing cargo-nextest ${want_nextest}…"
+    mkdir -p "$HOME/.local/bin"
+    curl -fLsS "https://get.nexte.st/${want_nextest}/linux" | tar zxf - -C "$HOME/.local/bin" \
+      || { echo "✗ could not install cargo-nextest ${want_nextest}"; return 1; }
+  fi
+  echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
+    || { echo "✗ cargo-nextest is not runnable"; return 1; }
 }
 
 # The helper that keeps target/ within the disk, by cargo unit. A unit is
@@ -1020,9 +1163,10 @@ run() {
   unset ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
 
   # Nothing here needs root: some Amber services run commands with "no new
-  # privileges", so sudo cannot work at all.
+  # privileges", so sudo cannot work at all. The Rust and C build tools the box
+  # lacks are provisioned after the checkout (provision_tools).
   local tool
-  for tool in git flock make cargo rustc python3 curl tar getent apt-get dpkg cmp; do
+  for tool in git flock make gcc python3 curl tar getent apt-get dpkg cmp; do
     command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
   done
 
@@ -1103,43 +1247,9 @@ run() {
     return 1
   fi
 
+  # The tools first: the target/ upkeep runs rustc and cargo.
+  provision_tools || return 1
   keep_target_within_disk "$unfinished" || return 1
-
-  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
-  # Provisioned here, before verify starts: a missing tool must end the run with
-  # no verdict, never as a `failure` posted on the commit.
-  export PATH="$HOME/.local/bin:$PATH"
-  local want_nextest
-  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
-    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
-  if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest:-x}\b"; then
-    [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
-    echo "Installing cargo-nextest ${want_nextest}…"
-    mkdir -p "$HOME/.local/bin"
-    curl -fLsS "https://get.nexte.st/${want_nextest}/linux" | tar zxf - -C "$HOME/.local/bin" \
-      || { echo "✗ could not install cargo-nextest ${want_nextest}"; return 1; }
-  fi
-  echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
-    || { echo "✗ cargo-nextest is not runnable"; return 1; }
-
-  # The ODBC connector links libodbc (spiced's integration test binary needs
-  # it), and the box image has none. The packages the Linux CI build installs
-  # (.github/actions/build-release-binaries), unpacked under $HOME instead of
-  # installed, since there is no root: the linker finds them through
-  # LIBRARY_PATH, and the test binaries through LD_LIBRARY_PATH.
-  if ! ldconfig -p 2>/dev/null | grep -q 'libodbc\.so '; then
-    local odbc="$HOME/.local/odbc" odbc_lib
-    odbc_lib="$odbc/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
-    if [[ ! -e "$odbc_lib/libodbc.so" || ! -e "$odbc_lib/libltdl.so.7" ]]; then
-      echo "Unpacking unixodbc into ${odbc}…"
-      unpack_debs "$odbc" libodbc2 unixodbc-dev libltdl7 \
-        || { echo "✗ could not download unixodbc (needed to link the ODBC connector)"; return 1; }
-    fi
-    [[ -e "$odbc_lib/libodbc.so" && -e "$odbc_lib/libltdl.so.7" ]] \
-      || { echo "✗ libodbc.so is not in ${odbc_lib} after unpacking"; return 1; }
-    export LIBRARY_PATH="${odbc_lib}${LIBRARY_PATH:+:$LIBRARY_PATH}"
-    export LD_LIBRARY_PATH="${odbc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  fi
 
   # Unit tests reach their local servers as `localhost.` (the fully qualified
   # name). macOS and systemd-resolved answer it with loopback; in the box the
