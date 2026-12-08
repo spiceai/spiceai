@@ -73,6 +73,10 @@ pub(super) struct StateSlot {
     /// Runs after a takeover opens the data-write gate.
     #[cfg(test)]
     pub(super) after_writer_gate_open: Mutex<Option<SlotHook>>,
+    /// Runs in a group commit's return of the head writer, after its outcome
+    /// is recorded and before its lease is returned.
+    #[cfg(test)]
+    pub(super) in_commit_return: Mutex<Option<SlotHook>>,
 }
 #[cfg(test)]
 pub(super) type SlotHook = Box<dyn FnOnce(&StateSlot) + Send>;
@@ -101,14 +105,23 @@ impl StateSlot {
     }
 
     /// Mark the head writer lent to a commit in flight.
-    pub(super) fn begin_lending(&self) {
+    fn begin_lending(&self) {
         self.lending
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Mark the head writer lent to a commit in flight until the returned
+    /// guard drops, even by a panic or a cancelled task: a writer whose
+    /// lending never ended would keep every caller but the group flush
+    /// waiting for good.
+    pub(super) fn lend(self: &Arc<Self>) -> Lending {
+        self.begin_lending();
+        Lending(Arc::clone(self))
+    }
+
     /// The commit in flight returned the head writer: wake the callers that
     /// waited for it.
-    pub(super) fn end_lending(&self) {
+    fn end_lending(&self) {
         self.lending
             .store(false, std::sync::atomic::Ordering::Release);
         self.available.notify_waiters();
@@ -264,6 +277,13 @@ impl StateSlot {
         self.available.notify_waiters();
     }
 }
+/// Ends the lending of the head writer when dropped ([`StateSlot::lend`]).
+pub(super) struct Lending(Arc<StateSlot>);
+impl Drop for Lending {
+    fn drop(&mut self) {
+        self.0.end_lending();
+    }
+}
 pub(super) struct Reservation<'a> {
     slot: &'a StateSlot,
 }
@@ -406,6 +426,7 @@ mod tests {
             before_load: Mutex::new(None),
             between_role_and_state: Mutex::new(None),
             after_writer_gate_open: Mutex::new(None),
+            in_commit_return: Mutex::new(None),
         };
         let published = Arc::clone(&resolved);
         *slot.before_load.lock() = Some(Box::new(move |slot: &StateSlot| {

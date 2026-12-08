@@ -629,6 +629,8 @@ impl Domain {
                 between_role_and_state: Mutex::new(None),
                 #[cfg(test)]
                 after_writer_gate_open: Mutex::new(None),
+                #[cfg(test)]
+                in_commit_return: Mutex::new(None),
             }),
         })
     }
@@ -2225,6 +2227,50 @@ mod tests {
             .positions
             .get(&(KEY.to_string(), String::new()))
             .cloned()
+    }
+
+    /// A panic while a group commit returns the head writer, after its
+    /// outcome is recorded, ends the writer's lending all the same: a write
+    /// that needs the writer still commits.
+    #[tokio::test]
+    async fn a_panic_while_a_commit_returns_the_writer_does_not_stall_the_log() {
+        use crate::catalog::MetadataCatalog;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            store,
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        *domain.inner.in_commit_return.lock() = Some(Box::new(|_| {
+            panic!("injected: a panic while the commit returns the writer");
+        }));
+        let flushed = crate::catalog::with_deferred_commits(async {
+            domain.set_sidecar_value(KEY, Some(b"1".to_vec())).await?;
+            domain.commit_pending().await
+        })
+        .await;
+        assert!(
+            flushed.is_err(),
+            "the commit's task panicked, so its caller is told: {flushed:?}"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            domain.set_sidecar_value(KEY, Some(b"2".to_vec())),
+        )
+        .await
+        .expect("a write that needs the head writer is not left waiting for it")
+        .expect("the write commits");
+        let reader = domain
+            .inner
+            .published()
+            .expect("the log publishes its state");
+        assert_eq!(value(&reader), Some(b"2".to_vec()));
     }
 
     /// The two instances' write units, kept alive while the test runs: a unit

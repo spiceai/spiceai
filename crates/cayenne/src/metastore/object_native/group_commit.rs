@@ -344,7 +344,7 @@ impl Domain {
             let Some(flight) = inner.begin_flight(table).await? else {
                 continue;
             };
-            self.inner.begin_lending();
+            let lending = self.inner.lend();
             let attempts = inner.config.publish_attempts;
             let base = inner.config.retry_delay;
             let dataset = Arc::clone(&inner.dataset);
@@ -352,6 +352,7 @@ impl Domain {
             let slot = Arc::clone(&self.inner);
             // Spawned, so a cancelled caller cannot strand the lent writer.
             let commit = tokio::spawn(async move {
+                let _lending = lending;
                 let mut flight = flight;
                 // A panic while the commit is sent leaves its outcome unknown:
                 // it is caught here, so the lent writer is returned and the
@@ -370,8 +371,11 @@ impl Domain {
                 .unwrap_or_else(|_| Err(invalid("the commit stopped while it was being sent")));
                 let mut inner = slot.take_for_flush().await;
                 inner.end_flight(flight, outcome).await;
+                #[cfg(test)]
+                if let Some(hook) = slot.in_commit_return.lock().take() {
+                    hook(&slot);
+                }
                 drop(inner);
-                slot.end_lending();
             });
             if let Err(error) = commit.await {
                 return Err(invalid(format!("a commit did not finish: {error}")));
