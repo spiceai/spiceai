@@ -64,9 +64,12 @@ pub enum StagedBatchOutcome {
     /// batch `position`. Nothing was added.
     AlreadyCommitted { position: u64 },
     /// The batch was not committed, for `reason`; sending it again as it is
-    /// does not commit it (a batch whose predecessors have not committed
-    /// commits once they have).
+    /// does not commit it.
     Refused { reason: String },
+    /// The batch was not committed, as its slice has committed only through
+    /// batch `position`, short of the batch before it; sent again once its
+    /// predecessors have committed, it commits.
+    OutOfOrder { position: u64, reason: String },
     /// This instance does not write the dataset, so it committed nothing:
     /// the batch is for the instance that does.
     NotPublisher,

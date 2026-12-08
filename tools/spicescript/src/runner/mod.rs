@@ -650,6 +650,9 @@ struct Background {
     /// `every:`: each loop runs at most once per this long, so its rate is
     /// set by the script rather than measured.
     every: Option<Duration>,
+    /// `otlp-logs` exports, whose loops end on their own once all are
+    /// sent, so `stop-background` waits for them instead of stopping them.
+    otlp: Option<Arc<background::OtlpLogs>>,
 }
 
 #[derive(Default)]

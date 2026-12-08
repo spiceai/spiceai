@@ -1,0 +1,133 @@
+name: object-native-otlp-staging
+duration: 14s
+tags: []
+description: >
+  Three instances share one state location in a RustFS bucket and one OTLP
+  logs dataset: A writes (publishes) it, and B and C, which do not, store the
+  OTLP/HTTP log exports they take through staged batches they send to A
+  (the test-only `SPICE_TEST_OTLP_STAGING=non_publisher`; B with two lanes
+  that each keep up to eight batches in flight, staging the next while
+  earlier ones commit, and C with one lane that keeps one). B and C hold
+  the first send of each slice's batch 2 for two seconds (a test fault), so
+  B's later batches, sent meanwhile, reach A ahead of it: A answers them as
+  out of order, and B sends them again behind it.
+  All three take exports at once, and each answers an export only once the
+  batch carrying it is committed, so once every export is answered each
+  instance reads exactly the records acknowledged: no record lost, none
+  twice. With `a_mode: always`, A stores its own exports through staged
+  batches too.
+
+matrix:
+  a_mode: [non_publisher, always]
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  a: { env: { SPICE_TEST_OTLP_STAGING: '${matrix.a_mode}' } }
+  b:
+    env:
+      SPICE_TEST_OTLP_STAGING: non_publisher
+      SPICE_TEST_OTLP_STAGING_LANES: '2'
+      SPICE_TEST_OTLP_STAGING_DEPTH: '8'
+      SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'
+  c:
+    env:
+      SPICE_TEST_OTLP_STAGING: non_publisher
+      SPICE_TEST_OTLP_STAGING_DEPTH: '1'
+      SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-staging
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: sink:otel_logs
+      name: otel_logs
+      params: { otlp_logs: all }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first export opens the dataset, so A writes it.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['10']] }
+    eventually: 60s
+    only: [b, c]
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: [b, c]
+
+  # Each instance sends 40 exports of 50 records, 4 at a time, all three at
+  # once; every export must be acknowledged.
+  - background: { id: load, otlp-logs: { exports: 40, records: 50 }, concurrency: 4 }
+  - stop-background: load
+
+  # Exactly the acknowledged records, each once, on every instance.
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['6010', '6010']] }
+    eventually: 30s
+  - query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '1']
+        - ['a', 'load', '2000', '40']
+        - ['b', 'load', '2000', '40']
+        - ['c', 'load', '2000', '40']
+
+  # B and C stored theirs through staged batches (on the writer's code path
+  # their exports would have been refused), and so did A with `always`.
+  - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
+    only: [b, c]
+  - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
+    when: { a_mode: always }
+    only: a
+  # B sent batches while earlier ones of their slice waited for their
+  # commit, and some reached A ahead of the held batch 2; C, one batch at a
+  # time, never did either.
+  - assert-log:
+      contains: "OTLP log exports are stored through staged batches \\(SPICE_TEST_OTLP_STAGING=non_publisher, 2 lane\\(s\\) per dataset, up to 8 batch\\(es\\) in flight per lane\\)"
+    only: b
+  - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
+    only: b
+  - assert-log: { contains: "Batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' reached its writer before batch 2 of the slice committed, so it is sent again behind it" }
+    only: b
+  - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' for 2000ms" }
+    only: [b, c]
+  - assert-log: { lacks: ["earlier batch\\(es\\) of it wait for their commit", "reached its writer before batch"] }
+    only: c

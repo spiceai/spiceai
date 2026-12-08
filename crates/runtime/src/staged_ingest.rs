@@ -35,7 +35,8 @@ limitations under the License.
 //! itself.
 //!
 //! Every send ends one of three ways: a definite outcome from the publisher
-//! (committed, already committed, or refused), *not sent* (nothing reached a
+//! (committed, already committed, refused, or out of order: its slice has not
+//! committed the batch before it yet), *not sent* (nothing reached a
 //! publisher, so sending again is safe), or *outcome unknown* (the batch may
 //! have committed). A batch commits at most once whatever is resent: its
 //! slice and number are recorded with its files, so a resend after an unknown
@@ -48,7 +49,7 @@ use data_accelerator_api::{AcceleratedStore, StagedBatchOutcome};
 use datafusion::common::TableReference;
 use runtime_proto::{
     CommitStagedBatchReply, CommitStagedBatchRequest, StagedBatchAlreadyCommitted,
-    StagedBatchCommitted, StagedBatchNotPublisher, StagedBatchRefused,
+    StagedBatchCommitted, StagedBatchNotPublisher, StagedBatchOutOfOrder, StagedBatchRefused,
     commit_staged_batch_reply::Outcome as ReplyOutcome, commit_staged_batch_request::Payload,
     publisher_service_client::PublisherServiceClient, publisher_service_server::PublisherService,
 };
@@ -90,6 +91,10 @@ pub enum Sent {
     /// The batch was not committed, and sending it again as it is does not
     /// commit it.
     Refused { reason: String },
+    /// The batch was not committed, as its slice has committed only through
+    /// batch `position`, short of the batch before it. Sent again once its
+    /// predecessors have committed, it commits.
+    OutOfOrder { position: u64, reason: String },
 }
 
 #[derive(Debug, Snafu)]
@@ -163,16 +168,15 @@ enum StoreLookup {
 pub(crate) struct Publisher {
     df: Arc<DataFusion>,
     /// One permit per commit kept for the query runtime, up to
-    /// [`PUBLISHER_MAX_WAITING_COMMITS`].
+    /// [`PUBLISHER_MAX_WAITING_COMMITS`], shared with this instance's own
+    /// commits ([`send`] to itself).
     admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl Publisher {
     pub(crate) fn new(df: Arc<DataFusion>) -> Self {
-        Self {
-            df,
-            admission: Arc::new(tokio::sync::Semaphore::new(PUBLISHER_MAX_WAITING_COMMITS)),
-        }
+        let admission = Arc::clone(&df.staged_commit_admission);
+        Self { df, admission }
     }
 }
 
@@ -193,7 +197,8 @@ impl PublisherService for Publisher {
 pub(crate) const PUBLISHER_MAX_DECODING_MESSAGE_SIZE: usize = MAX_MESSAGE_BYTES;
 
 /// The most commits of staged batches a publisher keeps for its query
-/// runtime at once, waiting or running. Once kept, a commit runs to its end
+/// runtime at once, waiting or running, whether another instance sent the
+/// batch or the publisher itself did. Once kept, a commit runs to its end
 /// even when its sender stops waiting, so while the query runtime's workers
 /// are all busy, senders that give up and send again would otherwise leave a
 /// commit behind each time. A dataset's commits take its write lock one at a
@@ -271,6 +276,9 @@ pub(crate) async fn handle_commit(
         StagedBatchOutcome::Refused { reason } => {
             ReplyOutcome::Refused(StagedBatchRefused { reason })
         }
+        StagedBatchOutcome::OutOfOrder { position, reason } => {
+            ReplyOutcome::OutOfOrder(StagedBatchOutOfOrder { position, reason })
+        }
         StagedBatchOutcome::NotPublisher => ReplyOutcome::NotPublisher(StagedBatchNotPublisher {
             publisher: known_writer(df, &request.dataset).unwrap_or_default(),
         }),
@@ -322,6 +330,11 @@ fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
         }
         runtime_status::WriterKnown::Unknown => None,
     }
+}
+
+/// Whether this instance is the one known to write `dataset`.
+pub(crate) fn writes_here(df: &DataFusion, dataset: &str) -> bool {
+    known_writer(df, dataset).is_some_and(|id| id == util::instance_id::instance_id())
 }
 
 /// Where a batch of a dataset goes.
@@ -414,7 +427,23 @@ pub async fn send(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> 
     }
 }
 
+/// Commit `batch` of `dataset` on this instance, which publishes it, as a
+/// batch another instance sent is committed: kept for the query runtime under
+/// the same bound ([`PUBLISHER_MAX_WAITING_COMMITS`]), and run to its end there
+/// once kept, holding its permit until it ends, even when the caller stops
+/// waiting. Past the bound the caller waits for a permit; a caller that stops
+/// waiting before it has one has started nothing.
 async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> {
+    let Ok(permit) = Arc::clone(&df.staged_commit_admission)
+        .acquire_owned()
+        .await
+    else {
+        return NotSentSnafu {
+            dataset,
+            cause: "this instance is shutting down".to_string(),
+        }
+        .fail();
+    };
     let store = staging_store(df, dataset).await.map_err(|lookup| {
         let (StoreLookup::NotLoaded(cause) | StoreLookup::Unsupported(cause)) = lookup;
         Error::NotSent {
@@ -422,12 +451,30 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
             cause,
         }
     })?;
-    match store.commit_staged_batch(batch).await {
+    let commit = {
+        let batch = batch.to_vec();
+        async move {
+            let _permit = permit;
+            store.commit_staged_batch(&batch).await
+        }
+    };
+    let query_runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
+    let committed = query_runtime
+        .spawn(commit)
+        .await
+        .map_err(|error| Error::OutcomeUnknown {
+            dataset: dataset.to_string(),
+            cause: format!("its commit stopped: {error}"),
+        })?;
+    match committed {
         Ok(StagedBatchOutcome::Committed { rows }) => Ok(Sent::Committed { rows }),
         Ok(StagedBatchOutcome::AlreadyCommitted { position }) => {
             Ok(Sent::AlreadyCommitted { position })
         }
         Ok(StagedBatchOutcome::Refused { reason }) => Ok(Sent::Refused { reason }),
+        Ok(StagedBatchOutcome::OutOfOrder { position, reason }) => {
+            Ok(Sent::OutOfOrder { position, reason })
+        }
         Ok(StagedBatchOutcome::NotPublisher) => NotSentSnafu {
             dataset,
             cause: "this instance is taking writing it over".to_string(),
@@ -508,6 +555,9 @@ fn classify_reply(reply: CommitStagedBatchReply, dataset: &str, id: &str) -> Res
             Ok(Sent::AlreadyCommitted { position })
         }
         Some(ReplyOutcome::Refused(StagedBatchRefused { reason })) => Ok(Sent::Refused { reason }),
+        Some(ReplyOutcome::OutOfOrder(StagedBatchOutOfOrder { position, reason })) => {
+            Ok(Sent::OutOfOrder { position, reason })
+        }
         // It committed nothing: sending again, to the writer the leases name
         // then, is safe.
         Some(ReplyOutcome::NotPublisher(StagedBatchNotPublisher { publisher })) => NotSentSnafu {
@@ -661,7 +711,8 @@ fn one() -> usize {
 /// `dataset` on this instance, then send that one batch `sends` times to the
 /// dataset's publisher, answering with each send's outcome in order:
 /// `committed` (`rows`), `already_committed` (`position`), `refused`
-/// (`reason`), `not_sent` or `outcome_unknown` (`cause`). With
+/// (`reason`), `out_of_order` (`position`, `reason`), `not_sent` or
+/// `outcome_unknown` (`cause`). With
 /// `resend_until_definite_secs`, it then sends the same batch again until an
 /// answer is definite, and answers the last as `final`, with the number of
 /// `resends`.
@@ -815,6 +866,9 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
         Ok(Sent::Refused { reason }) => {
             serde_json::json!({ "outcome": "refused", "reason": reason })
         }
+        Ok(Sent::OutOfOrder { position, reason }) => {
+            serde_json::json!({ "outcome": "out_of_order", "position": position, "reason": reason })
+        }
         Err(Error::NotSent { cause, .. }) => {
             serde_json::json!({ "outcome": "not_sent", "cause": cause })
         }
@@ -831,7 +885,7 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn reply(outcome: Option<ReplyOutcome>) -> CommitStagedBatchReply {
@@ -868,14 +922,29 @@ mod tests {
         assert_eq!(
             classify_reply(
                 reply(Some(ReplyOutcome::Refused(StagedBatchRefused {
-                    reason: "out of order".to_string()
+                    reason: "incomplete".to_string()
                 }))),
                 "t",
                 "a"
             )
             .expect("refused"),
             Sent::Refused {
-                reason: "out of order".to_string()
+                reason: "incomplete".to_string()
+            }
+        );
+        assert_eq!(
+            classify_reply(
+                reply(Some(ReplyOutcome::OutOfOrder(StagedBatchOutOfOrder {
+                    position: 2,
+                    reason: "batch 4 before batch 3".to_string()
+                }))),
+                "t",
+                "a"
+            )
+            .expect("out of order"),
+            Sent::OutOfOrder {
+                position: 2,
+                reason: "batch 4 before batch 3".to_string()
             }
         );
         assert!(matches!(
@@ -1032,7 +1101,7 @@ mod tests {
     /// A `DataFusion` for an instance started with `args` that knows instance
     /// `writer` writes dataset `ev`, reached at `endpoint`, and has no
     /// dataset loaded.
-    async fn instance(args: &[&str], writer: &str, endpoint: &str) -> DataFusion {
+    pub(crate) async fn instance(args: &[&str], writer: &str, endpoint: &str) -> DataFusion {
         instance_on(args, writer, endpoint, tokio::runtime::Handle::current()).await
     }
 
@@ -1075,7 +1144,7 @@ mod tests {
         ]
     }
 
-    async fn quiet_listener() -> tokio::net::TcpListener {
+    pub(crate) async fn quiet_listener() -> tokio::net::TcpListener {
         tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener should bind")
@@ -1522,5 +1591,78 @@ mod tests {
         .expect("a send is answered once the kept commits ran")
         .expect_err("no dataset 'ev' is loaded");
         assert_not_loaded(&status);
+    }
+
+    /// This instance's own commits ([`commit_here`], a send to itself) and
+    /// the commits other instances send share one bound on the commits kept
+    /// for the query runtime: while the publisher keeps
+    /// [`PUBLISHER_MAX_WAITING_COMMITS`] for its busy workers, an own commit
+    /// waits for a permit, starting nothing, and its caller that stops waiting
+    /// leaves nothing behind. Once the kept commits ran, an own commit runs.
+    #[tokio::test]
+    async fn own_commits_share_the_bound_of_commits_kept_for_the_query_runtime() {
+        let df =
+            Arc::new(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await);
+        let query_runtime =
+            runtime_async::ManagedTokioRuntime::try_new().expect("the query runtime should start");
+        let query_handle = query_runtime.handle().clone();
+        df.set_cpu_runtime(query_runtime);
+        let publisher = Publisher::new(Arc::clone(&df));
+        let release = hold_workers(&query_handle).await;
+        let alive_before = query_handle.metrics().num_alive_tasks();
+
+        for _ in 0..PUBLISHER_MAX_WAITING_COMMITS {
+            // The sender stops waiting after 20 ms.
+            let answer = tokio::time::timeout(
+                Duration::from_millis(20),
+                handle_commit(&df, &publisher.admission, commit_request()),
+            )
+            .await;
+            assert!(
+                answer.is_err(),
+                "a kept commit waits for a busy worker: {answer:?}"
+            );
+        }
+        let mut answered_at_once = Vec::new();
+        for _ in 0..PUBLISHER_MAX_WAITING_COMMITS {
+            if let Ok(answer) = tokio::time::timeout(
+                Duration::from_millis(20),
+                commit_here(&df, "ev", b"declaration"),
+            )
+            .await
+            {
+                answered_at_once.push(answer.map_err(|error| error.to_string()));
+            }
+        }
+        let kept = query_handle.metrics().num_alive_tasks() - alive_before;
+        eprintln!(
+            "{PUBLISHER_MAX_WAITING_COMMITS} sent commits then {PUBLISHER_MAX_WAITING_COMMITS} own commits whose callers stopped waiting: {kept} kept on the query runtime, own answered at once: {answered_at_once:?}"
+        );
+        assert_eq!(
+            (kept, answered_at_once),
+            (PUBLISHER_MAX_WAITING_COMMITS, Vec::new()),
+            "own commits wait for the bound the sent commits fill, and leave nothing behind when their callers stop waiting"
+        );
+
+        drop(release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while publisher.admission.available_permits() < PUBLISHER_MAX_WAITING_COMMITS {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the kept commits ran once the workers were free"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            commit_here(&df, "ev", b"declaration"),
+        )
+        .await
+        .expect("an own commit is answered once the kept commits ran")
+        .map_err(|error| error.to_string());
+        assert_eq!(
+            answer,
+            Err("Failed to send a staged batch of dataset 'ev' to the instance that writes it, so it was not committed: Unable to get table: Error during planning: No table named 'ev'. Send it again".to_string())
+        );
     }
 }

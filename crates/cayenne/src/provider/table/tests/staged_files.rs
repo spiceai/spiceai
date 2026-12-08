@@ -2572,15 +2572,22 @@ async fn a_batch_declaring_an_unused_write_key_releases_its_own_hold() {
 
 /// Which put of a [`PanicStore`], counted from 1 since it was armed, panics
 /// the task that issued it: before the put reaches the store, or once the
-/// store applied it.
+/// store applied it. Or that head writes fail with an error instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanicAt {
     BeforePut(usize),
     AfterPut(usize),
+    /// The next `count` conditional writes of a head fail with an error:
+    /// before they reach the store, or, when `applied`, once the store
+    /// applied (or refused) them.
+    FailHeadWrites {
+        applied: bool,
+        count: usize,
+    },
 }
 
-/// A store that panics the task issuing one chosen put, and lists the puts
-/// issued since it was last armed or cleared.
+/// A store that panics the task issuing one chosen put, or fails head
+/// writes, and lists the puts issued since it was last armed or cleared.
 #[derive(Debug)]
 struct PanicStore {
     inner: Arc<dyn ObjectStore>,
@@ -2620,11 +2627,36 @@ impl ObjectStore for PanicStore {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        let is_head_write = matches!(opts.mode, object_store::PutMode::Update(_))
+            && location.filename() == Some("head");
         let (number, armed) = {
             let mut state = self.state.lock();
             state.1.push(format!("{location} {:?}", opts.mode));
-            (state.1.len(), state.0)
+            let armed = state.0;
+            if let Some(PanicAt::FailHeadWrites { applied, count }) = armed
+                && is_head_write
+            {
+                state.0 = (count > 1).then_some(PanicAt::FailHeadWrites {
+                    applied,
+                    count: count - 1,
+                });
+            }
+            (state.1.len(), armed)
         };
+        if let Some(PanicAt::FailHeadWrites { applied, .. }) = armed
+            && is_head_write
+        {
+            if applied {
+                self.inner.put_opts(location, payload, opts).await?;
+            }
+            return Err(object_store::Error::Generic {
+                store: "PanicStore",
+                source: format!(
+                    "injected failure of head write {number} to {location} (applied: {applied})"
+                )
+                .into(),
+            });
+        }
         if armed == Some(PanicAt::BeforePut(number)) {
             self.state.lock().0 = None;
             panic!("injected panic before put {number} to {location}");
@@ -2994,4 +3026,352 @@ async fn a_slices_next_batch_commits_behind_its_predecessor_in_one_record() {
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([1, 10, 11, 20])
     );
+}
+
+/// `fresh`'s declaration with the files of the committed batch `named` added,
+/// as batch `number` of `slice`: every file is in storage with its
+/// statistics, so the batch passes the checks made before it is recorded,
+/// and one of its files is already part of the dataset, so recording it
+/// refuses it.
+fn naming_a_committed_file(named: &[u8], fresh: &[u8], slice: &str, number: u64) -> StagedBatch {
+    let named = StagedBatch::decode(named).expect("decode the committed batch");
+    let mut batch = redeclared(fresh, slice, number);
+    batch.rows += named.rows;
+    batch.files.extend(named.files);
+    batch.files.sort_by(|a, b| a.name.cmp(&b.name));
+    batch.ndv_sketches = None;
+    batch
+}
+
+/// The reason a batch naming `named`'s first file is refused with.
+fn already_part_of_the_dataset(named: &[u8]) -> String {
+    let named = StagedBatch::decode(named).expect("decode the committed batch");
+    format!(
+        "its file '{}' is already part of the dataset",
+        names(&named)[0]
+    )
+}
+
+/// Whether `answer` is one its sender cannot tell committed or not, and so
+/// resolves by sending the batch again: an error that is not one of the
+/// definite refusals.
+fn outcome_unknown(answer: &Result<StagedCommit>) -> bool {
+    matches!(
+        answer,
+        Err(error) if !matches!(
+            error,
+            Error::StagedAppendUnsupported { .. }
+                | Error::StagedBatchRefused { .. }
+                | Error::StagedBatchUndecodable { .. }
+                | Error::StagedBatchOutOfOrder { .. }
+                | Error::StagedBatchNotPublisher { .. }
+        )
+    )
+}
+
+/// Two copies of one batch sent together, the first refused when its record
+/// is built (it names a file the dataset already holds): the second, never
+/// checked on its own, is not answered as already committed, since nothing of
+/// the batch committed. A resend of the batch as staged then commits it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_a_batch_refused_in_its_record_is_not_answered_as_committed() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_copy_refused", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let named = stage_as(&replica, &[10, 11], "named", 1).await.encode();
+    assert_eq!(
+        commit_encoded(provider, &named)
+            .await
+            .expect("commit named/1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let fresh = stage_as(&replica, &[20], "a", 1).await.encode();
+    let overlapping = naming_a_committed_file(&named, &fresh, "a", 1).encode();
+
+    let answers = commit_together(provider, &[overlapping.clone(), overlapping]).await;
+    eprintln!("answers: {answers:?}");
+    let refused = already_part_of_the_dataset(&named);
+    let (first, copy): (Vec<_>, Vec<_>) = answers.iter().partition(|answer| {
+        matches!(answer, Err(Error::StagedBatchRefused { reason, .. }) if reason == &refused)
+    });
+    assert_eq!(first.len(), 1, "one copy is refused: {answers:?}");
+    assert!(
+        copy.len() == 1 && outcome_unknown(copy[0]),
+        "the other copy is not answered as committed, nor refused unchecked: {answers:?}"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("named", 1)],
+        "slice 'a' committed nothing"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11])
+    );
+
+    assert_eq!(
+        commit_encoded(provider, &fresh)
+            .await
+            .expect("resend a/1 as staged"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1), slice_position("named", 1)]
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11, 20])
+    );
+}
+
+/// A slice's batch refused when its record is built (it names a file the
+/// dataset already holds) stops the slice in that record: its next batch,
+/// sent with it and accepted behind it, is not recorded, so the slice's
+/// position never passes a batch that did not commit, and the next batch is
+/// answered as out of order. Resent in order, the slice's batches then
+/// commit once each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_behind_one_refused_in_its_record_is_not_committed() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_behind_refused", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let named = stage_as(&replica, &[10, 11], "named", 1).await.encode();
+    assert_eq!(
+        commit_encoded(provider, &named)
+            .await
+            .expect("commit named/1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let fresh = stage_as(&replica, &[20], "a", 1).await.encode();
+    let overlapping = naming_a_committed_file(&named, &fresh, "a", 1).encode();
+    let second = stage_as(&replica, &[30], "a", 2).await.encode();
+
+    let answers = commit_together(provider, &[overlapping, second.clone()]).await;
+    eprintln!("answers: {answers:?}");
+    let refused = already_part_of_the_dataset(&named);
+    assert!(
+        matches!(&answers[0], Err(Error::StagedBatchRefused { reason, .. }) if reason == &refused),
+        "a/1 is refused for naming a committed file: {answers:?}"
+    );
+    assert!(
+        matches!(
+            &answers[1],
+            Err(Error::StagedBatchOutOfOrder { slice, number: 2, position: 0, .. }) if slice == "a"
+        ),
+        "a/2 is not committed behind the refused a/1: {answers:?}"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("named", 1)],
+        "slice 'a' committed nothing"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11])
+    );
+
+    for (bytes, expected) in [
+        (&fresh, StagedCommit::Committed { rows: 1 }),
+        (&second, StagedCommit::Committed { rows: 1 }),
+        (&fresh, StagedCommit::AlreadyCommitted { position: 2 }),
+        (&second, StagedCommit::AlreadyCommitted { position: 2 }),
+    ] {
+        assert_eq!(
+            commit_encoded(provider, bytes)
+                .await
+                .expect("resend in order"),
+            expected
+        );
+    }
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 2), slice_position("named", 1)]
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11, 20, 30])
+    );
+}
+
+/// The tries one commit makes to write its record's head before its outcome
+/// is unknown.
+const HEAD_WRITE_TRIES: usize = 3;
+
+/// Batches of several slices, a slice's next batch and a second copy of a
+/// batch, sent together, whose one record fails to write the dataset's head
+/// (before the write reaches the store, or once the store applied it, when
+/// `applied`), with no retry of the write, so the record's outcome is read
+/// back: every batch is answered by what its record did, read back,
+/// or with an unknown outcome, never as committed when it is not, nor as
+/// refused. Each batch sent again in order then commits exactly once.
+async fn a_failed_record_of_several_batches_resolves_on_resend(name: &'static str, applied: bool) {
+    let ctx = SessionContext::new();
+    let store = Arc::new(PanicStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        name,
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig {
+            publish_attempts: 0,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let s0 = stage_as(&replica, &[100], "s0", 1).await.encode();
+    let s1 = stage_as(&replica, &[101], "s1", 1).await.encode();
+    let a1 = stage_as(&replica, &[110, 111], "a", 1).await.encode();
+    let a2 = stage_as(&replica, &[120], "a", 2).await.encode();
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let all = rows_of([1, 100, 101, 110, 111, 120]);
+
+    // The record's head write fails on every try its commit makes, and no
+    // retry of the record's publish follows, so its outcome is read back.
+    // Applied, its first try is its commit, which the read back finds.
+    store.arm(Some(PanicAt::FailHeadWrites {
+        applied,
+        count: if applied { 1 } else { HEAD_WRITE_TRIES },
+    }));
+    let sent = [s0.clone(), s1.clone(), a1.clone(), a2.clone(), a1.clone()];
+    let started = std::time::Instant::now();
+    let answers = commit_together(provider, &sent).await;
+    eprintln!(
+        "answers after {:?} (head write applied: {applied}): {answers:#?}",
+        started.elapsed()
+    );
+    assert!(
+        store.state.lock().0.is_none(),
+        "precondition: the record's head writes failed as armed: {:#?}",
+        store.puts()
+    );
+    store.arm(None);
+
+    // Each batch sent again, in order, until its outcome is known, as a
+    // sender does after an unknown outcome.
+    let mut resent = Vec::new();
+    for bytes in &sent {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let answer = commit_encoded(provider, bytes).await;
+            if let Ok(answer) = answer {
+                resent.push(answer);
+                break;
+            }
+            assert!(
+                outcome_unknown(&answer) && tokio::time::Instant::now() < deadline,
+                "a resend resolves within 60 s, got: {answer:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    eprintln!("resent after {:?}: {resent:?}", started.elapsed());
+    // One record: either it committed every batch, and every resend finds
+    // its batch committed, or none, and every resend commits its batch.
+    let record_landed = vec![
+        StagedCommit::AlreadyCommitted { position: 1 },
+        StagedCommit::AlreadyCommitted { position: 1 },
+        StagedCommit::AlreadyCommitted { position: 2 },
+        StagedCommit::AlreadyCommitted { position: 2 },
+        StagedCommit::AlreadyCommitted { position: 2 },
+    ];
+    let record_lost = vec![
+        StagedCommit::Committed { rows: 1 },
+        StagedCommit::Committed { rows: 1 },
+        StagedCommit::Committed { rows: 2 },
+        StagedCommit::Committed { rows: 1 },
+        StagedCommit::AlreadyCommitted { position: 2 },
+    ];
+    assert!(
+        resent == record_landed || resent == record_lost,
+        "the resends find the record committed whole or not at all: {resent:?}"
+    );
+    let landed = resent == record_landed;
+    if applied {
+        assert!(
+            landed,
+            "a head write the store applied is the record's commit"
+        );
+    }
+
+    // Each first answer is the record's outcome or unknown: never committed
+    // for a record that did not commit, nor refused.
+    // s0/1, s1/1 and a/2 hold one row each.
+    for index in [0, 1, 3] {
+        let answer = &answers[index];
+        assert!(
+            outcome_unknown(answer)
+                || (landed && answer.as_ref().ok() == Some(&StagedCommit::Committed { rows: 1 })),
+            "batch {index} is answered by the record's outcome (landed: {landed}) or as unknown: {answers:#?}"
+        );
+    }
+    let copies = [&answers[2], &answers[4]];
+    let first_copy_committed = copies
+        .iter()
+        .any(|answer| answer.as_ref().ok() == Some(&StagedCommit::Committed { rows: 2 }));
+    for answer in copies {
+        assert!(
+            outcome_unknown(answer)
+                || (landed
+                    && (answer.as_ref().ok() == Some(&StagedCommit::Committed { rows: 2 })
+                        || (first_copy_committed
+                            && answer.as_ref().ok()
+                                == Some(&StagedCommit::AlreadyCommitted { position: 1 })))),
+            "each copy of a/1 is answered by the record's outcome or as unknown, the second as already committed only when the first committed: {answers:#?}"
+        );
+    }
+
+    assert_eq!(
+        held(provider),
+        std::collections::HashSet::new(),
+        "nothing of the batches is held once they resolved"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![
+            slice_position("a", 2),
+            slice_position("s0", 1),
+            slice_position("s1", 1)
+        ]
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        all
+    );
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, fixture.name).await,
+        all,
+        "a restart reads each batch once"
+    );
+}
+
+/// [`a_failed_record_of_several_batches_resolves_on_resend`], the head write
+/// failing before it reaches the store: nothing committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_several_batches_failing_before_its_head_write_resolves_on_resend() {
+    a_failed_record_of_several_batches_resolves_on_resend("staged_record_failed_before", false)
+        .await;
+}
+
+/// [`a_failed_record_of_several_batches_resolves_on_resend`], the head write
+/// failing once the store applied it: every batch committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_several_batches_failing_after_its_head_write_resolves_on_resend() {
+    a_failed_record_of_several_batches_resolves_on_resend("staged_record_failed_after", true).await;
 }

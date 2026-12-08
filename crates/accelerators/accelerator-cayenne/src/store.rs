@@ -189,8 +189,9 @@ impl AcceleratedStore for CayenneStore {
 }
 
 /// A staged batch's commit as the runtime reports it: the refusals that
-/// commit nothing are definite, and any other error leaves the outcome
-/// unknown to the sender, which sends the batch again.
+/// commit nothing are definite (a batch ahead of its slice's predecessors
+/// commits once they have), and any other error leaves the outcome unknown
+/// to the sender, which sends the batch again.
 fn staged_batch_outcome(
     committed: cayenne::provider::Result<cayenne::provider::StagedCommit>,
 ) -> Result<StagedBatchOutcome, BoxError> {
@@ -201,11 +202,16 @@ fn staged_batch_outcome(
             Ok(StagedBatchOutcome::AlreadyCommitted { position })
         }
         Err(Error::StagedBatchNotPublisher { .. }) => Ok(StagedBatchOutcome::NotPublisher),
+        Err(error @ Error::StagedBatchOutOfOrder { position, .. }) => {
+            Ok(StagedBatchOutcome::OutOfOrder {
+                position,
+                reason: error.to_string(),
+            })
+        }
         Err(
             error @ (Error::StagedAppendUnsupported { .. }
             | Error::StagedBatchRefused { .. }
-            | Error::StagedBatchUndecodable { .. }
-            | Error::StagedBatchOutOfOrder { .. }),
+            | Error::StagedBatchUndecodable { .. }),
         ) => Ok(StagedBatchOutcome::Refused {
             reason: error.to_string(),
         }),

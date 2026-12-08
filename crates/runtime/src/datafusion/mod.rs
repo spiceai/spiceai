@@ -1656,6 +1656,11 @@ pub struct DataFusion {
     /// to them at write time, so the tables need not exist yet. Absent when
     /// unconfigured.
     pub(crate) drasi_forwarders: OnceLock<Arc<crate::drasi::internal::InternalForwarders>>,
+    /// One permit per commit of a staged batch this instance keeps for its
+    /// query runtime, waiting or running, whoever sent the batch: another
+    /// instance through `PublisherService` or this instance itself (see
+    /// [`crate::staged_ingest`]).
+    pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
 
     /// Signalled after each completed streaming write; the cluster executor
     /// statistics reporter listens so scheduler-side stats (and the COUNT(*)

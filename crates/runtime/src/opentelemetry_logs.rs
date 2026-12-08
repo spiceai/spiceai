@@ -660,7 +660,37 @@ impl LogsService for LogsIngestService {
             )));
         }
         let stored = records - rejected;
+        // A test-only prototype stores exports through staged batches instead (see
+        // `otlp_staging`); off, it is never asked for the engine.
+        let staging = if crate::otlp_staging::stages_any() {
+            self.runtime
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|runtime| runtime.datafusion())
+        } else {
+            None
+        };
         for table in &tables {
+            if let Some(df) = staging
+                .as_ref()
+                .filter(|df| crate::otlp_staging::stages(df, table))
+            {
+                // Answered once the batch carrying the export is committed.
+                if let Err(status) =
+                    crate::otlp_staging::store_export(df, table, batches.clone()).await
+                {
+                    tracing::warn!(
+                        "Failed to store OpenTelemetry logs in dataset '{table}' through a staged batch, so the export was refused and the exporter will retry it. Cause: {}",
+                        status.message()
+                    );
+                    return Err(status);
+                }
+                LOG_RECORDS_WRITTEN.add(
+                    stored as u64,
+                    &[MetricLabel::new("dataset", table.to_string())],
+                );
+                continue;
+            }
             // One write per dataset holds the whole export, so a failure stores none of it and
             // the retry the exporter is asked for writes each record once.
             if let Err(e) = self
@@ -706,6 +736,7 @@ pub fn build_logs_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
 ) -> LogsIngestService {
+    crate::otlp_staging::check_settings();
     LogsIngestService {
         datafusion,
         runtime,

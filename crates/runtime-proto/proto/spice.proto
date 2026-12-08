@@ -576,6 +576,9 @@ message CommitStagedBatchReply {
         StagedBatchRefused refused = 4;
         // The instance asked does not write the dataset and committed nothing.
         StagedBatchNotPublisher not_publisher = 5;
+        // The batch was not committed, as its slice has not committed the
+        // batch before it; sent again once that one has, it commits.
+        StagedBatchOutOfOrder out_of_order = 6;
     }
 }
 
@@ -591,6 +594,12 @@ message StagedBatchAlreadyCommitted {
 
 message StagedBatchRefused {
     string reason = 1;
+}
+
+message StagedBatchOutOfOrder {
+    // The number of the batch's slice's last committed batch.
+    uint64 position = 1;
+    string reason = 2;
 }
 
 message StagedBatchNotPublisher {

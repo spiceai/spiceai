@@ -13,8 +13,8 @@ description: >
   instances then read the source's rows and each committed batch's rows
   exactly once. A batch whose first answer A loses (a test fault) is reported
   with an unknown outcome, and sent again it is answered as already committed
-  and adds nothing. A batch sent before its slice's predecessor is refused
-  with its reason and adds nothing; an empty batch commits, advancing its
+  and adds nothing. A batch sent before its slice's predecessor is answered
+  as out of order, with its reason, and adds nothing; an empty batch commits, advancing its
   slice, so the batch after it commits. With A killed, a batch B sends is not
   sent; once B takes the dataset over, it answers for the batches A committed
   from the positions in the log, and commits the next one itself.
@@ -119,7 +119,7 @@ steps:
   - <<: *after_batch_1
     only: b
 
-  # Batch 3 before batch 2: refused, naming why, and nothing is added.
+  # Batch 3 before batch 2: out of order, naming why, and nothing is added.
   - http:
       path: /v1/test/staged_batches
       method: POST
@@ -129,7 +129,8 @@ steps:
       status: 200
       json:
         - { pointer: /outcomes, length: 1 }
-        - { pointer: /outcomes/0/outcome, equals: refused }
+        - { pointer: /outcomes/0/outcome, equals: out_of_order }
+        - { pointer: /outcomes/0/position, equals: 1 }
         - { pointer: /outcomes/0/reason, matches: "batch 3 of staged slice 's' to dataset 'ev': the slice has committed through batch 1" }
     only: b
   - <<: *after_batch_1

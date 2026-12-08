@@ -80,7 +80,12 @@ limitations under the License.
 //! committed log alone, commits a batch over a change one ahead of it in the
 //! same record made). Each answer is sent only once the record's outcome is
 //! known: when it does not commit, no batch in it is answered as committed
-//! unless reading it back finds its files committed.
+//! unless reading it back finds its files committed. A second copy of a batch
+//! is answered as already committed only when its first copy committed, and
+//! a batch that is not recorded (refused when the record is built, as naming
+//! a file a batch ahead of it names) stops its slice in that record: the
+//! slice's later batches are left out of it, so a slice's position never
+//! passes a batch that did not commit.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -354,7 +359,8 @@ struct QueuedBatch {
 enum Checked {
     /// Its answer, known before anything is recorded.
     Answered(Result<StagedCommit>),
-    /// A batch ahead of it in the round commits it, through `position`.
+    /// A copy of it accepted ahead of it in the round commits it, through
+    /// `position`, when that copy commits.
     InRound { position: u64 },
     /// It commits in the round's record.
     Accepted(AcceptedBatch),
@@ -363,6 +369,8 @@ enum Checked {
 /// A batch whose files are held for its commit in the round's record.
 struct AcceptedBatch {
     id: StagedBatchId,
+    /// The slice's position the log held when the batch was checked.
+    committed_position: u64,
     position_number: i64,
     write_key: String,
     /// Its files, `(name, size)`, sorted.
@@ -783,15 +791,17 @@ impl CayenneTableProvider {
     /// and each answer is sent only once its outcome is known. An answer that
     /// rests on a batch ahead of it in the round (already committed by it, or
     /// refused for naming its files) becomes the record's error when the
-    /// record does not commit.
+    /// record does not commit; a second copy of a batch is answered as already
+    /// committed only when its first copy committed.
     async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
         round.sort_by(|a, b| (a.id.slice.as_str(), a.number).cmp(&(b.id.slice.as_str(), b.number)));
         let mut answers: Vec<(Reply, Result<StagedCommit>)> = Vec::with_capacity(round.len());
         let mut accepted: Vec<(Reply, AcceptedBatch)> = Vec::new();
-        let mut in_round: Vec<(Reply, u64)> = Vec::new();
+        let mut in_round: Vec<(Reply, StagedBatchId, u64)> = Vec::new();
         let mut round_positions: BTreeMap<String, u64> = BTreeMap::new();
         for queued in round {
             let reply = queued.reply;
+            let id = queued.id.clone();
             match self
                 .check_staged_batch(
                     &mut round_positions,
@@ -807,7 +817,7 @@ impl CayenneTableProvider {
                 .await
             {
                 Checked::Answered(answer) => answers.push((reply, answer)),
-                Checked::InRound { position } => in_round.push((reply, position)),
+                Checked::InRound { position } => in_round.push((reply, id, position)),
                 Checked::Accepted(batch) => accepted.push((reply, batch)),
             }
         }
@@ -818,16 +828,32 @@ impl CayenneTableProvider {
         for (_, id, _) in &recorded.committed {
             test_pause(TestPausePoint::BeforeReply, self.table_name(), id).await;
         }
+        // A copy is already committed only when the copy accepted ahead of
+        // it, the same batch of the same slice, committed: whatever else of
+        // the round did.
+        let committed: std::collections::HashSet<StagedBatchId> = recorded
+            .committed
+            .iter()
+            .map(|(_, id, _)| id.clone())
+            .collect();
         for (reply, _, rows) in recorded.committed {
             let _ = reply.send(Ok(StagedCommit::Committed { rows }));
         }
         for (reply, answer) in recorded.answers {
             let _ = reply.send(answer);
         }
-        for (reply, position) in in_round {
-            let _ = reply.send(match &recorded.failed {
-                None => Ok(StagedCommit::AlreadyCommitted { position }),
-                Some(failed) => Err(catalog_error(failed)),
+        for (reply, id, position) in in_round {
+            let _ = reply.send(if committed.contains(&id) {
+                Ok(StagedCommit::AlreadyCommitted { position })
+            } else {
+                Err(catalog_error(&recorded.failed.clone().unwrap_or_else(|| {
+                    format!(
+                        "batch {} of staged slice '{}' to dataset '{}' was not committed, as the copy of it sent with it did not commit. Send the batch again",
+                        id.number,
+                        id.slice,
+                        self.table_name()
+                    )
+                })))
             });
         }
         for (reply, answer) in answers {
@@ -968,6 +994,7 @@ impl CayenneTableProvider {
             files: declared,
             rows,
             stats,
+            committed_position: committed,
             staged_here,
             _commit_hold: commit_hold,
         })
@@ -980,7 +1007,9 @@ impl CayenneTableProvider {
     /// the rows of the batches it holds visible. Runs under the write lock.
     ///
     /// Each batch is checked against the state with the batches ahead of it
-    /// recorded, so a batch naming a file one of them names is refused. When
+    /// recorded, so a batch naming a file one of them names is refused. A
+    /// batch that is not recorded stops its slice: the slice's later batches
+    /// are left out of the record ([`Self::answer_skipped`]). When
     /// the record's commit fails, each batch with rows reads back whether its
     /// files committed ([`Self::final_key_write_landed`]); one that did is
     /// published as committed, so the table's rows never miss a commit its
@@ -1029,8 +1058,19 @@ impl CayenneTableProvider {
         )> = Vec::new();
         // Answers that rest on a batch buffered ahead of them in the record.
         let mut behind_buffered: Vec<(Reply, Error)> = Vec::new();
+        // The slices one of whose batches was not buffered, and whether it
+        // was refused, which adds nothing to the record: a slice's later
+        // batches follow it in number order, so none of them is recorded, or
+        // the slice's position would pass a batch that did not commit.
+        let mut stopped: BTreeMap<String, bool> = BTreeMap::new();
+        // Those later batches, answered once the record's outcome is known.
+        let mut skipped: Vec<(Reply, AcceptedBatch, bool)> = Vec::new();
         crate::catalog::with_deferred_commits(async {
             for (reply, batch) in accepted {
+                if let Some(refused) = stopped.get(&batch.id.slice) {
+                    skipped.push((reply, batch, *refused));
+                    continue;
+                }
                 let position = SlicePosition {
                     key: key.clone(),
                     slice: &batch.id.slice,
@@ -1062,10 +1102,15 @@ impl CayenneTableProvider {
                 };
                 match added {
                     Ok(()) => buffered.push((reply, batch, reserved_delta)),
-                    Err(error @ Error::StagedBatchRefused { .. }) if !buffered.is_empty() => {
-                        behind_buffered.push((reply, error));
+                    Err(error) => {
+                        let refused = matches!(error, Error::StagedBatchRefused { .. });
+                        stopped.insert(batch.id.slice.clone(), refused);
+                        if refused && !buffered.is_empty() {
+                            behind_buffered.push((reply, error));
+                        } else {
+                            recorded.answers.push((reply, Err(error)));
+                        }
                     }
-                    Err(error) => recorded.answers.push((reply, Err(error))),
                 }
             }
         })
@@ -1074,6 +1119,7 @@ impl CayenneTableProvider {
             for (reply, error) in behind_buffered {
                 recorded.answers.push((reply, Err(error)));
             }
+            self.answer_skipped(skipped, &[], None, &mut recorded);
             return recorded;
         }
         let flushed = self.catalog().commit_pending_for(self.table_id()).await;
@@ -1109,6 +1155,9 @@ impl CayenneTableProvider {
                 recorded.failed = Some(message);
             }
         }
+        let landed: Vec<&StagedBatchId> = published.iter().map(|(_, batch, _)| &batch.id).collect();
+        let failed = recorded.failed.clone();
+        self.answer_skipped(skipped, &landed, failed.as_deref(), &mut recorded);
         if published.iter().any(|(_, batch, _)| batch.rows > 0) {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
@@ -1131,6 +1180,52 @@ impl CayenneTableProvider {
             self.clear_cached_pk_keyset();
         }
         recorded
+    }
+
+    /// Answer each batch of `skipped`, left out of the round's record because
+    /// a batch of its slice ahead of it was not recorded (`true` when that
+    /// one was refused), once the record's outcome is known: `landed` are the
+    /// batches the record committed, and `failed` its error when its commit
+    /// failed. None of them committed: one behind a refused batch is out of
+    /// order, at the slice's position with the record's batches; one behind
+    /// a batch whose recording failed otherwise is answered with an error
+    /// whose outcome its sender resolves by sending it again.
+    fn answer_skipped(
+        &self,
+        skipped: Vec<(Reply, AcceptedBatch, bool)>,
+        landed: &[&StagedBatchId],
+        failed: Option<&str>,
+        recorded: &mut RecordedRound,
+    ) {
+        for (reply, batch, behind_refused) in skipped {
+            let answer = if behind_refused && failed.is_none() {
+                let position = landed
+                    .iter()
+                    .filter(|id| id.slice == batch.id.slice)
+                    .map(|id| id.number)
+                    .fold(batch.committed_position, u64::max);
+                StagedBatchOutOfOrderSnafu {
+                    table: self.table_name(),
+                    slice: batch.id.slice,
+                    number: batch.id.number,
+                    position,
+                }
+                .fail()
+            } else {
+                Err(catalog_error(&failed.map_or_else(
+                    || {
+                        format!(
+                            "batch {} of staged slice '{}' to dataset '{}' was not committed, as the batch before it sent with it did not commit. Send the slice's batches again from the first not acknowledged",
+                            batch.id.number,
+                            batch.id.slice,
+                            self.table_name()
+                        )
+                    },
+                    str::to_string,
+                )))
+            };
+            recorded.answers.push((reply, answer));
+        }
     }
 
     /// Whether `batch`, recorded in a record whose commit failed with
