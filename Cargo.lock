@@ -12696,7 +12696,7 @@ dependencies = [
 [[package]]
 name = "mistralrs"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -12723,7 +12723,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-audio"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "apodize",
@@ -12734,7 +12734,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-code-exec"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -12753,7 +12753,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-core"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "ahash 0.8.12",
  "akin",
@@ -12860,7 +12860,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-flash-attn"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -12871,7 +12871,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-macros"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",
@@ -12882,7 +12882,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-mcp"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12903,7 +12903,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-metal-compile"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "candle-metal-kernels",
  "objc2-metal 0.3.2",
@@ -12912,7 +12912,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-paged-attn"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -12930,7 +12930,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-quant"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -12969,7 +12969,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-sandbox"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "anyhow",
  "itoa",
@@ -12986,7 +12986,7 @@ dependencies = [
 [[package]]
 name = "mistralrs-vision"
 version = "0.9.4"
-source = "git+https://github.com/spiceai/mistral.rs?rev=aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0#aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0"
+source = "git+https://github.com/spiceai/mistral.rs?rev=7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8#7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8"
 dependencies = [
  "candle-core",
  "image 0.25.10",

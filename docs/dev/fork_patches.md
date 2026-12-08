@@ -125,7 +125,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `9aaad84db93327729964c647345a91da0d1d5943` | `spiceai-0.11.0-df-55` |
 | [llama.cpp](#llamacpp) | `75f065a6a4942bef1b1bf5bdef459102c98204e1` | `spiceai-v1.1.0` |
-| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
+| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `7dee1d8b1699bb13e05f23f6e0c36988ea54a3d8` | `mxfp4-metal-broadcast-input` (TEMPORARY: spiceai/mistral.rs#61) |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `d9632e7ae973456c81c660c04e5f55cc86489bcb` | `spiceai-0.9` |
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
@@ -839,7 +839,8 @@ ring collectives over RDMA, spiceai/mistral.rs#54, squash-merged as `2f58f444`, 
 DeepSeek-V4 DSML tool-call parser, spiceai/mistral.rs#55, squash-merged as
 `e40436e4`, the candle pin at `zip` 9.1, and spiceai/mistral.rs#58, squash-merged as
 `d7ddf3bb`, Mistral's `[THINK]` reasoning, and spiceai/mistral.rs#59, squash-merged as `aaf0209e`, Gemma and
-Gemma 2 tying `lm_head` to the embeddings, so `git diff v0.9.4 aaf0209e`
+Gemma 2 tying `lm_head` to the embeddings, and spiceai/mistral.rs#61 (head `7dee1d8b`, not merged yet), the MXFP4
+expert gather's shared input row, so `git diff v0.9.4 7dee1d8b`
 is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
 `v0.9.0` line: `glm-dsa`
 GGUF loading, the i-quant MoE fallback, ring tensor parallelism past two ranks,
@@ -879,6 +880,7 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 | `mistral.rs`: GGUF `eot_token_id` and `eom_token_id` stop generation, as `eos_token_id` does | GLM-5.3-Flash's reply runs past `<|user|>` into an invented next turn until `max_tokens` | silent (wrong text) | **GAP** |
 | `mistral.rs`: a `distributed` build serves a single-node model, and a ring head keeps a second request queued while one runs | A model without `distributed_backend` never finishes loading in a `distributed` build, and a second request to a ring deadlocks every rank at the next all-reduce | load failure / hang | **GAP** |
 | `mistral.rs`: Gemma and Gemma 2 configs without `tie_word_embeddings` tie `lm_head` to the token embeddings, as Hugging Face's `GemmaConfig` and `Gemma2Config` default it (spiceai/mistral.rs#59) | `google/gemma-2-2b-it` and `google/gemma-2b-it`, whose `config.json` omits the key and which ship no `lm_head.weight`, fail to load with ``Missing required tensor(s) for replicated_linear at prefix `lm_head` `` | load failure | guarded in the fork, not here: `a_config_without_tie_word_embeddings_ties_lm_head_to_the_embeddings` in `models/gemma.rs` and `models/gemma2.rs`; here, `models::hf::huggingface_test_gemma_chat_completion` in the nightly `integration tests (models)` |
+| `mistral.rs`: the MXFP4 expert gather takes one input row per token as `[tokens, 1, k]` with `[tokens, topk]` indices, as gpt-oss passes it, and the CPU fallback refuses an input that does not match its indices (spiceai/mistral.rs#61) | `openai/gpt-oss-20b` fails its first request on Metal with `Input/indices mismatch: input dims=[68, 1, 2880], indices dims=[68, 4]`; on the CPU fallback it returns one expert's output per token where `topk` are chosen | crash (Metal) / silent (wrong data, CPU) | **GAP** — guarded in the fork, not here: `mxfp4::tests::gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert`, its `metal_` twin and `gather_refuses_an_input_whose_experts_do_not_match_the_indices` (`mistralrs-quant/src/mxfp4/mod.rs`); see [Open gaps](#open-gaps) |
 | `text-embeddings-inference`: Spice integration + candle re-pointing | Local embedding models fail to load | build | compile-guarded |
 | `text-embeddings-inference`: pooling/model-loading fixes | Embeddings differ from the reference implementation | silent (wrong vectors) | **GAP** |
 
@@ -1024,7 +1026,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**78 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**79 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1066,13 +1068,15 @@ They are not equal in consequence; this is the order to close them in.
    at world size 3, with no error. A guard needs either a 3-rank ring in a test
    or the collective run over a fake transport from this repo.
 5. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
-   `deepseek41` decode fixes, and the DSML tool-call parser — four rows. Losing the
+   `deepseek41` decode fixes, and the DSML tool-call parser — four rows (a fifth is added below). Losing the
    first renders every template with thinking on, so DeepSeek-V4.1 returns an empty
    `content`; losing the second lets GLM-5.3-Flash run past the end of its turn;
    losing the third makes DeepSeek-V4.1 degenerate after a few tokens; losing the
    fourth returns DeepSeek-V4's tool calls as markup in `content`. The fork's own
    tests guard the third and fourth, and only run there. A guard needs a GGUF-loaded model in a test here; today's
-   evidence is the three models served on the 3-node DGX Spark cluster.
+   evidence is the three models served on the 3-node DGX Spark cluster. A fifth row, the MXFP4 expert gather's shared
+   input row (fork PR #61), is guarded by the fork's own tests too: losing it fails `openai/gpt-oss-20b`'s first request
+   on Metal and drops all but one chosen expert on the CPU fallback. A guard needs `openai/gpt-oss-20b` loaded in a test here.
 6. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
    #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
    refuses and checks that the filter stays out of the SQL and is applied above the scan.
