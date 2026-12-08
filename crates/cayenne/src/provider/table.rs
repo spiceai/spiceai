@@ -43901,6 +43901,9 @@ impl CayenneTableProvider {
                         CheckpointCommitExtras::default(),
                     )
                     .await?;
+                // Committed before the tier is cleared below: readers see only
+                // committed metastore state.
+                self.commit_checkpoint(flushed_epoch).await?;
                 #[cfg(test)]
                 self.test_mem_tier_step("CkStage").await;
                 // The deletion-cache publish and the tier clear must be
@@ -43928,6 +43931,9 @@ impl CayenneTableProvider {
                         })
                         .await?;
                 }
+                // The source position, and any inline clear, commit before the
+                // tier is cleared.
+                self.commit_checkpoint(flushed_epoch).await?;
                 // No tombstones to persist: clear and advance only. The clear
                 // mutates each shard's mem-tier (survivor-only `retain_after`), so
                 // it takes each shard's publish lock to stay mutually exclusive with
@@ -43952,7 +43958,7 @@ impl CayenneTableProvider {
             self.arm_retention_after_checkpoint();
             #[cfg(test)]
             self.test_mem_tier_step("CkPublish").await;
-            self.fire_slot_advancer(flushed_epoch).await;
+            self.acknowledge_durable(flushed_epoch).await;
             return Ok(0);
         }
 
@@ -44192,6 +44198,14 @@ impl CayenneTableProvider {
                     },
                 )
                 .await;
+            // The record commits, with the source position, before any row
+            // leaves the in-memory tier: readers see only committed metastore
+            // state, so a tier cleared first would hide the rows until the
+            // commit lands, or for good if it fails.
+            let committed = match committed {
+                Ok(update) => self.commit_checkpoint(flushed_epoch).await.map(|()| update),
+                Err(error) => Err(Error::from(error)),
+            };
             let OnConflictUpdate {
                 deletion_update,
                 inlined_tombstone_written,
@@ -44209,7 +44223,7 @@ impl CayenneTableProvider {
                     // next checkpoint's count.
                     self.mem_tier_pending_superseded
                         .fetch_add(pending_superseded, Ordering::Relaxed);
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
             drop(stats_persistence_guard);
@@ -44344,7 +44358,7 @@ impl CayenneTableProvider {
         // the runtime it may advance the source slot to cover this epoch.
         #[cfg(test)]
         self.test_mem_tier_step("CkPublish").await;
-        self.fire_slot_advancer(flushed_epoch).await;
+        self.acknowledge_durable(flushed_epoch).await;
 
         Ok(u64::try_from(flushed_mem_rows).unwrap_or(u64::MAX))
     }
@@ -45149,11 +45163,26 @@ impl CayenneTableProvider {
     /// up (memory mode). A no-op in file mode / when the runtime did not install
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
-        // Its commit answers for the position the deferred scope buffers.
-        crate::catalog::with_commit_receipts(self.fire_slot_advancer_inner(durable_epoch)).await;
+        // A failure is logged, and nothing is acknowledged.
+        if self.commit_checkpoint(durable_epoch).await.is_ok() {
+            self.acknowledge_durable(durable_epoch).await;
+        }
     }
 
-    async fn fire_slot_advancer_inner(&self, durable_epoch: u64) {
+    /// Commit the metastore changes buffered for this dataset, with the source
+    /// position `durable_epoch` where the metastore records it in the same
+    /// record, so the source can be acknowledged up to it. A failure is
+    /// logged, and nothing may be acknowledged.
+    ///
+    /// A checkpoint calls this before its rows leave the in-memory tier:
+    /// readers see only committed metastore state, so a tier cleared first
+    /// would hide the rows until the commit lands, or for good if it fails.
+    async fn commit_checkpoint(&self, durable_epoch: u64) -> Result<()> {
+        // Its commit answers for the position the deferred scope buffers.
+        crate::catalog::with_commit_receipts(self.commit_checkpoint_inner(durable_epoch)).await
+    }
+
+    async fn commit_checkpoint_inner(&self, durable_epoch: u64) -> Result<()> {
         let advancer = self.slot_advancer.lock().clone();
         // A metastore that commits the source position in the same record as the
         // data it covers stages it here; it commits just below, and only then is
@@ -45163,13 +45192,14 @@ impl CayenneTableProvider {
             && let Err(error) =
                 crate::catalog::with_deferred_commits(advancer.record_position(durable_epoch)).await
         {
-            tracing::error!(
+            let message = format!(
                 "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
-            return;
+            tracing::error!("{message}");
+            return Err(CatalogError::InvalidOperationNoSource { message }.into());
         }
-        // The source is acknowledged below, so the metastore changes this
+        // The source is acknowledged after this, so the metastore changes this
         // checkpoint made must be committed first. A failed commit acknowledges
         // nothing: the source replays from its last acknowledged position.
         if let Err(error) = self.catalog().commit_pending_for(self.table_id()).await {
@@ -45177,8 +45207,15 @@ impl CayenneTableProvider {
                 "Dataset '{}' could not commit its checkpoint to the metastore, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
-            return;
+            return Err(error.into());
         }
+        Ok(())
+    }
+
+    /// Acknowledge the source up to `durable_epoch`, which
+    /// [`Self::commit_checkpoint`] made durable.
+    async fn acknowledge_durable(&self, durable_epoch: u64) {
+        let advancer = self.slot_advancer.lock().clone();
         // Record the durable high-watermark (encoded `epoch + 1`, monotone via
         // `fetch_max`) so the `nothing_to_flush` path can RE-fire the advancer for
         // a source committer queued after this flush already drained its epoch —
