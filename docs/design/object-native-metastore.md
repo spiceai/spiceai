@@ -56,17 +56,16 @@ runs unchanged on a local directory.
   instance's disk could not be recovered without that disk. And because a file
   is invisible until a record references it, one conditional write of the
   record commits both; no commit spans local disk and the destination.
-  Decisions 10 to 13 say how data files are written and found, and
-  decision 14 reclaims them like every other object.
+  Decisions D1 to D4 say how data files are written and found, and
+  G1 reclaims them like every other object.
 - **Every existing guarantee holds.** Guarded commits are atomic, and so are a
-  write across a dataset's partitions and a transaction across tables.
-- **One new guarantee.** A CDC source position commits in the same record as
-  the state it covers. Today the two are written separately.
+  write across a dataset's partitions, a transaction across tables, and a CDC
+  source position with the state it covers, which commits in the same record.
 
 **Scope.** This document covers data files only where the metastore depends on
 them: a file is durable before a commit references it, the metastore records
 where each file lives and which files are live, and files leave storage only by
-rules the metastore can enforce (decisions 10 to 14).
+rules the metastore can enforce (decisions D1 to D4 and G1).
 
 ### Consistency
 
@@ -97,25 +96,30 @@ rules the metastore can enforce (decisions 10 to 14).
   landed (model: `unknown-outcome-wait-2-exhaust`; a write that reads back the
   earlier state applies a landed batch twice:
   `unknown-outcome-stale-read-2-exhaust`).
-- **Read-your-writes holds on the node that wrote.** There, buffered writes are
-  queryable before they commit, as today, so a read can see a value a crash,
-  a fence or an unresolved commit then drops. That value was never
-  acknowledged, and other nodes see only committed state. Publishing at commit
-  (decision 2) would remove this.
+- **Read-your-writes can be provided, and so can weaker levels.** A node that
+  confirms the latest head before it serves sees every write acknowledged
+  before the query started, wherever it was made; replicas do this by default
+  (above). The writing node serves its own state instead, including buffered
+  writes, which are queryable before they commit, as today. So a read there
+  can see a value that a crash, a fence or an unresolved commit then drops; that
+  value was never acknowledged. The writer could serve only committed state
+  too, by excluding its buffer or publishing at commit (decision L2). Levels
+  that trade freshness for fewer head reads, such as a bounded delay on the
+  scan view, are possible as well.
 
-**Not goals of this work:**
+**Not goals of the current work:**
 
-- **Linearizable reads on the writing node.** Its queries include buffered
+- **Linearizable reads on the writing node.** Its queries may include buffered
   writes (above). See [Future work](#future-work-not-planned).
 - **Atomic reads across datasets.** Writes across datasets are atomic
-  (decision 3), but a query sees each dataset at its own snapshot, as today,
+  (decision L3), but a query sees each dataset at its own snapshot, as today,
   so it can see one dataset's side of a transaction before the other's. Decision
-  3 keeps a consistent read possible later.
+  L3 keeps a consistent read possible later.
 - **Highly contended writes.** Writes are assumed mostly non-conflicting;
   heavy contention on shared keys needs a coordinated commit layer (Future
   work).
 - **One atomic commit across regions**, and **source-version ordering** for
-  overlapping keys (decision 18).
+  overlapping keys (decision C4).
 - **An interchange table format.** This is Cayenne's internal format.
 
 ## How it works
@@ -251,24 +255,24 @@ reload.
   metastore is already removed.
 - A database inside every instance, with its locking, tuning and upkeep (busy
   timeouts, write queueing, checkpointing, vacuum).
-- Copying acceleration state between instances: a replacement reads the
-  destination directly.
+- Copying acceleration state between instances, and the acceleration
+  snapshots that do it: a replacement reads the destination directly.
 - A metastore round trip on every write: writes commit once per
   acknowledgement point.
 - The small-write tier inside the database, once its replacement is measured
-  (decision 8).
+  (decision S2).
 - The staging directory, its write-ahead file and the copy of every written
-  file (decision 10), and every listing of a dataset's files on writes,
-  scans and maintenance (decision 11).
+  file (decision D1), and every listing of a dataset's files on writes,
+  scans and maintenance (decision D2).
 - A second code path for local data: local directories and buckets use one
-  store interface (decision 12).
+  store interface (decision D3).
 
 **Delivers, beyond the metastore itself:**
 
 - **Standbys behind a lease.** Instances run the same Spicepod on one
   destination. The holder consumes the source and writes; the others
   serve queries from shared state and take over when the lease lapses.
-  Fencing, durable resume (decision 5) and shared reads make this possible.
+  Fencing, durable resume (decision L5) and shared reads make this possible.
   It is required before the object-native metastore replaces SQLite, so two
   instances started on one destination by accident never both consume the
   source. Each source consumes only while holding the lease, acknowledges
@@ -293,13 +297,13 @@ promotion run on any node.
 
 **Why:** maintenance competing with ingest is the single writer's sharpest
 operational limit, and it needs much less than many writers do. Maintenance records only rewrite files and draw no
-new sequence numbers (decision 4), so with one ingest writer they need no
-key footprints and no answer to decision 20 (model: `remote-maintenance*`).
+new sequence numbers (decision L4), so with one ingest writer they need no
+key footprints and no answer to decision C6 (model: `remote-maintenance*`).
 
 **Delivers:**
 
 - **Maintenance on any node,** under leases over file sets, racing the writer
-  on the head with guards (decisions 15, 16). A writer that loses to a
+  on the head with guards (decisions C1, C2). A writer that loses to a
   compaction of other files retries on the new head.
 **Limits it leaves:** one ingest writer per dataset, and read-dependent writes
 stay on the writer.
@@ -314,8 +318,8 @@ instead of standing by); writers over disjoint key sets; one ordered CDC
 writer per source partition; distributed query writes that commit once per
 job; writers in several regions over disjoint keys, against one bucket; and
 `UPDATE`/`DELETE … WHERE`, `INSERT … SELECT` and transactions from any
-writer, serializable in commit order (decision 21). Without read validation
-(decision 21), a read-dependent write re-plans whenever another commit wrote a
+writer, serializable in commit order (decision C7). Without read validation
+(decision C7), a read-dependent write re-plans whenever another commit wrote a
 table it reads: safe, but it can report a conflict under heavy ingestion.
 
 **Limits it leaves:**
@@ -334,23 +338,18 @@ table it reads: safe, but it can report a conflict under heavy ingestion.
 None of these is scheduled. They are listed so the planned scopes keep
 them possible.
 
-- **Several logs per dataset,** if one log's commit rate saturates or each
-  region should commit to its own. A snapshot becomes a position in each log.
-  Kept possible by opaque snapshot positions and the decision-object protocol
-  (decision 3) and by footprints (17). Placement and atomicity across logs
-  need their own design; a cross-log commit costs an extra round trip.
 - **Coordinated commits for contended keys:** a lease-elected committer
   batches writers' changes into single records, with no external service
   (Delta Lake's coordinated commits use a separate coordinator). Kept possible
-  by decision 16.
+  by decision C2.
 - **Atomic reads across datasets** through a catalog frontier of mutually
-  consistent `(dataset, commit)` vectors. Kept possible by decision 3.
+  consistent `(dataset, commit)` vectors. Kept possible by decision L3.
 - **Commit tokens and strict reads on the writer.** Commit numbers returned
-  with acknowledgements could serve as read-your-writes tokens (decision 4): a
+  with acknowledgements could serve as read-your-writes tokens (decision L4): a
   replica that waits for the head to reach a token sees that write without a
   GET per query, but may miss later commits that completed before the query
   started (model: `reads-token-wait`). A strict read on the writing node
-  excludes the buffer, or the dataset publishes at commit (decision 2).
+  excludes the buffer, or the dataset publishes at commit (decision L2).
 - **A lookup of a transaction's outcome by id.** When a transaction across
   datasets ends with *outcome unknown*, the client checks its own data, which
   works whenever the transaction wrote something it can find. A blind update
@@ -361,15 +360,20 @@ them possible.
   decision for its Enhancement.
 - **Tiered storage beneath the destination:** ephemeral disk, then persistent
   disk, then S3, acknowledged once data reaches the first object store tier.
-  Kept possible by acknowledgement points (decision 2).
+  Kept possible by acknowledgement points (decision L2).
 
 ---
 
 # Key decisions
 
+Decisions are numbered within their topic: L for commits and the log, S for
+dataset state, D for data files, G for garbage collection and C for
+concurrency. A new decision takes the next number in its topic, so no other
+decision is renumbered.
+
 ## Commits and the log
 
-**1. One conditional write commits: a CAS of the dataset's head.** The head
+**L1. One conditional write commits: a CAS of the dataset's head.** The head
 carries the newest commit records, so a CAS on its version both orders and
 accepts a commit, and a stale writer's CAS fails. Guards are checked locally
 against the exact version the CAS replaces, and acceptance is all-or-nothing.
@@ -393,7 +397,7 @@ the object store itself coordinate.
   zonal buckets but not S3 Standard or most S3-compatible stores, and billed
   as a write everywhere. Rejected.
 
-**2. Commit when something must be acknowledged, not on every write.** Writes
+**L2. Commit when something must be acknowledged, not on every write.** Writes
 accumulate in the mem-tier, Cayenne's existing in-memory write buffer, and
 commit as one record at an *acknowledgement point*: a CDC position to
 acknowledge (~2 s), a SQL `COMMIT`, a freshness bound, or a buffer size or age
@@ -406,17 +410,18 @@ buffered writes are queryable on the writing node once applied.
 
 - *Option: publish at commit.* No read sees an uncommitted value, at the cost
   of up to one commit interval plus the CAS of freshness on the ingesting node
-  (about 2 s plus 30–100 ms on S3 Standard). Independent of decision 20.
+  (about 2 s plus 30–100 ms on S3 Standard). Independent of decision C6.
 - *Alternative: a persistent disk-backed buffer.* Shorter replay after a
   crash, but not needed for correctness, and a second log format. Not
   planned; its general form is tiered storage (Future work).
 
-**3. A transaction domain per dataset.** One log per accelerated dataset, so a
+**L3. A transaction domain per dataset.** One log per accelerated dataset, so a
 commit across its partitions is one record. A small catalog log holds the
 name registry. The rare transaction across datasets uses a create-if-absent
 decision object, and its outcome becomes visible only through a `Resolve`
-record in each dataset's log. Snapshot tokens are `(dataset, commit)` vectors,
-so a consistent cross-dataset read stays possible. This gives the most
+record in each dataset's log. Because each dataset's states are named by
+commit number, a snapshot token can be a `(dataset, commit)` vector, so a
+consistent cross-dataset read stays possible. This gives the most
 concurrency maintenance beside the writer and concurrent writers can use.
 *Details:* [Multi-table transactions across datasets](object-native-metastore-technical.md#multi-table-transactions-across-datasets).
 
@@ -432,9 +437,11 @@ concurrency maintenance beside the writer and concurrent writers can use.
   would have no home, readers would merge logs from day one, and concurrency
   would depend on declared layout.
 
-**4. Two numbers: commit numbers name states, `seq`s order mutations.** Every
+**L4. Two numbers: commit numbers name states, `seq`s order mutations.** Every
 accepted record, data or maintenance, gets the next commit number, which names
-the state after it: snapshot tokens and checkpoints use it.
+the state after it. Today the log uses it: batches and checkpoints are named by
+it, readers poll from it, and an unknown outcome resolves to it. Snapshot and
+read-your-writes tokens would use it too; none is built yet.
 Cayenne's sequence numbers (`seq`s) stay as they are, drawn per write per
 table while buffering. Within each table, every `seq` in a record is above
 every `seq` in earlier records, so `seq` order is commit order and the single
@@ -453,14 +460,14 @@ sequence numbers the same way.
   from commit order, and every cross-key comparison would be rewritten.
   Rejected.
 
-**5. Source positions commit with the state they cover.** CDC positions live
+**L5. Source positions commit with the state they cover.** CDC positions live
 today in `spice_sys_*` sidecar tables, written separately from data. Here an
 `AdvanceSourcePosition` action rides in the same record as its state, so a
 replacement resumes without the old instance's disk. A backfill beside live
 CDC adds one rule: a live change after the backfill's snapshot position wins.
 *Details:* [Source positions and backfill](object-native-metastore-technical.md#source-positions-and-backfill).
 
-**6. Not SlateDB.** SlateDB is a well-built LSM on object storage with one
+**L6. Not SlateDB.** SlateDB is a well-built LSM on object storage with one
 writer per database ("SlateDB ensures a single writer through a formally
 verified manifest fencing protocol, but supports multiple readers",
 [slatedb.io](https://slatedb.io/), read 2026-10-26), no published plan for
@@ -468,13 +475,15 @@ multiple writers, and no atomic commit across databases. Concurrent writers
 would each need a database, breaking cross-partition commits and remote
 maintenance, or a funnel process, an added service. It also does not fsync on
 a local directory, and its compaction of a large mutable keyspace solves a problem
-decision 7 avoids. Its fencing and GC primitives (`slatedb-txn-obj`) informed
+decision S1 avoids. Its fencing and GC primitives (`slatedb-txn-obj`) informed
 the GC design.
 
 ## Dataset state
 
-**7. Data out of the log; checkpoints chunked and incremental.** Records carry
-small typed actions. Large values (schemas, table statistics, the PK index) are
+**S1. Bulk data out of the log; checkpoints chunked and incremental.** Records
+carry small typed actions. The exception is the inline tier for small writes
+(decision S2): its rows and deletes ride in records, and in the checkpoint,
+until they are written to a file. Large values (schemas, table statistics, the PK index) are
 immutable blobs named by their content; each reference carries the object's
 BLAKE3 digest, which checks its bytes. Per-file statistics are part of each
 file's entry, not objects of their own. Opening a dataset reads the latest
@@ -485,7 +494,7 @@ as one of its collections, so it never needs history GC has removed; when to
 switch is an [open decision](object-native-metastore-technical.md#open-decisions).
 *Details:* [What the state holds](object-native-metastore-technical.md#what-the-state-holds).
 
-**8. Small writes are buffered; the inline tier is retired once its
+**S2. Small writes are buffered; the inline tier is retired once its
 replacement is measured.** Today small writes are Arrow IPC rows inside
 SQLite. Here they accumulate in the mem-tier and are written at the next
 commit, so file count follows commit cadence, not write rate. A small commit
@@ -495,7 +504,7 @@ is one round trip. The SQL inline tier goes only once this meets the bar
 measured against it, including a caching workload that depends on it today.
 *Details:* [Small writes](object-native-metastore-technical.md#small-writes).
 
-**9. File-level actions before concurrent maintenance.** Records carry typed
+**S3. File-level actions before concurrent maintenance.** Records carry typed
 actions, never SQL. Today's actions mirror the catalog they replace and are
 scoped by snapshot (`AddFiles`, `RemoveFiles`, `AddDeleteFiles`,
 `SetCurrentSnapshot`), which is enough for one writer. Maintenance beside the writer
@@ -505,7 +514,7 @@ other writers and conflict only with commits that touch its inputs.
 
 ## Data files
 
-**10. Staged writes are removed: data files are written once, at their final
+**D1. Staged writes are removed: data files are written once, at their final
 keys, and the commit names them, in one record.** With the SQLite metastore, an
 append or a keyed write puts its files in a staging folder with a write-ahead file, then copies
 them into the snapshot folder. This decision removes the staging folder, the
@@ -534,7 +543,7 @@ and SlateDB all write data files this way.
   the two leaves the deletes without their replacement rows, as a
   fault-injection test showed. Rejected.
 - *Alternative: declare each key in the log before its upload,* as Hudi's
-  markers do. It adds a head write to every write. Rejected: decision 11
+  markers do. It adds a head write to every write. Rejected: decision D2
   protects writes in flight without it.
 - *Alternative: S3 Express `RenameObject`.* It moves no data, but only
   directory buckets have it, and nothing needs a rename once files are at
@@ -543,9 +552,9 @@ and SlateDB all write data files this way.
 - *Alternative: the writer's lease generation in each key,* so a sweep can
   recognize a fenced writer's upload without a clock. Not adopted: the lease
   already keeps such an upload out of every commit, and the orphan sweep
-  reclaims it (decision 11).
+  reclaims it (decision D2).
 
-**11. The metastore is the only record of a dataset's live files; a listing
+**D2. The metastore is the only record of a dataset's live files; a listing
 only finds garbage.** Scans, compaction's choice of inputs, sizing, and every
 file list a write records take their files from committed state or from the
 files the writer itself wrote. A manifest that cannot be read is an error,
@@ -567,9 +576,9 @@ upload into committed state. Listing also costs requests on every write.
 - *Alternative: a floor alone,* as Delta Lake, Iceberg and Lance use. Rejected:
   an upload that stalls longer than any floor is deleted before its commit, the
   failure SlateDB documents.
-- *Alternative: intent records in the log.* Rejected in decision 10.
+- *Alternative: intent records in the log.* Rejected in decision D1.
 
-**12. One object-store interface for every data operation, with a store per
+**D3. One object-store interface for every data operation, with a store per
 dataset.** Every read, write, copy, rename, delete and list of a data file goes
 through an `ObjectStore`, for a local directory as for a bucket. Each dataset
 has its own store, scoped to its data path and registered under a URL of its
@@ -589,7 +598,7 @@ the one less tested, and the interface itself adds no measurable cost.
   to ask a store for free space or a folder to archive, which a bucket does not
   have. Rejected.
 
-**13. The table path in the metastore is the placement record, stored
+**D4. The table path in the metastore is the placement record, stored
 relative to the location.** A dataset in the location records
 `datasets/<folder>/data`, which is resolved against `runtime.state.location`
 when it opens, so a copied or restored location stays self-contained. A data
@@ -597,14 +606,20 @@ path outside the location is recorded as given and keeps working where it is;
 it is never moved. Every table entry already holds its path, and a second field
 could disagree with it.
 
-- *Alternative: a location id on each file reference.* Needed only for several
-  data locations, which are out of scope. Rejected.
-- *Alternative: absolute URLs.* A copy of the location at another URL would
-  read the original's files. Rejected.
+**Where it is going: storage tiers.** Data will be able to move between
+storage tiers, replacing today's datalake tier (see
+[The datalake tier](#the-datalake-tier)). A file in another tier is not under
+the location, so its entry records its full URL, as cold-tier files already do
+(`ColdEntry.url`); files in the location stay relative.
+
+- *Alternative: a location id on each file reference.* A second way to say
+  where a file is, beside the URL a file in another tier records. Rejected.
+- *Alternative: absolute URLs for files in the location.* A copy of the
+  location at another URL would read the original's files. Rejected.
 
 ## Garbage collection
 
-**14. GC deletes removed objects, data files and deletion vectors included,
+**G1. GC deletes removed objects, data files and deletion vectors included,
 after a fixed retention, collects uploads that never committed by age on the
 store's clock, and readers never write.**
 A read returns the object it references or fails the query, so GC's timing
@@ -652,7 +667,7 @@ decides only which long queries can fail, never which rows a query returns.
   deletes without a version id so the delete marker replicates. Removing the
   noncurrent versions this leaves is not built; how is an open decision.
 - T and T_O are internal constants. Data files need no T_O: the orphan sweep
-  under the writer lease protects their uploads (decision 11). An upload that cannot commit within T_O is
+  under the writer lease protects their uploads (decision D2). An upload that cannot commit within T_O is
   split across commits; if that binds, a `PREPARE_UPLOAD` record can protect it
   by reference until it commits or a `RELEASE_UPLOAD` drops it.
 
@@ -689,7 +704,7 @@ deleted object or a query within the retention fails.
   are not deleted until it stays up for T. A durable removal time is deferred.
 - *Every instance polls its heads,* so a query on any instance, the writer's or
   another's, reads its files for at least T − S.
-- *Orphans* follow decision 11, not T_O.
+- *Orphans* follow decision D2, not T_O.
 - *Why about an hour.* Delta Lake keeps removed files for 7 days and Iceberg
   keeps snapshots for 5 days by default, because both serve time travel. Here
   no query reads an old snapshot on purpose, and a restore point holds the
@@ -704,18 +719,18 @@ deleted object or a query within the retention fails.
 
 ## Concurrency
 
-Decisions 15 and 16 are what maintenance beside the writer needs; 17 to 21
+Decisions C1 and C2 are what maintenance beside the writer needs; C3 to C7
 come with concurrent writers.
 *Details:* [Concurrent writers](object-native-metastore-technical.md#concurrent-writers).
 
-**15. A writer that loses a race retries if the winners did not touch what it
+**C1. A writer that loses a race retries if the winners did not touch what it
 depends on.** It checks its guards and footprint against the winners, with
 four classes: compatible (retry unchanged), rebasable (transform the actions,
 such as remapping a position delete onto a compaction's outputs), retryable
 (re-plan) or incompatible (return the conflict). This is safe because actions
 never carry values computed from what was read.
 
-**16. Leases coordinate work; guards guarantee correctness.** CDC writers hold
+**C2. Leases coordinate work; guards guarantee correctness.** CDC writers hold
 one lease per source partition, and maintenance nodes lease a deterministic
 unit. A lost lease or a racing node fails its guard and wastes work; it cannot
 corrupt state. A lease turnover is a head commit, because the unit's
@@ -723,23 +738,23 @@ generation is in the dataset's state, so a plan from an older generation loses
 its CAS. A retry checks the unit's generation in the head it lost to before
 rebasing, and an expired unit re-plans. Model: `remote-maintenance*`.
 
-**17. Commits publish key footprints,** checked cheapest first: PK hash buckets
+**C3. Commits publish key footprints,** checked cheapest first: PK hash buckets
 and per-file min/max, then the keys as sorted 64-bit digests compared by one
 linear merge. A digest collision can only report a false conflict. Bloom
 filters are not used: at 1% per key, a 1,000-key commit almost always matches,
 so they decide only small commits and the digests are needed anyway.
 
-**18. Overlapping keys are resolved by the writers:** abort-and-re-plan or
+**C4. Overlapping keys are resolved by the writers:** abort-and-re-plan or
 key-range ownership. Disjoint writers need neither. Source-version ordering is
 deferred until a concrete use case justifies its semantics and surface.
 
-**19. Distributed execution writes by source partition, not table partition.**
+**C5. Distributed execution writes by source partition, not table partition.**
 A distributed query commits once with every successful task's output;
 distributed ingest gives each executor source partitions, as an independent
 writer.
 
-**20. Open: how a writer that loses a race keeps `seq` order.** Its buffered
-`seq`s are below the winner's, and decision 4's per-table rule must hold.
+**C6. Open: how a writer that loses a race keeps `seq` order.** Its buffered
+`seq`s are below the winner's, and decision L4's per-table rule must hold.
 *(a) Shift the buffer* above the winner's in each shared table: no stamping
 change, but it re-stamps the window's keys in the in-memory indexes, bounded by one commit
 interval of the writer's own work. *(b)
@@ -749,7 +764,7 @@ commit succeeds; it changes the mem-tier's apply path. (a) unless measuring
 the shift against a retry's round trips shows it is expensive. Independent of
 publishing at commit.
 
-**21. Read-dependent writes validate what they read.** An `UPDATE … WHERE`,
+**C7. Read-dependent writes validate what they read.** An `UPDATE … WHERE`,
 `DELETE … WHERE`, `INSERT … SELECT` or transaction records the keys it looked
 up and the predicates it scanned. On a lost race it conflicts only with
 winners that wrote one of those keys or changed a row matching one of those
@@ -772,12 +787,23 @@ conflict.
 
 ## The datalake tier
 
-Today's datalake tier is about where data lives; that belongs to the
-object-native Enhancement ([#16979](https://github.com/spiceai/spiceai/issues/16979)). This design is about object-native
-metadata. Under the flag, `cayenne_datalake_location` is refused for now. The
-design maps the tier as it is: a promotion is one record, the new cold files
-plus the removal of the promoted warm files, and its GC roots in the
-destination.
+The datalake tier (`cayenne_datalake_location`) is to retire as part of the
+object-native work; under the flag it is refused. In its place, data will be
+able to move between storage tiers, with each file outside the location
+recorded by its full URL in the metastore (decision D4). A move is one record,
+the new files plus the removal of the files they replace, and GC reclaims the
+replaced files like any other removal (decision G1). How users express tiers is
+surface for [#16979](https://github.com/spiceai/spiceai/issues/16979).
+
+## Acceleration snapshots
+
+Acceleration snapshots (`snapshots`, and `refresh_mode: snapshot`) are to
+retire as part of the object-native work. They copy an instance's acceleration
+to object storage so another instance can start from it. With the object-native
+metastore, a dataset's data files and state are already in the destination,
+so a new or replacement instance reads them where they are. Under the flag,
+`refresh_mode: snapshot` is refused and the object-native path takes no
+snapshots.
 
 ## PostgreSQL CDC slots across the upgrade
 
@@ -798,7 +824,7 @@ the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 ## Multi-region
 
 Not in any scope above. Replicating data, and the state one way, works with a
-single writer (decision 14). These rules keep the rest possible:
+single writer (decision G1). These rules keep the rest possible:
 
 - **Write in one region, read in others.** Regional read-only replicas are a
   separate Enhancement. Writers, the lease and GC use the source. Regional

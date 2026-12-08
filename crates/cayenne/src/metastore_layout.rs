@@ -127,7 +127,7 @@ pub fn data_file_reclaim_after() -> std::time::Duration {
 /// How long a query that serves another instance's writes waits for its read
 /// of the dataset head, counted from when the read was sent. A query that does
 /// not have the head confirmed by then fails rather than answer from a state it
-/// could not confirm (S in `docs/design/object-native-metastore.md`, decision 14).
+/// could not confirm (S in `docs/design/object-native-metastore.md`, decision G1).
 pub const HEAD_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A duration for a user-facing message: whole hours, minutes or seconds, such

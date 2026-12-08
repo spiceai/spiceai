@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Microbenchmark for the object-native metastore's open decision 20: what
+//! Microbenchmark for the object-native metastore's open decision C6: what
 //! shifting a lost race's buffered `seq`s costs (option (a), "shift the
 //! buffer"), against a retry's GET plus CAS.
 //!
