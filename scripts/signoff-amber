@@ -735,7 +735,8 @@ install_pinned() {
   lines=$(pins_of "$kind") || { echo "✗ no pinned downloads for ${kind} — add them to pins() in scripts/signoff-amber"; return 1; }
   record=$(
     printf '%s\n' "$lines"
-    while read -r _ name _ _; do
+    # Only install_deb skips what the box has installed.
+    [[ "$install" != install_deb ]] || while read -r _ name _ _; do
       [[ "$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null)" != "install ok installed" ]] || echo "installed on the box: ${name} $(dpkg-query -W -f='${Version}' "$name")"
     done <<<"$lines"
     declare -f "$install" ${after:+"$after"} | sha256sum | cut -d' ' -f1
@@ -802,6 +803,16 @@ provision_tools() {
   # What this run provisions (install_pinned adds each record), and which of
   # the box's own tools it uses: a change to either changes the build's inputs.
   : >"$state/provisioned"
+  # cargo runs a subcommand (cargo-clippy, cargo-fmt, cargo-nextest) from
+  # $CARGO_HOME/bin before PATH, so a rustup proxy left in ~/.cargo/bin would
+  # run instead of the pinned one, and may download a toolchain unpinned. The
+  # gate gets a CARGO_HOME of its own, whose bin/ nothing is installed into.
+  export CARGO_HOME="$HOME/.local/signoff-cargo"
+  local sub
+  for sub in cargo-clippy cargo-fmt cargo-nextest; do
+    [[ ! -e "${CARGO_HOME}/bin/${sub}" ]] \
+      || { echo "✗ ${CARGO_HOME}/bin/${sub} would run instead of the pinned one — remove it"; return 1; }
+  done
 
   # Rust: the pinned toolchain rust-toolchain.toml names, never the box's own
   # (a rustup proxy there would download one unpinned, and might lack the
@@ -814,7 +825,8 @@ provision_tools() {
       && cargo fmt --version >/dev/null 2>&1 \
       || { echo "✗ the pinned Rust ${channel} in $HOME/.local/rust/${channel} lacks rustc, clippy or rustfmt"; return 1; }
   fi
-  rustc --version >/dev/null 2>&1 || { echo "✗ no Rust toolchain to build with"; return 1; }
+  rustc --version >/dev/null 2>&1 && cargo --version >/dev/null 2>&1 \
+    || { echo "✗ no Rust toolchain (rustc and cargo) to build with"; return 1; }
   echo "Rust: $(rustc --version)"
 
   # The C toolchain, libraries and headers CI installs (.github/actions/setup-cc),
@@ -859,14 +871,18 @@ provision_tools() {
     [[ -z "$llvm" ]] || export LIBCLANG_PATH="$llvm"
   fi
 
-  # protoc, with its well-known types.
-  if ! command -v protoc >/dev/null; then
-    install_pinned protoc-36.2 "$HOME/.local/protoc/36.2" install_zip || return 1
-    chmod +x "$HOME/.local/protoc/36.2/bin/protoc" && export PATH="$HOME/.local/protoc/36.2/bin:$PATH" || return 1
+  # protoc, with its well-known types: the box's own only at the pinned
+  # version, so generated code matches CI's.
+  local protoc_version=36.2
+  if ! protoc --version 2>/dev/null | grep -qx "libprotoc ${protoc_version}"; then
+    install_pinned "protoc-${protoc_version}" "$HOME/.local/protoc/${protoc_version}" install_zip || return 1
+    chmod +x "$HOME/.local/protoc/${protoc_version}/bin/protoc" \
+      && export PATH="$HOME/.local/protoc/${protoc_version}/bin:$PATH" || return 1
   fi
   PROTOC=$(command -v protoc) && export PROTOC
   echo "protoc: ${PROTOC} $(protoc --version 2>/dev/null)" >>"$state/provisioned"
-  protoc --version 2>/dev/null | grep -q libprotoc || { echo "✗ protoc is not runnable"; return 1; }
+  protoc --version 2>/dev/null | grep -qx "libprotoc ${protoc_version}" \
+    || { echo "✗ protoc ${protoc_version} is not runnable"; return 1; }
   echo "protoc: $(protoc --version)"
 
   # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
@@ -878,7 +894,6 @@ provision_tools() {
     install_pinned "nextest-${want_nextest}" "$HOME/.local/nextest/${want_nextest}" install_tarball || return 1
     export PATH="$HOME/.local/nextest/${want_nextest}:$PATH"
   fi
-  echo "cargo-nextest: $(command -v cargo-nextest || echo cargo-managed) $(cargo nextest --version 2>/dev/null | head -n 1)" >>"$state/provisioned"
   cargo nextest --version 2>/dev/null | grep -q " ${want_nextest}\b" \
     || { echo "✗ cargo-nextest ${want_nextest} is not runnable"; return 1; }
 }

@@ -451,6 +451,10 @@ echo "runner:"
 # them), so probing for tools would let macOS in.
 if [[ "$(uname -s)" != Linux ]] || ! command -v flock >/dev/null; then
   echo "  skipped: needs Linux (flock, GNU tail and stat)"
+elif [[ "$(uname -m)" != x86_64 ]] || ! command -v dpkg-query >/dev/null; then
+  # As the boxes are: the runner checks package status with dpkg, and its
+  # pinned downloads are for x86_64.
+  echo "  skipped: needs an x86_64 Debian-family host (dpkg-query)"
 else
   export SIGNOFF_AMBER_MIN_DISK_GIB=0
   # The runner reads the toolchain and resolves features with real rustc and
@@ -526,9 +530,10 @@ else
     && grep -q "verify exited 0" "$W/box/.spiceai-signoff/runs/R15/log" \
     && ! grep -q "Clearing target/" "$W/box/.spiceai-signoff/runs/R15/log"; then ok=0; else ok=1; fi
   check "…and the same tools again keep it" "$ok" "rc=$rc; $(tail -n 8 "$W/box/.spiceai-signoff/runs/R15/log")"
-  # …and the same protoc path at another version is a change too.
-  printf '#!/bin/sh\necho "libprotoc 37.0"\n' >"$W/bin2/protoc"
-  PATH="$W/bin2:$PATH" runner R17 "$s"
+  # …and the box's C compiler updated in place (same name, new version) is a
+  # change too.
+  mkdir -p "$W/bin3"; printf '#!/bin/sh\necho "gcc (stub) 99.0"\n' >"$W/bin3/gcc"; chmod +x "$W/bin3/gcc"
+  PATH="$W/bin3:$W/bin2:$PATH" runner R17 "$s"
   check "…as is a tool updated in place (same path, new version)" \
     "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R17/log")" "$(tail -n 8 "$W/box/.spiceai-signoff/runs/R17/log")"
   # Back to the suite's own tools, as the tests below were built with.
@@ -548,6 +553,15 @@ else
     && grep -q "only 40 GiB free on the box with target/ cleared, and a cold sign-off needs 85 GiB" "$W/box/.spiceai-signoff/runs/R11/log"; then ok=0; else ok=1; fi
   check "a disk without room for a cold build is refused before the checks, with no verdict" "$ok" \
     "rc=$rc; $(tail -2 "$W/box/.spiceai-signoff/runs/R11/log" 2>&1)"
+
+  # A cargo subcommand in the gate's CARGO_HOME would run before the pinned
+  # one (cargo looks there before PATH): refused before the checks.
+  mkdir -p "$W/box/.local/signoff-cargo/bin"; printf '#!/bin/sh\necho hijacked\n' >"$W/box/.local/signoff-cargo/bin/cargo-clippy"
+  runner R18 "$s"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R18/verdict" ] \
+    && grep -q "signoff-cargo/bin/cargo-clippy would run instead of the pinned one" "$W/box/.spiceai-signoff/runs/R18/log"; then ok=0; else ok=1; fi
+  check "a cargo subcommand in the gate's CARGO_HOME is refused, with no verdict" "$ok" "rc=$rc; $(tail -n 3 "$W/box/.spiceai-signoff/runs/R18/log")"
+  mv "$W/box/.local/signoff-cargo/bin/cargo-clippy" "$W/box/.local/signoff-cargo/cargo-clippy.removed"
 
   # A download whose bytes match no pin is refused: the run ends before the
   # checks with no verdict, and leaves no install a later run would trust.
