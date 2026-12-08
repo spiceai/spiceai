@@ -32,7 +32,11 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
-pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
+pub(crate) use registry::under_dataset_data;
+pub use registry::{
+    CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
+    new_dataset_folder,
+};
 pub use unit::WriteUnits;
 
 /// A lookup-index run file to retire once a data file it covers is gone

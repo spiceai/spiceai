@@ -34,6 +34,7 @@ prost.workspace = true
 data-accelerator-api = { path = "../../data-accelerator-api" }
 app = { path = "../../app" }
 cayenne = { path = "../../cayenne" }
+object-store-cache = { path = "../../object-store-cache" }
 data_components = { path = "../../data_components" }
 runtime-acceleration = { path = "../../runtime-acceleration" }
 runtime-checkpoint-api = { path = "../../runtime-checkpoint-api" }
@@ -76,6 +77,7 @@ fundu.workspace = true
 object_store.workspace = true
 object_store_spawn = { path = "../../object_store_spawn" }
 search = { path = "../../search" }
+telemetry = { path = "../../telemetry" }
 serde_json.workspace = true
 spice-table = { path = "../../spice-table" }
 tokio-stream.workspace = true
@@ -105,6 +107,10 @@ object_store_occ = { path = "../../object_store_occ" }
 object_store_sim = { path = "../../object_store_sim" }
 cayenne-metastore-actions = { path = "../../cayenne-metastore-actions" }
 prost.workspace = true
+# Scrapes the disk cache's metrics in unit tests.
+opentelemetry_sdk.workspace = true
+opentelemetry-prometheus.workspace = true
+prometheus.workspace = true
 # Parses a refusal's `partition_by` hint as a Spicepod does.
 yaml = { path = "../../yaml" }
 
