@@ -86,6 +86,7 @@ enum Kv<'a> {
     U32(u32),
     F32(f32),
     Bool(bool),
+    Strs(&'a [&'a str]),
 }
 
 /// A GGUF header of `pairs` of keys and values, and no tensors.
@@ -114,6 +115,14 @@ fn gguf_header(pairs: &[(&str, Kv)]) -> Vec<u8> {
                 bytes.extend_from_slice(&7u32.to_le_bytes());
                 bytes.push(u8::from(*flag));
             }
+            Kv::Strs(items) => {
+                bytes.extend_from_slice(&9u32.to_le_bytes()); // array
+                bytes.extend_from_slice(&8u32.to_le_bytes()); // of strings
+                bytes.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in *items {
+                    put_string(&mut bytes, item);
+                }
+            }
         }
     }
     bytes
@@ -141,6 +150,47 @@ fn an_unknown_classifier_activation_fails_the_load_instead_of_aborting() {
     assert!(
         refused.contains("unsupported classifier activation"),
         "the failed check is the reason: {refused}"
+    );
+}
+
+/// A `llama` header with a three-token byte-pair vocabulary of the given pre-tokenizer, and no tensors.
+fn pre_tokenizer_header(pre: &str) -> Vec<u8> {
+    gguf_header(&[
+        ("general.architecture", Kv::Str("llama")),
+        ("tokenizer.ggml.model", Kv::Str("gpt2")),
+        ("tokenizer.ggml.pre", Kv::Str(pre)),
+        ("tokenizer.ggml.tokens", Kv::Strs(&["a", "b", "ab"])),
+        ("tokenizer.ggml.merges", Kv::Strs(&["a b"])),
+        ("llama.context_length", Kv::U32(64)),
+        ("llama.embedding_length", Kv::U32(8)),
+        ("llama.block_count", Kv::U32(1)),
+        ("llama.feed_forward_length", Kv::U32(8)),
+        ("llama.attention.head_count", Kv::U32(2)),
+        ("llama.attention.layer_norm_rms_epsilon", Kv::F32(1e-6)),
+    ])
+}
+
+/// Qwen4 GGUFs name their pre-tokenizer `qwen4`, which llama.cpp knows since upstream's
+/// ggml-org/llama.cpp#33626. A name it does not know fails the vocabulary load; the file here
+/// has no tensors, so a known name goes on to fail later, for another reason.
+#[test]
+fn the_qwen4_pre_tokenizer_is_known_to_the_vocabulary_loader() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+
+    let unknown = dir.path().join("unknown.gguf");
+    std::fs::write(&unknown, pre_tokenizer_header("not-a-pre-tokenizer")).expect("written");
+    let refused = refusal(&unknown).expect("a file with no tensors does not load");
+    assert!(
+        refused.contains("unknown pre-tokenizer type: 'not-a-pre-tokenizer'"),
+        "an unknown name is refused by name, so this check can fail: {refused}"
+    );
+
+    let qwen4 = dir.path().join("qwen4.gguf");
+    std::fs::write(&qwen4, pre_tokenizer_header("qwen4")).expect("written");
+    let refused = refusal(&qwen4).expect("a file with no tensors does not load");
+    assert!(
+        !refused.contains("unknown pre-tokenizer type"),
+        "`qwen4` is a known pre-tokenizer: {refused}"
     );
 }
 

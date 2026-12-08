@@ -12,7 +12,7 @@ version.workspace = true
 autotests = false
 
 [dependencies]
-llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "75f065a6a4942bef1b1bf5bdef459102c98204e1" } # branch: spiceai-v1.1.0 (tag v1.1.0-spiceai.1, the merge of spiceai/llama.cpp#49: upstream v1.1.0)
+llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "1b4768d0b40f45fe364a51ba714e5fddccab9bf5" } # branch: qwen4-pretokenizer (TEMPORARY: spiceai/llama.cpp#50; v1.1.0-spiceai.1 plus upstream Qwen4 commits)
 snafu.workspace = true
 tracing.workspace = true
 
