@@ -170,6 +170,7 @@ mod sort_merge_join_filter_column_order_test;
 mod sort_merge_join_limit_test;
 mod sort_rewrite_test;
 mod staged_append_test;
+mod stats_aggregate_decimal_avg_test;
 mod stats_edge_cases_test;
 mod string_bounds_statistics_test;
 mod timestamp_unit_roundtrip_test;
