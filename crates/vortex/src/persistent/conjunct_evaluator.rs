@@ -146,7 +146,9 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         let bound: Arc<[BoundExpression]> = bound_conjuncts(
             &predicate
                 .bind(dtype)
-                .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}"))?
+                .map_err(|e| {
+                    exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
+                })?
                 .optimize_recursive()
                 .map_err(|e| exec_datafusion_err!("Failed to optimize the Vortex filter: {e}"))?,
         )
