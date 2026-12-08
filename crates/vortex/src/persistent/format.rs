@@ -87,12 +87,14 @@ use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
 use super::source::VortexSource;
 use super::upload::FileUpload;
+use super::upload::StagingBudget;
 use super::write_observer::VortexWriteObserver;
 use crate::PrecisionExt as _;
 use crate::convert::TryToDataFusion;
 
-pub(super) const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize =
-    MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+/// How many bytes at the end of a file the first read of an open fetches: the
+/// postscript and, for most files, the footer.
+pub const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 const DEFAULT_TARGET_FILE_SIZE_MB: usize = 128;
 
 /// Controls projection-expression pushdown into Vortex scans.
@@ -1134,6 +1136,7 @@ impl FileFormat for VortexFormat {
                 session: self.session.clone(),
                 strategy: self.write_strategy.clone(),
                 upload: self.file_upload,
+                staging_budget: StagingBudget::default(),
             },
             target_file_size,
             shard_spec,

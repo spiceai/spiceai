@@ -54,7 +54,7 @@ use crate::suite::load_tpch_suite;
 pub const SUITE_REF: &str = "spiceai/substrait-compliance@43d31411c69ef7594887c7d759037bcf8244eeed";
 
 /// spiceai/datafusion git rev from the workspace `[patch.crates-io]`.
-pub const DATAFUSION_FORK_REV: &str = "a9f2433f828979f8b877d60e10b6da10bcda9609";
+pub const DATAFUSION_FORK_REV: &str = "e9c2f4d85232c705faa002feeda6f91b14b8b2e6";
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Mode {

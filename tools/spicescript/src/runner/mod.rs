@@ -319,14 +319,8 @@ fn schedule(script: &Script, steps: &[Step]) -> Schedule {
         Schedule::Exclusive
     } else if script.defaults.run_variants == RunVariants::SideBySide
         || steps.iter().any(|s| {
-            matches!(
-                s.action,
-                Action::StartSource(_)
-                    | Action::StopSource(_)
-                    | Action::PauseSource(_)
-                    | Action::UnpauseSource(_)
-                    | Action::ProxyFault { .. }
-            )
+            controls_source(&s.action)
+                || matches!(&s.action, Action::Load(load) if load.faults.iter().any(|f| controls_source(&f.step.action)))
         })
     {
         Schedule::Lockstep
@@ -712,7 +706,9 @@ enum SourceState {
 
 struct Sources {
     by_name: IndexMap<String, Arc<dyn Source>>,
-    state: BTreeMap<String, SourceState>,
+    /// Held across a change of state, so that a source the instances share
+    /// changes once when several loads' faults change it at once.
+    state: tokio::sync::Mutex<BTreeMap<String, SourceState>>,
     /// Each source's resolved kind (`postgres`, `mysql`).
     kinds: BTreeMap<String, String>,
     /// Sources whose instances all share one namespace (`shared: true`).
@@ -727,34 +723,35 @@ impl Sources {
             .ok_or_else(|| anyhow!("unknown source '{name}'"))
     }
 
-    async fn set(&mut self, name: &str, target: SourceState) -> Result<()> {
-        let current = *self
-            .state
+    async fn set(&self, name: &str, target: SourceState) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let current = *state
             .get(name)
             .ok_or_else(|| anyhow!("unknown source '{name}'"))?;
         if current == target {
             return Ok(());
         }
-        let container = self
-            .get(name)?
-            .container()
-            .ok_or_else(|| anyhow!("source '{name}' has no server to stop, start or pause"))?;
+        let source = self.get(name)?;
+        ensure!(
+            source.container().is_some(),
+            "source '{name}' has no server to stop, start or pause"
+        );
         match (current, target) {
             (a, b) if a == b => {}
-            (SourceState::Running, SourceState::Stopped) => container.stop().await?,
-            (SourceState::Running, SourceState::Paused) => container.pause().await?,
-            (SourceState::Stopped, SourceState::Running) => container.start_stopped().await?,
-            (SourceState::Paused, SourceState::Running) => container.unpause().await?,
+            (SourceState::Running, SourceState::Stopped) => source.stop_server().await?,
+            (SourceState::Running, SourceState::Paused) => source.pause_server().await?,
+            (SourceState::Stopped, SourceState::Running) => source.start_server().await?,
+            (SourceState::Paused, SourceState::Running) => source.unpause_server().await?,
             (SourceState::Paused, SourceState::Stopped) => {
-                container.unpause().await?;
-                container.stop().await?;
+                source.unpause_server().await?;
+                source.stop_server().await?;
             }
             (SourceState::Stopped, SourceState::Paused) => {
                 bail!("source '{name}' is stopped; start it before pausing it")
             }
             _ => unreachable!("every pair of states is handled"),
         }
-        self.state.insert(name.to_string(), target);
+        state.insert(name.to_string(), target);
         Ok(())
     }
 
@@ -920,7 +917,7 @@ async fn run_combination(
         .await?;
     let mut sources = Sources {
         by_name: IndexMap::new(),
-        state: BTreeMap::new(),
+        state: tokio::sync::Mutex::new(BTreeMap::new()),
         kinds: BTreeMap::new(),
         shared: std::collections::BTreeSet::new(),
     };
@@ -973,7 +970,10 @@ async fn run_combination(
                 took.as_secs_f64()
             );
             sources.by_name.insert(name.clone(), Arc::from(src));
-            sources.state.insert(name.clone(), SourceState::Running);
+            sources
+                .state
+                .get_mut()
+                .insert(name.clone(), SourceState::Running);
             key_room.release(source::containers(&kind));
             sources.kinds.insert(name.clone(), kind);
         }
@@ -1334,23 +1334,15 @@ async fn create_instances(
                 source_ctx.insert(name.clone(), Value::Object(entry));
                 namespaces.insert(name.clone(), namespace);
             }
-            // `spiced` serves HTTP on every interface when `rootless_reach`
-            // is set, so its port must be free on the wildcard address too.
-            // A port served beyond loopback must be free there too: a loopback
-            // probe misses a listener on another address. Bridged nodes serve
-            // the scheduler and executor ports at the routable address.
-            let wide_ip: std::net::IpAddr = std::net::Ipv4Addr::UNSPECIFIED.into();
-            let loopback_ip: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
-            let http_port = crate::docker::free_port_on(if rootless_reach || bridge.is_some() {
-                wide_ip
-            } else {
-                loopback_ip
-            })?;
-            let node_ip = if bridge.is_some() {
-                wide_ip
-            } else {
-                loopback_ip
-            };
+            let probe = ProbeAddresses::new(rootless_reach, bridge.is_some(), variant.listen);
+            // A read-write API key of this instance's own, for a client that cannot be told
+            // the script's (a CDC sink). `spiced` requires it when this runner binds it beyond
+            // loopback; see `wide_listener` below.
+            let instance_api_key = format!("spicescript-{run_id}-{index}");
+            // The HTTP port is picked here, on the address `ProbeAddresses` gives it, so the
+            // host list entry a host-network source container is let in by names the port
+            // `spiced` really serves.
+            let http_port = crate::docker::free_port_on(probe.http)?;
             let container_host = if script.sources.values().any(|s| s.host_network) {
                 container_host::ContainerHost::named(&host_from_container, http_port)
             } else {
@@ -1363,9 +1355,9 @@ async fn create_instances(
                 "sources": source_ctx,
                 "matrix": combo,
                 "variant": { "name": variant_name },
-                "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
-                    "executor_port": crate::docker::free_port_on(node_ip)?, "http_port": http_port,
-                    "flight_port": crate::docker::free_port_on(node_ip)?,
+                "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "api_key": instance_api_key, "port": crate::docker::free_port_on(probe.node)?,
+                    "executor_port": crate::docker::free_port_on(probe.node)?, "http_port": http_port,
+                    "flight_port": crate::docker::free_port_on(probe.flight)?,
                     "host_from_container": host_from_container },
                 "script": { "dir": std::path::absolute(&script.dir)?.display().to_string() },
                 "pki": { "dir": options.pki.display().to_string() },
@@ -1375,6 +1367,19 @@ async fn create_instances(
                 .with_context(|| format!("variant '{variant_name}'"))?;
             let mut spicepod = template::substitute(&spicepod, &context)?;
             disable_results_cache_unless_configured(&mut spicepod);
+            // This runner binds `spiced` beyond loopback where a container could not reach it
+            // otherwise (a rootless daemon, a bridge container). Without `runtime.auth` such a
+            // listener serves a caller without credentials read-only, so the runner configures
+            // the instance's own read-write key there, as a user exposing `spiced` would, and
+            // sends it with every step that names no other. A `listen: every-interface` variant
+            // binds beyond loopback to check what such a caller is served there, so it gets no
+            // key, though its ports are probed on every interface (see `ProbeAddresses`).
+            let api_key = default_api_key(
+                &mut spicepod,
+                runner_configures_auth(rootless_reach, bridge.is_some(), variant.listen),
+                &instance_api_key,
+                script.defaults.api_key.as_deref(),
+            );
             let spiced_args = template::substitute(&json!(script.defaults.spiced_args), &context)?;
             let mut spiced_args: Vec<String> = serde_json::from_value(spiced_args)?;
             let cluster = runs_cluster(script, options);
@@ -1548,6 +1553,10 @@ async fn create_instances(
                 .transpose()
                 .context("the sidecar")?;
             let mut spiced = Spiced::new(first_binary.clone(), dir, env)?;
+            // Widen the listeners first, so the ports the script was told in advance, set
+            // below and probed where they are served, are served as given.
+            spiced.set_http_on_every_interface(rootless_reach)?;
+            spiced.set_every_interface(variant.listen == crate::script::Listen::EveryInterface)?;
             let port = |name: &str| {
                 context["instance"][name]
                     .as_u64()
@@ -1556,13 +1565,10 @@ async fn create_instances(
             if let Some(port) = port("http_port") {
                 spiced.set_http_port(port);
             }
-            spiced.set_http_on_every_interface(
-                rootless_reach || variant.http_bind == crate::script::HttpBind::EveryInterface,
-            );
             if let Some(port) = port("flight_port") {
                 spiced.set_flight_port(port);
             }
-            spiced.set_api_key(script.defaults.api_key.clone())?;
+            spiced.set_api_key(api_key)?;
             spiced.set_tls(script.defaults.tls.as_ref().map(|t| script.dir.join(&t.ca)))?;
             if let Some((scheduler, _)) = &cluster_args {
                 spiced_args.extend(scheduler.iter().cloned());
@@ -1620,6 +1626,38 @@ async fn create_instances(
         instance.context["instances"] = context;
     }
     Ok(instances)
+}
+
+/// The address each port a script is told in advance (`${instance.http_port}` and its
+/// siblings) is probed on before it is given out: the address its listener binds, because a
+/// loopback probe misses a listener on another address (see `docker::free_port_on`).
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeAddresses {
+    http: std::net::IpAddr,
+    flight: std::net::IpAddr,
+    /// The scheduler and executor ports of a cluster node.
+    node: std::net::IpAddr,
+}
+
+impl ProbeAddresses {
+    /// HTTP binds every interface behind a rootless Docker daemon, which cannot reach this
+    /// machine's loopback; a bridged cluster's nodes serve at the routable address; and
+    /// `listen: every-interface` binds HTTP and Flight on every interface.
+    fn new(rootless_reach: bool, bridged: bool, listen: crate::script::Listen) -> Self {
+        let every_interface = listen == crate::script::Listen::EveryInterface;
+        let at = |wide: bool| -> std::net::IpAddr {
+            if wide {
+                std::net::Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            }
+        };
+        Self {
+            http: at(rootless_reach || bridged || every_interface),
+            flight: at(bridged || every_interface),
+            node: at(bridged),
+        }
+    }
 }
 
 /// What `${instances.<name>.id}` resolves against for one instance.
@@ -1700,7 +1738,8 @@ fn sidecar_args(spec: &SidecarSpec, context: &Value) -> Result<Vec<String>> {
 /// The variable a `spice.ai:` dataset's `spiceai_api_key` defaults to.
 const SPICEAI_API_KEY: &str = "SPICEAI_API_KEY";
 
-fn is_source_step(action: &Action) -> bool {
+/// Whether a step stops, starts or pauses a source.
+fn controls_source(action: &Action) -> bool {
     matches!(
         action,
         Action::StartSource(_)
@@ -1708,8 +1747,11 @@ fn is_source_step(action: &Action) -> bool {
             | Action::PauseSource(_)
             | Action::UnpauseSource(_)
             | Action::ProxyFault { .. }
-            | Action::Sleep(_)
     )
+}
+
+fn is_source_step(action: &Action) -> bool {
+    controls_source(action) || matches!(action, Action::Sleep(_))
 }
 
 async fn run_lockstep(
@@ -2125,6 +2167,56 @@ fn disable_results_cache_unless_configured(spicepod: &mut Value) {
         .or_insert_with(|| json!({ "enabled": false }));
 }
 
+/// The API key sent with each step that names none, for an instance whose spicepod is
+/// `spicepod`. When this runner binds `spiced` beyond loopback (`wide_listener`) and the
+/// spicepod configures no `runtime.auth`, the runner configures it with the instance's own
+/// read-write key, `instance_api_key`, the only key `spiced` then accepts, so that key is sent
+/// even when the script sets `defaults.api-key`, which nothing configured. The script's
+/// `defaults.api-key`, `script_api_key`, is sent otherwise.
+fn default_api_key(
+    spicepod: &mut Value,
+    wide_listener: bool,
+    instance_api_key: &str,
+    script_api_key: Option<&str>,
+) -> Option<String> {
+    if wide_listener && spicepod.pointer("/runtime/auth").is_none_or(Value::is_null) {
+        require_api_key(spicepod, instance_api_key);
+        return Some(instance_api_key.to_string());
+    }
+    script_api_key.map(str::to_string)
+}
+
+/// Whether this runner configures the instance's own key in `runtime.auth`: where it binds
+/// `spiced` beyond loopback only so that a container can reach it (a rootless daemon, a bridge
+/// container). A `listen: every-interface` variant binds beyond loopback to check what a caller
+/// without credentials is served there, so it is left without a key.
+fn runner_configures_auth(
+    rootless_reach: bool,
+    bridged: bool,
+    listen: crate::script::Listen,
+) -> bool {
+    (rootless_reach || bridged) && listen != crate::script::Listen::EveryInterface
+}
+
+/// Configures `runtime.auth` on `spicepod` with one read-write API key, `key`.
+fn require_api_key(spicepod: &mut Value, key: &str) {
+    let Value::Object(root) = spicepod else {
+        return;
+    };
+    let runtime = root
+        .entry("runtime")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !runtime.is_object() {
+        *runtime = Value::Object(Map::new());
+    }
+    if let Value::Object(runtime) = runtime {
+        runtime.insert(
+            "auth".to_string(),
+            json!({ "api-key": { "enabled": true, "keys": [format!("{key}:rw")] } }),
+        );
+    }
+}
+
 /// Applies a start's `patch:` to the instance's spicepod, for this and every
 /// later start.
 fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<()> {
@@ -2136,8 +2228,8 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
         "a start's `patch` cannot change `env`; an instance's environment is fixed when it is created"
     );
     ensure!(
-        patch.http_bind == crate::script::HttpBind::Loopback,
-        "a start's `patch` cannot change `http-bind`; an instance's listeners are fixed when it is created"
+        patch.listen == crate::script::Listen::Loopback,
+        "a start's `patch` cannot change `listen`; set it on a variant"
     );
     let resolved = VariantSpec {
         spicepod: patch
@@ -2156,7 +2248,7 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
             .map(|(k, v)| Ok((k.clone(), template::substitute(v, &instance.context)?)))
             .collect::<Result<_>>()?,
         env: patch.env.clone(),
-        http_bind: crate::script::HttpBind::Loopback,
+        listen: patch.listen,
         when: Map::new(),
     };
     template::apply_variant(&mut instance.spicepod, &resolved)?;
@@ -2263,6 +2355,122 @@ mod tests {
 
     use super::*;
 
+    /// Each port a script is told in advance is probed where its listener binds: on every
+    /// interface for `listen: every-interface`, for HTTP behind a rootless daemon, and for a
+    /// bridged cluster, and otherwise at loopback.
+    #[test]
+    fn a_port_is_probed_where_its_listener_binds() {
+        use crate::script::Listen;
+        let every: std::net::IpAddr = std::net::Ipv4Addr::UNSPECIFIED.into();
+        let loopback: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let probe = |http, flight, node| ProbeAddresses { http, flight, node };
+        for (rootless_reach, bridged, listen, expected) in [
+            (
+                false,
+                false,
+                Listen::Loopback,
+                probe(loopback, loopback, loopback),
+            ),
+            (
+                false,
+                false,
+                Listen::EveryInterface,
+                probe(every, every, loopback),
+            ),
+            (
+                true,
+                false,
+                Listen::Loopback,
+                probe(every, loopback, loopback),
+            ),
+            (
+                true,
+                false,
+                Listen::EveryInterface,
+                probe(every, every, loopback),
+            ),
+            (false, true, Listen::Loopback, probe(every, every, every)),
+        ] {
+            assert_eq!(
+                ProbeAddresses::new(rootless_reach, bridged, listen),
+                expected,
+                "rootless reach: {rootless_reach}, bridged: {bridged}, {listen:?}"
+            );
+        }
+    }
+
+    /// The runner configures the instance's own key only where it widened the listener so a
+    /// container can reach it; a `listen: every-interface` variant keeps serving callers
+    /// without credentials, which is what it checks.
+    #[test]
+    fn an_every_interface_variant_is_left_without_a_key() {
+        use crate::script::Listen;
+        for (rootless_reach, bridged, listen, expected) in [
+            (false, false, Listen::Loopback, false),
+            (false, false, Listen::EveryInterface, false),
+            (true, false, Listen::Loopback, true),
+            (true, false, Listen::EveryInterface, false),
+            (false, true, Listen::Loopback, true),
+            (false, true, Listen::EveryInterface, false),
+        ] {
+            assert_eq!(
+                runner_configures_auth(rootless_reach, bridged, listen),
+                expected,
+                "rootless reach: {rootless_reach}, bridged: {bridged}, {listen:?}"
+            );
+        }
+    }
+
+    /// A step that names no API key is sent one the instance's `runtime.auth` accepts. Where
+    /// this runner binds `spiced` beyond loopback and the spicepod configures no `runtime.auth`,
+    /// the runner configures the instance's own key, the only one `spiced` then accepts, so that
+    /// key is sent whatever the script's `defaults.api-key`. Otherwise the spicepod is left as
+    /// the script wrote it, and the script's own key is sent.
+    #[test]
+    fn a_step_naming_no_key_is_sent_one_the_instance_accepts() {
+        let instance = "spicescript-run-0";
+        let no_auth = json!({ "datasets": [] });
+        let own_auth = json!({ "runtime": { "auth": { "api-key": { "enabled": true, "keys": ["writer:rw"] } } } });
+        for (wide_listener, spicepod, script_key, sent, accepted) in [
+            (
+                true,
+                &no_auth,
+                Some("writer"),
+                Some(instance),
+                Some(json!(["spicescript-run-0:rw"])),
+            ),
+            (
+                true,
+                &no_auth,
+                None,
+                Some(instance),
+                Some(json!(["spicescript-run-0:rw"])),
+            ),
+            (
+                true,
+                &own_auth,
+                Some("writer"),
+                Some("writer"),
+                Some(json!(["writer:rw"])),
+            ),
+            (false, &no_auth, Some("writer"), Some("writer"), None),
+            (false, &no_auth, None, None, None),
+        ] {
+            let case =
+                format!("wide listener: {wide_listener}, script key: {script_key:?}, {spicepod}");
+            let mut spicepod = spicepod.clone();
+            let key = default_api_key(&mut spicepod, wide_listener, instance, script_key);
+            assert_eq!(
+                (
+                    key.as_deref(),
+                    spicepod.pointer("/runtime/auth/api-key/keys").cloned()
+                ),
+                (sent, accepted),
+                "{case}"
+            );
+        }
+    }
+
     /// An executor gives back its share of the combination's reservation the
     /// first time it starts, and only then: a restart (after `kill-executor`)
     /// must not spend a share still held for a spare that has not started.
@@ -2287,6 +2495,26 @@ mod tests {
         assert_eq!(reservation.remaining(), 1);
         room.executor_started(1);
         assert_eq!(reservation.remaining(), 0);
+    }
+
+    /// A load that stops a source runs its instances in lockstep, as the
+    /// step `stop-source` does: the source is shared by every instance.
+    #[test]
+    fn a_load_with_a_source_fault_runs_in_lockstep() {
+        let parse = |steps: &str| {
+            Script::parse(&format!(
+                "name: s\nspicepod: {{}}\nvariants: {{ a: {{}}, b: {{}} }}\nsteps: {steps}"
+            ))
+            .expect("script parses")
+        };
+        let with = parse(
+            "[{ load: { queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, stop-source: lake }] } }]",
+        );
+        assert!(schedule(&with, &with.steps) == Schedule::Lockstep);
+        let without = parse(
+            "[{ load: { queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, restart: {} }] } }]",
+        );
+        assert!(schedule(&without, &without.steps) == Schedule::Independent);
     }
 
     #[test]
