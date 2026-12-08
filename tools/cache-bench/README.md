@@ -286,8 +286,14 @@ repetition, one fresh process per run, into
 
 ## Reading a report
 
-- **Sources**: each source hash in the results against its snapshot.
+- **Sources**: each source hash in the results against its snapshot, with
+  how that binary was compiled; "BUILD SETTINGS DIFFER" when arms were
+  compiled differently.
 - **Wrong reads**: anything but 0 invalidates the results.
+- **PROBLEMS** (at the end): wrong reads in any line, `a14` arms reading
+  different bytes for the same open, or an arm `suite.toml` names without
+  results. The report is still written, and `report` and `suite` then exit
+  non-zero.
 - **Tail latency and counters**: per workload group, phase, class, arm and
   repetition.
 - **Comparisons**: per phase, class and metric (P99, P99.9 when it has 10,000
@@ -299,10 +305,14 @@ repetition, one fresh process per run, into
   the change of the medians, since overlapping ranges do not show the arms
   are the same. "No change" only for a value equal in every repetition of
   both arms, or failure counts of 0 in both. Below 5 repetitions of either
-  arm the verdict is "insufficient repetitions". Failure counts are flagged
-  whenever either arm has any. Latency rows name the timed-out requests their
-  percentiles leave out. MISSING: one arm has no value for the metric in the
-  phase (no lines, or every repetition under the sample gate). The P50 row is
+  arm the verdict is "insufficient repetitions". Failure counts are compared
+  per run under the same repetition rule, and flagged whenever either arm
+  has any. Latency rows name the timed-out requests their percentiles leave
+  out. The `reps` column is repetitions with a value over repetitions run;
+  INCOMPLETE when some repetitions have no value for the metric (under the
+  sample gate, or no line for the phase), so the survivors give no verdict.
+  MISSING: one arm has no value at all for the metric in the phase. The P50
+  row is
   a sensitivity check (can the suite see the effect at all), not a
   tail-latency result.
 - **Reading many rows**: identical arms read HIGHER or LOWER 2 / C(10, 5) =
@@ -356,8 +366,13 @@ $B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench --tab
 `build.rs` embeds this crate's files in the binary, plus `BUILD` (the
 workspace commit and `dirty=yes|no|unknown`), `uncommitted.diff` (`git diff
 HEAD` over the whole workspace) and `untracked.txt` (SHA-256, size and path
-of each untracked, not ignored file, leaving out `target` and directories
-named `*data`; files over 64 MiB by size only). `workload --out`, `a14 run`
+of each untracked, not ignored file; files over 64 MiB by size only, nested
+repositories by name; `cache-bench-data/` and `cache-bench-results/` are
+gitignored), and in `BUILD` the profile, opt level, debug info, target,
+features, `RUSTFLAGS` and rustc version. The build script runs on every
+build, since any path in the workspace can change the diff: each cargo
+command that builds cache-bench recompiles it (about 1 s checked, 17 s
+release). `workload --out`, `a14 run`
 and `suite` write them next to their results as `src-<hash>/`, and every
 result line carries the hash (`src`). `report` recomputes it and stops when
 a line has no hash, a snapshot is missing or does not match, a build did not

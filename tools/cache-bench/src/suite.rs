@@ -144,6 +144,15 @@ impl Suite {
         Ok(suite)
     }
 
+    /// Every arm as the report names it: each arm, and the A/A copy.
+    pub fn expected_arms(&self) -> Vec<String> {
+        let mut arms: Vec<String> = self.arms.iter().map(|a| a.name.clone()).collect();
+        if let Some(aa) = &self.aa {
+            arms.push(format!("{aa} (A/A)"));
+        }
+        arms
+    }
+
     /// The arm the report compares with.
     pub fn reference_arm(&self) -> String {
         self.reference
@@ -278,9 +287,18 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
         }
         eprintln!("  {}/{} runs done", i + 1, runs.len());
     }
-    let md = report::render(std::slice::from_ref(&results), Some(&suite.reference_arm()))?;
-    std::fs::write(results.join("report.md"), &md)?;
-    print!("{md}");
+    let r = report::render(
+        std::slice::from_ref(&results),
+        Some(&suite.reference_arm()),
+        Some(&suite.expected_arms()),
+    )?;
+    std::fs::write(results.join("report.md"), &r.text)?;
+    print!("{}", r.text);
     println!("{}", results.display());
+    anyhow::ensure!(
+        r.problems.is_empty(),
+        "the results are not usable: {}",
+        r.problems.join("; ")
+    );
     Ok(())
 }

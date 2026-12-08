@@ -21,9 +21,12 @@ limitations under the License.
 //! files), plus `BUILD` (the workspace commit and `dirty=yes|no|unknown`),
 //! `uncommitted.diff` (`git diff HEAD` over the whole workspace) and
 //! `untracked.txt` (SHA-256, size and path of every untracked, not ignored
-//! file outside `target` and data directories; files over 64 MiB by size
-//! only). `dirty=unknown` means git could not answer, and `cache-bench report`
-//! refuses such results. The hash is the first 8 hex digits of SHA-256 over
+//! file; files over 64 MiB by size only, nested repositories by name). `BUILD`
+//! also holds how the binary was compiled: profile, opt level, debug info,
+//! target, features, `RUSTFLAGS` and the rustc version. `dirty=unknown` means
+//! git could not answer, and `cache-bench report` refuses such results. The
+//! script runs on every build: any path in the workspace, dot paths and new
+//! ones included, can change the diff, and no watch list covers that. The hash is the first 8 hex digits of SHA-256 over
 //! each file in path order as `path NUL contents NUL`; `cache-bench report`
 //! recomputes it from a snapshot directory the same way.
 
@@ -63,7 +66,10 @@ fn main() -> BuildResult<()> {
     };
     let head = head.unwrap_or_else(|| "unknown".to_string());
     let build = out.join("BUILD");
-    fs::write(&build, format!("git_head={}\ndirty={dirty}\n", head.trim()))?;
+    fs::write(
+        &build,
+        format!("git_head={}\ndirty={dirty}\n{}", head.trim(), compiled()),
+    )?;
     let uncommitted = out.join("uncommitted.diff");
     fs::write(&uncommitted, diff.unwrap_or_default())?;
     let untracked_list = out.join("untracked.txt");
@@ -73,35 +79,11 @@ fn main() -> BuildResult<()> {
     files.push(("untracked.txt".to_string(), untracked_list));
     files.sort();
 
-    // Any change in the workspace can change the diff: watch every top-level
-    // entry but build output and dot directories, and git's index.
-    for entry in fs::read_dir(&workspace)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with('.') && name != "target" {
-            println!("cargo:rerun-if-changed={}", entry.path().display());
-        }
-    }
-    if let Some(index_path) = git(&workspace, &["rev-parse", "--git-path", "index"]) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            workspace.join(index_path.trim()).display()
-        );
-    }
-    if let Some(head_path) = git(&workspace, &["rev-parse", "--git-path", "HEAD"]) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            workspace.join(head_path.trim()).display()
-        );
-    }
-    if let Some(reference) = git(&workspace, &["symbolic-ref", "-q", "HEAD"])
-        && let Some(ref_path) = git(&workspace, &["rev-parse", "--git-path", reference.trim()])
-    {
-        println!(
-            "cargo:rerun-if-changed={}",
-            workspace.join(ref_path.trim()).display()
-        );
-    }
+    // A path that never exists makes Cargo run this script on every build.
+    println!(
+        "cargo:rerun-if-changed={}",
+        out.join("always-rerun").display()
+    );
 
     let mut hasher = Sha256::new();
     for (rel, abs) in &files {
@@ -135,20 +117,43 @@ fn main() -> BuildResult<()> {
     Ok(())
 }
 
+/// How the binary is compiled, as `key=value` lines.
+fn compiled() -> String {
+    let var = |k: &str| env::var(k).unwrap_or_default();
+    let mut features: Vec<String> = env::vars()
+        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_lowercase))
+        .collect();
+    features.sort();
+    let rustc = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string()))
+        .arg("-V")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    format!(
+        "profile={}\nopt_level={}\ndebug={}\ntarget={}\nfeatures={}\nrustflags={}\nrustc={rustc}\n",
+        var("PROFILE"),
+        var("OPT_LEVEL"),
+        var("DEBUG"),
+        var("TARGET"),
+        features.join(","),
+        var("CARGO_ENCODED_RUSTFLAGS").replace('\x1f', " "),
+    )
+}
+
 /// One line per untracked file in the NUL-separated `list`: SHA-256 (or
-/// `size-only` over `HASH_LIMIT`), size and path. Build output and data
-/// directories (`target`, `*data`) are left out.
+/// `size-only` over `HASH_LIMIT`), size and path; a nested repository, which
+/// git lists as a directory, by name only.
 fn untracked_lines(workspace: &Path, list: &str) -> BuildResult<String> {
     let mut lines = String::new();
     for rel in list.split('\0').filter(|r| !r.is_empty()) {
-        if rel
-            .split('/')
-            .any(|c| c == "target" || c.to_ascii_lowercase().ends_with("data"))
-        {
+        let path = workspace.join(rel);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            writeln!(lines, "directory - {rel}")?;
             continue;
         }
-        let path = workspace.join(rel);
-        let size = fs::symlink_metadata(&path)?.len();
+        let size = meta.len();
         let digest = if size > HASH_LIMIT {
             "size-only".to_string()
         } else {
