@@ -150,6 +150,10 @@ impl ObjectStore {
                     envoy_config().to_string(),
                     "--log-level".into(),
                     "warn".into(),
+                    // The access log is flushed every 10 s by default, and
+                    // what is unflushed when the proxy stops is lost.
+                    "--file-flush-interval-msec".into(),
+                    "1000".into(),
                 ]),
             ),
         };
