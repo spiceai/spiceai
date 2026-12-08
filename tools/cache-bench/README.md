@@ -229,11 +229,13 @@ and its hits when it ends, so a read in flight across a boundary can still put
 a phase's `hit_ratio` slightly above 1 (seen: 1.0003). Any request task that
 panics fails the run.
 
-Requests are sent after an OS sleep and a spin of at most 150 µs on Tokio's
-blocking pool, not on Tokio's timer, which fires up to 1 ms late and would add
-that to every open-loop latency. At 2,000 requests/s a generator spins at most
-30 % of a core. `send_late_*` shows the lateness that remains (P99 about
-0.25 ms at 2,000/s on a loaded laptop).
+Requests are sent from a timing thread per load generator: an OS sleep to
+150 µs before each due time, then a spin, so it spins at most 150 µs per
+request (at 2,000 requests/s, 30 % of a core) and no Tokio worker spins.
+Tokio's timer would fire up to 1 ms late and add that to every open-loop
+latency. `send_late_*` shows the lateness that remains: P99 0.07 ms at
+2,000/s on a lightly loaded laptop, and milliseconds when the machine is
+saturated, which then shows in the latencies too.
 
 ## Suites
 

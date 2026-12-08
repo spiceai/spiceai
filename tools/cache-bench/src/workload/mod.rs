@@ -1030,11 +1030,15 @@ const SPIN: Duration = Duration::from_micros(150);
 /// Waits until `t`. Tokio's timer fires up to a millisecond late, and an
 /// open-loop latency counts from the due time, so the wait runs on the
 /// blocking pool: an OS sleep to `SPIN` before `t`, then a spin, so a
-/// generator spins at most 150 µs per request (at 2,000/s, 30 % of a core)
-/// and its Tokio worker never does. Each request records how late it was
+/// generator spins at most 150 µs per request (at 2,000/s, 30 % of a core).
+/// A wait shorter than `SPIN` yields on its Tokio worker instead. Each request records how late it was
 /// sent (`send_late_*`).
 pub async fn wait_until(t: Instant) {
-    if Instant::now() >= t {
+    // Closer than the hand-off to the blocking pool costs: yield in place.
+    if t.saturating_duration_since(Instant::now()) <= SPIN {
+        while Instant::now() < t {
+            tokio::task::yield_now().await;
+        }
         return;
     }
     let waited = tokio::task::spawn_blocking(move || {
@@ -1064,16 +1068,13 @@ where
     if rate <= 0.0 {
         return;
     }
+    let times = (0u64..)
+        .map(move |i| start + Duration::from_secs_f64(fl(i) / rate))
+        .take_while(move |t| *t < end);
+    let mut ticks = ticks(times, stop);
     let mut set = JoinSet::new();
-    let mut i = 0u64;
-    loop {
-        let t = start + Duration::from_secs_f64(fl(i) / rate);
-        if t >= end || stop.load(Ordering::Relaxed) {
-            break;
-        }
-        wait_until(t).await;
+    while let Some(t) = ticks.recv().await {
         set.spawn(f(t));
-        i += 1;
         while let Some(r) = set.try_join_next() {
             note_join(r);
         }
@@ -1081,6 +1082,37 @@ where
     while let Some(r) = set.join_next().await {
         note_join(r);
     }
+}
+
+/// Each of `times` (ascending) sent when it is due, from a thread of its
+/// own: an OS sleep to `SPIN` before it, then a spin. Due times are
+/// absolute, so a late tick does not delay the ones after it. Ends with
+/// `times`, on `stop`, or when the receiver is dropped.
+pub fn ticks(
+    times: impl Iterator<Item = Instant> + Send + 'static,
+    stop: Arc<AtomicBool>,
+) -> tokio::sync::mpsc::UnboundedReceiver<Instant> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for t in times {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(sleep) = t
+                .checked_sub(SPIN)
+                .and_then(|s| s.checked_duration_since(Instant::now()))
+            {
+                std::thread::sleep(sleep);
+            }
+            while Instant::now() < t {
+                std::hint::spin_loop();
+            }
+            if tx.send(t).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 /// Reads `runs` (`(path, range)`) as class `c`, `in_flight` at a time, each

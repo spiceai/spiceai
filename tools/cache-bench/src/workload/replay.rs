@@ -357,9 +357,19 @@ pub async fn run(a: ReplayArgs) -> Result<()> {
     let due = move |at: f64| start + Duration::from_secs_f64(at / speed);
     let mut set = JoinSet::new();
     let timeout = Duration::from_millis(a.common.timeout_ms);
+    #[expect(
+        clippy::needless_collect,
+        reason = "the timing thread owns the times; the loop below consumes the requests"
+    )]
+    let times: Vec<Instant> = trace.reqs.iter().map(|r| due(r.at)).collect();
+    let mut ticks = super::ticks(
+        times.into_iter(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     for (r, size) in trace.reqs.into_iter().zip(sizes.iter().copied()) {
-        let at = due(r.at);
-        super::wait_until(at).await;
+        let Some(at) = ticks.recv().await else {
+            break;
+        };
         let (env, up) = (Arc::clone(&env), Arc::clone(&uploads_to));
         let path = key(&r.key);
         let role = a.role;
