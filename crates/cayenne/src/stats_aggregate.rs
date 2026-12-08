@@ -38,6 +38,7 @@ limitations under the License.
 //! `None`, leaving the original scan+aggregate in place.
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::Decimal128Type;
 use arrow_schema::Schema;
 use arrow_schema::{DataType, FieldRef};
 use datafusion::error::Result as DataFusionResult;
@@ -48,6 +49,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion_common::{
     ColumnStatistics, DataFusionError, ScalarValue, Statistics, stats::Precision,
 };
+use datafusion_functions_aggregate_common::utils::DecimalAverager;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use std::sync::Arc;
@@ -314,6 +316,19 @@ fn scalar_for_kind(
             if non_null == 0 {
                 return Ok(Some(cast_scalar(ScalarValue::Float64(None), field)?));
             }
+            // A decimal AVG must not go through `f64`: the quotient would keep
+            // only ~17 significant digits, and the cast back to the decimal
+            // output rounds where `DataFusion` truncates. Divide the exact sum
+            // with `DataFusion`'s own `DecimalAverager` instead.
+            if matches!(
+                field.data_type(),
+                DataType::Decimal32(..)
+                    | DataType::Decimal64(..)
+                    | DataType::Decimal128(..)
+                    | DataType::Decimal256(..)
+            ) {
+                return decimal_avg(&sum, non_null, field);
+            }
             let Some(sum) = scalar_to_f64(&sum) else {
                 return Ok(None);
             };
@@ -325,6 +340,55 @@ fn scalar_for_kind(
     };
 
     scalar.map(|scalar| cast_scalar(scalar, field)).transpose()
+}
+
+/// Fold `AVG` over a decimal column exactly as a scan computes it: the exact
+/// sum is rescaled to the output scale and divided by the non-null count with
+/// `DataFusion`'s [`DecimalAverager`], so truncation, precision validation and
+/// overflow match the `AvgAccumulator` bit for bit.
+///
+/// Only a `Decimal128` output over a decimal sum that fits `i128` is folded.
+/// Anything else (another decimal width, a non-decimal sum, a sum out of
+/// `i128` range, or an averager that would overflow) returns `None`, leaving
+/// the real scan and aggregate to answer.
+fn decimal_avg(
+    sum: &ScalarValue,
+    non_null: usize,
+    field: &FieldRef,
+) -> DataFusionResult<Option<ScalarValue>> {
+    let DataType::Decimal128(target_precision, target_scale) = *field.data_type() else {
+        return Ok(None);
+    };
+    let (sum, sum_scale) = match sum {
+        ScalarValue::Decimal128(Some(value), _, scale) => (*value, *scale),
+        ScalarValue::Decimal256(Some(value), _, scale) => match value.to_i128() {
+            Some(value) => (value, *scale),
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    // `DecimalAverager`'s `10^scale` factors are only meaningful for scales >= 0.
+    if sum_scale < 0 || target_scale < 0 {
+        return Ok(None);
+    }
+    let Ok(count) = i128::try_from(non_null) else {
+        return Ok(None);
+    };
+    let Ok(averager) =
+        DecimalAverager::<Decimal128Type>::try_new(sum_scale, target_precision, target_scale)
+    else {
+        return Ok(None);
+    };
+    // An overflowing quotient is a query error on the scan path; decline so the
+    // scan reports it rather than folding a different outcome.
+    let Ok(avg) = averager.avg(sum, count) else {
+        return Ok(None);
+    };
+    Ok(Some(ScalarValue::Decimal128(
+        Some(avg),
+        target_precision,
+        target_scale,
+    )))
 }
 
 /// Non-null row count `num_rows - null_count`, only when the null count is
@@ -728,6 +792,117 @@ mod tests {
                 ScalarValue::Int64(Some(1)),
                 ScalarValue::Int64(Some(3)),
             ]
+        );
+    }
+
+    /// A `Single`-mode `AVG(amount)` over a one-column `amount: Decimal128(p, s)`
+    /// input, with DataFusion's own `avg` return type.
+    fn decimal_avg_aggregate(precision: u8, scale: i8) -> Arc<AggregateExec> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "amount",
+            DataType::Decimal128(precision, scale),
+            true,
+        )]));
+        let input = MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)
+            .expect("input exec");
+        let avg = Arc::new(
+            AggregateExprBuilder::new(
+                avg_udaf(),
+                vec![col("amount", &schema).expect("amount column")],
+            )
+            .schema(Arc::clone(&schema))
+            .alias("avg(amount)".to_string())
+            .build()
+            .expect("aggregate expr"),
+        );
+        Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![]),
+                vec![avg],
+                vec![None],
+                input,
+                schema,
+            )
+            .expect("aggregate exec"),
+        )
+    }
+
+    fn decimal_stats(num_rows: usize, nulls: usize, sum: ScalarValue) -> Statistics {
+        stats(
+            Precision::Exact(num_rows),
+            Precision::Exact(sum),
+            Precision::Exact(nulls),
+            Precision::Absent,
+            Precision::Absent,
+        )
+    }
+
+    #[test]
+    fn folds_decimal_avg_truncating_like_a_scan() {
+        // TPC-H customer: SUM(c_acctbal) = 674326849.74 over 150000 rows. The exact
+        // quotient is 4495.5123316, which DataFusion truncates to 4495.512331 at the
+        // Decimal128(19, 6) output scale. An f64 divide cast back to the decimal
+        // rounds it to 4495.512332.
+        let exec = decimal_avg_aggregate(15, 2);
+        let folded = folded_scalar(
+            &exec,
+            &decimal_stats(
+                150_000,
+                0,
+                ScalarValue::Decimal128(Some(67_432_684_974), 25, 2),
+            ),
+        );
+        assert_eq!(
+            folded,
+            Some(ScalarValue::Decimal128(Some(4_495_512_331), 19, 6))
+        );
+    }
+
+    #[test]
+    fn folds_wide_decimal_avg_without_f64_precision_loss() {
+        // DECIMAL(38,10): SUM = -139628283172.3247345130 over 19999 non-null rows.
+        // The exact quotient is -6981763.24677857565443..., truncated at the
+        // Decimal128(38, 14) output scale. Through f64 only ~17 significant
+        // digits survive (-6981763.24677857574912).
+        let exec = decimal_avg_aggregate(38, 10);
+        let folded = folded_scalar(
+            &exec,
+            &decimal_stats(
+                20_000,
+                1,
+                ScalarValue::Decimal128(Some(-1_396_282_831_723_247_345_130), 38, 10),
+            ),
+        );
+        assert_eq!(
+            folded,
+            Some(ScalarValue::Decimal128(
+                Some(-698_176_324_677_857_565_443),
+                38,
+                14
+            ))
+        );
+    }
+
+    #[test]
+    fn decimal_avg_over_zero_non_null_rows_is_null() {
+        let exec = decimal_avg_aggregate(15, 2);
+        let folded = folded_scalar(
+            &exec,
+            &decimal_stats(3, 3, ScalarValue::Decimal128(Some(0), 25, 2)),
+        );
+        assert_eq!(folded, Some(ScalarValue::Decimal128(None, 19, 6)));
+    }
+
+    #[test]
+    fn declines_decimal_avg_when_the_sum_is_not_a_decimal() {
+        let exec = decimal_avg_aggregate(15, 2);
+        assert_eq!(
+            folded_scalar(
+                &exec,
+                &decimal_stats(2, 0, ScalarValue::Float64(Some(1.5)))
+            ),
+            None
         );
     }
 }
