@@ -5,7 +5,8 @@ description: >
   As object-native-otlp-staging.yaml: A writes an OTLP logs dataset, and B
   and C store the exports they take through staged batches sent to A
   (`SPICE_TEST_OTLP_STAGING=non_publisher`; B with two lanes that each keep
-  up to eight batches in flight, C with one lane that keeps one).
+  up to eight batches in flight and hold an export up to 50 ms for more to
+  fill its batch, C with one lane that keeps one).
   `kill: publisher`: A is killed (SIGKILL) while B and C take exports;
   their batches wait, are sent again until another instance takes writing
   over, and every export is acknowledged once its batch, and every batch
@@ -28,6 +29,7 @@ variants:
       SPICE_TEST_OTLP_STAGING: non_publisher
       SPICE_TEST_OTLP_STAGING_LANES: '2'
       SPICE_TEST_OTLP_STAGING_DEPTH: '8'
+      SPICE_TEST_OTLP_STAGING_LINGER_MS: '50'
   c: { env: { SPICE_TEST_OTLP_STAGING: non_publisher, SPICE_TEST_OTLP_STAGING_DEPTH: '1' } }
 
 spicepod:

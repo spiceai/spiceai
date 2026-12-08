@@ -296,6 +296,8 @@ pub struct DatasetStorage {
     /// dataset in the location: its deletion-vector writes hold their files there
     /// until a commit names them (see [`crate::provider::uncommitted_files`]).
     writer_record: Option<Arc<crate::provider::uncommitted_files::UncommittedFiles>>,
+    /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
+    removals: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DatasetStorage {
@@ -340,6 +342,7 @@ impl DatasetStorage {
             .to_string();
         let dataset: Arc<str> = Arc::from(dataset);
         let table_path: Arc<str> = Arc::from(table_path.trim_end_matches('/'));
+        let removals = removals_at(format!("{recorded_authority}/{prefix}"));
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
             prefix: prefix.clone(),
@@ -347,8 +350,10 @@ impl DatasetStorage {
             dataset: Arc::clone(&dataset),
             table_path: Arc::clone(&table_path),
             writes,
+            removals: Arc::clone(&removals),
         });
         Ok(Self {
+            removals,
             store: scoped,
             in_location,
             prefix,
@@ -401,6 +406,18 @@ impl DatasetStorage {
             object: relative_object(&self.prefix, location),
             location: self.table_path.to_string(),
         }
+    }
+
+    /// How many requests of this process that can remove or replace an
+    /// object of the dataset have begun or ended, with those through a store
+    /// that is no dataset's own: a size read started while this reads `g`
+    /// still holds, as far as this process's requests go, while it reads `g`
+    /// ([`DATA_REMOVALS`]).
+    #[must_use]
+    pub(crate) fn removal_generation(&self) -> u64 {
+        self.removals
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(UNSCOPED_REMOVALS.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// The dataset's store. It refuses any path outside [`Self::prefix`].
@@ -686,6 +703,68 @@ fn outside(authority: &str, location: &str) -> ObjectStoreError {
     }
 }
 
+/// The removal count of each dataset's objects in this process, by the
+/// dataset's location (`<authority>/<prefix>`), shared by every store this
+/// process opens for it: every request that can remove or replace an existing
+/// object of the dataset through its store ([`DatasetStorage::store`]: a
+/// delete, a copy or a rename) bumps it twice: once before it can be sent, and
+/// once after it ends (completed, failed or dropped).
+///
+/// An observation of an object's size started while the count reads `g`
+/// therefore still describes the object, as far as this process's own
+/// requests go, for as long as it still reads `g`: a removal sent after the
+/// observation started moved it, and one in flight while it ran moves it again
+/// when it ends. A removal that ended before `g` was read is visible to the
+/// observation (the stores are read-after-write consistent). The staged commit
+/// uses this to read a batch's file sizes when the batch arrives, outside the
+/// table's write lock, and trust them under it
+/// ([`DatasetStorage::removal_generation`]).
+static DATA_REMOVALS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Removals of objects through a store that is no dataset's own (a dropped
+/// dataset's folder, [`note_unscoped_removal`]): part of every dataset's
+/// [`DatasetStorage::removal_generation`].
+static UNSCOPED_REMOVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The removal count of the dataset at `location` ([`DATA_REMOVALS`]).
+fn removals_at(location: String) -> Arc<std::sync::atomic::AtomicU64> {
+    Arc::clone(DATA_REMOVALS.lock().entry(location).or_default())
+}
+
+/// A request that can remove or replace an object, in flight: bumps its
+/// dataset's removal count ([`DATA_REMOVALS`]), or every dataset's
+/// ([`UNSCOPED_REMOVALS`]), when it begins and again when it is dropped,
+/// whether the request completed, failed or was abandoned.
+#[derive(Debug)]
+pub(crate) struct DataRemoval(Option<Arc<std::sync::atomic::AtomicU64>>);
+
+impl DataRemoval {
+    fn begin(removals: &Arc<std::sync::atomic::AtomicU64>) -> Self {
+        removals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Some(Arc::clone(removals)))
+    }
+}
+
+impl Drop for DataRemoval {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(removals) => removals.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            None => UNSCOPED_REMOVALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        };
+    }
+}
+
+/// Count a removal of objects through a store that is no dataset's own, which
+/// may hold any dataset's objects: every dataset's
+/// [`DatasetStorage::removal_generation`] moves now and when the returned
+/// guard drops.
+pub(crate) fn note_unscoped_removal() -> DataRemoval {
+    UNSCOPED_REMOVALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    DataRemoval(None)
+}
+
 /// A dataset's store: every request outside the dataset's prefix is refused.
 #[derive(Debug)]
 struct DatasetScopedStore {
@@ -703,6 +782,8 @@ struct DatasetScopedStore {
     /// if the object exists, for the writer to commit. A request already sent
     /// when it closes is not recalled.
     writes: crate::catalog::DataWriteGate,
+    /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
+    removals: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DatasetScopedStore {
@@ -944,6 +1025,9 @@ impl ObjectStore for DatasetScopedStore {
         let inner = Arc::clone(&self.inner);
         let writes = self.writes.clone();
         let dataset = Arc::clone(&self.dataset);
+        // Counted from before the stream can send anything until it is
+        // dropped, so a size read meanwhile is not trusted.
+        let removal = DataRemoval::begin(&self.removals);
         // Paths outside the dataset fail in place; each batch of the rest goes to
         // the inner store's own batched delete, unless another instance writes
         // the dataset by the time the batch is sent.
@@ -974,6 +1058,14 @@ impl ObjectStore for DatasetScopedStore {
                 };
                 stream::iter(failures).chain(deleted)
             })
+            .map(Some)
+            // Dropped at the end of the stream, or with it when its consumer
+            // stops early.
+            .chain(stream::once(async move {
+                drop(removal);
+                None
+            }))
+            .filter_map(futures::future::ready)
             .boxed()
     }
 
@@ -1015,6 +1107,7 @@ impl ObjectStore for DatasetScopedStore {
         self.check(from)?;
         self.check(to)?;
         self.check_writes()?;
+        let _removal = DataRemoval::begin(&self.removals);
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -1027,6 +1120,7 @@ impl ObjectStore for DatasetScopedStore {
         self.check(from)?;
         self.check(to)?;
         self.check_writes()?;
+        let _removal = DataRemoval::begin(&self.removals);
         self.inner.rename_opts(from, to, options).await
     }
 }

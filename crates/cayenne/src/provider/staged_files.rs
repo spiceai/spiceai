@@ -28,7 +28,11 @@ limitations under the License.
 //! listing can tell this batch's files from theirs: the commit reads each
 //! declared file's size from the store by name, and refuses the batch unless
 //! every one is there at its declared size (a sweep or a partial upload leaves
-//! the batch incomplete). It then draws one sequence and names the files in
+//! the batch incomplete). The sizes are read when the batch arrives, before it
+//! queues for the write lock, and trusted under the lock only while no request
+//! of this process that removes objects has been sent or ended since; otherwise
+//! they are read again under the lock (`ArrivalSizes`). It then draws one
+//! sequence and names the files in
 //! the manifest of the snapshot current at the commit, each tagged
 //! `[sequence, sequence]`, in one commit, as a final-key append commits
 //! ([`CayenneTableProvider::commit_final_key_write`]), with the same read-back
@@ -89,15 +93,17 @@ limitations under the License.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use datafusion::execution::SendableRecordBatchStream;
+use futures::StreamExt;
 use object_store::ObjectStoreExt;
 use prost::Message;
 use snafu::ensure;
 
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
-use super::table::CayenneTableProvider;
+use super::table::{CayenneTableProvider, record_cayenne_write_phase};
 use super::uncommitted_files::UncommittedFiles;
 use super::{
     Error, Result, StagedAppendUnsupportedSnafu, StagedBatchNotPublisherSnafu,
@@ -352,7 +358,44 @@ struct QueuedBatch {
     ndv_sketches: Option<bytes::Bytes>,
     hold: Option<StagedHold>,
     staged_here: bool,
+    /// Its files' sizes as read when it arrived, outside the write lock
+    /// ([`CayenneTableProvider::read_arrival_sizes`]).
+    sizes: Option<ArrivalSizes>,
     reply: Reply,
+}
+
+/// How many of one batch's file sizes are read at once.
+const SIZE_READS_IN_FLIGHT: usize = 16;
+
+/// The sizes of a batch's files as the store held them when the batch
+/// arrived, read before it queued for the write lock, so its round does not
+/// wait on them: `None` for a file the store did not hold. A file whose read
+/// failed is absent, and its round reads it again.
+///
+/// The round trusts them only while the dataset's
+/// [`crate::dataset_storage::DatasetStorage::removal_generation`] still reads
+/// `generation`, taken before the first read was sent: no request of this
+/// process that can remove or replace an object of the dataset was sent or
+/// ended since, so none of this process's discards of a refused or failed
+/// batch's files, orphan or retirement sweeps, or any other delete removed a
+/// file after it was seen. Otherwise the round reads the sizes again, under
+/// the lock, as it always did.
+///
+/// Nothing else changes a size once read. A data file is created once, under
+/// a name no other write uses (each staged write mints a fresh write key), and
+/// is never rewritten in place; a resend declares the same files and uploads
+/// nothing. A stager never deletes a file once it hands its batch off (its
+/// hold ends without a delete); an instance that does not write the dataset
+/// deletes nothing (its store refuses); and an instance's sweeps delete only
+/// files a commit retired, which the record refuses to name while they are
+/// retired. What another process deletes outside those rules (an operator, a
+/// bucket lifecycle rule, a former writer's delete still in flight) is no
+/// more caught than before, when it landed between the read under the lock
+/// and the record; the read is now earlier, so that gap is the batch's wait
+/// for its round as well.
+struct ArrivalSizes {
+    generation: u64,
+    sizes: std::collections::HashMap<String, Option<u64>>,
 }
 
 /// What checking one batch of a round found.
@@ -390,6 +433,9 @@ struct RecordedRound {
     answers: Vec<(Reply, Result<StagedCommit>)>,
     /// The error of the round's record when it did not commit.
     failed: Option<String>,
+    /// When the record's commit returned, for the `staged_round_publish`
+    /// phase; `None` when nothing was sent to commit.
+    answer_started: Option<Instant>,
 }
 
 /// A commit's catalog error, for each batch it answers.
@@ -734,6 +780,15 @@ impl CayenneTableProvider {
                     .as_ref()
                     .is_some_and(|files| Arc::ptr_eq(files, &self.uncommitted_files_shared()))
         });
+        let held = super::write_lock_held::held_guard();
+        // Read before the batch queues, outside the write lock, so the round
+        // that commits it does not wait on the store for it. Not when the
+        // caller holds the lock: the batch then commits alone, under it.
+        let sizes = if held.is_none() {
+            self.read_arrival_sizes(&files).await
+        } else {
+            None
+        };
         let (reply, answer) = tokio::sync::oneshot::channel();
         let queued = QueuedBatch {
             id,
@@ -744,6 +799,7 @@ impl CayenneTableProvider {
             ndv_sketches,
             hold,
             staged_here,
+            sizes,
             reply,
         };
         // The commit runs to its end in a task of its own, holding the write
@@ -752,7 +808,7 @@ impl CayenneTableProvider {
         // can name them, and a commit whose outcome is unknown must still read
         // it back.
         let table = self.clone_for_write();
-        if let Some(held) = super::write_lock_held::held_guard() {
+        if let Some(held) = held {
             // The caller holds the write lock, so no other commit takes it
             // before the caller is done: the batch commits alone, under the
             // caller's hold.
@@ -768,9 +824,17 @@ impl CayenneTableProvider {
             self.staged_commits.push(queued);
             let write_lock = self.write_lock_arc();
             tokio::spawn(async move {
+                let waited = Instant::now();
                 let _write_guard = write_lock.lock_owned().await;
                 let round = table.staged_commits.take();
                 if !round.is_empty() {
+                    // The wait of the task that carries the round: how long
+                    // it queued behind earlier rounds and other writes.
+                    record_cayenne_write_phase(
+                        table.table_name(),
+                        "staged_round_lock_wait",
+                        waited,
+                    );
                     table.commit_staged_round(round).await;
                 }
             });
@@ -794,15 +858,19 @@ impl CayenneTableProvider {
     /// record does not commit; a second copy of a batch is answered as already
     /// committed only when its first copy committed.
     async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
+        let round_started = Instant::now();
+        let batches = round.len();
         round.sort_by(|a, b| (a.id.slice.as_str(), a.number).cmp(&(b.id.slice.as_str(), b.number)));
         let mut answers: Vec<(Reply, Result<StagedCommit>)> = Vec::with_capacity(round.len());
         let mut accepted: Vec<(Reply, AcceptedBatch)> = Vec::new();
         let mut in_round: Vec<(Reply, StagedBatchId, u64)> = Vec::new();
         let mut round_positions: BTreeMap<String, u64> = BTreeMap::new();
+        let check_started = Instant::now();
         for queued in round {
             let reply = queued.reply;
             let id = queued.id.clone();
-            match self
+            let batch_started = Instant::now();
+            let checked = self
                 .check_staged_batch(
                     &mut round_positions,
                     queued.id,
@@ -813,18 +881,23 @@ impl CayenneTableProvider {
                     queued.ndv_sketches,
                     queued.hold,
                     queued.staged_here,
+                    queued.sizes.as_ref(),
                 )
-                .await
-            {
+                .await;
+            record_cayenne_write_phase(self.table_name(), "staged_batch_check", batch_started);
+            match checked {
                 Checked::Answered(answer) => answers.push((reply, answer)),
                 Checked::InRound { position } => in_round.push((reply, id, position)),
                 Checked::Accepted(batch) => accepted.push((reply, batch)),
             }
         }
+        record_cayenne_write_phase(self.table_name(), "staged_round_check", check_started);
+        let accepted_batches = accepted.len();
         for (_, batch) in &accepted {
             test_pause(TestPausePoint::BeforePublish, self.table_name(), &batch.id).await;
         }
-        let recorded = self.record_staged_round(accepted).await;
+        let mut recorded = self.record_staged_round(accepted).await;
+        let answer_started = recorded.answer_started.take();
         for (_, id, _) in &recorded.committed {
             test_pause(TestPausePoint::BeforeReply, self.table_name(), id).await;
         }
@@ -859,6 +932,17 @@ impl CayenneTableProvider {
         for (reply, answer) in answers {
             let _ = reply.send(answer);
         }
+        if let Some(started) = answer_started {
+            record_cayenne_write_phase(self.table_name(), "staged_round_publish", started);
+        }
+        record_cayenne_write_phase(self.table_name(), "staged_round", round_started);
+        tracing::debug!(
+            table = self.table_name(),
+            batches,
+            accepted = accepted_batches,
+            duration_ms = round_started.elapsed().as_millis(),
+            "Cayenne staged commit round completed"
+        );
     }
 
     /// Check one batch of a round under the write lock, before anything of it
@@ -880,6 +964,7 @@ impl CayenneTableProvider {
         ndv_sketches: Option<bytes::Bytes>,
         hold: Option<StagedHold>,
         staged_here: bool,
+        sizes: Option<&ArrivalSizes>,
     ) -> Checked {
         // Before anything is read or checked: a table that does not write the
         // dataset commits nothing, and its sender looks for the one that does.
@@ -934,6 +1019,7 @@ impl CayenneTableProvider {
                 rows,
                 ndv_sketches.as_deref(),
                 staged_here,
+                sizes,
             )
             .await
         {
@@ -1019,6 +1105,7 @@ impl CayenneTableProvider {
         if accepted.is_empty() {
             return recorded;
         }
+        let record_started = Instant::now();
         let key = self.staged_batches_key();
         let _visibility = self.visibility_lock_arc().lock_owned().await;
         let _fence = self.lock_listing_fence_write_owned().await;
@@ -1078,6 +1165,7 @@ impl CayenneTableProvider {
                     rows: batch.rows,
                 };
                 let reserved_delta = self.reserve_live_rows_delta();
+                let batch_started = Instant::now();
                 let added = if batch.rows == 0 {
                     match self.native_catalog() {
                         Ok(catalog) => catalog
@@ -1100,6 +1188,7 @@ impl CayenneTableProvider {
                     )
                     .await
                 };
+                record_cayenne_write_phase(self.table_name(), "staged_batch_record", batch_started);
                 match added {
                     Ok(()) => buffered.push((reply, batch, reserved_delta)),
                     Err(error) => {
@@ -1122,7 +1211,11 @@ impl CayenneTableProvider {
             self.answer_skipped(skipped, &[], None, &mut recorded);
             return recorded;
         }
+        record_cayenne_write_phase(self.table_name(), "staged_round_record", record_started);
+        let commit_started = Instant::now();
         let flushed = self.catalog().commit_pending_for(self.table_id()).await;
+        record_cayenne_write_phase(self.table_name(), "staged_round_commit", commit_started);
+        recorded.answer_started = Some(Instant::now());
         let mut published = Vec::new();
         for (reply, batch, reserved_delta) in buffered {
             let landed = match &flushed {
@@ -1422,6 +1515,7 @@ impl CayenneTableProvider {
         rows: u64,
         ndv_sketches: Option<&[u8]>,
         staged_here: bool,
+        sizes: Option<&ArrivalSizes>,
     ) -> Result<Arc<ColumnStatsAccumulator>> {
         let table = self.table_name();
         let refused = |reason: String| {
@@ -1491,7 +1585,8 @@ impl CayenneTableProvider {
                     "its declared files differ from the files written for it".to_string(),
                 ));
             }
-            self.check_staged_file_sizes(&declared, &refused).await?;
+            self.check_staged_file_sizes(&declared, sizes, &refused)
+                .await?;
             return Ok(Arc::new(stats));
         }
         // Staged elsewhere. A write of this process that holds the key holds
@@ -1509,20 +1604,93 @@ impl CayenneTableProvider {
         for file in files {
             uncommitted.note(write_key, &file.name, file.size, file.statistics.clone());
         }
-        self.check_staged_file_sizes(&declared, &refused).await?;
+        self.check_staged_file_sizes(&declared, sizes, &refused)
+            .await?;
         hold.keep();
         Ok(Arc::new(stats))
     }
 
+    /// Read the sizes of `files`, a batch's declaration, as the store holds
+    /// them now, concurrently, before the batch queues for the write lock
+    /// ([`ArrivalSizes`]). `None` when there is nothing to read early: a table
+    /// whose data is not in a store (its files are read under the lock, as
+    /// a local removal is not counted), no files, or a file the round refuses
+    /// by its name alone, before any read.
+    async fn read_arrival_sizes(&self, files: &[StagedFile]) -> Option<ArrivalSizes> {
+        if !self.data_in_store()
+            || files.is_empty()
+            || files.iter().any(|file| !is_data_file_name(&file.name))
+        {
+            return None;
+        }
+        let started = Instant::now();
+        // Taken before any read is sent: a removal sent or ended after this
+        // moves it, and the round then reads again.
+        let generation = self.dataset_storage()?.removal_generation();
+        let mut names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let sizes = self
+            .staged_file_sizes(names)
+            .await
+            .into_iter()
+            .filter_map(|(name, size)| Some((name, size.ok()?)))
+            .collect();
+        record_cayenne_write_phase(self.table_name(), "staged_batch_arrival_sizes", started);
+        Some(ArrivalSizes { generation, sizes })
+    }
+
     /// Refuse, through `refused`, unless the store holds every file of
-    /// `declared` (name to size) at its declared size.
+    /// `declared` (name to size) at its declared size: as read when the batch
+    /// arrived (`arrival`), when no removal could have changed that since
+    /// ([`ArrivalSizes`]), and read now otherwise, concurrently. A file is
+    /// judged in name order either way, so a batch is answered as when its
+    /// sizes were read one by one under the lock.
     async fn check_staged_file_sizes(
         &self,
         declared: &BTreeMap<&str, u64>,
+        arrival: Option<&ArrivalSizes>,
         refused: &impl Fn(String) -> Error,
     ) -> Result<()> {
+        let started = Instant::now();
+        let checked = self
+            .check_staged_file_sizes_inner(declared, arrival, refused)
+            .await;
+        record_cayenne_write_phase(self.table_name(), "staged_batch_check_sizes", started);
+        checked
+    }
+
+    /// [`Self::check_staged_file_sizes`], untimed.
+    async fn check_staged_file_sizes_inner(
+        &self,
+        declared: &BTreeMap<&str, u64>,
+        arrival: Option<&ArrivalSizes>,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<()> {
+        // Read now, after the batch's hold began: from then on no sweep of
+        // this process retires its files, and a removal since the arrival
+        // read moved the generation.
+        let generation = self
+            .dataset_storage()
+            .map(|storage| storage.removal_generation());
+        let arrival = arrival.filter(|arrival| Some(arrival.generation) == generation);
+        let known = |name: &str| arrival.and_then(|arrival| arrival.sizes.get(name).copied());
+        let unknown: Vec<String> = declared
+            .keys()
+            .filter(|name| known(name).is_none())
+            .map(|name| (*name).to_string())
+            .collect();
+        let mut read: BTreeMap<String, Result<Option<u64>>> =
+            self.staged_file_sizes(unknown).await.into_iter().collect();
         for (name, size) in declared {
-            match self.staged_file_size(name).await? {
+            let stored = match known(name) {
+                Some(stored) => stored,
+                None => match read.remove(*name) {
+                    Some(stored) => stored?,
+                    None => self.staged_file_size(name).await?,
+                },
+            };
+            match stored {
                 Some(stored) if stored == *size => {}
                 Some(stored) => {
                     return Err(refused(format!(
@@ -1535,6 +1703,23 @@ impl CayenneTableProvider {
             }
         }
         Ok(())
+    }
+
+    /// The size of each data file of `names` in storage, as
+    /// [`Self::staged_file_size`] reads it, [`SIZE_READS_IN_FLIGHT`] at a
+    /// time, in the order of `names`.
+    async fn staged_file_sizes(&self, names: Vec<String>) -> Vec<(String, Result<Option<u64>>)> {
+        futures::stream::iter(names)
+            .map(|name| self.named_staged_file_size(name))
+            .buffered(SIZE_READS_IN_FLIGHT)
+            .collect()
+            .await
+    }
+
+    /// [`Self::staged_file_size`] of `name`, with `name`.
+    async fn named_staged_file_size(&self, name: String) -> (String, Result<Option<u64>>) {
+        let size = self.staged_file_size(&name).await;
+        (name, size)
     }
 
     /// The size of the data file `name` in storage, or `None` when there is

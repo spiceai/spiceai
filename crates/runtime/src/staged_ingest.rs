@@ -171,12 +171,19 @@ pub(crate) struct Publisher {
     /// [`PUBLISHER_MAX_WAITING_COMMITS`], shared with this instance's own
     /// commits ([`send`] to itself).
     admission: Arc<tokio::sync::Semaphore>,
+    /// One permit per KiB of declarations waiting for an `admission`
+    /// permit, up to [`PUBLISHER_MAX_QUEUED_BYTES`].
+    queue: tokio::sync::Semaphore,
 }
 
 impl Publisher {
     pub(crate) fn new(df: Arc<DataFusion>) -> Self {
         let admission = Arc::clone(&df.staged_commit_admission);
-        Self { df, admission }
+        Self {
+            df,
+            admission,
+            queue: tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS),
+        }
     }
 }
 
@@ -186,7 +193,7 @@ impl PublisherService for Publisher {
         &self,
         request: tonic::Request<CommitStagedBatchRequest>,
     ) -> std::result::Result<tonic::Response<CommitStagedBatchReply>, Status> {
-        handle_commit(&self.df, &self.admission, request.into_inner())
+        handle_commit(&self.df, &self.admission, &self.queue, request.into_inner())
             .await
             .map(tonic::Response::new)
     }
@@ -205,6 +212,26 @@ pub(crate) const PUBLISHER_MAX_DECODING_MESSAGE_SIZE: usize = MAX_MESSAGE_BYTES;
 /// time, so more waiting adds memory, not throughput.
 pub(crate) const PUBLISHER_MAX_WAITING_COMMITS: usize = 32;
 
+/// The most bytes of declarations a publisher keeps waiting for one of the
+/// [`PUBLISHER_MAX_WAITING_COMMITS`] places, in the order they arrived. A
+/// waiting send has started nothing and holds only its declaration: its
+/// sender that stops waiting leaves nothing behind. A send whose declaration
+/// does not fit in what is left is answered busy at once.
+pub(crate) const PUBLISHER_MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+
+/// [`PUBLISHER_MAX_QUEUED_BYTES`] in the KiB a queue permit stands for.
+pub(crate) const PUBLISHER_QUEUE_PERMITS: usize = PUBLISHER_MAX_QUEUED_BYTES / 1024;
+
+/// The queue permits a waiting declaration of `bytes` takes: one per KiB or
+/// part of one, and at least one.
+fn queue_permits(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX)
+}
+
+/// How long a send waits for a place before it is answered busy, well within
+/// the time its sender waits for an answer ([`ANSWER_TIMEOUT`]).
+const PUBLISHER_QUEUE_WAIT: Duration = Duration::from_secs(30);
+
 /// Answer [`RPC`]: commit the staged batch the request carries on this
 /// instance, when it publishes the dataset. Only the internal port serves it,
 /// and only under the insecure opt-in. A status is an answer
@@ -213,6 +240,7 @@ pub(crate) const PUBLISHER_MAX_WAITING_COMMITS: usize = 32;
 pub(crate) async fn handle_commit(
     df: &Arc<DataFusion>,
     admission: &Arc<tokio::sync::Semaphore>,
+    queue: &tokio::sync::Semaphore,
     request: CommitStagedBatchRequest,
 ) -> std::result::Result<CommitStagedBatchReply, Status> {
     if request.format != FORMAT {
@@ -227,10 +255,22 @@ pub(crate) async fn handle_commit(
             request.dataset
         )));
     };
-    // Kept for the query runtime only while fewer than the bound are: past
-    // it nothing is started, and the sender may send again.
-    let Ok(permit) = Arc::clone(admission).try_acquire_owned() else {
-        return Err(publisher_busy(&request.dataset));
+    // Kept for the query runtime only while fewer than the bound are. Past
+    // it the send waits its turn, starting nothing (its sender that stops
+    // waiting leaves nothing behind), unless too many already wait or its
+    // turn does not come in time: then it is answered busy, and its sender
+    // may send it again.
+    let permit = if let Ok(permit) = Arc::clone(admission).try_acquire_owned() {
+        permit
+    } else {
+        let Ok(_queued) = queue.try_acquire_many(queue_permits(batch.len())) else {
+            return Err(publisher_busy(&request.dataset));
+        };
+        match tokio::time::timeout(PUBLISHER_QUEUE_WAIT, Arc::clone(admission).acquire_owned()).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => return Err(publisher_busy(&request.dataset)),
+        }
     };
     // The commit decodes the declaration, rebuilds its statistics and
     // writes the dataset's log: work for the query runtime, not the runtime
@@ -290,11 +330,14 @@ pub(crate) async fn handle_commit(
 }
 
 /// The answer to a batch of `dataset` sent while the publisher already keeps
-/// [`PUBLISHER_MAX_WAITING_COMMITS`] commits: nothing was started, and its
-/// sender, which reads it as an unknown outcome, may send it again.
+/// [`PUBLISHER_MAX_WAITING_COMMITS`] commits and either the declarations
+/// waiting for a place leave no room for its own
+/// ([`PUBLISHER_MAX_QUEUED_BYTES`]) or the batch waited
+/// [`PUBLISHER_QUEUE_WAIT`]: nothing was started, and its sender, which reads
+/// it as an unknown outcome, may send it again.
 fn publisher_busy(dataset: &str) -> Status {
     Status::unavailable(format!(
-        "the batch of dataset '{dataset}' was not committed, as this instance already has {PUBLISHER_MAX_WAITING_COMMITS} staged batches waiting to commit; send it again"
+        "the batch of dataset '{dataset}' was not committed, as this instance already has {PUBLISHER_MAX_WAITING_COMMITS} staged batches committing and more waiting; send it again"
     ))
 }
 
@@ -1448,7 +1491,10 @@ pub(crate) mod tests {
         let alive_before = runtime.metrics().num_alive_tasks();
         let commit = {
             let df = Arc::clone(df);
-            tokio::spawn(async move { handle_commit(&df, &admission, commit_request()).await })
+            let queue = tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS);
+            tokio::spawn(
+                async move { handle_commit(&df, &admission, &queue, commit_request()).await },
+            )
         };
         let hop_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while runtime.metrics().num_alive_tasks() <= alive_before {
@@ -1520,10 +1566,13 @@ pub(crate) mod tests {
 
     /// While every query runtime worker is busy, the commits a publisher
     /// keeps waiting there, their senders gone or not, are at most
-    /// [`PUBLISHER_MAX_WAITING_COMMITS`]: a send beyond that is answered at
-    /// once as unavailable, which its sender reads as an unknown outcome and
-    /// may send again. Once the workers are free the kept commits run, and
-    /// the publisher takes commits again.
+    /// [`PUBLISHER_MAX_WAITING_COMMITS`]. A send beyond that waits for a
+    /// place, starting nothing, so its sender that stops waiting leaves
+    /// nothing behind; once the declarations waiting leave no room for its
+    /// own ([`PUBLISHER_MAX_QUEUED_BYTES`]), a send is answered at once as
+    /// unavailable, which its sender reads as an unknown
+    /// outcome and may send again. Once the workers are free the kept commits
+    /// run, and a waiting send takes the place one leaves.
     #[tokio::test]
     async fn commits_kept_for_a_busy_query_runtime_are_bounded() {
         let df =
@@ -1533,6 +1582,7 @@ pub(crate) mod tests {
         let query_handle = query_runtime.handle().clone();
         df.set_cpu_runtime(query_runtime);
         let admission = Arc::new(tokio::sync::Semaphore::new(PUBLISHER_MAX_WAITING_COMMITS));
+        let queue = Arc::new(tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS));
         let release = hold_workers(&query_handle).await;
         let alive_before = query_handle.metrics().num_alive_tasks();
 
@@ -1542,7 +1592,7 @@ pub(crate) mod tests {
             // The sender stops waiting after 20 ms.
             if let Ok(answer) = tokio::time::timeout(
                 Duration::from_millis(20),
-                handle_commit(&df, &admission, commit_request()),
+                handle_commit(&df, &admission, &queue, commit_request()),
             )
             .await
             {
@@ -1555,26 +1605,65 @@ pub(crate) mod tests {
         }
         let kept = query_handle.metrics().num_alive_tasks() - alive_before;
         eprintln!(
-            "{sends} sends whose senders stopped waiting: {kept} kept on the query runtime, {} answered at once",
-            answered_at_once.len()
+            "{sends} sends whose senders stopped waiting: {kept} kept on the query runtime, {} answered at once, {} still queued",
+            answered_at_once.len(),
+            PUBLISHER_QUEUE_PERMITS - queue.available_permits()
         );
         assert_eq!(
-            (kept, answered_at_once),
+            (kept, answered_at_once, queue.available_permits()),
             (
                 PUBLISHER_MAX_WAITING_COMMITS,
-                vec![
-                    Err((
-                        tonic::Code::Unavailable,
-                        "the batch of dataset 'ev' was not committed, as this instance already has 32 staged batches waiting to commit; send it again"
-                            .to_string()
-                    ));
-                    sends - PUBLISHER_MAX_WAITING_COMMITS
-                ]
+                Vec::new(),
+                PUBLISHER_QUEUE_PERMITS
             ),
-            "the commits kept for the busy query runtime are bounded, and a send beyond the bound is answered at once"
+            "the commits kept for the busy query runtime are bounded, and a send beyond the bound waits, leaving nothing behind once its sender stops waiting"
         );
 
+        // Declarations waiting leave less room than this send's declaration
+        // (one KiB, as `commit_request` is smaller): it is answered at once.
+        let all_queued = Arc::clone(&queue)
+            .acquire_many_owned(u32::try_from(PUBLISHER_QUEUE_PERMITS).expect("a small bound"))
+            .await
+            .expect("the queue's permits");
+        let status = tokio::time::timeout(
+            Duration::from_millis(20),
+            handle_commit(&df, &admission, &queue, commit_request()),
+        )
+        .await
+        .expect("a send past the queued bound is answered at once")
+        .expect_err("it is answered busy");
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                tonic::Code::Unavailable,
+                "the batch of dataset 'ev' was not committed, as this instance already has 32 staged batches committing and more waiting; send it again"
+            )
+        );
+        drop(all_queued);
+
+        // A send waiting for a place takes one once the kept commits run.
+        let waiting = {
+            let (df, admission, queue) =
+                (Arc::clone(&df), Arc::clone(&admission), Arc::clone(&queue));
+            tokio::spawn(
+                async move { handle_commit(&df, &admission, &queue, commit_request()).await },
+            )
+        };
+        let queued_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while queue.available_permits() == PUBLISHER_QUEUE_PERMITS {
+            assert!(
+                tokio::time::Instant::now() < queued_deadline,
+                "the send waits for a place"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         drop(release);
+        let status = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the waiting send is answered once the kept commits ran")
+            .expect("the send's task")
+            .expect_err("no dataset 'ev' is loaded");
+        assert_not_loaded(&status);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while admission.available_permits() < PUBLISHER_MAX_WAITING_COMMITS {
             assert!(
@@ -1583,14 +1672,6 @@ pub(crate) mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let status = tokio::time::timeout(
-            Duration::from_secs(10),
-            handle_commit(&df, &admission, commit_request()),
-        )
-        .await
-        .expect("a send is answered once the kept commits ran")
-        .expect_err("no dataset 'ev' is loaded");
-        assert_not_loaded(&status);
     }
 
     /// This instance's own commits ([`commit_here`], a send to itself) and
@@ -1615,7 +1696,12 @@ pub(crate) mod tests {
             // The sender stops waiting after 20 ms.
             let answer = tokio::time::timeout(
                 Duration::from_millis(20),
-                handle_commit(&df, &publisher.admission, commit_request()),
+                handle_commit(
+                    &df,
+                    &publisher.admission,
+                    &publisher.queue,
+                    commit_request(),
+                ),
             )
             .await;
             assert!(

@@ -2305,6 +2305,9 @@ async fn a_failed_attempt_leaves_the_files_a_resend_commits() {
         let file = file.clone();
         move |path: &ObjectStorePath| path.as_ref().ends_with(&format!("/{file}"))
     };
+    // Both reads of the file's size fail: the one when the batch arrives,
+    // and the one its round then makes under the write lock.
+    faults.arm(Op::Head, of_batch.clone(), Fault::Fail);
     faults.arm(Op::Head, of_batch.clone(), Fault::Fail);
     faults.arm(Op::Delete, of_batch, Fault::Hold);
     let first = {
@@ -2406,6 +2409,9 @@ async fn a_cancelled_refusal_finishes_its_delete_before_a_resend() {
         let file = file.clone();
         move |path: &ObjectStorePath| path.as_ref().ends_with(&format!("/{file}"))
     };
+    // Both reads of the file's size fail: the one when the batch arrives,
+    // and the one its round then makes under the write lock.
+    faults.arm(Op::Head, of_batch.clone(), Fault::Fail);
     faults.arm(Op::Head, of_batch.clone(), Fault::Fail);
     faults.arm(Op::Delete, of_batch, Fault::Hold);
     let first = {
@@ -2865,13 +2871,23 @@ fn head_writes(store: &PanicStore) -> Vec<String> {
 /// while this test holds the table's write lock, so every commit waits for
 /// it, then release the lock and return each commit's answer, in `sent`'s
 /// order.
+async fn commit_together(
+    provider: &CayenneTableProvider,
+    sent: &[Vec<u8>],
+) -> Vec<Result<StagedCommit>> {
+    commit_together_after(provider, sent, async {}).await
+}
+
+/// [`commit_together`], running `before_release` once every commit waits for
+/// the write lock and before the lock is released.
 #[expect(
     clippy::needless_collect,
     reason = "the tables are cloned before the lock's references are counted, so the count measures only the commits waiting for it"
 )]
-async fn commit_together(
+async fn commit_together_after(
     provider: &CayenneTableProvider,
     sent: &[Vec<u8>],
+    before_release: impl std::future::Future<Output = ()>,
 ) -> Vec<Result<StagedCommit>> {
     let tables: Vec<CayenneTableProvider> =
         sent.iter().map(|_| provider.clone_for_write()).collect();
@@ -2896,6 +2912,7 @@ async fn commit_together(
     })
     .await
     .expect("every commit waits for the write lock");
+    before_release.await;
     drop(held);
     let mut answers = Vec::with_capacity(commits.len());
     for commit in commits {
@@ -3607,5 +3624,244 @@ async fn a_small_staged_write_asks_for_one_encode_shard() {
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
         rows_of(ids),
+    );
+}
+
+/// A store that counts the size reads (`HEAD`s) of data files, each delayed
+/// by [`SizeReadStore::DELAY`] as an object store's round trip is: those
+/// issued before [`SizeReadStore::arm`] and those issued after it.
+#[derive(Debug)]
+struct SizeReadStore {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    before: std::sync::atomic::AtomicUsize,
+    after: std::sync::atomic::AtomicUsize,
+}
+
+impl SizeReadStore {
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            before: std::sync::atomic::AtomicUsize::new(0),
+            after: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Count from zero, as reads before [`Self::arm`].
+    fn reset(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.before.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.after.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Count the reads from now on as after.
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `(before, after)` [`Self::arm`].
+    fn reads(&self) -> (usize, usize) {
+        (
+            self.before.load(std::sync::atomic::Ordering::SeqCst),
+            self.after.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+}
+
+impl std::fmt::Display for SizeReadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SizeReadStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SizeReadStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if options.head && location.extension() == Some("vortex") {
+            let counter = if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                &self.after
+            } else {
+                &self.before
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Self::DELAY).await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A round of batches sent together reads none of their files' sizes while
+/// it holds the write lock: each batch's sizes are read when it arrives,
+/// before it queues for the lock, so the round costs its record and commit
+/// whatever its number of batches. Every batch still commits, with its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_reads_no_file_size_under_the_write_lock() {
+    const SLICES: i64 = 8;
+    let ctx = SessionContext::new();
+    let store = Arc::new(SizeReadStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_sizes_off_lock",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let mut sent = Vec::new();
+    let mut files = 0;
+    for slice in 0..SLICES {
+        let ids = [100 + 2 * slice, 101 + 2 * slice];
+        let batch = stage_as(provider, &ids, &format!("s{slice}"), 1).await;
+        files += batch.files.len();
+        sent.push(batch.encode());
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+
+    store.reset();
+    let answers = commit_together_after(provider, &sent, async { store.arm() }).await;
+    for answer in answers {
+        assert_eq!(
+            answer.expect("each batch commits"),
+            StagedCommit::Committed { rows: 2 }
+        );
+    }
+    let (before, under_lock) = store.reads();
+    assert_eq!(
+        (before, under_lock),
+        (files, 0),
+        "each of the {files} files' size is read once as its batch arrives, and none while the round holds the write lock"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of(std::iter::once(1).chain(100..100 + 2 * SLICES))
+    );
+}
+
+/// A file removed by this process after its batch arrived, while the batch
+/// waits for the write lock, is still seen at the commit: a batch whose file
+/// was deleted is refused as incomplete and one whose file was replaced by
+/// another size as not matching its declaration, neither adds a row, and a
+/// batch sent with them whose files are untouched commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_removed_after_its_batch_arrived_is_still_refused() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_removed_after_arrival", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let deleted = stage_as(provider, &[10, 11, 12], "deleted", 1).await;
+    let resized = stage_as(provider, &[20, 21], "resized", 1).await;
+    let kept = stage_as(provider, &[30], "kept", 1).await;
+    let deleted_key = fixture.file_key(deleted.files.first().expect("the batch has a file"));
+    let resized_key = fixture.file_key(resized.files.first().expect("the batch has a file"));
+    let sent = [deleted.encode(), resized.encode(), kept.encode()];
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+
+    // Through the table's own store, as this process's sweeps and discards
+    // delete, once every batch has arrived and waits for the lock.
+    let table_store = Arc::clone(
+        &provider
+            .require_object_store()
+            .expect("the table has a store")
+            .store,
+    );
+    let answers = commit_together_after(provider, &sent, async {
+        table_store
+            .delete(&deleted_key)
+            .await
+            .expect("delete a file of the first batch");
+        table_store
+            .delete(&resized_key)
+            .await
+            .expect("delete a file of the second batch");
+        table_store
+            .put(&resized_key, bytes::Bytes::from_static(b"short").into())
+            .await
+            .expect("write the second batch's file again at another size");
+    })
+    .await;
+    let [deleted, resized, kept]: [Result<StagedCommit>; 3] =
+        answers.try_into().expect("three answers");
+    let deleted = deleted.expect_err("a batch whose file was deleted is refused");
+    assert!(
+        matches!(&deleted, Error::StagedBatchRefused { rows: 3, reason, .. } if reason.contains("not in storage")),
+        "refused as incomplete, got: {deleted}"
+    );
+    let resized = resized.expect_err("a batch whose file changed size is refused");
+    assert!(
+        matches!(&resized, Error::StagedBatchRefused { rows: 2, reason, .. } if reason.contains("is 5 bytes in storage")),
+        "refused as not matching its declaration, got: {resized}"
+    );
+    assert_eq!(
+        kept.expect("the untouched batch commits"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 30]),
+        "the refused batches add no rows"
     );
 }

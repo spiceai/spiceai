@@ -23,16 +23,18 @@ limitations under the License.
 //! stages that dataset's exports and sends them to the instance that does;
 //! with `always`, the writer does the same with its own exports.
 //!
-//! Each dataset has [`LANES_ENV`] lanes (default 1), and exports go to them
-//! in turn. A lane is a slice of its own (named for this process, so a
-//! restarted instance never reuses one) whose batches it numbers from 1. It
-//! takes every export waiting for it, up to [`FLUSH_ROWS`] rows and
-//! [`FLUSH_BYTES`] bytes, and stages them as one batch, then sends that
-//! batch to the dataset's writer from a task of its own. While earlier
-//! batches are sent and committed, it stages its next one: it keeps up to
-//! [`DEPTH_ENV`] batches (default [`DEFAULT_DEPTH`]) staging or sent and not
-//! yet answered, and stages one at a time, in number order. Exports that
-//! arrive while it has no room wait for a later batch.
+//! Each dataset has [`LANES_ENV`] lanes (default 1), and its exports wait in
+//! one queue for whichever lane has room. A lane is a slice of its own (named
+//! for this process, so a restarted instance never reuses one) whose batches
+//! it numbers from 1. It takes every export waiting, up to [`FLUSH_ROWS`]
+//! rows and [`FLUSH_BYTES`] bytes, and stages them as one batch, then sends
+//! that batch to the dataset's writer from a task of its own. While the
+//! dataset has batches staging or waiting for their commit, the first export
+//! waiting may linger up to [`LINGER_ENV`] for more to fill the batch.
+//! While earlier batches are sent and committed, a lane stages its next one:
+//! it keeps up to [`DEPTH_ENV`] batches (default [`DEFAULT_DEPTH`]) staging
+//! or sent and not yet answered, and stages one at a time, in number order.
+//! Exports that arrive while no lane has room wait for a later batch.
 //!
 //! The writer commits a slice's batches in number order: a batch whose
 //! predecessor has not committed is answered as out of order and commits
@@ -69,7 +71,7 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use datafusion::common::TableReference;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
@@ -117,13 +119,27 @@ const FLUSH_ROWS: usize = 131_072;
 /// export alone has more.
 const FLUSH_BYTES: usize = 128 * 1024 * 1024;
 
+/// For tests: how long, in milliseconds, a lane may hold the first export
+/// waiting for a batch while more arrive (default [`DEFAULT_LINGER`]), unless
+/// the batch reaches [`FLUSH_ROWS`] rows or [`FLUSH_BYTES`] bytes first, or
+/// none of the dataset's batches is staging or waiting for its commit. Not a
+/// setting.
+const LINGER_ENV: &str = "SPICE_TEST_OTLP_STAGING_LINGER_MS";
+
+/// The longest linger [`LINGER_ENV`] takes.
+const MAX_LINGER: Duration = Duration::from_secs(10);
+
+/// No linger unless [`LINGER_ENV`] asks for one.
+const DEFAULT_LINGER: Duration = Duration::ZERO;
+
 /// How long a lane waits before sending a batch again.
 const RESEND_PAUSE: Duration = Duration::from_millis(500);
 
 /// How long a lane keeps sending a batch whose outcome is not definite.
 const RESEND_DEADLINE: Duration = Duration::from_secs(300);
 
-/// Exports waiting for a lane; past it an export waits to be queued.
+/// Exports waiting for a lane, per lane; past it an export waits to be
+/// queued.
 const LANE_QUEUE: usize = 1024;
 
 /// Where exports go: see the module documentation.
@@ -161,6 +177,17 @@ fn parse_hold_send(value: &str) -> Option<(u64, Duration)> {
     ))
 }
 
+fn parse_linger(value: Option<&str>) -> Option<Duration> {
+    match value {
+        None => Some(DEFAULT_LINGER),
+        Some(value) => value
+            .parse()
+            .ok()
+            .map(Duration::from_millis)
+            .filter(|linger| *linger <= MAX_LINGER),
+    }
+}
+
 fn parse_depth(value: Option<&str>) -> Option<usize> {
     match value {
         None => Some(DEFAULT_DEPTH),
@@ -182,10 +209,11 @@ static MODE: LazyLock<Mode> = LazyLock::new(|| {
     };
     if mode != Mode::Off {
         tracing::warn!(
-            "OTLP log exports are stored through staged batches ({MODE_ENV}={}, {} lane(s) per dataset, up to {} batch(es) in flight per lane), for a test; this is a prototype, not a setting.",
+            "OTLP log exports are stored through staged batches ({MODE_ENV}={}, {} lane(s) per dataset, up to {} batch(es) in flight per lane, lingering up to {} ms for a batch to fill), for a test; this is a prototype, not a setting.",
             value.as_deref().unwrap_or_default(),
             *LANES,
-            *DEPTH
+            *DEPTH,
+            LINGER.as_millis()
         );
     }
     mode
@@ -210,6 +238,19 @@ static DEPTH: LazyLock<usize> = LazyLock::new(|| {
             value.as_deref().unwrap_or_default()
         );
         DEFAULT_DEPTH
+    })
+});
+
+static LINGER: LazyLock<Duration> = LazyLock::new(|| {
+    let value = std::env::var(LINGER_ENV).ok();
+    parse_linger(value.as_deref()).unwrap_or_else(|| {
+        tracing::warn!(
+            "Ignoring `{LINGER_ENV}={}`: it takes a number of milliseconds up to {}; using {}.",
+            value.as_deref().unwrap_or_default(),
+            MAX_LINGER.as_millis(),
+            DEFAULT_LINGER.as_millis()
+        );
+        DEFAULT_LINGER
     })
 });
 
@@ -257,12 +298,25 @@ struct Export {
     /// Answered once the batch carrying the export is committed, or with why
     /// it was not stored (retryable).
     stored: oneshot::Sender<Result<(), String>>,
+    /// When it was queued, for the linger.
+    queued: tokio::time::Instant,
+    /// Its place among the exports a stager keeps, until it is answered.
+    _place: OwnedSemaphorePermit,
 }
 
-/// A dataset's lanes, which exports go to in turn.
+/// A dataset's lanes, and the exports waiting for them: whichever lane has
+/// room takes every export waiting, so a batch holds what arrived while the
+/// dataset's earlier batches were staged and committed.
 struct Stager {
-    lanes: Vec<mpsc::Sender<Export>>,
-    next: AtomicUsize,
+    /// Exports waiting for a lane.
+    waiting: parking_lot::Mutex<Waiting>,
+    /// Woken when an export is queued.
+    queued: Notify,
+    /// One permit per export the stager keeps, waiting or in a batch.
+    places: Arc<Semaphore>,
+    /// The dataset's batches staging or sent and not yet answered, over
+    /// every lane.
+    busy: AtomicUsize,
 }
 
 /// Stores `batches`, one export's rows, in `table` through a staged batch,
@@ -289,19 +343,23 @@ pub(crate) async fn store_export(
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let (stored, answer) = oneshot::channel();
-    let lane = stager(df, &dataset).lane();
-    lane.send(Export {
+    let stager = stager(df, &dataset);
+    let place = Arc::clone(&stager.places)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            Status::unavailable(format!(
+                "The OpenTelemetry logs export was not stored in dataset '{dataset}': its stager stopped; retry the export"
+            ))
+        })?;
+    stager.queue(Export {
         batches,
         rows,
         bytes,
         stored,
-    })
-    .await
-    .map_err(|_| {
-        Status::unavailable(format!(
-            "The OpenTelemetry logs export was not stored in dataset '{dataset}': its stager stopped; retry the export"
-        ))
-    })?;
+        queued: tokio::time::Instant::now(),
+        _place: place,
+    });
     match answer.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(cause)) => Err(Status::unavailable(format!(
@@ -313,10 +371,38 @@ pub(crate) async fn store_export(
     }
 }
 
+/// Exports waiting for a lane, first first, and their rows and bytes.
+#[derive(Default)]
+struct Waiting {
+    exports: VecDeque<Export>,
+    rows: usize,
+    bytes: usize,
+}
+
+impl Waiting {
+    fn pop_front(&mut self) -> Option<Export> {
+        let export = self.exports.pop_front()?;
+        self.rows -= export.rows;
+        self.bytes -= export.bytes;
+        Some(export)
+    }
+
+    fn push_front(&mut self, export: Export) {
+        self.rows += export.rows;
+        self.bytes += export.bytes;
+        self.exports.push_front(export);
+    }
+}
+
 impl Stager {
-    fn lane(&self) -> mpsc::Sender<Export> {
-        let next = self.next.fetch_add(1, Ordering::Relaxed);
-        self.lanes[next % self.lanes.len()].clone()
+    fn queue(&self, export: Export) {
+        {
+            let mut waiting = self.waiting.lock();
+            waiting.rows += export.rows;
+            waiting.bytes += export.bytes;
+            waiting.exports.push_back(export);
+        }
+        self.queued.notify_one();
     }
 }
 
@@ -328,23 +414,22 @@ fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
         return Arc::clone(stager);
     }
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
-    let lanes = (0..*LANES)
-        .map(|lane| {
-            let (queue, waiting) = mpsc::channel(LANE_QUEUE);
-            runtime.spawn(run_lane(
-                Arc::clone(df),
-                dataset.to_string(),
-                lane,
-                *DEPTH,
-                waiting,
-            ));
-            queue
-        })
-        .collect();
     let stager = Arc::new(Stager {
-        lanes,
-        next: AtomicUsize::new(0),
+        waiting: parking_lot::Mutex::new(Waiting::default()),
+        queued: Notify::new(),
+        places: Arc::new(Semaphore::new(LANE_QUEUE * *LANES)),
+        busy: AtomicUsize::new(0),
     });
+    for lane in 0..*LANES {
+        runtime.spawn(run_lane(
+            Arc::clone(df),
+            dataset.to_string(),
+            lane,
+            *DEPTH,
+            *LINGER,
+            Arc::clone(&stager),
+        ));
+    }
     stagers.insert(dataset.to_string(), Arc::clone(&stager));
     stager
 }
@@ -394,6 +479,11 @@ struct Lane {
     /// The lane's index among its dataset's lanes.
     index: usize,
     depth: usize,
+    linger: Duration,
+    stager: Arc<Stager>,
+    /// How many of the stager's busy batches are this lane's, as last
+    /// counted there.
+    counted_busy: usize,
     /// The slice's generation: a new slice starts when a batch fails.
     generation: u64,
     /// The number the slice's next staged batch takes.
@@ -401,7 +491,7 @@ struct Lane {
     /// The number of the slice's last batch the lane learned committed, for
     /// the sends of its later batches answered as out of order.
     committed: watch::Sender<u64>,
-    /// Exports taken from the queue but not yet in a batch, first first.
+    /// Exports of a slice given up, to stage again first, first first.
     waiting: VecDeque<Export>,
     staging: Option<Staging>,
     /// The slice's batches sent and not yet answered, in number order.
@@ -418,13 +508,17 @@ async fn run_lane(
     dataset: String,
     lane: usize,
     depth: usize,
-    mut queue: mpsc::Receiver<Export>,
+    linger: Duration,
+    stager: Arc<Stager>,
 ) {
     let mut state = Lane {
         df,
         dataset,
         index: lane,
         depth,
+        linger,
+        stager,
+        counted_busy: 0,
         generation: 0,
         next: 1,
         committed: watch::Sender::new(0),
@@ -434,27 +528,105 @@ async fn run_lane(
         logged_overlap: false,
         logged_out_of_order: Arc::new(AtomicBool::new(false)),
     };
-    let mut open = true;
     loop {
-        if state.has_room()
-            && let Some(exports) = state.take_batch(&mut queue)
-        {
-            state.start_staging(exports);
-            continue;
+        state.count_busy();
+        let mut linger_until = None;
+        if state.has_room() {
+            match state.take_batch() {
+                Take::Batch(exports) => {
+                    // Exports past this batch's bounds still wait: another
+                    // lane with room takes them rather than waiting for this
+                    // one (the wakeups of exports queued together count
+                    // once).
+                    if !state.stager.waiting.lock().exports.is_empty() {
+                        state.stager.queued.notify_one();
+                    }
+                    state.start_staging(exports);
+                    continue;
+                }
+                Take::LingerUntil(until) => linger_until = Some(until),
+                Take::Nothing => {}
+            }
         }
-        if !open && state.is_idle() {
-            return;
-        }
-        let takes = open && state.has_room();
+        let room = state.has_room();
+        let queue = Arc::clone(&state.stager);
         tokio::select! {
             biased;
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
-            staged = staged_batch(&mut state.staging) => state.sent_staged(staged),
-            export = queue.recv(), if takes => match export {
-                Some(export) => state.waiting.push_back(export),
-                None => open = false,
-            },
+            batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
+            () = queue.queued.notified(), if room => {}
+            () = tokio::time::sleep_until(linger_until.unwrap_or_else(tokio::time::Instant::now)),
+                if room && linger_until.is_some() => {}
         }
+    }
+}
+
+/// What a lane with room takes.
+enum Take {
+    /// These exports, as its next batch.
+    Batch(Vec<Export>),
+    /// Nothing yet: the first export waiting lingers until then for more.
+    LingerUntil(tokio::time::Instant),
+    /// Nothing: no export waits.
+    Nothing,
+}
+
+/// A lane's next batch at `now`: its `own` exports (of a slice given up)
+/// first, then every export waiting in `stager`, in order, up to the bounds
+/// (an export is never split). Its own exports are taken at once; others
+/// linger, up to `linger` after the first was queued, for more to fill the
+/// batch, unless they already fill it or none of the dataset's batches is
+/// staging or waiting for its commit (an idle dataset's export is staged at
+/// once).
+fn take(
+    stager: &Stager,
+    own: &mut VecDeque<Export>,
+    linger: Duration,
+    now: tokio::time::Instant,
+) -> Take {
+    let mut waiting = stager.waiting.lock();
+    if own.is_empty() {
+        let Some(first) = waiting.exports.front() else {
+            return Take::Nothing;
+        };
+        let until = first.queued + linger;
+        if waiting.rows < FLUSH_ROWS
+            && waiting.bytes < FLUSH_BYTES
+            && stager.busy.load(Ordering::Relaxed) > 0
+            && now < until
+        {
+            return Take::LingerUntil(until);
+        }
+    }
+    let mut exports: Vec<Export> = Vec::new();
+    let (mut rows, mut bytes) = (0, 0);
+    loop {
+        let (export, is_own) = if let Some(export) = own.pop_front() {
+            (export, true)
+        } else if let Some(export) = waiting.pop_front() {
+            (export, false)
+        } else {
+            break;
+        };
+        if !exports.is_empty()
+            && (rows + export.rows > FLUSH_ROWS || bytes + export.bytes > FLUSH_BYTES)
+        {
+            // Back where it came from, first.
+            if is_own {
+                own.push_front(export);
+            } else {
+                waiting.push_front(export);
+            }
+            break;
+        }
+        rows += export.rows;
+        bytes += export.bytes;
+        exports.push(export);
+    }
+    if exports.is_empty() {
+        Take::Nothing
+    } else {
+        Take::Batch(exports)
     }
 }
 
@@ -485,31 +657,29 @@ impl Lane {
         self.staging.is_none() && self.in_flight.len() < self.depth
     }
 
-    fn is_idle(&self) -> bool {
-        self.staging.is_none() && self.in_flight.is_empty() && self.waiting.is_empty()
+    /// Count this lane's batches staging or sent and not yet answered in
+    /// its stager's.
+    fn count_busy(&mut self) {
+        let busy = usize::from(self.staging.is_some()) + self.in_flight.len();
+        if busy > self.counted_busy {
+            self.stager
+                .busy
+                .fetch_add(busy - self.counted_busy, Ordering::Relaxed);
+        } else {
+            self.stager
+                .busy
+                .fetch_sub(self.counted_busy - busy, Ordering::Relaxed);
+        }
+        self.counted_busy = busy;
     }
 
-    /// Every export waiting, in order, up to the bounds (an export is never
-    /// split); none when none waits.
-    fn take_batch(&mut self, queue: &mut mpsc::Receiver<Export>) -> Option<Vec<Export>> {
-        let mut next =
-            |waiting: &mut VecDeque<Export>| waiting.pop_front().or_else(|| queue.try_recv().ok());
-        let first = next(&mut self.waiting)?;
-        let (mut rows, mut bytes) = (first.rows, first.bytes);
-        let mut exports = vec![first];
-        while rows < FLUSH_ROWS && bytes < FLUSH_BYTES {
-            let Some(export) = next(&mut self.waiting) else {
-                break;
-            };
-            if rows + export.rows > FLUSH_ROWS || bytes + export.bytes > FLUSH_BYTES {
-                self.waiting.push_front(export);
-                break;
-            }
-            rows += export.rows;
-            bytes += export.bytes;
-            exports.push(export);
-        }
-        Some(exports)
+    fn take_batch(&mut self) -> Take {
+        take(
+            &self.stager,
+            &mut self.waiting,
+            self.linger,
+            tokio::time::Instant::now(),
+        )
     }
 
     fn slice(&self) -> String {
@@ -785,6 +955,154 @@ mod tests {
     use super::*;
     use crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS;
     use crate::staged_ingest::tests::{instance, quiet_listener};
+
+    /// A stager for [`take`] alone: no lanes, `busy` batches of its dataset
+    /// staging or waiting for their commit.
+    fn stager_with(busy: usize) -> Stager {
+        Stager {
+            waiting: parking_lot::Mutex::new(Waiting::default()),
+            queued: Notify::new(),
+            places: Arc::new(Semaphore::new(LANE_QUEUE)),
+            busy: AtomicUsize::new(busy),
+        }
+    }
+
+    /// An export of `rows` rows (and as many bytes) queued at `queued`,
+    /// whose answer is dropped.
+    fn export(stager: &Stager, rows: usize, queued: tokio::time::Instant) -> Export {
+        Export {
+            batches: Vec::new(),
+            rows,
+            bytes: rows,
+            stored: oneshot::channel().0,
+            queued,
+            _place: Arc::clone(&stager.places)
+                .try_acquire_owned()
+                .expect("a place"),
+        }
+    }
+
+    /// The rows of each export a take answered, or how long it lingers.
+    fn taken(take: Take, now: tokio::time::Instant) -> Result<Vec<usize>, Duration> {
+        match take {
+            Take::Batch(exports) => Ok(exports.iter().map(|export| export.rows).collect()),
+            Take::LingerUntil(until) => Err(until - now),
+            Take::Nothing => Ok(Vec::new()),
+        }
+    }
+
+    const LINGER: Duration = Duration::from_millis(50);
+
+    /// While the dataset has batches in flight, exports linger until the
+    /// first has waited the linger, then are taken together, in order; an
+    /// export queued later does not extend the linger.
+    #[tokio::test(start_paused = true)]
+    async fn exports_linger_from_the_first_queued_then_go_together() {
+        let stager = stager_with(1);
+        let start = tokio::time::Instant::now();
+        stager.queue(export(&stager, 10, start));
+        stager.queue(export(&stager, 20, start + Duration::from_millis(30)));
+        let mut own = VecDeque::new();
+        let at = start + Duration::from_millis(49);
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, at), at),
+            Err(Duration::from_millis(1))
+        );
+        let at = start + LINGER;
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, at), at),
+            Ok(vec![10, 20])
+        );
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, at), at),
+            Ok(Vec::new())
+        );
+        let left = {
+            let waiting = stager.waiting.lock();
+            (waiting.rows, waiting.bytes)
+        };
+        assert_eq!(left, (0, 0));
+    }
+
+    /// An idle dataset's export is taken at once, and so is any export with
+    /// no linger.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_dataset_or_no_linger_takes_at_once() {
+        let now = tokio::time::Instant::now();
+        let idle = stager_with(0);
+        idle.queue(export(&idle, 10, now));
+        assert_eq!(
+            taken(take(&idle, &mut VecDeque::new(), LINGER, now), now),
+            Ok(vec![10])
+        );
+        let busy = stager_with(3);
+        busy.queue(export(&busy, 10, now));
+        assert_eq!(
+            taken(take(&busy, &mut VecDeque::new(), Duration::ZERO, now), now),
+            Ok(vec![10])
+        );
+    }
+
+    /// Exports that fill a batch are taken without lingering, up to the
+    /// bound and never split: the export past it waits, first, for the next
+    /// batch.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_batch_goes_at_once_and_the_export_past_it_waits_first() {
+        let stager = stager_with(1);
+        let now = tokio::time::Instant::now();
+        let mut own = VecDeque::new();
+        stager.queue(export(&stager, FLUSH_ROWS - 1, now));
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, now), now),
+            Err(LINGER)
+        );
+        stager.queue(export(&stager, 2, now));
+        stager.queue(export(&stager, 3, now));
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, now), now),
+            Ok(vec![FLUSH_ROWS - 1])
+        );
+        let left = stager.waiting.lock().rows;
+        assert_eq!(left, 5);
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, now), now),
+            Err(LINGER)
+        );
+        // One export alone past the bound is still taken whole.
+        let alone = stager_with(1);
+        alone.queue(export(&alone, FLUSH_ROWS + 1, now));
+        assert_eq!(
+            taken(take(&alone, &mut VecDeque::new(), LINGER, now), now),
+            Ok(vec![FLUSH_ROWS + 1])
+        );
+    }
+
+    /// The exports of a slice given up are taken at once, ahead of those
+    /// waiting, which join them up to the bound; one that does not fit goes
+    /// back where it came from, first.
+    #[tokio::test(start_paused = true)]
+    async fn exports_of_a_slice_given_up_go_first_and_at_once() {
+        let stager = stager_with(1);
+        let now = tokio::time::Instant::now();
+        stager.queue(export(&stager, 5, now));
+        stager.queue(export(&stager, FLUSH_ROWS, now));
+        let mut own = VecDeque::from([export(&stager, 1, now), export(&stager, 2, now)]);
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, now), now),
+            Ok(vec![1, 2, 5])
+        );
+        let left = stager.waiting.lock().rows;
+        assert_eq!((own.len(), left), (0, FLUSH_ROWS));
+        let mut own = VecDeque::from([export(&stager, FLUSH_ROWS, now), export(&stager, 7, now)]);
+        assert_eq!(
+            taken(take(&stager, &mut own, LINGER, now), now),
+            Ok(vec![FLUSH_ROWS])
+        );
+        assert_eq!(
+            own.iter().map(|export| export.rows).collect::<Vec<_>>(),
+            vec![7]
+        );
+    }
 
     /// The deadline the tests give a batch, far below [`RESEND_DEADLINE`].
     const SHORT_DEADLINE: Duration = Duration::from_secs(1);

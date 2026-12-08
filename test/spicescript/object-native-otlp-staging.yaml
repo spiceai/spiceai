@@ -7,7 +7,8 @@ description: >
   OTLP/HTTP log exports they take through staged batches they send to A
   (the test-only `SPICE_TEST_OTLP_STAGING=non_publisher`; B with two lanes
   that each keep up to eight batches in flight, staging the next while
-  earlier ones commit, and C with one lane that keeps one). B and C hold
+  earlier ones commit, and hold an export up to 50 ms for more to fill its
+  batch, and C with one lane that keeps one). B and C hold
   the first send of each slice's batch 2 for two seconds (a test fault), so
   B's later batches, sent meanwhile, reach A ahead of it: A answers them as
   out of order, and B sends them again behind it.
@@ -30,6 +31,7 @@ variants:
       SPICE_TEST_OTLP_STAGING: non_publisher
       SPICE_TEST_OTLP_STAGING_LANES: '2'
       SPICE_TEST_OTLP_STAGING_DEPTH: '8'
+      SPICE_TEST_OTLP_STAGING_LINGER_MS: '50'
       SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'
   c:
     env:
@@ -121,7 +123,7 @@ steps:
   # commit, and some reached A ahead of the held batch 2; C, one batch at a
   # time, never did either.
   - assert-log:
-      contains: "OTLP log exports are stored through staged batches \\(SPICE_TEST_OTLP_STAGING=non_publisher, 2 lane\\(s\\) per dataset, up to 8 batch\\(es\\) in flight per lane\\)"
+      contains: "OTLP log exports are stored through staged batches \\(SPICE_TEST_OTLP_STAGING=non_publisher, 2 lane\\(s\\) per dataset, up to 8 batch\\(es\\) in flight per lane, lingering up to 50 ms for a batch to fill\\)"
     only: b
   - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
     only: b
