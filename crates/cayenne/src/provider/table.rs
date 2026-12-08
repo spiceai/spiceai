@@ -29075,7 +29075,8 @@ impl CayenneTableProvider {
                 files.push((file_name, size));
             }
         }
-        self.record_files_in_manifest(snapshot_id, &files, None).await
+        self.record_files_in_manifest(snapshot_id, &files, None)
+            .await
     }
 
     /// Open a local data file for a read that streams or collects its bytes:

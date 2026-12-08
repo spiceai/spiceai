@@ -477,8 +477,8 @@ async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_reco
         .await
         .expect("first commit");
     let log = catalog.dataset_log("orders").expect("orders has a log");
-    let head = log.child("head");
-    let is_orders_head = move |path: &Path| path == &head;
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
     let lease = head_lease_at(&store, log.clone()).await;
 
     // A group commit: it lends the head writer to its flight, so other
@@ -526,7 +526,10 @@ async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_reco
         .expect("the held head write lands");
     faults.drop_response(held).expect("lose its response");
     let first = first.await.expect("the first commit's task");
-    assert!(first.is_err(), "the first commit's outcome is unknown: {first:?}");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
     let buffered_error = buffered
         .await
         .expect("the buffered change's task")
@@ -629,7 +632,10 @@ async fn a_group_commit_whose_caller_stops_during_its_spill_keeps_reads_on_the_l
         .expect("the group commit uploads its spilled record");
     flush.abort();
     let aborted = flush.await;
-    assert!(aborted.is_err_and(|error| error.is_cancelled()), "the caller stopped");
+    assert!(
+        aborted.is_err_and(|error| error.is_cancelled()),
+        "the caller stopped"
+    );
     faults.clear_rules();
     faults.deliver(held).await.expect("the held upload lands");
     faults.respond(held).expect("release the upload's response");
@@ -642,7 +648,10 @@ async fn a_group_commit_whose_caller_stops_during_its_spill_keeps_reads_on_the_l
         committed.as_ref().map(Vec::len)
     );
     if let Ok(here) = here {
-        assert_eq!(here, committed, "the catalog reads a change the log does not hold");
+        assert_eq!(
+            here, committed,
+            "the catalog reads a change the log does not hold"
+        );
     }
     let later = catalog
         .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"3".to_vec()))

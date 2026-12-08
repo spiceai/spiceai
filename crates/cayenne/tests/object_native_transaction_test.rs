@@ -782,11 +782,15 @@ async fn a_commit_still_in_flight_at_the_deadline_is_aborted() {
 #[tokio::test]
 async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() {
     let (faults, _store, catalog, orders, audit) = setup().await;
-    let head = catalog
+    let orders_head_path = catalog
         .dataset_log("orders")
         .expect("orders has a log")
-        .child("head");
-    faults.arm(Op::Cas, move |path: &Path| path == &head, Fault::Hold);
+        .join("head");
+    faults.arm(
+        Op::Cas,
+        move |path: &Path| path == &orders_head_path,
+        Fault::Hold,
+    );
     let flight = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let orders = orders.clone();
@@ -816,7 +820,10 @@ async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() 
     });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     faults.clear_rules();
-    faults.deliver(held).await.expect("the held head write lands");
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
     faults.respond(held).expect("release its response");
     let flight = tokio::time::timeout(std::time::Duration::from_secs(20), flight)
         .await

@@ -278,7 +278,10 @@ impl Model for Protocol {
                             Some(view) => view.contains(&b),
                             None => f.named,
                         };
-                        f.written && !f.deleted && !f.retired && !named
+                        f.written
+                            && !f.deleted
+                            && !f.retired
+                            && !named
                             && !publisher.holds.contains(&b)
                     })
                     .collect::<Vec<_>>();
@@ -324,7 +327,9 @@ impl Model for Protocol {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always(NOT_DANGLING, |_, s: &State| {
-                s.files.iter().all(|f| !f.named || (!f.retired && !f.deleted))
+                s.files
+                    .iter()
+                    .all(|f| !f.named || (!f.retired && !f.deleted))
             }),
             Property::always(ACKED_NAMED, |_, s: &State| {
                 s.acked.iter().all(|&b| file(s, b).named)

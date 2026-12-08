@@ -1511,19 +1511,9 @@ mod tests {
             )
             .await
             .expect_err("no conditional update goes");
-        assert!(
-            update
-                .to_string()
-                .contains(&refusal),
-            "{update}"
-        );
+        assert!(update.to_string().contains(&refusal), "{update}");
         let delete = store.delete(&written).await.expect_err("no delete goes");
-        assert!(
-            delete
-                .to_string()
-                .contains(&refusal),
-            "{delete}"
-        );
+        assert!(delete.to_string().contains(&refusal), "{delete}");
         assert_eq!(
             bytes_of(written).await.as_ref(),
             b"first",
@@ -1540,22 +1530,12 @@ mod tests {
                 .put(&path, PutPayload::from_static(b"x"))
                 .await
                 .expect_err("only a data file is created");
-            assert!(
-                refused
-                    .to_string()
-                    .contains(&refusal),
-                "{name}: {refused}"
-            );
+            assert!(refused.to_string().contains(&refusal), "{name}: {refused}");
             let refused = store
                 .put_multipart(&path)
                 .await
                 .expect_err("only a data file's upload starts");
-            assert!(
-                refused
-                    .to_string()
-                    .contains(&refusal),
-                "{name}: {refused}"
-            );
+            assert!(refused.to_string().contains(&refusal), "{name}: {refused}");
             assert!(
                 matches!(
                     inner.head(&path).await,

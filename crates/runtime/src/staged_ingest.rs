@@ -266,7 +266,8 @@ pub(crate) async fn handle_commit(
         let Ok(_queued) = queue.try_acquire_many(queue_permits(batch.len())) else {
             return Err(publisher_busy(&request.dataset));
         };
-        match tokio::time::timeout(PUBLISHER_QUEUE_WAIT, Arc::clone(admission).acquire_owned()).await
+        match tokio::time::timeout(PUBLISHER_QUEUE_WAIT, Arc::clone(admission).acquire_owned())
+            .await
         {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) | Err(_) => return Err(publisher_busy(&request.dataset)),
