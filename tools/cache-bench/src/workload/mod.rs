@@ -170,6 +170,9 @@ pub struct Common {
     pub label: String,
     #[arg(long, default_value = "")]
     pub tag: String,
+    /// The suite step this run belongs to (set by `suite`), on every line.
+    #[arg(long)]
+    pub step: Option<u64>,
 }
 
 impl Common {
@@ -869,6 +872,7 @@ impl Env {
             line.extend(ph.extra.lock().clone());
             let v = Value::Object(line);
             if let Err(e) = tokio::task::spawn_blocking(move || write_line(&out, &v)).await {
+                WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
                 eprintln!("writing a result line: {e}");
             }
             Some(end)
@@ -894,6 +898,16 @@ impl Env {
         if panicked > 0 {
             bail!("{panicked} request tasks panicked");
         }
+        // The run's last line: the report counts a run as complete only with it.
+        let mut end = self.header();
+        end.insert("run_end".into(), json!(true));
+        let out = Arc::clone(&self.out);
+        let v = Value::Object(end);
+        tokio::task::spawn_blocking(move || write_line(&out, &v)).await?;
+        let failed = WRITE_FAILURES.load(Ordering::Relaxed);
+        if failed > 0 {
+            bail!("{failed} result lines could not be written");
+        }
         Ok(())
     }
 
@@ -914,6 +928,8 @@ impl Env {
             ("label", json!(c.label)),
             ("run_id", json!(crate::sources::run_id())),
             ("tag", json!(c.tag)),
+            ("step", json!(c.step)),
+            ("bin_sha256", json!(crate::sources::binary_sha256())),
             ("seed", json!(c.seed)),
             ("git", json!(crate::sources::GIT_HEAD)),
             ("src", json!(crate::sources::SRC_HASH)),
@@ -1052,11 +1068,16 @@ fn cache_delta(s: &NodeCacheStats, s0: &NodeCacheStats) -> Value {
     })
 }
 
+/// Result lines that could not be written; a run with any fails.
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 fn write_line(out: &Mutex<Option<std::fs::File>>, v: &Value) {
     println!("{v}");
     if let Some(f) = out.lock().as_mut()
-        && let Err(e) = std::io::Write::write_all(f, format!("{v}\n").as_bytes())
+        && let Err(e) =
+            std::io::Write::write_all(f, format!("{v}\n").as_bytes()).and_then(|()| f.sync_data())
     {
+        WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
         eprintln!("writing a result line: {e}");
     }
 }
@@ -1198,6 +1219,7 @@ pub fn lookup_size(rng: &mut crate::rng::Rng, small: bool) -> u64 {
 }
 
 pub async fn main(kind: Kind) -> Result<()> {
+    crate::sources::hash_binary_in_background();
     match kind {
         Kind::Lookup(a) => lookup::run(a).await.map(|_| ()),
         Kind::ScanHot(a) => scan_hot::run(a).await,

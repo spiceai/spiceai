@@ -144,10 +144,7 @@ async fn main() -> Result<()> {
         Cmd::A14(args) => a14::main(args).await,
         Cmd::Suite(args) => suite::suite(args).await,
         Cmd::Report { paths, reference } => {
-            let suite = report::suite_of(&paths)?;
-            let reference = reference.or_else(|| suite.as_ref().map(suite::Suite::reference_arm));
-            let arms = suite.as_ref().map(suite::Suite::expected_arms);
-            let r = report::render(&paths, reference.as_deref(), arms.as_deref())?;
+            let r = report::cli(&paths, reference.as_deref())?;
             print!("{}", r.text);
             anyhow::ensure!(
                 r.problems.is_empty(),

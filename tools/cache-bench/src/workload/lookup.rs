@@ -216,11 +216,16 @@ mod tests {
         let keys = keys(&a);
         run(a).await.expect("lookup workload");
 
-        let lines: Vec<Value> = std::fs::read_to_string(&out)
+        let mut lines: Vec<Value> = std::fs::read_to_string(&out)
             .expect("results")
             .lines()
             .map(|l| serde_json::from_str(l).expect("a JSON line"))
             .collect();
+        let end = lines.pop().expect("an end line");
+        assert_eq!(
+            end["run_end"], true,
+            "the run's last line marks it complete"
+        );
         let phase = |name: &str| {
             lines
                 .iter()
@@ -292,5 +297,87 @@ mod tests {
                 assert_eq!(c[k], 0, "{}: {k}", l["phase"]);
             }
         }
+    }
+
+    /// The runs a suite plans, run as `suite` runs them (`--name`, `--tag`,
+    /// `--label`, `--step`), are exactly what the report expects: nothing
+    /// missing with all of them, one missing without the last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn suite_plan_matches_real_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let suite_toml = "name = \"t\"\nrepetitions = 1\naa = \"base\"\n\
+            [[arm]]\nname = \"base\"\n[[arm]]\nname = \"canary\"\n[[step]]\nkind = \"lookup\"\n";
+        std::fs::write(dir.path().join("suite.toml"), suite_toml).expect("suite.toml");
+        let suite = crate::suite::Suite::load(&dir.path().join("suite.toml")).expect("suite");
+        let out = dir.path().join("results.jsonl");
+        let runs = [("base", ""), ("base", "aa"), ("canary", "")];
+        for (i, (name, tag)) in runs.iter().enumerate() {
+            let mut argv: Vec<String> = [
+                "t",
+                "--store",
+                "mem",
+                "--profile",
+                "none",
+                "--files",
+                "2",
+                "--file-mib",
+                "4",
+                "--keys",
+                "64",
+                "--rate",
+                "2000",
+                "--secs",
+                "0.05",
+                "--disk-mb",
+                "32",
+                "--restart",
+                "off",
+                "--name",
+                name,
+                "--label",
+                "rep1",
+                "--step",
+                "0",
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+            if !tag.is_empty() {
+                argv.extend(["--tag".to_string(), (*tag).to_string()]);
+            }
+            argv.extend([
+                "--cache-dir".to_string(),
+                dir.path().join(format!("cache{i}")).display().to_string(),
+                "--out".to_string(),
+                out.display().to_string(),
+            ]);
+            let a = Cli::try_parse_from(argv).expect("arguments").a;
+            run(a).await.expect("lookup workload");
+        }
+        let r = crate::report::render(
+            std::slice::from_ref(&dir.path().to_path_buf()),
+            "base",
+            Some(&suite),
+        )
+        .expect("render");
+        assert_eq!(r.problems, Vec::<String>::new(), "{}", r.text);
+
+        // Without the canary's lines the report finds its run missing.
+        let text = std::fs::read_to_string(&out).expect("results");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.contains("\"name\":\"canary\""))
+            .collect();
+        std::fs::write(&out, kept.join("\n")).expect("rewrite");
+        let r = crate::report::render(
+            std::slice::from_ref(&dir.path().to_path_buf()),
+            "base",
+            Some(&suite),
+        )
+        .expect("render");
+        assert_eq!(
+            r.problems,
+            ["1 of 3 planned runs have no complete result (first: arm 'canary', step 0, rep1)"]
+        );
     }
 }

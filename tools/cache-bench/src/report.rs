@@ -195,12 +195,28 @@ pub struct Rendered {
     pub problems: Vec<String>,
 }
 
-/// `arms`: every arm the results must hold (from `suite.toml`), A/A copies
-/// as `<arm> (A/A)`.
+/// `report PATHS [--reference ARM]`: finds `suite.toml` next to the results
+/// (beside a results file too). Without one, the reference arm must be given
+/// and the report cannot check for missing runs.
+pub fn cli(paths: &[PathBuf], reference: Option<&str>) -> Result<Rendered> {
+    let suite = suite_of(paths)?;
+    let reference = match (reference, &suite) {
+        (Some(r), _) => r.to_string(),
+        (None, Some(s)) => s.reference_arm(),
+        (None, None) => anyhow::bail!(
+            "no suite.toml next to the results: pass --reference <arm>; the report then cannot \
+             check for missing runs or repetitions"
+        ),
+    };
+    render(paths, &reference, suite.as_ref())
+}
+
+/// `suite`: the suite that produced the results, whose planned runs must
+/// all be there and whose repetitions are each arm's expected count.
 pub fn render(
     paths: &[PathBuf],
-    reference: Option<&str>,
-    arms: Option<&[String]>,
+    reference: &str,
+    suite: Option<&crate::suite::Suite>,
 ) -> Result<Rendered> {
     let mut problems: Vec<String> = Vec::new();
     let (rows, dirs) = load_rows(paths)?;
@@ -216,37 +232,47 @@ pub fn render(
             .collect::<Vec<_>>()
             .join(", ")
     )?;
+    if suite.is_none() {
+        writeln!(
+            o,
+            "CHECKS REDUCED: no suite.toml, so runs or repetitions that never finished cannot be \
+             detected.\n"
+        )?;
+    }
     sources_section(&mut o, &rows, &dirs)?;
 
-    let work: Vec<&Row> = rows.iter().filter(|r| !r.s("kind").is_empty()).collect();
-    let present: BTreeSet<String> = work.iter().map(|r| r.arm()).collect();
-    let reference = reference.map_or_else(
-        || present.iter().next().cloned().unwrap_or_default(),
-        str::to_string,
-    );
-    if let Some(expected) = arms {
-        // An arm counts as present with a line that has request classes, or
-        // an `a14` line.
-        let with_results: BTreeSet<String> = rows
+    let ends: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.v.get("run_end").is_some())
+        .collect();
+    let work: Vec<&Row> = rows
+        .iter()
+        .filter(|r| !r.s("kind").is_empty() && r.v.get("run_end").is_none())
+        .collect();
+    let reference = reference.to_string();
+    if let Some(suite) = suite {
+        let done: BTreeSet<(String, u64, String)> = ends
             .iter()
-            .filter(|r| {
-                !r.s("cell").is_empty()
-                    || r.v
-                        .get("classes")
-                        .and_then(Value::as_object)
-                        .is_some_and(|c| !c.is_empty())
+            .filter_map(|r| {
+                let step = r.v.get("step").and_then(Value::as_u64)?;
+                Some((r.arm(), step, r.rep()))
             })
-            .map(Row::arm)
             .collect();
-        let mut expected: Vec<&String> = expected.iter().collect();
-        expected.sort();
-        expected.dedup();
-        for a in expected {
-            if !with_results.contains(a) {
-                problems.push(format!("arm '{a}' named by the suite has no results"));
-            }
+        let missing: Vec<String> = suite
+            .planned_runs()
+            .into_iter()
+            .filter(|(arm, step, rep)| !done.contains(&(arm.clone(), *step, rep.clone())))
+            .map(|(arm, step, rep)| format!("arm '{arm}', step {step}, {rep}"))
+            .collect();
+        if let Some(first) = missing.first() {
+            problems.push(format!(
+                "{} of {} planned runs have no complete result (first: {first})",
+                missing.len(),
+                suite.planned_runs().len()
+            ));
         }
     }
+    problems.extend(absent_fields(&rows));
     // `run_wrong_reads` is run-wide so far: the largest line of a run is its
     // total, and runs add up.
     let mut per_run: BTreeMap<String, u64> = BTreeMap::new();
@@ -371,12 +397,21 @@ pub fn render(
         }
         writeln!(o)?;
     }
-    let mut reps: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for r in &work {
-        reps.entry((r.group(), r.arm()))
+        seen.entry((r.group(), r.arm()))
             .or_default()
             .insert(r.rep());
     }
+    let reps: BTreeMap<(String, String), usize> = seen
+        .into_iter()
+        .map(|(k, v)| {
+            let n = suite.map_or(v.len(), |s| {
+                usize::try_from(s.repetitions).unwrap_or(usize::MAX)
+            });
+            (k, n)
+        })
+        .collect();
     compare_section(&mut o, &values, &reference, &reps)?;
     a14_section(&mut o, &rows)?;
     if !problems.is_empty() {
@@ -410,7 +445,13 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
             "" => unhashed += 1,
             h => {
                 hashes.insert(h.to_string());
-                per_arm.entry(arm).or_default().insert(h.to_string());
+                // A build is its sources and its binary: the same sources
+                // compiled differently are a different build.
+                let bin: String = r.s("bin_sha256").chars().take(12).collect();
+                per_arm
+                    .entry(arm)
+                    .or_default()
+                    .insert(format!("{h} binary {bin}"));
             }
         }
     }
@@ -433,6 +474,14 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
         .map(|r| r.s("git"))
         .filter(|g| !g.is_empty())
         .collect();
+    let mut builds = String::new();
+    for (arm, hs) in &per_arm {
+        writeln!(
+            builds,
+            "| {arm} | {} |",
+            hs.iter().cloned().collect::<Vec<_>>().join(", ")
+        )?;
+    }
     writeln!(
         o,
         "Commits: {}.\n",
@@ -497,6 +546,12 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
         )?;
     }
     writeln!(o)?;
+    if !builds.is_empty() {
+        writeln!(
+            o,
+            "| arm | sources and binary (SHA-256, first 12) |\n|---|---|\n{builds}"
+        )?;
+    }
     let keys: BTreeSet<&String> = per_build.iter().flat_map(BTreeMap::keys).collect();
     let differ: Vec<String> = keys
         .into_iter()
@@ -574,8 +629,16 @@ fn refuse_duplicates(rows: &[Row]) -> Result<()> {
 
 /// The verdict for one metric of one arm against the reference, from their
 /// per-repetition values; `timeouts` are the two arms' timed-out requests in
-/// the same phase, which latency percentiles leave out.
-fn verdict(kind: Kind, arm: &[f64], reference: &[f64], timeouts: (f64, f64)) -> String {
+/// the same phase, which latency percentiles leave out; `other` the phase's
+/// other failures (errors, panicked and unfinished requests, undrained
+/// phases), which can also bias them.
+fn verdict(
+    kind: Kind,
+    arm: &[f64],
+    reference: &[f64],
+    timeouts: (f64, f64),
+    other: (f64, f64),
+) -> String {
     let insufficient = (arm.len() < MIN_REPS || reference.len() < MIN_REPS).then(|| {
         format!(
             "insufficient repetitions ({} and {}; a verdict needs {MIN_REPS} of each)",
@@ -589,13 +652,23 @@ fn verdict(kind: Kind, arm: &[f64], reference: &[f64], timeouts: (f64, f64)) -> 
         let per_run = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
         let (ra, rr) = (per_run(arm), per_run(reference));
         let none = ra == 0.0 && rr == 0.0;
+        let separate = match (range(arm), range(reference)) {
+            (Some((lo, hi)), Some((rlo, rhi))) => hi < rlo || lo > rhi,
+            _ => false,
+        };
         return match insufficient {
             Some(i) if none => i,
             Some(i) => format!("{i}; failures present: {ra:.2} vs {rr:.2} per run"),
             None if none => "no change (none in either)".to_string(),
-            None if ra > rr => format!("MORE: {ra:.2} vs {rr:.2} per run, inspect the runs"),
-            None if ra < rr => format!("fewer: {ra:.2} vs {rr:.2} per run, inspect the runs"),
-            None => format!("same rate ({ra:.2} per run), present in both: inspect the runs"),
+            None if separate => format!(
+                "{} ({ra:.2} vs {rr:.2} per run): every repetition outside the reference's range, \
+                 inspect the runs",
+                if ra > rr { "MORE" } else { "FEWER" }
+            ),
+            None => format!(
+                "inconclusive: ranges overlap; failures present: {ra:.2} vs {rr:.2} per run, \
+                 inspect the runs"
+            ),
         };
     }
     let mut v = if let Some(i) = insufficient {
@@ -638,17 +711,25 @@ fn verdict(kind: Kind, arm: &[f64], reference: &[f64], timeouts: (f64, f64)) -> 
             timeouts.0, timeouts.1
         );
     }
+    if kind == Kind::Latency && (other.0 > 0.0 || other.1 > 0.0) {
+        let _ = write!(
+            v,
+            "; the phase also had {} failures (errors, panicked or unfinished requests, undrained \
+             phases) in the arm and {} in the reference",
+            other.0, other.1
+        );
+    }
     v
 }
 
 /// Each arm against the reference, and the A/A differences for reference.
-/// `reps`: per (group, arm), the repetitions with any line; a metric with
-/// fewer values than that dropped some and gets no verdict.
+/// `reps`: per (group, arm), the repetitions expected (the suite's, or else
+/// those with any line); a metric with fewer values gets no verdict.
 fn compare_section(
     o: &mut String,
     values: &Values,
     reference: &str,
-    reps: &BTreeMap<(String, String), BTreeSet<String>>,
+    reps: &BTreeMap<(String, String), usize>,
 ) -> Result<()> {
     let mut noise = String::new();
     let mut cmp = String::new();
@@ -664,11 +745,19 @@ fn compare_section(
         }
     }
     for ((g, phase, class), metrics) in values {
-        let timeouts_of = |arm: &str| -> f64 {
+        let total = |metric: &str, arm: &str| -> f64 {
             metrics
-                .get(TIMEOUTS)
+                .get(metric)
                 .and_then(|a| a.get(arm))
                 .map_or(0.0, |r| r.values().sum())
+        };
+        let timeouts_of = |arm: &str| total(TIMEOUTS, arm);
+        let other_of = |arm: &str| -> f64 {
+            METRICS
+                .iter()
+                .filter(|(m, k)| *k == Kind::Failure && *m != TIMEOUTS)
+                .map(|(m, _)| total(m, arm))
+                .sum()
         };
         for (metric, _) in METRICS {
             let empty = BTreeMap::new();
@@ -722,7 +811,8 @@ fn compare_section(
             let ref_vals: Vec<f64> = refv.values().copied().collect();
             let expected = |arm: &str| {
                 reps.get(&(g.clone(), arm.to_string()))
-                    .map_or(0, BTreeSet::len)
+                    .copied()
+                    .unwrap_or(0)
             };
             for (arm, per_rep) in arms {
                 if arm == reference {
@@ -746,6 +836,7 @@ fn compare_section(
                         &vals,
                         &ref_vals,
                         (timeouts_of(arm), timeouts_of(reference)),
+                        (other_of(arm), other_of(reference)),
                     )
                 };
                 let fmt_range = |v: &[f64]| {
@@ -753,8 +844,9 @@ fn compare_section(
                 };
                 writeln!(
                     cmp,
-                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {}/{n} | {m:.2} ({}) | {rm:.2} ({}) | {v} |",
+                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {}/{n} vs {}/{rn} | {m:.2} ({}) | {rm:.2} ({}) | {v} |",
                     vals.len(),
+                    ref_vals.len(),
                     fmt_range(&vals),
                     fmt_range(&ref_vals),
                 )?;
@@ -772,8 +864,9 @@ fn compare_section(
              the change of the medians. \"No change\" only for values equal in every repetition. Identical arms read \
              HIGHER or LOWER 0.8 % of the time per row, so a report of many rows can show one by chance: trust a \
              difference that is consistent across related rows (phases, percentiles, counters) and absent from the A/A \
-             copy's rows. Failure counts are flagged whenever either arm has any. Latency percentiles come from completed \
-             requests only: a row names the timed-out requests they leave out. MISSING: an arm has no value (no lines, or \
+             copy's rows. Failure counts per run follow the same rule and are flagged whenever either arm has any. Latency \
+             percentiles come from completed requests only: a row names the timed-out requests they leave out and the \
+             phase's other failures. The reps column: repetitions with a value / expected, arm vs reference. MISSING: an arm has no value (no lines, or \
              every repetition under the sample gate).\n"
         )?;
         writeln!(
@@ -802,26 +895,88 @@ fn compare_section(
     Ok(())
 }
 
+/// Lines missing a field the correctness checks read: an absent count would
+/// otherwise read as 0, a clean run.
+fn absent_fields(rows: &[Row]) -> Vec<String> {
+    let mut lacking: Vec<String> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let mut gone: Vec<String> = Vec::new();
+        let need = |k: &str, gone: &mut Vec<String>| {
+            if r.v.get(k).is_none_or(Value::is_null) {
+                gone.push(k.to_string());
+            }
+        };
+        if !r.s("cell").is_empty() {
+            for k in ["digest", "bin_sha256"] {
+                need(k, &mut gone);
+            }
+        } else if !r.s("kind").is_empty() && r.v.get("run_end").is_none() {
+            for k in ["run_wrong_reads", "drained", "bin_sha256"] {
+                need(k, &mut gone);
+            }
+            match r.v.get("classes").and_then(Value::as_object) {
+                Some(classes) if !classes.is_empty() => {
+                    for (c, cv) in classes {
+                        for k in ["errors", "timeouts", "panicked", "unfinished"] {
+                            if cv.get(k).is_none_or(Value::is_null) {
+                                gone.push(format!("classes.{c}.{k}"));
+                            }
+                        }
+                    }
+                }
+                _ => gone.push("classes".to_string()),
+            }
+        } else if !r.s("kind").is_empty() {
+            // A run outside a suite has no step; the planned-run check
+            // catches a suite run without one.
+            need("bin_sha256", &mut gone);
+        }
+        if !gone.is_empty() {
+            lacking.push(format!("line {} lacks {}", i + 1, gone.join(", ")));
+        }
+    }
+    match lacking.first() {
+        None => Vec::new(),
+        Some(first) => vec![format!(
+            "{} result lines lack fields the correctness checks need (first: {first})",
+            lacking.len()
+        )],
+    }
+}
+
 /// `a14` opens of one cell with one seed read the same bytes in every arm and
-/// repetition; differing digests mean some arm read wrong bytes.
+/// repetition: each is checked against the `modeled` arm's digest (the store
+/// read directly), which must be there.
 fn a14_digest_mismatches(rows: &[Row]) -> Vec<String> {
-    let mut digests: BTreeMap<(String, u64, u64), BTreeSet<String>> = BTreeMap::new();
+    let mut digests: BTreeMap<(String, u64, u64), BTreeMap<String, BTreeSet<String>>> =
+        BTreeMap::new();
     for r in rows.iter().filter(|r| !r.s("cell").is_empty()) {
         digests
             .entry((r.s("cell").to_string(), r.u("seed"), r.u("open")))
             .or_default()
+            .entry(r.s("arm").to_string())
+            .or_default()
             .insert(r.s("digest").to_string());
     }
-    digests
-        .into_iter()
-        .filter(|(_, d)| d.len() > 1)
-        .map(|((cell, seed, open), d)| {
-            format!(
-                "a14 cell '{cell}', seed {seed}, open {open}: the arms read different bytes (digests {})",
-                d.into_iter().collect::<Vec<_>>().join(", ")
-            )
-        })
-        .collect()
+    let mut problems = Vec::new();
+    for ((cell, seed, open), arms) in digests {
+        let at = format!("a14 cell '{cell}', seed {seed}, open {open}");
+        let Some(reference) = arms.get("modeled") else {
+            problems.push(format!(
+                "{at}: no `modeled` run to check the bytes of {} against",
+                arms.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        };
+        let all: BTreeSet<&String> = arms.values().flatten().collect();
+        if reference.len() != 1 || all.len() != 1 {
+            problems.push(format!(
+                "{at}: the arms read different bytes (digests {})",
+                all.into_iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    problems
 }
 
 fn a14_section(o: &mut String, rows: &[Row]) -> Result<()> {
@@ -867,14 +1022,38 @@ fn a14_section(o: &mut String, rows: &[Row]) -> Result<()> {
     Ok(())
 }
 
-/// The suite in a results directory (`suite.toml`), if any.
+/// The suite of the results (`suite.toml` in a results directory, or beside
+/// a results file), if any; results with different suites are refused.
 pub fn suite_of(paths: &[PathBuf]) -> Result<Option<crate::suite::Suite>> {
-    paths
-        .iter()
-        .map(|p| Path::new(p).join("suite.toml"))
-        .find(|p| p.is_file())
-        .map(|p| crate::suite::Suite::load(&p))
-        .transpose()
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for p in paths {
+        let dir = if p.is_dir() {
+            p.as_path()
+        } else {
+            p.parent().unwrap_or(Path::new("."))
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let f = dir.join("suite.toml");
+        if f.is_file() {
+            let text =
+                std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
+            found.entry(text).or_insert(f);
+        }
+    }
+    let mut files = found.into_values();
+    match (files.next(), files.next()) {
+        (None, _) => Ok(None),
+        (Some(f), None) => crate::suite::Suite::load(&f).map(Some),
+        (Some(a), Some(b)) => anyhow::bail!(
+            "the results come from different suites ({} and {}); report them separately",
+            a.display(),
+            b.display()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -900,7 +1079,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let (arm, reference) = (draw(), draw());
-            let v = verdict(Kind::Latency, &arm, &reference, (0.0, 0.0));
+            let v = verdict(Kind::Latency, &arm, &reference, (0.0, 0.0), (0.0, 0.0));
             if v.starts_with("HIGHER") || v.starts_with("LOWER") {
                 flagged += 1;
             }
@@ -917,15 +1096,15 @@ mod tests {
         let five = [1.0, 2.0, 3.0, 4.0, 5.0];
         let above = [6.0, 7.0, 8.0, 9.0, 10.0];
         assert_eq!(
-            verdict(Kind::Latency, &five, &five, (0.0, 0.0)),
+            verdict(Kind::Latency, &five, &five, (0.0, 0.0), (0.0, 0.0)),
             "inconclusive: ranges overlap (median +0.00, +0 %)"
         );
         assert_eq!(
-            verdict(Kind::Counter, &above, &five, (0.0, 0.0)),
+            verdict(Kind::Counter, &above, &five, (0.0, 0.0), (0.0, 0.0)),
             "HIGHER (+5.00, +167 %): every repetition outside the reference's range"
         );
         assert_eq!(
-            verdict(Kind::Counter, &five, &above, (0.0, 0.0)),
+            verdict(Kind::Counter, &five, &above, (0.0, 0.0), (0.0, 0.0)),
             "LOWER (-5.00, -62 %): every repetition outside the reference's range"
         );
         // Touching ranges overlap: the arm's highest equals the reference's lowest.
@@ -934,24 +1113,31 @@ mod tests {
                 Kind::Counter,
                 &[1.0, 2.0, 3.0, 4.0, 6.0],
                 &above,
+                (0.0, 0.0),
                 (0.0, 0.0)
             ),
             "inconclusive: ranges overlap (median -5.00, -62 %)"
         );
         assert_eq!(
-            verdict(Kind::Counter, &[20.0; 5], &[20.0; 5], (0.0, 0.0)),
+            verdict(
+                Kind::Counter,
+                &[20.0; 5],
+                &[20.0; 5],
+                (0.0, 0.0),
+                (0.0, 0.0)
+            ),
             "no change: the same value in every repetition"
         );
         assert_eq!(
-            verdict(Kind::Latency, &above, &five[..4], (0.0, 0.0)),
+            verdict(Kind::Latency, &above, &five[..4], (0.0, 0.0), (0.0, 0.0)),
             "insufficient repetitions (5 and 4; a verdict needs 5 of each)"
         );
         assert_eq!(
-            verdict(Kind::Latency, &above[..4], &five, (0.0, 0.0)),
+            verdict(Kind::Latency, &above[..4], &five, (0.0, 0.0), (0.0, 0.0)),
             "insufficient repetitions (4 and 5; a verdict needs 5 of each)"
         );
         assert_eq!(
-            verdict(Kind::Latency, &five, &five, (2.0, 0.0)),
+            verdict(Kind::Latency, &five, &five, (2.0, 0.0), (0.0, 0.0)),
             "inconclusive: ranges overlap (median +0.00, +0 %); percentiles leave out 2 timed-out requests in the arm and 0 in the reference"
         );
         assert_eq!(
@@ -959,12 +1145,13 @@ mod tests {
                 Kind::Failure,
                 &[0.0, 0.0, 0.0, 0.0, 1.0],
                 &[0.0; 5],
+                (0.0, 0.0),
                 (0.0, 0.0)
             ),
-            "MORE: 0.20 vs 0.00 per run, inspect the runs"
+            "inconclusive: ranges overlap; failures present: 0.20 vs 0.00 per run, inspect the runs"
         );
         assert_eq!(
-            verdict(Kind::Failure, &[0.0; 5], &[0.0; 5], (0.0, 0.0)),
+            verdict(Kind::Failure, &[0.0; 5], &[0.0; 5], (0.0, 0.0), (0.0, 0.0)),
             "no change (none in either)"
         );
     }
@@ -986,10 +1173,22 @@ mod tests {
             "kind": "lookup", "store": "mem", "profile": "s3", "disk_mb": 256,
             "name": name, "arm": "disk", "tag": tag, "label": format!("rep{rep}"), "run_id": run,
             "phase": phase, "store_gets": 0, "refetched_bytes": 0, "drained": true,
+            "run_wrong_reads": 0, "bin_sha256": "b1", "step": 0,
             "classes": {"lookup": {
                 "n": 20_000, "p50_ms": 0.3, "p99_ms": p99, "p999_ms": p99 * 2.0, "max_ms": p99 * 3.0,
                 "errors": 0, "errors_not_found": 0, "timeouts": timeouts, "panicked": 0, "unfinished": 0,
             }},
+        })
+        .to_string()
+    }
+
+    /// The last line of a complete run.
+    fn end(name: &str, tag: &str, rep: usize, step: u64) -> String {
+        json!({
+            "kind": "lookup", "store": "mem", "profile": "s3", "disk_mb": 256,
+            "name": name, "arm": "disk", "tag": tag, "label": format!("rep{rep}"),
+            "run_id": format!("{name}{tag}{rep}"), "step": step, "bin_sha256": "b1",
+            "run_end": true,
         })
         .to_string()
     }
@@ -1011,8 +1210,8 @@ mod tests {
     }
 
     /// Renders lines each built as its `BUILD` text says, one snapshot per
-    /// distinct text, with the suite's `arms` if given.
-    fn render_builds(lines: &[(String, &str)], arms: Option<&[String]>) -> Result<Rendered> {
+    /// distinct text, with `suite` as the results' `suite.toml` if given.
+    fn render_builds(lines: &[(String, &str)], suite: Option<&str>) -> Result<Rendered> {
         let dir = tempfile::tempdir().expect("temp dir");
         let lines: Vec<String> = lines
             .iter()
@@ -1024,7 +1223,12 @@ mod tests {
             })
             .collect();
         std::fs::write(dir.path().join("results.jsonl"), lines.join("\n")).expect("write results");
-        render(&[dir.path().to_path_buf()], Some("base"), arms)
+        let suite = suite.map(|text| {
+            let f = dir.path().join("suite.toml");
+            std::fs::write(&f, text).expect("write suite.toml");
+            crate::suite::Suite::load(&f).expect("suite")
+        });
+        render(&[dir.path().to_path_buf()], "base", suite.as_ref())
     }
 
     /// Renders `lines` from a results directory with a matching snapshot;
@@ -1044,7 +1248,7 @@ mod tests {
             })
             .collect();
         std::fs::write(dir.path().join("results.jsonl"), lines.join("\n")).expect("write results");
-        render(&[dir.path().to_path_buf()], Some("base"), None).map(|r| r.text)
+        render(&[dir.path().to_path_buf()], "base", None).map(|r| r.text)
     }
 
     fn render_lines(lines: &[String]) -> Result<String> {
@@ -1099,7 +1303,9 @@ mod tests {
                 .to_string()
         };
         assert!(
-            row("timeouts").ends_with("| MORE: 0.20 vs 0.00 per run, inspect the runs |"),
+            row("timeouts").ends_with(
+                "| inconclusive: ranges overlap; failures present: 0.20 vs 0.00 per run, inspect the runs |"
+            ),
             "{report}"
         );
         assert!(
@@ -1171,22 +1377,26 @@ mod tests {
         let mut v: Value = serde_json::from_str(&lines[0]).expect("test line");
         v["src"] = json!("0badc0de");
         std::fs::write(dir.path().join("results.jsonl"), v.to_string()).expect("write");
-        let err = render(&[dir.path().to_path_buf()], Some("base"), None)
+        let err = render(&[dir.path().to_path_buf()], "base", None)
             .expect_err("a missing snapshot must fail")
             .to_string();
         assert!(err.contains("no snapshot src-0badc0de"), "{err}");
 
         std::fs::write(dir.path().join("results.jsonl"), &lines[0]).expect("write");
-        let err = render(&[dir.path().to_path_buf()], Some("base"), None)
+        let err = render(&[dir.path().to_path_buf()], "base", None)
             .expect_err("lines without src must fail")
             .to_string();
         assert!(err.contains("1 result lines carry no source hash"), "{err}");
     }
 
-    fn problems(lines: &[String], arms: Option<&[String]>) -> Vec<String> {
+    fn problems(lines: &[String], suite: Option<&str>) -> Vec<String> {
         let with_build: Vec<(String, &str)> = lines.iter().map(|l| (l.clone(), BUILD)).collect();
-        render_builds(&with_build, arms).expect("render").problems
+        render_builds(&with_build, suite).expect("render").problems
     }
+
+    const SUITE: &str = "name = \"t\"\nrepetitions = 2\naa = \"base\"\n\
+        [[arm]]\nname = \"base\"\n[[arm]]\nname = \"canary\"\n\
+        [[step]]\nkind = \"lookup\"\n";
 
     /// A wrong read in any line, or two arms reading different bytes in the
     /// same `a14` open, makes the results unusable.
@@ -1199,9 +1409,14 @@ mod tests {
 
         let a14 = |arm: &str, digest: &str| {
             json!({"cell": "c", "arm": arm, "label": "rep0", "run_id": arm, "open": 0, "seed": 7,
-                   "digest": digest, "ready_ms": 1.0, "total_ms": 2.0, "gets": 1})
+                   "digest": digest, "ready_ms": 1.0, "total_ms": 2.0, "gets": 1, "bin_sha256": "b1"})
             .to_string()
         };
+        // Nothing to check the disk arm's bytes against.
+        assert_eq!(
+            problems(&[a14("disk", "00ff")], None),
+            ["a14 cell 'c', seed 7, open 0: no `modeled` run to check the bytes of disk against"]
+        );
         let p = problems(&[a14("modeled", "00ff"), a14("disk", "00fe")], None);
         assert_eq!(
             p,
@@ -1213,30 +1428,115 @@ mod tests {
         );
     }
 
-    /// Every arm the suite names must have result lines; one without is a
-    /// problem, not a missing row.
+    /// Every run the suite plans needs its complete result (the run's end
+    /// line); the expected repetitions come from the suite, so a suite that
+    /// stopped early gives INCOMPLETE, not a verdict from the survivors.
     #[test]
-    fn suite_arm_without_lines_is_a_problem() {
+    fn suite_runs_and_repetitions_come_from_suite_toml() {
         let mut lines = Vec::new();
-        for rep in 0..MIN_REPS {
-            lines.push(line("base", "", rep, "a", 1.0, 0));
-            let mut v: Value =
-                serde_json::from_str(&line("classless", "", rep, "a", 1.0, 0)).expect("line");
-            v.as_object_mut().expect("object").remove("classes");
-            lines.push(v.to_string());
+        for rep in 1..=2 {
+            for (name, tag) in [("base", ""), ("base", "aa"), ("canary", "")] {
+                if !(name == "canary" && rep == 2) {
+                    lines.push(line(name, tag, rep, "a", 1.0, 0));
+                    lines.push(end(name, tag, rep, 0));
+                }
+            }
         }
-        let arms = [
-            "base".to_string(),
-            "classless".to_string(),
-            "absent".to_string(),
-        ];
-        let p = problems(&lines, Some(&arms));
         assert_eq!(
-            p,
+            problems(&lines, Some(SUITE)),
+            ["1 of 6 planned runs have no complete result (first: arm 'canary', step 0, rep2)"]
+        );
+        lines.push(line("canary", "", 2, "a", 1.0, 0));
+        lines.push(end("canary", "", 2, 0));
+        assert_eq!(problems(&lines, Some(SUITE)), Vec::<String>::new());
+
+        let mut lines = Vec::new();
+        for rep in 1..=MIN_REPS {
+            for name in ["base", "canary"] {
+                lines.push(line(name, "", rep, "a", 1.0, 0));
+                lines.push(end(name, "", rep, 0));
+            }
+        }
+        let seven = "name = \"t\"\nrepetitions = 7\n[[arm]]\nname = \"base\"\n\
+            [[arm]]\nname = \"canary\"\n[[step]]\nkind = \"lookup\"\n";
+        let r = render_builds(
+            &lines.iter().map(|l| (l.clone(), BUILD)).collect::<Vec<_>>(),
+            Some(seven),
+        )
+        .expect("render");
+        assert_eq!(
+            r.problems,
+            ["4 of 14 planned runs have no complete result (first: arm 'base', step 0, rep6)"]
+        );
+        let row = r
+            .text
+            .lines()
+            .find(|l| l.contains("| store GETs | canary vs base |"))
+            .unwrap_or_default();
+        assert!(
+            row.ends_with("| 5/7 vs 5/7 | 0.00 (0.00–0.00) | 0.00 (0.00–0.00) | INCOMPLETE: 5 of 7 repetitions have a value |"),
+            "{row}"
+        );
+    }
+
+    /// A line missing a field the correctness checks read is a problem, not
+    /// a clean 0.
+    #[test]
+    fn absent_correctness_fields_are_problems() {
+        let mut v: Value = serde_json::from_str(&line("base", "", 0, "a", 1.0, 0)).expect("line");
+        v.as_object_mut().expect("object").remove("run_wrong_reads");
+        v["classes"]["lookup"]
+            .as_object_mut()
+            .expect("class")
+            .remove("unfinished");
+        assert_eq!(
+            problems(&[v.to_string()], None),
             [
-                "arm 'absent' named by the suite has no results",
-                "arm 'classless' named by the suite has no results"
+                "1 result lines lack fields the correctness checks need (first: line 1 lacks run_wrong_reads, classes.lookup.unfinished)"
             ]
+        );
+    }
+
+    /// `suite.toml` is found beside a results file, results from two
+    /// different suites are refused, and without a suite the reference arm
+    /// must be given.
+    #[test]
+    fn suite_is_found_beside_a_results_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("suite.toml"), SUITE).expect("suite.toml");
+        let file = dir.path().join("results.jsonl");
+        std::fs::write(&file, "").expect("results");
+        let suite = suite_of(std::slice::from_ref(&file))
+            .expect("suite_of")
+            .expect("a suite beside the file");
+        assert_eq!(suite.name, "t");
+
+        let other = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            other.path().join("suite.toml"),
+            SUITE.replace("\"t\"", "\"u\""),
+        )
+        .expect("suite.toml");
+        let err = suite_of(&[file, other.path().to_path_buf()])
+            .expect_err("two suites must fail")
+            .to_string();
+        assert!(err.contains("different suites"), "{err}");
+
+        let bare = tempfile::tempdir().expect("temp dir");
+        let err = cli(&[bare.path().to_path_buf()], None)
+            .expect_err("no suite and no reference must fail")
+            .to_string();
+        assert!(err.contains("pass --reference <arm>"), "{err}");
+    }
+
+    /// Latency verdicts name the phase's failures besides timeouts.
+    #[test]
+    fn latency_verdicts_name_other_failures() {
+        let five = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(
+            verdict(Kind::Latency, &five, &five, (0.0, 0.0), (3.0, 0.0)),
+            "inconclusive: ranges overlap (median +0.00, +0 %); the phase also had 3 failures \
+             (errors, panicked or unfinished requests, undrained phases) in the arm and 0 in the reference"
         );
     }
 
@@ -1264,7 +1564,7 @@ mod tests {
             row.ends_with("| INCOMPLETE: 5 of 6 repetitions have a value |"),
             "{report}"
         );
-        assert!(row.contains("| 5/6 |"), "{row}");
+        assert!(row.contains("| 5/6 vs 6/6 |"), "{row}");
     }
 
     /// Failure counts need the same repetitions as any metric, and compare
@@ -1272,7 +1572,13 @@ mod tests {
     #[test]
     fn failure_counts_are_gated_and_per_run() {
         assert_eq!(
-            verdict(Kind::Failure, &[0.0, 0.0, 1.0], &[0.0; 5], (0.0, 0.0)),
+            verdict(
+                Kind::Failure,
+                &[0.0, 0.0, 1.0],
+                &[0.0; 5],
+                (0.0, 0.0),
+                (0.0, 0.0)
+            ),
             "insufficient repetitions (3 and 5; a verdict needs 5 of each); failures present: 0.33 vs 0.00 per run"
         );
         assert_eq!(
@@ -1280,9 +1586,21 @@ mod tests {
                 Kind::Failure,
                 &[0.0, 0.0, 0.0, 0.0, 1.0],
                 &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                (0.0, 0.0),
                 (0.0, 0.0)
             ),
-            "MORE: 0.20 vs 0.17 per run, inspect the runs"
+            "inconclusive: ranges overlap; failures present: 0.20 vs 0.17 per run, inspect the runs"
+        );
+        // Every run of the arm failed more often than any of the reference's.
+        assert_eq!(
+            verdict(
+                Kind::Failure,
+                &[1.0, 1.0, 2.0, 1.0, 1.0],
+                &[0.0; 5],
+                (0.0, 0.0),
+                (0.0, 0.0)
+            ),
+            "MORE (1.20 vs 0.00 per run): every repetition outside the reference's range, inspect the runs"
         );
     }
 

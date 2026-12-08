@@ -24,6 +24,9 @@ scenario in minutes.
 
 ## Quick start
 
+Build it one way only, so results compare (the report flags builds that
+differ):
+
 ```bash
 cargo build -p cache-bench --release
 B=target/release/cache-bench
@@ -46,7 +49,10 @@ $B suite tools/cache-bench/suites/canary-slow-read.toml --store mem
 ```
 
 Add `--out results.jsonl` to append the lines to a file (stdout always gets
-them), and `--name`, `--label`, `--tag` to label them.
+them), and `--name`, `--label`, `--tag` to label them. A run whose result
+line cannot be written fails. `cache-bench report DIR|FILE...` finds
+`suite.toml` beside the results; for results not written by `suite`, name
+the reference arm with `--reference <arm>`.
 
 ## The store
 
@@ -218,7 +224,9 @@ One JSON line per run and phase:
 
 | field | meaning |
 |---|---|
-| `kind`, `name`, `arm`, `label`, `tag`, `seed`, `run_id` | the run (`run_id`: start time and process id) |
+| `kind`, `name`, `arm`, `label`, `tag`, `seed`, `run_id`, `step` | the run (`run_id`: start time and process id; `step`: the suite step, set by `suite`) |
+| `bin_sha256` | SHA-256 of the binary that ran, so arms built differently never share an identity |
+| `run_end` | `true` on the run's last line, written once it finished without wrong reads, panics or failed writes |
 | `git`, `src` | the workspace commit and this crate's source hash |
 | `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, canary) |
 | `phase`, `secs` | |
@@ -290,10 +298,13 @@ repetition, one fresh process per run, into
   how that binary was compiled; "BUILD SETTINGS DIFFER" when arms were
   compiled differently.
 - **Wrong reads**: anything but 0 invalidates the results.
-- **PROBLEMS** (at the end): wrong reads in any line, `a14` arms reading
-  different bytes for the same open, or an arm `suite.toml` names without
-  results. The report is still written, and `report` and `suite` then exit
-  non-zero.
+- **PROBLEMS** (at the end): wrong reads in any line; `a14` opens whose
+  digest differs from the `modeled` arm's, or that have no `modeled` run to
+  check against; lines missing a field a correctness check reads; and runs
+  `suite.toml` plans (arm, step, repetition) with no complete result (a run
+  is complete with its `run_end` line). `report` still prints the report and
+  then exits 1. A run with wrong reads itself fails, so `suite` stops at that
+  run and writes no report; `report` on its directory then shows why.
 - **Tail latency and counters**: per workload group, phase, class, arm and
   repetition.
 - **Comparisons**: per phase, class and metric (P99, P99.9 when it has 10,000
@@ -305,16 +316,17 @@ repetition, one fresh process per run, into
   the change of the medians, since overlapping ranges do not show the arms
   are the same. "No change" only for a value equal in every repetition of
   both arms, or failure counts of 0 in both. Below 5 repetitions of either
-  arm the verdict is "insufficient repetitions". Failure counts are compared
-  per run under the same repetition rule, and flagged whenever either arm
-  has any. Latency rows name the timed-out requests their percentiles leave
-  out. The `reps` column is repetitions with a value over repetitions run;
-  INCOMPLETE when some repetitions have no value for the metric (under the
-  sample gate, or no line for the phase), so the survivors give no verdict.
-  MISSING: one arm has no value at all for the metric in the phase. The P50
-  row is
-  a sensitivity check (can the suite see the effect at all), not a
-  tail-latency result.
+  arm the verdict is "insufficient repetitions". Failure counts per run
+  follow the same rule (MORE or FEWER only when the ranges separate) and are
+  flagged whenever either arm has any. Latency rows name the timed-out
+  requests their percentiles leave out and the phase's other failures
+  (errors, panicked or unfinished requests, undrained phases). The `reps`
+  column is repetitions with a value over repetitions expected (the suite's
+  `repetitions`), for the arm and the reference; INCOMPLETE when some have
+  no value (under the sample gate, or a run that never finished), so the
+  survivors give no verdict. MISSING: one arm has no value at all for the
+  metric in the phase. The P50 row is a sensitivity check (can the suite see
+  the effect at all), not a tail-latency result.
 - **Reading many rows**: identical arms read HIGHER or LOWER 2 / C(10, 5) =
   0.8 % of the time per row at 5 repetitions, and a report has dozens of rows
   per arm, so one flagged row among many is expected by chance (about one in
@@ -341,6 +353,10 @@ cell (data files and deletion vectors only, as `spiced` caches);
 `a14 run --dir D --cell C --arm modeled|disk|disk-nopc --opens N --out F`
 reads the cell with the cold-open pattern (head; root and batches in
 parallel; pages; deletion vectors; 16 in flight), one JSON line per open.
+Each line's `digest` sums one digest per read that binds its bytes to the
+object and offset; the report checks every arm's digest against the
+`modeled` arm's (the store read directly) for the same cell, seed and open,
+so run `modeled` beside the cache arms.
 `disk` reopens the filled cache per open; `disk-nopc` drops its files from the
 page cache first. `a14 cells` lists the cells. Unlike `workload`, `a14` opens the cache on
 the real volume, as `spiced` does: on a nearly full disk the cache gives
@@ -368,13 +384,16 @@ workspace commit and `dirty=yes|no|unknown`), `uncommitted.diff` (`git diff
 HEAD` over the whole workspace) and `untracked.txt` (SHA-256, size and path
 of each untracked, not ignored file; files over 64 MiB by size only, nested
 repositories by name; `cache-bench-data/` and `cache-bench-results/` are
-gitignored), and in `BUILD` the profile, opt level, debug info, target,
-features, `RUSTFLAGS` and rustc version. The build script runs on every
+gitignored, at any depth), and in `BUILD` the profile (named by the output
+directory, so `release-lto` is not `release`), opt level, debug info,
+target, `RUSTFLAGS` and rustc version; features are not recorded, since a
+build script sees only its own crate's. The build script runs on every
 build, since any path in the workspace can change the diff: each cargo
 command that builds cache-bench recompiles it (about 1 s checked, 17 s
 release). `workload --out`, `a14 run`
 and `suite` write them next to their results as `src-<hash>/`, and every
 result line carries the hash (`src`). `report` recomputes it and stops when
 a line has no hash, a snapshot is missing or does not match, a build did not
-know whether its tree was dirty, or one arm's lines come from two builds.
-Arms from different builds (an A/B of a code change) are expected.
+know whether its tree was dirty, or one arm's lines come from two builds (a
+build: the source hash and the binary's SHA-256). Arms from different builds
+(an A/B of a code change) are expected, and each arm's build is listed.

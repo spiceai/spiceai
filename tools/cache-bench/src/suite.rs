@@ -144,13 +144,34 @@ impl Suite {
         Ok(suite)
     }
 
-    /// Every arm as the report names it: each arm, and the A/A copy.
-    pub fn expected_arms(&self) -> Vec<String> {
-        let mut arms: Vec<String> = self.arms.iter().map(|a| a.name.clone()).collect();
-        if let Some(aa) = &self.aa {
-            arms.push(format!("{aa} (A/A)"));
+    /// Every run `suite` plans, as the report names it: (arm, step index,
+    /// label), the A/A copy as `<arm> (A/A)`.
+    pub fn planned_runs(&self) -> Vec<(String, u64, String)> {
+        let mut runs = Vec::new();
+        for rep in self.first_rep..self.first_rep + self.repetitions {
+            for step in 0..self.steps.len() as u64 {
+                for (arm, tag) in self.slots() {
+                    let name = if tag == "aa" {
+                        format!("{} (A/A)", arm.name)
+                    } else {
+                        arm.name.clone()
+                    };
+                    runs.push((name, step, format!("rep{rep}")));
+                }
+            }
         }
-        arms
+        runs
+    }
+
+    /// The arms of one repetition, the A/A copy tagged `aa`.
+    fn slots(&self) -> Vec<(&Arm, &'static str)> {
+        let mut slots: Vec<(&Arm, &'static str)> = self.arms.iter().map(|a| (a, "")).collect();
+        if let Some(aa) = &self.aa
+            && let Some(a) = self.arms.iter().find(|a| &a.name == aa)
+        {
+            slots.push((a, "aa"));
+        }
+        slots
     }
 
     /// The arm the report compares with.
@@ -169,17 +190,12 @@ struct Planned {
 
 fn plan(suite: &Suite, args: &SuiteArgs, results: &Path) -> Vec<Planned> {
     let profile = args.profile.clone().or_else(|| suite.profile.clone());
-    let mut slots: Vec<(&Arm, &str)> = suite.arms.iter().map(|a| (a, "")).collect();
-    if let Some(aa) = &suite.aa
-        && let Some(a) = suite.arms.iter().find(|a| &a.name == aa)
-    {
-        slots.push((a, "aa"));
-    }
+    let slots = suite.slots();
     let n = slots.len();
     let mut out = Vec::new();
     for rep in suite.first_rep..suite.first_rep + suite.repetitions {
         let rot = usize::try_from(rep).unwrap_or(0) % n;
-        for step in &suite.steps {
+        for (step_index, step) in suite.steps.iter().enumerate() {
             for i in 0..n {
                 let (arm, tag) = slots[(i + rot) % n];
                 let mut a = vec!["workload".to_string(), step.kind.clone()];
@@ -195,6 +211,7 @@ fn plan(suite: &Suite, args: &SuiteArgs, results: &Path) -> Vec<Planned> {
                         ("--seed", (step.seed + rep).to_string()),
                         ("--out", results.join("results.jsonl").display().to_string()),
                         ("--label", format!("rep{rep}")),
+                        ("--step", step_index.to_string()),
                     ]
                     .into_iter()
                     .flat_map(|(k, v)| [k.to_string(), v]),
@@ -289,8 +306,8 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
     }
     let r = report::render(
         std::slice::from_ref(&results),
-        Some(&suite.reference_arm()),
-        Some(&suite.expected_arms()),
+        &suite.reference_arm(),
+        Some(&suite),
     )?;
     std::fs::write(results.join("report.md"), &r.text)?;
     print!("{}", r.text);

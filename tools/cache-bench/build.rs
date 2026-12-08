@@ -22,8 +22,11 @@ limitations under the License.
 //! `uncommitted.diff` (`git diff HEAD` over the whole workspace) and
 //! `untracked.txt` (SHA-256, size and path of every untracked, not ignored
 //! file; files over 64 MiB by size only, nested repositories by name). `BUILD`
-//! also holds how the binary was compiled: profile, opt level, debug info,
-//! target, features, `RUSTFLAGS` and the rustc version. `dirty=unknown` means
+//! also holds how the binary was compiled: the profile name (from the output
+//! directory, so custom profiles are told apart), opt level, debug info,
+//! target, `RUSTFLAGS` and the rustc version. Features are not recorded:
+//! Cargo tells a build script only its own crate's, which say nothing here;
+//! each result line carries the binary's SHA-256 instead. `dirty=unknown` means
 //! git could not answer, and `cache-bench report` refuses such results. The
 //! script runs on every build: any path in the workspace, dot paths and new
 //! ones included, can change the diff, and no watch list covers that. The hash is the first 8 hex digits of SHA-256 over
@@ -120,10 +123,15 @@ fn main() -> BuildResult<()> {
 /// How the binary is compiled, as `key=value` lines.
 fn compiled() -> String {
     let var = |k: &str| env::var(k).unwrap_or_default();
-    let mut features: Vec<String> = env::vars()
-        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_lowercase))
-        .collect();
-    features.sort();
+    // `PROFILE` is only `debug` or `release`; the directory under the target
+    // directory names the actual profile: `<target>/<profile>/build/<pkg>/out`.
+    let out = PathBuf::from(var("OUT_DIR"));
+    let profile = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map_or_else(|| var("PROFILE"), |n| n.to_string_lossy().into_owned());
     let rustc = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string()))
         .arg("-V")
         .output()
@@ -131,12 +139,10 @@ fn compiled() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     format!(
-        "profile={}\nopt_level={}\ndebug={}\ntarget={}\nfeatures={}\nrustflags={}\nrustc={rustc}\n",
-        var("PROFILE"),
+        "profile={profile}\nopt_level={}\ndebug={}\ntarget={}\nrustflags={}\nrustc={rustc}\n",
         var("OPT_LEVEL"),
         var("DEBUG"),
         var("TARGET"),
-        features.join(","),
         var("CARGO_ENCODED_RUSTFLAGS").replace('\x1f', " "),
     )
 }

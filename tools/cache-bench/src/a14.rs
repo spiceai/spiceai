@@ -51,7 +51,7 @@ use serde_json::json;
 
 use crate::modeled::{ModeledStore, Profile};
 use crate::rng::Rng;
-use crate::stats::{bytes_digest, pct};
+use crate::stats::{pct, read_digest};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
@@ -451,19 +451,19 @@ async fn read_all(
     objs: Vec<(Path, u64)>,
     out: &mut Outcome,
 ) -> Result<()> {
-    let results: Vec<(Bytes, f64)> = futures::stream::iter(objs.into_iter().map(|(p, _)| {
+    let results: Vec<(Path, Bytes, f64)> = futures::stream::iter(objs.into_iter().map(|(p, _)| {
         let store = Arc::clone(store);
         async move {
             let t = Instant::now();
             let b = store.get(&p).await?.bytes().await?;
-            Ok::<_, object_store::Error>((b, t.elapsed().as_secs_f64() * 1000.0))
+            Ok::<_, object_store::Error>((p, b, t.elapsed().as_secs_f64() * 1000.0))
         }
     }))
     .buffer_unordered(IN_FLIGHT)
     .try_collect()
     .await?;
-    for (b, ms) in results {
-        out.digest = out.digest.wrapping_add(bytes_digest(&b));
+    for (p, b, ms) in results {
+        out.digest = out.digest.wrapping_add(read_digest(p.as_ref(), 0, &b));
         out.bytes += b.len() as u64;
         out.lat_ms.push(ms);
     }
@@ -486,8 +486,9 @@ async fn open_once(
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
     let t = Instant::now();
-    let h = store.get(&head(c.name)).await?.bytes().await?;
-    out.digest = bytes_digest(&h);
+    let head_path = head(c.name);
+    let h = store.get(&head_path).await?.bytes().await?;
+    out.digest = read_digest(head_path.as_ref(), 0, &h);
     out.bytes += h.len() as u64;
     for p in phases {
         read_all(store, group_objects(c.name, p), &mut out).await?;
@@ -545,9 +546,10 @@ async fn footers_once(cell: &Cell, fo: &Footers, store: &Arc<dyn ObjectStore>) -
             }
             for r in chain {
                 let sent = Instant::now();
+                let start = r.start;
                 let b = fs.get_range(&path, r).await?;
                 lat.push(sent.elapsed().as_secs_f64() * 1000.0);
-                digest = digest.wrapping_add(bytes_digest(&b));
+                digest = digest.wrapping_add(read_digest(path.as_ref(), start, &b));
                 bytes += b.len() as u64;
             }
             let z0 = f.size - f.footer - f.zones;
@@ -565,14 +567,15 @@ async fn footers_once(cell: &Cell, fo: &Footers, store: &Arc<dyn ObjectStore>) -
                 let path = path.clone();
                 async move {
                     let sent = Instant::now();
+                    let start = r.start;
                     let b = zs.get_range(&path, r).await?;
-                    Ok::<_, object_store::Error>((b, sent.elapsed().as_secs_f64() * 1000.0))
+                    Ok::<_, object_store::Error>((start, b, sent.elapsed().as_secs_f64() * 1000.0))
                 }
             }))
             .await?;
-            for (b, ms) in got {
+            for (start, b, ms) in got {
                 lat.push(ms);
-                digest = digest.wrapping_add(bytes_digest(&b));
+                digest = digest.wrapping_add(read_digest(path.as_ref(), start, &b));
                 bytes += b.len() as u64;
             }
             Ok::<_, object_store::Error>((digest, bytes, lat))
@@ -772,7 +775,7 @@ async fn run(
         lat.sort_by(f64::total_cmp);
         let line = json!({
             "label": label, "tag": tag, "cell": c.name, "arm": arm, "open": i, "seed": open_seed,
-            "src": crate::sources::SRC_HASH, "git": crate::sources::GIT_HEAD, "run_id": crate::sources::run_id(),
+            "src": crate::sources::SRC_HASH, "git": crate::sources::GIT_HEAD, "run_id": crate::sources::run_id(), "bin_sha256": crate::sources::binary_sha256(),
             "ready_ms": o.ready_ms, "total_ms": o.total_ms, "cache_open_secs": open_secs,
             "gets": after.0 - before.0, "get_bytes": after.1 - before.1, "heads": after.2 - before.2,
             "bytes_read": o.bytes, "digest": format!("{:016x}", o.digest),
@@ -792,6 +795,7 @@ async fn run(
 }
 
 pub async fn main(args: A14Args) -> Result<()> {
+    crate::sources::hash_binary_in_background();
     match args.cmd {
         A14Cmd::Gen { dir, cell } => generate(&dir, cell.as_deref()),
         A14Cmd::Fill {

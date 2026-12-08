@@ -30,6 +30,31 @@ mod embedded {
 
 pub use embedded::{GIT_HEAD, SRC_HASH};
 
+/// SHA-256 of the running binary, so builds of the same sources with
+/// different settings never share an identity; "unknown" if unreadable.
+pub fn binary_sha256() -> &'static str {
+    static SHA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::env::current_exe().and_then(std::fs::read).map_or_else(
+            |_| "unknown".to_string(),
+            |b| {
+                Sha256::digest(b).iter().fold(String::new(), |mut s, x| {
+                    let _ = write!(s, "{x:02x}");
+                    s
+                })
+            },
+        )
+    });
+    &SHA
+}
+
+/// Starts hashing the binary while the run sets up, so its first result
+/// line does not wait the whole hash.
+pub fn hash_binary_in_background() {
+    std::thread::spawn(|| {
+        let _ = binary_sha256();
+    });
+}
+
 /// This process's run id (start time and process id), written on every result
 /// line so the report can tell two runs apart that share an arm and label.
 pub fn run_id() -> &'static str {
