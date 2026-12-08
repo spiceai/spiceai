@@ -1,5 +1,5 @@
 name: search-function-results-cache
-duration: 0s
+duration: 1s
 description: >
   A refresh evicts the SQL results read through `text_search`, as it evicts
   `/v1/search` results, while SQL that only scans the dataset keeps its
@@ -30,7 +30,7 @@ spicepod:
 
 steps:
   - source-exec:
-      lake:
+      lake: |
         docs.csv: |
           id,body
           1,alpha report number 1
@@ -60,7 +60,7 @@ steps:
     expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
 
   - source-exec:
-      lake:
+      lake: |
         docs.csv: |
           id,body
           1,alpha report number 1 refreshed
