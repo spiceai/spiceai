@@ -45629,20 +45629,20 @@ impl CayenneTableProvider {
     /// [`ScanView`]): apply the per-query statistics-only pruning predicate to each
     /// segment, concatenate the surviving visible batches (disjoint keys across
     /// shards ⇒ concatenation, not merge — §2.3e), and wrap them in a memory exec.
+    /// `pruning` is the predicate with the schema its statistics are matched under.
     fn build_mem_tier_scan_plan_from_segments(
         &self,
         segments: &[VisibleMemTierSegment],
         effective_projection: Option<&Vec<usize>>,
-        pruning_predicate: Option<&Arc<dyn PhysicalExpr>>,
+        pruning: Option<(&Arc<dyn PhysicalExpr>, &SchemaRef)>,
         target_partitions: usize,
         read_schema: &SchemaRef,
-        statistics_schema: &SchemaRef,
         json_keys: &[JsonKeyColumn],
     ) -> datafusion_common::Result<Option<Arc<dyn ExecutionPlan>>> {
         if segments.is_empty() {
             return Ok(None);
         }
-        let may_match = pruning_predicate.map(|predicate| {
+        let may_match = pruning.map(|(predicate, statistics_schema)| {
             let stats: Vec<&Arc<Statistics>> =
                 segments.iter().map(|segment| &segment.statistics).collect();
             super::file_pruning::statistics_may_match(&stats, statistics_schema, predicate)
@@ -52309,11 +52309,12 @@ impl CayenneTableProvider {
             .build_mem_tier_scan_plan_from_segments(
                 indexed_segments.unwrap_or(&visible_segments[..]),
                 effective_projection.as_ref(),
-                mem_tier_pruning_predicate.as_ref(),
+                mem_tier_pruning_predicate
+                    .as_ref()
+                    .map(|predicate| (predicate, &file_statistics_schema)),
                 // One partition for a selective scan — see the inline branch.
                 memory_branch_partitions,
                 &read_schema,
-                &file_statistics_schema,
                 json_keys,
             )?
             .map(|mem_exec| {
