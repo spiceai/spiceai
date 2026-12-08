@@ -1,7 +1,7 @@
 # Can the suite see one extra refetch per 1,000 lookups? Counters, not
 # latency, carry this one: refetched MiB and store GETs per phase.
 name = "canary-refetch"
-repetitions = 3
+repetitions = 5
 aa = "base"
 reference = "base"
 

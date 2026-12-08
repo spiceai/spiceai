@@ -18,8 +18,9 @@ limitations under the License.
 //! exact sources it was built from next to its results.
 //!
 //! The snapshot is every file of this crate (except build output and dot
-//! files), plus `BUILD` (the workspace commit) and `engine.diff` (uncommitted
-//! changes to the engine crate and the lockfile, empty on a clean tree). Its
+//! files), plus `BUILD` (the workspace commit, and `dirty=` with the `git
+//! status` lines of the crates the harness measures) and `uncommitted.diff`
+//! (their uncommitted changes, empty on a clean tree). Its
 //! hash is the first 8 hex digits of SHA-256 over each file in path order as
 //! `path NUL contents NUL`; `cache-bench report` recomputes it from a snapshot
 //! directory the same way.
@@ -33,6 +34,17 @@ use sha2::{Digest, Sha256};
 
 type BuildResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The workspace paths whose uncommitted changes the snapshot records: the
+/// harness, the cache and its binding, the file format, and the lockfile.
+const TRACKED: [&str; 6] = [
+    "tools/cache-bench",
+    "crates/object-store-cache",
+    "crates/cayenne",
+    "crates/vortex",
+    "Cargo.toml",
+    "Cargo.lock",
+];
+
 fn main() -> BuildResult<()> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out = PathBuf::from(env::var("OUT_DIR")?);
@@ -43,27 +55,33 @@ fn main() -> BuildResult<()> {
     println!("cargo:rerun-if-changed={}", root.display());
 
     let head = git(&workspace, &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
-    let diff = git(
-        &workspace,
-        &[
-            "diff",
-            "HEAD",
-            "--",
-            "crates/vortex",
-            "Cargo.toml",
-            "Cargo.lock",
-        ],
-    )
-    .unwrap_or_default();
+    let mut diff_args = vec!["diff", "HEAD", "--"];
+    diff_args.extend(TRACKED);
+    let diff = git(&workspace, &diff_args).unwrap_or_default();
+    // Untracked files too, which `git diff` leaves out.
+    let mut status_args = vec!["status", "--porcelain", "--"];
+    status_args.extend(TRACKED);
+    let status = git(&workspace, &status_args).unwrap_or_else(|| "unknown\n".to_string());
     let build = out.join("BUILD");
-    fs::write(&build, format!("git_head={}\n", head.trim()))?;
-    let engine = out.join("engine.diff");
-    fs::write(&engine, &diff)?;
+    fs::write(
+        &build,
+        format!(
+            "git_head={}\ndirty={}\n{status}",
+            head.trim(),
+            if status.trim().is_empty() {
+                "no"
+            } else {
+                "yes"
+            }
+        ),
+    )?;
+    let uncommitted = out.join("uncommitted.diff");
+    fs::write(&uncommitted, &diff)?;
     files.push(("BUILD".to_string(), build));
-    files.push(("engine.diff".to_string(), engine));
+    files.push(("uncommitted.diff".to_string(), uncommitted));
     files.sort();
 
-    for dep in ["crates/vortex", "Cargo.toml", "Cargo.lock"] {
+    for dep in TRACKED {
         println!("cargo:rerun-if-changed={}", workspace.join(dep).display());
     }
     if let Some(head_path) = git(&workspace, &["rev-parse", "--git-path", "HEAD"]) {

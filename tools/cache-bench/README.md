@@ -66,7 +66,9 @@ payload at 90 MB/s per request on one 1,250 MB/s link shared in call order.
 | `express` | median 4 ms, P99 10 ms | |
 | `none` | nothing | for a real endpoint, or for counting only |
 
-HEAD and LIST pay the first byte; PUT and multipart pass through unmodeled. The
+HEAD and LIST pay the first byte; PUT and multipart carry no modeled latency
+(they take only the in-memory or disk write), so upload latency on `mem` and
+`dir` measures the cache's write path alone. The
 model has no throttling, retries or connection setup, so it is kinder than S3
 at the tail. The store layer counts GETs, bytes, HEADs, PUTs, and refetches: a
 GET of a block (at the cache's block size) an earlier GET already fetched.
@@ -100,7 +102,9 @@ Cayenne names them (`<root>/cayenne/v1/datasets/<table>/data/g<gen>/<n>.vortex`,
 deletion vectors under `deletions/…arrow`), so the shipped binding decides
 what is cached. A request's latency counts from when it was due, not when it
 was sent. Lookup reads of 4–64 KiB are lookup-class; requests slower than
-`--timeout-ms` (10 s) are counted as timeouts, not samples.
+`--timeout-ms` (10 s) are counted as timeouts, not samples: percentiles come
+from completed requests only, so a timeout makes them look better, not worse.
+The report names the timeouts beside every latency comparison and flags any.
 
 ### `lookup`: first and warm lookups
 
@@ -165,7 +169,9 @@ size the latest upload before it left it. `--role writer` uploads through the
 cache; `--role reader` uploads past it (another node's files) and evicts
 deleted files as the reconciler does. `--limit-secs` replays the start only.
 Reads up to 1 MiB are class `lookup`, larger ones `analytical`; HEADs and
-DELETEs are class `metadata`. Limits: a log
+DELETEs are class `metadata`. Class `upload` mixes single PUTs (latency of
+one request) and multipart uploads (latency from the first part's due time to
+the completion), so its percentiles depend on the log's mix of the two. Limits: a log
 taken with the cache off holds what reached the store below that run's memory
 cache; open-loop replay cannot slow the requests that depended on a slow one,
 so queueing is understated.
@@ -194,11 +200,14 @@ shipped behaviour.
 ## Canaries
 
 `--canary slow-read` adds 100 µs to every blocking read of the cache's disk
-(the slab store's read hook; a lookup reads one block per hook call).
+(the slab store's read hook; a lookup reads one block per hook call). The
+delay is a spin to a deadline, since an OS sleep of 100 µs takes about 160 µs
+on macOS; each phase line reports the delay actually planted
+(`run_canary_planted`), which preemption on a loaded machine can lengthen.
 `--canary refetch` sends every 1,000th lookup to the store past the cache: one
 extra refetch per 1,000 lookups, exactly. Run a suite's canary
 (`suites/canary-*.toml`) before using the suite to decide anything smaller:
-a suite whose canary does not show beyond the A/A floor cannot see the effect.
+a suite whose canary does not read "higher" cannot see the effect.
 
 ## Output
 
@@ -206,7 +215,7 @@ One JSON line per run and phase:
 
 | field | meaning |
 |---|---|
-| `kind`, `name`, `arm`, `label`, `tag`, `seed` | the run |
+| `kind`, `name`, `arm`, `label`, `tag`, `seed`, `run_id` | the run (`run_id`: start time and process id) |
 | `git`, `src` | the workspace commit and this crate's source hash |
 | `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, canary) |
 | `phase`, `secs` | |
@@ -216,15 +225,21 @@ One JSON line per run and phase:
 | `cache` | the cache's counters in the phase (`null` on `--arm none`): `accesses`, `hits`, `hit_ratio` (blocks), `fetched_bytes`, `inserted_read_bytes`, `inserted_write_bytes`, `evicted_size_bytes`, `evicted_unreferenced_bytes`, `dropped_queue_full_bytes`, `dropped_no_room_bytes`, `dropped_changed_bytes`, errors and timeouts by kind; and at the phase's end `resident_bytes`, `used_bytes`, `capacity_bytes`, `entries` |
 | `run_verified_bytes`, `run_wrong_reads` | run-wide so far, not per phase: bytes checked against the source, reads that did not match (must be 0) |
 | `drained` | the phase's requests all ended before its line was written |
+| `run_canary_planted` | `--canary slow-read`, run-wide so far: `reads` delayed, `mean_us` and `max_us` of the delay actually planted (`null` without the canary) |
 | `open_secs` | `restart` phases: the reopen |
 | `table_e_refreshes_failed` | `mix`: refreshes not published because an upload failed |
 | `bulk_deletes_not_replayed`, `role`, `requests` | `replay` |
 
 A phase's line is written once the requests scheduled in it end, so a slow
 request is counted, not dropped at the boundary. Store and cache counters run
-from the later of the phase's start and the previous phase's last request to
-the phase's last request: a request in flight across a boundary counts in one
-phase, the earlier. The cache counts a read's accesses when the read starts
+from the later of the phase's start and the end of the previous phase's
+drain (its last request) to the end of this phase's drain. They are counted
+per store and cache, not per request, so the next phase's requests sent while
+this phase drains have their GETs and cache accesses counted in this phase,
+and this phase's requests still in flight after its drain limit count in the
+next one. Each boundary moves counts one way only, so totals over a run are
+exact; a phase's counters are exact when the previous phase drained before
+this one's first request. The cache counts a read's accesses when the read starts
 and its hits when it ends, so a read in flight across a boundary can still put
 a phase's `hit_ratio` slightly above 1 (seen: 1.0003). Any request task that
 panics fails the run.
@@ -242,7 +257,7 @@ saturated, which then shows in the latencies too.
 ```toml
 name = "slab-size"
 repetitions = 5          # runs per arm; seeds are `seed + rep`
-aa = "shipped"           # this arm runs twice per repetition: the noise floor
+aa = "shipped"           # this arm runs twice per repetition: an A/A check
 reference = "shipped"    # the arm the others are compared with
 
 [[arm]]
@@ -272,15 +287,25 @@ repetition, one fresh process per run, into
 - **Wrong reads**: anything but 0 invalidates the results.
 - **Tail latency and counters**: per workload group, phase, class, arm and
   repetition.
-- **Noise floor (A/A)**: per phase, class and metric (P99, refetched MiB,
-  store GETs, P50), the median of the differences between an arm and its A/A
-  copy in the same repetition, so one disturbed run does not set it; the
-  largest difference is shown beside it.
-- **Comparisons**: each arm's median over repetitions (and range) against the
-  reference's, "no change" inside the noise floor, and whether every
-  repetition of the arm lies outside the reference's range ("separate").
-  The P50 row is a sensitivity check (can the suite see the effect at all),
-  not a tail-latency result.
+- **Comparisons**: per phase, class and metric (P99, P99.9 when it has 10,000
+  samples, max, refetched MiB, store GETs, P50; timeouts, errors not found
+  and other, panicked, unfinished requests, undrained phases), each arm's
+  median over repetitions (and range) against the reference's. A metric is
+  "higher" or "lower" only when every repetition of the arm lies outside the
+  reference's range; identical arms read so 2 / C(10, 5) = 0.8 % of the time
+  at 5 repetitions. Below 5 repetitions of either arm the verdict is
+  "insufficient repetitions". Failure counts are flagged whenever either arm
+  has any. Latency rows name the timed-out requests their percentiles leave
+  out. The A/A copy is compared too and should read "no change". The P50 row
+  is a sensitivity check (can the suite see the effect at all), not a
+  tail-latency result.
+- **A/A differences**: per metric, the median and largest difference between
+  an arm and its A/A copy in the same repetition, for reference only: as a
+  floor for the difference of medians, it flags identical arms 25–35 % of the
+  time.
+
+Two result lines for one arm, repetition and phase stop the report: two runs
+were written to one `--out` with the same arm and `--label`.
 
 Counters (store GETs, refetched MiB) are deterministic per seed up to timing
 and are the primary signal for a code A/B; latency is secondary.
@@ -317,7 +342,9 @@ $B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench --tab
 ## Sources with every result
 
 `build.rs` embeds this crate's files in the binary, plus `BUILD` (the
-workspace commit) and `engine.diff` (uncommitted changes to `crates/vortex`,
-`Cargo.toml` and `Cargo.lock`). A suite writes them next to its results as
-`src-<hash>/`, and every result line carries the hash (`src`); `report`
-recomputes it and marks a mismatch.
+workspace commit, and `dirty=yes|no` with the `git status` lines) and
+`uncommitted.diff` (uncommitted changes), both over `tools/cache-bench`,
+`crates/object-store-cache`, `crates/cayenne`, `crates/vortex`, `Cargo.toml`
+and `Cargo.lock`. A suite writes them next to its results as `src-<hash>/`,
+and every result line carries the hash (`src`); `report` recomputes it, shows
+whether the build was dirty, and stops on a mismatch.

@@ -772,7 +772,7 @@ async fn run(
         lat.sort_by(f64::total_cmp);
         let line = json!({
             "label": label, "tag": tag, "cell": c.name, "arm": arm, "open": i, "seed": open_seed,
-            "src": crate::sources::SRC_HASH, "git": crate::sources::GIT_HEAD,
+            "src": crate::sources::SRC_HASH, "git": crate::sources::GIT_HEAD, "run_id": crate::sources::run_id(),
             "ready_ms": o.ready_ms, "total_ms": o.total_ms, "cache_open_secs": open_secs,
             "gets": after.0 - before.0, "get_bytes": after.1 - before.1, "heads": after.2 - before.2,
             "bytes_read": o.bytes, "digest": format!("{:016x}", o.digest),

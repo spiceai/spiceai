@@ -98,7 +98,8 @@ pub enum EvictionArg {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Canary {
     None,
-    /// 100 µs added to every blocking read of the cache's disk.
+    /// 100 µs (a spin, measured per run) added to every blocking read of the
+    /// cache's disk.
     SlowRead,
     /// Every 1,000th lookup goes to the store, past the cache: one extra
     /// refetch per 1,000 lookups.
@@ -189,9 +190,7 @@ impl Common {
             t.gets_in_flight = 1;
         }
         if self.canary == Canary::SlowRead {
-            t.read_hook = Some(ReadHook(Arc::new(|| {
-                std::thread::sleep(Duration::from_micros(100));
-            })));
+            t.read_hook = Some(ReadHook(Arc::new(plant_slow_read)));
         }
         t
     }
@@ -215,6 +214,39 @@ impl Common {
             },
         })
     }
+}
+
+/// The `slow-read` canary's delay. A spin to the deadline: an OS sleep of
+/// 100 µs takes ~160 µs here, which would overstate the effect.
+const SLOW_READ: Duration = Duration::from_micros(100);
+
+/// Reads delayed by the `slow-read` canary, their total and largest delay in
+/// ns, across the run; phase lines report them so the planted effect is seen.
+static PLANTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+fn plant_slow_read() {
+    let start = Instant::now();
+    let end = start + SLOW_READ;
+    while Instant::now() < end {
+        std::hint::spin_loop();
+    }
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    PLANTED[0].fetch_add(1, Ordering::Relaxed);
+    PLANTED[1].fetch_add(ns, Ordering::Relaxed);
+    PLANTED[2].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// The planted delays so far, for a phase line: `null` without the canary.
+fn planted_summary() -> Value {
+    let [n, total, max] = PLANTED.each_ref().map(|a| a.load(Ordering::Relaxed));
+    if n == 0 {
+        return Value::Null;
+    }
+    json!({
+        "reads": n,
+        "mean_us": fl(total) / fl(n) / 1000.0,
+        "max_us": fl(max) / 1000.0,
+    })
 }
 
 /// The bytes of `range` of the object whose seed is `seed`: 8-byte word `w`
@@ -821,6 +853,7 @@ impl Env {
             }
             line.insert("classes".into(), Value::Object(classes));
             line.insert("drained".into(), json!(drained));
+            line.insert("run_canary_planted".into(), planted_summary());
             line.insert(
                 "run_verified_bytes".into(),
                 json!(check.verified_bytes.load(Ordering::Relaxed)),
@@ -875,6 +908,7 @@ impl Env {
             ),
             ("arm", json!(arm)),
             ("label", json!(c.label)),
+            ("run_id", json!(crate::sources::run_id())),
             ("tag", json!(c.tag)),
             ("seed", json!(c.seed)),
             ("git", json!(crate::sources::GIT_HEAD)),

@@ -30,6 +30,19 @@ mod embedded {
 
 pub use embedded::{GIT_HEAD, SRC_HASH};
 
+/// This process's run id (start time and process id), written on every result
+/// line so the report can tell two runs apart that share an arm and label.
+pub fn run_id() -> &'static str {
+    static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{}-{}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+            std::process::id()
+        )
+    });
+    &ID
+}
+
 /// Hash of a set of `(relative path, contents)` files, as `build.rs` computes it.
 pub fn hash_files(files: &mut [(String, Vec<u8>)]) -> String {
     files.sort_by(|a, b| a.0.cmp(&b.0));

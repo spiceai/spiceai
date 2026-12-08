@@ -17,12 +17,14 @@ limitations under the License.
 //! `cache-bench report <dir|file.jsonl>...`: Markdown tables of a results
 //! directory (or result files): the source snapshot check, then per workload,
 //! phase and request class the tail latency of every arm per repetition with
-//! its counters, the A/A noise floor, and each arm compared with the reference
-//! arm: "no change" when the difference is inside the noise floor. The floor is
-//! the median of the per-repetition A/A differences, so one disturbed run does
-//! not set it; the largest difference is shown beside it, and each comparison
-//! says whether the arm's per-repetition range overlaps the reference's.
-//! `a14` lines get a table of their own.
+//! its counters, and each arm compared with the reference arm. A metric
+//! differs only when every repetition of the arm lies outside the range of the
+//! reference's repetitions, with at least `MIN_REPS` of each: for identical
+//! arms that happens by chance in 2 of C(10, 5) orderings, 0.8 %. Failure
+//! counts (timeouts, errors, panics, unfinished requests, undrained phases)
+//! are flagged whenever either arm has any. The A/A differences are printed
+//! for reference only. Two lines for one arm, repetition and phase (two runs
+//! into one results file) stop the report. `a14` lines get a table of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -136,15 +138,46 @@ fn range(v: &[f64]) -> Option<(f64, f64)> {
     Some((lo, hi))
 }
 
-/// The metrics compared between arms: latency at P99, refetched MiB and store
-/// GETs per phase, and P50 as a sensitivity row (does the suite see the
-/// effect at all), not a tail-latency result.
-const METRICS: &[&str] = &[
-    "P99 ms",
-    "refetched MiB",
-    "store GETs",
-    "P50 ms (sensitivity)",
+/// Fewer repetitions per arm than this give no verdict: with 5, identical arms
+/// read "differs" 2 / C(10, 5) = 0.8 % of the time.
+const MIN_REPS: usize = 5;
+
+/// How a metric is compared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// Latency from completed requests: timed-out requests are not in it, so
+    /// the verdict names them.
+    Latency,
+    /// Counters per phase.
+    Counter,
+    /// Counts that should be 0: any is reported.
+    Failure,
+}
+
+/// The metrics compared between arms. P50 is a sensitivity row (does the
+/// suite see the effect at all), not a tail-latency result.
+const METRICS: &[(&str, Kind)] = &[
+    ("P99 ms", Kind::Latency),
+    ("P99.9 ms", Kind::Latency),
+    ("max ms", Kind::Latency),
+    ("refetched MiB", Kind::Counter),
+    ("store GETs", Kind::Counter),
+    ("P50 ms (sensitivity)", Kind::Latency),
+    ("timeouts", Kind::Failure),
+    ("errors: not found", Kind::Failure),
+    ("errors: other", Kind::Failure),
+    ("panicked", Kind::Failure),
+    ("unfinished", Kind::Failure),
+    ("undrained phases", Kind::Failure),
 ];
+const TIMEOUTS: &str = "timeouts";
+
+fn kind_of(metric: &str) -> Kind {
+    METRICS
+        .iter()
+        .find(|(m, _)| *m == metric)
+        .map_or(Kind::Counter, |(_, k)| *k)
+}
 
 /// Per (group, phase, class), per metric, per arm: per-repetition values.
 type Values = BTreeMap<
@@ -189,6 +222,7 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
         }
     )?;
 
+    refuse_duplicates(&rows)?;
     let mut values: Values = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in &work {
@@ -250,30 +284,37 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
                 )?;
                 let key = (g.clone(), r.s("phase").to_string(), c.clone());
                 let m = values.entry(key).or_default();
-                if let Some(p99) = fv("p99_ms") {
-                    m.entry(METRICS[0])
-                        .or_default()
-                        .entry(r.arm())
-                        .or_default()
-                        .insert(r.rep(), p99);
-                }
-                m.entry(METRICS[1])
-                    .or_default()
-                    .entry(r.arm())
-                    .or_default()
-                    .insert(r.rep(), mib(r.u("refetched_bytes")));
+                let errors = uv("errors");
+                let not_found = uv("errors_not_found");
                 #[expect(clippy::cast_precision_loss, reason = "request counts")]
-                m.entry(METRICS[2])
-                    .or_default()
-                    .entry(r.arm())
-                    .or_default()
-                    .insert(r.rep(), r.u("store_gets") as f64);
-                if let Some(p50) = fv("p50_ms") {
-                    m.entry(METRICS[3])
-                        .or_default()
-                        .entry(r.arm())
-                        .or_default()
-                        .insert(r.rep(), p50);
+                let per_metric = [
+                    fv("p99_ms"),
+                    fv("p999_ms"),
+                    fv("max_ms"),
+                    Some(mib(r.u("refetched_bytes"))),
+                    Some(r.u("store_gets") as f64),
+                    fv("p50_ms"),
+                    Some(uv("timeouts") as f64),
+                    Some(not_found as f64),
+                    Some(errors.saturating_sub(not_found) as f64),
+                    Some(uv("panicked") as f64),
+                    Some(uv("unfinished") as f64),
+                    Some(
+                        if r.v.get("drained").and_then(Value::as_bool) == Some(false) {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    ),
+                ];
+                for ((metric, _), v) in METRICS.iter().zip(per_metric) {
+                    if let Some(v) = v {
+                        m.entry(*metric)
+                            .or_default()
+                            .entry(r.arm())
+                            .or_default()
+                            .insert(r.rep(), v);
+                    }
                 }
             }
         }
@@ -303,9 +344,10 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
     writeln!(o, "## Sources\n")?;
     writeln!(
         o,
-        "| source hash in results | snapshot | recomputed hash | check |"
+        "| source hash in results | snapshot | recomputed hash | uncommitted changes | check |"
     )?;
-    writeln!(o, "|---|---|---|---|")?;
+    writeln!(o, "|---|---|---|---|---|")?;
+    let mut mismatched = Vec::new();
     for h in &hashes {
         let found = dirs
             .iter()
@@ -315,23 +357,148 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
             Some(d) => {
                 let got = sources::hash_dir(&d)?;
                 let ok = if &got == h { "matches" } else { "MISMATCH" };
-                writeln!(o, "| {h} | `{}` | {got} | {ok} |", d.display())?;
+                if &got != h {
+                    mismatched.push(format!("{h} (snapshot {} hashes to {got})", d.display()));
+                }
+                let dirty = std::fs::read_to_string(d.join("BUILD"))
+                    .ok()
+                    .and_then(|b| {
+                        b.lines()
+                            .find_map(|l| l.strip_prefix("dirty=").map(str::to_string))
+                    })
+                    .unwrap_or_else(|| "not recorded".to_string());
+                writeln!(o, "| {h} | `{}` | {got} | {dirty} | {ok} |", d.display())?;
             }
-            None => writeln!(o, "| {h} | missing | – | no snapshot next to the results |")?,
+            None => writeln!(
+                o,
+                "| {h} | missing | – | – | no snapshot next to the results |"
+            )?,
         }
     }
     writeln!(o)?;
+    anyhow::ensure!(
+        mismatched.is_empty(),
+        "the source snapshot does not match the hash in the results: {}; the results cannot be \
+         tied to the sources that produced them",
+        mismatched.join(", ")
+    );
     Ok(())
 }
 
-/// The noise floor (median difference between an arm and its A/A copy in
-/// the same repetition, per metric), and each arm against the reference.
+/// Stops on two lines for one arm, repetition and phase (or `a14` open): two
+/// runs written to one results file would otherwise replace each other.
+fn refuse_duplicates(rows: &[Row]) -> Result<()> {
+    let mut seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dups = BTreeSet::new();
+    for r in rows {
+        let key = if !r.s("kind").is_empty() {
+            format!(
+                "{}, phase '{}', arm '{}', repetition '{}'",
+                r.group(),
+                r.s("phase"),
+                r.arm(),
+                r.rep()
+            )
+        } else if !r.s("cell").is_empty() {
+            format!(
+                "a14 cell '{}', arm '{}', repetition '{}', open {}",
+                r.s("cell"),
+                r.arm(),
+                r.rep(),
+                r.u("open")
+            )
+        } else {
+            continue;
+        };
+        let runs = seen.entry(key.clone()).or_default();
+        let id = match r.s("run_id") {
+            "" => "(no run id)".to_string(),
+            id => id.to_string(),
+        };
+        if !runs.insert(id) || runs.len() > 1 {
+            dups.insert(key);
+        }
+    }
+    if let Some(first) = dups.iter().next() {
+        anyhow::bail!(
+            "{} result keys appear more than once, first: {first} (runs: {}). Two runs were \
+             written to one results file with the same arm and label; give each run its own \
+             --out or --label",
+            dups.len(),
+            seen[first].iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The verdict for one metric of one arm against the reference, from their
+/// per-repetition values; `timeouts` are the two arms' timed-out requests in
+/// the same phase, which latency percentiles leave out.
+fn verdict(kind: Kind, arm: &[f64], reference: &[f64], timeouts: (f64, f64)) -> String {
+    if kind == Kind::Failure {
+        let (ta, tr) = (arm.iter().sum::<f64>(), reference.iter().sum::<f64>());
+        return if ta == 0.0 && tr == 0.0 {
+            "no change (none in either)".to_string()
+        } else if ta > tr {
+            format!("MORE: {ta} vs {tr} in total, inspect the runs")
+        } else if ta < tr {
+            format!("fewer: {ta} vs {tr} in total, inspect the runs")
+        } else {
+            format!("same total ({ta}), present in both: inspect the runs")
+        };
+    }
+    let mut v = if arm.len() < MIN_REPS || reference.len() < MIN_REPS {
+        format!(
+            "insufficient repetitions ({} and {}; a verdict needs {MIN_REPS} of each)",
+            arm.len(),
+            reference.len()
+        )
+    } else {
+        match (
+            range(arm),
+            range(reference),
+            median(arm.to_vec()),
+            median(reference.to_vec()),
+        ) {
+            (Some((lo, hi)), Some((rlo, rhi)), Some(m), Some(rm)) if hi < rlo || lo > rhi => {
+                let delta = m - rm;
+                format!(
+                    "{} by {:.2}{}: every repetition outside the reference's range",
+                    if delta < 0.0 { "lower" } else { "higher" },
+                    delta.abs(),
+                    if rm == 0.0 {
+                        String::new()
+                    } else {
+                        format!(" ({:+.0} %)", 100.0 * delta / rm)
+                    }
+                )
+            }
+            _ => "no change (ranges overlap)".to_string(),
+        }
+    };
+    if kind == Kind::Latency && (timeouts.0 > 0.0 || timeouts.1 > 0.0) {
+        let _ = write!(
+            v,
+            "; percentiles leave out {} timed-out requests in the arm and {} in the reference",
+            timeouts.0, timeouts.1
+        );
+    }
+    v
+}
+
+/// Each arm against the reference, and the A/A differences for reference.
 fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<()> {
     let mut noise = String::new();
     let mut cmp = String::new();
     for ((g, phase, class), metrics) in values {
+        let timeouts_of = |arm: &str| -> f64 {
+            metrics
+                .get(TIMEOUTS)
+                .and_then(|a| a.get(arm))
+                .map_or(0.0, |r| r.values().sum())
+        };
         for (metric, arms) in metrics {
-            let mut diffs_all: Vec<f64> = Vec::new();
+            let kind = kind_of(metric);
             for (arm, per_rep) in arms {
                 let Some(base) = arm.strip_suffix(" (A/A)") else {
                     continue;
@@ -350,69 +517,37 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
                         diffs.len()
                     )?;
                 }
-                diffs_all.extend(diffs);
             }
-            let floor = median(diffs_all);
             let Some(refv) = arms.get(reference) else {
                 continue;
             };
             let ref_vals: Vec<f64> = refv.values().copied().collect();
             for (arm, per_rep) in arms {
-                if arm == reference || arm.ends_with(" (A/A)") {
+                if arm == reference {
                     continue;
                 }
                 let vals: Vec<f64> = per_rep.values().copied().collect();
                 let (Some(m), Some(rm)) = (median(vals.clone()), median(ref_vals.clone())) else {
                     continue;
                 };
-                let delta = m - rm;
-                let verdict = match floor {
-                    Some(f) if delta.abs() <= f => {
-                        format!("no change ({delta:+.2}, inside ±{f:.2})")
-                    }
-                    Some(f) => format!(
-                        "{} by {:.2}{}, beyond ±{f:.2}",
-                        if delta < 0.0 { "lower" } else { "higher" },
-                        delta.abs(),
-                        if rm == 0.0 {
-                            String::new()
-                        } else {
-                            format!(" ({:+.0} %)", 100.0 * delta / rm)
-                        }
-                    ),
-                    None => format!("{delta:+.2}; no A/A pair, no noise floor"),
-                };
+                let v = verdict(
+                    kind,
+                    &vals,
+                    &ref_vals,
+                    (timeouts_of(arm), timeouts_of(reference)),
+                );
                 let fmt_range = |v: &[f64]| {
                     range(v).map_or("–".to_string(), |(lo, hi)| format!("{lo:.2}–{hi:.2}"))
                 };
-                let ranges = match (range(&vals), range(&ref_vals)) {
-                    (Some((lo, hi)), Some((rlo, rhi))) if hi < rlo || lo > rhi => "separate",
-                    _ => "overlap",
-                };
                 writeln!(
                     cmp,
-                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {m:.2} ({}) | {rm:.2} ({}) | {ranges} | {verdict} |",
+                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {} | {m:.2} ({}) | {rm:.2} ({}) | {v} |",
+                    vals.len(),
                     fmt_range(&vals),
                     fmt_range(&ref_vals),
                 )?;
             }
         }
-    }
-    writeln!(o, "## Noise floor (A/A)\n")?;
-    if noise.is_empty() {
-        writeln!(o, "No A/A pair in these results.\n")?;
-    } else {
-        writeln!(
-            o,
-            "Difference between an arm and its second run in the same repetition: the median is the \
-             noise floor (one disturbed run does not set it); the largest is shown beside it.\n"
-        )?;
-        writeln!(
-            o,
-            "| group | phase | class | metric | arm | pairs | median (floor) | largest |"
-        )?;
-        writeln!(o, "|---|---|---|---|---|---|---|---|")?;
-        writeln!(o, "{noise}")?;
     }
     writeln!(o, "## Comparisons with `{reference}`\n")?;
     if cmp.is_empty() {
@@ -420,15 +555,34 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
     } else {
         writeln!(
             o,
-            "Median over repetitions (range in brackets); \"no change\" when the difference is inside the A/A \
-             noise floor; \"ranges\": whether every repetition of the arm lies outside the reference's range.\n"
+            "Median over repetitions (range in brackets). A metric differs only when every repetition of the arm lies \
+             outside the reference's range, with at least {MIN_REPS} repetitions of each (identical arms: 0.8 % of the time); \
+             otherwise \"no change\". Failure counts are flagged whenever either arm has any. Latency percentiles come from \
+             completed requests only: a row names the timed-out requests they leave out. The A/A copy of an arm is compared \
+             like any arm: it should read \"no change\".\n"
         )?;
         writeln!(
             o,
-            "| group | phase | class | metric | comparison | arm | reference | ranges | verdict |"
+            "| group | phase | class | metric | comparison | reps | arm | reference | verdict |"
         )?;
         writeln!(o, "|---|---|---|---|---|---|---|---|---|")?;
         writeln!(o, "{cmp}")?;
+    }
+    writeln!(o, "## A/A differences (reference only)\n")?;
+    if noise.is_empty() {
+        writeln!(o, "No A/A pair in these results.\n")?;
+    } else {
+        writeln!(
+            o,
+            "Difference between an arm and its second run in the same repetition. Not used for verdicts: \
+             a floor this small flags identical arms a quarter of the time.\n"
+        )?;
+        writeln!(
+            o,
+            "| group | phase | class | metric | arm | pairs | median | largest |"
+        )?;
+        writeln!(o, "|---|---|---|---|---|---|---|---|")?;
+        writeln!(o, "{noise}")?;
     }
     Ok(())
 }
@@ -484,4 +638,160 @@ pub fn suite_reference(paths: &[PathBuf]) -> Option<String> {
         .find(|p| p.is_file())
         .and_then(|p| crate::suite::Suite::load(&p).ok())
         .map(|s| s.reference_arm())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use serde_json::json;
+
+    /// Identical arms (all draws from one distribution) read "differs" at the
+    /// rate the ordering argument gives, 2 / C(10, 5) = 0.794 %, not the
+    /// quarter of the time a median A/A floor gives.
+    #[test]
+    fn identical_arms_rarely_differ() {
+        let seed = 7;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let trials = 50_000;
+        let mut flagged = 0;
+        for _ in 0..trials {
+            let mut draw = || {
+                (0..MIN_REPS)
+                    .map(|_| rng.random::<f64>())
+                    .collect::<Vec<_>>()
+            };
+            let (arm, reference) = (draw(), draw());
+            if !verdict(Kind::Latency, &arm, &reference, (0.0, 0.0)).starts_with("no change") {
+                flagged += 1;
+            }
+        }
+        let rate = f64::from(flagged) / f64::from(trials);
+        assert!(
+            (0.0065..0.0095).contains(&rate),
+            "seed {seed}: identical arms flagged {rate}, expected 0.00794"
+        );
+    }
+
+    #[test]
+    fn verdict_rules() {
+        let five = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let above = [6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(
+            verdict(Kind::Latency, &five, &five, (0.0, 0.0)),
+            "no change (ranges overlap)"
+        );
+        assert_eq!(
+            verdict(Kind::Counter, &above, &five, (0.0, 0.0)),
+            "higher by 5.00 (+167 %): every repetition outside the reference's range"
+        );
+        assert_eq!(
+            verdict(Kind::Latency, &above[..4], &five[..4], (0.0, 0.0)),
+            "insufficient repetitions (4 and 4; a verdict needs 5 of each)"
+        );
+        assert_eq!(
+            verdict(Kind::Latency, &five, &five, (2.0, 0.0)),
+            "no change (ranges overlap); percentiles leave out 2 timed-out requests in the arm and 0 in the reference"
+        );
+        assert_eq!(
+            verdict(Kind::Failure, &[0.0, 0.0, 1.0], &[0.0; 3], (0.0, 0.0)),
+            "MORE: 1 vs 0 in total, inspect the runs"
+        );
+        assert_eq!(
+            verdict(Kind::Failure, &[0.0; 5], &[0.0; 5], (0.0, 0.0)),
+            "no change (none in either)"
+        );
+    }
+
+    fn line(name: &str, tag: &str, rep: usize, run: &str, p99: f64, timeouts: u64) -> String {
+        json!({
+            "kind": "lookup", "store": "mem", "profile": "s3", "disk_mb": 256,
+            "name": name, "arm": "disk", "tag": tag, "label": format!("rep{rep}"), "run_id": run,
+            "phase": "warm", "store_gets": 0, "refetched_bytes": 0, "drained": true,
+            "classes": {"lookup": {
+                "n": 20_000, "p50_ms": 0.3, "p99_ms": p99, "p999_ms": p99 * 2.0, "max_ms": p99 * 3.0,
+                "errors": 0, "errors_not_found": 0, "timeouts": timeouts, "panicked": 0, "unfinished": 0,
+            }},
+        })
+        .to_string()
+    }
+
+    fn render_lines(lines: &[String]) -> Result<String> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("results.jsonl"), lines.join("\n")).expect("write results");
+        render(&[dir.path().to_path_buf()], Some("base"))
+    }
+
+    /// An A/A suite: the reference, its A/A copy and a second arm whose
+    /// repetitions interleave with the reference's read "no change" on every
+    /// metric. A floor at the median A/A difference (0.02 here) would call the
+    /// second arm's median, 0.05 above the reference's, higher.
+    #[test]
+    fn identical_suite_reads_no_change() {
+        let base = [1.0, 1.4, 1.2, 1.1, 1.3];
+        let aa = [1.02, 1.38, 1.22, 1.12, 1.27];
+        let canary = [1.25, 1.15, 1.35, 1.05, 1.3];
+        let mut lines = Vec::new();
+        for rep in 0..MIN_REPS {
+            lines.push(line("base", "", rep, "a", base[rep], 0));
+            lines.push(line("base", "aa", rep, "a", aa[rep], 0));
+            lines.push(line("canary", "", rep, "a", canary[rep], 0));
+        }
+        let report = render_lines(&lines).expect("render");
+        let verdicts: Vec<&str> = report
+            .lines()
+            .filter(|l| l.contains(" vs base |"))
+            .collect();
+        assert_eq!(verdicts.len(), 2 * METRICS.len(), "{report}");
+        for v in &verdicts {
+            assert!(
+                v.ends_with("| no change (ranges overlap) |")
+                    || v.ends_with("| no change (none in either) |"),
+                "{v}"
+            );
+        }
+    }
+
+    /// A timeout in the arm is flagged even though its percentiles match.
+    #[test]
+    fn timeouts_are_flagged_beside_percentiles() {
+        let mut lines = Vec::new();
+        for rep in 0..MIN_REPS {
+            lines.push(line("base", "", rep, "a", 1.0, 0));
+            lines.push(line("canary", "", rep, "a", 1.0, u64::from(rep == 0)));
+        }
+        let report = render_lines(&lines).expect("render");
+        let row = |metric: &str| {
+            report
+                .lines()
+                .find(|l| l.contains(&format!("| {metric} | canary vs base |")))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(
+            row("timeouts").ends_with("| MORE: 1 vs 0 in total, inspect the runs |"),
+            "{report}"
+        );
+        assert!(
+            row("P99 ms").ends_with(
+                "percentiles leave out 1 timed-out requests in the arm and 0 in the reference |"
+            ),
+            "{report}"
+        );
+    }
+
+    /// Two runs written to one results file with the same arm and label stop
+    /// the report instead of replacing each other.
+    #[test]
+    fn duplicate_runs_are_refused() {
+        let lines = [
+            line("base", "", 0, "a", 1.0, 0),
+            line("base", "", 0, "b", 1.1, 0),
+        ];
+        let err = render_lines(&lines)
+            .expect_err("duplicates must fail")
+            .to_string();
+        assert!(err.contains("(runs: a, b)"), "{err}");
+    }
 }
