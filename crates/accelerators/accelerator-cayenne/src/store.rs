@@ -98,6 +98,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.prepare_scan_view_for_reads().await;
     }
 
+    async fn follow_committed_revision(&self) -> Result<u64, BoxError> {
+        Ok(self.0.follow_committed_revision().await?)
+    }
+
     fn snapshot_needs_in_memory_checkpoint(&self) -> bool {
         self.0.is_cdc_memory_mode() && !self.0.is_memory_resident_mode()
     }

@@ -94,6 +94,15 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     async fn prepare_scan_view_for_reads(&self);
 
+    /// Confirms the table's committed head and returns the catalog revision the
+    /// table now holds. A replica calls it to learn when the writer committed, so
+    /// it can rebuild search indexes kept outside the table.
+    ///
+    /// # Errors
+    /// Returns an error if the head cannot be read or the table state cannot be
+    /// reloaded.
+    async fn follow_committed_revision(&self) -> Result<u64, BoxError>;
+
     /// Whether a snapshot must call [`Self::checkpoint_in_memory_changes`] first: CDC
     /// changes wait in an in-memory tier until a checkpoint writes them to data files,
     /// and a snapshot archives only files. False when the table keeps no files.

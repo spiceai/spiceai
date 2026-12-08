@@ -27,7 +27,10 @@ limitations under the License.
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use arrow::array::{ArrayRef, BooleanArray, RecordBatch};
@@ -147,6 +150,10 @@ pub struct MemoryVectorIndex {
     dimension: i32,
     metric: MemoryDistanceMetric,
     store: Arc<RwLock<MemoryVectorStore>>,
+    /// Set by [`Index::replica_has_no_stream`]: every write is a replay of the committed
+    /// acceleration, so a vector the writer already saved in the row is reused rather than
+    /// embedded again.
+    replica: Arc<AtomicBool>,
 }
 
 impl MemoryVectorIndex {
@@ -191,6 +198,7 @@ impl MemoryVectorIndex {
             dimension,
             metric,
             store: Arc::new(RwLock::new(MemoryVectorStore::new(stored_schema))),
+            replica: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -446,6 +454,18 @@ impl Index for MemoryVectorIndex {
     // would promote the *other* half's best-effort failure (an Elasticsearch `refresh_interval`
     // override that could not be applied, a `_forcemerge` that failed) into one that fails the
     // whole write.
+
+    fn follows_committed_accelerator(&self) -> bool {
+        // Vectors live in this process's store, not in the acceleration the replica already
+        // follows. A replica never runs refresh, so it has to replay the committed table into
+        // this index and again when that table changes. Co-located embeddings (`NativeVectorIndex`)
+        // stay at the default: they are columns of the table.
+        true
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.replica.store(true, Ordering::Release);
+    }
 }
 
 #[async_trait]
@@ -475,10 +495,24 @@ impl SearchIndex for MemoryVectorIndex {
 
         // All awaits happen before the store lock is taken (the lock is
         // synchronous and must never be held across an await).
-        let embedding_vectors =
-            write_util::embed_column(&record, embedded_column_idx, Arc::clone(&self.embedder))
-                .await
-                .map_err(Error::from)?;
+        let saved = if self.replica.load(Ordering::Acquire) {
+            write_util::saved_embeddings(
+                &record,
+                embedded_column_idx,
+                &self.embedded_column,
+                self.dimension,
+            )
+        } else {
+            None
+        };
+        let embedding_vectors = match saved {
+            Some(vectors) => vectors,
+            None => {
+                write_util::embed_column(&record, embedded_column_idx, Arc::clone(&self.embedder))
+                    .await
+                    .map_err(Error::from)?
+            }
+        };
         let primary_keys =
             write_util::extract_and_format_primary_key(INDEX_NAME, &self.primary_key, &record)
                 .map_err(|e| Error::from(*e))?;
@@ -1275,5 +1309,207 @@ mod tests {
             );
             assert_eq!(write_util::classify_vector(&embedded), Some(expected));
         }
+    }
+
+    /// [`ByteEmbed`] that counts its calls, so a test can tell a reused vector from a new one.
+    #[derive(Debug, Default)]
+    struct CountingEmbed(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Embed for CountingEmbed {
+        async fn embed(
+            &self,
+            input: EmbeddingInput,
+        ) -> llms::embeddings::Result<std::sync::Arc<Vec<Vec<f32>>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ByteEmbed.embed(input).await
+        }
+
+        fn size(&self) -> i32 {
+            DIM
+        }
+    }
+
+    fn counting_index(embedder: &Arc<CountingEmbed>) -> MemoryVectorIndex {
+        MemoryVectorIndex::try_new(
+            "content".to_string(),
+            vec![Field::new("id", DataType::Int64, false)],
+            MetadataColumns::none(),
+            Arc::clone(embedder) as Arc<dyn Embed>,
+            embed_udf(),
+            "model_name".to_string(),
+            MemoryDistanceMetric::Cosine,
+        )
+        .expect("valid memory index")
+    }
+
+    /// A replica replays committed rows that already carry the writer's `content_embedding`,
+    /// so it stores those vectors without calling the model.
+    #[tokio::test]
+    async fn a_replica_reuses_saved_vectors_instead_of_embedding_again() {
+        let committed = memory_index()
+            .write(batch(&[1, 2, 3]))
+            .await
+            .expect("writer embeds");
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let replica = counting_index(&embedder);
+        replica.replica_has_no_stream();
+        let replayed = replica
+            .write(committed.clone())
+            .await
+            .expect("replica replays");
+
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "no model call");
+        assert_eq!(indexed_ids(&replica), vec![1, 2, 3]);
+        assert_eq!(
+            replayed
+                .column_by_name("content_embedding")
+                .map(|c| c.to_data()),
+            committed
+                .column_by_name("content_embedding")
+                .map(|c| c.to_data()),
+            "the replica stores exactly the writer's vectors"
+        );
+    }
+
+    /// Without a saved vector for every row with text, the replica embeds as the writer does.
+    #[tokio::test]
+    async fn a_replica_embeds_rows_that_carry_no_saved_vector() {
+        let embedder = Arc::new(CountingEmbed::default());
+        let replica = counting_index(&embedder);
+        replica.replica_has_no_stream();
+        replica.write(batch(&[4, 5])).await.expect("replica embeds");
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 1);
+        assert_eq!(indexed_ids(&replica), vec![4, 5]);
+    }
+
+    /// Off a replica a saved vector is not trusted: the writer embeds the text again.
+    #[tokio::test]
+    async fn a_writer_embeds_even_when_the_batch_carries_vectors() {
+        let committed = memory_index()
+            .write(batch(&[6]))
+            .await
+            .expect("writer embeds");
+        let embedder = Arc::new(CountingEmbed::default());
+        counting_index(&embedder)
+            .write(committed)
+            .await
+            .expect("writer embeds");
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 1);
+    }
+
+    fn counting_chunked_memory_index(embedder: &Arc<CountingEmbed>) -> Arc<MemoryVectorIndex> {
+        Arc::new(
+            MemoryVectorIndex::try_new(
+                "content".to_string(),
+                ChunkedSearchIndex::augment_primary_key(vec![Field::new(
+                    "id",
+                    DataType::Int64,
+                    false,
+                )]),
+                MetadataColumns::none(),
+                Arc::clone(embedder) as Arc<dyn Embed>,
+                embed_udf(),
+                "model_name".to_string(),
+                MemoryDistanceMetric::Cosine,
+            )
+            .expect("valid memory index"),
+        )
+    }
+
+    /// A chunked replica passes each committed chunk vector through to the memory index, so a
+    /// replay stores every chunk without calling the model.
+    #[tokio::test]
+    async fn a_chunked_replica_reuses_saved_chunk_vectors() {
+        let writer = ChunkedSearchIndex::new(
+            chunked_memory_index() as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        let committed = writer
+            .write(content_rows(&[(1, "aaa bbb"), (2, "ddd eee fff")]))
+            .await
+            .expect("the writer embeds every chunk");
+        assert!(committed.column_by_name("content_embedding").is_some());
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let inner = counting_chunked_memory_index(&embedder);
+        let replica = ChunkedSearchIndex::new(
+            Arc::clone(&inner) as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        replica.replica_has_no_stream();
+        replica.write(committed).await.expect("the replica replays");
+
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "no model call");
+        assert_eq!(stored_chunk_ids(&inner, 1), vec![0, 1]);
+        assert_eq!(stored_chunk_ids(&inner, 2), vec![0, 1, 2]);
+    }
+
+    /// A chunked replica follows a writer refresh the way the replica follower drives it: each
+    /// committed state is replayed in a `ReplaceAll` window through the `Index` lifecycle. The
+    /// second replay drops the row the writer deleted, keeps only the chunks the rewritten row
+    /// still has, adds the inserted row, and never calls the model.
+    #[tokio::test]
+    async fn a_chunked_replica_follows_a_writer_refresh_without_the_model() {
+        let writer = ChunkedSearchIndex::new(
+            chunked_memory_index() as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        let first = writer
+            .write(content_rows(&[(1, "aaa bbb"), (2, "ddd eee fff")]))
+            .await
+            .expect("the writer embeds every chunk");
+        let refreshed = writer
+            .write(content_rows(&[(2, "ddd eee"), (3, "ggg")]))
+            .await
+            .expect("the writer embeds the refreshed rows");
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let inner = counting_chunked_memory_index(&embedder);
+        let replica = ChunkedSearchIndex::new(
+            Arc::clone(&inner) as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        replica.replica_has_no_stream();
+
+        for committed in [first, refreshed] {
+            Index::on_write_start(&replica, WriteWindow::ReplaceAll)
+                .await
+                .expect("the replace window opens");
+            Index::compute_index(&replica, vec![committed])
+                .await
+                .expect("the replica replays the committed rows");
+            Index::on_write_complete(&replica)
+                .await
+                .expect("the replace window commits");
+        }
+
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "no model call");
+        assert_eq!(stored_chunk_ids(&inner, 1), Vec::<u64>::new());
+        assert_eq!(stored_chunk_ids(&inner, 2), vec![0, 1]);
+        assert_eq!(stored_chunk_ids(&inner, 3), vec![0]);
+    }
+
+    /// Off a replica the chunked index drops incoming vectors and embeds every chunk.
+    #[tokio::test]
+    async fn a_chunked_writer_embeds_even_when_the_batch_carries_vectors() {
+        let writer = ChunkedSearchIndex::new(
+            chunked_memory_index() as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        let committed = writer
+            .write(content_rows(&[(1, "aaa bbb")]))
+            .await
+            .expect("the writer embeds every chunk");
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let inner = counting_chunked_memory_index(&embedder);
+        let second = ChunkedSearchIndex::new(
+            Arc::clone(&inner) as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        second.write(committed).await.expect("the write embeds");
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 1);
     }
 }
