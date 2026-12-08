@@ -48,7 +48,11 @@ fn wrap(cache: &Arc<NodeCache>, store: &Arc<TestStore>) -> Arc<dyn ObjectStore> 
 fn dat_files(dir: &std::path::Path) -> usize {
     slab_names(dir)
         .iter()
-        .filter(|n| n.ends_with(".dat"))
+        .filter(|n| {
+            std::path::Path::new(n)
+                .extension()
+                .is_some_and(|e| e == "dat")
+        })
         .count()
 }
 
