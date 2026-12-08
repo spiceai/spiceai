@@ -84,6 +84,7 @@ runtime-tls = { path = "../runtime-tls" }
 runtime-tools = { path = "../runtime-tools" }
 rustls.workspace = true
 scheduler = { path = "../scheduler" }
+scopeguard = "1.2.0"
 search = { path = "../search", default-features = false, features = [
     "text_search",
 ], optional = false }
