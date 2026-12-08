@@ -617,8 +617,9 @@ Opening the cache rebuilds the in-memory index from the slabs:
    active at a crash is scanned from its start; an entry is listed only if its
    header, key and data CRC verify and it lies inside the file, and the scan
    stops at the first entry that does not (past a torn write, boundaries
-   cannot be trusted). It is then sealed and given an `.idx`; if that cannot
-   be written, the slab is served from the scan and rescanned next time.
+   cannot be trusted). It is sealed and given an `.idx` once step 6 has
+   tombstoned what it drops; if that cannot be written, the slab is served
+   from the scan and rescanned next time.
 4. **Apply tombstones.** Every `.del` record must be whole and verify; one
    that does not discards the whole slab (fail closed).
 5. **Quarantine** a slab whose `.idx` or `.del` does not verify: delete it,
@@ -628,8 +629,10 @@ Opening the cache rebuilds the in-memory index from the slabs:
 6. **Resolve duplicates.** An object whose entries name more than one version
    (a crash beat a refused entry's tombstone) keeps none: slab numbers and
    offsets follow reservation, not admission, so neither tells which version
-   was admitted. A block in two slabs keeps its newest copy. Dropped entries
-   and older copies are tombstoned (or their slab quarantined).
+   was admitted. So does an object with two copies of a block under different
+   metadata (an upload's copy has no version until the upload completes).
+   Otherwise a block in two slabs keeps its newest copy. Dropped entries and
+   older copies are tombstoned (or their slab quarantined).
 
 A clean close skips queued writes, waits for running ones, seals the active
 slabs and writes their indexes, so the next open reads indexes only. The runtime
