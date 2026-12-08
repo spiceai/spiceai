@@ -392,10 +392,7 @@ impl Runtime {
         let mut background_chains: Vec<(TableReference, PendingDatasetLoad)> = Vec::new();
         // Keyed by parent so several `localpod` datasets reading from one dataset all chain
         // behind the same load, rather than the first one consuming it.
-        let mut localpod_by_parent: HashMap<
-            ResolvedTableReference,
-            Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
-        > = HashMap::new();
+        let mut localpod_by_parent: LocalpodLoadsByParent = HashMap::new();
 
         for ds in &startup_datasets {
             let bootstrap_status = match init_results.get(&ds.name) {
@@ -3111,10 +3108,7 @@ impl Runtime {
         // Keyed by parent so several localpod datasets reading from one newly added
         // dataset all chain behind the same load, rather than the first one
         // consuming it and the rest racing it.
-        let mut localpod_by_parent: HashMap<
-            ResolvedTableReference,
-            Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
-        > = HashMap::new();
+        let mut localpod_by_parent: LocalpodLoadsByParent = HashMap::new();
 
         for ds in &datasets_to_apply {
             let bootstrap_status = match init_results.get(&ds.name) {
@@ -3416,10 +3410,7 @@ impl Runtime {
         self: Arc<Self>,
         ds: Arc<Dataset>,
         bootstrap_status: AcceleratorBootstrap,
-        localpod_by_parent: &mut HashMap<
-            ResolvedTableReference,
-            Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
-        >,
+        localpod_by_parent: &mut LocalpodLoadsByParent,
         replaces_registration: ReplacesRegistration,
         retains_registration: bool,
         mut loaded: Option<&mut HashMap<ResolvedTableReference, CancellationToken>>,
@@ -4266,6 +4257,11 @@ fn is_drasi_forwarding(drasi: &spicepod::drasi::Drasi) -> bool {
 /// A dataset's pending load, as startup queues it before spawning.
 type PendingDatasetLoad = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// Loads queued behind each `localpod` parent: the dataset, its bootstrap,
+/// and whether its previous registration is retained while it initializes.
+type LocalpodLoadsByParent =
+    HashMap<ResolvedTableReference, Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>>;
+
 /// Whether a `localpod` load chain runs over registrations a spicepod apply is replacing, whose
 /// cached results must be invalidated once each dataset reloads, or at startup, where nothing was
 /// registered before.
@@ -4280,10 +4276,7 @@ enum ReplacesRegistration {
 fn localpod_chain_pending(
     ds: &Dataset,
     bootstrap_status: &AcceleratorBootstrap,
-    localpod_by_parent: &HashMap<
-        ResolvedTableReference,
-        Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
-    >,
+    localpod_by_parent: &LocalpodLoadsByParent,
 ) -> bool {
     bootstrap_status.is_pending()
         || localpod_by_parent
@@ -4307,10 +4300,7 @@ fn localpod_parent(ds: &Dataset) -> Option<ResolvedTableReference> {
 /// registers nothing until its chain runs, so a `localpod` dataset reading through it must queue
 /// behind it too.
 fn is_queued_localpod(
-    localpod_by_parent: &HashMap<
-        ResolvedTableReference,
-        Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>,
-    >,
+    localpod_by_parent: &LocalpodLoadsByParent,
     name: &ResolvedTableReference,
 ) -> bool {
     localpod_by_parent
