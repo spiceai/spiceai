@@ -351,23 +351,23 @@ fn encode_costs(stored: &StoredJsonKeys, file_schema: &SchemaRef, written: &[Rec
         .collect();
     let names: Vec<&str> = stored.column_names().collect();
     let btrblocks = CompressionStrategy::Btrblocks;
-    let arms: [(&str, VortexSession); 3] = [
+    let session = VortexSession::default();
+    let arms = [
         (
             "an append's light level",
-            VortexSession::default().set(
-                write_strategy_for(AUTO_LIGHT_LEVEL, &btrblocks, []).expect("a light strategy"),
-            ),
+            write_strategy_for(AUTO_LIGHT_LEVEL, &btrblocks, [])
+                .expect("a light strategy")
+                .build(),
         ),
         (
             "a compaction's full cascade",
-            VortexSession::default().set(full_strategy_builder_for(&btrblocks)),
+            full_strategy_builder_for(&btrblocks).build(),
         ),
         (
             "their own scheme set",
-            VortexSession::default().set(
-                write_strategy_for(FULL_LEVEL, &btrblocks, names.iter().copied())
-                    .expect("the stored columns' strategy"),
-            ),
+            write_strategy_for(FULL_LEVEL, &btrblocks, names.iter().copied())
+                .expect("the stored columns' strategy")
+                .build(),
         ),
     ];
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -383,7 +383,7 @@ fn encode_costs(stored: &StoredJsonKeys, file_schema: &SchemaRef, written: &[Rec
         for (index, file) in files.iter().enumerate() {
             for turn in 0..arms.len() {
                 let arm = (pass + index + turn) % arms.len();
-                let session = &arms[arm].1;
+                let strategy = &arms[arm].1;
                 let (cpu, started) = (process_cpu(), Instant::now());
                 let buffer = runtime.block_on(async {
                     let schema = file[0].schema();
@@ -398,6 +398,7 @@ fn encode_costs(stored: &StoredJsonKeys, file_schema: &SchemaRef, written: &[Rec
                     let mut buffer = ByteBufferMut::empty();
                     session
                         .write_options()
+                        .with_strategy(Arc::clone(strategy))
                         .write(&mut buffer, stream)
                         .await
                         .expect("write");
