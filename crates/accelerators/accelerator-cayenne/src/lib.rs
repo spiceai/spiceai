@@ -4539,6 +4539,12 @@ impl CayenneAccelerator {
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    fn supports_scan_replanning(&self, provider: &dyn datafusion::catalog::TableProvider) -> bool {
+        provider
+            .downcast_ref::<cayenne::CayenneTableProvider>()
+            .is_some()
+    }
+
     fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
         Arc::new(cayenne::CayenneDdlHandler {})
     }

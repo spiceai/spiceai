@@ -848,43 +848,70 @@ async fn read_one_row(
 /// type, or let the optimizer fold `IS NULL` on a column that became nullable
 /// to `false`. Every lookup in the plans cache checks a hit with this.
 pub(crate) fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
+    plan_matches_current_scans(plan, None)
+}
+
+pub(super) fn plan_matches_current_scans(
+    plan: &LogicalPlan,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> bool {
+    check_scanned_schemas(plan, engine).is_ok()
+}
+
+pub(super) fn check_scanned_schemas(
+    plan: &LogicalPlan,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> datafusion::error::Result<()> {
     use datafusion::common::tree_node::TreeNodeRecursion;
-    let mut matches = true;
-    let _ = plan.apply_with_subqueries(|node| {
+    plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
-            let current = scan.source.schema();
-            let planned = scan.projected_schema.fields();
-            let same =
-                match &scan.projection {
-                    Some(indices) => {
-                        indices.len() == planned.len()
-                            && indices.iter().zip(planned.iter()).all(|(&index, planned)| {
-                                current.fields().get(index).is_some_and(|field| {
-                                    field.name() == planned.name()
-                                        && field.data_type() == planned.data_type()
-                                        && field.is_nullable() == planned.is_nullable()
-                                })
-                            })
-                    }
-                    None => {
-                        current.fields().len() == planned.len()
-                            && current.fields().iter().zip(planned.iter()).all(
-                                |(field, planned)| {
-                                    field.name() == planned.name()
-                                        && field.data_type() == planned.data_type()
-                                        && field.is_nullable() == planned.is_nullable()
-                                },
-                            )
-                    }
-                };
-            if !same {
-                matches = false;
-                return Ok(TreeNodeRecursion::Stop);
+            let mut matches = scan_matches_schema(scan, &scan.source.schema());
+            if matches
+                && let Some(engine) = engine
+                && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+                && let Some(raw) = query::direct_scan_origin(&provider)
+                && !Arc::ptr_eq(raw, &provider)
+                && engine.supports_scan_replanning(raw.as_ref())
+            {
+                // The outer metadata layer can retain the old schema as its storage widens.
+                matches = scan_matches_schema(scan, &raw.schema());
+            }
+            if !matches {
+                return Err(DataFusionError::Plan(format!("Table '{}' changed schema while planning the query, so no result rows were returned.", scan.table_name)));
             }
         }
         Ok(TreeNodeRecursion::Continue)
-    });
-    matches
+    })?;
+    Ok(())
+}
+
+fn scan_matches_schema(
+    scan: &datafusion::logical_expr::logical_plan::TableScan,
+    current: &arrow_schema::Schema,
+) -> bool {
+    let planned = scan.projected_schema.fields();
+    let same = |a: &arrow_schema::FieldRef, b: &arrow_schema::FieldRef| {
+        a.name() == b.name() && a.data_type() == b.data_type() && a.is_nullable() == b.is_nullable()
+    };
+    match &scan.projection {
+        Some(indices) => {
+            indices.len() == planned.len()
+                && indices.iter().zip(planned.iter()).all(|(&i, field)| {
+                    current
+                        .fields()
+                        .get(i)
+                        .is_some_and(|live| same(live, field))
+                })
+        }
+        None => {
+            current.fields().len() == planned.len()
+                && current
+                    .fields()
+                    .iter()
+                    .zip(planned.iter())
+                    .all(|(live, bound)| same(live, bound))
+        }
+    }
 }
 
 fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
