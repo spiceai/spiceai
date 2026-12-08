@@ -209,6 +209,7 @@ yaml = { path = "../yaml" }
 [features]
 debezium = ["runtime/debezium"]
 dev = ["runtime/dev", "openapi", "mcp"]
+http-functions = ["runtime/http-functions"]
 mcp = ["runtime/mcp", "dep:rmcp"]
 models = ["runtime/models", "mcp"]
 openapi = ["runtime/openapi", "dep:utoipa", "dep:utoipa-swagger-ui", "mcp"]

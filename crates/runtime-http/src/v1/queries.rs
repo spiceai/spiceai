@@ -314,7 +314,14 @@ pub(crate) async fn submit(
         Err(resp) => return resp,
     };
     let result = executor
-        .submit(request, read_only, runtime::jobs::current_job_owner().await)
+        .submit(
+            request,
+            read_only,
+            runtime::jobs::current_job_caller()
+                .await
+                .owner()
+                .to_string(),
+        )
         .await;
 
     match result {
@@ -360,7 +367,7 @@ pub(crate) async fn get_query(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     let result = executor.get_status(&query_id, &caller).await;
 
     match result {
@@ -412,7 +419,7 @@ pub(crate) async fn get_status(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     let result = executor.get_status(&query_id, &caller).await;
 
     match result {
@@ -477,7 +484,7 @@ pub(crate) async fn get_results(
     }
 
     // First check the job state
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     let state = match executor.get_status(&query_id, &caller).await {
         Ok(s) => s,
         Err(e) => return error_to_response(&e),
@@ -576,7 +583,7 @@ pub(crate) async fn get_chunk(
         Err(resp) => return resp,
     };
     // First check the job state to get manifest
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     let state = match executor.get_status(&query_id, &caller).await {
         Ok(s) => s,
         Err(e) => return error_to_response(&e),
@@ -647,7 +654,7 @@ pub(crate) async fn cancel(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     let result = executor.cancel(&query_id, &caller).await;
 
     match result {
@@ -695,11 +702,11 @@ pub(crate) async fn cancel_active(
         }
     };
 
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     if rt
         .datafusion()
         .query_cancel_registry()
-        .cancel_owned(parsed_uuid, &caller)
+        .cancel_owned(parsed_uuid, caller.owner())
     {
         return (
             StatusCode::OK,
@@ -735,10 +742,10 @@ pub(crate) async fn cancel_active(
     )
 ))]
 pub(crate) async fn list_active(Extension(rt): Extension<Arc<Runtime>>) -> Response {
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     let registry = rt.datafusion().query_cancel_registry();
     let queries: Vec<ActiveQuerySummary> = registry
-        .list_for(&caller)
+        .list_for(caller.owner())
         .into_iter()
         .map(|info| ActiveQuerySummary {
             query_id: info.query_id.to_string(),
@@ -793,7 +800,7 @@ pub(crate) async fn list(
         _ => None,
     });
 
-    let caller = runtime::jobs::current_job_owner().await;
+    let caller = runtime::jobs::current_job_caller().await;
     match executor.list_jobs(status_filter, &caller).await {
         Ok(jobs) => {
             let limit = query.limit.unwrap_or(100);
@@ -1224,7 +1231,7 @@ mod tests {
                 key: "writer-a".to_string(),
             }) as AuthPrincipalRef)
             .expect("auth principal should be set");
-        let caller_scope: Arc<str> = Arc::from(context.cache_namespace().storage_id());
+        let caller_scope: Arc<str> = Arc::from(context.caller_namespace().storage_id());
 
         let mine = Uuid::from_u128(1);
         let theirs = Uuid::from_u128(2);
@@ -1315,7 +1322,7 @@ mod budget_response_tests {
     use http_body_util::BodyExt;
     use object_store::{ObjectStore, memory::InMemory};
     use runtime::datafusion::builder::DataFusionBuilder;
-    use runtime::jobs::{JobLimits, JobStore};
+    use runtime::jobs::{JobCaller, JobLimits, JobStore};
     use runtime_status::RuntimeStatus;
 
     const OWNER: &str = "apikey:0123456789abcdef";
@@ -1356,7 +1363,7 @@ mod budget_response_tests {
 
     async fn job_ids(executor: &JobExecutor, owner: &str) -> Vec<String> {
         let mut ids: Vec<String> = executor
-            .list_jobs(None, owner)
+            .list_jobs(None, &JobCaller::owning(owner))
             .await
             .expect("jobs listed")
             .into_iter()
@@ -1415,7 +1422,7 @@ mod budget_response_tests {
         assert_eq!(other.status, JobStatus::Pending);
 
         executor
-            .cancel(&first.job_id, OWNER)
+            .cancel(&first.job_id, &JobCaller::owning(OWNER))
             .await
             .expect("the first query is cancelled");
         let third = executor

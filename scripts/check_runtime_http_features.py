@@ -46,7 +46,7 @@ from rust_guard_common import REPO, cargo_metadata
 # feature, so a binary that turns one on in `runtime` must turn it on here. The crate's
 # other features only gate its integration tests and are deliberately not checked; add one
 # here if `src/` starts reading it.
-MIRRORED = frozenset(("debezium", "dev", "mcp", "models", "openapi"))
+MIRRORED = frozenset(("debezium", "dev", "http-functions", "mcp", "models", "openapi"))
 
 
 class Resolver:

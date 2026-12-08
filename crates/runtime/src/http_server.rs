@@ -131,6 +131,19 @@ where
     Ok(())
 }
 
+/// Logs how `listener` (`HTTP`, `Flight`), bound to `bind_address`, serves requests without
+/// credentials on a runtime without `runtime.auth`: as the local operator (INFO), or read-only
+/// (WARN).
+pub fn log_anonymous_access(listener: &str, bind_address: &SocketAddr) {
+    let access = runtime_auth::AnonymousAccess::of_listener(bind_address);
+    let line = access.startup_line(listener, bind_address);
+    if access.startup_line_warns() {
+        tracing::warn!(target: "runtime::http", "{line}");
+    } else {
+        tracing::info!(target: "runtime::http", "{line}");
+    }
+}
+
 /// Disables Nagle's algorithm on an accepted connection.
 ///
 /// hyper emits a response as several small writes (head, then body or chunk

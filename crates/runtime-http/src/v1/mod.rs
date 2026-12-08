@@ -122,7 +122,9 @@ pub enum Format {
     Csv,
 }
 
-pub(crate) use runtime::auth::write_access::current_principal_requires_read_only;
+pub(crate) use runtime::auth::write_access::{
+    current_principal_requires_read_only, write_access_refusal,
+};
 
 /// Route layer for routes that need a principal with write access.
 ///
@@ -131,18 +133,23 @@ pub(crate) use runtime::auth::write_access::current_principal_requires_read_only
 /// (415, 422) before the handler body runs, which would tell a read-only caller the
 /// route's request schema instead of answering 403.
 pub(crate) async fn require_write_access(req: Request<Body>, next: Next) -> Response {
-    if current_principal_requires_read_only().await {
+    if let Some(refusal) = write_access_refusal().await {
         return (
             StatusCode::FORBIDDEN,
-            axum::Json(json!({ "message": "API key does not allow write access" })),
+            axum::Json(json!({ "message": refusal })),
         )
             .into_response();
     }
     next.run(req).await
 }
 
+/// `403` for a query refused because its caller may only read: a read-only key, or a request
+/// without credentials, whose every refusal (a write, a remote function) gives the reason
+/// [`runtime_auth::anonymous::READ_ONLY_BECAUSE`]. `400` for any other error.
 fn status_for_sql_error(message: &str) -> StatusCode {
-    if message.contains("read-only SQL context") {
+    if message.contains("read-only SQL context")
+        || message.contains(runtime_auth::anonymous::READ_ONLY_BECAUSE)
+    {
         StatusCode::FORBIDDEN
     } else {
         StatusCode::BAD_REQUEST
@@ -1091,6 +1098,27 @@ mod tests {
 
     use data_accelerator_api::AcceleratorEngineRegistry;
     use runtime::{datafusion::builder::DataFusionBuilder, status::RuntimeStatus};
+
+    /// A query refused because its caller may only read answers `403`, whichever check refused
+    /// it; any other failed query answers `400`.
+    #[test]
+    fn read_only_refusals_answer_forbidden() {
+        for message in [
+            "Error during planning: Insert Into operations are not allowed in read-only SQL context.",
+            "Error during planning: INSERT operations are not allowed for a request without credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth",
+            "Execution error: remote function 'remote_rows' needs write access, and the request has no credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth",
+        ] {
+            assert_eq!(
+                status_for_sql_error(message),
+                StatusCode::FORBIDDEN,
+                "{message}"
+            );
+        }
+        assert_eq!(
+            status_for_sql_error("Error during planning: table 'nope' not found"),
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     /// A query the results cache refuses (e.g. one calling `random()` or
     /// `now()`) reports `CacheDisabled`, which must emit no `X-Cache` or

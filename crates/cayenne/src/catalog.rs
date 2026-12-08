@@ -290,6 +290,14 @@ pub enum CatalogError {
         remedy: String,
     },
 
+    /// A table a Cayenne catalog reloads has data files that do not match the
+    /// files the metastore records for it, so serving it would answer queries
+    /// with wrong or missing rows. A catalog table has no source to reload from.
+    #[snafu(display(
+        "Cayenne catalog table '{table_name}' is not loaded: its data files do not match its Cayenne metastore ({damage}). Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
+    ))]
+    CatalogTableDataFilesDamaged { table_name: String, damage: String },
+
     #[snafu(display(
         "Failed to load table {table_name}: the datalake location changed from '{stored}' to '{configured}' while published datalake files exist. Revert 'cayenne_datalake_location' to '{stored}', or delete the acceleration and re-register the dataset to publish to the new location."
     ))]
@@ -324,6 +332,27 @@ pub enum CatalogError {
         "Failed to load table '{table_name}': it was created with 'cayenne_pk_conflict_detection: none', so it can hold more than one row per primary key, and the setting is now 'auto'. Applying 'auto' rebuilds the table from its source, which cannot be read on the table's schema yet. To keep using the existing data, set 'cayenne_pk_conflict_detection' back to 'none'. To apply 'auto', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     ))]
     PkConflictDetectionChangeHeld { table_name: String },
+
+    /// The table's partitions were written under different `partition_by` expressions
+    /// than the requested ones, and the caller keeps such a table rather than rebuilding
+    /// it. Its partitions cannot be served under the requested expressions, whose pruning
+    /// would skip rows, so the open is refused. The Cayenne accelerator reports this as
+    /// its own partitioning error, which names the data directories to rebuild from.
+    #[snafu(display(
+        "Failed to load table '{table_name}': its acceleration data was written partitioned by [{}], but `partition_by` is now [{}], and Cayenne does not re-partition existing acceleration data. Restore the `partition_by` it was written with, or rebuild the acceleration from its source. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        crate::metadata::stored_partition_by_entries(stored, stored_labels).join(", "),
+        requested.iter().map(|expression| crate::metadata::yaml_string(expression)).collect::<Vec<_>>().join(", ")
+    ))]
+    PartitionExpressionsChanged {
+        table_name: String,
+        /// The expressions the stored partitions were written with.
+        stored: Vec<String>,
+        /// The labels the stored partitions record, one per expression in `stored`;
+        /// empty when they are not known one to one (the table has no partitions).
+        stored_labels: Vec<String>,
+        /// The requested `partition_by` expressions.
+        requested: Vec<String>,
+    },
 
     #[snafu(display(
         "Table '{table_name}' metadata is invalid or corrupted. Delete the acceleration, and try again. {source}"
@@ -1684,7 +1713,24 @@ pub trait MetadataCatalog: Send + Sync {
     /// are still on disk, with the non-rebuildable (`KeepStored`) handling:
     /// a missing snapshot directory or a resized file is an error, and files
     /// that are only missing are logged at WARN.
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()>;
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()>;
+
+    /// [`Self::verify_existing_stored_data_files`] for a table a Cayenne catalog
+    /// loads, worded for a table that has no source: damage that leaves rows
+    /// unreadable is [`CatalogError::CatalogTableDataFilesDamaged`], and files
+    /// that are only missing are logged at WARN.
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        self.verify_existing_stored_data_files(table_name, verify_digests)
+            .await
+    }
 
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured

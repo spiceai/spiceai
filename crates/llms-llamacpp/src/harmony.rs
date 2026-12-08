@@ -38,7 +38,7 @@ limitations under the License.
 use llama_cpp::{Token, Vocab};
 use mistralrs_core::ToolCallResponse;
 
-use crate::reply::{self, Held, Text, call};
+use crate::reply::{self, Block, Held, Text, call};
 
 const START: &str = "<|start|>";
 const CHANNEL: &str = "<|channel|>";
@@ -407,6 +407,15 @@ impl Reader {
                 Some(call(std::mem::take(name), arguments.trim()))
             }
             _ => None,
+        }
+    }
+
+    /// Where in the reply the reader is. A Harmony reply has no text between messages.
+    pub(crate) fn block(&self) -> Block {
+        match &self.route {
+            Route::Header(_) => Block::Header,
+            Route::Reasoning => Block::Reasoning,
+            Route::Content { .. } | Route::Call { .. } | Route::Dropped => Block::Body,
         }
     }
 

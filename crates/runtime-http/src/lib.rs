@@ -67,6 +67,8 @@ mod response_outcome;
 mod routes;
 mod server_timing;
 #[cfg(test)]
+mod withheld_tool_choice_tests;
+#[cfg(test)]
 mod write_access_tests;
 
 pub mod v1;
@@ -132,6 +134,10 @@ async fn start(rt: Arc<Runtime>, options: HttpServeOptions) -> Result<()> {
         &cors_config,
         tls_config.is_some(),
     ));
+    // A runtime that does not require authentication may receive a request without
+    // credentials; this listener's bind address decides how it is served.
+    let serves_anonymous_requests = !requires_auth;
+    let anonymous_listener = config.http_bind_address;
     let auth_layer = auth_provider.map(AuthLayer::new);
     let routes = routes::routes(
         &rt,
@@ -148,6 +154,9 @@ async fn start(rt: Arc<Runtime>, options: HttpServeOptions) -> Result<()> {
         .await
         .context(UnableToBindServerToPortSnafu)?;
     tracing::info!(target: "runtime::http", "Spice Runtime HTTP listening on {bind_address:?}");
+    if serves_anonymous_requests {
+        runtime::http_server::log_anonymous_access("HTTP", &anonymous_listener);
+    }
 
     runtime_metrics::spiced_runtime::HTTP_SERVER_START.add(1, &[]);
 

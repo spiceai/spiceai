@@ -48,7 +48,7 @@ use tracing_subscriber::{EnvFilter, Layer, filter, fmt, layer::SubscriberExt};
 use arrow::array::RecordBatch;
 use chrono::Timelike;
 use futures::StreamExt;
-use runtime_request_context::{Protocol, RequestContext, UserAgent};
+use runtime_request_context::{Protocol, RequestContext, RequestContextBuilder, UserAgent};
 
 pub(crate) mod sql_clients;
 
@@ -339,6 +339,21 @@ pub(crate) fn aws_session_token_param(param: &str, env_var: &str) -> Option<(Str
 
 pub(crate) fn test_request_context() -> Arc<RequestContext> {
     Arc::clone(&TEST_REQUEST_CONTEXT)
+}
+
+/// The context of a collector on this machine exporting to a runtime without `runtime.auth`:
+/// the local operator, which may write. A test that calls a handler directly, without the
+/// listener's auth middleware, runs the call in this context.
+pub(crate) fn local_operator_context() -> Arc<RequestContext> {
+    use runtime_auth::AuthRequestContext as _;
+
+    let context = Arc::new(RequestContextBuilder::new(Protocol::Flight).build());
+    context
+        .set_auth_principal(
+            Arc::new(runtime_auth::anonymous::LocalPrincipal) as runtime_auth::AuthPrincipalRef
+        )
+        .expect("auth principal should be set");
+    context
 }
 
 /// `N` distinct free ports. Every listener stays bound until all `N` are picked, so the
