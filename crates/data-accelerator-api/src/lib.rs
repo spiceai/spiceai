@@ -601,6 +601,14 @@ pub struct DrainOutcome {
     pub remaining: usize,
 }
 
+/// The runtime settings an engine reads while the runtime is built.
+#[derive(Clone, Copy)]
+pub struct EngineConfig<'a> {
+    pub runtime_params: &'a HashMap<String, String>,
+    pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
+    pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+}
+
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
@@ -608,10 +616,12 @@ pub trait DataAccelerator: Send + Sync {
     // process-global: each call below applies to every engine table in the
     // process, whichever runtime makes it.
 
-    /// Applies the engine's `runtime.params` settings (for Cayenne, the
-    /// metastore tunables). Called while the runtime is built; a parameter
-    /// left unset keeps the engine's default.
-    fn configure(&self, runtime_params: &HashMap<String, String>);
+    /// Applies the engine's runtime settings (for Cayenne, the metastore
+    /// tunables and the process-wide node disk cache decision). Called while
+    /// the runtime is built, before a catalog can be created; a parameter left
+    /// unset keeps the engine's default, and a process keeps the first
+    /// runtime's disk cache decision.
+    fn configure(&self, config: &EngineConfig<'_>);
 
     /// Installs the process-wide write and memory budgets. They apply to every
     /// engine table, including ones created later through DDL.

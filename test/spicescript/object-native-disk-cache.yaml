@@ -1,0 +1,161 @@
+name: object-native-disk-cache
+duration: 21s
+description: >
+  spiced turns on the Cayenne node disk cache for data in an S3 state
+  location, and its shutdown closes the cache: after a clean restart the cache
+  opens from its slab indexes alone, while after a kill it rescans the slab
+  that was being written. A start serves the data files in the location
+  rather than loading the source again, so on a new disk its first query
+  reads them through the cache. The cache is off unless
+  `cayenne_vnext_disk_cache` is enabled: unset, or disabled with its size and
+  path set, valid or not, spiced creates no cache directory, publishes no
+  cache metric and logs nothing about it, at any start or shutdown. Enabled with `cayenne_disk_cache_mb` set but
+  `cayenne_vnext` off, spiced warns at startup that the cache is off and why.
+  Every answer is checked against the rows written.
+
+sources:
+  duck: { kind: duckdb }
+  # The state location of the disk-cache variant.
+  lake: { kind: rustfs }
+
+variants:
+  disk-cache:
+    spicepod:
+      runtime:
+        # A set size, so the cache is on whatever volume the work directory is
+        # on (an emptyDir on CI runners turns the derived size off).
+        params: { cayenne_vnext: enabled, cayenne_vnext_disk_cache: enabled, cayenne_disk_cache_mb: '1024' }
+        state: &lake
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+    # The line saying how the cache opened is at DEBUG.
+    env: { SPICED_LOG: 'info,runtime::builder=debug' }
+  vnext-off:
+    spicepod: { runtime: { params: { cayenne_vnext_disk_cache: enabled, cayenne_disk_cache_mb: '512' } } }
+  # Data in the S3 location, as in `disk-cache`, with the cache not enabled.
+  default-off:
+    spicepod: { runtime: { params: { cayenne_vnext: enabled }, state: *lake } }
+    env: { SPICED_LOG: 'debug' }
+  disabled-with-settings:
+    spicepod:
+      runtime:
+        params:
+          cayenne_vnext: enabled
+          cayenne_vnext_disk_cache: disabled
+          cayenne_disk_cache_mb: '512'
+          cayenne_disk_cache_path: cache-dir
+        state: *lake
+    env: { SPICED_LOG: 'debug' }
+  # Settings that would be refused were the cache enabled are not read.
+  disabled-invalid-settings:
+    spicepod:
+      runtime:
+        params:
+          cayenne_vnext: enabled
+          cayenne_vnext_disk_cache: disabled
+          cayenne_disk_cache_mb: 'abc'
+          cayenne_disk_cache_path: ''
+        state: *lake
+    env: { SPICED_LOG: 'debug' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-disk-cache
+  datasets:
+    - from: duckdb:items
+      name: items
+      params: ${sources.duck.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: auto }
+
+defaults:
+  compare-variants: false
+
+steps:
+  - source-exec:
+      duck: |
+        CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR);
+        INSERT INTO items SELECT i, 'v' || i FROM range(1, 200001) t(i);
+  - start: {}
+  # The cache keeps 15 % of its volume free (at most 64 GiB unless a container
+  # runtime or a memory limit on an image root is found), at least 4 GiB, and
+  # opens with no room on a volume that has less free: the work directory's
+  # volume needs more than that free for this script. The line names the
+  # directory, its free space and the space the cache keeps free.
+  - assert-log:
+      lacks: ["The Cayenne disk cache for data in '[^']+' has no room"]
+    only: disk-cache
+  - &query
+    query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT v) AS d FROM items
+    expect: { rows: [['200000', '20000100000', '200000']] }
+  - assert-log:
+      contains: ["The Cayenne disk cache for data in 's3://[^']+' is on at '[^']+'"]
+    only: disk-cache
+  # Enabled, the cache's directory and series are there.
+  - wait-metric: { name: cayenne_disk_cache_used_bytes, above: -1, timeout: 5s }
+    only: disk-cache
+  - assert-files:
+      contains: ['.spice/data/cache/objects/lock']
+    only: disk-cache
+  # Not enabled: no cache, no line at any level (nor one naming a cache
+  # setting, metric or module; the work directory is named for the script),
+  # no series, no directory.
+  - &off-log
+    assert-log:
+      # Logged at DEBUG, so the check runs with debug logging on.
+      contains: ['DEBUG runtime_parameters: Attempting to autoload secret for Cayenne metastore']
+      lacks: ['(?i)disk cache|cayenne_(vnext_)?disk_cache|::disk_cache']
+    only: &off [default-off, disabled-with-settings, disabled-invalid-settings]
+  - &off-metric
+    wait-metric: { name: cayenne_disk_cache_used_bytes, absent: true, timeout: 5s }
+    only: *off
+  - &off-dirs
+    assert-files:
+      lacks-dirs: ['.spice/data/cache/', 'cache-dir/']
+    only: *off
+  - assert-log:
+      contains:
+        - 'WARN .*The Cayenne disk cache is off: `runtime\.params\.cayenne_disk_cache_mb` is set, but the cache serves only data Cayenne keeps in `runtime\.state\.location`, which needs `runtime\.params\.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files\. Enable `cayenne_vnext`, or remove `cayenne_disk_cache_mb`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
+      lacks: ['The Cayenne disk cache for data in']
+    only: vnext-off
+
+  # The load wrote its data files through the cache. A clean restart closes
+  # the cache, which indexes the slab they went to, so the next open reads
+  # indexes only.
+  - restart: {}
+  - *query
+  - assert-log:
+      count:
+        "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
+        'The Cayenne disk cache at .* rescanned': 0
+    only: disk-cache
+
+  # On a new disk the cache fills again from the location; a kill leaves the
+  # slab being written without an index, so the next open rescans it.
+  - stop: {}
+  - wipe-instance-dir: {}
+  - start: {}
+  - *query
+  # The cache writes what a read fetched after the read returns.
+  - wait-metric: { name: cayenne_disk_cache_entries, above: 0, timeout: 30s }
+    only: disk-cache
+  - kill-spiced: {}
+  - start: {}
+  - *query
+  - assert-log:
+      count:
+        "The Cayenne disk cache at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
+        "The Cayenne disk cache at '[^']+' rescanned [1-9][0-9]* slabs? that had no index": 1
+    only: disk-cache
+
+  # Still none after the restart, the new disk and the kill: the log holds
+  # every start and shutdown.
+  - *off-log
+  - *off-metric
+  - *off-dirs
