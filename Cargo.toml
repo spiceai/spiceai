@@ -141,6 +141,7 @@ members = [
     "tools/flight-cookie-server/",
     "tools/cayenne-flightsql/",
     "tools/otelpublisher/",
+    "tools/otlp-logs-bench",
     "tools/spicepodschema/",
     "tools/spiceschema",
     "tools/spicepod-validator",
