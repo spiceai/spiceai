@@ -284,6 +284,29 @@ pub struct Tuning {
     pub budget_check_interval: Duration,
     /// `None`: the free space [`volume_floor_bytes`] names for the config.
     pub volume_reserve: Option<Reserve>,
+    /// `None`: a quarter of the budget, at most 256 MiB.
+    pub slab_bytes: Option<u64>,
+    /// Uploads through the wrapper are copied into the cache.
+    pub write_through: bool,
+    /// A read waits on another read's fetch of the same block instead of
+    /// fetching it again.
+    pub single_flight: bool,
+    #[cfg(feature = "test-util")]
+    pub eviction: Eviction,
+    /// Run before each blocking read of the slab store.
+    #[cfg(feature = "test-util")]
+    pub read_hook: Option<crate::block_store::slab::ReadHook>,
+}
+
+/// Which slab a reclaim takes first.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+    /// The least worth per byte by the read-frequency sketch (shipped).
+    #[default]
+    ValuePerByte,
+    /// The slab whose most recently read live block was read longest ago.
+    LeastRecentlyRead,
 }
 
 impl Default for Tuning {
@@ -299,6 +322,13 @@ impl Default for Tuning {
             write_through_backlog_bytes: WRITE_THROUGH_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: None,
+            slab_bytes: None,
+            write_through: true,
+            single_flight: true,
+            #[cfg(feature = "test-util")]
+            eviction: Eviction::ValuePerByte,
+            #[cfg(feature = "test-util")]
+            read_hook: None,
         }
     }
 }
@@ -765,6 +795,11 @@ struct Core {
     fill_queue: Mutex<()>,
     idle: Notify,
     sketch: Arc<FrequencySketch>,
+    /// Per block, the read clock when it was last read ([`Eviction::LeastRecentlyRead`]).
+    #[cfg(feature = "test-util")]
+    last_read: Arc<Mutex<HashMap<Digest, u32>>>,
+    #[cfg(feature = "test-util")]
+    read_clock: std::sync::atomic::AtomicU32,
     limits: Mutex<Limits>,
     /// Bytes of entry writes admitted under the budget and not yet finished.
     admitted: Mutex<u64>,
@@ -1344,8 +1379,15 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let slab_bytes = slab_bytes(config.budget_bytes, tuning.block_bytes);
+        let slab_bytes = tuning
+            .slab_bytes
+            .unwrap_or_else(|| slab_bytes(config.budget_bytes, tuning.block_bytes));
         let store = SlabStore::open(&config.dir, slab_bytes).await?;
+        #[cfg(feature = "test-util")]
+        {
+            store.set_read_hook(tuning.read_hook.clone());
+            store.set_least_recently_read(tuning.eviction == Eviction::LeastRecentlyRead);
+        }
         let unindexed = (
             store.counters().unindexed_slabs,
             store.unindexed_cause().map(str::to_string),
@@ -1469,6 +1511,10 @@ impl NodeCache {
             idle: Notify::new(),
             fill_queue: Mutex::new(()),
             sketch,
+            #[cfg(feature = "test-util")]
+            last_read: Arc::default(),
+            #[cfg(feature = "test-util")]
+            read_clock: std::sync::atomic::AtomicU32::new(1),
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
                 at: None,
@@ -2478,6 +2524,12 @@ impl Core {
         for d in digests {
             due |= self.sketch.record(d);
         }
+        #[cfg(feature = "test-util")]
+        if self.tuning.eviction == Eviction::LeastRecentlyRead {
+            let now = self.read_clock.fetch_add(1, Ordering::Relaxed);
+            let mut last = self.last_read.lock();
+            last.extend(digests.iter().map(|d| (*d, now)));
+        }
         if due {
             let sketch = Arc::clone(&self.sketch);
             drop(self.runtime.spawn_blocking(move || sketch.halve()));
@@ -2502,7 +2554,9 @@ impl Core {
         let mut inflight = self.inflight.lock();
         for (j, digest) in digests.into_iter().enumerate() {
             let key = (digest, generation);
-            if let Some((_, rx)) = inflight.map.get(&key) {
+            if self.tuning.single_flight
+                && let Some((_, rx)) = inflight.map.get(&key)
+            {
                 wait.push((j, rx.clone()));
                 continue;
             }
@@ -2903,6 +2957,13 @@ impl Core {
     async fn reclaim_while(&self, over: impl Fn(&Self) -> bool + Send + Sync) -> u64 {
         let sketch = Arc::clone(&self.sketch);
         let heat: BlockHeat = Arc::new(move |d: &Digest| sketch.estimate(d));
+        #[cfg(feature = "test-util")]
+        let heat: BlockHeat = if self.tuning.eviction == Eviction::LeastRecentlyRead {
+            let last = Arc::clone(&self.last_read);
+            Arc::new(move |d: &Digest| last.lock().get(d).copied().unwrap_or(0))
+        } else {
+            heat
+        };
         let reclaimed = self.store.reclaim(heat, &|| over(self)).await;
         add(&self.counters.evicted_size, reclaimed.evicted_bytes);
         if let Some(e) = reclaimed.error {
@@ -3217,7 +3278,7 @@ impl Upload {
         let offset = self.fed;
         let len = payload.content_length() as u64;
         self.fed = self.fed.saturating_add(len);
-        let Some(feed) = &self.feed else {
+        let Some(feed) = self.feed.as_ref().filter(|_| self.core.tuning.write_through) else {
             return;
         };
         if len == 0 {
@@ -3385,6 +3446,15 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
                 "the largest GET ({} bytes) must hold at least one block ({} bytes)",
                 tuning.max_get_bytes, tuning.block_bytes
             ),
+        }
+    );
+    ensure!(
+        tuning.slab_bytes.is_none_or(|s| {
+            s >= entry_len(tuning.block_bytes) && s % HEADER_LEN as u64 == 0
+        }),
+        InvalidConfigSnafu {
+            reason: "a slab must hold one entry and be a multiple of the entry header size"
+                .to_string(),
         }
     );
     ensure!(

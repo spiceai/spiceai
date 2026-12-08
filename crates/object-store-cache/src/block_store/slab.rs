@@ -434,6 +434,9 @@ pub struct SlabStore {
     read_hook: Mutex<Option<ReadHook>>,
     #[cfg(feature = "test-util")]
     reclaim_hook: Mutex<Option<ReadHook>>,
+    /// Reclaim the slab read longest ago first, by the heat as a read clock.
+    #[cfg(feature = "test-util")]
+    least_recently_read: std::sync::atomic::AtomicBool,
 }
 
 /// Runs on the blocking thread before each blocking read of a `get_parts`
@@ -1223,7 +1226,16 @@ impl SlabStore {
             read_hook: Mutex::new(None),
             #[cfg(feature = "test-util")]
             reclaim_hook: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            least_recently_read: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Takes slabs by the latest read clock (the heat) of their live
+    /// entries, oldest first, instead of by worth per byte.
+    #[cfg(feature = "test-util")]
+    pub fn set_least_recently_read(&self, on: bool) {
+        self.least_recently_read.store(on, Ordering::Relaxed);
     }
 
     /// Installs a fault-injection hook for put crash-window tests.
@@ -1510,6 +1522,10 @@ impl SlabStore {
             return Ok(VecDeque::new());
         }
         let index = Arc::clone(&self.index);
+        #[cfg(feature = "test-util")]
+        let by_recency = self.least_recently_read.load(Ordering::Relaxed);
+        #[cfg(not(feature = "test-util"))]
+        let by_recency = false;
         tokio::task::spawn_blocking(move || {
             // (value, bytes on disk, id).
             let mut weighed: Vec<(u128, u64, u32)> = candidates
@@ -1518,13 +1534,16 @@ impl SlabStore {
                     // The index lock is taken per slab, never across the whole
                     // walk, so reads and fills are not held up behind it.
                     let index = index.read();
-                    let value: u128 = entries
-                        .iter()
-                        .filter(|e| {
-                            index
-                                .get(&e.digest)
-                                .is_some_and(|l| l.is_copy(*id, e.offset))
-                        })
+                    let live = entries.iter().filter(|e| {
+                        index
+                            .get(&e.digest)
+                            .is_some_and(|l| l.is_copy(*id, e.offset))
+                    });
+                    if by_recency {
+                        let last = live.map(|e| u128::from(heat(&e.digest))).max();
+                        return (last.unwrap_or(0), 1, *id);
+                    }
+                    let value: u128 = live
                         .map(|e| u128::from(e.data_len) * (1 + u128::from(heat(&e.digest))))
                         .sum();
                     (value, (*disk).max(1), *id)
