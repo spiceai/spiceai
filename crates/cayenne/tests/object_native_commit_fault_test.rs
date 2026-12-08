@@ -697,7 +697,10 @@ async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commit
         .expect("the waiting write is answered");
     let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
     eprintln!("waiting write answered {answered:?}; the log holds {committed:?}");
-    assert_eq!(committed, None, "the reopen dropped the waiting write's change");
+    assert_eq!(
+        committed, None,
+        "the reopen dropped the waiting write's change"
+    );
     assert!(
         answered.is_err(),
         "a write whose change the log does not hold was acknowledged"
