@@ -1791,6 +1791,7 @@ mod tests {
                 distance_metric,
             },
             underlying,
+            primary_keys: Vec::new(),
             embedded_columns: HashMap::from([(
                 "content".to_string(),
                 EmbeddingColumnConfig {
