@@ -1681,8 +1681,9 @@ impl SlabStore {
     /// blocks while the other stream's read ones go. A slab's worth is that
     /// of its live entries, each entry's data length times one plus its
     /// read-frequency estimate; a slab of dead entries is worth 0. Weighed on
-    /// a blocking thread: it reads every entry of every candidate.
-    async fn reclaim_order(&self, heat: BlockHeat) -> Result<VecDeque<u32>> {
+    /// a blocking thread: it reads every entry of every candidate. Each slab
+    /// comes with its length when weighed.
+    async fn reclaim_order(&self, heat: BlockHeat) -> Result<VecDeque<(u32, u64)>> {
         let candidates: Vec<Candidate> = self
             .slabs
             .lock()
@@ -1712,16 +1713,19 @@ impl SlabStore {
                         })
                         .map(|e| u128::from(e.data_len) * (1 + u128::from(heat(&e.digest))))
                         .sum();
-                    (value, (*disk).max(1), *id)
+                    (value, *disk, *id)
                 })
                 .collect();
             // Value per byte, compared by cross-multiplying.
             weighed.sort_unstable_by(|a, b| {
-                let lhs = a.0.saturating_mul(u128::from(b.1));
-                let rhs = b.0.saturating_mul(u128::from(a.1));
+                let lhs = a.0.saturating_mul(u128::from(b.1.max(1)));
+                let rhs = b.0.saturating_mul(u128::from(a.1.max(1)));
                 lhs.cmp(&rhs).then(a.2.cmp(&b.2))
             });
-            weighed.into_iter().map(|(_, _, id)| id).collect()
+            weighed
+                .into_iter()
+                .map(|(_, disk, id)| (id, disk))
+                .collect()
         })
         .await
         .context(JoinSnafu)
@@ -1742,8 +1746,8 @@ impl SlabStore {
             }
             let mut weighed = false;
             let taken = loop {
-                if let Some(id) = order.pop_front() {
-                    match self.reclaim_slab(id).await? {
+                if let Some((id, weighed_end)) = order.pop_front() {
+                    match self.reclaim_slab(id, weighed_end).await? {
                         Some(bytes) => break Some(bytes),
                         None => continue,
                     }
@@ -1766,20 +1770,20 @@ impl SlabStore {
 
     /// Reclaims slab `id`, sealed or a stream's active one, dropping every
     /// entry still in it, if it is still idle (no write pending, no other
-    /// reclaim on it). Returns the slab's bytes on disk and live block bytes
-    /// evicted, or `None` when it cannot be reclaimed now.
-    async fn reclaim_slab(&self, id: u32) -> Result<Option<(u64, u64)>> {
+    /// reclaim on it) and still `weighed_end` long, its length when weighed:
+    /// an active slab written to since may hold blocks worth more.
+    /// Returns the slab's bytes on disk and live block bytes evicted, or
+    /// `None` when it cannot be reclaimed now.
+    async fn reclaim_slab(&self, id: u32, weighed_end: u64) -> Result<Option<(u64, u64)>> {
         let size = {
             // Marked, so no other reclaim takes it. A sealed slab takes no new
             // writes. An active slab stops being active in the same step, so
             // its stream's next write starts a new slab.
             let mut slabs = self.slabs.lock();
             let active = slabs.active.contains(&Some(id));
-            let Some(state) = slabs
-                .map
-                .get_mut(&id)
-                .filter(|s| s.is_idle() && (s.is_sealed() || active))
-            else {
+            let Some(state) = slabs.map.get_mut(&id).filter(|s| {
+                s.is_idle() && (s.is_sealed() || active) && s.reserved_end == weighed_end
+            }) else {
                 return Ok(None);
             };
             state.seal();

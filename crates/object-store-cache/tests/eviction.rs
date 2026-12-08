@@ -1981,16 +1981,29 @@ async fn unreadable_volume_at_open_admits_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eviction_weighs_both_streams_by_value() {
     // 1 MiB blocks under a 64 MiB budget: slabs of an eighth, 8 MiB, seven
-    // entries each, as a 1 GiB budget gets 128 MiB slabs. One uploaded block,
-    // never read, keeps the upload stream's slab open while reads fill
-    // 96 MiB, past the budget, each block read once. The idle upload slab is
-    // worth the least per byte, so the first reclaim takes it; no fill is
-    // dropped for room and the cache stays within its budget.
+    // entries each, as a 1 GiB budget gets 128 MiB slabs. Two fill slabs of
+    // blocks read twice come first, then one uploaded block, never read,
+    // keeps a newer upload slab open while reads of blocks read once fill
+    // past the budget. The first reclaim takes the upload slab, the least
+    // worth per byte though not the oldest, and the slabs of blocks read once
+    // next, never the older slabs of blocks read twice. No fill is dropped
+    // for room and the cache stays within its budget.
+    const HOT: u64 = 14;
     let store = Arc::new(TestStore::default());
     let tmp = tempfile::tempdir().expect("tempdir");
     let budget = 64 * MIB;
     let cache = open(tmp.path(), budget, MIB, one_writer()).await;
     let cached = wrap(&cache, "s3://bucket/", &store);
+    let p = Path::from("t/read.vortex");
+    let bytes = data(61, 96 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let block_range = |i: u64| i * MIB..(i + 1) * MIB;
+    for _ in 0..2 {
+        for i in 0..HOT {
+            read_check(&cached, &p, block_range(i), &bytes).await;
+            cache.wait_idle().await;
+        }
+    }
     let uploaded = Path::from("t/uploaded.vortex");
     let up_bytes = data(60, MIB);
     cached
@@ -2002,28 +2015,35 @@ async fn eviction_weighs_both_streams_by_value() {
         .expect("upload");
     cache.wait_idle().await;
     assert_eq!(cache.stats().written_through_bytes, MIB);
-    let p = Path::from("t/read.vortex");
-    let bytes = data(61, 96 * MIB);
-    put(&store, p.as_ref(), &bytes).await;
     let mut checked = false;
-    for i in 0..96 {
-        read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
+    for i in HOT..96 {
+        read_check(&cached, &p, block_range(i), &bytes).await;
         cache.wait_idle().await;
         if cache.stats().evicted_bytes_size > 0 && !checked {
             checked = true;
             let gets = store.gets();
+            for i in 0..HOT {
+                read_check(&cached, &p, block_range(i), &bytes).await;
+            }
+            assert_eq!(
+                store.gets() - gets,
+                0,
+                "the first reclaim kept every block read twice: {:?}",
+                cache.stats()
+            );
             read_check(&cached, &uploaded, 0..MIB, &up_bytes).await;
             cache.wait_idle().await;
             assert_eq!(
                 store.gets() - gets,
                 1,
-                "the first reclaim takes the cold uploaded block: {:?}",
+                "the first reclaim took the cold uploaded block: {:?}",
                 cache.stats()
             );
         }
     }
     assert!(checked, "the reads never reclaimed: {:?}", cache.stats());
     let stats = cache.stats();
+    assert!(stats.evicted_bytes_size >= 32 * MIB, "{stats:?}");
     assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     assert!(stats.used_bytes <= budget, "{stats:?}");
     assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);

@@ -2400,36 +2400,27 @@ async fn dead_active_slab_is_deleted() {
     );
 }
 
-/// An idle upload slab of blocks never read is reclaimed before sealed fill
-/// slabs of blocks read often: the active slabs are weighed with the sealed
-/// ones.
-#[tokio::test]
-async fn reclaim_weighs_idle_active_slabs_with_sealed_ones() {
+/// Writes `first` then `second`, each block once, in slabs of seven, reclaims
+/// one slab with the blocks of `hot` read five times and the rest never, and
+/// returns how many of `first` and of `second` are kept.
+async fn reclaim_one_slab(
+    first: (&[BlockKey], Stream),
+    second: (&[BlockKey], Stream),
+    hot: &[BlockKey],
+) -> (usize, usize) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = SlabStore::open(tmp.path(), small_slabs())
         .await
         .expect("open");
-    let uploads: Vec<BlockKey> = (0..7).map(key).collect();
-    // Two sealed fill slabs and one more fill in the active one.
-    let fills: Vec<BlockKey> = (16..31).map(key).collect();
-    for k in &uploads {
-        store
-            .put(
-                k,
-                block(k.index(), SMALL),
-                &StoredMeta::NONE,
-                Stream::Upload,
-            )
-            .await
-            .expect("upload");
+    for (keys, stream) in [first, second] {
+        for k in keys {
+            store
+                .put(k, block(k.index(), SMALL), &StoredMeta::NONE, stream)
+                .await
+                .expect("put");
+        }
     }
-    for k in &fills {
-        store
-            .put(k, block(k.index(), SMALL), &StoredMeta::NONE, Stream::Fill)
-            .await
-            .expect("fill");
-    }
-    let hot: std::collections::HashSet<_> = fills.iter().map(BlockKey::digest).collect();
+    let hot: std::collections::HashSet<_> = hot.iter().map(BlockKey::digest).collect();
     let once = std::sync::atomic::AtomicBool::new(true);
     let reclaimed = store
         .reclaim(
@@ -2439,10 +2430,35 @@ async fn reclaim_weighs_idle_active_slabs_with_sealed_ones() {
         .await;
     assert!(reclaimed.error.is_none(), "{:?}", reclaimed.error);
     let kept = |keys: &[BlockKey]| keys.iter().filter(|k| store.contains(k)).count();
+    (kept(first.0), kept(second.0))
+}
+
+/// An idle upload slab of blocks never read, the newest slab, is reclaimed
+/// before older fill slabs of blocks read often: the active slabs are weighed
+/// with the sealed ones, by value before age.
+#[tokio::test]
+async fn reclaim_weighs_idle_active_slabs_with_sealed_ones() {
+    // A sealed fill slab and a full active one, then a full upload slab.
+    let fills: Vec<BlockKey> = (16..30).map(key).collect();
+    let uploads: Vec<BlockKey> = (0..7).map(key).collect();
     assert_eq!(
-        (kept(&uploads), kept(&fills)),
-        (0, fills.len()),
+        reclaim_one_slab((&fills, Stream::Fill), (&uploads, Stream::Upload), &fills).await,
+        (fills.len(), 0),
         "the cold upload slab goes, every hot fill stays"
+    );
+}
+
+/// The converse: an idle upload slab of blocks read often, the oldest slab,
+/// outlives a newer sealed fill slab of blocks never read.
+#[tokio::test]
+async fn reclaim_keeps_a_hot_idle_active_slab_over_a_cold_sealed_one() {
+    let uploads: Vec<BlockKey> = (0..7).map(key).collect();
+    // A sealed fill slab and a full active one.
+    let fills: Vec<BlockKey> = (16..30).map(key).collect();
+    assert_eq!(
+        reclaim_one_slab((&uploads, Stream::Upload), (&fills, Stream::Fill), &uploads).await,
+        (uploads.len(), 7),
+        "one cold fill slab goes, every hot upload stays"
     );
 }
 
