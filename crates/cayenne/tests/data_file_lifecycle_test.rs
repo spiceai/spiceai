@@ -909,16 +909,6 @@ impl Process {
             .collect()
     }
 
-    /// [`Self::rows`] after a commit whose outcome is unknown. The dataset
-    /// reads its state back in the background, and a scan that needs its
-    /// catalog state meanwhile waits for that, rather than fail: one scan,
-    /// bounded by 30 s, so a scan refused at once fails the test.
-    async fn rows_after_read_back(&self, name: &str) -> Vec<(i64, i64)> {
-        tokio::time::timeout(Duration::from_secs(30), self.rows(name))
-            .await
-            .expect("the scan answers once the dataset reads its state back, within 30 s")
-    }
-
     async fn rows(&self, name: &str) -> Vec<(i64, i64)> {
         collect_rows(
             self.ctx
@@ -1880,10 +1870,11 @@ async fn a_rolled_back_overwrite_deletes_its_files_and_deletion_vectors() {
 
 /// An overwrite whose commit the store refuses leaves its files to the orphan
 /// sweep of the same process: no commit names them, and the writer no longer
-/// holds them once the commit has failed. The rows are the ones before it.
+/// holds them once the commit has failed. An unresolved outcome fences the old
+/// provider until the runtime reloads it; the replacement serves the old rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
-    let (location, process) = Location::create("orders", false, SessionConfig::new()).await;
+    let (location, mut process) = Location::create("orders", false, SessionConfig::new()).await;
     common::insert_batch(&process.table, batch(0..KEYS, |id| id))
         .await
         .expect("load");
@@ -1916,6 +1907,13 @@ async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
         "the overwrite wrote its snapshot's files"
     );
 
+    let mut reopens = process
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog")
+        .reopen_watch("orders")
+        .expect("the dataset has a reopen watch");
     // Every commit to a log fails before it reaches storage.
     for op in [Op::Cas, Op::Create] {
         process
@@ -1931,10 +1929,64 @@ async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
     );
     // As the sink does on a failed commit: the prepared overwrite is dropped.
     drop(prepared);
+    let refused = process
+        .ctx
+        .sql("SELECT id, v FROM orders ORDER BY id")
+        .await
+        .expect("plan the scan")
+        .collect()
+        .await
+        .expect_err("the unresolved overwrite fences the old provider");
+    assert!(
+        matches!(
+            &refused,
+            datafusion::error::DataFusionError::External(source)
+                if matches!(source.downcast_ref::<cayenne::provider::Error>(),
+                    Some(cayenne::provider::Error::IncompleteWrite { table, .. }) if table == "orders")
+        ),
+        "the scan must report the dataset's unresolved outcome: {refused}"
+    );
     process.faults.clear_rules();
+    tokio::time::timeout(Duration::from_secs(30), reopens.changed())
+        .await
+        .expect("the dataset requests a reload after its log recovers")
+        .expect("the reopen watch stays open");
+
+    // As the runtime does, replace only the provider, retaining the catalog,
+    // session, store and file holds. Discarding those holds could hide a leak
+    // from the failed overwrite and make the orphan sweep pass incorrectly.
+    let pins = process.table.snapshot_dir_pins();
+    process.table.quiesce().await;
+    let table = Arc::new(
+        location
+            .builder(
+                Arc::clone(&process.instance) as Arc<dyn ObjectStore>,
+                Arc::clone(&process.catalog),
+                &process.ctx,
+                "orders",
+                &parked(),
+            )
+            .with_snapshot_dir_pins(pins.clone())
+            .open("orders")
+            .await
+            .expect("reload the provider from its recovered catalog"),
+    );
+    assert!(table.snapshot_dir_pins().is_shared_with(&pins));
+    table.wait_for_orphan_sweep().await;
+    table.init_scan_view_cache();
+    process
+        .ctx
+        .deregister_table("orders")
+        .expect("remove the fenced provider")
+        .expect("the fenced provider is registered");
+    process
+        .ctx
+        .register_table("orders", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replacement provider");
+    process.table = table;
 
     assert_eq!(
-        process.rows_after_read_back("orders").await,
+        process.rows("orders").await,
         (0..KEYS).map(|id| (id, id)).collect::<Vec<_>>(),
         "the failed overwrite changed the rows"
     );

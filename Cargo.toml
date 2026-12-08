@@ -64,6 +64,7 @@ members = [
     "crates/gemini-chat",
     "crates/model-capabilities",
     "crates/ns_lookup",
+    "crates/object-store-cache",
     "crates/object_store_occ",
     "crates/object_store_sim",
     "crates/object_store_spawn",
@@ -77,6 +78,7 @@ members = [
     "crates/runtime-state-location",
     "crates/package",
     "crates/runtime",
+    "crates/runtime-http",
     "crates/runtime-component",
     "crates/runtime-config",
     "crates/runtime-api-types",
@@ -141,6 +143,7 @@ members = [
     "tools/flight-cookie-server/",
     "tools/cayenne-flightsql/",
     "tools/otelpublisher/",
+    "tools/otlp-logs-bench",
     "tools/spicepodschema/",
     "tools/spiceschema",
     "tools/spicepod-validator",
@@ -290,6 +293,7 @@ chacha20poly1305 = "0.11"
 chrono = { path = "crates/chrono" }
 clap = { version = "4.5.60", features = ["derive", "env"] }
 crash-handler = "0.8"
+crc-fast = "1.10.0"
 ctor = "1.0.13"
 clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "9637abb68a4b492f2a8a3d78301b5e97cddc3943", features = [
     "tokio_io",
@@ -363,6 +367,7 @@ logos = "0.16.1"
 # tests; compiled only under `RUSTFLAGS="--cfg cayenne_loom"` (a cfg-gated
 # dev-dependency), so it never enters normal builds.
 loom = "0.7"
+lru = "0.16.4"
 mailparse = "0.16.1"
 moka = { version = "0.12", features = ["future"] }
 mongodb = { version = "3.5.2", features = ["openssl-tls"] }

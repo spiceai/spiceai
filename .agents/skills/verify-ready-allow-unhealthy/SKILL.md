@@ -5,7 +5,7 @@ description: Drive a real `spiced` over HTTP to prove `/v1/ready?allow_unhealthy
 
 # Verify `/v1/ready?allow_unhealthy=true` retry stickiness
 
-Unit tests in `crates/runtime-status` and `crates/runtime/src/http/v1/ready.rs` cover the status tracker. This skill proves the probe a Kubernetes readiness check calls, on a built `spiced`, with a healthy local dataset plus a dataset whose first load fails and retries.
+Unit tests in `crates/runtime-status` and `crates/runtime-http/src/v1/ready.rs` cover the status tracker. This skill proves the probe a Kubernetes readiness check calls, on a built `spiced`, with a healthy local dataset plus a dataset whose first load fails and retries.
 
 Do not treat unit tests or a compile as proof. A claim of before/after needs the same helper on trunk and on the branch, with the commit SHA recorded next to the output.
 

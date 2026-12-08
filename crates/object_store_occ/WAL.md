@@ -146,13 +146,14 @@ python3 -m venv /tmp/wal-oracle
   --artifacts /tmp/wal-e2e-run --slatedb
 ```
 
-The artifact directory must be new for each run. `--slatedb` requires the pinned
-SlateDB 0.17.0 Python package, an independent implementation outside Spice's
-runtime dependencies. Equivalent committed histories compare point state, ordered
-scans, transactional overlays, pinned snapshots and reopen recovery. The oracle
-waits for `await_durable()` before treating a SlateDB commit as durable. It does
-not compare identical abort decisions: SlateDB's finer-grained validation differs
-from this library's whole-head OCC. Concurrent CAS and atomicity are checked by
+The artifact directory must be new for each run. `--slatedb` requires the SlateDB
+Python package at the version `test/object_store_occ/requirements.in` pins, an
+independent implementation outside Spice's runtime dependencies. Equivalent
+committed histories compare point state, ordered scans, transactional overlays,
+pinned snapshots and reopen recovery. The oracle waits for `await_durable()`
+before treating a SlateDB commit as durable. It does not compare identical abort
+decisions: SlateDB's finer-grained validation differs from this library's
+whole-head OCC. Concurrent CAS and atomicity are checked by
 separate multi-process histories.
 
 For three independent implementations, start a local Redis service (or use an
@@ -176,10 +177,11 @@ and deletes. Checkpoints and no-op publications have no Redis counterpart.
 Historical snapshots and uncommitted overlays remain WAL/SlateDB comparisons;
 Redis client reconnect checks do not qualify Redis crash recovery or durability.
 
-The Redis oracle uses pinned redis-py 6.4.0, creates a unique hash per history,
-records version, requests and results in JSONL, and deletes only that hash on
-exit. It never flushes the service or restarts an existing server. Passing
-`--redis-url` requires Redis to be available; a missing oracle fails the run.
+The Redis oracle uses the redis-py version `requirements.in` pins, creates a
+unique hash per history, records versions, requests and results in JSONL, and
+deletes only that hash on exit. It never flushes the service or restarts an
+existing server. Passing `--redis-url` requires Redis to be available; a missing
+oracle fails the run.
 
 By default each history keeps its WAL in a local directory under the artifacts.
 `--store s3://bucket/prefix` runs every history through the S3 client instead,

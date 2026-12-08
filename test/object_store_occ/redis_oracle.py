@@ -18,8 +18,7 @@ class RedisOracle:
     def __init__(self, url, artifacts, name):
         from redis import Redis
 
-        version = importlib.metadata.version("redis")
-        assert version == "6.4.0", f"expected redis-py 6.4.0, found {version}"
+        self.client_version = importlib.metadata.version("redis")
         self.client = Redis.from_url(
             url, decode_responses=False, socket_timeout=10, socket_connect_timeout=10,
         )
@@ -35,8 +34,8 @@ class RedisOracle:
             assert self.client.ping()
             version = self.client.info("server")["redis_version"]
             assert not self.client.exists(self.key), "oracle namespace already exists"
-            self.record(server_version=version, client_version="6.4.0", domain=self.key)
-            print(f"independent oracle: Redis {version} (redis-py 6.4.0)", flush=True)
+            self.record(server_version=version, client_version=self.client_version, domain=self.key)
+            print(f"independent oracle: Redis {version} (redis-py {self.client_version})", flush=True)
             return self
         except BaseException:
             self.client.close()

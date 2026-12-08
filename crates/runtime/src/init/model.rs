@@ -105,7 +105,7 @@ fn with_redirect_cause(name: &str, source: Option<&ModelSource>, err: Error) -> 
 }
 
 impl Runtime {
-    pub(crate) async fn load_models(self: Arc<Self>) {
+    pub async fn load_models(self: Arc<Self>) {
         // A copy, not the read guard: once a spicepod reload waits to swap the app, every later
         // read of it waits too, a load's own lookup of its tools included.
         let app = self.read_app().await;
@@ -183,7 +183,7 @@ impl Runtime {
         tracing::info!(
             "Loading model [{}] from {}...",
             m.name,
-            crate::http::v1::redact_source_credentials(&m.from)
+            redact::redact_source_credentials(&m.from)
         );
 
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
