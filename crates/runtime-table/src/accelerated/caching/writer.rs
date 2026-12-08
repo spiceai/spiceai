@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, OnceLock, Weak,
@@ -284,6 +285,52 @@ pub struct CacheSinkWriter {
 struct CacheFreshness {
     revision: AtomicU64,
     claims: OnceLock<InFlightRevalidations>,
+    publications: parking_lot::Mutex<RecentPublications>,
+}
+
+/// How many recent publications [`RecentPublications`] remembers by key.
+const REMEMBERED_PUBLICATIONS: usize = 1024;
+
+/// The revision that each recently published claim key last produced, keyed by
+/// a hash of the claim key. A hash collision only reports a publication that
+/// did not happen.
+#[derive(Default)]
+struct RecentPublications {
+    order: VecDeque<(u64, u64)>,
+    latest: HashMap<u64, u64>,
+    /// The newest revision no longer remembered.
+    forgotten: u64,
+}
+
+impl RecentPublications {
+    fn record(&mut self, key: u64, revision: u64) {
+        self.latest.insert(key, revision);
+        self.order.push_back((revision, key));
+        if self.order.len() > REMEMBERED_PUBLICATIONS
+            && let Some((revision, key)) = self.order.pop_front()
+        {
+            if self.latest.get(&key) == Some(&revision) {
+                self.latest.remove(&key);
+            }
+            self.forgotten = self.forgotten.max(revision);
+        }
+    }
+
+    /// Whether `key` may have been published after revision `observed`. An
+    /// observation older than every remembered publication answers yes.
+    fn published_since(&self, key: u64, observed: u64) -> bool {
+        observed < self.forgotten
+            || self
+                .latest
+                .get(&key)
+                .is_some_and(|revision| *revision > observed)
+    }
+}
+
+fn claim_key_hash(key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl CacheFreshness {
@@ -307,24 +354,39 @@ impl CacheFreshness {
             && observation
                 .is_some_and(|revision| revision == self.revision.load(Ordering::Acquire));
     }
+
+    fn published_since(&self, key: &str, observed: u64) -> bool {
+        // A publication advances the revision before it releases its key.
+        self.revision.load(Ordering::Acquire) != observed
+            && self
+                .publications
+                .lock()
+                .published_since(claim_key_hash(key), observed)
+    }
 }
 
 /// Invalidates observations before releasing a claim, including when an
 /// accepted callback or a refused admission is dropped without invocation.
 struct CachePublication {
     freshness: Arc<CacheFreshness>,
-    _claim: CacheKeyClaim,
+    claim: CacheKeyClaim,
     _reservation: MemoryReservation,
 }
 
 impl Drop for CachePublication {
     fn drop(&mut self) {
-        let _ =
+        // Revisions are recorded in the order they are produced.
+        let mut publications = self.freshness.publications.lock();
+        let previous =
             self.freshness
                 .revision
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
                     Some(revision.saturating_add(1))
                 });
+        let revision = previous
+            .unwrap_or_else(|revision| revision)
+            .saturating_add(1);
+        publications.record(claim_key_hash(self.claim.key()), revision);
     }
 }
 
@@ -401,6 +463,18 @@ impl CacheWriteSender {
             writer
                 .freshness
                 .confirm_empty_scan(writer.scan_revision, claim);
+        }
+    }
+
+    /// Whether a write for `claim`'s key landed after this writer observed
+    /// storage, so an empty read planned under that observation may have
+    /// missed the write's rows.
+    pub(super) fn key_published_since_scan(&self, claim: &CacheKeyClaim) -> bool {
+        match self {
+            Self::Sink(writer) => writer
+                .scan_revision
+                .is_some_and(|observed| writer.freshness.published_since(claim.key(), observed)),
+            Self::Batched(_) => false,
         }
     }
 
@@ -950,7 +1024,7 @@ impl CacheSinkWriter {
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let publication = CachePublication {
             freshness: Arc::clone(&self.freshness),
-            _claim: claim,
+            claim,
             _reservation: reservation,
         };
         let completion = Box::new(move |result: Result<()>| {
@@ -1615,7 +1689,7 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         CachePublication {
             freshness: Arc::clone(freshness),
-            _claim: claim,
+            claim,
             _reservation: MemoryConsumer::new("cache publication test").register(&pool),
         }
     }
@@ -2350,6 +2424,35 @@ mod tests {
         let map = InFlightRevalidations::default();
         drop(publication(&freshness, claim(&map, "request")));
         assert_eq!(freshness.observe(), None);
+    }
+
+    #[test]
+    fn publication_is_reported_only_for_its_own_key_after_the_observation() {
+        let freshness = Arc::new(CacheFreshness::default());
+        let map = InFlightRevalidations::default();
+        drop(publication(&freshness, claim(&map, "earlier")));
+        let observed = freshness.observe().expect("an observation");
+        assert!(!freshness.published_since("earlier", observed));
+        drop(publication(&freshness, claim(&map, "request")));
+        assert!(freshness.published_since("request", observed));
+        assert!(!freshness.published_since("other", observed));
+        assert!(!freshness.published_since("earlier", observed));
+    }
+
+    #[test]
+    fn observation_older_than_remembered_publications_assumes_every_key_published() {
+        let freshness = Arc::new(CacheFreshness::default());
+        let map = InFlightRevalidations::default();
+        let observed = freshness.observe().expect("an observation");
+        for index in 0..=REMEMBERED_PUBLICATIONS {
+            drop(publication(
+                &freshness,
+                claim(&map, &format!("request-{index}")),
+            ));
+        }
+        assert!(freshness.published_since("never published", observed));
+        let recent = freshness.observe().expect("an observation");
+        assert!(!freshness.published_since("never published", recent));
     }
 
     #[test]
