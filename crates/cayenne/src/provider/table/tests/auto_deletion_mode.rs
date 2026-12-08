@@ -960,7 +960,7 @@ async fn a_keyset_checked_out_before_the_switch_records_no_position_delete_after
 
 /// The whole-table reclaim of an auto table on position deletes takes no permit
 /// from the process-global encode budget, so a write never waits out its encode.
-/// Here a writer holds the budget's only permit while the reclaim runs; holding a
+/// Here a writer holds the whole budget while the reclaim runs; holding a
 /// permit itself, the reclaim would wait for that writer, and a writer asking for
 /// the budget's whole width would wait for the reclaim.
 #[tokio::test]
@@ -975,7 +975,10 @@ async fn an_auto_tables_position_reclaim_takes_no_encode_permit() {
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
         .await;
-    crate::provider::write_budget::set_global_encode_concurrency(1);
+    // A budget of 2, held whole by a writer: on a budget of 1 a maintenance
+    // write takes no permit of the budget (`maintenance_main_cap`), so that
+    // would not tell an exempt reclaim from a maintenance one.
+    crate::provider::write_budget::set_global_encode_concurrency(2);
     let _installed = InstalledBudget;
 
     let name = "auto_reclaim_unbudgeted";
@@ -999,7 +1002,7 @@ async fn an_auto_tables_position_reclaim_takes_no_encode_permit() {
     );
 
     let held = crate::provider::write_budget::acquire_encode_permits(
-        1,
+        2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
     )
@@ -1427,7 +1430,7 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
 /// The whole-table reclaim of an auto table on key deletes takes no permit from
 /// the process-global encode budget either, while what it rewrites is within the
 /// bound: here a table that keeps key deletes from the start, as on a small host,
-/// seeded by an overwrite. A writer holds the budget's only permit while the
+/// seeded by an overwrite. A writer holds the whole budget while the
 /// reclaim runs; holding a permit itself, the reclaim would wait for that writer.
 #[tokio::test]
 async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_permit() {
@@ -1441,7 +1444,10 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
         .await;
-    crate::provider::write_budget::set_global_encode_concurrency(1);
+    // A budget of 2, held whole by a writer: on a budget of 1 a maintenance
+    // write takes no permit of the budget (`maintenance_main_cap`), so that
+    // would not tell an exempt reclaim from a maintenance one.
+    crate::provider::write_budget::set_global_encode_concurrency(2);
     let _installed = InstalledBudget;
 
     let name = "auto_key_reclaim_unbudgeted";
@@ -1461,7 +1467,7 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
     );
 
     let held = crate::provider::write_budget::acquire_encode_permits(
-        1,
+        2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
     )
@@ -1491,8 +1497,8 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
 
 /// The whole-table reclaim of an auto table past its bound takes no permit from
 /// the encode budget either: here a table that keeps key deletes from the start,
-/// seeded by an overwrite to past a 32 KiB bound. A writer holds the budget's only
-/// permit while the reclaim runs; holding a permit itself, the reclaim would make
+/// seeded by an overwrite to past a 32 KiB bound. A writer holds the whole budget
+/// while the reclaim runs; holding a permit itself, the reclaim would make
 /// every write that asks for the budget's whole width wait out its encode, for as
 /// long as the table takes to rewrite.
 #[tokio::test]
@@ -1507,7 +1513,10 @@ async fn an_auto_tables_reclaim_past_its_bound_takes_no_encode_permit() {
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
         .await;
-    crate::provider::write_budget::set_global_encode_concurrency(1);
+    // A budget of 2, held whole by a writer: on a budget of 1 a maintenance
+    // write takes no permit of the budget (`maintenance_main_cap`), so that
+    // would not tell an exempt reclaim from a maintenance one.
+    crate::provider::write_budget::set_global_encode_concurrency(2);
     let _installed = InstalledBudget;
 
     let name = "auto_key_reclaim_past_bound_unbudgeted";
@@ -1557,7 +1566,7 @@ async fn an_auto_tables_reclaim_past_its_bound_takes_no_encode_permit() {
     );
 
     let held = crate::provider::write_budget::acquire_encode_permits(
-        1,
+        2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
     )

@@ -5972,6 +5972,60 @@ impl ProtectedMergeSelection {
     }
 }
 
+/// Bytes of in-memory Arrow input one encode shard of a write is sized for:
+/// `target_size / 16`, floored at 16 MiB and capped at `target_size` (see
+/// [`CayenneTableProvider::snapshot_shard_count`]). `target_size_bytes` is
+/// derived from a configured MiB value and is never 0, but a 0 is guarded so a
+/// misconfiguration cannot divide by zero.
+fn encode_shard_unit_bytes(target_size_bytes: usize) -> u64 {
+    const MIN_ENCODE_SHARD_BYTES: u64 = 16 * 1024 * 1024;
+    let target = u64::try_from(target_size_bytes).unwrap_or(u64::MAX).max(1);
+    (target / 16).clamp(MIN_ENCODE_SHARD_BYTES.min(target), target)
+}
+
+/// `stream` with its in-memory size measured when it is small: its batches are
+/// read ahead until they reach `limit_bytes` or the stream ends. A stream that
+/// ends first comes back as the batches read with their size; a larger one
+/// comes back as the batches read followed by the rest of the stream, with no
+/// size, as an unmeasured write would. An error ends the read-ahead and is
+/// handed on in its place, so the write fails on it as it would have.
+///
+/// Holds at most `limit_bytes` plus one batch, and nothing is read twice.
+async fn measure_small_input(
+    mut stream: SendableRecordBatchStream,
+    limit_bytes: u64,
+) -> (SendableRecordBatchStream, Option<u64>) {
+    let schema = stream.schema();
+    let mut head: Vec<datafusion::error::Result<RecordBatch>> = Vec::new();
+    let mut bytes = 0_u64;
+    loop {
+        match stream.next().await {
+            None => {
+                let head = futures::stream::iter(head);
+                return (
+                    Box::pin(RecordBatchStreamAdapter::new(schema, head)),
+                    Some(bytes),
+                );
+            }
+            Some(Ok(batch)) => {
+                bytes = bytes.saturating_add(
+                    u64::try_from(batch.get_array_memory_size()).unwrap_or(u64::MAX),
+                );
+                head.push(Ok(batch));
+                if bytes >= limit_bytes {
+                    break;
+                }
+            }
+            Some(Err(error)) => {
+                head.push(Err(error));
+                break;
+            }
+        }
+    }
+    let rest = futures::stream::iter(head).chain(stream);
+    (Box::pin(RecordBatchStreamAdapter::new(schema, rest)), None)
+}
+
 /// Whether a write may fan its encode across shards at all.
 ///
 /// The partition count a caller passes alongside this is a *hint*: ordinary
@@ -14458,14 +14512,39 @@ impl CayenneTableProvider {
         // would stall other tables' encodes for the duration.
         self.ensure_local_snapshot_dir(snapshot_id).await?;
 
+        // A delta write that names no size is measured when it is small, so it
+        // asks the shared encode budget for the shards its size needs rather
+        // than the table's whole write concurrency. Unmeasured, a staged batch
+        // of a few hundred KiB asked for 4 permits: on a budget of 7 only one
+        // such write could hold its permits at a time, so writes into every
+        // table queued behind each other while the host sat idle (OTLP staging
+        // on 9 cores: 1,502 staged writes waited 114 s for permits, at 0.32
+        // cores busy). Two encode units are read ahead at most, the size below
+        // which the count is one shard; a larger write keeps the configured
+        // concurrency, as before. Read before the permits are acquired, so
+        // nothing is held while the input is produced.
+        let (stream, estimated_bytes) = if estimated_bytes.is_none()
+            && write_class == super::delta_encoding::WriteClass::Delta
+            && matches!(fan_out, EncodeFanOut::Sized)
+            && self.snapshot_write_concurrency(target_partitions) > 1
+        {
+            measure_small_input(
+                stream,
+                encode_shard_unit_bytes(target_size_bytes).saturating_mul(2),
+            )
+            .await
+        } else {
+            (stream, estimated_bytes)
+        };
+
         // Bound aggregate encode concurrency across all tables. Per-table
         // `cayenne_write_concurrency` is sized in isolation (a conservative unset
         // default of `DEFAULT_WRITE_CONCURRENCY`, but raisable per table), so
         // simultaneous CDC writes across a fleet of tables would otherwise sum and
         // oversubscribe the machine. Acquire this write's
         // shard permits from the process-global budget before sharding the
-        // encode, held until the write completes. No-op (ungated) when no budget
-        // is installed (unit tests, embedders). See `write_budget`.
+        // encode, held while it encodes. No-op (ungated) when no budget is
+        // installed (unit tests, embedders). See `write_budget`.
         let shard_count = self
             .snapshot_shard_count(
                 target_partitions,
@@ -14525,6 +14604,12 @@ impl CayenneTableProvider {
                 .max(1),
             super::delta_encoding::WriteClass::Maintenance => shard_count,
         };
+        // The permits pay for encoding, not for waiting on the object store: the
+        // sink releases them once every encode shard has encoded its last file,
+        // before that file's last upload step (see `write_budget`). Whatever
+        // the sink does not release early is released below once the write is
+        // done, or dropped with the plan if the write fails.
+        let encode_lease = encode_permits.map(vortex_datafusion::EncodeLease::new);
 
         // Construct snapshot directory URL. An append writing at its final keys
         // writes into the snapshot directory it commits to.
@@ -14601,6 +14686,10 @@ impl CayenneTableProvider {
             Arc::new(write_format.with_file_upload(FileUpload::SinglePutWhenSmall))
         } else {
             write_format
+        };
+        let write_format = match &encode_lease {
+            Some(lease) => Arc::new(write_format.with_encode_lease(lease.clone())),
+            None => write_format,
         };
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
@@ -14820,6 +14909,10 @@ impl CayenneTableProvider {
         };
 
         collect(insert_plan, session_state.task_ctx()).await?;
+        // Nothing after this encodes.
+        if let Some(lease) = &encode_lease {
+            lease.release();
+        }
 
         let total_rows = total_rows_written.load(Ordering::Relaxed);
         // Files added ≈ number of concurrent shard writers (each writes ≥1 file
@@ -15129,9 +15222,7 @@ impl CayenneTableProvider {
             // that biases this toward more shards. `target_size_bytes` is
             // derived from a configured MiB value and is never 0, but
             // guard against it so a misconfiguration can't divide-by-zero.
-            const MIN_ENCODE_SHARD_BYTES: u64 = 16 * 1024 * 1024;
-            let target = u64::try_from(target_size_bytes).unwrap_or(u64::MAX).max(1);
-            let unit = (target / 16).clamp(MIN_ENCODE_SHARD_BYTES.min(target), target);
+            let unit = encode_shard_unit_bytes(target_size_bytes);
             let files = (bytes / unit).max(1);
             let upper = u64::try_from(write_concurrency).unwrap_or(u64::MAX);
             let shards = usize::try_from(files.min(upper)).unwrap_or(write_concurrency);

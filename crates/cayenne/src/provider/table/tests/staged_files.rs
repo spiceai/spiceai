@@ -3375,3 +3375,237 @@ async fn a_record_of_several_batches_failing_before_its_head_write_resolves_on_r
 async fn a_record_of_several_batches_failing_after_its_head_write_resolves_on_resend() {
     a_failed_record_of_several_batches_resolves_on_resend("staged_record_failed_after", true).await;
 }
+
+/// Removes the process-global encode budget a test installed, when dropped.
+struct InstalledEncodeBudget;
+
+impl Drop for InstalledEncodeBudget {
+    fn drop(&mut self) {
+        crate::provider::write_budget::clear_global_encode_budget();
+    }
+}
+
+/// A store that holds the next PUT of a data file until released, and says
+/// when that PUT has arrived.
+#[derive(Debug)]
+struct HeldDataPut {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+impl HeldDataPut {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            arrived: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    /// Hold the next PUT of a `.vortex` file.
+    fn hold_next(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+impl std::fmt::Display for HeldDataPut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldDataPut")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for HeldDataPut {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if location.extension() == Some("vortex")
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.arrived.notify_one();
+            self.release
+                .acquire()
+                .await
+                .expect("the release semaphore is never closed")
+                .forget();
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// An encode permit pays for encoding, not for the upload: on a budget of one
+/// permit, a second staged write encodes and uploads while the first one's
+/// file is still on its way to the store. Held across the upload, the permit
+/// made the second wait out the first's PUT. Both batches then commit, and the
+/// table holds each row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_write_holds_no_encode_permit_while_its_file_uploads() {
+    // Dropped after `_installed`, which removes the budget first.
+    let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
+        .lock()
+        .await;
+    crate::provider::write_budget::set_global_encode_concurrency(1);
+    let _installed = InstalledEncodeBudget;
+
+    let ctx = SessionContext::new();
+    let store = Arc::new(HeldDataPut::new(Arc::new(InMemory::new())));
+    let fixture = Fixture::in_bucket(
+        "staged_upload_holds_no_permit",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+
+    store.hold_next();
+    let first = fixture.stage(&[1, 2, 3]);
+    tokio::pin!(first);
+    tokio::select! {
+        _ = &mut first => panic!("the first write finished while its file's PUT is held"),
+        () = store.arrived.notified() => {}
+    }
+    let second = tokio::time::timeout(Duration::from_secs(10), fixture.stage(&[4, 5, 6]))
+        .await
+        .expect("the second write waited for the encode permit the first held while uploading");
+    store.release();
+    let first = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the first write finishes once its PUT is released");
+
+    fixture.commit(first).await;
+    fixture.commit(second).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of(1..=6),
+        "each staged row once"
+    );
+}
+
+/// A small staged write asks the encode budget for the shards its size needs,
+/// one, not the table's whole write concurrency. Asking for 4 of a budget
+/// another writer holds 3 of, it waited out `DELTA_FULL_WIDTH_WAIT` for its
+/// full width before taking the one permit free, and on a budget of 7 only one
+/// such write could run at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_staged_write_asks_for_one_encode_shard() {
+    // Dropped after `_installed`, which removes the budget first.
+    let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
+        .lock()
+        .await;
+    crate::provider::write_budget::set_global_encode_concurrency(4);
+    let _installed = InstalledEncodeBudget;
+
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_small_write_shards", &ctx).await;
+    assert_eq!(
+        fixture.provider.snapshot_write_concurrency(4),
+        4,
+        "premise: the table's writes may fan out to 4 encode shards"
+    );
+    let held = crate::provider::write_budget::acquire_encode_permits(
+        3,
+        crate::provider::delta_encoding::WriteClass::Delta,
+        false,
+    )
+    .await
+    .expect("the budget is installed");
+
+    let ids = [1, 2, 3];
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::stream::iter(vec![Ok(id_value_batch(schema(), &ids, &values))]),
+    ));
+    let start = std::time::Instant::now();
+    let batch = fixture
+        .provider
+        .stage_append_files(
+            stream,
+            4,
+            StagedBatchId {
+                slice: "small".to_string(),
+                number: 1,
+            },
+        )
+        .await
+        .expect("stage the batch");
+    let elapsed = start.elapsed();
+    drop(held);
+
+    assert_eq!(
+        unpack_write_shape(
+            fixture
+                .provider
+                .last_write_shape
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        (1, WriteShapeDecision::SizeBounded),
+        "the write is sized by its bytes, to one shard"
+    );
+    assert!(
+        elapsed < crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
+        "the write waited {elapsed:?} for permits it did not need"
+    );
+    fixture.commit(batch).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of(ids),
+    );
+}
