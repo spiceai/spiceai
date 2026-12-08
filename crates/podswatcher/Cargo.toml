@@ -12,7 +12,7 @@ version.workspace = true
 notify = "8.2.0"
 parking_lot.workspace = true
 spicepod = { path = "../spicepod" }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
