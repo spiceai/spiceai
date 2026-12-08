@@ -74,7 +74,7 @@ impl DebeziumCheckpointStore for SqliteDebeziumCheckpointStore {
             return Ok(Some(stored));
         }
         self.upsert(checkpoint).await?;
-        Ok(Some(checkpoint.clone()))
+        self.get().await
     }
 
     async fn upsert(&self, checkpoint: &DebeziumCheckpoint) -> Result<(), CheckpointError> {

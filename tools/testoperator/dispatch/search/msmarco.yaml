@@ -1,3 +1,9 @@
+# The model2vec and hybrid runs do not finish within the per-run timeout, and the
+# full-text run is slow, so these runs hold the search dispatch's concurrency slots
+# for hours and the other corpora do not run. Only a dispatch with
+# `--schedule manual` runs this file. To put it back in the scheduled search
+# dispatch, remove the `schedule` key.
+schedule: manual
 tests:
   # The 1.7 GB corpus now downloads from Hugging Face inside the ready wait, so allow 1 hour.
   search:
