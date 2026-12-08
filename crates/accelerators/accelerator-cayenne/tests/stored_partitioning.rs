@@ -128,11 +128,30 @@ async fn table_configured(
             datafusion_table_providers::util::column_reference::ColumnReference::try_from(key)
                 .expect("valid column reference")
         }),
+        // Named as a Spicepod names them: `{name: expression}` by its name, a column by
+        // itself, any other expression `expr{i}`.
         partition_by: partition_by
             .iter()
-            .map(|column| spicepod::partitioning::PartitionedBy {
-                name: (*column).to_string(),
-                expression: (*column).to_string(),
+            .enumerate()
+            .map(|(i, entry)| {
+                if let Some((name, expression)) = entry
+                    .strip_prefix('{')
+                    .and_then(|entry| entry.strip_suffix('}'))
+                    .and_then(|entry| entry.split_once(": "))
+                {
+                    return spicepod::partitioning::PartitionedBy {
+                        name: name.to_string(),
+                        expression: expression.to_string(),
+                    };
+                }
+                spicepod::partitioning::PartitionedBy {
+                    name: if entry.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        (*entry).to_string()
+                    } else {
+                        format!("expr{i}")
+                    },
+                    expression: (*entry).to_string(),
+                }
             })
             .collect(),
         params: [
@@ -577,7 +596,7 @@ async fn partitioning_unpartitioned_data_is_refused() {
     .expect_err("unpartitioned data must not open as a partitioned table");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [w]'"
+            "dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [\"w\"]'"
         ),
         "{error}"
     );
@@ -604,12 +623,12 @@ async fn unpartitioning_partitioned_data_is_refused() {
         .expect_err("partitioned data must not open as an unpartitioned table");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written partitioned by [w], but the dataset now sets no 'partition_by'"
+            "dataset t (cayenne): its acceleration data was written with 'partition_by: [\"w\"]', but the dataset now sets no 'partition_by'"
         ),
         "{error}"
     );
     assert!(
-        error.contains("restore the 'partition_by' it was written with"),
+        error.contains("To keep using the existing data, set 'partition_by: [\"w\"]'"),
         "{error}"
     );
 }
@@ -629,7 +648,7 @@ async fn repartitioning_partitioned_data_is_refused() {
     .expect_err("data partitioned by w must not open partitioned by v");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written partitioned by [w], but the dataset now sets 'partition_by: [v]'"
+            "dataset t (cayenne): its acceleration data was written with 'partition_by: [\"w\"]', but the dataset now sets 'partition_by: [\"v\"]'"
         ),
         "{error}"
     );
@@ -640,9 +659,9 @@ async fn repartitioning_partitioned_data_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repartitioning_a_full_refresh_acceleration_rebuilds_it() {
     for (stored, configured, change) in [
-        (&[][..], &["w"][..], "none -> ['w']"),
-        (&["w"][..], &[][..], "['w'] -> none"),
-        (&["w"][..], &["v"][..], "['w'] -> ['v']"),
+        (&[][..], &["w"][..], r#"none -> ["w"]"#),
+        (&["w"][..], &[][..], r#"["w"] -> none"#),
+        (&["w"][..], &["v"][..], r#"["w"] -> ["v"]"#),
     ] {
         let dir = tempfile::tempdir().expect("dir");
         store(dir.path(), stored).await;
@@ -683,7 +702,7 @@ async fn a_held_repartitioning_is_refused_until_the_source_can_be_read() {
     .expect_err("a held rebuild must not open unpartitioned data as partitioned");
     assert_eq!(
         error,
-        "Acceleration creation failed: Failed to load dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [w]'. Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet. To keep using the existing data, remove 'partition_by'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+        "Acceleration creation failed: Failed to load dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [\"w\"]'. Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet. To keep using the existing data, remove 'partition_by'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
     );
 
     let ctx = SessionContext::new();
@@ -691,5 +710,340 @@ async fn a_held_repartitioning_is_refused_until_the_source_can_be_read() {
         .await
         .expect("the stored data reopens under its own partitioning");
     ctx.register_table("t", table).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+}
+
+/// The `partition_by` expressions `t`'s stored table records, read from its metastore
+/// row.
+async fn recorded_partition_by(dir: &Path) -> Option<Vec<String>> {
+    let db = dir.join("metadata").join("cayenne.db");
+    tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(db).expect("open the metastore");
+        let json: String = connection
+            .query_row(
+                "SELECT vortex_config_json FROM cayenne_table WHERE table_name = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("t's stored configuration");
+        let config: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        config.get("partition_by").map(|expressions| {
+            serde_json::from_value(expressions.clone()).expect("a list of expressions")
+        })
+    })
+    .await
+    .expect("read the metastore")
+}
+
+/// Removes the recorded `partition_by` expressions from `t`'s stored table, as a table
+/// written before they were recorded has none.
+async fn forget_partition_by(dir: &Path) {
+    let db = dir.join("metadata").join("cayenne.db");
+    tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(db).expect("open the metastore");
+        let json: String = connection
+            .query_row(
+                "SELECT vortex_config_json FROM cayenne_table WHERE table_name = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("t's stored configuration");
+        let mut config: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        config
+            .as_object_mut()
+            .expect("a JSON object")
+            .remove("partition_by")
+            .expect("the expressions are recorded on create");
+        connection
+            .execute(
+                "UPDATE cayenne_table SET vortex_config_json = ?1 WHERE table_name = 't'",
+                [config.to_string()],
+            )
+            .expect("update t's stored configuration");
+    })
+    .await
+    .expect("write the metastore");
+}
+
+/// A partition records only its label, so `id % 2` and `id % 3` are both
+/// `expr0` there. A table written before its expressions were recorded takes the
+/// dataset's on its first open that its partitions match, and from then on a different
+/// expression under the same label is refused, or rebuilt under `refresh_mode: full`,
+/// rather than pruning its partitions by an expression they were not written with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_without_recorded_expressions_records_them_on_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["id % 2"]).await;
+    forget_partition_by(dir.path()).await;
+    assert_eq!(recorded_partition_by(dir.path()).await, None);
+
+    let ctx = SessionContext::new();
+    let reopened = table(&ctx, dir.path(), &["id % 2"], RefreshMode::Append)
+        .await
+        .expect("a table with nothing recorded opens");
+    ctx.register_table("t", reopened).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["id % 2".to_string()]),
+        "the open records the dataset's expressions"
+    );
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 3"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect_err("a changed expression under the same label must not open");
+    assert!(
+        error.contains(
+            "dataset t (cayenne): its acceleration data was written with 'partition_by: [\"id % 2\"]', but the dataset now sets 'partition_by: [\"id % 3\"]'"
+        ),
+        "{error}"
+    );
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 3"],
+        RefreshMode::Full,
+    )
+    .await
+    .expect_err("a changed expression under the same label must not open");
+    assert_eq!(
+        error,
+        "the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: [\"id % 2\"] -> [\"id % 3\"])"
+    );
+}
+
+/// An open refused because the stored partitions carry other labels records nothing:
+/// recording the partitioning it was refused for would refuse the one the data was
+/// written with too, which the refusal tells the operator to restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_refused_for_its_partitioning_records_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["w"]).await;
+    forget_partition_by(dir.path()).await;
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["v"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect_err("data partitioned by w must not open partitioned by v");
+    assert!(
+        error.contains("its acceleration data was written partitioned by [w]"),
+        "{error}"
+    );
+    assert_eq!(recorded_partition_by(dir.path()).await, None);
+
+    let ctx = SessionContext::new();
+    let restored = table(&ctx, dir.path(), &["w"], RefreshMode::Append)
+        .await
+        .expect("restoring the stored partitioning opens the table");
+    ctx.register_table("t", restored).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["w".to_string()])
+    );
+}
+
+/// A table with nothing recorded records the dataset's expressions only once its
+/// partitions have opened under them. Here the stored partitions hold string values
+/// (`x1`, `x2`) and the dataset now partitions by an integer expression under the same
+/// label, which cannot read those values, so the open fails after the label check
+/// passed. Recording the expressions it failed for would refuse the ones
+/// the data was written with when they are restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_that_fails_after_the_label_check_records_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["concat('x', cast(id as varchar))"]).await;
+    forget_partition_by(dir.path()).await;
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 2"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect_err("string partition values must not open under an integer expression");
+    // The label check passed: the open failed reading the stored partition values.
+    assert!(
+        error.ends_with(
+            "Failed to infer accelerated partitions: Failed to parse partition key: partition value type tag 'utf8_view' does not match expected type 'i64'"
+        ),
+        "{error}"
+    );
+    assert_eq!(recorded_partition_by(dir.path()).await, None, "{error}");
+
+    let ctx = SessionContext::new();
+    let restored = table(
+        &ctx,
+        dir.path(),
+        &["concat('x', cast(id as varchar))"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("restoring the stored partitioning opens the table");
+    ctx.register_table("t", restored).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["concat('x', cast(id as varchar))".to_string()])
+    );
+}
+
+/// Opening a table without `partition_by` clears the expressions it recorded, so the
+/// record names the expressions the table last opened under. Here `t` is created
+/// partitioned by `id % 2` but never written, then opened unpartitioned: adding a
+/// different expression under the same label afterwards must open, as no row was
+/// written under `id % 2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_and_readding_partition_by_on_an_empty_table_opens() {
+    let dir = tempfile::tempdir().expect("dir");
+    table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 2"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("an empty partitioned table opens");
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["id % 2".to_string()])
+    );
+
+    table(&SessionContext::new(), dir.path(), &[], RefreshMode::Append)
+        .await
+        .expect("an empty table opens without partition_by");
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        None,
+        "an unpartitioned open clears the recorded expressions"
+    );
+
+    let ctx = SessionContext::new();
+    let readded = table(&ctx, dir.path(), &["id % 3"], RefreshMode::Append)
+        .await
+        .expect("a table with no rows written under `id % 2` opens under `id % 3`");
+    ctx.register_table("t", readded).expect("register");
+    ctx.sql("INSERT INTO t VALUES (1, 0, 0), (2, 1, 0)")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("insert");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["id % 3".to_string()])
+    );
+}
+
+/// As above, but rows are written while `t` is unpartitioned. Adding `partition_by`
+/// then is refused for the unpartitioned rows, with advice to remove it, never with
+/// advice to restore the expression `t` was created with, which would be refused too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readding_partition_by_over_unpartitioned_rows_is_refused_as_unpartitioned() {
+    let dir = tempfile::tempdir().expect("dir");
+    table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 2"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("an empty partitioned table opens");
+    store(dir.path(), &[]).await;
+    assert_eq!(recorded_partition_by(dir.path()).await, None);
+
+    for configured in ["id % 3", "id % 2"] {
+        let error = table(
+            &SessionContext::new(),
+            dir.path(),
+            &[configured],
+            RefreshMode::Append,
+        )
+        .await
+        .expect_err("unpartitioned rows must not open as a partitioned table");
+        assert!(
+            error.contains(&format!(
+                "dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [\"{configured}\"]'"
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("To keep using the existing data, remove 'partition_by'"),
+            "{error}"
+        );
+    }
+}
+
+/// A refusal names each stored `partition_by` entry with its name and expression, as
+/// the dataset writes them, whether the expression, the name or both changed: setting
+/// that `partition_by` is the one step that reopens the stored data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_names_the_stored_partition_by_entries() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["{old_key: id % 2}"]).await;
+    let data_dir = format!("{}/data/t/", dir.path().display());
+    let metadata_dir = dir.path().join("metadata");
+
+    for (configured, entry) in [
+        ("{new_key: id % 3}", r#"{"new_key": "id % 3"}"#),
+        ("{new_key: id % 2}", r#"{"new_key": "id % 2"}"#),
+        ("id % 2", r#""id % 2""#),
+    ] {
+        let error = table(
+            &SessionContext::new(),
+            dir.path(),
+            &[configured],
+            RefreshMode::Append,
+        )
+        .await
+        .expect_err("a changed partition_by entry must not open the stored data");
+        assert_eq!(
+            error,
+            format!(
+                "Acceleration creation failed: Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{\"old_key\": \"id % 2\"}}]', but the dataset now sets 'partition_by: [{entry}]'. Cayenne does not re-partition existing acceleration data. To keep using the existing data, set 'partition_by: [{{\"old_key\": \"id % 2\"}}]'. To apply the new 'partition_by' instead, stop Spice, delete the acceleration data directory '{}' and the Cayenne metastore directory '{}', then start Spice to reload the dataset from the source. Other Cayenne datasets that use this metastore also reload from their sources. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+                data_dir,
+                metadata_dir.display()
+            )
+        );
+
+        let error = table_with(
+            &SessionContext::new(),
+            dir.path(),
+            &[configured],
+            RefreshMode::Full,
+            SettingsRebuild::HeldUntilSourceReadable,
+        )
+        .await
+        .expect_err("a held change must not open the stored data");
+        assert_eq!(
+            error,
+            format!(
+                "Acceleration creation failed: Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{\"old_key\": \"id % 2\"}}]', but the dataset now sets 'partition_by: [{entry}]'. Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet. To keep using the existing data, set 'partition_by: [{{\"old_key\": \"id % 2\"}}]'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            )
+        );
+    }
+
+    let ctx = SessionContext::new();
+    let restored = table(
+        &ctx,
+        dir.path(),
+        &["{old_key: id % 2}"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("setting the partition_by the refusal names reopens the stored data");
+    ctx.register_table("t", restored).expect("register");
     assert_eq!(ids(&ctx).await, [1, 2]);
 }

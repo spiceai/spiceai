@@ -23,7 +23,7 @@ use chrono::{DateTime, Utc};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use snafu::ensure;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Supported trace task types.
 const SUPPORTED_TRACE_TASKS: &[&str] = &[
@@ -88,7 +88,7 @@ pub struct TraceArgs {
     pub include_output: bool,
 
     /// Truncate input/output data (default 80 when set without value)
-    #[arg(long, default_missing_value = "80")]
+    #[arg(long, num_args = 0..=1, default_missing_value = "80")]
     pub truncate: Option<usize>,
 
     /// Output format
@@ -302,28 +302,42 @@ fn build_tree_node(
             .filter_map(|child_id| build_tree_node(child_id, node_map, children_by_parent))
             .collect();
 
-        // Sort children by start time
-        children.sort_by_key(|a| a.task_history.start_time);
-
+        sort_by_start_time(&mut children);
         node.children = children;
     }
 
     Some(node)
 }
 
-/// Build a hierarchical tree from `TaskHistory` entries.
-fn build_trace_tree(tasks: Vec<TaskHistory>) -> Option<TreeNode> {
-    if tasks.is_empty() {
-        return None;
+fn sort_by_start_time(nodes: &mut [TreeNode]) {
+    nodes.sort_by(|a, b| {
+        (a.task_history.start_time, &a.task_history.span_id)
+            .cmp(&(b.task_history.start_time, &b.task_history.span_id))
+    });
+}
+
+/// Build the trees of a trace from its `TaskHistory` entries, ordered by start
+/// time. A tree's root is an entry whose parent is not in the trace: it has no
+/// parent, or its parent is the caller's span from the request's `traceparent`.
+fn build_trace_trees(tasks: Vec<TaskHistory>) -> Vec<TreeNode> {
+    let span_ids: HashSet<String> = tasks.iter().map(|task| task.span_id.clone()).collect();
+    let mut root_span_ids = Vec::new();
+    let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+    for task in &tasks {
+        match &task.parent_span_id {
+            Some(parent_id) if span_ids.contains(parent_id) => children_by_parent
+                .entry(parent_id.clone())
+                .or_default()
+                .push(task.span_id.clone()),
+            _ => root_span_ids.push(task.span_id.clone()),
+        }
     }
 
-    // Create a lookup map for SpanID -> Node
     let mut node_map: HashMap<String, TreeNode> = tasks
         .into_iter()
         .map(|task| {
-            let span_id = task.span_id.clone();
             (
-                span_id,
+                task.span_id.clone(),
                 TreeNode {
                     task_history: task,
                     children: Vec::new(),
@@ -332,40 +346,20 @@ fn build_trace_tree(tasks: Vec<TaskHistory>) -> Option<TreeNode> {
         })
         .collect();
 
-    // Find root and build parent-child relationships
-    let mut root_span_id: Option<String> = None;
-    let parent_child_pairs: Vec<(String, String)> = node_map
-        .values()
-        .filter_map(|node| {
-            if let Some(parent_id) = &node.task_history.parent_span_id {
-                Some((parent_id.clone(), node.task_history.span_id.clone()))
-            } else {
-                root_span_id = Some(node.task_history.span_id.clone());
-                None
-            }
-        })
+    let mut trees: Vec<TreeNode> = root_span_ids
+        .iter()
+        .filter_map(|root_id| build_tree_node(root_id, &mut node_map, &children_by_parent))
         .collect();
-
-    // Group children by parent
-    let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
-    for (parent_id, child_id) in parent_child_pairs {
-        children_by_parent
-            .entry(parent_id)
-            .or_default()
-            .push(child_id);
-    }
-
-    root_span_id.and_then(|root_id| build_tree_node(&root_id, &mut node_map, &children_by_parent))
+    sort_by_start_time(&mut trees);
+    trees
 }
 
-/// Convert trace tree to display rows with tree formatting.
+/// Convert the trace's trees to display rows with tree formatting.
 fn tree_rows_from_traces(traces: Vec<TaskHistory>) -> Vec<TaskHistoryRow> {
-    let Some(tree) = build_trace_tree(traces) else {
-        return vec![];
-    };
-
     let mut rows = Vec::new();
-    recurse_through_tree(&mut rows, &tree, "", true);
+    for tree in build_trace_trees(traces) {
+        recurse_through_tree(&mut rows, &tree, "", true);
+    }
     rows
 }
 
@@ -401,9 +395,7 @@ fn recurse_through_tree(
         },
     });
 
-    let new_indent = if indent.is_empty() {
-        String::new()
-    } else if is_last {
+    let new_indent = if is_last {
         format!("{indent}  ")
     } else {
         format!("{indent}│ ")
@@ -476,12 +468,12 @@ fn truncate_string(s: &str, max_len: Option<usize>) -> String {
         return "<empty>".to_string();
     }
 
-    match max_len {
-        Some(max) if s.len() > max => {
-            let omitted = s.len() - max;
-            format!("{}... ({omitted} characters omitted)", &s[..max])
+    match max_len.and_then(|max| s.char_indices().nth(max)) {
+        Some((end, _)) => {
+            let omitted = s[end..].chars().count();
+            format!("{}... ({omitted} characters omitted)", &s[..end])
         }
-        _ => s.to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -515,6 +507,108 @@ mod tests {
         assert!(!is_valid_trace_task(""));
         // The bare prefix with no tool suffix is not a real task name.
         assert!(!is_valid_trace_task("tool_use::"));
+    }
+
+    #[test]
+    fn truncation_counts_characters_not_bytes() {
+        assert_eq!(
+            truncate_string("héllo wörld", Some(2)),
+            "hé... (9 characters omitted)"
+        );
+        assert_eq!(truncate_string("héllo", Some(5)), "héllo");
+        assert_eq!(
+            truncate_string("hello", Some(2)),
+            "he... (3 characters omitted)"
+        );
+    }
+
+    #[derive(clap::Parser)]
+    struct TraceCommand {
+        #[command(flatten)]
+        args: TraceArgs,
+    }
+
+    #[test]
+    fn truncate_without_a_value_keeps_80_characters() {
+        use clap::Parser;
+        let truncate = |argv: &[&str]| {
+            TraceCommand::try_parse_from(argv)
+                .map(|command| command.args.truncate)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            truncate(&["trace", "sql_query", "--truncate"]),
+            Ok(Some(80))
+        );
+        assert_eq!(
+            truncate(&["trace", "sql_query", "--truncate", "10"]),
+            Ok(Some(10))
+        );
+        assert_eq!(truncate(&["trace", "sql_query"]), Ok(None));
+    }
+
+    fn task(span_id: &str, parent_span_id: Option<&str>, task: &str, start_ms: i64) -> TaskHistory {
+        let start_time = DateTime::from_timestamp_millis(start_ms).expect("valid timestamp");
+        TaskHistory {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: span_id.to_string(),
+            parent_span_id: parent_span_id.map(str::to_string),
+            task: task.to_string(),
+            input: String::new(),
+            captured_output: None,
+            start_time,
+            end_time: start_time,
+            execution_duration_ms: 0.0,
+            error_message: None,
+            labels: HashMap::new(),
+        }
+    }
+
+    fn tree(tasks: Vec<TaskHistory>) -> Vec<String> {
+        tree_rows_from_traces(tasks)
+            .into_iter()
+            .map(|row| row.tree)
+            .collect()
+    }
+
+    #[test]
+    fn each_task_shows_under_its_parent() {
+        let rows = tree(vec![
+            task("chat", None, "ai_chat", 0),
+            task("completion", Some("chat"), "ai_completion", 3),
+            task("tool", Some("chat"), "tool_use::sql", 1),
+            task("query", Some("tool"), "sql_query", 2),
+        ]);
+        assert_eq!(
+            rows,
+            [
+                "ai_chat",
+                "  ├── tool_use::sql",
+                "  │ └── sql_query",
+                "  └── ai_completion"
+            ]
+        );
+    }
+
+    /// A request that sent a `traceparent` records the caller's span, which task
+    /// history does not hold, as the parent of its root.
+    #[test]
+    fn a_root_whose_parent_is_the_callers_span_shows() {
+        let rows = tree(vec![
+            task("chat", Some("caller"), "ai_chat", 0),
+            task("completion", Some("chat"), "ai_completion", 1),
+        ]);
+        assert_eq!(rows, ["ai_chat", "  └── ai_completion"]);
+    }
+
+    #[test]
+    fn requests_that_sent_one_trace_id_show_in_start_order() {
+        let rows = tree(vec![
+            task("second", Some("caller"), "sql_query", 5),
+            task("first", Some("caller"), "ai_chat", 1),
+            task("completion", Some("first"), "ai_completion", 2),
+        ]);
+        assert_eq!(rows, ["ai_chat", "  └── ai_completion", "sql_query"]);
     }
 
     #[test]

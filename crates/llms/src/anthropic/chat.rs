@@ -29,15 +29,17 @@ use async_openai::types::chat::{
     ChatChoice, ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionNamedToolChoice, ChatCompletionRequestAssistantMessage,
     ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestAssistantMessageContentPart,
-    ChatCompletionRequestMessage, ChatCompletionRequestMessageContentPartText,
-    ChatCompletionRequestSystemMessage, ChatCompletionRequestSystemMessageContent,
-    ChatCompletionRequestSystemMessageContentPart, ChatCompletionRequestToolMessage,
-    ChatCompletionRequestToolMessageContent, ChatCompletionRequestToolMessageContentPart,
-    ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
-    ChatCompletionRequestUserMessageContentPart, ChatCompletionResponseMessage,
-    ChatCompletionResponseStream, ChatCompletionToolChoiceOption, CreateChatCompletionRequest,
-    CreateChatCompletionResponse, FinishReason, FunctionCall, FunctionName, ReasoningEffort,
-    ResponseFormat, ResponseFormatJsonSchema, Role, StopConfiguration, ToolChoiceOptions,
+    ChatCompletionRequestDeveloperMessage, ChatCompletionRequestDeveloperMessageContent,
+    ChatCompletionRequestDeveloperMessageContentPart, ChatCompletionRequestMessage,
+    ChatCompletionRequestMessageContentPartText, ChatCompletionRequestSystemMessage,
+    ChatCompletionRequestSystemMessageContent, ChatCompletionRequestSystemMessageContentPart,
+    ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
+    ChatCompletionRequestToolMessageContentPart, ChatCompletionRequestUserMessage,
+    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
+    ChatCompletionResponseMessage, ChatCompletionResponseStream, ChatCompletionToolChoiceOption,
+    CreateChatCompletionRequest, CreateChatCompletionResponse, FinishReason, FunctionCall,
+    FunctionName, ReasoningEffort, ResponseFormat, ResponseFormatJsonSchema, Role,
+    StopConfiguration, ToolChoiceOptions,
 };
 use futures::{Stream, StreamExt};
 use serde_json::json;
@@ -45,8 +47,8 @@ use serde_json::json;
 use super::types::{
     AnthropicModelVariant, CacheControlEphemeral, ContentBlock, ContentParam, MessageCreateParams,
     MessageCreateResponse, MessageParam, MessageRole, MetadataParam, ResponseContentBlock,
-    ResponseTextBlock, StopReason, TextBlockParam, ToolChoiceParam, ToolResultBlockParam,
-    ToolUseBlockParam, default_max_tokens, tool_from_completion_tools,
+    ResponseTextBlock, StopReason, TextBlockParam, ThinkingBlock, ToolChoiceParam,
+    ToolResultBlockParam, ToolUseBlockParam, default_max_tokens, tool_from_completion_tools,
 };
 use super::types_stream::{StreamErrorContext, transform_stream};
 use super::{
@@ -200,8 +202,9 @@ fn create_completion_message(
     role: &MessageRole,
 ) -> Result<ChatCompletionResponseMessage, Box<dyn std::error::Error + Send + Sync>> {
     let mut content = String::new();
+    let mut reasoning = String::new();
 
-    // Convert tool calls and add message text to `content`
+    // Convert tool calls, add message text to `content` and thinking to `reasoning`
     let tool_calls: Vec<ChatCompletionMessageToolCalls> = blocks
         .iter()
         .filter_map(|b| match b {
@@ -230,10 +233,13 @@ fn create_completion_message(
                 content.push_str(text);
                 None
             }
-            ResponseContentBlock::Thinking(_) => {
-                // Internal thinking is not exposed to the user
+            // Joined without a separator, as a client joins the streamed `thinking_delta`s. The
+            // signature has no `OpenAI` counterpart and is dropped.
+            ResponseContentBlock::Thinking(ThinkingBlock { thinking, .. }) => {
+                reasoning.push_str(thinking);
                 None
             }
+            // Redacted thinking is encrypted and has no text to show.
             ResponseContentBlock::RedactedThinking(_) | ResponseContentBlock::ServerToolUse(_) => {
                 None
             }
@@ -241,7 +247,7 @@ fn create_completion_message(
         .collect::<Result<Vec<_>, Box<dyn std::error::Error + Send + Sync>>>()?;
 
     Ok(ChatCompletionResponseMessage {
-        reasoning_content: None,
+        reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
         tool_calls: Some(tool_calls),
         refusal: None,
         annotations: None,
@@ -474,7 +480,13 @@ impl TryFrom<(AnthropicModelVariant, CreateChatCompletionRequest)> for MessageCr
         let messages = value
             .messages
             .iter()
-            .filter(|m| !matches!(m, ChatCompletionRequestMessage::System(_)))
+            .filter(|m| {
+                !matches!(
+                    m,
+                    ChatCompletionRequestMessage::System(_)
+                        | ChatCompletionRequestMessage::Developer(_)
+                )
+            })
             .map(|m| MessageParam::try_from(m.clone()))
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -486,9 +498,7 @@ impl TryFrom<(AnthropicModelVariant, CreateChatCompletionRequest)> for MessageCr
             top_k: None,
             top_p: value.top_p,
             temperature: value.temperature,
-            max_tokens: value
-                .max_completion_tokens
-                .unwrap_or(default_max_tokens(&model)),
+            max_tokens: requested_max_tokens(&value).unwrap_or(default_max_tokens(&model)),
             stream: value.stream,
             metadata: value
                 .metadata
@@ -560,6 +570,14 @@ impl TryFrom<(AnthropicModelVariant, CreateChatCompletionRequest)> for MessageCr
     }
 }
 
+/// The output limit a request asks for: `max_completion_tokens`, or the older `max_tokens` that
+/// many clients still send.
+#[expect(deprecated)]
+fn requested_max_tokens(req: &CreateChatCompletionRequest) -> Option<u32> {
+    req.max_completion_tokens.or(req.max_tokens)
+}
+
+/// The text of the system and developer messages, which Anthropic takes as `system`.
 fn system_message_from_messages(messages: &[ChatCompletionRequestMessage]) -> Option<String> {
     let system_messages: Vec<_> = messages
         .iter()
@@ -581,6 +599,22 @@ fn system_message_from_messages(messages: &[ChatCompletionRequestMessage]) -> Op
                         .collect();
                     Some(elements.as_slice().join("\n"))
                 }
+            },
+            ChatCompletionRequestMessage::Developer(ChatCompletionRequestDeveloperMessage {
+                content,
+                ..
+            }) => match content {
+                ChatCompletionRequestDeveloperMessageContent::Text(text) => Some(text.clone()),
+                ChatCompletionRequestDeveloperMessageContent::Array(a) => Some(
+                    a.iter()
+                        .map(|part| match part {
+                            ChatCompletionRequestDeveloperMessageContentPart::Text(
+                                ChatCompletionRequestMessageContentPartText { text },
+                            ) => text.as_str(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
             },
             _ => None,
         })
@@ -701,6 +735,46 @@ mod tests {
 
     fn convert(req: CreateChatCompletionRequest) -> Result<MessageCreateParams, OpenAIError> {
         MessageCreateParams::try_from(("claude-sonnet-4-6".to_string(), req))
+    }
+
+    /// Clients that predate `max_completion_tokens` send the limit as `max_tokens`.
+    #[test]
+    #[expect(deprecated)]
+    fn the_output_limit_is_read_from_either_openai_field() {
+        let older = convert(request_with(|req| req.max_tokens = Some(100)))
+            .expect("anthropic request should convert");
+        assert_eq!(older.max_tokens, 100);
+
+        let both = convert(request_with(|req| {
+            req.max_tokens = Some(100);
+            req.max_completion_tokens = Some(200);
+        }))
+        .expect("anthropic request should convert");
+        assert_eq!(both.max_tokens, 200);
+    }
+
+    /// A developer message is the newer name for a system message.
+    #[test]
+    fn a_developer_message_is_sent_as_system_text() {
+        let params = convert(request_with(|req| {
+            req.messages.insert(
+                0,
+                ChatCompletionRequestMessage::Developer(ChatCompletionRequestDeveloperMessage {
+                    content: ChatCompletionRequestDeveloperMessageContent::Text(
+                        "Answer in French.".to_string(),
+                    ),
+                    name: None,
+                }),
+            );
+        }))
+        .expect("a developer message should convert");
+
+        assert_eq!(params.system.as_deref(), Some("Answer in French."));
+        assert_eq!(
+            params.messages.len(),
+            1,
+            "only the user message is a message"
+        );
     }
 
     /// Returns the refusal's own fields.

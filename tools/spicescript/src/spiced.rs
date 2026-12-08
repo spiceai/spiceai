@@ -41,6 +41,11 @@ const ERROR_GRACE: Duration = Duration::from_secs(20);
 /// reported as loading.
 const SETTLE_AFTER_READY: Duration = Duration::from_secs(30);
 
+/// How long a `/metrics` scrape waits out `spiced`'s scrape limit (100 a
+/// minute) before failing: past a full minute's refill, a `429` is not a
+/// burst the harness caused.
+const METRICS_THROTTLE_WAIT: Duration = Duration::from_secs(90);
+
 pub struct Spiced {
     pub binary: PathBuf,
     pub dir: PathBuf,
@@ -51,6 +56,9 @@ pub struct Spiced {
     /// Serves HTTP on every interface, not only loopback, for a container
     /// that cannot reach this machine's loopback.
     http_on_every_interface: bool,
+    /// Serves HTTP, Flight, metrics and OpenTelemetry on every interface (`listen:
+    /// every-interface` on a variant).
+    every_interface: bool,
     flight: u16,
     metrics: u16,
     otel: u16,
@@ -189,6 +197,7 @@ impl Spiced {
             env_removed: Vec::new(),
             http: free_port()?,
             http_on_every_interface: false,
+            every_interface: false,
             flight: free_port()?,
             metrics: free_port()?,
             otel: free_port()?,
@@ -245,9 +254,39 @@ impl Spiced {
 
     /// Serves HTTP on every interface (`0.0.0.0`) rather than only loopback,
     /// so a container behind a rootless Docker daemon, which reaches this
-    /// machine only at its routable address, can post to it.
-    pub fn set_http_on_every_interface(&mut self, every: bool) {
+    /// machine only at its routable address, can post to it. The HTTP port is
+    /// given out again if it is not free there, as [`Self::set_every_interface`]
+    /// does for every port.
+    pub fn set_http_on_every_interface(&mut self, every: bool) -> Result<()> {
         self.http_on_every_interface = every;
+        if every {
+            self.http = crate::docker::port_still_free_on(
+                std::net::Ipv4Addr::UNSPECIFIED.into(),
+                self.http,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Serves HTTP, Flight, metrics and OpenTelemetry on every interface (`0.0.0.0`) rather
+    /// than only loopback, for a script about what a listener beyond loopback serves. A port
+    /// chosen for loopback need not be free on every interface, so each that is not is given
+    /// out again from those that are. Set a port the script was told in advance afterwards,
+    /// with [`Self::set_http_port`] or [`Self::set_flight_port`], so it is served as given.
+    pub fn set_every_interface(&mut self, every: bool) -> Result<()> {
+        self.every_interface = every;
+        if every {
+            let every = std::net::Ipv4Addr::UNSPECIFIED.into();
+            for port in [
+                &mut self.http,
+                &mut self.flight,
+                &mut self.metrics,
+                &mut self.otel,
+            ] {
+                *port = crate::docker::port_still_free_on(every, *port)?;
+            }
+        }
+        Ok(())
     }
 
     /// Serves Flight on `port`, one a script was told in advance
@@ -304,6 +343,11 @@ impl Spiced {
         self.bare_client = self.client_builder()?.build()?;
         let key = self.api_key.clone();
         self.set_api_key(key)
+    }
+
+    /// The key every request that names no other presents, if any.
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
     }
 
     /// Presents `key` on every request this client makes from now on.
@@ -396,12 +440,19 @@ impl Spiced {
             .container
             .as_ref()
             .is_some_and(|run| run.bridge.is_some());
-        let host = if bridged { "0.0.0.0" } else { "127.0.0.1" };
+        let host = if bridged || self.every_interface {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
         let child = command
             .arg("--telemetry-enabled=false")
             .args([
                 "--http",
-                &http_listen(self.http_on_every_interface || bridged, self.http),
+                &http_listen(
+                    self.http_on_every_interface || bridged || self.every_interface,
+                    self.http,
+                ),
             ])
             .args(["--flight", &format!("{host}:{}", self.flight)])
             .args(["--metrics", &format!("{host}:{}", self.metrics)])
@@ -628,9 +679,41 @@ impl Spiced {
     }
 
     /// The Prometheus exposition from `/metrics`.
+    ///
+    /// `spiced` limits `/metrics` to 100 scrapes a minute and answers past it
+    /// with `429` and a plain-text body, which reads as a scrape with no series
+    /// at all: a `mark-metrics` taken then records every counter as 0. A `429`
+    /// therefore waits for its `Retry-After` and scrapes again, for up to
+    /// [`METRICS_THROTTLE_WAIT`]; any other failure status is an error.
     pub async fn metrics(&self) -> Result<String> {
         let url = format!("{}://127.0.0.1:{}/metrics", self.scheme(), self.metrics);
-        Ok(self.http_client.get(url).send().await?.text().await?)
+        let deadline = tokio::time::Instant::now() + METRICS_THROTTLE_WAIT;
+        loop {
+            let response = self.http_client.get(&url).send().await?;
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map_or(Duration::from_secs(1), Duration::from_secs)
+                    .max(Duration::from_millis(100));
+                ensure!(
+                    tokio::time::Instant::now() + retry_after <= deadline,
+                    "spiced still refused /metrics with 429 Too Many Requests after {METRICS_THROTTLE_WAIT:?}"
+                );
+                tokio::time::sleep(retry_after).await;
+                continue;
+            }
+            let body = response.text().await?;
+            ensure!(
+                status.is_success(),
+                "spiced answered /metrics with {status}: {}",
+                body.trim()
+            );
+            return Ok(body);
+        }
     }
 
     /// Waits until the Flight port accepts connections. `spiced` answers HTTP
@@ -1497,6 +1580,94 @@ mod bridge_tests {
     }
 }
 
+#[cfg(test)]
+mod listen_port_tests {
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+    use super::Spiced;
+
+    const EVERY: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    /// An instance on every interface binds each of its four ports on `0.0.0.0`, and the runner
+    /// reaches each at `127.0.0.1`, so each must be free on both. A port chosen while the
+    /// instance was to listen on loopback, and since held on the wildcard address, which a
+    /// loopback probe misses on macOS, is given out again.
+    #[test]
+    fn an_instance_on_every_interface_gets_ports_free_on_every_interface() {
+        let dir = std::env::temp_dir().join(format!("spicescript-listen-{}", std::process::id()));
+        let mut spiced = Spiced::new(
+            "spiced".into(),
+            dir.clone(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("an instance");
+        let chosen = [spiced.http, spiced.flight, spiced.metrics, spiced.otel];
+        let _held: Vec<TcpListener> = chosen
+            .iter()
+            .map(|port| TcpListener::bind((EVERY, *port)).expect("hold the port on 0.0.0.0"))
+            .collect();
+
+        spiced
+            .set_every_interface(true)
+            .expect("ports free on every interface");
+
+        for (name, port) in [
+            ("http", spiced.http),
+            ("flight", spiced.flight),
+            ("metrics", spiced.metrics),
+            ("otel", spiced.otel),
+        ] {
+            for ip in [EVERY, LOOPBACK] {
+                TcpListener::bind((ip, port)).unwrap_or_else(|e| {
+                    panic!("{name} port {port} (chosen {chosen:?}) is not free on {ip}: {e}")
+                });
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// HTTP alone on every interface, for a container behind a rootless Docker daemon, gets
+    /// an HTTP port free there and at loopback, and keeps a free one as it is.
+    #[test]
+    fn http_on_every_interface_gets_an_http_port_free_on_every_interface() {
+        let dir =
+            std::env::temp_dir().join(format!("spicescript-listen-http-{}", std::process::id()));
+        let mut held = Spiced::new(
+            "spiced".into(),
+            dir.clone(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("an instance");
+        let mut free = Spiced::new(
+            "spiced".into(),
+            dir.clone(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("an instance");
+        let chosen = held.http;
+        let _held = TcpListener::bind((EVERY, chosen)).expect("hold the port on 0.0.0.0");
+        let kept = crate::docker::free_port_on(EVERY).expect("a port free on every interface");
+        free.set_http_port(kept);
+
+        held.set_http_on_every_interface(true)
+            .expect("a port free on every interface");
+        free.set_http_on_every_interface(true)
+            .expect("a port free on every interface");
+
+        assert_ne!(
+            held.http, chosen,
+            "a port held on 0.0.0.0 is given out again"
+        );
+        for ip in [EVERY, LOOPBACK] {
+            TcpListener::bind((ip, held.http))
+                .unwrap_or_else(|e| panic!("HTTP port {} is not free on {ip}: {e}", held.http));
+        }
+        assert_eq!(free.http, kept, "a port free on every interface is kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// How long one readiness or health probe may wait for an answer. A listener that accepts the
 /// connection and then stalls would otherwise hold a wait for the client's whole request timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1633,6 +1804,94 @@ mod wait_exit_tests {
         assert!(
             waited < Duration::from_secs(5),
             "`exits:` with a 500ms timeout waited {waited:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod metrics_scrape_tests {
+    use super::Spiced;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves each of `responses` (a status line plus headers and body, as
+    /// sent) to one connection in turn, then stops accepting.
+    async fn serve(responses: Vec<&'static str>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a listener");
+        let port = listener.local_addr().expect("listener address").port();
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept a scrape");
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.expect("read the request");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write the response");
+                let _ = stream.shutdown().await;
+            }
+        });
+        port
+    }
+
+    fn instance(port: u16) -> Spiced {
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-metrics-scrape-{}-{port}",
+            std::process::id()
+        ));
+        let mut spiced = Spiced::new("spiced-not-run".into(), dir, BTreeMap::new())
+            .expect("create the instance");
+        spiced.metrics = port;
+        spiced
+    }
+
+    const THROTTLED: &str = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: text/plain\r\nretry-after: 1\r\ncontent-length: 42\r\nconnection: close\r\n\r\nToo many requests. Retry after 1 seconds.\n";
+
+    /// Regression test: a scrape `spiced` throttles is retried after its
+    /// `Retry-After`, never returned as an exposition with no series, which a
+    /// `mark-metrics` would record as every counter at 0.
+    #[tokio::test]
+    async fn a_throttled_scrape_waits_and_returns_the_next_exposition() {
+        let port = serve(vec![
+            THROTTLED,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 25\r\nconnection: close\r\n\r\nresults_cache_requests 1\n",
+        ])
+        .await;
+        let started = tokio::time::Instant::now();
+        let text = instance(port)
+            .metrics()
+            .await
+            .expect("the scrape after the throttle succeeds");
+        assert_eq!(text, "results_cache_requests 1\n");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the retry waited out Retry-After"
+        );
+    }
+
+    /// Any other failure status fails the scrape instead of being read as one.
+    #[tokio::test]
+    async fn a_failed_scrape_is_an_error() {
+        let port = serve(vec![
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 5\r\nconnection: close\r\n\r\nboom\n",
+        ])
+        .await;
+        let error = instance(port)
+            .metrics()
+            .await
+            .expect_err("a 500 is not an exposition");
+        assert_eq!(
+            error.to_string(),
+            "spiced answered /metrics with 500 Internal Server Error: boom"
         );
     }
 }
