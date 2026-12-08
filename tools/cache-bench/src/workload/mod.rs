@@ -1023,18 +1023,33 @@ fn write_line(out: &Mutex<Option<std::fs::File>>, v: &Value) {
     }
 }
 
+/// The last stretch of a wait spent spinning instead of in the OS sleep,
+/// which wakes up to a few hundred µs late.
+const SPIN: Duration = Duration::from_micros(150);
+
 /// Waits until `t`. Tokio's timer fires up to a millisecond late, and an
-/// open-loop latency counts from the due time, so the wait is an OS sleep
-/// on the blocking pool (tens of µs late, no busy core); each request
-/// records how late it was sent (`send_late_*`).
+/// open-loop latency counts from the due time, so the wait runs on the
+/// blocking pool: an OS sleep to `SPIN` before `t`, then a spin, so a
+/// generator spins at most 150 µs per request (at 2,000/s, 30 % of a core)
+/// and its Tokio worker never does. Each request records how late it was
+/// sent (`send_late_*`).
 pub async fn wait_until(t: Instant) {
-    let Some(wait) = t.checked_duration_since(Instant::now()) else {
+    if Instant::now() >= t {
         return;
-    };
-    if tokio::task::spawn_blocking(move || std::thread::sleep(wait))
-        .await
-        .is_err()
-    {
+    }
+    let waited = tokio::task::spawn_blocking(move || {
+        if let Some(sleep) = t
+            .checked_sub(SPIN)
+            .and_then(|s| s.checked_duration_since(Instant::now()))
+        {
+            std::thread::sleep(sleep);
+        }
+        while Instant::now() < t {
+            std::hint::spin_loop();
+        }
+    })
+    .await;
+    if waited.is_err() {
         tokio::time::sleep_until(t.into()).await;
     }
 }
