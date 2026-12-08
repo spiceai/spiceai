@@ -55,6 +55,7 @@ default = []
 [dev-dependencies]
 insta.workspace = true
 runtime = { path = "../../runtime" }
+tokio.workspace = true
 
 [lints]
 workspace = true

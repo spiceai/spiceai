@@ -15,6 +15,7 @@ limitations under the License.
 */
 mod ingress;
 mod policy;
+mod snapshot;
 
 use super::DatasetMetricLabels;
 use super::RefreshTask;
@@ -40,7 +41,6 @@ use data_components::kafka::{
     rdkafka::types::RDKafkaErrorCode,
 };
 use datafusion::common::TableReference;
-#[cfg(test)]
 use datafusion::error::DataFusionError;
 #[cfg(test)]
 use datafusion::execution::{SessionState, context::SessionContext};
@@ -51,7 +51,6 @@ use datafusion::logical_expr::lit;
 #[cfg(test)]
 use datafusion::physical_plan::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-#[cfg(test)]
 use futures::StreamExt;
 use futures::stream;
 #[cfg(test)]
@@ -1311,13 +1310,28 @@ impl RefreshTask {
             context.dataset_name,
         );
 
+        // The rows reach the indexes here, inside the replace window the overwrite opens on
+        // them, and not on the change stream ahead of it: the window clears each index
+        // first, because the source dropped rows without sending their deletes. The sink
+        // pulls this stream only once the window is open.
+        let indexes = super::indexes_from_federated(&self.federated);
+        let with_index_columns = stream::iter(batches).then(move |batch| {
+            let indexes = indexes.clone();
+            async move {
+                let mut batches = vec![batch];
+                for index in &indexes {
+                    batches = index.compute_index(batches).await?;
+                }
+                Ok::<_, DataFusionError>(stream::iter(batches.into_iter().map(Ok)))
+            }
+        });
         let stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
-            stream::iter(batches.into_iter().map(Ok)),
+            futures::TryStreamExt::try_flatten(with_index_columns),
         );
         let update = StreamingDataUpdate::new(Box::pin(stream), UpdateType::Overwrite);
         if let Err(e) = self
-            .write_streaming_data_update(Some(SystemTime::now()), update, context.refresh_sql, None)
+            .write_streaming_data_update(Some(SystemTime::now()), update, context.refresh_sql)
             .await
         {
             let error_message = format!(
@@ -1587,12 +1601,12 @@ impl RefreshTask {
         if history_unavailable {
             let listing_rebuild = parts
                 .iter()
-                .any(|(_, batch, _, _)| batch.rebuild_from_this_batch());
+                .any(|(_, batch, _, _, _)| batch.rebuild_from_this_batch());
             if listing_rebuild {
                 let rebuild_batches: Vec<RecordBatch> = parts
                     .iter()
-                    .filter(|(_, batch, _, _)| batch.rebuild_from_this_batch())
-                    .map(|(_, batch, _, _)| batch.data_batch())
+                    .filter(|(_, batch, _, _, _)| batch.rebuild_from_this_batch())
+                    .map(|(_, batch, _, _, _)| batch.data_batch())
                     .collect();
                 let schema = rebuild_batches
                     .first()
@@ -1615,7 +1629,7 @@ impl RefreshTask {
         let mut rebuild_committers: Vec<Box<dyn cdc::CommitChange + Send + Sync>> = Vec::new();
         let mut committers: Vec<Box<dyn cdc::CommitChange + Send + Sync>> = Vec::new();
         let mut batches: Vec<ChangeBatch> = Vec::new();
-        for (committer, batch, _is_ready, _history_unavailable) in parts {
+        for (committer, batch, _is_ready, _history_unavailable, _snapshot_rows) in parts {
             if batch.rebuild_from_this_batch() {
                 rebuild_committers.push(committer);
             } else {
@@ -2553,9 +2567,10 @@ mod tests {
     // The refusal stops a CDC dataset dead, so its wording is the operator's only account
     // of what happened and what to do. Assert the load-bearing parts rather than the shape:
     // the dataset name (quoted — it is the user's string), the reason, and BOTH recovery
-    // arms. Dropping the `file_update` arm was a real defect: `recreates_on_schema_mismatch`
-    // makes a restart rebuild the table in that mode, and telling those operators a restart
-    // will not help sends them to unnecessary manual recovery.
+    // arms. A `file_update` restart recreates the table only when a dataset checkpoint
+    // records the schema to compare against, and a `refresh_mode: changes` dataset writes
+    // one only when it creates or loads an acceleration snapshot, so the message must name
+    // that condition rather than promise the rebuild.
     #[test]
     fn partitioned_widening_refusal_names_both_recovery_arms() {
         let msg = partitioned_widening_refusal("sales.orders", "column `total` widened i32 -> i64");
@@ -2586,14 +2601,33 @@ mod tests {
         assert!(
             msg.contains("`mode: file_update`")
                 && msg.contains("`mode: file_create`")
-                && msg.contains("`mode: memory`")
                 && msg.contains("restart Spice to apply it"),
-            "restart is the cheapest remedy in every mode that does not reopen a stored table, and \
-             all three must be offered it — `file_update` recreates, `file_create` starts from an \
-             empty directory, `memory` never persisted one: {msg}"
+            "restart is the cheapest remedy in every mode that does not reopen a stored table — \
+             `file_create` starts from an empty directory, and `file_update` recreates when it \
+             can: {msg}"
+        );
+        assert!(
+            msg.contains("unless the dataset bootstraps from an acceleration snapshot"),
+            "a `file_create` restart that bootstraps from a snapshot restores the old schema and \
+             refuses again, so the restart remedy must carve that case out: {msg}"
+        );
+        assert!(
+            !msg.contains("`mode: memory`"),
+            "Cayenne refuses `mode: memory` with `partition_by` at startup, so no dataset that \
+             reaches this refusal can switch to it: {msg}"
+        );
+        assert!(
+            msg.contains(
+                "only when a dataset checkpoint records the schema the restart compares against"
+            ) && msg.contains("writes one only when it creates or loads an acceleration snapshot")
+                && msg.contains("Without a checkpoint the restart reopens the stored table"),
+            "without a checkpoint schema, which a `refresh_mode: changes` dataset writes only from a \
+             snapshot, a `file_update` restart reopens the stored table instead of recreating it; promising the \
+             rebuild unconditionally sends the operator into a restart that does not apply the \
+             change: {msg}"
         );
         // The restart arm sits two sentences after "still holds every row it held before it".
-        // Under the two modes that are ephemeral to replication that promise and that remedy
+        // Under a mode that restarts the acceleration empty, that promise and that remedy
         // disagree whenever the source's initial snapshot is disabled: the acceleration boots
         // empty and no snapshot replays the history. Naming the cost is what keeps the
         // reassurance honest, so it is asserted rather than left to review.
@@ -2635,7 +2669,7 @@ mod tests {
         // resume snapshot for it while its recreate still empties the table (#13546) — and only
         // `connector-postgres` forces one for the ephemeral modes at all, so on MySQL and DynamoDB
         // `auto` leaves every mode holding later changes only. Asserting one arm alone let the
-        // message read as though `auto` were row-safe for `memory` and `file_create` everywhere.
+        // message read as though `auto` were row-safe for `file_create` everywhere.
         assert!(
             msg.contains("skips the snapshot under `mode: file_update` on PostgreSQL")
                 && msg.contains("skips it under every mode on MySQL and DynamoDB"),
@@ -2644,9 +2678,8 @@ mod tests {
         );
         assert!(
             msg.contains("Under `mode: file` a restart reopens the stored table and refuses again"),
-            "`mode: file` is the only mode a restart does not repair, and it must be told so or the \
-             operator loops; naming the others here instead would send them to a needless drop and \
-             recreate: {msg}"
+            "a restart does not repair `mode: file` (or `mode: file_update` without a checkpoint), and \
+             the operator must be told so or loops: {msg}"
         );
         assert!(
             msg.contains("drop and recreate the dataset"),
@@ -5654,6 +5687,29 @@ mod tests {
         );
     }
 
+    /// A change the indexes could not take is not applied, so the stream stops before
+    /// a later change commits a source position past it.
+    #[tokio::test]
+    async fn an_index_error_stops_the_changes_stream_before_later_changes() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(CdcStreamError::Index("synthetic index failure".into())),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1],
+            "nothing after the change the indexes refused may commit"
+        );
+    }
+
     /// Succeeds for the first `allow` writes, then fails. Used to let a listing
     /// rebuild overwrite land and then fail a later CDC upsert in the same run.
     #[derive(Debug)]
@@ -6806,6 +6862,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             false,
             true,
+            false,
         );
         assert!(
             task.apply_envelope_run(&mut context, vec![signal]).await,
@@ -6910,6 +6967,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             false,
             true,
+            false,
         );
         assert!(
             task.apply_envelope_run(&mut context, vec![signal]).await,
@@ -6926,6 +6984,197 @@ mod tests {
             refresh_duration_samples(&registry, dataset, "full"),
             1,
             "a listing-driven replace is still one full refresh of '{dataset}'"
+        );
+    }
+
+    /// Records the write windows an index sees and the rows each `compute_index` gets,
+    /// in order.
+    #[derive(Debug, Default)]
+    struct LifecycleIndex {
+        events: parking_lot::Mutex<Vec<String>>,
+        fail_compute: bool,
+    }
+
+    #[async_trait]
+    impl spice_table::Index for LifecycleIndex {
+        fn name(&self) -> &'static str {
+            "lifecycle"
+        }
+
+        fn required_columns(&self) -> Vec<String> {
+            vec!["id".to_string()]
+        }
+
+        async fn compute_index(
+            &self,
+            batches: Vec<RecordBatch>,
+        ) -> DataFusionResult<Vec<RecordBatch>> {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            self.events.lock().push(format!("compute {rows}"));
+            if self.fail_compute {
+                return Err(DataFusionError::Execution("index write failed".to_string()));
+            }
+            Ok(batches)
+        }
+
+        async fn on_write_start(&self, window: spice_table::WriteWindow) -> DataFusionResult<()> {
+            self.events.lock().push(format!("start {window:?}"));
+            Ok(())
+        }
+
+        async fn on_write_complete(&self) -> DataFusionResult<()> {
+            self.events.lock().push("complete".to_string());
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A listing rebuild replaces the table because the source lost the deletes, so the
+    /// indexes must get its rows inside the replace window, after they clear themselves.
+    #[tokio::test]
+    async fn a_listing_rebuild_indexes_its_rows_inside_the_replace_window() {
+        let dataset = "listing_rebuild_indexes";
+        let schema = Arc::new(create_test_data_schema());
+        let index = Arc::new(LifecycleIndex::default());
+        let federated = SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("federated mem table"),
+            ) as Arc<dyn TableProvider>,
+        );
+        let accelerator = Arc::new(
+            MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![id_name_batch(&[0], &["old"])]],
+            )
+            .expect("accelerator mem table"),
+        );
+        let task = make_refresh_task_with_source(
+            dataset,
+            federated as Arc<dyn TableProvider>,
+            Arc::clone(&accelerator) as Arc<dyn TableProvider>,
+        );
+
+        let dataset_name = TableReference::bare(dataset);
+        let metric_labels = DatasetMetricLabels::new(&dataset_name);
+        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let mut pending_finalize = None;
+        let mut pending_commit = None;
+        let write_ctx = SessionContext::new();
+        let write_session_state = write_ctx.state();
+        let refresh = Arc::new(RwLock::new(Refresh {
+            mode: RefreshMode::Changes,
+            ..Refresh::default()
+        }));
+        let mut context = ApplyContext {
+            refresh_sql: None,
+            refresh: &refresh,
+            dataset_name: &dataset_name,
+            metric_labels: &metric_labels,
+            caching: None,
+            refresh_completion: None,
+            initial_load_completed: &initial_load_completed,
+            write_ctx: &write_ctx,
+            write_session_state: &write_session_state,
+            commit_timeout: Duration::from_secs(5),
+            pending_finalize: &mut pending_finalize,
+            pending_commit: &mut pending_commit,
+            deferred_commits: None,
+        };
+        let listing = id_name_batch(&[1, 2], &["kept", "also kept"]);
+        let signal = cdc::ChangeEnvelope::from_parts(
+            Box::new(cdc::NoOpCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &listing)
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+
+        assert!(
+            task.apply_envelope_run(&mut context, vec![signal]).await,
+            "listing-driven rebuild must succeed"
+        );
+
+        assert_eq!(
+            *index.events.lock(),
+            vec![
+                "start ReplaceAll".to_string(),
+                "compute 2".to_string(),
+                "complete".to_string()
+            ],
+            "the rebuild rows reach the index inside its replace window"
+        );
+    }
+
+    /// A committer whose source delivers a dropped change again, as an S3 notification
+    /// left on its queue is.
+    struct RedeliveredCommitter;
+
+    #[async_trait]
+    impl CommitChange for RedeliveredCommitter {
+        async fn commit(&self) -> Result<(), CommitError> {
+            Ok(())
+        }
+
+        fn redelivered_when_dropped(&self) -> bool {
+            true
+        }
+    }
+
+    /// A failed rebuild stops the stream even when its source delivers it again: the
+    /// source's record of applied changes no longer describes the table.
+    #[tokio::test]
+    async fn a_failed_rebuild_stops_the_stream_even_when_its_source_delivers_it_again() {
+        let schema = Arc::new(create_test_data_schema());
+        let index = Arc::new(LifecycleIndex {
+            fail_compute: true,
+            ..LifecycleIndex::default()
+        });
+        let federated = SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            make_mem_table() as Arc<dyn TableProvider>,
+        );
+        let task = make_refresh_task_with_source(
+            "redelivered_rebuild",
+            federated as Arc<dyn TableProvider>,
+            make_mem_table() as Arc<dyn TableProvider>,
+        );
+        let log = CommitLog::new();
+        let rebuild = cdc::ChangeEnvelope::from_parts(
+            Box::new(RedeliveredCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &id_name_batch(&[1], &["listed"]))
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+        let stream = make_changes_stream(vec![
+            Ok(rebuild),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            *index.events.lock(),
+            vec!["start ReplaceAll".to_string(), "compute 1".to_string()],
+            "control: the rebuild reached the index and failed there"
+        );
+        assert!(
+            log.ids().await.is_empty(),
+            "no later change applies onto the table the rebuild did not replace"
         );
     }
 
@@ -7084,6 +7333,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             true,
             true,
+            false,
         );
         let apply = task.apply_envelope_run(&mut context, vec![reload]);
         tokio::pin!(apply);
@@ -7193,6 +7443,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             false,
             true,
+            false,
         );
         let later = make_tracked_envelope(2, Arc::clone(&log), false);
 

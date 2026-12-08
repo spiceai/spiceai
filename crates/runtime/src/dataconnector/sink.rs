@@ -106,6 +106,27 @@ pub(crate) async fn recorded_acceleration_checkpoint_schema(
     checkpoint.get_schema().await.ok().flatten()
 }
 
+/// [`recorded_checkpoint_schema`] when a refresh has loaded `dataset`'s acceleration,
+/// and `None` when no checkpoint exists or it holds only a schema that
+/// `DatasetCheckpointer::record_schema` recorded for an acceleration no refresh loads.
+pub(crate) async fn loaded_checkpoint_schema(dataset: &Dataset) -> Option<SchemaRef> {
+    if !dataset.is_file_accelerated() {
+        return None;
+    }
+    let checkpoint = dataset_checkpointer(
+        dataset,
+        dataset.runtime.accelerator_engine_registry(),
+        OpenOption::OpenExisting,
+        SnapshotBehavior::Disabled,
+    )
+    .await
+    .ok()?;
+    if !checkpoint.exists().await {
+        return None;
+    }
+    checkpoint.get_schema().await.ok().flatten()
+}
+
 /// Whether an accelerated `sink` dataset can be registered when the runtime loads it, rather
 /// than parked until its first write supplies a schema.
 ///
@@ -454,18 +475,6 @@ mod tests {
             !registers_from_acceleration(Some(&acceleration(Engine::Cayenne)), &source),
             "a sink with nothing but the placeholder schema has no table to register yet"
         );
-    }
-
-    #[test]
-    fn only_cayenne_registers_a_sink_from_its_acceleration() {
-        let source = SinkConnector::with_known_schema(stored_schema());
-
-        for engine in [Engine::Arrow, Engine::PartitionedArrow, Engine::Sqlite] {
-            assert!(
-                !registers_from_acceleration(Some(&acceleration(engine)), &source),
-                "{engine} keeps the wait-for-first-write behavior"
-            );
-        }
     }
 
     #[test]

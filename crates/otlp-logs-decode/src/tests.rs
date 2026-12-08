@@ -594,3 +594,60 @@ fn truncated_and_mutated_bodies_decode_as_prost_does() {
         "the parallel path took only {ran_parallel} of 1,500 mutated bodies"
     );
 }
+
+/// The values the parallel path reads to decode `body`, from a budget that never runs out.
+fn parallel_reads(body: &[u8]) -> usize {
+    let budget = ValueBudget::new(usize::MAX);
+    assert!(
+        decode_parallel_budgeted(body, MIN_RECORDS, &budget).is_some(),
+        "the parallel path decodes the body"
+    );
+    usize::MAX - budget.0.load(Ordering::Relaxed)
+}
+
+/// The values prost reads to decode `body` in one sequential pass, counted as the parallel path
+/// counts its own reads: one per `advance` or `get_u8` of the body.
+fn sequential_reads(body: &[u8]) -> usize {
+    let budget = ValueBudget::new(usize::MAX);
+    assert!(
+        BudgetReader::new(&budget)
+            .decode::<ExportLogsServiceRequest>(body)
+            .is_some(),
+        "prost decodes the body"
+    );
+    usize::MAX - budget.0.load(Ordering::Relaxed)
+}
+
+/// A budgeted parallel decode reads no more values than its budget holds: one short of the values
+/// the body needs, it declines whichever task runs short, and with room for every task's unread
+/// claim it decodes the body as prost does. It never needs fewer values than a sequential decode
+/// reads, so a body it accepts under a bound is one the sequential decode accepts under it too.
+#[test]
+fn a_budget_bounds_the_values_the_parallel_decode_reads() {
+    let mut rng = Rng(23);
+    for case in 0..20 {
+        let records = MIN_RECORDS + rng.index(MIN_RECORDS);
+        let body = rng.export(records, 2).encode_to_vec();
+        let needed = parallel_reads(&body);
+        let sequential = sequential_reads(&body);
+        assert!(
+            needed >= sequential,
+            "case {case} (seed 23): the parallel path read {needed} values, a sequential decode {sequential}"
+        );
+        assert!(
+            decode_parallel_budgeted(&body, MIN_RECORDS, &ValueBudget::new(needed - 1)).is_none(),
+            "case {case} (seed 23): decoded with one value fewer than it reads"
+        );
+        let decoded = decode_parallel_budgeted(
+            &body,
+            MIN_RECORDS,
+            &ValueBudget::new(needed + MAX_TASKS_PER_EXPORT * BUDGET_CLAIM),
+        )
+        .expect("decodes within the budget");
+        assert_eq!(
+            Ok(decoded.encode_to_vec()),
+            prost_answer(&body),
+            "case {case} (seed 23): the budgeted decode differs from prost"
+        );
+    }
+}

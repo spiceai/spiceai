@@ -18,6 +18,8 @@ on:
       - '.github/scripts/check_workflow_yaml.py'
       - '.github/scripts/test_check_workflow_yaml.py'
       - '.github/scripts/test_codeql_workflow.py'
+      - '.github/scripts/codeql_new_alerts.py'
+      - '.github/scripts/test_codeql_new_alerts.py'
       - '.github/scripts/docker_pull.sh'
       - '.github/scripts/test_docker_pull.py'
       - '.github/scripts/mc_cp.sh'
@@ -42,6 +44,8 @@ on:
       - '.github/scripts/check_workflow_yaml.py'
       - '.github/scripts/test_check_workflow_yaml.py'
       - '.github/scripts/test_codeql_workflow.py'
+      - '.github/scripts/codeql_new_alerts.py'
+      - '.github/scripts/test_codeql_new_alerts.py'
       - '.github/scripts/docker_pull.sh'
       - '.github/scripts/test_docker_pull.py'
       - '.github/scripts/mc_cp.sh'
@@ -97,6 +101,7 @@ jobs:
         run: |
           python .github/scripts/test_check_workflow_yaml.py -v
           python .github/scripts/test_codeql_workflow.py -v
+          python .github/scripts/test_codeql_new_alerts.py -v
           python .github/scripts/test_docker_pull.py -v
           python .github/scripts/test_mc_cp.py -v
           python .github/scripts/test_cached_fetch.py -v

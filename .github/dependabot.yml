@@ -78,3 +78,19 @@ updates:
       docker-dependencies:
         patterns:
           - '*'
+
+  # Test helpers that install hash-locked requirements.txt files compiled from
+  # requirements.in with `uv pip compile --generate-hashes`.
+  - package-ecosystem: 'pip'
+    directories:
+      - '/test/adbc/python'
+      - '/test/object_store_occ'
+    schedule:
+      interval: 'weekly'
+    labels:
+      - 'kind/dependencies'
+      - 'area/tests'
+    groups:
+      python-dependencies:
+        patterns:
+          - '*'

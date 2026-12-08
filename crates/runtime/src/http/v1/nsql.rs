@@ -16,6 +16,7 @@ limitations under the License.
 use crate::{
     Runtime,
     datafusion::request_context_extension::get_current_datafusion,
+    egress::CollectError,
     http::v1::{
         ResponseMetadata, ResponseMimeType, SqlErrorKind, collect_buffered, to_http_response,
         too_large_to_buffer_message,
@@ -702,6 +703,9 @@ async fn handle_nsql_query(
         // long-running model inference does not pin the request after a
         // cancel/disconnect. Dropping the chat_request future tears down the
         // underlying client/network resources.
+        let cancelled = scopeguard::guard(&span, |span| {
+            record_nsql_error(span, "NSQL request cancelled");
+        });
         let chat_fut = nql_model.chat_request(req).instrument(span.clone());
         let resp = tokio::select! {
             biased;
@@ -712,13 +716,16 @@ async fn handle_nsql_query(
                     "NSQL request cancelled".to_string(),
                 );
             }
-            res = chat_fut => match res {
-                Ok(r) => r,
-                Err(e) => {
-                    record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
-                    tracing::error!("Error running NQL model: {e}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
-                }
+            res = chat_fut => res,
+        };
+
+        scopeguard::ScopeGuard::into_inner(cancelled);
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
+                tracing::error!("Error running NQL model: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
             }
         };
 
@@ -766,12 +773,7 @@ async fn handle_nsql_query(
                             }
                             // Running out of query memory is the runtime's capacity, not an
                             // error in the SQL for the model to correct.
-                            Err(e)
-                                if matches!(
-                                    SqlErrorKind::of_datafusion_error(&e),
-                                    SqlErrorKind::ResourcesExhausted
-                                ) =>
-                            {
+                            Err(CollectError::Refused(e)) => {
                                 tracing::debug!("Error collecting query results: {e}");
                                 return (
                                     StatusCode::SERVICE_UNAVAILABLE,
@@ -779,7 +781,16 @@ async fn handle_nsql_query(
                                     too_large_to_buffer_message(&e),
                                 );
                             }
-                            Err(e) => {
+                            Err(CollectError::Stream(e))
+                                if matches!(
+                                    SqlErrorKind::of_datafusion_error(&e),
+                                    SqlErrorKind::ResourcesExhausted
+                                ) =>
+                            {
+                                tracing::debug!("Error collecting query results: {e}");
+                                return (StatusCode::SERVICE_UNAVAILABLE, headers, e.to_string());
+                            }
+                            Err(CollectError::Stream(e)) => {
                                 if num_retries >= DEFAULT_NSQL_RETRIES {
                                     record_nsql_error(
                                         &span,

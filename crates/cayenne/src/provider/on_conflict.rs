@@ -684,7 +684,11 @@ impl DeletionSink for InlineAwareDeletionSink {
         let _write_guard = if super::write_lock_held::is_held() {
             None
         } else if self.table.key_tombstones_wait_for_staged_appends() {
-            Some(self.table.lock_write_after_staged_appends().await?)
+            Some(
+                self.table
+                    .lock_write_after_staged_appends("the delete or update")
+                    .await?,
+            )
         } else {
             Some(self.table.write_lock_arc().lock_owned().await)
         };
@@ -1212,6 +1216,17 @@ impl PkDeletionSnapshot {
             Self::PositionBased => 0,
             Self::Int64Pk { tombstones } => tombstones.delete_len(),
             Self::RowConverterBased { tombstones } => tombstones.delete_len(),
+        }
+    }
+
+    /// Whether this snapshot may hold a deletion at or below sequence `seq`,
+    /// erring toward `true` (see `DeletionIndex::holds_delete_at_or_below`).
+    /// `false` for `PositionBased`, matching `delete_len`.
+    pub(crate) fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        match self {
+            Self::PositionBased => false,
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_at_or_below(seq),
+            Self::RowConverterBased { tombstones } => tombstones.holds_delete_at_or_below(seq),
         }
     }
 

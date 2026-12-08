@@ -31,7 +31,23 @@ mod publish;
 mod registry;
 mod slot;
 mod transactions;
+mod unit;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
+pub use unit::WriteUnits;
+
+/// A lookup-index run file to retire once a data file it covers is gone
+/// ([`ObjectNativeCatalog::retire_index_runs`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexRunFile<'a> {
+    /// The index the run belongs to.
+    pub index_key: &'a str,
+    /// The run's name, its file's name.
+    pub run_name: &'a str,
+    /// The names of the data files the run covers.
+    pub files: &'a [String],
+    /// The run file's key, relative to the table's directory.
+    pub run_key: &'a str,
+}
 
 /// One head log: a serial writer and its last acknowledged state. The catalog
 /// keeps one for its name registry and one per dataset. No database is used.
@@ -43,18 +59,26 @@ struct Domain {
     /// Open while this instance writes the log, so its tables' stores accept
     /// data writes; closed on a replica.
     data_writes: crate::catalog::DataWriteGate,
-    /// The writer lease that decides whether this instance writes the log,
-    /// under [`Access::Leased`].
-    lease: Option<WriterLease>,
-}
-
-/// A log's writer lease, as this instance holds or watches it.
-struct WriterLease {
-    lease: object_store_occ::lease::Lease,
-    path: object_store::path::Path,
-    store: Arc<dyn object_store::ObjectStore>,
-    /// The dataset the lease is for, named in its errors.
-    dataset: Arc<str>,
+    /// The writer lease of the unit the log belongs to, which decides whether
+    /// this instance writes it, under [`Access::Leased`].
+    unit: Option<Arc<unit::UnitLease>>,
+    /// The dataset this log holds; empty for the name registry.
+    name: Arc<str>,
+    /// The instance that writes the log, by the identity its unit's lease
+    /// names, as this instance last read the lease: its own while it writes
+    /// the log. `None` until the lease has been read, while it names no
+    /// holder, and once this instance stops writing a log whose unit it
+    /// declined. Only reported for a log with a lease.
+    writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+    /// Rises each time a table of this log asks to be reopened from what
+    /// committed with its writer unchanged, after a write whose outcome it
+    /// could not learn left its in-memory view possibly different from its
+    /// state ([`ObjectNativeCatalog::reopen_watch`]).
+    reopens: tokio::sync::watch::Sender<u64>,
+    /// Set while this instance's Spicepod defines the dataset differently from
+    /// its copy: the instance then writes no member of the log's unit, so it
+    /// never becomes the writer of a copy it does not serve.
+    declined: std::sync::atomic::AtomicBool,
 }
 
 /// What opening the catalog found, for the startup log.
@@ -96,6 +120,10 @@ pub struct LeaseSettings {
     /// The instance identity the lease names; `None` for this process's
     /// [`util::instance_id::instance_id`]. Tests give each instance its own.
     pub identity: Option<&'static str>,
+    /// The process the lease names; `None` for this process's
+    /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
+    /// of one identity give each its own.
+    pub process: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
@@ -103,38 +131,38 @@ impl Default for LeaseSettings {
         Self {
             duration: std::time::Duration::from_secs(30),
             identity: None,
+            process: None,
         }
     }
 }
 
-/// The part of a dataset one writer holds a lease on. Today a whole dataset;
-/// a source partition or a key range gets its own lease object later, beside
-/// it, and its generation in the dataset state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteUnit {
-    Dataset,
-}
-
-impl WriteUnit {
-    /// The lease object of this unit in the log at `prefix`.
-    fn lease_path(self, prefix: &object_store::path::Path) -> object_store::path::Path {
-        match self {
-            Self::Dataset => prefix.clone().join("leases").join("writer.json"),
-        }
-    }
+/// A commit whose outcome is unknown: the prepared attempt, whose bytes and
+/// condition a resend repeats exactly, and the record it carries, applied to
+/// the state already.
+struct UnresolvedAttempt {
+    attempt: object_store_occ::headlog::PreparedAttempt,
+    record: Record,
 }
 
 struct Inner {
-    reader: DatasetStateReader,
+    /// Shared with the state published for reads until the next change, which
+    /// copies it first if it is still shared: a copy shares the state's
+    /// collections, so it costs what the change touches, not the state's size.
+    reader: Arc<DatasetStateReader>,
     head: Head,
     /// Rises each time the committed state changes: a commit, records
     /// followed from the writer, or the state read again. A table reloads
     /// what it caches from the catalog when the revision differs from the one
     /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
-    /// A batch of followed records failed to apply after part of it changed
-    /// the state, and the reader's cursor already covers it: the next follow
-    /// reads the log again rather than resume from there.
+    /// For the latest revisions a replica reached by following the writer,
+    /// oldest first: the revision, and when the writer prepared the oldest
+    /// commit that revision added (Unix milliseconds on its clock). Bounded by
+    /// [`FOLLOWED_REVISIONS_KEPT`].
+    followed_revisions: std::collections::VecDeque<(u64, u64)>,
+    /// A batch of followed records failed to apply, and the reader's cursor
+    /// already covers it: the next follow reads the log again rather than
+    /// resume from there.
     reread: bool,
     /// The log's [`Domain::data_writes`], closed the moment this instance
     /// stops writing the log.
@@ -144,6 +172,12 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// The commit whose outcome left the log [`Stop::Unresolved`], when its
+    /// prepared attempt is known: recovery resolves it from the head, which
+    /// takes one read once the store answers, before reopening the log.
+    unresolved_attempt: Option<UnresolvedAttempt>,
+    /// How the log is taken over again after a commit whose outcome is unknown.
+    retake: Retake,
     /// The dataset this log holds, for what it reports; empty for the registry.
     dataset: Arc<str>,
     config: NativeCatalogConfig,
@@ -154,6 +188,14 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// The checkpoint uploading beside the commits, and its commit. Its floor
+    /// is recorded at the first commit after the upload finishes. A commit
+    /// waits for the upload only once the head lists as many batches above its
+    /// floor as `upload_backlog_bound` allows, which may be right after staging.
+    checkpoint_upload: Option<(
+        u64,
+        tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
+    )>,
     /// Changes accepted and visible on this node but not yet committed, one
     /// buffer per set of tables they touch, oldest first. A buffer commits as one
     /// record at an acknowledgement point for one of its tables, or with the
@@ -199,7 +241,10 @@ pub struct NativeCatalogConfig {
     pub reclaim_after: std::time::Duration,
     /// How long after a dataset is dropped the instance that dropped it waits
     /// before it deletes the dataset's folder, once no restore point or export
-    /// holds its tables' deletions. Running scans do not extend this retention.
+    /// holds its tables' deletions: as long as a retired file waits
+    /// ([`crate::metastore_layout::data_file_reclaim_after`]), so a replica
+    /// query that reads until the retention, on a clock that may run slower,
+    /// never meets a deleted file. Running scans do not extend this retention.
     pub dropped_grace: std::time::Duration,
     /// How long the coordinator of a transaction across datasets tries to
     /// commit it before it aborts it instead, so its client gets an answer and
@@ -211,6 +256,9 @@ pub struct NativeCatalogConfig {
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
     pub retry_delay: std::time::Duration,
+    /// How long a read of a log that is reading its state back waits for it
+    /// before it fails as the stopped log does ([`READ_BACK_WAIT`]).
+    pub read_back_wait: std::time::Duration,
     /// Commit each change to a dataset's log as its own record when it is
     /// staged, even inside a deferred scope, instead of at the scope's
     /// acknowledgement point. Then every staging call is one record, so a test
@@ -229,10 +277,11 @@ impl Default for NativeCatalogConfig {
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
-            dropped_grace: crate::metastore_layout::DATA_FILE_RETENTION,
+            dropped_grace: crate::metastore_layout::data_file_reclaim_after(),
             transaction_deadline: std::time::Duration::from_secs(60),
             publish_attempts: 8,
             retry_delay: std::time::Duration::from_millis(100),
+            read_back_wait: READ_BACK_WAIT,
             commit_each_change: false,
         }
     }
@@ -253,15 +302,59 @@ fn position(source: &str, partition: &str, value: Option<Vec<u8>>) -> Action {
         position: value.unwrap_or_default(),
     }))
 }
-fn invalid(error: impl std::fmt::Display) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
-        message: error.to_string(),
+/// How many followed revisions a log remembers the commit times of (see
+/// `Inner::followed_revisions`). A table more revisions behind than this reports
+/// the oldest one remembered.
+const FOLLOWED_REVISIONS_KEPT: usize = 256;
+
+/// A failed request to the store holding the metastore, kept as the error's source
+/// so a caller can tell an unreachable store from an invalid metastore.
+fn store_error(source: object_store::Error) -> CatalogError {
+    CatalogError::ObjectStore { source }
+}
+/// An invalid operation caused by `error`, kept as the error's source.
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
+    CatalogError::InvalidOperationCausedBy {
+        source: error.into(),
+    }
+}
+/// A failed read of a log: [`CatalogError::LocationUnreachable`] when the
+/// store did not answer (a transport failure or a server error, after the
+/// store's own retries), any other error when its answer cannot be used.
+fn read_failure(error: object_store_occ::headlog::Error) -> CatalogError {
+    match error {
+        object_store_occ::headlog::Error::Storage {
+            source:
+                source @ (object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }),
+        } => CatalogError::LocationUnreachable {
+            // The text `headlog::Error::Storage` displays.
+            message: format!("Head log storage error: {source}"),
+            source,
+        },
+        error => invalid(error),
     }
 }
 fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
     uuid::Uuid::parse_str(value)
         .map_err(|_| invalid(format!("{name} is not a valid UUID: {value}")))?;
     Ok(())
+}
+
+/// How long a caller that needs what committed waits for a dataset to read its
+/// state back after a commit whose outcome is unknown: a read, or a write
+/// learning whether its own commit landed. The background read-back retries
+/// until it succeeds; a caller that waits longer gets the stopped log's error.
+pub(crate) const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// How a writer takes its log over again after a commit whose outcome is
+/// unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retake {
+    /// It reopens the log itself, at the head's next generation.
+    Reopen,
+    /// Its unit's writer lease takes every member over again, at a new lease
+    /// generation; the log follows what committed until then.
+    ByLease,
 }
 
 /// Why a log accepts no change.
@@ -359,6 +452,20 @@ pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     )
 }
 
+/// Logged when a dataset's copy was last served by an app of another name. A
+/// renamed app keeps its copies: only the definition decides which copy it serves.
+pub(crate) fn app_changed_message(
+    dataset: &str,
+    previous_app: &str,
+    location: &str,
+    app: &str,
+) -> String {
+    format!(
+        "{} is shared with app '{previous_app}', which last used '{location}'. This Spicepod is app '{app}'; datasets whose definitions match keep their copies.",
+        subject(dataset)
+    )
+}
+
 /// The refusal a replica gives a change: another instance writes the dataset.
 pub(crate) fn replica_change_message(dataset: &str) -> String {
     format!(
@@ -367,12 +474,75 @@ pub(crate) fn replica_change_message(dataset: &str) -> String {
     )
 }
 
+/// Logged when a replica takes up a schema change its writer applied.
+pub(crate) fn replica_schema_adopted_message(dataset: &str, change: &str) -> String {
+    format!(
+        "{} now serves the schema change its writer applied ({change}), without a restart.",
+        subject(dataset)
+    )
+}
+
+/// The refusal a replica gives a query when the writer stored a schema the
+/// replica's live schema cannot widen to.
+pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+#[cfg(test)]
+mod dropped_grace_tests {
+    /// A dropped or replaced dataset's folder holds files a replica's query
+    /// may still read until the retention after its last head read, on a clock
+    /// that may run slower than the writer's. The folder is deleted only after
+    /// the same margin a retired file waits for, never at the retention itself.
+    #[test]
+    fn a_dropped_folder_waits_as_long_as_a_retired_file() {
+        let grace = super::NativeCatalogConfig::default().dropped_grace;
+        assert_eq!(grace, crate::metastore_layout::data_file_reclaim_after());
+        assert!(
+            grace > crate::metastore_layout::data_file_retention(),
+            "a dropped folder is deleted at the retention a replica's query reads until: {grace:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod replica_schema_message_tests {
+    #[test]
+    fn an_adopted_schema_names_the_dataset_and_the_change() {
+        assert_eq!(
+            super::replica_schema_adopted_message("orders", "1 added column (extra)"),
+            "Dataset 'orders' (cayenne) now serves the schema change its writer applied (1 added column (extra)), without a restart."
+        );
+    }
+
+    #[test]
+    fn an_unservable_schema_names_the_dataset_the_reason_and_the_fix() {
+        assert_eq!(
+            super::replica_schema_unservable_message(
+                "orders",
+                "The type of `v` changed from `Int64` to `Int32`, which is not a lossless widening"
+            ),
+            "Failed to query dataset 'orders' (cayenne): its writer stored a schema this instance cannot widen to (The type of `v` changed from `Int64` to `Int32`, which is not a lossless widening), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+}
+
 #[cfg(test)]
 mod commit_outcome_message_tests {
     use super::{
         fenced_message, handed_over_message, refused_change_message, took_over_message,
         unknown_outcome_message, unresolved_commit_message,
     };
+
+    #[test]
+    fn an_app_change_names_both_apps_and_the_location() {
+        assert_eq!(
+            super::app_changed_message("orders", "shop", "s3://bucket/state", "store"),
+            "Dataset 'orders' (cayenne) is shared with app 'shop', which last used 's3://bucket/state'. This Spicepod is app 'store'; datasets whose definitions match keep their copies."
+        );
+    }
 
     #[test]
     fn each_stop_names_the_dataset_what_happens_and_the_fix() {

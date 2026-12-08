@@ -82,14 +82,6 @@ pub(crate) const fn empty(sql: &'static str) -> Case {
     }
 }
 
-/// A case the oracle spells `oracle` for the same semantics.
-pub(crate) const fn rewritten(sql: &'static str, oracle: &'static str) -> Case {
-    Case {
-        oracle: Some(oracle),
-        ..rows(sql)
-    }
-}
-
 /// A row as its cells, each rendered, or `None` for NULL.
 pub(crate) type Row = Vec<Option<String>>;
 

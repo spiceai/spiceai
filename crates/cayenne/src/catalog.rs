@@ -35,6 +35,17 @@ use std::sync::Arc;
 #[expect(missing_docs)]
 #[derive(Debug, Snafu)]
 pub enum CatalogError {
+    /// The state location did not answer a read: a transport failure or a
+    /// server error, as opposed to an answer that cannot be applied.
+    #[snafu(display("{message}"))]
+    LocationUnreachable {
+        /// What the store reported.
+        message: String,
+        /// The failed request, kept so a caller can tell an unreachable
+        /// location from one that refused the request.
+        source: object_store::Error,
+    },
+
     /// Database error
     #[snafu(display("Database error: {message}"))]
     Database {
@@ -126,6 +137,23 @@ pub enum CatalogError {
     IoError {
         /// The underlying IO error  
         source: std::io::Error,
+    },
+
+    /// An invalid operation caused by `source`, which stays reachable through
+    /// [`std::error::Error::source`], so a caller can tell a store that could not be
+    /// reached from a metastore that is invalid.
+    #[snafu(display("Invalid operation: {source}"))]
+    InvalidOperationCausedBy {
+        /// The underlying error
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// A request to the object store holding an object-native metastore failed:
+    /// the store was unreachable, refused the request, or reported an error.
+    #[snafu(display("{source}"))]
+    ObjectStore {
+        /// The underlying object store error
+        source: object_store::Error,
     },
 
     /// Lock poisoning error
@@ -262,6 +290,14 @@ pub enum CatalogError {
         remedy: String,
     },
 
+    /// A table a Cayenne catalog reloads has data files that do not match the
+    /// files the metastore records for it, so serving it would answer queries
+    /// with wrong or missing rows. A catalog table has no source to reload from.
+    #[snafu(display(
+        "Cayenne catalog table '{table_name}' is not loaded: its data files do not match its Cayenne metastore ({damage}). Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
+    ))]
+    CatalogTableDataFilesDamaged { table_name: String, damage: String },
+
     #[snafu(display(
         "Failed to load table {table_name}: the datalake location changed from '{stored}' to '{configured}' while published datalake files exist. Revert 'cayenne_datalake_location' to '{stored}', or delete the acceleration and re-register the dataset to publish to the new location."
     ))]
@@ -276,6 +312,18 @@ pub enum CatalogError {
     ))]
     PkConflictDetectionEnabledOnExistingTable { table_name: String },
 
+    /// The dataset's copy in a shared state location was built from a different
+    /// definition than the one requested (see [`crate::DatasetDefinition`]): opening it
+    /// would serve, and then write, one definition's rows in another's copy.
+    #[snafu(display(
+        "Failed to load dataset '{table_name}' (cayenne): its copy in the state location '{location}' was built from a different definition ({changes}), so this instance neither serves nor writes it rather than mix rows from two definitions in one copy. Revert the change. To replace the copy, restart once with `acceleration.mode: file_create` while no other Spice instance serves the dataset, which rebuilds it from the source for every instance on the location; to keep both copies, give this Spicepod its own `runtime.state.location`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    DefinitionChanged {
+        table_name: String,
+        location: String,
+        changes: String,
+    },
+
     /// [`Self::PkConflictDetectionEnabledOnExistingTable`] for a table the caller would
     /// rebuild, but holds until its source can be read
     /// (`SettingsChangeAction::HoldUntilSourceReadable`): the stored rows cannot be
@@ -284,6 +332,27 @@ pub enum CatalogError {
         "Failed to load table '{table_name}': it was created with 'cayenne_pk_conflict_detection: none', so it can hold more than one row per primary key, and the setting is now 'auto'. Applying 'auto' rebuilds the table from its source, which cannot be read on the table's schema yet. To keep using the existing data, set 'cayenne_pk_conflict_detection' back to 'none'. To apply 'auto', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     ))]
     PkConflictDetectionChangeHeld { table_name: String },
+
+    /// The table's partitions were written under different `partition_by` expressions
+    /// than the requested ones, and the caller keeps such a table rather than rebuilding
+    /// it. Its partitions cannot be served under the requested expressions, whose pruning
+    /// would skip rows, so the open is refused. The Cayenne accelerator reports this as
+    /// its own partitioning error, which names the data directories to rebuild from.
+    #[snafu(display(
+        "Failed to load table '{table_name}': its acceleration data was written partitioned by [{}], but `partition_by` is now [{}], and Cayenne does not re-partition existing acceleration data. Restore the `partition_by` it was written with, or rebuild the acceleration from its source. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        crate::metadata::stored_partition_by_entries(stored, stored_labels).join(", "),
+        requested.iter().map(|expression| crate::metadata::yaml_string(expression)).collect::<Vec<_>>().join(", ")
+    ))]
+    PartitionExpressionsChanged {
+        table_name: String,
+        /// The expressions the stored partitions were written with.
+        stored: Vec<String>,
+        /// The labels the stored partitions record, one per expression in `stored`;
+        /// empty when they are not known one to one (the table has no partitions).
+        stored_labels: Vec<String>,
+        /// The requested `partition_by` expressions.
+        requested: Vec<String>,
+    },
 
     #[snafu(display(
         "Table '{table_name}' metadata is invalid or corrupted. Delete the acceleration, and try again. {source}"
@@ -296,6 +365,27 @@ pub enum CatalogError {
 
 /// Result type for catalog operations.
 pub type CatalogResult<T> = std::result::Result<T, CatalogError>;
+
+/// The durable deletion state a warm-to-datalake promotion keeps; see
+/// [`MetadataCatalog::commit_overwrite_to_cold`].
+#[derive(Debug, Clone, Copy)]
+pub enum ColdTombstoneKeep<'a> {
+    /// Clear all of it: no tombstone can hide a row of any datalake file.
+    Nothing,
+    /// Keep every key-based delete file and insert record whose sequence is
+    /// above this one, and clear the rest.
+    Above(i64),
+    /// Replace every key-based delete file with `delete_files` — the tombstones
+    /// that may still hide a datalake row, rewritten into files of their own —
+    /// and keep the insert records whose sequence is above
+    /// `insert_records_above`.
+    Rewritten {
+        /// The rewritten key-based delete files to register.
+        delete_files: &'a [DeleteFile],
+        /// Insert records at or below this sequence are cleared.
+        insert_records_above: i64,
+    },
+}
 
 /// Snapshot sequence metadata to commit atomically with a related catalog mutation.
 #[derive(Debug, Clone)]
@@ -310,9 +400,10 @@ pub struct SnapshotSequenceCommit {
 /// the metastore log that decides it, so the table sees a change of writer at
 /// once. See [`MetadataCatalog::data_write_gate`].
 ///
-/// Under a writer lease the gate also closes by itself at the lease's
-/// deadline ([`Self::hold_until`]): an instance that cannot renew its lease
-/// sends no data write once another instance could judge the lease lapsed and
+/// Under a writer lease the gate closes a twelfth of the lease early on a
+/// clock that counts through host suspend ([`Self::hold_until_boot_ns`]): an
+/// instance that cannot renew its lease sends no data write once another
+/// instance could judge the lease lapsed and
 /// take over, even if it never learns it was replaced.
 ///
 /// Each time the instance becomes the writer again the gate's generation
@@ -330,12 +421,27 @@ pub struct DataWriteGate {
 #[derive(Debug)]
 struct GateState {
     allowed: std::sync::atomic::AtomicBool,
+    /// Writes were refused by [`DataWriteGate::suspend`], not by a change of
+    /// writer: allowing them again keeps the generation.
+    suspended: std::sync::atomic::AtomicBool,
     generation: std::sync::atomic::AtomicU64,
-    /// Writes are refused from this instant on, as nanoseconds since
-    /// [`gate_clock_epoch`]; `u64::MAX` for no deadline.
+    /// Writes are refused from this boot-clock deadline on, a twelfth of the
+    /// lease early; the clock counts through host suspend on Linux and macOS.
+    /// `u64::MAX` means no deadline.
     valid_until_ns: std::sync::atomic::AtomicU64,
     /// Whether writes are allowed, for whoever waits for a change of writer.
     changes: tokio::sync::watch::Sender<bool>,
+    /// Which instance writes the table and which this one is, for a leased
+    /// log ([`DataWriteGate::name_writers`]), so a refusal can name the writer.
+    names: std::sync::OnceLock<WriterNames>,
+}
+
+#[derive(Debug)]
+struct WriterNames {
+    /// The instance the lease names as the writer; `None` while not known.
+    writer: tokio::sync::watch::Receiver<Option<std::sync::Arc<str>>>,
+    /// This instance's identity in the lease.
+    own: std::sync::Arc<str>,
 }
 
 impl DataWriteGate {
@@ -343,9 +449,11 @@ impl DataWriteGate {
         Self {
             state: std::sync::Arc::new(GateState {
                 allowed: std::sync::atomic::AtomicBool::new(allowed),
+                suspended: std::sync::atomic::AtomicBool::new(false),
                 generation: std::sync::atomic::AtomicU64::new(0),
                 valid_until_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
                 changes: tokio::sync::watch::Sender::new(allowed),
+                names: std::sync::OnceLock::new(),
             }),
             bound: None,
         }
@@ -384,7 +492,7 @@ impl DataWriteGate {
         self.state.changes.subscribe()
     }
 
-    /// Whether a write may be sent now.
+    /// Whether a write may be sent now. Fails closed if the boot clock cannot be read.
     #[must_use]
     pub fn allows(&self) -> bool {
         // The generation is read after `allowed`, which `set` publishes after
@@ -401,55 +509,141 @@ impl DataWriteGate {
                         .generation
                         .load(std::sync::atomic::Ordering::Acquire)
             })
-            && gate_clock_ns(std::time::Instant::now())
-                < self
+            && crate::boot_clock::now_ns().is_some_and(|now| {
+                now < self
                     .state
                     .valid_until_ns
                     .load(std::sync::atomic::Ordering::Acquire)
+            })
     }
 
-    /// Refuse writes from `deadline` on, until a later call moves it: the
-    /// instant a writer lease could lapse unless renewed.
-    pub fn hold_until(&self, deadline: std::time::Instant) {
-        self.state.valid_until_ns.store(
-            gate_clock_ns(deadline),
-            std::sync::atomic::Ordering::Release,
+    /// Follow which instance writes the table (`writer`, by the identity its
+    /// lease names) and which identity is this instance's (`own`), so a
+    /// refusal names where to send the write. Set once, when the log opens.
+    pub fn name_writers(
+        &self,
+        writer: tokio::sync::watch::Receiver<Option<std::sync::Arc<str>>>,
+        own: std::sync::Arc<str>,
+    ) {
+        let named = self.state.names.set(WriterNames { writer, own });
+        debug_assert!(
+            named.is_ok(),
+            "a gate's writers are named once, as its log opens"
         );
     }
 
-    /// Allow or refuse writes from now on. Allowing them again after a refusal
-    /// starts a new generation.
-    pub fn set(&self, allows: bool) {
+    /// The error for a write this gate does not allow now, to `dataset`,
+    /// refused before any of it ran.
+    ///
+    /// While another instance writes the dataset, it names that instance: the
+    /// write never runs here, so the caller sends it there. Otherwise this
+    /// instance is the writer but may not write from this table now: it took
+    /// the dataset over after the table opened, or its lease could have lapsed
+    /// and it has not renewed it yet. A retry then succeeds once the table
+    /// reloads or the lease renews.
+    #[must_use]
+    pub fn refusal(&self, dataset: &str) -> String {
+        self.refusal_with(
+            dataset,
+            runtime_status::write_refused_off_writer_message,
+            crate::metastore::object_native::not_writer_message,
+        )
+    }
+
+    /// The error for a write this gate stopped while it ran, to `dataset`: a
+    /// check after planning, such as a sequence reservation, a data upload, or
+    /// an UPDATE's reread under the table's write lock. Unlike
+    /// [`Self::refusal`] it neither says that nothing changed nor asks for a
+    /// retry, because the write may already have changed something: a write
+    /// that commits in parts (a segmented streaming insert) may have committed
+    /// some of them, and a dual-write changes its source first.
+    #[must_use]
+    pub fn refusal_during_write(&self, dataset: &str) -> String {
+        self.refusal_with(
+            dataset,
+            runtime_status::write_stopped_off_writer_message,
+            runtime_status::write_stopped_unconfirmed_writer_message,
+        )
+    }
+
+    /// `off_writer` words the refusal while another instance writes `dataset`
+    /// (named when known), and `unconfirmed` while this instance is still
+    /// named its writer but may not write now.
+    fn refusal_with(
+        &self,
+        dataset: &str,
+        off_writer: fn(&str, Option<&str>) -> String,
+        unconfirmed: fn(&str) -> String,
+    ) -> String {
         use std::sync::atomic::Ordering;
-        if allows {
-            if !self.state.allowed.load(Ordering::Acquire) {
-                self.state.generation.fetch_add(1, Ordering::AcqRel);
-            }
-            self.state.allowed.store(true, Ordering::Release);
-            self.state
-                .changes
-                .send_if_modified(|allowed| !std::mem::replace(allowed, true));
-        } else {
-            self.state.allowed.store(false, Ordering::Release);
-            self.state
-                .changes
-                .send_if_modified(|allowed| std::mem::replace(allowed, false));
+        let another_writes = !self.state.allowed.load(Ordering::Acquire)
+            && !self.state.suspended.load(Ordering::Acquire);
+        if !another_writes {
+            return unconfirmed(dataset);
+        }
+        // A log with no lease that refuses writes is a replica.
+        let Some(names) = self.state.names.get() else {
+            return off_writer(dataset, None);
+        };
+        let writer = names.writer.borrow().clone();
+        match writer {
+            // This instance took the dataset over and opens its writes once
+            // every log of its write unit is ready.
+            Some(writer) if writer == names.own => unconfirmed(dataset),
+            writer => off_writer(dataset, writer.as_deref()),
         }
     }
-}
 
-/// Process-local origin of [`GateState::valid_until_ns`].
-fn gate_clock_epoch() -> std::time::Instant {
-    static EPOCH: std::sync::LazyLock<std::time::Instant> =
-        std::sync::LazyLock::new(std::time::Instant::now);
-    *EPOCH
-}
+    /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]
+    /// nanoseconds, until a later call moves it. A writer lease closes the gate
+    /// a twelfth early to cover clock rate differences, counting host suspend.
+    /// `u64::MAX` means no deadline.
+    pub fn hold_until_boot_ns(&self, deadline: u64) {
+        self.state
+            .valid_until_ns
+            .store(deadline, std::sync::atomic::Ordering::Release);
+    }
 
-/// `at` as nanoseconds since [`gate_clock_epoch`]; an instant before the epoch
-/// counts as the epoch.
-fn gate_clock_ns(at: std::time::Instant) -> u64 {
-    u64::try_from(at.saturating_duration_since(gate_clock_epoch()).as_nanos())
-        .unwrap_or(u64::MAX - 1)
+    /// Allow or refuse writes from now on. Allowing them again after a refusal
+    /// starts a new generation, unless the refusal was a [`Self::suspend`].
+    pub fn set(&self, allows: bool) {
+        use std::sync::atomic::Ordering;
+        // Every transition runs under the watch's lock, so a suspension that
+        // read the gate open cannot land after a close and turn it resumable.
+        self.state.changes.send_if_modified(|published| {
+            if allows {
+                let suspended = self.state.suspended.swap(false, Ordering::AcqRel);
+                if !self.state.allowed.load(Ordering::Acquire) && !suspended {
+                    self.state.generation.fetch_add(1, Ordering::AcqRel);
+                }
+                self.state.allowed.store(true, Ordering::Release);
+            } else {
+                self.state.suspended.store(false, Ordering::Release);
+                self.state.allowed.store(false, Ordering::Release);
+            }
+            std::mem::replace(published, allows) != allows
+        });
+    }
+
+    /// Refuse writes until [`Self::set`] allows them again, without ending
+    /// the current writer's generation: for a writer whose lease could have
+    /// lapsed but that may yet renew it, which proves no other instance wrote
+    /// meanwhile, so the tables it opened may write on. A refusal that ends
+    /// the writer's generation ([`Self::set`]`(false)`) overrides it, in
+    /// whichever order the two run.
+    pub fn suspend(&self) {
+        use std::sync::atomic::Ordering;
+        self.state.changes.send_if_modified(|published| {
+            if !self.state.allowed.load(Ordering::Acquire) {
+                return false;
+            }
+            #[cfg(test)]
+            gate_tests::run_suspend_hook();
+            self.state.suspended.store(true, Ordering::Release);
+            self.state.allowed.store(false, Ordering::Release);
+            std::mem::replace(published, false)
+        });
+    }
 }
 
 /// The durable effects of one mem-tier seal or checkpoint, or of one inline
@@ -785,6 +979,18 @@ pub async fn commit_at_acknowledgement_for(
     catalog.commit_pending_for(table_id).await
 }
 
+/// What [`MetadataCatalog::follow_commits`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowedCommits {
+    /// The revision of the committed state, which changes whenever it does.
+    pub revision: u64,
+    /// When the writer prepared the oldest commit after the caller's
+    /// `served_revision`, as Unix milliseconds on the writer's clock; `None`
+    /// when the caller serves every commit read (or this instance alone
+    /// writes the metastore).
+    pub oldest_unserved_ms: Option<u64>,
+}
+
 /// Trait for metadata catalog operations.
 ///
 /// This trait provides the core operations needed to manage a Cayenne catalog,
@@ -856,7 +1062,16 @@ pub trait MetadataCatalog: Send + Sync {
     ///
     /// No default: a wrapper must forward it, or its replica never sees new
     /// commits.
-    async fn follow_commits(&self, table_id: &str) -> CatalogResult<u64>;
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::LocationUnreachable`] when the location did not answer
+    /// the read; any other error when what it answered cannot be applied.
+    async fn follow_commits(
+        &self,
+        table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<FollowedCommits>;
 
     /// Whether this instance may write `table_id`'s data to its location: open
     /// while it writes the table, closed while another instance does. Every
@@ -1191,11 +1406,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// This records when the snapshot was created relative to deletions.
     /// Used for Iceberg-style sequence ordering: deletions only apply to
     /// snapshots with sequence <= `delete_sequence`.
+    ///
+    /// `files` names the files of a new protected snapshot, which has no
+    /// manifest rows yet, in the same commit that makes it live, so that no
+    /// crash leaves the files of a snapshot that never became live named, where
+    /// no sweep reclaims them. `None` when there is no manifest to record.
     async fn set_snapshot_sequence(
         &self,
         table_id: &str,
         snapshot_id: &str,
         sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<()>;
 
     /// Get the sequence number for a snapshot.
@@ -1290,12 +1511,18 @@ pub trait MetadataCatalog: Send + Sync {
     ///
     /// Returns `Ok(false)` if any input snapshot is no longer active (the
     /// caller should discard the rewritten output and retry on a later trigger).
+    ///
+    /// `files` names the files of the merged snapshot, which has no manifest
+    /// rows yet, in the same commit as the swap, so that no crash leaves the
+    /// files of a snapshot that never became live named, where no sweep
+    /// reclaims them. `None` when the caller recorded the manifest already.
     async fn swap_protected_snapshots(
         &self,
         table_id: &str,
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<bool>;
 
     /// Atomically commit an overwrite: update the snapshot pointer, clear all
@@ -1329,6 +1556,10 @@ pub trait MetadataCatalog: Send + Sync {
     /// in the same commit as the flip so that no crash leaves the files of a
     /// snapshot that never became current named, where no sweep reclaims them.
     /// `None` when the caller recorded the manifest already.
+    ///
+    /// `table_statistics` describes the new rows and is recorded after the
+    /// clear, in the same commit, so no statistics record of the replaced rows
+    /// can follow the flip; `None` leaves the table with no record.
     async fn commit_overwrite(
         &self,
         table_id: &str,
@@ -1336,6 +1567,7 @@ pub trait MetadataCatalog: Send + Sync {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
     /// Add a partition to a table.
@@ -1489,7 +1721,24 @@ pub trait MetadataCatalog: Send + Sync {
     /// are still on disk, with the non-rebuildable (`KeepStored`) handling:
     /// a missing snapshot directory or a resized file is an error, and files
     /// that are only missing are logged at WARN.
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()>;
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()>;
+
+    /// [`Self::verify_existing_stored_data_files`] for a table a Cayenne catalog
+    /// loads, worded for a table that has no source: damage that leaves rows
+    /// unreadable is [`CatalogError::CatalogTableDataFilesDamaged`], and files
+    /// that are only missing are logged at WARN.
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        self.verify_existing_stored_data_files(table_name, verify_digests)
+            .await
+    }
 
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured
@@ -1506,19 +1755,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// new manifest: the files this promotion wrote plus every existing cold
     /// file it carries forward.
     ///
-    /// `retain_tombstones_above` decides what happens to the deletion state.
-    /// `None` clears all of it, which is correct when no tombstone can hide a
-    /// row of any cold file in `cold_files`. `Some(cutoff)` keeps every
-    /// key-based delete file and every insert record whose sequence is above
-    /// `cutoff` — tombstones that still hide superseded rows of carried-forward
-    /// cold files — and clears the rest, including every position-based delete
-    /// file (those name warm files the overwrite clear retires).
+    /// `keep` decides what happens to the deletion state (see
+    /// [`ColdTombstoneKeep`]): the tombstones that still hide superseded rows of
+    /// carried-forward cold files survive, the rest are cleared. Every
+    /// position-based delete file is cleared regardless — those name warm files
+    /// the overwrite clear retires.
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()>;
 
     /// Atomically replace datalake (cold) files: remove the manifest rows of
@@ -1973,5 +2220,94 @@ mod after_commit_tests {
             ),
             "(committed, not committed): nothing is published before the record commits"
         );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::DataWriteGate;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        /// Runs once inside [`DataWriteGate::suspend`], after it has seen the
+        /// gate allow writes, to force an interleaving with another transition.
+        static SUSPEND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn run_suspend_hook() {
+        if let Some(hook) = SUSPEND_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// A terminal close that lands while a suspension is in flight still ends
+    /// the writer's generation: once the instance writes again, a table bound
+    /// before the close refuses writes, whatever order the two ran in.
+    #[test]
+    fn a_close_racing_a_suspension_still_ends_the_generation() {
+        let gate = DataWriteGate::open();
+        let old_table = gate.for_table();
+        assert!(old_table.allows(), "the table writes before the close");
+
+        let closer = gate.clone();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let close = std::thread::spawn(move || {
+            start_rx.recv().expect("the suspension reaches its hook");
+            closer.set(false);
+            // The hook stops listening once it times out.
+            let _ = closed_tx.send(());
+        });
+        SUSPEND_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                start_tx.send(()).expect("the closer waits for the hook");
+                // A gate that serializes its transitions holds the close back
+                // until the suspension is done, so this wait times out; one
+                // that does not lets the close land between the suspension's
+                // read and its store.
+                let _ = closed_rx.recv_timeout(Duration::from_millis(500));
+            }));
+        });
+        gate.suspend();
+        close.join().expect("the close finishes");
+
+        gate.set(true);
+        assert!(gate.allows(), "the instance writes again");
+        assert!(
+            !old_table.allows(),
+            "a table bound before the terminal close must not write again"
+        );
+        assert!(
+            gate.for_table().allows(),
+            "a table opened after the instance writes again may write"
+        );
+    }
+
+    /// A suspension keeps the generation: a renewal that lands resumes the
+    /// tables opened before it.
+    #[test]
+    fn a_suspension_keeps_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.suspend();
+        assert!(!table.allows(), "a suspended gate refuses writes");
+        assert!(!*gate.watch().borrow(), "a suspension is published");
+        gate.set(true);
+        assert!(table.allows(), "the table writes on after the renewal");
+        assert!(*gate.watch().borrow(), "the resumption is published");
+    }
+
+    /// A suspension of a closed gate is no-op: it does not turn the close into
+    /// a resumable suspension.
+    #[test]
+    fn a_suspension_after_a_close_does_not_resume_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.set(false);
+        gate.suspend();
+        gate.set(true);
+        assert!(!table.allows(), "the close ended the generation");
     }
 }

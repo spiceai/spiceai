@@ -56,7 +56,6 @@ use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use spicepod::acceleration::{Acceleration, Mode, RefreshMode};
 use spicepod::component::access::AccessMode;
 use spicepod::component::dataset::{Dataset as SpicepodDataset, TimeFormat};
-use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status, async_trait};
 use util::tracers::OnceTracer;
 use util::warn_once;
@@ -569,17 +568,6 @@ pub fn export_to_batches(
     )
 }
 
-/// Starts encoding and compressing an export's batches as a Cayenne inline append of them
-/// would, on the rayon pool, while its write queues for the table's serialized write
-/// (`cayenne::provider::prepared_append`): the write then takes the payload instead of making
-/// it while every queued append waits, or makes it itself if the pool has not started it. A
-/// write that is not such an append, or that rebuilds the batches, finds nothing and works as
-/// before.
-fn prepare_inline_appends(batches: &[RecordBatch]) {
-    let job = cayenne::provider::prepared_append::begin(batches);
-    rayon::spawn(move || job.run());
-}
-
 /// The most records prepared at once ([`prepare_records`]): one batch's worth, so the prepared
 /// strings held beside the builders stay about the size of one batch.
 const PREPARE_WINDOW_RECORDS: usize = MAX_LOGS_BATCH_ROWS;
@@ -783,6 +771,21 @@ pub struct LogsIngestService {
 }
 
 impl LogsIngestService {
+    /// Starts the accelerator's work on an append of an export's batches while the writes of
+    /// them queue for each dataset's serialized write
+    /// ([`data_accelerator_api::DataAccelerator::prepare_append`]):
+    /// for Cayenne, encoding and compressing them as an inline append, which the write then
+    /// takes instead of doing that work while every append queued behind it waits. A write
+    /// that does not take it works as before.
+    fn prepare_appends(&self, batches: &[RecordBatch]) {
+        let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        if let Some(engine) = runtime.datafusion().accelerator_engine.as_ref() {
+            engine.prepare_append(batches);
+        }
+    }
+
     /// The datasets with the `otlp_logs: all` param.
     async fn store_tables(&self) -> Vec<TableReference> {
         if let Some(tables) = &self.store_tables_override {
@@ -840,7 +843,7 @@ impl LogsService for LogsIngestService {
             )));
         }
         let stored = records - rejected;
-        prepare_inline_appends(&batches);
+        self.prepare_appends(&batches);
         for table in &tables {
             // One write per dataset holds the whole export, so a failure stores none of it and
             // the retry the exporter is asked for writes each record once.
@@ -881,7 +884,7 @@ impl LogsService for LogsIngestService {
 /// Builds the OpenTelemetry logs ingest service.
 ///
 /// Exposed so the handler can be driven directly (e.g. in tests) without a gRPC transport;
-/// production wiring goes through [`create_logs_service`].
+/// production wiring goes through `create_logs_service`.
 #[must_use]
 pub fn build_logs_service(
     datafusion: Arc<dyn QueryEngine>,
@@ -897,13 +900,14 @@ pub fn build_logs_service(
 
 /// Creates the OpenTelemetry `LogsService` server for the Flight gRPC port.
 #[must_use]
-pub fn create_logs_service(
+pub(crate) fn create_logs_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
-) -> LogsServiceServer<LogsIngestService> {
-    LogsServiceServer::new(build_logs_service(datafusion, runtime))
-        .accept_compressed(CompressionEncoding::Gzip)
-        .max_decoding_message_size(MAX_LOGS_MESSAGE_BYTES)
+) -> crate::http::v1::otlp::GrpcService<LogsIngestService> {
+    crate::http::v1::otlp::GrpcService::new(
+        build_logs_service(datafusion, runtime),
+        Some(MAX_LOGS_MESSAGE_BYTES),
+    )
 }
 
 #[cfg(test)]
@@ -1767,8 +1771,8 @@ mod tests {
         let engine = FakeQueryEngine::new(&["logs_a", "logs_b"], &[]);
         let service = service(&engine, &["logs_a", "logs_b"]);
         let count = u64::try_from(MAX_LOGS_BATCH_ROWS).expect("fits") + 5;
-        let response = service
-            .export(Request::new(records(count)))
+        let response = local_operator()
+            .scope(service.export(Request::new(records(count))))
             .await
             .expect("stored")
             .into_inner();
@@ -1786,8 +1790,8 @@ mod tests {
     async fn no_store_dataset_is_unimplemented_and_names_the_fix() {
         let engine = FakeQueryEngine::new(&[], &[]);
         let service = service(&engine, &[]);
-        let status = service
-            .export(Request::new(records(3)))
+        let status = local_operator()
+            .scope(service.export(Request::new(records(3))))
             .await
             .expect_err("nothing can store the export");
         assert_eq!(status.code(), tonic::Code::Unimplemented);
@@ -1801,8 +1805,8 @@ mod tests {
     async fn a_logs_dataset_still_loading_asks_the_exporter_to_retry() {
         let engine = FakeQueryEngine::new(&["logs_a"], &[]);
         let service = service(&engine, &["logs_a", "logs_b"]);
-        let status = service
-            .export(Request::new(records(3)))
+        let status = local_operator()
+            .scope(service.export(Request::new(records(3))))
             .await
             .expect_err("logs_b cannot store the export yet");
         assert_eq!(status.code(), tonic::Code::Unavailable);
@@ -1817,8 +1821,8 @@ mod tests {
     async fn an_export_with_no_records_succeeds_without_a_store() {
         let engine = FakeQueryEngine::new(&[], &[]);
         let service = service(&engine, &[]);
-        let response = service
-            .export(Request::new(records(0)))
+        let response = local_operator()
+            .scope(service.export(Request::new(records(0))))
             .await
             .expect("an empty export stores nothing and fails nothing")
             .into_inner();
@@ -1831,8 +1835,8 @@ mod tests {
         let service = service(&engine, &["otel_logs"]);
         let mut request = records(2);
         request.resource_logs[0].scope_logs[0].log_records[0].time_unix_nano = u64::MAX;
-        let response = service
-            .export(Request::new(request))
+        let response = local_operator()
+            .scope(service.export(Request::new(request)))
             .await
             .expect("one record is stored")
             .into_inner();
@@ -1856,8 +1860,8 @@ mod tests {
         let service = service(&engine, &["otel_logs"]);
         let mut request = records(1);
         request.resource_logs[0].scope_logs[0].log_records[0].time_unix_nano = u64::MAX;
-        let status = service
-            .export(Request::new(request))
+        let status = local_operator()
+            .scope(service.export(Request::new(request)))
             .await
             .expect_err("nothing can be stored");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
@@ -1872,8 +1876,8 @@ mod tests {
     async fn a_failed_store_write_asks_the_exporter_to_retry() {
         let engine = FakeQueryEngine::new(&["otel_logs"], &["otel_logs"]);
         let service = service(&engine, &["otel_logs"]);
-        let status = service
-            .export(Request::new(records(3)))
+        let status = local_operator()
+            .scope(service.export(Request::new(records(3))))
             .await
             .expect_err("the write failed");
         assert_eq!(status.code(), tonic::Code::Unavailable);
@@ -1882,6 +1886,19 @@ mod tests {
             "Failed to write to the OpenTelemetry logs dataset 'otel_logs'; retry the export"
         );
         assert!(engine.writes.lock().is_empty());
+    }
+
+    /// The context of an export from a collector on this machine to a runtime without
+    /// `runtime.auth`: the local operator, which may write. The export tests run in it, as a
+    /// local collector's export does.
+    fn local_operator() -> Arc<RequestContext> {
+        let context = Arc::new(RequestContextBuilder::new(Protocol::Flight).build());
+        context
+            .set_auth_principal(
+                Arc::new(runtime_auth::anonymous::LocalPrincipal) as AuthPrincipalRef
+            )
+            .expect("auth principal should be set");
+        context
     }
 
     fn context_with_api_key(key: ApiKey) -> Arc<RequestContext> {
@@ -2144,5 +2161,25 @@ mod tests {
             split > 0 && rejected_some > 0 && errors > 0 && crossed_windows == 1,
             "split {split}, rejected {rejected_some}, errors {errors}, two windows built {crossed_windows}"
         );
+    }
+
+    /// An export without credentials, from a caller the runtime serves read-only (it reached a
+    /// runtime without `runtime.auth` over the network), is refused before anything is stored.
+    #[tokio::test]
+    async fn otlp_grpc_export_without_credentials_is_denied_and_writes_nothing() {
+        let engine = FakeQueryEngine::new(&["otel_logs"], &[]);
+        let service = service(&engine, &["otel_logs"]);
+
+        let status = Arc::new(RequestContextBuilder::new(Protocol::Flight).build())
+            .scope(service.export(Request::new(records(3))))
+            .await
+            .expect_err("an export without credentials must not be stored");
+
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            status.message(),
+            runtime_auth::anonymous::write_route_refusal()
+        );
+        assert!(engine.writes.lock().is_empty());
     }
 }

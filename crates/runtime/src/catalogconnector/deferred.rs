@@ -88,11 +88,18 @@ impl DeferredCatalogProvider {
     }
 
     pub async fn get_catalog_provider(&self) -> super::Result<Arc<dyn CatalogProvider>> {
-        let provider = Arc::clone(&self.connector)
+        let provider = match Arc::clone(&self.connector)
             .refreshable_catalog_provider(Arc::clone(&self.rt), &self.catalog)
-            .await;
+            .await
+        {
+            Ok(provider) => provider,
+            Err(err) => {
+                self.ended_loads.fetch_add(1, Ordering::SeqCst);
+                return Err(super::redact_catalog_error(self.connector.as_ref(), err));
+            }
+        };
         self.ended_loads.fetch_add(1, Ordering::SeqCst);
-        Ok(provider?)
+        Ok(provider)
     }
 }
 
@@ -257,7 +264,6 @@ mod tests {
         let df = defer(&rt, &source).await;
         let request = |client_id: &str| {
             crate::request::DatabricksAuthExtension::new(
-                None,
                 Some(Arc::clone(&df)),
                 Arc::new(std::collections::HashMap::from([(
                     client_id.to_string(),

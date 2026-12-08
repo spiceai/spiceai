@@ -18,16 +18,36 @@ limitations under the License.
 
 use super::{
     super::{actions, state_reader},
-    Inner, Pending, Stop, fenced_message, invalid, subject, unknown_outcome_message,
-    unresolved_commit_message,
+    Inner, Pending, Stop, UnresolvedAttempt, fenced_message, invalid, subject,
+    unknown_outcome_message, unresolved_commit_message,
 };
 use crate::{
     catalog::{CatalogError, CatalogResult, SnapshotSequenceCommit},
-    metadata::{DeleteFile, InlinedData},
+    metadata::{DeleteFile, InlinedData, SnapshotFile},
 };
 use cayenne_metastore_actions::{Action, Kind, Record, proto};
 use object_store_occ::headlog::Outcome;
 use prost::Message;
+
+/// The action that records `files` as manifest rows of `snapshot_id`, refusing a
+/// row of another table or snapshot. `upsert` replaces rows the snapshot already
+/// names instead of refusing them.
+pub(super) fn snapshot_manifest_action(
+    table_id: &str,
+    snapshot_id: &str,
+    files: &[SnapshotFile],
+    upsert: bool,
+) -> CatalogResult<Action> {
+    if files
+        .iter()
+        .any(|f| f.table_id != table_id || f.snapshot_id != snapshot_id)
+    {
+        return Err(invalid(format!(
+            "snapshot file identity does not match snapshot '{snapshot_id}' of table '{table_id}'"
+        )));
+    }
+    Ok(actions::add_files(table_id, snapshot_id, files, upsert))
+}
 
 impl Inner {
     /// Buffer an applied record with the buffers it shares a table with, or
@@ -103,6 +123,10 @@ impl Inner {
     /// table owns: a position whose key names no table cannot wait for an
     /// acknowledgement point of its own.
     pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
+        // Refused before the buffers are taken out: they are applied to the
+        // state already, and must stay buffered until they commit, or the
+        // state would hold changes no later commit carries.
+        self.ensure_accepting()?;
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
@@ -129,6 +153,11 @@ impl Inner {
             return Ok(());
         }
         let record = Record {
+            committed_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
             actions: buffers
                 .into_iter()
                 .flat_map(|buffer| buffer.actions)
@@ -152,22 +181,20 @@ impl Inner {
         // Refuse subsequent mutations unless this exact attempt is accepted.
         let outcome = match self.publish(&attempt).await {
             Ok(outcome) => outcome,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
+            Err(error) => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                return Err(self.unresolved(&error.to_string()));
+            }
         };
         match outcome {
             Outcome::Accepted { commit } => {
-                self.stop = None;
-                self.since_floor.push((commit, vec![record]));
-                // The commit is acknowledged whatever happens to the checkpoint: a
-                // failed one leaves the batch index to grow until a later one lands.
-                if let Err(error) = self.maybe_checkpoint().await {
-                    tracing::warn!(
-                        "Cayenne object-native catalog could not checkpoint, so its history keeps growing until a later checkpoint succeeds: {error}"
-                    );
-                }
+                self.accepted(commit, record).await;
                 Ok(())
             }
-            Outcome::Unresolved => Err(self.unresolved("the outcome was unresolved")),
+            Outcome::Unresolved => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                Err(self.unresolved("the outcome was unresolved"))
+            }
             // Another instance owns the log: normal when one takes over from
             // another, so it is reported, not raised as an error. Its reads keep
             // working once the committed state is reloaded.
@@ -190,6 +217,19 @@ impl Inner {
         }
     }
 
+    /// Record that `record` committed as `commit`, and accept changes again. The
+    /// commit is acknowledged whatever happens to the checkpoint: a failed one
+    /// leaves the batch index to grow until a later one lands.
+    pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
+        self.stop = None;
+        self.since_floor.push((commit, vec![record]));
+        if let Err(error) = self.maybe_checkpoint().await {
+            tracing::warn!(
+                "Cayenne object-native catalog could not checkpoint, so its history keeps growing until a later checkpoint succeeds: {error}"
+            );
+        }
+    }
+
     /// Commit a transaction's `Prepare` or `Resolve` now, as its own record,
     /// after every buffered change. A record whose guard fails is refused and
     /// leaves the state as it was.
@@ -197,10 +237,11 @@ impl Inner {
         self.ensure_accepting()?;
         self.flush().await?;
         let record = Record {
+            committed_unix_ms: 0,
             actions: vec![action],
         };
         self.revision += 1;
-        self.reader.state.apply(&record).map_err(invalid)?;
+        self.apply_record(&record, true).map_err(invalid)?;
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,
@@ -216,20 +257,12 @@ impl Inner {
         let mut batch = Vec::new();
         for publication in publications {
             if !publication.files.is_empty() {
-                if publication.files.iter().any(|file| {
-                    file.table_id != publication.table_id
-                        || file.snapshot_id != publication.snapshot_id
-                }) {
-                    return Err(invalid(
-                        "a published file does not belong to the published snapshot",
-                    ));
-                }
-                batch.push(actions::add_files(
+                batch.push(snapshot_manifest_action(
                     publication.table_id,
                     publication.snapshot_id,
                     publication.files,
                     true,
-                ));
+                )?);
             }
             batch.extend(self.conflict_batch(
                 publication.delete_files.to_vec(),

@@ -47,7 +47,7 @@ use spicepod::param::Params;
 
 use crate::{
     RecordBatch, configure_test_datafusion, init_tracing,
-    utils::{register_test_connectors, run_query, runtime_ready_check},
+    utils::{local_operator_context, register_test_connectors, run_query, runtime_ready_check},
 };
 
 /// The dataset shape production OTLP metrics use: a `sink` source with Cayenne file
@@ -164,8 +164,8 @@ async fn ingest(rt: &Arc<Runtime>, req: ExportMetricsServiceRequest) -> Result<(
     let service =
         runtime::opentelemetry::build_metrics_service(rt.datafusion(), Some(Arc::downgrade(rt)));
 
-    let response = service
-        .export(tonic::Request::new(req))
+    let response = local_operator_context()
+        .scope(service.export(tonic::Request::new(req)))
         .await
         .map_err(|status| anyhow::anyhow!("OTLP export returned an error status: {status}"))?
         .into_inner();

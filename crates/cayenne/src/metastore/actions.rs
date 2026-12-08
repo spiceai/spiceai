@@ -48,6 +48,13 @@ pub(crate) fn add_files(
                 min_seq: f.min_sequence,
                 max_seq: f.max_sequence,
                 digest: f.digest.clone(),
+                stats: f
+                    .recorded_statistics
+                    .as_ref()
+                    .map(|recorded| proto::RecordedStats {
+                        blob: recorded.blob.clone(),
+                        schema: recorded.schema,
+                    }),
             })
             .collect(),
         upsert,
@@ -59,6 +66,13 @@ pub(crate) fn remove_files(table_id: &str, select: Select, snapshot_ids: &[Strin
         table_id: table_id.to_string(),
         select: select as i32,
         snapshot_ids: snapshot_ids.to_vec(),
+    }))
+}
+
+pub(crate) fn retire_files(table_id: &str, keys: &[String]) -> Action {
+    Action::new(Kind::RetireFiles(proto::FileKeys {
+        table_id: table_id.to_string(),
+        keys: keys.to_vec(),
     }))
 }
 

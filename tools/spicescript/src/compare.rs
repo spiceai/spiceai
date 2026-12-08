@@ -514,6 +514,117 @@ fn shortened_batch(batch: &RecordBatch, width: usize) -> Result<RecordBatch, Arr
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
 }
 
+/// What an answer is compared with, before it is typed with the answer's
+/// schema.
+pub enum Expected {
+    /// The oracle's text answer.
+    Oracle(TextResult),
+    Rows(Vec<Vec<Value>>),
+    /// An earlier answer of the same instance (`same-as`).
+    SameAs(Vec<RecordBatch>),
+}
+
+impl Expected {
+    pub fn typed(&self, schema: &SchemaRef) -> Result<RecordBatch> {
+        match self {
+            Expected::Oracle(text) => type_oracle(text, schema),
+            Expected::Rows(rows) => literal_rows(rows, schema),
+            Expected::SameAs(batches) => arrow::compute::concat_batches(schema, batches)
+                .context("the answer's schema changed since the earlier query"),
+        }
+    }
+}
+
+/// Types `expected` with the schema of `actual` and runs [`compare`], off the
+/// async runtime.
+pub async fn check(
+    name: &str,
+    sql: &str,
+    actual: &[RecordBatch],
+    schema: &SchemaRef,
+    expected: Expected,
+    expect_empty: bool,
+    comparison: crate::script::Comparison,
+) -> Result<Option<String>> {
+    let (name, sql, actual, schema) = (
+        name.to_owned(),
+        sql.to_owned(),
+        actual.to_vec(),
+        Arc::clone(schema),
+    );
+    off_runtime(move || {
+        let expected = expected.typed(&schema)?;
+        match comparison {
+            crate::script::Comparison::Approximate => {
+                compare(&name, &sql, &actual, &[expected], expect_empty)
+            }
+            crate::script::Comparison::Exact => {
+                compare_protocol(&name, &sql, &actual, &[expected], expect_empty)
+            }
+        }
+    })
+    .await
+}
+
+/// [`compare`] off the async runtime.
+pub async fn compare_async(
+    name: &str,
+    sql: &str,
+    actual: &[RecordBatch],
+    expected: &[RecordBatch],
+    expect_empty: bool,
+) -> Result<Option<String>> {
+    compare_mode_async(
+        name,
+        sql,
+        actual,
+        expected,
+        expect_empty,
+        crate::script::Comparison::Approximate,
+    )
+    .await
+}
+
+/// Compare answers using the query's numeric equality contract.
+pub async fn compare_mode_async(
+    name: &str,
+    sql: &str,
+    actual: &[RecordBatch],
+    expected: &[RecordBatch],
+    expect_empty: bool,
+    comparison: crate::script::Comparison,
+) -> Result<Option<String>> {
+    let (name, sql, actual, expected) = (
+        name.to_owned(),
+        sql.to_owned(),
+        actual.to_vec(),
+        expected.to_vec(),
+    );
+    off_runtime(move || match comparison {
+        crate::script::Comparison::Approximate => {
+            compare(&name, &sql, &actual, &expected, expect_empty)
+        }
+        crate::script::Comparison::Exact => {
+            compare_protocol(&name, &sql, &actual, &expected, expect_empty)
+        }
+    })
+    .await
+}
+
+/// Runs CPU-bound work on a blocking thread. Parsing, typing or comparing an
+/// answer of millions of rows takes seconds; on the async runtime it delays
+/// every other script's steps, and so the timing their checks depend on.
+/// Work inside a timeout that times Spice stays inline, since the timeout
+/// would count it and cannot stop it here; load clients, which compare small
+/// answers, stay inline too.
+pub async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("the comparison stopped before it finished")?
+}
+
 /// Protocols serialize the same result types, so equality is exact after
 /// normalizing row order and SQL's equivalent representations of zero.
 /// The ordinary comparator additionally checks explicit SQL sort contracts.
@@ -555,7 +666,7 @@ pub fn compare_protocol(
     let expected_rows = rows(expected)?;
     if actual_rows != expected_rows {
         return Ok(Some(format!(
-            "protocol values differ (exact comparison); first different rows: {:?}\n--- actual\n{}\n--- expected\n{}",
+            "values differ (exact comparison); first different rows: {:?}\n--- actual\n{}\n--- expected\n{}",
             actual_rows
                 .iter()
                 .zip(&expected_rows)
@@ -619,6 +730,26 @@ mod tests {
                 .expect("comparison")
                 .is_some()
         );
+        for (actual, expected) in [
+            (0.5004, 0.5),
+            (0.0, -1e-300),
+            (1.000_000_000_000_000_2, 1.0),
+        ] {
+            let actual = vec![batch(vec![actual])];
+            let expected = vec![batch(vec![expected])];
+            assert_eq!(
+                compare("stored", "SELECT f FROM t", &actual, &expected, false)
+                    .expect("approximate comparison"),
+                None
+            );
+            let report = compare_protocol("stored", "SELECT f FROM t", &actual, &expected, false)
+                .expect("exact comparison")
+                .expect("stored values differ");
+            assert!(
+                report.starts_with("values differ (exact comparison)"),
+                "{report}"
+            );
+        }
         let swapped = vec![batch(vec![1.000_001, 1.0])];
         assert!(
             compare_protocol("protocols", "SELECT f FROM t", &left, &swapped, false)

@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 pub use async_openai::config::AzureConfig;
 use async_openai::config::{Config, OPENAI_API_BASE};
-use async_openai::{Client, config::OpenAIConfig};
+use async_openai::{Client, config::OpenAIConfig, error::OpenAIError};
 use governor::Quota;
 use runtime_rate_control::{JitterConfig, RateController};
 
@@ -29,6 +29,7 @@ pub mod chat;
 pub mod decisions;
 pub mod embed;
 pub mod list_models;
+mod reasoning;
 pub mod responses;
 mod responses_adapter;
 
@@ -64,6 +65,63 @@ impl FromStr for ChatBackend {
             "enabled" => Ok(Self::Responses),
             _ => Err(format!("must be one of: {}", Self::VALUES.join(", "))),
         }
+    }
+}
+
+/// The API a client talks to, for request parameters that not every server accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Endpoint {
+    /// `OpenAI` itself, or a server compatible with it, told apart by the API base.
+    OpenAiCompatible,
+    /// An Azure `OpenAI` deployment, whose accepted parameters depend on the `api-version`.
+    Azure(AzureApiVersion),
+}
+
+/// The Azure `OpenAI` data-plane `api-version` a client sends.
+///
+/// The derived order is the release order: a dated version compares by its date, and an
+/// undated one sorts after every dated one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AzureApiVersion {
+    /// `YYYY-MM-DD` or `YYYY-MM-DD-preview`.
+    Dated { year: u16, month: u8, day: u8 },
+    /// No date, such as `preview` or `latest`, or no version at all. These track the newest
+    /// API, so they are taken to accept every parameter a dated version does.
+    Undated,
+}
+
+impl AzureApiVersion {
+    /// The first version whose chat completions request has `max_completion_tokens`.
+    const MAX_COMPLETION_TOKENS: Self = Self::Dated {
+        year: 2024,
+        month: 9,
+        day: 1,
+    };
+
+    /// The first version whose chat completions request has `reasoning_effort`.
+    const REASONING_EFFORT: Self = Self::Dated {
+        year: 2024,
+        month: 12,
+        day: 1,
+    };
+
+    fn parse(api_version: Option<&str>) -> Self {
+        api_version.and_then(Self::dated).unwrap_or(Self::Undated)
+    }
+
+    fn dated(api_version: &str) -> Option<Self> {
+        let date = api_version.get(..10)?;
+        let (year, month_day) = date.split_once('-')?;
+        let (month, day) = month_day.split_once('-')?;
+        let all_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if ![year, month, day].into_iter().all(all_digits) {
+            return None;
+        }
+        Some(Self::Dated {
+            year: year.parse().ok()?,
+            month: month.parse().ok()?,
+            day: day.parse().ok()?,
+        })
     }
 }
 
@@ -130,6 +188,7 @@ pub struct Openai<C: Config + Clone> {
 
     rate_controller: Arc<RateController>,
     chat_backend: ChatBackend,
+    endpoint: Endpoint,
 }
 
 pub(crate) fn default_rate_controller() -> Arc<RateController> {
@@ -144,7 +203,12 @@ pub(crate) fn default_rate_controller() -> Arc<RateController> {
         .build()
 }
 
-#[must_use]
+/// An Azure `OpenAI` client.
+///
+/// # Errors
+///
+/// Returns an error when the HTTP client cannot be built (see
+/// [`crate::provider::client_without_retry`]).
 pub fn new_azure_client(
     model: String,
     api_base: Option<&str>,
@@ -152,7 +216,7 @@ pub fn new_azure_client(
     deployment_name: Option<&str>,
     entra_token: Option<&str>,
     api_key: Option<&str>,
-) -> Openai<AzureConfig> {
+) -> Result<Openai<AzureConfig>, OpenAIError> {
     new_azure_client_with_chat_backend(
         model,
         api_base,
@@ -164,7 +228,12 @@ pub fn new_azure_client(
     )
 }
 
-#[must_use]
+/// An Azure `OpenAI` client that serves chat through `chat_backend`.
+///
+/// # Errors
+///
+/// Returns an error when the HTTP client cannot be built (see
+/// [`crate::provider::client_without_retry`]).
 pub fn new_azure_client_with_chat_backend(
     model: String,
     api_base: Option<&str>,
@@ -173,7 +242,7 @@ pub fn new_azure_client_with_chat_backend(
     entra_token: Option<&str>,
     api_key: Option<&str>,
     chat_backend: ChatBackend,
-) -> Openai<AzureConfig> {
+) -> Result<Openai<AzureConfig>, OpenAIError> {
     let mut cfg = azure_config(&model, api_base, api_version, deployment_name);
 
     if let Some(api_key) = api_key {
@@ -184,12 +253,13 @@ pub fn new_azure_client_with_chat_backend(
         cfg = cfg.with_entra_token(entra_token);
     }
 
-    Openai {
-        client: crate::provider::client_without_retry(cfg),
+    Ok(Openai {
+        client: crate::provider::client_without_retry(cfg)?,
         model,
         rate_controller: default_rate_controller(),
         chat_backend,
-    }
+        endpoint: Endpoint::Azure(AzureApiVersion::parse(api_version)),
+    })
 }
 
 /// The deployment URL and `api-version` of an Azure `OpenAI` model, without credentials.
@@ -255,7 +325,11 @@ impl Config for AzureTokenConfig {
 
 /// An Azure `OpenAI` client that authenticates with the current Microsoft Entra token of
 /// `token` on every request.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an error when the HTTP client cannot be built (see
+/// [`crate::provider::client_without_retry`]).
 pub fn new_azure_client_with_token_provider(
     model: String,
     api_base: &str,
@@ -263,20 +337,26 @@ pub fn new_azure_client_with_token_provider(
     deployment_name: Option<&str>,
     token: Arc<dyn token_provider::TokenProvider>,
     chat_backend: ChatBackend,
-) -> Openai<AzureTokenConfig> {
+) -> Result<Openai<AzureTokenConfig>, OpenAIError> {
     // The empty Entra token replaces the default credential `AzureConfig` reads from
     // `OPENAI_API_KEY`; `AzureTokenConfig` sends the provider's token instead.
     let azure = azure_config(&model, Some(api_base), api_version, deployment_name)
         .with_entra_token(String::new());
-    Openai {
-        client: crate::provider::client_without_retry(AzureTokenConfig { azure, token }),
+    Ok(Openai {
+        client: crate::provider::client_without_retry(AzureTokenConfig { azure, token })?,
         model,
         rate_controller: default_rate_controller(),
         chat_backend,
-    }
+        endpoint: Endpoint::Azure(AzureApiVersion::parse(api_version)),
+    })
 }
 
-#[must_use]
+/// An `OpenAI` (or OpenAI-compatible) client.
+///
+/// # Errors
+///
+/// Returns an error when the HTTP client cannot be built (see
+/// [`crate::provider::client_without_retry`]).
 pub fn new_openai_client(
     model: String,
     api_base: Option<&str>,
@@ -284,7 +364,7 @@ pub fn new_openai_client(
     org_id: Option<&str>,
     project_id: Option<&str>,
     usage_tier: Option<UsageTier>,
-) -> Openai<OpenAIConfig> {
+) -> Result<Openai<OpenAIConfig>, OpenAIError> {
     new_openai_client_with_chat_backend(
         model,
         api_base,
@@ -296,7 +376,12 @@ pub fn new_openai_client(
     )
 }
 
-#[must_use]
+/// An `OpenAI` (or OpenAI-compatible) client that serves chat through `chat_backend`.
+///
+/// # Errors
+///
+/// Returns an error when the HTTP client cannot be built (see
+/// [`crate::provider::client_without_retry`]).
 pub fn new_openai_client_with_chat_backend(
     model: String,
     api_base: Option<&str>,
@@ -305,7 +390,7 @@ pub fn new_openai_client_with_chat_backend(
     project_id: Option<&str>,
     usage_tier: Option<UsageTier>,
     chat_backend: ChatBackend,
-) -> Openai<OpenAIConfig> {
+) -> Result<Openai<OpenAIConfig>, OpenAIError> {
     // Default to empty API key to avoid picking up ENV variable in downstream library.
     let mut cfg = OpenAIConfig::new().with_api_key("");
 
@@ -324,12 +409,13 @@ pub fn new_openai_client_with_chat_backend(
         cfg = cfg.with_api_base(api_base);
     }
 
-    Openai {
-        client: crate::provider::client_without_retry(cfg),
+    Ok(Openai {
+        client: crate::provider::client_without_retry(cfg)?,
         model,
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
-    }
+        endpoint: Endpoint::OpenAiCompatible,
+    })
 }
 
 /// An `OpenAI` client that authenticates every request with the current token of `token`, a
@@ -338,7 +424,8 @@ pub fn new_openai_client_with_chat_backend(
 ///
 /// # Errors
 ///
-/// When `org_id` or `project_id` is not a valid header value.
+/// When `org_id` or `project_id` is not a valid header value, or the HTTP client cannot be
+/// built.
 pub fn new_openai_client_with_token_provider(
     model: String,
     api_base: &str,
@@ -362,24 +449,31 @@ pub fn new_openai_client_with_token_provider(
         }
     }
     Ok(Openai {
-        client: crate::provider::client_without_retry(cfg),
+        client: crate::provider::client_without_retry(cfg)?,
         model,
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
+        endpoint: Endpoint::OpenAiCompatible,
     })
 }
 
-#[must_use]
+/// An OpenAI-compatible client with its own `cfg`.
+///
+/// # Errors
+///
+/// Returns an error when the HTTP client cannot be built (see
+/// [`crate::provider::client_without_retry`]).
 pub fn new_openai_client_with_config<C: async_openai::config::Config + Clone>(
     model: String,
     cfg: C,
-) -> Openai<C> {
-    Openai {
-        client: crate::provider::client_without_retry(cfg),
+) -> Result<Openai<C>, OpenAIError> {
+    Ok(Openai {
+        client: crate::provider::client_without_retry(cfg)?,
         model,
         rate_controller: default_rate_controller(),
         chat_backend: ChatBackend::ChatCompletions,
-    }
+        endpoint: Endpoint::OpenAiCompatible,
+    })
 }
 
 impl<C: Config + Clone> Openai<C> {
@@ -389,21 +483,37 @@ impl<C: Config + Clone> Openai<C> {
         self.client.config().api_base() == OPENAI_API_BASE && self.model.starts_with("gpt-4o")
     }
 
-    /// Returns true if the `OpenAI` compatible model supports `max_completion_tokens` in [`CreateChatCompletionRequest`].
+    /// Returns true if the request should limit tokens with `max_completion_tokens` in
+    /// [`CreateChatCompletionRequest`] instead of the deprecated `max_tokens`.
     ///
     /// This is useful for limiting the number of tokens used in health checks.
     fn supports_max_completion_tokens(&self) -> bool {
-        self.client.config().api_base() == OPENAI_API_BASE
+        match self.endpoint {
+            // Reasoning models refuse `max_tokens` at every `api-version`, so
+            // `max_completion_tokens` is their only chance even on an old one.
+            Endpoint::Azure(version) => {
+                version >= AzureApiVersion::MAX_COMPLETION_TOKENS || self.is_reasoning_model()
+            }
+            Endpoint::OpenAiCompatible => self.client.config().api_base() == OPENAI_API_BASE,
+        }
     }
 
-    /// Returns true if the `OpenAI` compatible model supports reasoning.
-    /// This is only supported for GPT-5 models from `OpenAI` (i.e not any other compatible servers).
+    /// Returns true if the model accepts `reasoning_effort`: a reasoning model served by `OpenAI`,
+    /// or by an Azure `api-version` that has the parameter (not any other compatible server).
     /// <https://platform.openai.com/docs/api-reference/chat/create#chat-create-reasoning_effort>
     fn supports_reasoning_effort(&self) -> bool {
-        self.client.config().api_base() == OPENAI_API_BASE
-            && (self.model.starts_with("gpt-5")
-                || self.model.starts_with("o3")
-                || self.model.starts_with("o4"))
+        let endpoint_accepts = match self.endpoint {
+            Endpoint::Azure(version) => version >= AzureApiVersion::REASONING_EFFORT,
+            Endpoint::OpenAiCompatible => self.client.config().api_base() == OPENAI_API_BASE,
+        };
+        endpoint_accepts && self.is_reasoning_model()
+    }
+
+    /// Returns true if the model name is a GPT-5 or o-series (o3, o4) reasoning model.
+    fn is_reasoning_model(&self) -> bool {
+        self.model.starts_with("gpt-5")
+            || self.model.starts_with("o3")
+            || self.model.starts_with("o4")
     }
 }
 
@@ -528,7 +638,8 @@ pub(crate) mod authorization_header_tests {
             None,
             None,
             ChatBackend::ChatCompletions,
-        );
+        )
+        .expect("the client builds");
         // The reply is not a chat completion, so this fails; the request it sent
         // first is what the assertions read.
         let _ = tokio::time::timeout(Duration::from_secs(20), client.health()).await;
@@ -580,7 +691,7 @@ mod allowed_tools_wire_tests {
 
     /// Stand a one-shot HTTP server up and hand back its base URL together with a
     /// channel carrying the body of the request it receives.
-    fn capture_one_request_body() -> (String, mpsc::Receiver<Vec<u8>>) {
+    pub(super) fn capture_one_request_body() -> (String, mpsc::Receiver<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local port");
         let port = listener
             .local_addr()
@@ -655,7 +766,8 @@ mod allowed_tools_wire_tests {
             None,
             None,
             ChatBackend::ChatCompletions,
-        );
+        )
+        .expect("the client builds");
         // The reply is not a chat completion, so this fails; the request it sent
         // first is what the assertion reads.
         let _ = tokio::time::timeout(Duration::from_secs(20), client.chat_request(request)).await;
@@ -698,7 +810,8 @@ mod azure_token_config_tests {
             Some("chat"),
             Arc::clone(&token) as Arc<dyn token_provider::TokenProvider>,
             ChatBackend::ChatCompletions,
-        );
+        )
+        .expect("the client builds");
         let config = client.client.config();
         let authorization = |config: &AzureTokenConfig| {
             let headers = config.headers();
@@ -727,5 +840,116 @@ mod azure_token_config_tests {
             Some("Bearer tok-2".to_string()),
             "every request reads the provider's current token"
         );
+    }
+}
+
+#[cfg(test)]
+mod azure_api_version_tests {
+    use super::AzureApiVersion;
+
+    #[test]
+    fn parses_dated_versions_and_falls_back_to_undated() {
+        for (raw, expected) in [
+            (
+                Some("2024-10-21"),
+                AzureApiVersion::Dated {
+                    year: 2024,
+                    month: 10,
+                    day: 21,
+                },
+            ),
+            (
+                Some("2025-04-01-preview"),
+                AzureApiVersion::Dated {
+                    year: 2025,
+                    month: 4,
+                    day: 1,
+                },
+            ),
+            (Some("preview"), AzureApiVersion::Undated),
+            (Some("latest"), AzureApiVersion::Undated),
+            (Some(""), AzureApiVersion::Undated),
+            (Some("2024-9-1-preview"), AzureApiVersion::Undated),
+            (None, AzureApiVersion::Undated),
+        ] {
+            assert_eq!(AzureApiVersion::parse(raw), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn orders_versions_by_release() {
+        let parse = |raw| AzureApiVersion::parse(Some(raw));
+        assert!(parse("2024-08-01-preview") < AzureApiVersion::MAX_COMPLETION_TOKENS);
+        assert!(parse("2024-09-01-preview") >= AzureApiVersion::MAX_COMPLETION_TOKENS);
+        assert!(parse("2024-10-21") >= AzureApiVersion::MAX_COMPLETION_TOKENS);
+        assert!(parse("2024-10-21") < AzureApiVersion::REASONING_EFFORT);
+        assert!(parse("2024-12-01-preview") >= AzureApiVersion::REASONING_EFFORT);
+        assert!(parse("preview") > parse("2099-12-31"));
+    }
+}
+
+/// The health check runs when a model loads, and a failed one fails the load, so its request
+/// must carry only parameters the Azure deployment accepts. Reasoning models refuse
+/// `max_tokens`; `api-version`s before `2024-09-01-preview` do not define
+/// `max_completion_tokens`.
+#[cfg(test)]
+mod azure_health_check_tests {
+    use std::time::Duration;
+
+    use super::allowed_tools_wire_tests::capture_one_request_body;
+    use super::new_azure_client;
+    use crate::chat::Chat as _;
+
+    /// The JSON body of the health check request an Azure client sends.
+    async fn health_check_body(model: &str, api_version: &str) -> serde_json::Value {
+        let (api_base, rx) = capture_one_request_body();
+        let client = new_azure_client(
+            model.to_string(),
+            Some(&api_base),
+            Some(api_version),
+            None,
+            None,
+            Some("test-key"),
+        )
+        .expect("the client builds");
+        // The reply is not a chat completion, so this fails; the request it sent first is
+        // what the assertions read.
+        let _ = tokio::time::timeout(Duration::from_secs(20), client.health()).await;
+        let body = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the endpoint received a request");
+        serde_json::from_slice(&body).expect("the request body is JSON")
+    }
+
+    #[tokio::test]
+    async fn a_current_api_version_limits_tokens_with_max_completion_tokens() {
+        let sent = health_check_body("gpt-5-mini", "2025-04-01-preview").await;
+        assert_eq!(sent["max_completion_tokens"], 300, "{sent}");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        assert_eq!(sent["reasoning_effort"], "low", "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_non_reasoning_model_gets_no_reasoning_effort() {
+        let sent = health_check_body("gpt-4.1-mini", "2024-10-21").await;
+        assert_eq!(sent["max_completion_tokens"], 300, "{sent}");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        assert!(sent.get("reasoning_effort").is_none(), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_model_on_an_old_api_version_still_gets_max_completion_tokens() {
+        let sent = health_check_body("gpt-5-mini", "2024-08-01-preview").await;
+        assert_eq!(sent["max_completion_tokens"], 300, "{sent}");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        assert!(sent.get("reasoning_effort").is_none(), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn an_api_version_without_max_completion_tokens_gets_max_tokens() {
+        let sent = health_check_body("gpt-4o-mini", "2024-06-01").await;
+        assert_eq!(sent["max_tokens"], 300, "{sent}");
+        assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+        assert!(sent.get("reasoning_effort").is_none(), "{sent}");
     }
 }

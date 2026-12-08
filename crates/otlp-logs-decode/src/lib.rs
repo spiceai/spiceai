@@ -27,11 +27,18 @@ limitations under the License.
 //! a message, a record or field prost rejects, nesting deep enough to approach prost's recursion
 //! limit — it decodes the whole body with prost instead, so its result and its error are always
 //! those of `ExportLogsServiceRequest::decode`.
+//!
+//! [`decode_parallel_within`] bounds the protobuf values the parallel decode reads, counted as a
+//! caller that reads a body through a buffer that ends after a number of reads counts them, so a
+//! small body of many empty entries cannot decode to more than that bound across its tasks.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use prost::Message;
+use prost::bytes::Buf;
 use rayon::prelude::*;
 
 /// Exports with fewer records decode sequentially. A record decoded on a rayon worker costs about
@@ -103,19 +110,45 @@ pub fn decode_parallel(body: &[u8]) -> Option<ExportLogsServiceRequest> {
     decode_parallel_from(body, PARALLEL_MIN_RECORDS)
 }
 
+/// [`decode_parallel`] that reads at most `max_values` protobuf values from `body` across all of
+/// its tasks, or `None` when it would read more. A value is one read of the body as prost reads
+/// it: a key, a length, a number, or a string or bytes value; each element of a repeated field
+/// the walk frames counts its key and its length. Decoding a piece of the body on its own reads at
+/// least the values prost reads for that piece within the whole body, so a body this accepts is
+/// one a sequential decode bounded at `max_values` reads also accepts. A `None` may also come
+/// from tasks holding budget another task needed, within [`MAX_TASKS_PER_EXPORT`] ×
+/// [`BUDGET_CLAIM`] values of the bound, so the caller decodes the body sequentially, under the
+/// same bound, whenever this returns `None`.
+#[must_use]
+pub fn decode_parallel_within(body: &[u8], max_values: usize) -> Option<ExportLogsServiceRequest> {
+    decode_parallel_budgeted(body, PARALLEL_MIN_RECORDS, &ValueBudget::new(max_values))
+}
+
 /// [`decode_parallel`] for exports of at least `min_records` records.
 fn decode_parallel_from(body: &[u8], min_records: usize) -> Option<ExportLogsServiceRequest> {
+    decode_parallel_budgeted(body, min_records, &ValueBudget::new(usize::MAX))
+}
+
+/// [`decode_parallel_from`] that reads at most the values `budget` holds.
+fn decode_parallel_budgeted(
+    body: &[u8],
+    min_records: usize,
+    budget: &ValueBudget,
+) -> Option<ExportLogsServiceRequest> {
     if !holds_at_least(body, min_records) {
         return None;
     }
+    let mut reader = BudgetReader::new(budget);
     let request_fields = split_repeated(body, REQUEST_RESOURCE_LOGS)?;
-    let mut request = ExportLogsServiceRequest::decode(request_fields.rest.as_slice()).ok()?;
+    reader.frame(request_fields.repeated.len())?;
+    let mut request = reader.decode::<ExportLogsServiceRequest>(&request_fields.rest)?;
     let mut records: Vec<&[u8]> = Vec::new();
     // Each scope with the number of records it holds, in export order.
     let mut scope_counts: Vec<usize> = Vec::new();
     for resource_bytes in request_fields.repeated {
         let resource_fields = split_repeated(resource_bytes, RESOURCE_LOGS_SCOPE_LOGS)?;
-        let mut resource_logs = ResourceLogs::decode(resource_fields.rest.as_slice()).ok()?;
+        reader.frame(resource_fields.repeated.len())?;
+        let mut resource_logs = reader.decode::<ResourceLogs>(&resource_fields.rest)?;
         if !resource_logs.resource.as_ref().is_none_or(|resource| {
             attributes_within(&resource.attributes, MAX_PARALLEL_VALUE_DEPTH)
         }) {
@@ -123,7 +156,8 @@ fn decode_parallel_from(body: &[u8], min_records: usize) -> Option<ExportLogsSer
         }
         for scope_bytes in resource_fields.repeated {
             let scope_fields = split_repeated(scope_bytes, SCOPE_LOGS_LOG_RECORDS)?;
-            let scope_logs = ScopeLogs::decode(scope_fields.rest.as_slice()).ok()?;
+            reader.frame(scope_fields.repeated.len())?;
+            let scope_logs = reader.decode::<ScopeLogs>(&scope_fields.rest)?;
             if !scope_logs
                 .scope
                 .as_ref()
@@ -140,10 +174,19 @@ fn decode_parallel_from(body: &[u8], min_records: usize) -> Option<ExportLogsSer
     if records.len() < min_records {
         return None;
     }
+    // Give back what the walk's reader holds, so the record tasks can claim it.
+    drop(reader);
     let decoded: Vec<LogRecord> = records
         .par_iter()
         .with_min_len(MIN_RECORDS_PER_TASK.max(records.len().div_ceil(MAX_TASKS_PER_EXPORT)))
-        .map(|bytes| LogRecord::decode(*bytes).ok().filter(record_within_depth))
+        .map_init(
+            || BudgetReader::new(budget),
+            |reader, bytes| {
+                reader
+                    .decode::<LogRecord>(bytes)
+                    .filter(record_within_depth)
+            },
+        )
         .collect::<Option<Vec<_>>>()?;
     let mut decoded = decoded.into_iter();
     let mut counts = scope_counts.into_iter();
@@ -156,6 +199,141 @@ fn decode_parallel_from(body: &[u8], min_records: usize) -> Option<ExportLogsSer
         scope_logs.log_records = decoded.by_ref().take(count).collect();
     }
     Some(request)
+}
+
+/// The most values one task takes from a decode's [`ValueBudget`] at a time. A task gives back
+/// what it has not read when it ends, so the bound counts only values read; the claim size only
+/// bounds how much budget the other tasks may be short of while one task holds it.
+pub const BUDGET_CLAIM: usize = 4_096;
+
+/// The protobuf values a decode may still read, shared by its tasks.
+struct ValueBudget(AtomicUsize);
+
+impl ValueBudget {
+    fn new(max_values: usize) -> Self {
+        Self(AtomicUsize::new(max_values))
+    }
+
+    /// Takes up to `want` values, fewer when fewer are left.
+    fn take(&self, want: usize) -> usize {
+        let mut left = self.0.load(Ordering::Relaxed);
+        loop {
+            let taken = left.min(want);
+            match self.0.compare_exchange_weak(
+                left,
+                left - taken,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return taken,
+                Err(actual) => left = actual,
+            }
+        }
+    }
+
+    fn give_back(&self, values: usize) {
+        self.0.fetch_add(values, Ordering::Relaxed);
+    }
+}
+
+/// One task's reads against a [`ValueBudget`]: it takes values from the budget in claims of
+/// [`BUDGET_CLAIM`] and gives back what it has not read when dropped.
+struct BudgetReader<'b> {
+    budget: &'b ValueBudget,
+    held: usize,
+    /// Set once a read found the budget empty. The body then reads as ended, so prost stops.
+    spent: bool,
+}
+
+impl<'b> BudgetReader<'b> {
+    fn new(budget: &'b ValueBudget) -> Self {
+        Self {
+            budget,
+            held: 0,
+            spent: false,
+        }
+    }
+
+    /// Counts one read, marking the reader spent when the budget has none left.
+    fn read_one(&mut self) {
+        if self.held == 0 {
+            self.held = self.budget.take(BUDGET_CLAIM);
+        }
+        match self.held.checked_sub(1) {
+            Some(held) => self.held = held,
+            None => self.spent = true,
+        }
+    }
+
+    /// Counts the key and the length of each of `elements` elements of a repeated field, or
+    /// `None` when the budget holds fewer.
+    fn frame(&mut self, elements: usize) -> Option<()> {
+        let values = elements.checked_mul(2)?;
+        let taken = self.budget.take(values);
+        if taken < values {
+            self.budget.give_back(taken);
+            self.spent = true;
+            return None;
+        }
+        Some(())
+    }
+
+    /// Decodes `bytes` as an `M`, counting its reads; `None` when prost rejects them or the
+    /// budget ran out.
+    fn decode<M: Message + Default>(&mut self, bytes: &[u8]) -> Option<M> {
+        if self.spent {
+            return None;
+        }
+        let decoded = M::decode(BudgetedBody {
+            body: bytes,
+            reader: self,
+        })
+        .ok();
+        if self.spent {
+            return None;
+        }
+        decoded
+    }
+}
+
+impl Drop for BudgetReader<'_> {
+    fn drop(&mut self) {
+        self.budget.give_back(self.held);
+    }
+}
+
+/// A piece of a body that counts each read against its [`BudgetReader`], and reads as ended once
+/// the budget is spent.
+struct BudgetedBody<'a, 'r, 'b> {
+    body: &'a [u8],
+    reader: &'r mut BudgetReader<'b>,
+}
+
+impl Buf for BudgetedBody<'_, '_, '_> {
+    fn remaining(&self) -> usize {
+        if self.reader.spent {
+            0
+        } else {
+            self.body.len()
+        }
+    }
+
+    fn chunk(&self) -> &[u8] {
+        if self.reader.spent { &[] } else { self.body }
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.reader.read_one();
+        self.body.advance(cnt);
+    }
+
+    /// prost reads a varint at the end of the body one byte at a time, up to the `remaining()`
+    /// it measured before the first byte, so these reads come from the body even once the
+    /// budget is spent.
+    fn get_u8(&mut self) -> u8 {
+        self.reader.read_one();
+        self.body.get_u8()
+    }
 }
 
 /// Whether `body` frames at least `min_records` log records, counted from the framing alone and

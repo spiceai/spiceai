@@ -71,8 +71,16 @@ use crate::provider::CayenneTableProvider;
 /// the provider itself when it is a Cayenne table, or the layer through which a
 /// scan reads one in its place. `None` for any other table, which the rewrite then
 /// leaves alone.
-pub type JsonKeyScanResolver =
-    Arc<dyn for<'a> Fn(&'a dyn TableProvider) -> Option<&'a dyn JsonKeyColumnScan> + Send + Sync>;
+pub type JsonKeyScanResolver = Arc<
+    dyn for<'a> Fn(&'a dyn TableProvider) -> Option<Box<dyn JsonKeyColumnScan + 'a>> + Send + Sync,
+>;
+
+/// `provider` as a Cayenne table, which serves its own scans' key columns.
+fn cayenne_table_scan(provider: &dyn TableProvider) -> Option<Box<dyn JsonKeyColumnScan + '_>> {
+    provider
+        .downcast_ref::<CayenneTableProvider>()
+        .map(|table| Box::new(table) as Box<dyn JsonKeyColumnScan + '_>)
+}
 
 /// Logical rule rewriting `f(<json column>, '<key>', rest...)` in a projection over
 /// a Cayenne scan (through any filters between them) to `f(<key column>, rest...)`,
@@ -128,11 +136,7 @@ impl CayenneJsonKeyRewrite {
     /// The rule over scans whose provider is a [`CayenneTableProvider`].
     #[must_use]
     pub fn new() -> Self {
-        Self::new_with_resolver(Arc::new(|provider: &dyn TableProvider| {
-            provider
-                .downcast_ref::<CayenneTableProvider>()
-                .map(|table| table as &dyn JsonKeyColumnScan)
-        }))
+        Self::new_with_resolver(Arc::new(cayenne_table_scan))
     }
 
     /// The rule over scans whose provider `resolver` resolves.

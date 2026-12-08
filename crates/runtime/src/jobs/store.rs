@@ -47,6 +47,14 @@ use super::state::{
     JobSchema, JobState, JobStatus, now_ms_or_zero,
 };
 
+/// The result bytes a job may still store: `maximum_size` less the bytes of the chunks it
+/// already `written`.
+#[derive(Debug, Clone, Copy)]
+struct ChunkBudget {
+    written: usize,
+    maximum_size: Option<u64>,
+}
+
 /// Stores job state and results in the shared object store.
 ///
 /// Layout:
@@ -109,6 +117,79 @@ impl JobStore {
         self
     }
 
+    /// The scheduler this store writes as.
+    #[must_use]
+    pub(crate) fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Takes over a queued job whose scheduler stopped: this store's node holds it from now on.
+    /// The takeover lands only while the job is still queued and held as in `observed`, so of
+    /// the schedulers that recover the same job one takes it over and the others get `None`.
+    ///
+    /// A takeover write can land and still report an error, or be retried after it landed and
+    /// report a conflict. The job is then read back: when it is queued under this node, which
+    /// `observed` does not name, the takeover is this store's.
+    pub async fn take_over_pending_job(
+        &self,
+        observed: &JobState,
+        submission_order: Option<u64>,
+    ) -> Result<Option<JobState>> {
+        let node = self.node_id.clone();
+        let taken_here = |state: &JobState| {
+            state.status == JobStatus::Pending
+                && state.scheduler_node.as_deref() == Some(node.as_str())
+                && observed.scheduler_node.as_deref() != Some(node.as_str())
+        };
+        let taken = match self
+            .modify_job(&observed.job_id, |state| {
+                if state.status != JobStatus::Pending
+                    || state.scheduler_node != observed.scheduler_node
+                {
+                    return Ok(false);
+                }
+                state.scheduler_node = Some(node.clone());
+                if submission_order.is_some() {
+                    state.submission_order = submission_order;
+                }
+                Ok(true)
+            })
+            .await
+        {
+            Ok((state, written)) => (written || taken_here(&state)).then_some(state),
+            Err(e) => match self.get_job(&observed.job_id).await {
+                Ok(state) if taken_here(&state) => Some(state),
+                _ => return Err(e),
+            },
+        };
+        Ok(taken)
+    }
+
+    /// Marks a job that is still waiting to run as failed, without running it: one whose
+    /// scheduler stopped before it could start it under its caller.
+    pub async fn fail_pending_job(
+        &self,
+        job_id: &str,
+        error_code: JobErrorCode,
+        message: impl Into<String>,
+    ) -> Result<Option<JobState>> {
+        let error = super::state::JobError {
+            error_code,
+            message: message.into(),
+            sql_state: None,
+        };
+        let (state, failed) = self
+            .modify_job(job_id, |state| {
+                if state.status != JobStatus::Pending {
+                    return Ok(false);
+                }
+                state.set_failed(error.clone());
+                Ok(true)
+            })
+            .await?;
+        Ok(failed.then_some(state))
+    }
+
     /// Generates a new unique job ID.
     ///
     /// Returns a Databricks-style formatted ID like "01ABC-DEF-456-7890AB".
@@ -143,12 +224,29 @@ impl JobStore {
         read_only: bool,
         owner: String,
     ) -> Result<JobState> {
-        let job_id = Self::generate_job_id();
+        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner, None)
+            .await
+    }
+
+    /// Creates a new pending job under `job_id` and stores it, with the
+    /// `submission_order` the accepting scheduler admitted it in.
+    pub async fn create_job_with_id(
+        &self,
+        job_id: String,
+        request: SubmitQueryRequest,
+        read_only: bool,
+        owner: String,
+        submission_order: Option<u64>,
+    ) -> Result<JobState> {
         let mut state = JobState::new_pending(job_id, request.sql, request.parameters)
             .with_owner(owner)
             .with_timeout_seconds(request.timeout_seconds)
-            .with_maximum_size(request.maximum_size);
+            .with_maximum_size(request.maximum_size)
+            .with_submission_order(submission_order);
         state.read_only = read_only;
+        // The scheduler that accepted the job holds it until it starts, so the recovery sweep
+        // can tell a queued job whose scheduler stopped.
+        state.scheduler_node = Some(self.node_id.clone());
         self.write_job_state(&mut state).await?;
         Ok(state)
     }
@@ -306,6 +404,7 @@ impl JobStore {
         job_id: &str,
         driver: &JobDriver,
         mut stream: SendableRecordBatchStream,
+        on_written: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<JobResult> {
         let state = self.get_job(job_id).await?;
 
@@ -350,7 +449,16 @@ impl JobStore {
             // Flush chunk if we've reached the chunk size
             if current_chunk_rows >= self.chunk_size {
                 let bytes = self
-                    .write_chunk(job_id, driver, chunk_index, &current_chunk_batches)
+                    .write_chunk(
+                        job_id,
+                        driver,
+                        chunk_index,
+                        &current_chunk_batches,
+                        ChunkBudget {
+                            written: total_bytes,
+                            maximum_size: state.maximum_size,
+                        },
+                    )
                     .await?;
                 total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
                     super::error::Error::IntegerOverflow {
@@ -360,11 +468,7 @@ impl JobStore {
                     }
                 })?;
 
-                if let Some(maximum_size) = state.maximum_size
-                    && (total_bytes as u64) > maximum_size
-                {
-                    return Err(super::error::Error::MaximumJobSizeExceeded { maximum_size });
-                }
+                on_written(u64::try_from(total_bytes).unwrap_or(u64::MAX));
 
                 chunk_indices.push(chunk_index);
                 chunk_row_offsets.push(committed_rows);
@@ -391,7 +495,16 @@ impl JobStore {
         // Flush remaining batches
         if !current_chunk_batches.is_empty() {
             let bytes = self
-                .write_chunk(job_id, driver, chunk_index, &current_chunk_batches)
+                .write_chunk(
+                    job_id,
+                    driver,
+                    chunk_index,
+                    &current_chunk_batches,
+                    ChunkBudget {
+                        written: total_bytes,
+                        maximum_size: state.maximum_size,
+                    },
+                )
                 .await?;
             total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
                 super::error::Error::IntegerOverflow {
@@ -400,12 +513,6 @@ impl JobStore {
                     right_value: bytes,
                 }
             })?;
-
-            if let Some(maximum_size) = state.maximum_size
-                && (total_bytes as u64) > maximum_size
-            {
-                return Err(super::error::Error::MaximumJobSizeExceeded { maximum_size });
-            }
 
             chunk_indices.push(chunk_index);
             chunk_row_offsets.push(committed_rows);
@@ -478,6 +585,7 @@ impl JobStore {
         driver: &JobDriver,
         chunk_index: usize,
         batches: &[RecordBatch],
+        budget: ChunkBudget,
     ) -> Result<usize> {
         if batches.is_empty() {
             return Ok(0);
@@ -499,6 +607,18 @@ impl JobStore {
 
         let path = self.chunk_path(job_id, chunk_index);
         let bytes_len = buffer.len();
+
+        // Checked before the chunk is stored, so a job that fails for its size never leaves
+        // more than `maximum_size` bytes of results behind.
+        if let Some(maximum_size) = budget.maximum_size
+            && u64::try_from(budget.written.saturating_add(bytes_len)).unwrap_or(u64::MAX)
+                > maximum_size
+        {
+            return Err(super::error::Error::MaximumJobSizeExceeded {
+                job_id: job_id.to_string(),
+                maximum_size,
+            });
+        }
 
         let written = fenced_put(
             self.store.as_ref(),
@@ -807,6 +927,20 @@ impl JobStore {
         Ok(deleted_count)
     }
 
+    /// Deletes, best effort, the result chunks of `job_id`, as for a job whose results are
+    /// discarded. Returns how many it deleted.
+    pub(crate) async fn delete_job_chunks(&self, job_id: &str) -> usize {
+        let mut stream = self.store.list(Some(&self.job_chunks_prefix(job_id)));
+        let mut deleted = 0usize;
+        while let Some(entry) = stream.next().await {
+            let Ok(meta) = entry else { continue };
+            if self.store.delete(&meta.location).await.is_ok() {
+                deleted = deleted.saturating_add(1);
+            }
+        }
+        deleted
+    }
+
     fn jobs_prefix(&self) -> Path {
         join_path(&self.base_prefix, "jobs")
     }
@@ -951,6 +1085,133 @@ mod tests {
             parameters: None,
             timeout_seconds: None,
             maximum_size: None,
+        }
+    }
+
+    /// Two schedulers take over the same queued job of a stopped one: exactly one gets it, and
+    /// reading the job back after an uncertain write never tells the other it won.
+    #[tokio::test]
+    async fn one_of_two_schedulers_takes_over_a_queued_job() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gone = JobStore::new(Arc::clone(&store), "test", "node-gone");
+        let job = gone
+            .create_job(make_request("SELECT 1"), false, test_owner())
+            .await
+            .expect("to create job");
+        assert_eq!(job.scheduler_node.as_deref(), Some("node-gone"));
+        let first = JobStore::new(Arc::clone(&store), "test", "node-1");
+        let second = JobStore::new(Arc::clone(&store), "test", "node-2");
+
+        let (a, b) = tokio::join!(
+            first.take_over_pending_job(&job, None),
+            second.take_over_pending_job(&job, None)
+        );
+        let (a, b) = (a.expect("first take-over"), b.expect("second take-over"));
+        assert_eq!(
+            usize::from(a.is_some()) + usize::from(b.is_some()),
+            1,
+            "exactly one scheduler takes the job over: {a:?} {b:?}"
+        );
+        let (winner, loser) = if a.is_some() {
+            ("node-1", &second)
+        } else {
+            ("node-2", &first)
+        };
+        let stored = gone.get_job(&job.job_id).await.expect("to get job");
+        assert_eq!(
+            (stored.status, stored.scheduler_node.as_deref()),
+            (JobStatus::Pending, Some(winner))
+        );
+        assert!(
+            loser
+                .take_over_pending_job(&job, None)
+                .await
+                .expect("a later take-over")
+                .is_none(),
+            "the job the other scheduler took over stays its"
+        );
+    }
+
+    /// A take-over that lost the race to another scheduler is not claimed, whether its answer
+    /// arrives as a conflict or is lost: its write reaches storage after the winner's and fails
+    /// its condition, and reading the job back finds the winner.
+    #[tokio::test]
+    async fn a_take_over_that_lost_the_race_is_not_claimed() {
+        use object_store_sim::fault::{Fault, FaultStore};
+        for drop_answer in [false, true] {
+            let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let gone = JobStore::new(Arc::clone(&inner), "test", "node-gone");
+            let job = gone
+                .create_job(make_request("SELECT 1"), false, test_owner())
+                .await
+                .expect("to create job");
+
+            // The loser reads the job while it is still the stopped scheduler's, and its write
+            // is held until the winner has taken the job over.
+            let faults = Arc::new(FaultStore::new(Arc::clone(&inner)));
+            faults.arm(object_store_sim::Op::Cas, |_| true, Fault::Hold);
+            let loser = JobStore::new(
+                Arc::clone(&faults) as Arc<dyn ObjectStore>,
+                "test",
+                "node-1",
+            );
+            let observed = job.clone();
+            let attempt =
+                tokio::spawn(async move { loser.take_over_pending_job(&observed, None).await });
+            let held = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(id) = faults.held_ids().first().copied() {
+                        return id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the loser's take-over write is held");
+
+            let winner = JobStore::new(Arc::clone(&inner), "test", "node-2");
+            assert!(
+                winner
+                    .take_over_pending_job(&job, None)
+                    .await
+                    .expect("the winner's take-over")
+                    .is_some()
+            );
+            assert!(
+                faults.deliver(held).await.is_err(),
+                "the loser's write fails its condition"
+            );
+            if drop_answer {
+                faults.drop_response(held).expect("drop the answer");
+            } else {
+                faults.answer(held).expect("release the conflict");
+            }
+            let lost = tokio::time::timeout(Duration::from_secs(10), attempt)
+                .await
+                .expect("the loser's take-over returns")
+                .expect("the loser's task");
+            // An arriving conflict is retried from a fresh read, which finds the winner; a
+            // lost answer is read back, finds the winner, and reports the write's error.
+            if drop_answer {
+                assert!(
+                    matches!(
+                        lost,
+                        Err(super::super::error::Error::ObjectStoreWrite { .. })
+                    ),
+                    "a lost answer leaves the write's error: {lost:?}"
+                );
+            } else {
+                assert!(
+                    matches!(lost, Ok(None)),
+                    "an arriving conflict is a lost race: {lost:?}"
+                );
+            }
+            let stored = gone.get_job(&job.job_id).await.expect("to get job");
+            assert_eq!(
+                (stored.status, stored.scheduler_node.as_deref()),
+                (JobStatus::Pending, Some("node-2")),
+                "drop_answer={drop_answer}"
+            );
         }
     }
 
@@ -1446,6 +1707,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write empty stream");
@@ -1486,6 +1748,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write single batch stream");
@@ -1535,6 +1798,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream");
@@ -1584,6 +1848,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream");
@@ -1644,6 +1909,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream");
@@ -1680,6 +1946,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream");
@@ -1716,6 +1983,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream");
@@ -1770,6 +2038,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream within maximum size limit");
@@ -1818,12 +2087,19 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await;
 
             assert!(
                 matches!(result, Err(Error::MaximumJobSizeExceeded { .. })),
                 "Expected MaximumJobSizeExceeded error, got: {result:?}"
+            );
+            // The chunk that would pass the limit is never stored.
+            let chunk = job_store.read_chunk(&state.job_id, 0).await;
+            assert!(
+                matches!(chunk, Err(Error::ChunkNotFound { chunk_index: 0, .. })),
+                "a chunk over the maximum size must not be stored, got: {chunk:?}"
             );
         }
 
@@ -1859,6 +2135,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await;
 
@@ -1900,6 +2177,7 @@ mod tests {
                     &state.job_id,
                     &start(&job_store, &state.job_id).await,
                     stream,
+                    &|_| {},
                 )
                 .await
                 .expect("to write stream without maximum size limit");
@@ -2126,7 +2404,12 @@ mod tests {
             let successor_driver = taken.driver().expect("a driver");
 
             let err = former
-                .write_result_chunks_from_stream(&job_id, &former_driver, int_stream(vec![7, 7]))
+                .write_result_chunks_from_stream(
+                    &job_id,
+                    &former_driver,
+                    int_stream(vec![7, 7]),
+                    &|_| {},
+                )
                 .await
                 .expect_err("the former driver must not write results");
             assert!(matches!(err, Error::JobTakenOver { .. }), "{err:?}");
@@ -2152,7 +2435,12 @@ mod tests {
             );
 
             let result = successor
-                .write_result_chunks_from_stream(&job_id, &successor_driver, int_stream(vec![1, 2]))
+                .write_result_chunks_from_stream(
+                    &job_id,
+                    &successor_driver,
+                    int_stream(vec![1, 2]),
+                    &|_| {},
+                )
                 .await
                 .expect("the driver writes results");
             let done = successor
@@ -2181,6 +2469,7 @@ mod tests {
                     &job_id,
                     &started.driver().expect("a driver"),
                     int_stream(vec![9, 9, 9]),
+                    &|_| {},
                 )
                 .await
                 .expect("the driver writes while it drives");
@@ -2195,6 +2484,7 @@ mod tests {
                     &job_id,
                     &taken.driver().expect("a driver"),
                     int_stream(vec![1, 2]),
+                    &|_| {},
                 )
                 .await
                 .expect("the new driver writes over the former driver's chunk");

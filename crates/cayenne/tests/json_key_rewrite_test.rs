@@ -1595,6 +1595,13 @@ impl JsonKeyColumnScan for DeclinesKeys {
 
 static DECLINES_KEYS: DeclinesKeys = DeclinesKeys;
 
+/// [`DeclinesKeys`] for every Cayenne table.
+fn declines_keys_scan(provider: &dyn TableProvider) -> Option<Box<dyn JsonKeyColumnScan + '_>> {
+    provider
+        .is::<CayenneTableProvider>()
+        .then(|| Box::new(&DECLINES_KEYS) as Box<dyn JsonKeyColumnScan + '_>)
+}
+
 /// The runtime every table here is created with and every session queries it
 /// with, as `spiced` shares one between Cayenne and its queries: the Vortex
 /// footers a scan caches are the ones the rule reads to decide whether a stored
@@ -1628,13 +1635,7 @@ fn session_with_config(rewrite: Rewrite, config: SessionConfig) -> TestResult<Se
             ));
         }
         Rewrite::Computed | Rewrite::ComputedDictionary => {
-            let rule = CayenneJsonKeyRewrite::new_with_resolver(Arc::new(
-                |provider: &dyn TableProvider| {
-                    provider
-                        .is::<CayenneTableProvider>()
-                        .then_some(&DECLINES_KEYS as &dyn JsonKeyColumnScan)
-                },
-            ));
+            let rule = CayenneJsonKeyRewrite::new_with_resolver(Arc::new(declines_keys_scan));
             builder = builder.with_optimizer_rule(Arc::new(match rewrite {
                 Rewrite::ComputedDictionary => rule.always_dictionary_answers(),
                 _ => rule,

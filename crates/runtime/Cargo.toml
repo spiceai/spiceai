@@ -12,6 +12,7 @@ autotests = false
 [dependencies]
 cpu-budget = { path = "../cpu-budget" }
 http-body-limit = { path = "../http-body-limit" }
+http-egress = { path = "../http-egress" }
 podswatcher = { path = "../podswatcher" }
 runtime-udfs-api = { path = "../runtime-udfs-api" }
 adbc_core = { workspace = true, optional = true }
@@ -46,7 +47,6 @@ byte-unit.workspace = true
 bytes.workspace = true
 ctor.workspace = true
 cache = { path = "../cache" }
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 chrono.workspace = true
 chunking = { path = "../chunking" }
 clap.workspace = true
@@ -161,7 +161,6 @@ runtime-acceleration = { path = "../runtime-acceleration" }
 runtime-api-types = { path = "../runtime-api-types" }
 runtime-async = { path = "../runtime-async" }
 runtime-checkpoint-api = { path = "../runtime-checkpoint-api" }
-runtime-checkpoint-sqlite = { path = "../runtime-checkpoint-sqlite", optional = true }
 runtime-component = { path = "../runtime-component" }
 runtime-config = { path = "../runtime-config" }
 runtime-metrics = { path = "../runtime-metrics" }
@@ -189,7 +188,6 @@ runtime-secrets = { path = "../runtime-secrets", default-features = false }
 runtime-state-location = { path = "../runtime-state-location" }
 runtime-status = { path = "../runtime-status" }
 runtime-table-partition = { path = "../runtime-table-partition" }
-rusqlite = { workspace = true, optional = true }
 rustls.workspace = true
 elasticsearch = { path = "../elasticsearch", optional = true }
 duration-parse = { workspace = true, optional = true }
@@ -217,10 +215,9 @@ tiberius = { workspace = true, optional = true }
 token_provider = { path = "../token_provider" }
 tokenizers.workspace = true
 tokio.workspace = true
-tokio-rusqlite = { workspace = true, optional = true }
 tokio-rustls = "0.26.0"
 tokio-stream.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
 tonic-health.workspace = true
 tools = { path = "../tools" }
@@ -251,7 +248,9 @@ vortex-datafusion.workspace = true
 yaml = { path = "../yaml" }
 
 [dev-dependencies]
+cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 anyhow.workspace = true
+object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which
 # needs a source.
 runtime-acceleration = { path = "../runtime-acceleration", features = ["test-support"] }
@@ -266,6 +265,9 @@ aws-credential-types = { workspace = true, features = [
 # SDK). A dev-dependency, so it stays out of the shipped runtime and is exempt from
 # the `restricted_deps` driver-confinement guard.
 aws-sdk-dynamodb.workspace = true
+# The Glue catalog unit tests give their SDK client an empty trust store, so it
+# never reads the platform's root certificates.
+aws-smithy-http-client.workspace = true
 # Used directly by the `tests/cosmosdb` integration suite to create the emulator's
 # database and container; the same version and features as `connector-cosmosdb`.
 azure_core = "0.31.0"
@@ -284,7 +286,6 @@ connector-adbc = { path = "../data-connectors/connector-adbc" }
 connector-clickhouse = { path = "../data-connectors/connector-clickhouse" }
 connector-cosmosdb = { path = "../data-connectors/connector-cosmosdb" }
 connector-dynamodb = { path = "../data-connectors/connector-dynamodb" }
-connector-databricks = { path = "../data-connectors/connector-databricks" }
 connector-delta-lake = { path = "../data-connectors/connector-delta-lake" }
 connector-dremio = { path = "../data-connectors/connector-dremio" }
 connector-duckdb = { path = "../data-connectors/connector-duckdb" }
@@ -295,7 +296,6 @@ connector-ftp = { path = "../data-connectors/connector-ftp" }
 connector-gcs = { path = "../data-connectors/connector-gcs" }
 connector-git = { path = "../data-connectors/connector-git" }
 connector-github = { path = "../data-connectors/connector-github" }
-connector-glue = { path = "../data-connectors/connector-glue" }
 connector-graphql = { path = "../data-connectors/connector-graphql" }
 connector-imap = { path = "../data-connectors/connector-imap" }
 connector-kafka = { path = "../data-connectors/connector-kafka" }
@@ -303,7 +303,6 @@ connector-mongodb = { path = "../data-connectors/connector-mongodb" }
 connector-mssql = { path = "../data-connectors/connector-mssql" }
 connector-mysql = { path = "../data-connectors/connector-mysql" }
 connector-oracle = { path = "../data-connectors/connector-oracle" }
-accelerator-sqlite = { path = "../accelerators/accelerator-sqlite" }
 accelerator-cayenne = { path = "../accelerators/accelerator-cayenne" }
 connector-postgres = { path = "../data-connectors/connector-postgres" }
 connector-scylladb = { path = "../data-connectors/connector-scylladb" }
@@ -313,7 +312,6 @@ connector-sharepoint = { path = "../data-connectors/connector-sharepoint" }
 connector-smb = { path = "../data-connectors/connector-smb" }
 connector-snowflake = { path = "../data-connectors/connector-snowflake" }
 connector-spark = { path = "../data-connectors/connector-spark" }
-connector-spiceai = { path = "../data-connectors/connector-spiceai" }
 criterion = { version = "0.7", features = ["async_tokio", "html_reports"] }
 insta = { workspace = true, features = ["json", "redactions"] }
 jsonpath-rust = "0.7.3"
@@ -327,7 +325,6 @@ repl = { path = "../repl" }
 rstest = "0.26.1"
 scopeguard = "1.2.0"
 serde_json = { workspace = true, features = ["preserve_order"] }
-spice-cloud = { path = "../spice_cloud" }
 spiceai.workspace = true
 tar = "0.4"
 tempfile.workspace = true
@@ -427,18 +424,10 @@ snowflake = [
     "db_connection_pool/snowflake",
     "data_components/snowflake",
 ]
-spark = ["data_components/spark_connect", "connector-databricks/spark"]
+spark = ["data_components/spark_connect"]
 # Registers the Cayenne catalog connector. Intended for benchmarking only;
 # deliberately excluded from the default feature set.
 spicebench = []
-sqlite = [
-    "dep:tokio-rusqlite",
-    "dep:runtime-checkpoint-sqlite",
-    "db_connection_pool/sqlite",
-    "data_components/sqlite",
-    "dep:rusqlite",
-    "runtime-acceleration/sqlite",
-]
 vortex = []
 
 [[bench]]
@@ -505,10 +494,6 @@ path = "tests/retention_oom.rs"
 [[test]]
 name = "integration_aws_sdk"
 path = "tests/integration_aws_sdk.rs"
-
-[[test]]
-name = "integration_snapshot_refresh"
-path = "tests/integration_snapshot_refresh.rs"
 
 # Built with the `models` feature set by `integration_models.yml`.
 [[test]]

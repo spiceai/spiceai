@@ -733,6 +733,32 @@ pub trait JsonKeyColumnScan: Send + Sync {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>>;
 }
 
+/// A reference to a table serves key columns as the table does, so a
+/// [`JsonKeyScanResolver`] can hand back a table it found without owning it.
+#[async_trait]
+impl<T: JsonKeyColumnScan + ?Sized> JsonKeyColumnScan for &T {
+    fn serves_json_keys(&self) -> bool {
+        (**self).serves_json_keys()
+    }
+
+    fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool {
+        (**self).stores_dictionary(key)
+    }
+
+    async fn scan_with_json_keys(
+        &self,
+        state: &dyn Session,
+        projection: &[usize],
+        keys: &[JsonKeyColumn],
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        (**self)
+            .scan_with_json_keys(state, projection, keys, filters, limit)
+            .await
+    }
+}
+
 /// `schema`'s fields selected by `projection`, then `keys`' fields.
 pub(crate) fn schema_with_json_keys(
     schema: &Schema,

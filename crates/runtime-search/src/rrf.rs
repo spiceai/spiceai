@@ -453,6 +453,7 @@ impl ReciprocalRankFusionArgs {
         match func_name {
             name if name == TEXT_SEARCH_UDTF_NAME => {
                 let search_args = Self::parse_search_args(args)?;
+                Self::check_nested_limit(search_args.3)?;
                 Ok(RrfNestedQuery::text_search(
                     TextSearchArgs {
                         table: search_args.0,
@@ -466,6 +467,7 @@ impl ReciprocalRankFusionArgs {
             }
             name if name == VECTOR_SEARCH_UDTF_NAME => {
                 let search_args = Self::parse_search_args(args)?;
+                Self::check_nested_limit(search_args.3)?;
                 Ok(RrfNestedQuery::vector_search(
                     VectorSearchArgs {
                         table: search_args.0,
@@ -482,6 +484,14 @@ impl ReciprocalRankFusionArgs {
                 "{RRF_UDF_NAME} only supports {TEXT_SEARCH_UDTF_NAME} and {VECTOR_SEARCH_UDTF_NAME} nested queries, got: {func_name}"
             ),
         }
+    }
+
+    /// A nested `text_search` or `vector_search` takes the same `limit` range as one called alone.
+    fn check_nested_limit(limit: Option<usize>) -> Result<()> {
+        if let Some(limit) = limit {
+            crate::request::check_sql_search_limit(u64::try_from(limit).unwrap_or(u64::MAX))?;
+        }
+        Ok(())
     }
 
     fn parse_limit_u64(value: u64) -> Result<usize> {
@@ -1223,6 +1233,26 @@ impl ScalarUDFImpl for ReciprocalRankFusion {
 }
 
 impl TableFunctionImpl for ReciprocalRankFusion {
+    /// Runs the fusion once for each row of a `LATERAL` input whose options read its
+    /// columns. The nested search calls take literal arguments only: `DataFusion` evaluates
+    /// an input-dependent argument for each row, and a search call is not an expression it
+    /// can evaluate.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> datafusion::common::Result<
+        Option<datafusion::physical_plan::table_function::TableFunctionBinding>,
+    > {
+        runtime_datafusion_udfs::lateral::bind_per_row(
+            RRF_UDF_NAME,
+            Arc::new(ReciprocalRankFusion::from_ctx(&self.session_context)),
+            &args,
+            input,
+            runtime_datafusion_udfs::lateral::NullRows::Skip,
+        )
+    }
+
     fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         let rrf_args = Arc::new(ReciprocalRankFusionArgs::from_udtf_exprs(args)?);
         let serializable_args = rrf_args.to_serializable()?;

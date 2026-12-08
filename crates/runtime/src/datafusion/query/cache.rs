@@ -780,7 +780,7 @@ impl Query {
     /// `None` when the request carries an owned Flight SQL session: those
     /// plans depend on that session's prepared statements and catalog
     /// snapshot, and must not be stored under the principal-only key.
-    pub(super) fn shared_plans_cache_key(
+    pub(crate) fn shared_plans_cache_key(
         df: &DataFusion,
         sql: &str,
         request_context: &RequestContext,
@@ -1010,7 +1010,10 @@ impl Query {
     ) -> Option<LogicalPlan> {
         let plans_cache = df.plans_cache_provider()?;
         let plan = plans_cache
-            .get_raw_key(&Self::cached_plan_key(df, sql, Some(namespace)).as_u64())
+            .get_raw_key_validated(
+                &Self::cached_plan_key(df, sql, Some(namespace)).as_u64(),
+                &crate::datafusion::plan_matches_scanned_tables,
+            )
             .await?;
         let plan = std::sync::Arc::unwrap_or_clone(plan);
         match parameters {

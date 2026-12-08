@@ -305,6 +305,11 @@ fn dataset_infos(
             } else {
                 (None, None)
             };
+            let writer = if include_status {
+                dataset_writer(df, d)
+            } else {
+                None
+            };
             DatasetResponseItem {
                 from: redact_source_credentials(&d.from),
                 name: d.name.to_quoted_string(),
@@ -316,16 +321,34 @@ fn dataset_infos(
                 error_message,
                 last_refresh,
                 next_refresh,
+                writer,
             }
         })
         .collect()
 }
 
+/// The instance that writes `ds`'s acceleration, by instance ID: the one the
+/// shared location names for an acceleration several instances share, and
+/// this instance for one it alone writes. `None` for a dataset that is not
+/// accelerated, whose acceleration is not built yet (so whether it is shared
+/// is not known), or whose shared writer is not known yet.
+fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
+    ds.acceleration.as_ref().filter(|a| a.enabled)?;
+    match df.runtime_status().dataset_writer(&ds.name) {
+        runtime_status::WriterKnown::Shared(writer) => writer,
+        runtime_status::WriterKnown::NotShared => {
+            Some(util::instance_id::instance_id().to_string())
+        }
+        runtime_status::WriterKnown::Unknown => None,
+    }
+}
+
 /// `ds`'s last refresh and next scheduled refresh, as RFC 3339 timestamps, for an
 /// accelerated dataset, following its active parent scheduler when synchronized.
 /// Only a dataset with a schedule has a next refresh. For a
-/// `refresh_cron` dataset it is the next cron time after now, or, once a refresh
-/// has been triggered, its recorded due time including jitter until completion.
+/// `refresh_cron` dataset it is the next cron time after now or, once a refresh
+/// has been triggered, its recorded due time including jitter until completion,
+/// whichever is earlier.
 fn dataset_freshness(
     df: &DataFusion,
     ds: &Dataset,
@@ -343,15 +366,18 @@ fn dataset_freshness(
             let acceleration = source_dataset.acceleration.as_ref().filter(|a| a.enabled)?;
             let scheduled = acceleration.refresh_check_interval.is_some()
                 || acceleration.refresh_cron.is_some();
-            df.runtime_status()
+            let recorded = df
+                .runtime_status()
                 .dataset_freshness(&source)
                 .next_refresh
-                .filter(|_| scheduled)
-                .or_else(|| {
-                    let cron = acceleration.refresh_cron.as_deref()?;
-                    scheduler::channel::cron::next_cron_time(cron, std::time::SystemTime::now())
-                        .ok()
-                })
+                .filter(|_| scheduled);
+            let next_cron = acceleration.refresh_cron.as_deref().and_then(|cron| {
+                scheduler::channel::cron::next_cron_time(cron, std::time::SystemTime::now()).ok()
+            });
+            match (recorded, next_cron) {
+                (Some(recorded), Some(next_cron)) => Some(recorded.min(next_cron)),
+                (recorded, next_cron) => recorded.or(next_cron),
+            }
         });
     (
         freshness.last_refresh.map(rfc3339),
@@ -514,6 +540,8 @@ pub(crate) async fn refresh(
     }
 
     let table_ref = TableReference::parse_str(name);
+    // Not held while the refresh is queued: a spicepod reload waits for the write lock.
+    drop(app_lock);
 
     match df.refresh_table(&table_ref, overrides).await {
         Ok(_) => (
@@ -710,6 +738,7 @@ mod tests {
             error_message: error_message.map(ToString::to_string),
             last_refresh: None,
             next_refresh: None,
+            writer: None,
         }
     }
 
@@ -807,6 +836,7 @@ mod tests {
                 error_message: None,
                 last_refresh: None,
                 next_refresh: None,
+                writer: None,
             },
             DatasetResponseItem {
                 from: "databricks:hive_metastore.default.messages".to_string(),
@@ -827,6 +857,7 @@ mod tests {
                 ),
                 last_refresh: None,
                 next_refresh: None,
+                writer: None,
             },
             DatasetResponseItem {
                 from: "postgres:aidemo_messages".to_string(),
@@ -839,6 +870,7 @@ mod tests {
                 error_message: None,
                 last_refresh: None,
                 next_refresh: None,
+                writer: None,
             },
         ])
         .expect("csv");

@@ -162,6 +162,12 @@ pub fn begin(batches: &[RecordBatch]) -> PrepareJob {
     }
 }
 
+/// [`begin`] `batches` and run the job on rayon's pool, off the async runtime.
+pub fn prepare_on_compute_pool(batches: &[RecordBatch]) {
+    let job = begin(batches);
+    rayon::spawn(move || job.run());
+}
+
 impl PrepareJob {
     /// Encode and compress the batches as an inline append of them would, unless
     /// the write has already claimed the work.

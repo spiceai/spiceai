@@ -38,6 +38,10 @@ pub use routes::get_api_doc;
 #[cfg(test)]
 #[cfg(feature = "models")]
 mod gemini_tests;
+pub(crate) mod host_policy;
+#[cfg(test)]
+#[cfg(feature = "mcp")]
+mod mcp_session_tests;
 #[cfg(feature = "mcp")]
 mod mcp_transport;
 #[cfg(test)]
@@ -48,6 +52,8 @@ mod messages_tests;
 mod model_capability_tests;
 mod mtls;
 pub(crate) mod optional_json;
+#[cfg(test)]
+mod refresh_sql_depth_tests;
 mod response_outcome;
 mod routes;
 mod server_timing;
@@ -150,18 +156,31 @@ where
         Some(app) => Cow::Borrowed(&app.runtime.cors),
         None => Cow::Owned(CorsConfig::default()),
     };
-    // Resolve effective MCP config following the same pattern as builder.rs:
-    // Config.runtime, if present, replaces the whole runtime — read .mcp from that.
-    // Otherwise fall back to the app's runtime .mcp. MCP Origin CORS is resolved
-    // from the same override in `routes::mcp_origin_cors` so hosts and origins
-    // cannot diverge. HTTP CORS stays on the app spicepod (a cache-only
-    // Config.runtime override must not disable browser CORS).
-    #[cfg(feature = "mcp")]
-    let mcp_config: Option<spicepod::component::runtime::McpConfig> =
-        config.runtime.as_ref().map_or_else(
-            || app.as_ref().and_then(|a| a.runtime.mcp.clone()),
-            |r| r.mcp.clone(),
-        );
+    // `runtime.allowed_hosts` follows the same pattern as builder.rs: Config.runtime,
+    // if present, replaces the whole runtime. MCP Origin CORS is resolved from the
+    // same override in `routes::mcp_origin_cors`. HTTP CORS stays on the app
+    // spicepod (a cache-only Config.runtime override must not disable browser CORS).
+    // The runtime requires authentication when it checks API keys or client
+    // certificates on every request; otherwise the listener answers only to
+    // local hosts and origins (see `host_policy`).
+    let requires_auth = auth_provider.is_some()
+        || tls_config
+            .as_ref()
+            .is_some_and(|tls| tls.client_auth == runtime_tls::ClientAuthEnforcement::Required);
+    let effective_runtime = config
+        .runtime
+        .as_ref()
+        .or_else(|| app.as_ref().map(|app| &app.runtime));
+    let request_origin = Arc::new(host_policy::RequestOriginPolicy::new(
+        requires_auth,
+        effective_runtime.and_then(spicepod::component::runtime::Runtime::effective_allowed_hosts),
+        &cors_config,
+        tls_config.is_some(),
+    ));
+    // A runtime that does not require authentication may receive a request without
+    // credentials; this listener's bind address decides how it is served.
+    let serves_anonymous_requests = !requires_auth;
+    let anonymous_listener = config.http_bind_address;
     let auth_layer = auth_provider.map(AuthLayer::new);
     let routes = routes::routes(
         &rt,
@@ -170,8 +189,7 @@ where
         auth_layer,
         &cors_config,
         tls_config.is_some(),
-        #[cfg(feature = "mcp")]
-        mcp_config.as_ref(),
+        request_origin,
     );
     drop(app);
 
@@ -179,6 +197,9 @@ where
         .await
         .context(UnableToBindServerToPortSnafu)?;
     tracing::info!("Spice Runtime HTTP listening on {bind_address:?}");
+    if serves_anonymous_requests {
+        log_anonymous_access("HTTP", &anonymous_listener);
+    }
 
     runtime_metrics::spiced_runtime::HTTP_SERVER_START.add(1, &[]);
 
@@ -235,6 +256,19 @@ where
     tracing::debug!("Stopped");
 
     Ok(())
+}
+
+/// Logs how `listener` (`HTTP`, `Flight`), bound to `bind_address`, serves requests without
+/// credentials on a runtime without `runtime.auth`: as the local operator (INFO), or read-only
+/// (WARN).
+pub(crate) fn log_anonymous_access(listener: &str, bind_address: &std::net::SocketAddr) {
+    let access = runtime_auth::AnonymousAccess::of_listener(bind_address);
+    let line = access.startup_line(listener, bind_address);
+    if access.startup_line_warns() {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
 }
 
 /// Disables Nagle's algorithm on an accepted connection.
