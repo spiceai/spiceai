@@ -45,6 +45,18 @@ service ClusterService {
     rpc GetDdlCatchup(GetDdlCatchupRequest) returns (GetDdlCatchupResponse);
 }
 
+// Internal service of the instance that publishes (writes) a dataset whose
+// acceleration several instances share: it commits batches other instances
+// staged for the dataset. Served only on the internal port
+// (`--node-bind-address`), never on a public one.
+service PublisherService {
+    // Commit a batch another instance staged for a dataset this instance
+    // publishes. Sent by any instance sharing the dataset's acceleration to
+    // the instance its writer lease names, at the internal address that lease
+    // names.
+    rpc CommitStagedBatch(CommitStagedBatchRequest) returns (CommitStagedBatchReply);
+}
+
 // Request message for GetAppDefinition RPC.
 message GetAppDefinitionRequest {
     string executor_id = 1;
@@ -525,4 +537,64 @@ message RrfTextSearchQuery {
 message RrfVectorSearchQuery {
     VectorSearchArgs args = 1;
     optional double rank_weight = 2;
+}
+
+// Internal: a batch of data files one instance staged in a shared
+// acceleration's location, sent to the instance that publishes (writes) the
+// dataset for it to commit, in the `PublisherService.CommitStagedBatch` RPC.
+message CommitStagedBatchRequest {
+    // The wire format of this request and its reply; this build writes and
+    // reads 1.
+    uint32 format = 1;
+    // The dataset the batch is for.
+    string dataset = 2;
+    // What the batch carries. One variant today; a publisher that does not
+    // know the variant a request carries refuses it before committing.
+    oneof payload {
+        // Data files staged in the dataset's location, as the dataset's
+        // engine encodes their declaration (its own versioned record: files,
+        // sizes, statistics, slice and batch number).
+        bytes staged_files = 3;
+    }
+    // Kept for a later variant of `payload` that carries a small batch's rows
+    // inline (Arrow IPC), for the publisher to coalesce with other stagers'
+    // rows into one record.
+    reserved 4;
+    reserved "inline_rows";
+}
+
+// What the publisher did with a staged batch. Each outcome is definite; a
+// failure whose outcome is unknown is an error status instead.
+message CommitStagedBatchReply {
+    uint32 format = 1;
+    oneof outcome {
+        // The batch committed now.
+        StagedBatchCommitted committed = 2;
+        // The dataset already holds the batch; nothing was added.
+        StagedBatchAlreadyCommitted already_committed = 3;
+        // The batch was not committed.
+        StagedBatchRefused refused = 4;
+        // The instance asked does not write the dataset and committed nothing.
+        StagedBatchNotPublisher not_publisher = 5;
+    }
+}
+
+message StagedBatchCommitted {
+    // The rows the batch added.
+    uint64 rows = 1;
+}
+
+message StagedBatchAlreadyCommitted {
+    // The number of the batch's slice's last committed batch.
+    uint64 position = 1;
+}
+
+message StagedBatchRefused {
+    string reason = 1;
+}
+
+message StagedBatchNotPublisher {
+    // The instance ID of the instance the one asked knows writes the dataset;
+    // empty when it knows none.
+    string publisher = 1;
 }

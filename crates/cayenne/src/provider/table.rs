@@ -3980,6 +3980,10 @@ pub struct CayenneTableProvider {
     /// [`crate::catalog::AfterCommit`]). Recovery leaves their WALs alone,
     /// as it does an in-flight append's.
     staging_deletes_after_commit: Arc<ParkingMutex<HashSet<String>>>,
+    /// Staged batches waiting to commit together, in the next commit made
+    /// under the write lock ([`super::staged_files::StagedCommitQueue`]).
+    /// Shared across writer clones.
+    pub(super) staged_commits: Arc<super::staged_files::StagedCommitQueue>,
     /// Admission of change-stream appends to staging: each holds it shared while
     /// it stages, and a key delete or an overwrite holds it exclusively while it
     /// waits for the appends staged before it to commit
@@ -10464,7 +10468,7 @@ impl CayenneTableProvider {
     /// # Errors
     ///
     /// The catalog's error when the outcome cannot be read within that time.
-    async fn final_key_write_landed(
+    pub(super) async fn final_key_write_landed(
         &self,
         snapshot_id: &str,
         files: &[(String, u64)],
@@ -12007,7 +12011,12 @@ impl CayenneTableProvider {
             }
         };
         if let Err(error) = committed {
-            if !self.data_in_object_native_location() {
+            // Refused before any record was sent (the table already names a
+            // file of the batch): the outcome is known, and reading it back
+            // would find the files the table already named.
+            if !self.data_in_object_native_location()
+                || matches!(error, Error::StagedBatchRefused { .. })
+            {
                 self.uncommitted_files.end_final_key_write(write_key);
                 return Err(error);
             }
@@ -12102,7 +12111,7 @@ impl CayenneTableProvider {
         }
     }
 
-    fn record_current_snapshot_files_added(&self, file_count: usize) {
+    pub(super) fn record_current_snapshot_files_added(&self, file_count: usize) {
         if file_count == 0 {
             return;
         }
@@ -13633,6 +13642,7 @@ impl CayenneTableProvider {
             orphan_sweep_running: Arc::new(tokio::sync::Mutex::new(())),
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
+            staged_commits: Arc::default(),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
             retired_snapshot_dirs: snapshot_dir_pins.retired,
             retired_file_timers: snapshot_dir_pins.retired_files,
@@ -16214,6 +16224,7 @@ impl CayenneTableProvider {
             orphan_sweep_running: Arc::clone(&self.orphan_sweep_running),
             inflight_staging_appends: Arc::clone(&self.inflight_staging_appends),
             staging_deletes_after_commit: Arc::clone(&self.staging_deletes_after_commit),
+            staged_commits: Arc::clone(&self.staged_commits),
             append_admission: Arc::clone(&self.append_admission),
             retired_snapshot_dirs: Arc::clone(&self.retired_snapshot_dirs),
             retired_file_timers: Arc::clone(&self.retired_file_timers),
@@ -37831,6 +37842,12 @@ impl CayenneTableProvider {
                 self.table_writes.refusal(&self.table_metadata.table_name),
             ))
         }
+    }
+
+    /// Whether this table may write its dataset now: not a replica, and its
+    /// instance has written the dataset since the table opened.
+    pub(crate) fn writes_dataset(&self) -> bool {
+        self.table_writes.allows()
     }
 
     /// How long a replica's scan view serves queries before a query confirms

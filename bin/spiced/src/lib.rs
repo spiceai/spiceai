@@ -903,6 +903,7 @@ pub async fn run(
         // apply path when ingest falls behind.
         accelerator_cayenne::register_cayenne_telemetry();
     }
+    accelerator_cayenne::check_test_settings();
 
     // The global meter provider is now final: either `init_metrics` replaced the
     // startup noop provider above, or metrics are not configured and the noop one
@@ -924,6 +925,15 @@ pub async fn run(
     )
     .await
     .context(UnableToInitializeTlsSnafu)?;
+
+    // Where other instances send this one what only the writer of an
+    // acceleration shared through `runtime.state.location` commits: the
+    // internal address it serves `PublisherService` at, when it serves it
+    // (a server under `--allow-insecure-connections`). Recorded before any
+    // dataset opens, so every writer lease it takes names it.
+    if let Some(endpoint) = rt.publisher_endpoint() {
+        util::instance_id::set_instance_endpoint(endpoint);
+    }
 
     // Wire SIGHUP -> tls_control.reload_all() once. Both public and
     // cluster TLS register on the same `TlsControl`, so a single signal

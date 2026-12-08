@@ -173,7 +173,10 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
-pub use staged_files::{StagedBatch, StagedBatchId, StagedCommit, StagedFile};
+pub use staged_files::{
+    StagedBatch, StagedBatchId, StagedCommit, StagedFile,
+    check_test_settings as check_staged_test_settings,
+};
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
@@ -354,6 +357,22 @@ pub enum Error {
         number: u64,
         position: u64,
     },
+
+    /// A staged batch sent to an instance whose table does not write the
+    /// dataset (it is a replica, or another instance took writing over since
+    /// the table opened); nothing was committed or checked.
+    #[snafu(display(
+        "Failed to commit a staged batch to dataset '{table}': this instance does not write it, so the batch was not committed. Send it to the instance that writes the dataset"
+    ))]
+    StagedBatchNotPublisher { table: String },
+
+    /// The commit of a staged batch stopped before its outcome was known (its
+    /// task panicked); the batch may or may not have committed, and sending it
+    /// again resolves which.
+    #[snafu(display(
+        "Failed to learn whether a staged batch committed to dataset '{table}': its commit stopped before its outcome was known. Send the batch again"
+    ))]
+    StagedCommitStopped { table: String },
 
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]

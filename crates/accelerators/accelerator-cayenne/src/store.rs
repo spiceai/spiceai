@@ -26,7 +26,7 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, StagedAppend, StagedBatchOutcome, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -76,6 +76,34 @@ impl AcceleratedStore for CayenneStore {
             .await
             .map_err(DataFusionError::from)?;
         Ok(Box::new(CayenneStaged(staged)))
+    }
+
+    async fn stage_batch(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+        slice: &str,
+        number: u64,
+    ) -> Result<Vec<u8>, BoxError> {
+        let batch = self
+            .0
+            .stage_append_files(
+                data,
+                target_partitions,
+                cayenne::provider::StagedBatchId {
+                    slice: slice.to_string(),
+                    number,
+                },
+            )
+            .await?;
+        Ok(batch.encode())
+    }
+
+    async fn commit_staged_batch(&self, batch: &[u8]) -> Result<StagedBatchOutcome, BoxError> {
+        staged_batch_outcome(match cayenne::provider::StagedBatch::decode(batch) {
+            Ok(batch) => self.0.commit_staged_files(batch).await,
+            Err(error) => Err(error),
+        })
     }
 
     fn is_durable_write_back(&self) -> bool {
@@ -157,6 +185,31 @@ impl AcceleratedStore for CayenneStore {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+}
+
+/// A staged batch's commit as the runtime reports it: the refusals that
+/// commit nothing are definite, and any other error leaves the outcome
+/// unknown to the sender, which sends the batch again.
+fn staged_batch_outcome(
+    committed: cayenne::provider::Result<cayenne::provider::StagedCommit>,
+) -> Result<StagedBatchOutcome, BoxError> {
+    use cayenne::provider::{Error, StagedCommit};
+    match committed {
+        Ok(StagedCommit::Committed { rows }) => Ok(StagedBatchOutcome::Committed { rows }),
+        Ok(StagedCommit::AlreadyCommitted { position }) => {
+            Ok(StagedBatchOutcome::AlreadyCommitted { position })
+        }
+        Err(Error::StagedBatchNotPublisher { .. }) => Ok(StagedBatchOutcome::NotPublisher),
+        Err(
+            error @ (Error::StagedAppendUnsupported { .. }
+            | Error::StagedBatchRefused { .. }
+            | Error::StagedBatchUndecodable { .. }
+            | Error::StagedBatchOutOfOrder { .. }),
+        ) => Ok(StagedBatchOutcome::Refused {
+            reason: error.to_string(),
+        }),
+        Err(error) => Err(Box::new(error)),
     }
 }
 

@@ -963,20 +963,24 @@ impl ObjectNativeCatalog {
             .await
     }
 
-    /// Record `files`, all of one table, in their snapshots' manifests and
-    /// advance the counters under `key` as [`Self::advance_sidecar_counters`]
-    /// does, in one commit: neither commits without the other. `key` must name
-    /// the files' dataset (`<store>/<dataset>`), so both are in its log.
+    /// Record `files`, all of one table and none of them named by it yet, in
+    /// their snapshots' manifests and advance the counters under `key` as
+    /// [`Self::advance_sidecar_counters`] does, in one commit: neither commits
+    /// without the other. `key` must name the files' dataset
+    /// (`<store>/<dataset>`), so both are in its log.
+    ///
+    /// Returns the path of a file the table already names, in any snapshot's
+    /// manifest or retired, when there is one; nothing commits then.
     /// # Errors
     /// Returns an error when the files are of several tables or of none, `key`
     /// names another dataset, a counter name is empty, or the commit is not
     /// accepted.
-    pub async fn upsert_snapshot_files_and_advance_counters(
+    pub async fn add_new_snapshot_files_and_advance_counters(
         &self,
         files: &[crate::metadata::SnapshotFile],
         key: &str,
         counters: &[(String, i64)],
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<Option<String>> {
         let Some(first) = files.first() else {
             return Err(invalid(format!(
                 "the counters under '{key}' must commit with a table's files, and none were given"
@@ -995,7 +999,7 @@ impl ObjectNativeCatalog {
             )));
         }
         domain
-            .upsert_snapshot_files_and_advance_counters(files, key, counters)
+            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, key, counters)
             .await
     }
 

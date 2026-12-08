@@ -1078,26 +1078,40 @@ impl Domain {
         inner.commit(actions).await
     }
 
-    /// Record `files` in their snapshots' manifests and advance the counters
-    /// under `key` as [`Self::set_sidecar_value_and_counters`] does, in one
-    /// commit (or in the enclosing deferred record): the counters never commit
-    /// without the files, nor the files without the counters, whatever other
-    /// change of the same table commits meanwhile.
+    /// Record `files`, all of `table_id`, in their snapshots' manifests and
+    /// advance the counters under `key` as
+    /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
+    /// enclosing deferred record): the counters never commit without the
+    /// files, nor the files without the counters, whatever other change of
+    /// the same table commits meanwhile.
+    ///
+    /// Only files the table does not name yet are added. When one of `files`
+    /// is in any snapshot's manifest, or retired, nothing commits and its path
+    /// is returned: naming it again would count its rows twice or make a
+    /// retired file live, which the state refuses and which would stop the
+    /// log. The check and the commit hold the log, so no retirement lands in
+    /// between.
     /// # Errors
-    /// Returns an error when a counter name is empty or the commit is not accepted.
-    pub(super) async fn upsert_snapshot_files_and_advance_counters(
+    /// Returns an error when a counter name is empty, the table is unknown, or
+    /// the commit is not accepted.
+    pub(super) async fn add_new_snapshot_files_and_advance_counters(
         &self,
+        table_id: &str,
         files: &[SnapshotFile],
         key: &str,
         counters: &[(String, i64)],
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
-        let mut actions = snapshot_file_actions(files);
+        if let Some(named) = first_named_file(inner.table(table_id)?, files) {
+            return Ok(Some(named));
+        }
+        let mut actions = snapshot_file_actions_with(files, false);
         actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         if actions.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        inner.commit(actions).await
+        inner.commit(actions).await?;
+        Ok(None)
     }
 
     /// The bookkeeping value under `key`, recording `make()` first when there
@@ -2126,7 +2140,37 @@ fn counter_actions(
 
 /// The actions that record `files` in their snapshots' manifests, one per
 /// `(table, snapshot)`, replacing rows a snapshot already names.
+/// The path of the first of `files` that `table` names already: in any
+/// snapshot's manifest, or retired.
+fn first_named_file(
+    table: &cayenne_metastore_actions::TableState,
+    files: &[SnapshotFile],
+) -> Option<String> {
+    if let Some(retired) = files.iter().find(|file| {
+        table
+            .retired
+            .contains(&cayenne_metastore_actions::TableState::file_key(
+                &file.file_path,
+            ))
+    }) {
+        return Some(retired.file_path.clone());
+    }
+    let declared: std::collections::HashSet<&str> =
+        files.iter().map(|file| file.file_path.as_str()).collect();
+    table
+        .files
+        .keys()
+        .find(|(_, path)| declared.contains(path.as_ref()))
+        .map(|(_, path)| path.to_string())
+}
+
 pub(super) fn snapshot_file_actions(files: &[SnapshotFile]) -> Vec<Action> {
+    snapshot_file_actions_with(files, true)
+}
+
+/// The actions that add `files` to their snapshots' manifests; with `upsert`
+/// false, the state refuses one a snapshot already names.
+fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Action> {
     let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
     for file in files {
         match groups
@@ -2139,7 +2183,7 @@ pub(super) fn snapshot_file_actions(files: &[SnapshotFile]) -> Vec<Action> {
     }
     groups
         .iter()
-        .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, true))
+        .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, upsert))
         .collect()
 }
 

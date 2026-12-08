@@ -34,6 +34,7 @@ limitations under the License.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use futures::FutureExt;
 use object_store_occ::headlog::{Outcome, PreparedAttempt, Writer};
 use prost::Message;
 use tokio::sync::Notify;
@@ -342,14 +343,21 @@ impl Domain {
             // Spawned, so a cancelled caller cannot strand the lent writer.
             let commit = tokio::spawn(async move {
                 let mut flight = flight;
-                let outcome = publish_lent(
+                // A panic while the commit is sent leaves its outcome unknown:
+                // it is caught here, so the lent writer is returned and the
+                // log stops as it does for an unresolved commit, then learns
+                // the outcome from the head. Uncaught, the writer would stay
+                // lent and the log could never commit again.
+                let outcome = std::panic::AssertUnwindSafe(publish_lent(
                     &mut flight.writer,
                     &flight.attempt,
                     attempts,
                     base,
                     &dataset,
-                )
-                .await;
+                ))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(invalid("the commit stopped while it was being sent")));
                 let mut inner = slot.take_for_flush().await;
                 inner.end_flight(flight, outcome).await;
                 drop(inner);

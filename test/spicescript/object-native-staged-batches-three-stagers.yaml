@@ -1,0 +1,136 @@
+name: object-native-staged-batches-three-stagers
+duration: 8s
+tags: []
+description: >
+  Four instances share one state location in a RustFS bucket, as in
+  object-native-staged-batches.yaml: A writes (publishes) a keyless dataset,
+  and B, C and D serve it as replicas. B, C and D each stage batches of rows
+  through the test-only hook and send them to A's internal
+  `PublisherService` at the same time, two slices each, every slice sending
+  its five batches in order, so A commits batches of several stagers and
+  slices while others wait for its write lock and commit together. Every
+  batch is answered as committed, and every instance then reads the source's
+  rows and each batch's rows exactly once.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  # B, C and D serve the test hook that stages batches and sends them.
+  b: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+  c: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+  d: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-staged-batches-three-stagers
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.ev
+      name: ev
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE ev (id bigint, v bigint);
+        INSERT INTO ev VALUES (1, 10), (2, 20);
+    only: a
+  - start: {}
+    only: a
+  - &source_rows
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20']] }
+    eventually: 60s
+    only: a
+  - start: {}
+    only: [b, c, d]
+  - <<: *source_rows
+    only: [b, c, d]
+  - assert-status: { dataset: ev, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: [a, b, c, d]
+
+  # B, C and D send at once: slices `<instance>-1` and `<instance>-2`, five
+  # batches each. Batch n of slice s of B holds the row
+  # (1000000 + 1000 s + n, n); C's ids start at 2000000, D's at 3000000.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "b", "number": 1, "senders": 2, "batches": 5, "sql": "SELECT CAST(1000000 + 1000 * {sender} + {batch} AS BIGINT) AS id, CAST({batch} AS BIGINT) AS v"}'
+      background: send-b
+    expect: &all_committed
+      status: 200
+      json:
+        - { pointer: /outcomes, equals: { committed: 10 } }
+        - { pointer: /latencies_ms, length: 10 }
+    only: b
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "c", "number": 1, "senders": 2, "batches": 5, "sql": "SELECT CAST(2000000 + 1000 * {sender} + {batch} AS BIGINT) AS id, CAST({batch} AS BIGINT) AS v"}'
+      background: send-c
+    expect: *all_committed
+    only: c
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "d", "number": 1, "senders": 2, "batches": 5, "sql": "SELECT CAST(3000000 + 1000 * {sender} + {batch} AS BIGINT) AS id, CAST({batch} AS BIGINT) AS v"}'
+      background: send-d
+    expect: *all_committed
+    only: d
+  - stop-background: send-b
+    only: b
+  - stop-background: send-c
+    only: c
+  - stop-background: send-d
+    only: d
+
+  # 2 source rows and 30 batch rows, each once. Sums worked by hand: an
+  # instance's ten ids are base + 1000 s + n for s in 1..2 and n in 1..5,
+  # which sum to 10 base + 5 * 1000 * (1 + 2) + 2 * (1 + ... + 5) =
+  # 10 base + 15030; over the three bases with the source's 1 + 2 that is
+  # 10015030 + 20015030 + 30015030 + 3 = 60045093. Each instance's v sum to
+  # 2 * 15 = 30, so 3 * 30 + 10 + 20 = 120.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(id) AS id_sum, sum(v) AS v_sum FROM ev
+    expect: { rows: [['32', '32', '60045093', '120']] }
+    eventually: 30s
+    only: [a, b, c, d]
+  - query: SELECT id, v FROM ev WHERE id > 2 AND id % 1000 = 5 ORDER BY id
+    expect:
+      rows:
+        - ['1001005', '5']
+        - ['1002005', '5']
+        - ['2001005', '5']
+        - ['2002005', '5']
+        - ['3001005', '5']
+        - ['3002005', '5']
+    only: [a, b, c, d]

@@ -1019,6 +1019,9 @@ pub struct HttpStep {
     pub key: crate::spiced::Key,
     /// Nothing answers: the connection is refused (`expect: { refused: true }`).
     pub refused: bool,
+    /// Send the request and go on to the next step without waiting for the
+    /// response; `stop-background: <id>` waits for it and checks it.
+    pub background: Option<String>,
 }
 
 /// Checks the instance's `spiced.log`, across every start.
@@ -1470,6 +1473,13 @@ impl Script {
             }
             if let Action::Background(b) = &step.action {
                 backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+            }
+            if let Action::Http(HttpStep {
+                background: Some(id),
+                ..
+            }) = &step.action
+            {
+                backgrounds.insert(id.clone(), false);
             }
             if let Action::StopBackground {
                 id,
@@ -2665,6 +2675,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 Some(_) => bail!("`query` must map parameter names to values"),
             };
             let key = api_key_choice(inner.string("api-key")?);
+            let background = inner.string("background")?;
             let mut body_matches = Vec::new();
             let mut body_lacks = Vec::new();
             let mut json = Vec::new();
@@ -2731,6 +2742,11 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 Some(_) => bail!("`capture` must map names to JSON Pointers"),
             };
             let timing = opts.timing("a check")?;
+            ensure!(
+                background.is_none()
+                    || (matches!(timing, Timing::Once) && !refused && capture.is_empty()),
+                "an `http` step with `background` sends its request once and checks the response at its `stop-background`, so it takes no `eventually`, `consistently`, `refused` or `capture`"
+            );
             Action::Http(HttpStep {
                 method,
                 path,
@@ -2748,6 +2764,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 timing,
                 key,
                 refused,
+                background,
             })
         }
         "assert-log" => {

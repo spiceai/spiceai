@@ -257,7 +257,10 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
-        let holder = Holder::new(Arc::clone(&self.identity), self.process.to_string());
+        // Every lease this instance takes names where other instances reach
+        // it, so they can send it what only the writer commits.
+        let holder = Holder::new(Arc::clone(&self.identity), self.process.to_string())
+            .with_endpoint(util::instance_id::instance_endpoint().map(Arc::from));
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
             units: Arc::downgrade(self),
@@ -821,7 +824,12 @@ impl UnitLease {
                 };
                 (generation, true)
             }
-            Role::Standby { holder, .. } => {
+            Role::Standby {
+                holder,
+                holder_endpoint,
+                ..
+            } => {
+                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref());
                 held.generation = 0;
                 *self.deadline.lock() = None;
                 return Ok(Found::Standby { holder });
@@ -980,7 +988,14 @@ impl UnitLease {
             })?;
         Ok(match role {
             Role::Holder { .. } => None,
-            Role::Standby { holder, .. } => Some(holder),
+            Role::Standby {
+                holder,
+                holder_endpoint,
+                ..
+            } => {
+                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref());
+                Some(holder)
+            }
             Role::Unsupported => Some(None),
         })
     }
@@ -1631,6 +1646,14 @@ fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) 
     let duration_ns = duration.as_nanos();
     let held_ns = u64::try_from(duration_ns - duration_ns / 12).unwrap_or(u64::MAX);
     started_boot_ns.saturating_add(held_ns).min(u64::MAX - 1)
+}
+
+/// Remember where the instance `holder` holding a lease is reached, when the
+/// lease names both, for sending it what only it may commit.
+fn note_holder_endpoint(holder: Option<&str>, endpoint: Option<&str>) {
+    if let (Some(holder), Some(endpoint)) = (holder, endpoint) {
+        util::instance_id::record_instance_endpoint(holder, endpoint);
+    }
 }
 
 #[cfg(test)]

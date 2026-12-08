@@ -156,6 +156,8 @@ pub(crate) mod secrets {
 pub mod cluster;
 pub mod server_timing;
 pub mod spice_metrics;
+#[doc(hidden)]
+pub mod staged_ingest;
 // The status tracker lives in `runtime-status`. Aliased so `runtime::status::…`
 // (used by tests, `spiced` and grouped `crate::{status, …}` imports) still resolves.
 pub use runtime_status as status;
@@ -195,6 +197,11 @@ pub enum Error {
 
     #[snafu(display("Unable to start internal cluster server: {source}"))]
     UnableToStartClusterServer { source: flight::Error },
+
+    #[snafu(display(
+        "Failed to start the internal publisher server, so other instances cannot send this instance staged batches: {source}"
+    ))]
+    UnableToStartPublisherServer { source: flight::Error },
 
     #[snafu(display("Failed to start cluster scheduler: executor registry missing"))]
     MissingSchedulerExecutorRegistry,
@@ -706,6 +713,7 @@ pub enum Error {
 
 const CLUSTER_EXECUTOR: &str = "cluster_executor";
 const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
+const PUBLISHER_SERVER: &str = "publisher_server";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
 const HTTP_SERVER: &str = "http_server";
@@ -1075,6 +1083,26 @@ impl Runtime {
     #[must_use]
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
         Arc::clone(&self.accelerator_engine_registry)
+    }
+
+    /// Whether this instance serves `PublisherService` on its internal port:
+    /// see [`staged_ingest::serves_publisher`]. Only an instance that shares
+    /// state through `runtime.state.location` has staged batches to commit.
+    pub(crate) fn serves_publisher(&self) -> bool {
+        staged_ingest::serves_publisher(
+            &self.df.cluster_config,
+            self.state_location_check.is_some(),
+        )
+    }
+
+    /// The internal address other instances send this one staged batches at,
+    /// when it serves `PublisherService` ([`Self::serves_publisher`]).
+    #[must_use]
+    pub fn publisher_endpoint(&self) -> Option<String> {
+        staged_ingest::internal_endpoint(
+            &self.df.cluster_config,
+            self.state_location_check.is_some(),
+        )
     }
 
     /// The startup check of `runtime.state.location`, when it is set.
@@ -2020,6 +2048,28 @@ impl Runtime {
             .map(|_| ());
         }
 
+        // Serve the staged batches other instances send the datasets this
+        // instance publishes, on the internal port, when allowed.
+        let publisher_future: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> =
+            if self.serves_publisher() {
+                let publisher_shutdown = CancellationToken::new();
+                let self_ref = Arc::clone(&self);
+                Box::pin(
+                    self.start_runtime_task(
+                        PUBLISHER_SERVER,
+                        Some(publisher_shutdown.clone()),
+                        async move {
+                            cluster::start_internal_publisher_server(self_ref, publisher_shutdown)
+                                .await
+                                .context(UnableToStartPublisherServerSnafu)
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                Box::pin(std::future::ready(Ok(())))
+            };
+
         // Start Http server
         let http_api = self.http_api.clone().context(HttpApiNotConfiguredSnafu)?;
         let http_shutdown = CancellationToken::new();
@@ -2104,6 +2154,7 @@ impl Runtime {
                 pods_watcher_future,
                 cache_maintenance_future,
                 cluster_future,
+                publisher_future,
                 shutdown_signal_future,
                 self.state_location_refusal()
             ) {
@@ -2118,6 +2169,7 @@ impl Runtime {
             metrics_future,
             pods_watcher_future,
             cache_maintenance_future,
+            publisher_future,
             shutdown_signal_future,
             self.state_location_refusal()
         ) {

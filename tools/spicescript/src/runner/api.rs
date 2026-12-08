@@ -359,8 +359,25 @@ fn adopt_spicepod(
     Ok(())
 }
 
+/// The response an `http` step with `background` is waiting for.
+pub(super) struct PendingHttp {
+    step: HttpStep,
+    response: tokio::task::JoinHandle<Result<crate::spiced::HttpResponse>>,
+}
+
+impl PendingHttp {
+    /// Stops waiting for the response.
+    pub(super) fn abort(&self) {
+        self.response.abort();
+    }
+}
+
+/// How long a `stop-background` waits for a background request's response.
+const BACKGROUND_HTTP_LIMIT: Duration = Duration::from_secs(600);
+
 /// Sends the step's request, retrying as its timing asks, until the response
-/// carries what the step expects, then keeps the values it captures.
+/// carries what the step expects, then keeps the values it captures. With
+/// `background`, sends it once from a task of its own and returns at once.
 pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Result<String> {
     let started = Instant::now();
     let headers = step
@@ -385,6 +402,34 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .as_deref()
         .map(|text| instance.sql(text))
         .transpose()?;
+    // The step with its assertions' values substituted, as its response and a
+    // background response are checked against it.
+    let step = &HttpStep {
+        body_contains,
+        json,
+        ..step.clone()
+    };
+    if let Some(id) = &step.background {
+        ensure!(
+            !instance.pending_http.contains_key(id) && !instance.background.contains_key(id),
+            "background '{id}' is already running"
+        );
+        let request = instance.spiced.http_request(
+            &step.method,
+            &path,
+            &headers,
+            body.as_deref(),
+            &step.key,
+        )?;
+        instance.pending_http.insert(
+            id.clone(),
+            PendingHttp {
+                step: step.clone(),
+                response: tokio::spawn(request),
+            },
+        );
+        return Ok(format!("sent in the background as '{id}'"));
+    }
     let instance_ref = &*instance;
     let outcome = loop {
         let result = async {
@@ -405,60 +450,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                 };
             }
             let (status, got, text) = response?;
-            let mut problems = Vec::new();
-            if let Some(expected) = step.status
-                && status != expected
-            {
-                problems.push(format!("status {status}, expected {expected}"));
-            }
-            for (name, value) in &step.expect_headers {
-                let seen: Vec<&str> = got
-                    .iter()
-                    .filter(|(k, _)| k == name)
-                    .map(|(_, v)| v.as_str())
-                    .collect();
-                if !seen.iter().any(|v| v.contains(value.as_str())) {
-                    problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
-                }
-            }
-            for name in &step.lacks_headers {
-                if let Some((_, v)) = got.iter().find(|(k, _)| k == name) {
-                    problems.push(format!("header {name} should be absent, got '{v}'"));
-                }
-            }
-            if let Some(needle) = &body_contains
-                && !text.contains(needle.as_str())
-            {
-                problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
-            }
-            for pattern in &step.body_matches {
-                if !pattern.is_match(&text) {
-                    problems.push(format!(
-                        "body does not match /{pattern}/: {}",
-                        one_line(&text, 2000)
-                    ));
-                }
-            }
-            for pattern in &step.body_lacks {
-                if let Some(m) = pattern.find(&text) {
-                    problems.push(format!(
-                        "body matches /{pattern}/ at '{}'",
-                        one_line(m.as_str(), 200)
-                    ));
-                }
-            }
-            problems.extend(crate::json_assert::check_all(&json, &text));
-            ensure!(problems.is_empty(), "{}", problems.join("; "));
-            let shown: Vec<String> = step
-                .expect_headers
-                .iter()
-                .filter_map(|(name, _)| {
-                    got.iter()
-                        .find(|(k, _)| k == name)
-                        .map(|(k, v)| format!("{k}: {v}"))
-                })
-                .collect();
-            Ok((format!("{status} {}", shown.join(", ")), text))
+            check_http_response(step, status, &got, text)
         }
         .await;
         if let Some(outcome) = settled(step.timing, started, result) {
@@ -469,6 +461,98 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
     let (shown, text) = outcome?;
     capture(instance, &step.capture, &text)?;
     Ok(shown)
+}
+
+/// Waits for the response of the `http` step with `background: <id>`, up to
+/// [`BACKGROUND_HTTP_LIMIT`], and checks it as that step expects. `None` when
+/// no such request is pending.
+pub(super) async fn finish_http_background(
+    instance: &mut Instance,
+    id: &str,
+) -> Option<Result<String>> {
+    let PendingHttp { step, response } = instance.pending_http.remove(id)?;
+    Some(
+        async {
+            let response = tokio::time::timeout(BACKGROUND_HTTP_LIMIT, response)
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "background request '{id}' got no response within {}s",
+                        BACKGROUND_HTTP_LIMIT.as_secs()
+                    )
+                })?
+                .with_context(|| format!("background request '{id}' stopped"))?;
+            let (status, got, text) =
+                response.with_context(|| format!("background request '{id}'"))?;
+            let (shown, _) = check_http_response(&step, status, &got, text)?;
+            Ok(shown)
+        }
+        .await,
+    )
+}
+
+/// Checks a response against what `step` expects; returns what to show of it
+/// and its body.
+fn check_http_response(
+    step: &HttpStep,
+    status: u16,
+    got: &[(String, String)],
+    text: String,
+) -> Result<(String, String)> {
+    let mut problems = Vec::new();
+    if let Some(expected) = step.status
+        && status != expected
+    {
+        problems.push(format!("status {status}, expected {expected}"));
+    }
+    for (name, value) in &step.expect_headers {
+        let seen: Vec<&str> = got
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        if !seen.iter().any(|v| v.contains(value.as_str())) {
+            problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
+        }
+    }
+    for name in &step.lacks_headers {
+        if let Some((_, v)) = got.iter().find(|(k, _)| k == name) {
+            problems.push(format!("header {name} should be absent, got '{v}'"));
+        }
+    }
+    if let Some(needle) = &step.body_contains
+        && !text.contains(needle.as_str())
+    {
+        problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
+    }
+    for pattern in &step.body_matches {
+        if !pattern.is_match(&text) {
+            problems.push(format!(
+                "body does not match /{pattern}/: {}",
+                one_line(&text, 2000)
+            ));
+        }
+    }
+    for pattern in &step.body_lacks {
+        if let Some(m) = pattern.find(&text) {
+            problems.push(format!(
+                "body matches /{pattern}/ at '{}'",
+                one_line(m.as_str(), 200)
+            ));
+        }
+    }
+    problems.extend(crate::json_assert::check_all(&step.json, &text));
+    ensure!(problems.is_empty(), "{}", problems.join("; "));
+    let shown: Vec<String> = step
+        .expect_headers
+        .iter()
+        .filter_map(|(name, _)| {
+            got.iter()
+                .find(|(k, _)| k == name)
+                .map(|(k, v)| format!("{k}: {v}"))
+        })
+        .collect();
+    Ok((format!("{status} {}", shown.join(", ")), text))
 }
 
 /// Keeps the values of the JSON body `text` that `pointers` names, as

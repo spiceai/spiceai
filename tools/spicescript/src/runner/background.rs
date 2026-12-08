@@ -43,7 +43,8 @@ pub(super) fn start_background(
     const ROUND: &str = "\u{0}round\u{0}";
     const NOW: &str = "\u{0}now_us\u{0}";
     ensure!(
-        !instance.background.contains_key(&spec.id),
+        !instance.background.contains_key(&spec.id)
+            && !instance.pending_http.contains_key(&spec.id),
         "background '{}' is already running",
         spec.id
     );
