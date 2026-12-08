@@ -1422,6 +1422,12 @@ impl ObjectNativeCatalog {
     /// view with one built from the state. Waits for the log to read its state
     /// back first, so the reopened table sees the outcome.
     ///
+    /// Every change of the table that is buffered or in flight settles first,
+    /// committed or failed: a write cancelled while its commit was in flight
+    /// leaves that commit running, and it can still land. A table reopened
+    /// before it lands would not hold its rows, and a source replaying the
+    /// rows it never acknowledged would then store them twice.
+    ///
     /// # Errors
     ///
     /// Returns the read's error while the log still cannot serve reads, and
@@ -1431,6 +1437,15 @@ impl ObjectNativeCatalog {
         table_id: &str,
     ) -> crate::catalog::CatalogResult<()> {
         let domain = self.for_table(table_id);
+        // Its outcome does not matter here: a change that failed will never
+        // commit, and a log stopped by an unknown outcome is read back below.
+        if let Err(error) = domain.group_flush(Some(table_id)).await {
+            tracing::debug!(
+                table_id,
+                %error,
+                "a table's pending changes settled without committing before it was reopened"
+            );
+        }
         domain.read().await?;
         domain
             .reopens

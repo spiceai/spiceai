@@ -3831,6 +3831,14 @@ pub struct CayenneTableProvider {
     /// permanently stuck and fatally stops the changes stream (#11644). Shared
     /// across writer clones.
     last_fired_durable_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The latest epoch a checkpoint made durable without acknowledging its
+    /// source, encoded `epoch + 1` (`0`: none): its position could not be
+    /// recorded, or its commit's reply was lost and read back. A checkpoint
+    /// that finds the tier empty records it and acknowledges it
+    /// ([`Self::acknowledge_owed`]), so an idle source is still acknowledged
+    /// once the position can be recorded; a later acknowledgement at or past
+    /// it covers it. Shared across writer clones.
+    unacknowledged_durable_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Cross-layer handle the runtime installs in memory mode so
     /// `checkpoint_mem_tier` can advance the source slot AFTER the durable fence
     /// (the slot-deferral correctness seam). `None` in file mode (and for
@@ -4903,6 +4911,47 @@ pub(crate) fn refused_until_reload(refuses_queries: bool) -> &'static str {
         "writes and queries are refused until the dataset reloads from its state location, which Spice does on its own once the location answers"
     } else {
         "writes are refused until the table is reloaded from its catalog. Restart Spice to reload it"
+    }
+}
+
+/// A mem-tier checkpoint's publication, from just before its record commits
+/// until its rows have left the in-memory tier. Dropped before
+/// [`Self::published`] (an error, a panic, or the checkpoint dropped by its
+/// caller), it marks the table's outcome unknown
+/// ([`CayenneTableProvider::mark_publication_outcome_unknown`]): the record may
+/// have committed, or commit with a later flush, while the rows are still in
+/// memory, and a later checkpoint would store them a second time. The table is
+/// then reloaded from what committed, and its source replays the rest from its
+/// last acknowledged position.
+struct CheckpointPublication<'a> {
+    table: &'a CayenneTableProvider,
+    published: bool,
+}
+
+impl<'a> CheckpointPublication<'a> {
+    fn begin(table: &'a CayenneTableProvider) -> Self {
+        Self {
+            table,
+            published: false,
+        }
+    }
+
+    /// The rows have left the in-memory tier.
+    fn published(mut self) {
+        self.published = true;
+    }
+
+    /// The checkpoint recorded nothing, so it may be retried.
+    fn nothing_recorded(mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for CheckpointPublication<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.table.mark_publication_outcome_unknown();
+        }
     }
 }
 
@@ -13671,6 +13720,7 @@ impl CayenneTableProvider {
                 .into(),
             mem_tier_apply_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_fired_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            unacknowledged_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             slot_advancer: Arc::new(ParkingMutex::new(None)),
             mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -16300,6 +16350,7 @@ impl CayenneTableProvider {
             mem_tier_publish_locks: Arc::clone(&self.mem_tier_publish_locks),
             mem_tier_apply_epoch: Arc::clone(&self.mem_tier_apply_epoch),
             last_fired_durable_epoch: Arc::clone(&self.last_fired_durable_epoch),
+            unacknowledged_durable_epoch: Arc::clone(&self.unacknowledged_durable_epoch),
             slot_advancer: Arc::clone(&self.slot_advancer),
             mem_tier_max_age_ms: self.mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::clone(&self.mem_tier_shadow_present),
@@ -43769,6 +43820,7 @@ impl CayenneTableProvider {
             // (#11644). Safe because an empty tier carries no un-durable RAM
             // batch, and idempotent because the advancer only drains committers
             // still queued at or below the watermark.
+            self.acknowledge_owed().await;
             self.refire_last_durable_slot_advancer().await;
             return Ok(0);
         }
@@ -43887,7 +43939,7 @@ impl CayenneTableProvider {
             // moves past the deletes. All keys are pure deletes here (the
             // corpus is empty), so the commit writes delete-only entries and
             // registers no snapshot.
-            if let Some(sequence_number) = reserved_snapshot_sequence
+            let acknowledge = if let Some(sequence_number) = reserved_snapshot_sequence
                 && Self::mem_tier_has_tombstones(&snapshot)
             {
                 let update = self
@@ -43902,8 +43954,10 @@ impl CayenneTableProvider {
                     )
                     .await?;
                 // Committed before the tier is cleared below: readers see only
-                // committed metastore state.
-                self.commit_checkpoint(flushed_epoch).await?;
+                // committed metastore state. No snapshot tells whether a commit
+                // that failed landed, so a failure leaves the outcome unknown.
+                let publication = CheckpointPublication::begin(self);
+                let acknowledge = self.commit_checkpoint(flushed_epoch).await?;
                 #[cfg(test)]
                 self.test_mem_tier_step("CkStage").await;
                 // The deletion-cache publish and the tier clear must be
@@ -43921,6 +43975,8 @@ impl CayenneTableProvider {
                     Vec::new(),
                 )
                 .await?;
+                publication.published();
+                acknowledge
             } else {
                 if clear_inlined {
                     self.catalog
@@ -43933,7 +43989,8 @@ impl CayenneTableProvider {
                 }
                 // The source position, and any inline clear, commit before the
                 // tier is cleared.
-                self.commit_checkpoint(flushed_epoch).await?;
+                let publication = CheckpointPublication::begin(self);
+                let acknowledge = self.commit_checkpoint(flushed_epoch).await?;
                 // No tombstones to persist: clear and advance only. The clear
                 // mutates each shard's mem-tier (survivor-only `retain_after`), so
                 // it takes each shard's publish lock to stay mutually exclusive with
@@ -43946,7 +44003,9 @@ impl CayenneTableProvider {
                     Vec::new(),
                 )
                 .await?;
-            }
+                publication.published();
+                acknowledge
+            };
             record_cayenne_write_phase(
                 &self.table_metadata.table_name,
                 "mem_tier_checkpoint",
@@ -43958,7 +44017,7 @@ impl CayenneTableProvider {
             self.arm_retention_after_checkpoint();
             #[cfg(test)]
             self.test_mem_tier_step("CkPublish").await;
-            self.acknowledge_durable(flushed_epoch).await;
+            self.acknowledge_or_owe(flushed_epoch, acknowledge).await;
             return Ok(0);
         }
 
@@ -44024,7 +44083,7 @@ impl CayenneTableProvider {
             !self.is_cdc_memory_mode() || !self.pk_deletion_strategy.is_position_based(),
             "CDC memory mode must not use the position-based mem-tier checkpoint arm"
         );
-        let stats = if self.pk_deletion_strategy.is_position_based() {
+        let (stats, acknowledge) = if self.pk_deletion_strategy.is_position_based() {
             let _fence = self.listing_fence.write().await;
             let target_size_bytes = self.context.target_file_size_bytes();
             let current_snapshot_id = self.get_current_snapshot_id();
@@ -44038,6 +44097,9 @@ impl CayenneTableProvider {
                     super::delta_encoding::WritePolicy::DELTA,
                 )
                 .await?;
+            // From here the checkpoint's changes may be buffered or committed,
+            // so it publishes or leaves the outcome unknown.
+            let publication = CheckpointPublication::begin(self);
             // A table in the object-native location scans only its manifest: the
             // files the checkpoint wrote into the current snapshot are recorded
             // before its rows leave memory.
@@ -44056,6 +44118,8 @@ impl CayenneTableProvider {
                     })
                     .await?;
             }
+            // Committed, with the source position, before the rows leave memory.
+            let acknowledge = self.commit_checkpoint(flushed_epoch).await?;
             // Clear under the publish locks (inner to the held fence), uniform
             // with phase 2. Position-based tables never engage `append_to_mem_tier`
             // (`is_cdc_memory_mode()` is false for them — always a single shard),
@@ -44070,7 +44134,8 @@ impl CayenneTableProvider {
             )
             .await?;
             self.refresh_listing_table_under_held_fence().await?;
-            stats
+            publication.published();
+            (stats, acknowledge)
         } else {
             // PHASE 1 — durable, OUTSIDE the fence (does not block appends). The
             // new file is unreferenced and the RAM tier still holds the rows, so a
@@ -44182,6 +44247,12 @@ impl CayenneTableProvider {
                 .await;
             #[cfg(test)]
             self.test_mem_tier_step("CkPrecompute").await;
+            // From the metadata call on, the record may commit: a catalog that
+            // commits each change as it is made commits it in that call, before
+            // it answers. A checkpoint stopped or failed from here publishes,
+            // or leaves the outcome unknown (`CheckpointPublication`), never a
+            // retry over rows that may already be stored.
+            let publication = CheckpointPublication::begin(self);
             let committed = self
                 .commit_mem_tier_checkpoint_metadata(
                     &snapshot,
@@ -44202,21 +44273,47 @@ impl CayenneTableProvider {
             // leaves the in-memory tier: readers see only committed metastore
             // state, so a tier cleared first would hide the rows until the
             // commit lands, or for good if it fails.
+            // A commit that reports a failure may still have landed: its
+            // snapshot is read back, and a landed one is published as if the
+            // commit had answered. A metadata call that failed is retried only
+            // when its snapshot is read back absent.
             let committed = match committed {
-                Ok(update) => self.commit_checkpoint(flushed_epoch).await.map(|()| update),
-                Err(error) => Err(Error::from(error)),
+                Ok(update) => match self.commit_checkpoint(flushed_epoch).await {
+                    Ok(acknowledge) => Ok((update, publication, acknowledge)),
+                    Err(error) => self
+                        .checkpoint_landed(error, &new_snapshot_id, sequence_number)
+                        .await
+                        // The source is not acknowledged here: it is once the
+                        // position is recorded (`acknowledge_owed`), or it
+                        // replays these changes after a restart, as upserts of
+                        // rows already stored.
+                        .map(|()| (update, publication, false)),
+                },
+                Err(error) => {
+                    if self
+                        .checkpoint_absent(&new_snapshot_id, sequence_number)
+                        .await
+                    {
+                        publication.nothing_recorded();
+                    }
+                    Err(Error::from(error))
+                }
             };
-            let OnConflictUpdate {
-                deletion_update,
-                inlined_tombstone_written,
-            } = match committed {
-                Ok(update) => {
+            let (
+                OnConflictUpdate {
+                    deletion_update,
+                    inlined_tombstone_written,
+                },
+                publication,
+                acknowledge,
+            ) = match committed {
+                Ok((update, publication, acknowledge)) => {
                     // The commit named the snapshot's files.
                     self.uncommitted_files.forget(&new_snapshot_id);
                     if let Some(table_statistics) = table_statistics {
                         self.table_stats_recorded(table_statistics);
                     }
-                    update
+                    (update, publication, acknowledge)
                 }
                 Err(error) => {
                     // Nothing was recorded: the supersedes stay owed to the
@@ -44292,6 +44389,7 @@ impl CayenneTableProvider {
                 self.refresh_listing_table_under_held_fence_with(false)
                     .await?;
             }
+            publication.published();
             // Sweep previously-retired snapshot dirs (event-anchored, graceful,
             // backgrounded). A checkpoint must NOT drive the uuid7-anchored
             // sweep: its snapshot is registered as PROTECTED, not current, so a
@@ -44317,7 +44415,7 @@ impl CayenneTableProvider {
             // leaving the read-amp uncollapsed. Recording it lets accumulated small
             // files trigger a consolidating rewrite independent of the snapshot count.
             self.record_current_snapshot_files_added(checkpoint_file_count);
-            stats
+            (stats, acknowledge)
         };
 
         // The key arms committed the statistics with the checkpoint's record.
@@ -44358,7 +44456,7 @@ impl CayenneTableProvider {
         // the runtime it may advance the source slot to cover this epoch.
         #[cfg(test)]
         self.test_mem_tier_step("CkPublish").await;
-        self.acknowledge_durable(flushed_epoch).await;
+        self.acknowledge_or_owe(flushed_epoch, acknowledge).await;
 
         Ok(u64::try_from(flushed_mem_rows).unwrap_or(u64::MAX))
     }
@@ -45164,40 +45262,42 @@ impl CayenneTableProvider {
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
         // A failure is logged, and nothing is acknowledged.
-        if self.commit_checkpoint(durable_epoch).await.is_ok() {
+        if matches!(self.commit_checkpoint(durable_epoch).await, Ok(true)) {
             self.acknowledge_durable(durable_epoch).await;
         }
     }
 
     /// Commit the metastore changes buffered for this dataset, with the source
     /// position `durable_epoch` where the metastore records it in the same
-    /// record, so the source can be acknowledged up to it. A failure is
-    /// logged, and nothing may be acknowledged.
+    /// record. Returns whether the source may be acknowledged up to it: not
+    /// when its position could not be recorded, though the changes still
+    /// commit, as a checkpoint's rows must once they are buffered. A failure
+    /// is logged, and nothing may be acknowledged.
     ///
     /// A checkpoint calls this before its rows leave the in-memory tier:
     /// readers see only committed metastore state, so a tier cleared first
     /// would hide the rows until the commit lands, or for good if it fails.
-    async fn commit_checkpoint(&self, durable_epoch: u64) -> Result<()> {
+    async fn commit_checkpoint(&self, durable_epoch: u64) -> Result<bool> {
         // Its commit answers for the position the deferred scope buffers.
         crate::catalog::with_commit_receipts(self.commit_checkpoint_inner(durable_epoch)).await
     }
 
-    async fn commit_checkpoint_inner(&self, durable_epoch: u64) -> Result<()> {
+    async fn commit_checkpoint_inner(&self, durable_epoch: u64) -> Result<bool> {
         let advancer = self.slot_advancer.lock().clone();
         // A metastore that commits the source position in the same record as the
         // data it covers stages it here; it commits just below, and only then is
         // the source acknowledged.
+        let mut acknowledge = true;
         if let Some(advancer) = &advancer
             && self.catalog().commits_source_positions()
             && let Err(error) =
                 crate::catalog::with_deferred_commits(advancer.record_position(durable_epoch)).await
         {
-            let message = format!(
+            tracing::error!(
                 "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
-            tracing::error!("{message}");
-            return Err(CatalogError::InvalidOperationNoSource { message }.into());
+            acknowledge = false;
         }
         // The source is acknowledged after this, so the metastore changes this
         // checkpoint made must be committed first. A failed commit acknowledges
@@ -45209,12 +45309,114 @@ impl CayenneTableProvider {
             );
             return Err(error.into());
         }
-        Ok(())
+        Ok(acknowledge)
+    }
+
+    /// Whether the snapshot `snapshot_id` a checkpoint failed to commit is read
+    /// back without the checkpoint's `sequence`, once the dataset can read its
+    /// state: `false` when it holds it or cannot be read.
+    async fn checkpoint_absent(&self, snapshot_id: &str, sequence: i64) -> bool {
+        let read_back = if self.data_in_object_native_location() {
+            super::append_commit::snapshot_sequence_once_readable(
+                self.catalog().as_ref(),
+                self.table_id(),
+                snapshot_id,
+            )
+            .await
+        } else {
+            super::append_commit::snapshot_sequence(
+                self.catalog().as_ref(),
+                self.table_id(),
+                snapshot_id,
+            )
+            .await
+        };
+        matches!(read_back, Ok(landed) if landed != Some(sequence))
+    }
+
+    /// Whether a checkpoint whose commit reported `error` committed anyway:
+    /// its snapshot `snapshot_id` is read back, once the dataset can read its
+    /// state. `Ok` when it holds the checkpoint's `sequence`; otherwise the
+    /// error, and the caller's [`CheckpointPublication`] leaves the outcome
+    /// unknown.
+    async fn checkpoint_landed(
+        &self,
+        error: Error,
+        snapshot_id: &str,
+        sequence: i64,
+    ) -> Result<()> {
+        let table = self.table_metadata.table_name.clone();
+        let read_back = if self.data_in_object_native_location() {
+            super::append_commit::snapshot_sequence_once_readable(
+                self.catalog().as_ref(),
+                self.table_id(),
+                snapshot_id,
+            )
+            .await
+        } else {
+            super::append_commit::snapshot_sequence(
+                self.catalog().as_ref(),
+                self.table_id(),
+                snapshot_id,
+            )
+            .await
+        };
+        match read_back {
+            Ok(Some(landed)) if landed == sequence => {
+                tracing::warn!(
+                    "Dataset '{table}': the metastore reported that a checkpoint failed to commit, but it did commit, so it is published. Cause: {error}"
+                );
+                Ok(())
+            }
+            Ok(_) => Err(error),
+            Err(read_error) => Err(unresolved_commit_error(
+                table,
+                "a checkpoint",
+                &error,
+                &read_error,
+                self.data_in_object_native_location(),
+            )),
+        }
+    }
+
+    /// After a checkpoint published `durable_epoch`: acknowledge the source up
+    /// to it when `acknowledge`, or else owe it ([`Self::unacknowledged_durable_epoch`]).
+    async fn acknowledge_or_owe(&self, durable_epoch: u64, acknowledge: bool) {
+        if acknowledge {
+            self.acknowledge_durable(durable_epoch).await;
+        } else {
+            self.unacknowledged_durable_epoch.fetch_max(
+                durable_epoch.saturating_add(1),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
+    /// Record and acknowledge the epoch a published checkpoint left
+    /// unacknowledged, if any ([`Self::unacknowledged_durable_epoch`]). Called
+    /// with the tier empty, so every row up to it is durable. Still owed if its
+    /// position cannot be recorded or its commit fails, for the next try.
+    async fn acknowledge_owed(&self) {
+        let encoded = self
+            .unacknowledged_durable_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let Some(durable_epoch) = encoded.checked_sub(1) else {
+            return;
+        };
+        if matches!(self.commit_checkpoint(durable_epoch).await, Ok(true)) {
+            self.acknowledge_durable(durable_epoch).await;
+        }
     }
 
     /// Acknowledge the source up to `durable_epoch`, which
     /// [`Self::commit_checkpoint`] made durable.
     async fn acknowledge_durable(&self, durable_epoch: u64) {
+        // An owed epoch at or below this one is covered by it.
+        let _ = self.unacknowledged_durable_epoch.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |owed| (owed != 0 && owed <= durable_epoch.saturating_add(1)).then_some(0),
+        );
         let advancer = self.slot_advancer.lock().clone();
         // Record the durable high-watermark (encoded `epoch + 1`, monotone via
         // `fetch_max`) so the `nothing_to_flush` path can RE-fire the advancer for
