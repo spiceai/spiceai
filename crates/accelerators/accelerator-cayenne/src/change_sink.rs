@@ -509,6 +509,7 @@ impl ChangeSinkBackend for CayenneChangeSinkBackend {
             deferred_deletes: self.table.supports_in_memory_cdc_deletes()
                 && !self.table.is_memory_resident_mode(),
             schema_evolution: SchemaEvolutionSupport::Live,
+            coalesces_while_publishing: self.table.commits_in_state_location(),
         }
     }
 

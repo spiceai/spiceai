@@ -107,7 +107,7 @@ use super::managed_runtime;
 use crate::datafusion::{
     DataFusion,
     query::cache::RequestCacheManager,
-    sql_validator::{validate_sql_query_operations, validate_sql_query_read_only},
+    sql_validator::{ReadOnlyCaller, validate_sql_query_operations, validate_sql_query_read_only},
 };
 use crate::task_history::correlation;
 use managed_runtime::ManagedRuntimeError;
@@ -511,7 +511,7 @@ impl Query {
             self.query_id,
             sql_preview.as_ref(),
             request_context.protocol(),
-            Arc::from(request_context.cache_namespace().storage_id()),
+            Arc::from(request_context.caller_namespace().storage_id()),
             cancel_token.clone(),
         );
         QueryLifetimeGuards {
@@ -1179,7 +1179,8 @@ impl Query {
             return Err(Error::UnableToExecuteQuery { source: e });
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) =
+                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
         {
             let e = find_datafusion_root(e);
             return Err(Error::UnableToExecuteQuery { source: e });
@@ -1672,7 +1673,7 @@ impl Query {
                 }
 
                 if ctx.read_only
-                    && let Err(e) = validate_sql_query_read_only(&plan)
+                    && let Err(e) = validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
                 {
                     let e = find_datafusion_root(e);
                     handle_error!(
@@ -2262,7 +2263,8 @@ impl Query {
             return Err(e);
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) =
+                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
         {
             let e = find_datafusion_root(e);
             self.handle_schema_error(&request_context, &e);
@@ -6234,6 +6236,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6295,6 +6298,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6363,6 +6367,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6496,6 +6501,7 @@ mod tests {
             .expect("batch")
         };
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: true,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: true,

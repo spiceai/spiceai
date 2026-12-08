@@ -441,26 +441,35 @@ fn probe_storage_perf_blocking(path: &std::path::Path) -> StoragePerf {
     perf.unwrap_or_default()
 }
 
-/// Available and total bytes on the filesystem backing `path` (the mount whose
-/// mount point is the longest prefix of the canonicalized path), or `None` when
-/// undetectable / remote / empty. Best-effort, for a low-disk startup warning: a
-/// full data or spill volume turns a memory-pressure spill into a crash.
+/// Available and total bytes on the filesystem backing `path`, or `None` when
+/// empty or undetectable. Best-effort, for a low-disk startup warning: a full data
+/// or spill volume turns a memory-pressure spill into a crash.
+///
+/// One `statvfs` of `path`, or of its nearest existing ancestor when `path` is not
+/// created yet (a relative path ends at the working directory). Only a missing
+/// path moves up: any other error (permissions, a stale mount) returns `None`
+/// rather than the free space of a parent that may be a different filesystem.
+/// Enumerating mounts instead (`sysinfo::Disks`) makes macOS initialise the main
+/// `CFBundle`, which reads every entry in the executable's directory: about 20 s per
+/// process for a test binary in a crowded `target/*/deps` (#17181).
 #[must_use]
 pub fn disk_space_bytes(path: &str) -> Option<(u64, u64)> {
     if path.is_empty() {
         return None;
     }
-    let target = std::path::Path::new(path);
-    let target = target
-        .canonicalize()
-        .unwrap_or_else(|_| target.to_path_buf());
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    disks
-        .list()
-        .iter()
-        .filter(|disk| target.starts_with(disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().components().count())
-        .map(|disk| (disk.available_space(), disk.total_space()))
+    for dir in Path::new(path).ancestors() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        match fs4::statvfs(dir) {
+            Ok(stats) => return Some((stats.available_space(), stats.total_space())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Resolve measured storage performance for `path`, off the async runtime (the
@@ -507,6 +516,57 @@ pub async fn probe_storage_perf_async(path: &str) -> StoragePerf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_space_of_a_path_not_created_yet_is_its_nearest_existing_ancestors() {
+        let existing = std::env::temp_dir();
+        let missing = existing.join("spice-disk-space-test-missing/a/b");
+        assert!(!missing.exists(), "{} must not exist", missing.display());
+        let (_, expected_total) = disk_space_bytes(existing.to_str().expect("temp dir is UTF-8"))
+            .expect("temp dir has stats");
+        let (available, total) = disk_space_bytes(missing.to_str().expect("UTF-8"))
+            .expect("an uncreated path resolves to its existing ancestor's filesystem");
+        assert_eq!(total, expected_total);
+        assert!(available <= total);
+    }
+
+    #[test]
+    fn disk_space_of_a_relative_path_not_created_yet_is_the_working_directorys() {
+        let missing = "spice-disk-space-test-missing-relative/a";
+        assert!(!Path::new(missing).exists(), "{missing} must not exist");
+        let (_, expected_total) = disk_space_bytes(".").expect("working directory has stats");
+        let (_, total) = disk_space_bytes(missing)
+            .expect("an uncreated relative path resolves to the working directory's filesystem");
+        assert_eq!(total, expected_total);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_space_is_none_when_the_path_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "spice-disk-space-test-locked-{}",
+            std::process::id()
+        ));
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("data")).expect("create test dirs");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("lock test dir");
+        let inner = locked.join("data");
+        let result = disk_space_bytes(inner.to_str().expect("UTF-8"));
+        let denied = std::fs::metadata(&inner).is_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock test dir");
+        std::fs::remove_dir_all(&root).expect("remove test dirs");
+        // Running as root bypasses the permission check, so there is nothing to test.
+        if denied {
+            assert_eq!(
+                result, None,
+                "a permission error must not fall back to a parent's filesystem"
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

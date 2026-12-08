@@ -284,19 +284,25 @@ pub(super) async fn plan_create_table_like(
     let arrow_schema = source_provider.schema();
 
     // Resolve the source table's partition expression from the Cayenne catalog.
-    let partition_aware =
-        crate::datafusion::cayenne_ddl::as_partition_aware(source_catalog.as_ref());
-    let mut partition_expr_sql = if let Some(aware) = partition_aware {
-        aware
-            .table_partition_expr(&source_schema_name, &source_table_name)
-            .await
-            .map_err(|e| {
-                DataFusionError::Plan(format!(
-                    "Failed to get partition expression for source table '{source_name}': {e}"
-                ))
-            })?
-    } else {
-        None
+    let recorded = match planner_ctx.accelerator_engine.as_ref() {
+        Some(engine) => {
+            engine
+                .table_partition_expr(
+                    source_catalog.as_ref(),
+                    &source_schema_name,
+                    &source_table_name,
+                )
+                .await
+        }
+        None => None,
+    };
+    let mut partition_expr_sql = match recorded {
+        Some(recorded) => recorded.map_err(|e| {
+            DataFusionError::Plan(format!(
+                "Failed to get partition expression for source table '{source_name}': {e}"
+            ))
+        })?,
+        None => None,
     };
 
     // Build a fully-qualified source table reference (needed for partition metadata lookup).
