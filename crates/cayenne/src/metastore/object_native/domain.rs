@@ -1658,6 +1658,15 @@ impl Inner {
                 if !self.reader.state.prepared.is_empty() {
                     return Ok(false);
                 }
+                // Changes buffered behind the attempt were answered with its
+                // unknown outcome, so their writers may check for them, find
+                // them absent and write them again. Resuming here would keep
+                // them buffered for the next commit to carry, so only the
+                // reopen, which keeps what committed and nothing buffered,
+                // resumes this log.
+                if !self.pending.is_empty() {
+                    return Ok(false);
+                }
                 self.accepted(commit, unresolved.record).await;
                 Ok(true)
             }

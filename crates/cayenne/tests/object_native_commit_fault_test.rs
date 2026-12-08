@@ -431,6 +431,158 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
     }
 }
 
+/// What a replica opened fresh on `store` reads for `key`: what the log holds.
+async fn committed_value(store: &Arc<dyn ObjectStore>, key: &str) -> Option<Vec<u8>> {
+    ObjectNativeCatalog::open_with_config(
+        Arc::clone(store),
+        Path::from("catalog"),
+        cayenne::metastore::object_native::NativeCatalogConfig {
+            access: cayenne::metastore::object_native::Access::Replica,
+            ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("a replica opens the log")
+    .sidecar_value(key)
+    .await
+    .expect("the replica reads the key")
+}
+
+/// A dataset's change buffered behind its group commit whose outcome stays
+/// unknown is not acknowledged. Once the log learns the commit landed and
+/// accepts changes again, the buffered change must be in the log or gone for
+/// good: the catalog reads what the log holds, and a later commit does not
+/// carry it.
+#[tokio::test]
+async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_recovery() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let head = log.child("head");
+    let is_orders_head = move |path: &Path| path == &head;
+    let lease = head_lease_at(&store, log.clone()).await;
+
+    // A group commit: it lends the head writer to its flight, so other
+    // deferred changes keep buffering while it is in flight.
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+    let buffered = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec()))
+                    .await
+                    .expect("the change buffers while the first commit is in flight");
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !buffered.is_finished(),
+        "the second change waits behind the commit in flight: {:?}",
+        buffered.await
+    );
+
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(first.is_err(), "the first commit's outcome is unknown: {first:?}");
+    let buffered_error = buffered
+        .await
+        .expect("the buffered change's task")
+        .expect_err("the buffered change is not acknowledged");
+    eprintln!("buffered change answered: {buffered_error}");
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    eprintln!(
+        "orders' writer generation before {lease}, after recovery {}",
+        head_lease_at(&store, log.clone()).await
+    );
+
+    let here = catalog
+        .sidecar_value("spice_sys_checkpoint/orders")
+        .await
+        .expect("read the buffered key");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("after recovery: catalog reads {here:?}, the log holds {committed:?}");
+    assert_eq!(
+        here, committed,
+        "after recovery the catalog reads a change the log does not hold"
+    );
+
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"3".to_vec()))
+        .await
+        .expect("a later change commits");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("after the next commit: the log holds {committed:?}");
+    assert_eq!(
+        committed, None,
+        "a change answered as not acknowledged was committed by a later commit"
+    );
+}
+
+async fn head_lease_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
+    let (reader, _) = Reader::open(Arc::clone(store), log)
+        .await
+        .expect("open the head log");
+    reader.state().head.lease
+}
+
 /// Another writer took the log over: the old catalog's commit is fenced, it
 /// refuses further work, and its change is not in the log.
 #[tokio::test]
