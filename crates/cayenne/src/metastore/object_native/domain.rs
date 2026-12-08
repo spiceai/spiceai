@@ -1591,6 +1591,7 @@ impl Inner {
                         reopened.recovering = self.recovering;
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
+                        self.hand_outcomes_to(&mut reopened);
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
                         // yet keeps the log stopped, so the next retry reopens
@@ -1742,6 +1743,26 @@ impl Inner {
         Ok(())
     }
 
+    /// Give the changes' outcomes to `next`, the state that replaces this one,
+    /// failing every change still buffered, which `next` does not carry. The
+    /// ids keep counting from here, so a write still waiting on a change of
+    /// this state never takes a change of `next` for its own.
+    fn hand_outcomes_to(&mut self, next: &mut Self) {
+        let dropped: Vec<u64> = self
+            .pending
+            .drain(..)
+            .flat_map(|buffer| buffer.ids)
+            .collect();
+        self.outcomes.failed(
+            dropped,
+            &format!(
+                "{} read its state back from what committed, so a change that had not committed was not saved; retry it.",
+                subject(&self.dataset)
+            ),
+        );
+        next.outcomes = std::mem::take(&mut self.outcomes);
+    }
+
     /// Take the log over as its writer at `generation` (the head's next when
     /// `None`): the same open a writer does at startup, which raises the
     /// head's generation so the previous writer's next commit fails, then
@@ -1765,6 +1786,7 @@ impl Inner {
         writer.data_writes = self.data_writes.clone();
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
+        self.hand_outcomes_to(&mut writer);
         *self = writer;
         self.resolve_decided_transactions().await
     }

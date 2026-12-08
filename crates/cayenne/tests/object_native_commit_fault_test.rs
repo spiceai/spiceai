@@ -579,6 +579,131 @@ async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_reco
     );
 }
 
+/// A write waiting behind a group commit whose outcome stays unknown, which
+/// checks for its change only after the log reopened and committed other
+/// writes, is not acknowledged: its change was dropped by the reopen.
+#[tokio::test]
+async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commits() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+
+    // The waiting write: polled until it buffers its change and waits for
+    // the commit in flight, then left unpolled, as a task the scheduler does
+    // not reach for a while.
+    let mut waiting = Box::pin({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    tokio::select! {
+        early = &mut waiting => panic!("the write waits behind the commit in flight: {early:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+
+    // The commit in flight lands, its response is lost, and the log cannot
+    // read its head: the outcome stays unknown.
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+
+    // The log reopens from what committed, dropping the waiting write's change.
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Other writes commit after the reopen.
+    cayenne::catalog::with_deferred_commits(async {
+        for lsn in 3..40_u32 {
+            catalog
+                .set_sidecar_value(
+                    "spice_sys_applied_lsn/orders",
+                    Some(lsn.to_string().into_bytes()),
+                )
+                .await?;
+        }
+        catalog.commit_pending_for(&orders).await
+    })
+    .await
+    .expect("later writes commit");
+
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
+        .await
+        .expect("the waiting write is answered");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("waiting write answered {answered:?}; the log holds {committed:?}");
+    assert_eq!(committed, None, "the reopen dropped the waiting write's change");
+    assert!(
+        answered.is_err(),
+        "a write whose change the log does not hold was acknowledged"
+    );
+}
+
 /// A group commit whose caller stops waiting while the commit uploads its
 /// spilled record. The changes it took are either in the log or gone: the
 /// catalog reads what the log holds, then and after the next commit.
