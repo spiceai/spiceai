@@ -1,11 +1,11 @@
 ---
 name: verify-v1-sql-json-body
-description: Drive a real `spiced` over HTTP to prove how `POST /v1/sql` treats JSON and text bodies across Content-Type shapes — missing `parameters`, `parameters: null`, `application/json; charset=utf-8`, `Application/JSON`, parameterized JSON, and `text/plain`. Use when changing `crates/runtime/src/http/v1/query.rs` or `/v1/sql` JSON body handling.
+description: Drive a real `spiced` over HTTP to prove how `POST /v1/sql` treats JSON and text bodies across Content-Type shapes — missing `parameters`, `parameters: null`, `application/json; charset=utf-8`, `Application/JSON`, parameterized JSON, and `text/plain`. Use when changing `crates/runtime-http/src/v1/query.rs` or `/v1/sql` JSON body handling.
 ---
 
 # Verify `/v1/sql` JSON body handling
 
-Unit tests in `crates/runtime/src/http/v1/query.rs` cover Content-Type matching and JSON deserialization. This skill proves the route a user calls, on a built `spiced`, the way curl, the SDKs, and .NET `HttpClient.PostAsJsonAsync` (which always sends `charset=utf-8`) call it.
+Unit tests in `crates/runtime-http/src/v1/query.rs` cover Content-Type matching and JSON deserialization. This skill proves the route a user calls, on a built `spiced`, the way curl, the SDKs, and .NET `HttpClient.PostAsJsonAsync` (which always sends `charset=utf-8`) call it.
 
 `SELECT 1` needs no dataset.
 

@@ -529,7 +529,7 @@ pub enum Error {
 
     #[snafu(display(
         "Acceleration mode `append` requires `time_column` parameter for source {}. Configure `time_column` parameter and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#time_column",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     AppendRequiresTimeColumn { from: String },
 
@@ -5249,7 +5249,10 @@ impl DataFusion {
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
-                runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
+                runtime_table::accelerated::SharedAcceleration::Replica {
+                    initial_load,
+                    writer: role.writer.clone(),
+                }
             } else {
                 let reloads = self.writer_role_changes.clone();
                 let name = dataset.name.clone();
@@ -8045,7 +8048,13 @@ impl runtime_cluster::context::PartitionDiscoverer for DataFusion {
     {
         crate::cluster::partition::discovery::query_source_partitions(table, partition_by, self)
             .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .map_err(|e| match e {
+                // Passed on as itself, so the scheduler can tell it apart.
+                crate::cluster::partition::Error::DatasetNotLoaded { source } => {
+                    Box::new(source) as Box<dyn std::error::Error + Send + Sync>
+                }
+                e => Box::new(e) as Box<dyn std::error::Error + Send + Sync>,
+            })
     }
 }
 

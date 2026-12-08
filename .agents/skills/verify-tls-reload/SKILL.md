@@ -6,7 +6,7 @@ description: Verify spiced's TLS certificate hot-reload against a running runtim
 # Verify TLS hot-reload live
 
 Unit tests (`cargo test -p runtime-tls`) and the `tls_reload::` integration
-tests (`cargo test -p runtime --test integration -- tls_reload`) cover the
+tests (`cargo test -p runtime-http --test integration -- tls_reload`) cover the
 logic. This is the live check against a real `spiced`.
 
 ## 1. PKI in a scratch dir (never in the repo)

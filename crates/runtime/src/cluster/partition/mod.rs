@@ -33,8 +33,9 @@ pub use runtime_cluster::{
 pub use runtime_cluster::{executor_selection, service, store, write_through};
 
 pub use startup::{
-    accelerated_tables, executor_request_initial_partitions, first_unready_accelerated_table,
-    initialize_partition_metadata, unpartitioned_accelerated_components,
+    accelerated_tables, dataset_failed_to_load, executor_request_initial_partitions,
+    first_unready_accelerated_table, initialize_partition_metadata,
+    unpartitioned_accelerated_components,
 };
 
 #[derive(Debug, Snafu)]
@@ -87,6 +88,11 @@ pub enum Error {
 
     #[snafu(display("Table {table} is not an accelerated table"))]
     NotAcceleratedTable { table: String },
+
+    #[snafu(transparent)]
+    DatasetNotLoaded {
+        source: runtime_cluster::context::DatasetNotLoaded,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

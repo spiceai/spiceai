@@ -2411,7 +2411,7 @@ fn parameter_schema_for_plan(plan: &LogicalPlan) -> Result<Option<Schema>, DataF
 /// Only the logged copy is collapsed — the body keeps what the engine wrote —
 /// and a message with nothing to collapse is borrowed, so the common path does
 /// not allocate.
-pub(crate) fn single_line(message: &str) -> Cow<'_, str> {
+pub fn single_line(message: &str) -> Cow<'_, str> {
     if message.contains(char::is_control) {
         Cow::Owned(
             message
@@ -3483,7 +3483,8 @@ fn write_to_json_bytes_with_arrow(
 /// buffered responses. The buffer can be drained incrementally via
 /// `writer.get_mut()` to stream the array batch-by-batch (see the HTTP `/v1/sql`
 /// streaming path).
-pub(crate) fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
+#[must_use]
+pub fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
     arrow_json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<Vec<u8>, JsonArray>(Vec::new())
@@ -3496,7 +3497,8 @@ fn record_batch_has_union_columns(batch: &RecordBatch) -> bool {
 /// Returns `true` when any (possibly nested) field in `schema` is a union type.
 /// Union columns aren't rendered by the arrow-json array writer, so responses
 /// containing them fall back to the buffered JSON path.
-pub(crate) fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
+#[must_use]
+pub fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
     schema
         .fields()
         .iter()

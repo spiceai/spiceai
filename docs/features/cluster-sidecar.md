@@ -153,6 +153,6 @@ configured acceleration files remain.
 
 The [Enhancement](https://github.com/spiceai/spiceai/issues/15707) records the
 contract. `test/spicescript/results-cache.yaml` checks results-cache serving in
-both roles, and `crates/runtime/tests/flight/sidecar.rs` compares a sidecar's
+both roles, and `crates/runtime-http/tests/flight/sidecar.rs` compares a sidecar's
 answers through Substrait federation with an independent DataFusion session
 over the same rows.

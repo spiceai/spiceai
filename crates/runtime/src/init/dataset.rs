@@ -620,7 +620,8 @@ impl Runtime {
     }
 
     /// Returns a list of valid datasets from the given App, skipping any that fail to parse and logging an error for them.
-    pub(crate) fn get_valid_datasets(
+    #[must_use]
+    pub fn get_valid_datasets(
         self: Arc<Self>,
         app: &Arc<App>,
         log_errors: LogErrors,
