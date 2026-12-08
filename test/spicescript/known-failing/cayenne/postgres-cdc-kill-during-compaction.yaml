@@ -97,6 +97,12 @@ steps:
   - source-exec:
       src: UPDATE orders SET grp = grp + 1 WHERE o_id % 11 = 0
   - start: {}
+  # With object-native data, a restart after a kill stands by until the
+  # killed run's writer lease lapses (30s), then reloads its datasets as the
+  # writer. A `sleep`, since CI caps every `eventually` of a known-failing
+  # script at 30s.
+  - sleep: 40s
+    except: as-written
   - query: SELECT count(*), count(DISTINCT o_id), sum(v), sum(grp), count(note) FROM orders
     eventually: 120s
   - query: SELECT * FROM orders WHERE o_id % 997 = 0
@@ -157,6 +163,9 @@ steps:
     when: { run: 5 }
   - kill-spiced: {}
   - start: {}
+  # As after the first kill: wait out the killed run's writer lease.
+  - sleep: 40s
+    except: as-written
   # Exactly one batch, no repeated id, one payload, and the batch whole: its
   # row count and id range are batch 1's (1..300000) or batch 2's
   # (100001..350000), and with no repeated id that is every id in the range.
