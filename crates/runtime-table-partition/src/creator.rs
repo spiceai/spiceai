@@ -92,6 +92,16 @@ pub trait PartitionCreator: AsAny + Debug + Send + Sync {
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>, DataFusionError>;
 
+    /// The dataset whose partitions this creator makes, as user-facing errors
+    /// name it.
+    fn dataset_name(&self) -> &str;
+
+    /// The partitioned table's primary key columns, empty when it has none. An
+    /// `UPDATE` that assigns one of them is checked against every partition, so
+    /// no row takes a key another partition keeps. No default: a creator whose
+    /// tables have a primary key must report it, or the check is skipped.
+    fn primary_key(&self) -> &[String];
+
     /// Returns the constraints (primary key, unique, etc.) for partitions.
     fn constraints(&self) -> Option<&Constraints> {
         None

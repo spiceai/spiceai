@@ -115,7 +115,7 @@ jobs:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
           INPUT_RUN_ALL_TESTS: ${{ github.event.inputs.run_all_tests }}
         run: |
-          FEATURES="flightsql,models,metal,s3_vectors,kafka"
+          FEATURES="flightsql,models,runtime/metal,s3_vectors,kafka"
           if [[ "${INPUT_RUN_ALL_TESTS}" == "true" ]] || [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
             FEATURES="${FEATURES},bedrock,extended_tests"
             echo "Including extended_tests"
@@ -123,7 +123,7 @@ jobs:
             echo "Excluding extended_tests"
           fi
 
-          cargo nextest archive --locked -p runtime --test integration_models --features ${FEATURES} --archive-file integration.tar.zst
+          cargo nextest archive --locked -p runtime-http --test integration_models --features ${FEATURES} --archive-file integration.tar.zst
 
       - name: Preserve sccache spiceio log
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''
@@ -705,7 +705,7 @@ jobs:
             echo "Excluding extended_tests"
           fi
 
-          cargo nextest archive --locked -p runtime --test integration_models --features ${FEATURES} --archive-file integration-extended.tar.zst
+          cargo nextest archive --locked -p runtime-http --test integration_models --features ${FEATURES} --archive-file integration-extended.tar.zst
 
       - name: Preserve sccache spiceio log
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''

@@ -133,6 +133,7 @@ jobs:
               - 'crates/runtime/tests/docker/**'
               # Every test module the source-versions filters below select.
               - 'crates/runtime/tests/postgres/**'
+              - 'crates/runtime-http/tests/postgres/**'
               - 'crates/runtime/tests/schema_evolution/**'
               - 'crates/runtime/tests/retention/**'
               - 'crates/runtime/tests/hashicorp_vault/**'
@@ -323,8 +324,18 @@ jobs:
           # cannot reuse what the previous one built. Seven invocations paid that seven times.
           #
           # `--features` must name its owning package once more than one package is selected.
-          PKGS=(-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
+          # `runtime-http`'s `integration` binary holds the tests that serve the HTTP API. It
+          # takes each feature of this set that it declares, so its gated tests build too.
+          PKGS=(-p runtime -p runtime-http -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
           FEAT="$(echo "${FEATURES}" | tr ',' '\n' | sed 's|^|runtime/|' | paste -sd, -)"
+          HTTP_FEATURES="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "runtime-http") | .features | keys[]')"
+          for f in ${FEATURES//,/ }; do
+            if grep -qx -- "${f}" <<< "${HTTP_FEATURES}"; then
+              FEAT="${FEAT},runtime-http/${f}"
+            fi
+          done
+          echo "Features: ${FEAT}"
 
           archive all_targets cargo nextest archive --locked "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
@@ -551,7 +562,7 @@ jobs:
               exit 1
               ;;
           esac
-          INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E "binary_id(=runtime::integration) & (${filter})"
+          INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E "(binary_id(=runtime::integration) | binary_id(=runtime-http::integration)) & (${filter})"
 
   # Preserve the required check names and make the isolated GitHub lane part
   # of each result. A failed dependency must produce a failure, not a skipped

@@ -342,9 +342,9 @@ jobs:
             writes=' - (test(/^iceberg::write::/) | test(/^iceberg::delete::/) | test(/^cluster::distributed_acceleration::test_/) | test(=cayenne::test_cayenne_datalake_tier_e2e))'
           fi
           if [ -n "$SPICE_SECRET_SPICEAI_KEY" ]; then
-            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E "binary_id(=runtime::integration) - test(/^github::/)${writes}"
+            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E "(binary_id(=runtime::integration) | binary_id(=runtime-http::integration)) - test(/^github::/)${writes}"
           else
-            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E "binary_id(=runtime::integration) - test(spiceai_integration_test) - test(/^github::/)${writes}"
+            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E "(binary_id(=runtime::integration) | binary_id(=runtime-http::integration)) - test(spiceai_integration_test) - test(/^github::/)${writes}"
           fi
 
       - name: Configure apt mirrors for the retention OOM test

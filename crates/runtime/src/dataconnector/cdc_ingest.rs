@@ -35,7 +35,9 @@ use data_components::debezium::avro::AvroDecodeOptions;
 use data_components::debezium::decode::{self, CdcFormat};
 use datafusion::{
     catalog::Session,
-    common::{Constraint, Constraints, DFSchema, project_schema},
+    common::{
+        Constraint, Constraints, DFSchema, ResolvedTableReference, TableReference, project_schema,
+    },
     datasource::{TableProvider, TableType},
     error::Result as DataFusionResult,
     logical_expr::Expr,
@@ -46,6 +48,7 @@ use snafu::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::component::dataset::{DatasetSpec, acceleration::RefreshMode};
+use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
 use data_connector_api::federated::FederatedTableProvider;
 
 use super::{
@@ -186,39 +189,38 @@ impl CdcIngestHandle {
     }
 }
 
-/// Process-wide registry of CDC ingest push targets, keyed by dataset name
-/// (as used in `/v1/datasets/{name}/cdc`).
-static REGISTRY: std::sync::LazyLock<DashMap<String, CdcIngestHandle>> =
+/// Process-wide registry of CDC ingest push targets, keyed by each dataset's
+/// resolved table reference.
+static REGISTRY: std::sync::LazyLock<DashMap<ResolvedTableReference, CdcIngestHandle>> =
     std::sync::LazyLock::new(DashMap::new);
+
+/// Resolves a dataset name the way SQL does: `orders`, `public.orders` and
+/// `spice.public.orders` name one dataset, and `archive.orders` another.
+#[must_use]
+pub fn registry_key(dataset_name: &str) -> ResolvedTableReference {
+    TableReference::parse_str(dataset_name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+}
 
 /// Look up a registered CDC ingest handle by dataset name.
 #[must_use]
 pub fn lookup(dataset_name: &str) -> Option<CdcIngestHandle> {
-    REGISTRY.get(dataset_name).map(|e| e.value().clone())
+    REGISTRY
+        .get(&registry_key(dataset_name))
+        .map(|e| e.value().clone())
 }
 
 fn register_handle(dataset_name: &str, handle: CdcIngestHandle) {
-    // Register under the full table reference and the bare table name so HTTP
-    // paths can use either `orders` or a catalog-qualified form.
-    REGISTRY.insert(dataset_name.to_string(), handle.clone());
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.insert(bare.to_string(), handle);
-    }
+    REGISTRY.insert(registry_key(dataset_name), handle);
 }
 
-/// Remove this dataset's registry entries, but only where the stored handle is
+/// Remove this dataset's registry entry, but only where the stored handle is
 /// still the one `tx` belongs to. On hot reload the replacement stream registers
 /// before the outgoing one finishes draining, so an unconditional remove-by-name
 /// would delete the *new* handle and 404 a healthy dataset.
 fn unregister_handle_owned(dataset_name: &str, tx: &mpsc::Sender<IngestWork>) {
-    REGISTRY.remove_if(dataset_name, |_, handle| handle.tx.same_channel(tx));
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.remove_if(bare, |_, handle| handle.tx.same_channel(tx));
-    }
+    REGISTRY.remove_if(&registry_key(dataset_name), |_, handle| {
+        handle.tx.same_channel(tx)
+    });
 }
 
 /// Unregisters on drop, so the entry cannot outlive the stream that owns it —
@@ -235,14 +237,47 @@ impl Drop for RegistryGuard {
     }
 }
 
+/// Registers a push target for `dataset_name` whose changes nothing applies, so a test
+/// outside this crate can drive the HTTP handler against it. Unregisters on drop.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn register_test_handle(
+    dataset_name: &str,
+    schema: SchemaRef,
+    primary_keys: Vec<String>,
+) -> TestHandle {
+    let (tx, rx) = mpsc::channel(1);
+    register_handle(
+        dataset_name,
+        CdcIngestHandle {
+            schema,
+            primary_keys,
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx: tx.clone(),
+        },
+    );
+    TestHandle {
+        _registration: RegistryGuard {
+            dataset_name: dataset_name.to_string(),
+            tx,
+        },
+        _rx: rx,
+    }
+}
+
+/// A push target from [`register_test_handle`]; unregisters on drop.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct TestHandle {
+    _registration: RegistryGuard,
+    _rx: mpsc::Receiver<IngestWork>,
+}
+
 #[cfg(test)]
 fn unregister_handle(dataset_name: &str) {
-    REGISTRY.remove(dataset_name);
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.remove(bare);
-    }
+    REGISTRY.remove(&registry_key(dataset_name));
 }
 
 /// Commit hook that acks the HTTP caller after the change batch is applied.
@@ -425,7 +460,7 @@ impl DataConnector for CdcIngest {
             schema,
             primary_keys,
             constraints,
-            dataset_name: dataset.name.to_string(),
+            dataset_name: dataset.name.to_quoted_string(),
             schema_registry_url: self.schema_registry_url.clone(),
             avro_schema_json: self.avro_schema_json.clone(),
         }))
@@ -735,75 +770,45 @@ mod tests {
         let _ = changes_schema(&data_schema);
     }
 
+    #[test]
+    fn a_dataset_is_found_only_by_names_that_resolve_to_it() {
+        let handle = |tx| CdcIngestHandle {
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            primary_keys: vec!["id".to_string()],
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx,
+        };
+        let found = |name: &str, tx: &mpsc::Sender<IngestWork>| {
+            lookup(name).is_some_and(|h| h.tx.same_channel(tx))
+        };
+        let (orders_tx, _orders_rx) = mpsc::channel::<IngestWork>(1);
+        let (archive_tx, _archive_rx) = mpsc::channel::<IngestWork>(1);
+        let (dotted_tx, _dotted_rx) = mpsc::channel::<IngestWork>(1);
+
+        register_handle("archive.route_orders", handle(archive_tx.clone()));
+        let by_table_name = lookup("route_orders").is_some();
+        register_handle("route_orders", handle(orders_tx.clone()));
+        register_handle("\"archive.route_orders\"", handle(dotted_tx.clone()));
+        let results = [
+            found("route_orders", &orders_tx),
+            found("spice.public.route_orders", &orders_tx),
+            found("archive.route_orders", &archive_tx),
+            found("\"archive.route_orders\"", &dotted_tx),
+        ];
+        unregister_handle("route_orders");
+        unregister_handle("archive.route_orders");
+        unregister_handle("\"archive.route_orders\"");
+
+        assert!(!by_table_name);
+        assert_eq!(results, [true; 4]);
+    }
+
     #[tokio::test]
     async fn not_registered_returns_error() {
         let err = ingest_http_body("missing_ds", Some("application/json"), b"{}", None)
             .await
             .expect_err("should fail");
         assert!(matches!(err, Error::NotRegistered { .. }));
-    }
-
-    #[tokio::test]
-    async fn recursive_avro_schema_header_returns_bad_request() {
-        use axum::{
-            body::Bytes,
-            extract::Path,
-            http::{HeaderMap, HeaderValue, StatusCode, header},
-        };
-        use http_body_util::BodyExt;
-
-        let dataset = "test_recursive_avro_schema";
-        let (tx, _rx) = mpsc::channel::<IngestWork>(1);
-        register_handle(
-            dataset,
-            CdcIngestHandle {
-                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
-                primary_keys: vec!["id".to_string()],
-                schema_registry_url: None,
-                avro_schema_json: None,
-                tx,
-            },
-        );
-
-        let schema = r#"{"type": "record", "name": "Envelope", "fields": [
-            {"name": "after", "type": ["null", {"type": "record", "name": "Node", "fields": [
-                {"name": "id", "type": "long"},
-                {"name": "next", "type": ["null", "Node"]}
-            ]}]},
-            {"name": "op", "type": "string"}
-        ]}"#
-        .replace('\n', " ");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/avro"),
-        );
-        headers.insert(
-            "x-avro-schema",
-            HeaderValue::from_str(&schema).expect("header value"),
-        );
-
-        // A one-byte body: `after` is the null branch and the datum ends there.
-        let response = crate::http::v1::cdc::post(
-            axum::Extension(std::sync::Arc::new(tokio::sync::RwLock::new(None))),
-            Path(dataset.to_string()),
-            headers,
-            Bytes::from_static(&[0]),
-        )
-        .await;
-        unregister_handle(dataset);
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("response body")
-            .to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
-        assert_eq!(
-            body["message"],
-            "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
-        );
     }
 }

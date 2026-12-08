@@ -83,7 +83,7 @@ QUIET_BASELINE_SECONDS = {
     # The slowest pass of the Hugging Face NSQL test in the
     # `integration tests (models)` runs from 2026-11-05 to 2026-11-19: trunk's
     # nightly run 42539095133, on `mbp-runner-05`.
-    "runtime::integration_models#models::hf::nsql::huggingface_test_nsql": 326.8,
+    "runtime-http::integration_models#models::hf::nsql::huggingface_test_nsql": 326.8,
 }
 
 # Worst same-test slowdown measured between a quiet pool and a saturated one.
@@ -120,7 +120,7 @@ ZERO_RETRY_BINARIES = frozenset(
         # nothing but repeated runs of ~250s of tests before the same failure.
         "cayenne::integration::result_correctness_vs_duckdb_test",
         "cayenne::integration::result_correctness_vs_sqlite_test",
-        "runtime::integration::result_correctness",
+        "runtime-http::integration::result_correctness",
     }
 )
 
