@@ -365,6 +365,7 @@ async fn an_instance_whose_metastore_create_loses_the_race_opens_it() {
                     access: Access::Leased(LeaseSettings {
                         duration: LEASE,
                         identity: Some("b"),
+                        process: Some(unique_process()),
                     }),
                     ..NativeCatalogConfig::default()
                 },
