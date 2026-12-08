@@ -1361,18 +1361,18 @@ impl Refresher {
     }
 
     /// Confirm the object-native dataset head and return the catalog revision
-    /// this acceleration now holds. `Ok(None)` when the accelerator is not
-    /// Cayenne.
+    /// this acceleration now holds. `Ok(None)` when the accelerator has no
+    /// engine store (it is not Cayenne).
     pub(crate) async fn follow_committed_revision(
         &self,
-    ) -> std::result::Result<Option<u64>, cayenne::provider::Error> {
-        let Some(cayenne) = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+    ) -> std::result::Result<Option<u64>, data_accelerator_api::store::BoxError> {
+        let Some(store) = data_accelerator_api::find_engine_store(
             self.accelerator.as_ref(),
             spice_table::LayerWalk::Write,
         ) else {
             return Ok(None);
         };
-        cayenne.follow_committed_revision().await.map(Some)
+        store.follow_committed_revision().await.map(Some)
     }
 
     /// Replays the rows the accelerator holds through every index of this dataset
