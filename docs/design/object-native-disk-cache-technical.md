@@ -107,7 +107,7 @@ Non-goals for v1:
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
 | **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the cache for exact segments recovers most of it: 3,419–3,530 q/s at 92×. The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
-| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. This PR does not meet it yet: both share one slab | [On-disk format](#on-disk-format) |
+| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. Each writes to its own active slab | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
 | **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
 | **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the cache; leaving it to space eviction | What the cache holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
@@ -352,7 +352,7 @@ so every byte on disk is written once and an index never names a rewritten
 region. A reclaim takes the sealed slab whose live entries are worth least
 per byte, where an entry is worth `data length × (1 + estimated reads)`,
 oldest first on ties; a slab of dead entries is worth 0. When no sealed slab
-can go, the active slab is taken once no write is pending in it.
+can go, the active slab worth least with no write pending in it is taken.
 
 The estimate is a count-min sketch, TinyLFU's frequency filter: four rows of
 counters that saturate at 15, a byte each, indexed by the block digest, sized
@@ -485,9 +485,6 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
   Not measured on the current code at larger budgets.
 - **A file this instance did not write is fetched on its first read**: on a
   new node, a reader, or after starting on an empty disk.
-- **Uploads and read fills share one slab.** A workload that mixes ingest
-  with reads loses 3–5× more cached data than with separate slabs (layout
-  benchmark).
 - **Restarts need a volume that outlives the process.** On an `emptyDir` or
   a container's writable layer a pod restart starts cold.
 - **Outage benefit is writer-only.** A reader confirms the dataset head on
@@ -558,9 +555,10 @@ everything under `.spice/data/cache/` is disposable:
 <dir>/slabs/slab-<id>.del     tombstones for entries removed from the slab
 ```
 
-`<id>` is a zero-padded `u32`, never reused. A slab holds up to 256 MiB, or a
-quarter of the budget when that is less. One active slab takes appends; a
-full one is sealed and never appended to again. The directory is mode `0700`
+`<id>` is a zero-padded `u32`, never reused. A slab holds up to 256 MiB, or an
+eighth of the budget when that is less, so the two active slabs leave room for
+sealed ones to reclaim. Uploads and read fills each append to their own active
+slab; a full one is sealed and never appended to again. The directory is mode `0700`
 and every file `0600`, whatever the umask.
 
 **Entry.** A 4 KiB header page, then the block's bytes padded to 4 KiB, so
@@ -615,7 +613,7 @@ Opening the cache rebuilds the in-memory index from the slabs:
    directory first.
 2. **List.** `*.tmp` files are removed, and any `.idx` or `.del` whose `.dat`
    is gone, so a later slab never inherits it.
-3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. The slab
+3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. A slab
    active at a crash is scanned from its start; an entry is listed only if its
    header, key and data CRC verify and it lies inside the file, and the scan
    stops at the first entry that does not (past a torn write, boundaries
@@ -627,14 +625,17 @@ Opening the cache rebuilds the in-memory index from the slabs:
    `.dat` first. If the `.dat` cannot be deleted, its `.idx` and `.del` stay
    so the next open quarantines it again. A slab whose files cannot be read
    fails the open and keeps every file.
-6. **Resolve duplicates.** A block in two slabs keeps its newest copy; older
-   copies are tombstoned (or their slab quarantined).
+6. **Resolve duplicates.** An object whose entries name more than one version
+   (a crash beat a refused entry's tombstone) keeps none: slab numbers and
+   offsets follow reservation, not admission, so neither tells which version
+   was admitted. A block in two slabs keeps its newest copy. Dropped entries
+   and older copies are tombstoned (or their slab quarantined).
 
 A clean close skips queued writes, waits for running ones, seals the active
-slab and writes its index, so the next open reads indexes only. The runtime
+slabs and writes their indexes, so the next open reads indexes only. The runtime
 closes the cache at shutdown, after compaction drains and the catalogs close,
 within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
-one slab (at most 256 MiB).
+the two active slabs (at most 256 MiB each).
 
 ### Sizing and mount rules
 
@@ -667,7 +668,7 @@ texts are specified in #15971.
 |---|---|---|
 | Slab store `index` (read-write lock) | Digest → slab, offset, length | Taken before `objects`; a reclaim takes it per slab |
 | Slab store `objects` (mutex) | Resident block digests and metadata per object | Taken after `index` |
-| Slab store `slabs` (mutex) | Active slab, reserved ends, pending writes | Neither of the above held while taking it; offsets reserved under it, written outside it |
+| Slab store `slabs` (mutex) | Active slab per stream, reserved ends, pending writes | Neither of the above held while taking it; offsets reserved under it, written outside it |
 | Descriptor cache | Up to 512 open slab files, least recently used closed first | A reclaim unlinks the `.dat` before dropping its descriptor |
 | In-flight map | Blocks being fetched | A block leaves only after its entry write finishes |
 | Gates (per object) | Read tickets, running puts, eviction generation | Eviction advances the generation, then waits for running puts |

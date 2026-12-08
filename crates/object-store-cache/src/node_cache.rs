@@ -134,7 +134,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Result;
 use crate::block_store::codec::{HEADER_LEN, entry_len};
 use crate::block_store::{
-    BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, StoredMeta,
+    BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, StoredMeta, Stream,
 };
 use crate::error::{InvalidConfigSnafu, IoSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
@@ -284,6 +284,14 @@ pub struct Tuning {
     pub budget_check_interval: Duration,
     /// `None`: the free space [`volume_floor_bytes`] names for the config.
     pub volume_reserve: Option<Reserve>,
+    /// Write streams with an active slab of their own: 2 (uploads and fills
+    /// apart), or 1 (every write shares one slab), for comparisons.
+    pub streams: usize,
+    /// The upload stream's slab size, and the only stream's with one stream;
+    /// `None`: [`slab_bytes`] of the budget.
+    pub slab_bytes: Option<u64>,
+    /// The fill stream's slab size; `None`: as the upload stream's.
+    pub fill_slab_bytes: Option<u64>,
 }
 
 impl Default for Tuning {
@@ -299,6 +307,9 @@ impl Default for Tuning {
             write_through_backlog_bytes: WRITE_THROUGH_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: None,
+            streams: 2,
+            slab_bytes: None,
+            fill_slab_bytes: None,
         }
     }
 }
@@ -362,7 +373,7 @@ pub struct NodeCacheStats {
     /// not verify; their blocks are read from the store.
     pub quarantined_slabs: u64,
     /// Slabs scanned when the cache was opened because they had no index, as
-    /// the slab being written has after a stop that did not close the cache.
+    /// the slabs being written have after a stop that did not close the cache.
     pub rescanned_slabs: u64,
     /// Slabs found when the cache was opened, quarantined ones included.
     pub slabs_at_open: u64,
@@ -1010,6 +1021,16 @@ enum WriteCause {
     Upload,
 }
 
+impl WriteCause {
+    /// The block store's write stream for the entry.
+    fn stream(&self) -> Stream {
+        match self {
+            WriteCause::Fetch => Stream::Fill,
+            WriteCause::Upload => Stream::Upload,
+        }
+    }
+}
+
 /// Why a cached read did not produce bytes.
 #[derive(Debug)]
 pub(crate) enum ReadError {
@@ -1319,7 +1340,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
     validate(&config, &tuning)?;
     #[cfg(unix)]
     {
-        use crate::block_store::slab::SlabStore;
+        use crate::block_store::slab::{Layout, SlabStore};
         use crate::error::JoinSnafu;
         // Locked before anything in the directory is touched: the slab
         // store's open removes temporary files another cache could be
@@ -1344,8 +1365,19 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let slab_bytes = slab_bytes(config.budget_bytes, tuning.block_bytes);
-        let store = SlabStore::open(&config.dir, slab_bytes).await?;
+        let entry = entry_len(tuning.block_bytes);
+        let upload_slab_bytes = tuning.slab_bytes.map_or_else(
+            || slab_bytes(config.budget_bytes, tuning.block_bytes),
+            |bytes| bytes.max(entry),
+        );
+        let layout = Layout {
+            upload_slab_bytes,
+            fill_slab_bytes: tuning
+                .fill_slab_bytes
+                .map_or(upload_slab_bytes, |bytes| bytes.max(entry)),
+            one_stream: tuning.streams == 1,
+        };
+        let store = SlabStore::open_with_layout(&config.dir, layout).await?;
         let unindexed = (
             store.counters().unindexed_slabs,
             store.unindexed_cause().map(str::to_string),
@@ -1618,15 +1650,15 @@ impl NodeCache {
     }
 
     /// Closes the cache cleanly: skips entry writes still queued, waits for
-    /// those running, then seals the slab being written and writes its index,
-    /// so the next open reads indexes only and does not rescan it. Reads keep
-    /// working afterwards, without filling the cache. Dropping the cache
-    /// without closing it leaves the slab being written to be rescanned at the
-    /// next open.
+    /// those running, then seals the slabs being written and writes their
+    /// indexes, so the next open reads indexes only and does not rescan them.
+    /// Reads keep working afterwards, without filling the cache. Dropping the
+    /// cache without closing it leaves the slabs being written to be rescanned
+    /// at the next open.
     ///
     /// # Errors
     ///
-    /// An I/O error writing an index; the slab is then rescanned at the next
+    /// An I/O error writing an index; its slab is then rescanned at the next
     /// open.
     pub async fn close(&self) -> Result<()> {
         self.core.closed.cancel();
@@ -2580,11 +2612,12 @@ impl Core {
         key: &BlockKey,
         bytes: Bytes,
         meta: &StoredMeta,
+        stream: Stream,
     ) -> Result<bool> {
         let Some(_putting) = self.begin_put(ticket) else {
             return Ok(false);
         };
-        match self.store.put(key, bytes, meta).await {
+        match self.store.put(key, bytes, meta, stream).await {
             Ok(()) => {
                 let mut gates = self.gates.lock();
                 if let Some(gate) = gates.get_mut(&ticket.ns.name, &ticket.path)
@@ -2749,7 +2782,9 @@ impl Core {
             self.count_dropped(DroppedReason::NoRoom, len);
             return;
         };
-        let put = self.put_entry(&ticket, &key, bytes, &meta).await;
+        let put = self
+            .put_entry(&ticket, &key, bytes, &meta, cause.stream())
+            .await;
         // The store counts the entry as settled from the moment `put` returns;
         // the admission ends here too, so the entry is counted twice for as
         // short a time as possible.
@@ -3395,6 +3430,12 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
         }
     );
     ensure!(
+        matches!(tuning.streams, 1 | 2),
+        InvalidConfigSnafu {
+            reason: format!("{} write streams; 1 or 2 are supported", tuning.streams),
+        }
+    );
+    ensure!(
         !tuning.budget_check_interval.is_zero()
             && tuning
                 .volume_reserve
@@ -3406,13 +3447,16 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     Ok(())
 }
 
-/// The slab size: a quarter of `budget`, at most 256 MiB, at least one entry
-/// of `block_bytes`.
+/// The slab size of each write stream: an eighth of `budget`, at most
+/// 256 MiB, at least one entry of `block_bytes`. An eighth, because both
+/// streams' active slabs count against the budget and cannot be reclaimed
+/// while written: two of eight leave six sealed slabs to reclaim from, each
+/// reclaim freeing an eighth.
 #[cfg(unix)]
 fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
     let entry = entry_len(block_bytes);
-    let quarter = (budget / 4).min(crate::block_store::slab::DEFAULT_SLAB_BYTES);
-    let aligned = quarter - quarter % HEADER_LEN as u64;
+    let eighth = (budget / 8).min(crate::block_store::slab::DEFAULT_SLAB_BYTES);
+    let aligned = eighth - eighth % HEADER_LEN as u64;
     aligned.max(entry)
 }
 
@@ -3426,6 +3470,18 @@ mod tests {
             e_tag: Some(e_tag.to_string()),
             ..StoredMeta::NONE
         }
+    }
+
+    /// Each stream's slab is an eighth of the budget, at most 256 MiB and at
+    /// least one entry, on 4 KiB pages: a 1 GiB budget gets 128 MiB slabs.
+    #[test]
+    fn slab_size_is_an_eighth_of_the_budget() {
+        let block = 1 << 20;
+        assert_eq!(slab_bytes(1 << 30, block), 128 << 20);
+        assert_eq!(slab_bytes(4 << 30, block), 256 << 20);
+        assert_eq!(slab_bytes(64 << 20, block), 8 << 20);
+        assert_eq!(slab_bytes((64 << 20) + 4095, block), 8 << 20);
+        assert_eq!(slab_bytes(1 << 20, block), entry_len(block));
     }
 
     /// An entry write of another version than the object's resident blocks,
@@ -3456,14 +3512,21 @@ mod tests {
                 &object.block(0),
                 Bytes::from(vec![1u8; to_usize(b)]),
                 &meta("A"),
+                Stream::Fill,
             )
             .await
             .expect("put block 0");
         let ticket = core.enter(&ns, resident.as_ref());
         let put = |ticket: Arc<Ticket>, key: BlockKey, meta: StoredMeta| async move {
-            core.put_entry(&ticket, &key, Bytes::from(vec![2u8; to_usize(b)]), &meta)
-                .await
-                .expect("entry write")
+            core.put_entry(
+                &ticket,
+                &key,
+                Bytes::from(vec![2u8; to_usize(b)]),
+                &meta,
+                Stream::Fill,
+            )
+            .await
+            .expect("entry write")
         };
         assert!(
             !put(Arc::clone(&ticket), object.block(1), meta("B")).await,
@@ -3584,9 +3647,15 @@ mod tests {
                         for i in 0..n {
                             let bytes = Bytes::from(vec![3u8; to_usize(b)]);
                             assert!(
-                                core.put_entry(&ticket, &object.block(i), bytes, &meta("R"))
-                                    .await
-                                    .expect("refill write")
+                                core.put_entry(
+                                    &ticket,
+                                    &object.block(i),
+                                    bytes,
+                                    &meta("R"),
+                                    Stream::Fill
+                                )
+                                .await
+                                .expect("refill write")
                             );
                         }
                     });
@@ -3625,7 +3694,7 @@ mod tests {
         for i in 0..30 {
             let bytes = Bytes::from(vec![1u8; to_usize(b)]);
             assert!(
-                core.put_entry(&ticket, &object.block(i), bytes, &meta("A"))
+                core.put_entry(&ticket, &object.block(i), bytes, &meta("A"), Stream::Fill)
                     .await
                     .expect("entry write")
             );

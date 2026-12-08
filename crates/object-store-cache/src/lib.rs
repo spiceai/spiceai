@@ -63,11 +63,11 @@ pub mod testing {
     pub use crate::block_store::codec::{crc32c_concat, entry_len};
     #[cfg(unix)]
     pub use crate::block_store::slab::{
-        READ_SLOTS, ReadHook, SLAB_DIR, SlabPutEvent, SlabPutHook, SlabStore,
+        Layout, READ_SLOTS, ReadHook, SLAB_DIR, SlabPutEvent, SlabPutHook, SlabStore,
     };
     pub use crate::block_store::{
         BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError,
-        Reclaimed, StoreCounters, StoredMeta,
+        Reclaimed, StoreCounters, StoredMeta, Stream,
     };
     pub use crate::node_cache::{
         Tuning, freeing_bytes, open_with, path_generation, pending_claims, with_block_store,

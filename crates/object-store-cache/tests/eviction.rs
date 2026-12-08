@@ -33,7 +33,8 @@ use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use object_store_cache::testing::{
-    self, BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Tuning, entry_len,
+    self, BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Stream, Tuning,
+    entry_len,
 };
 use object_store_cache::{
     Error, NodeCache, NodeCacheConfig, NodeCacheStats, Space, Statvfs, VolumeSpace,
@@ -967,6 +968,7 @@ async fn hot_blocks_survive_slab_eviction() {
         BLOCK,
         Tuning {
             concurrent_writes: 1,
+            slab_bytes: Some(MIB),
             ..roomy()
         },
     )
@@ -1013,6 +1015,7 @@ async fn reclaim_weighs_value_per_byte_of_unequal_slabs() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let options = || Tuning {
         concurrent_writes: 1,
+        slab_bytes: Some(MIB),
         ..roomy()
     };
     let block = |i: u64| i * BLOCK..(i + 1) * BLOCK;
@@ -1528,7 +1531,7 @@ async fn entry_embedded_in_a_payload_is_never_served() {
             0,
         );
         slabs
-            .put(&k, fake.clone(), &StoredMeta::NONE)
+            .put(&k, fake.clone(), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
         let (file, data_at) = slabs.data_location(&k).expect("located");
@@ -1707,6 +1710,14 @@ async fn eviction_waits_for_inflight_fill() {
     );
 }
 
+/// One writer, and slabs of three 100,000-byte entries.
+fn three_per_slab() -> Tuning {
+    Tuning {
+        slab_bytes: Some(3 * entry_len(100_000)),
+        ..one_writer()
+    }
+}
+
 async fn fill_separate_slabs(
     cache: &Arc<NodeCache>,
     store: &Arc<TestStore>,
@@ -1736,7 +1747,7 @@ async fn corrupt_tombstone_discards_only_its_slab() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     {
-        let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+        let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
         fill_separate_slabs(&cache, &store, &paths, &values).await;
         let removed = cache
             .evict_unreferenced("s3://bucket/", &Path::from(""), |path| path != &paths[1])
@@ -1757,7 +1768,7 @@ async fn corrupt_tombstone_discards_only_its_slab() {
     file.write_all_at(&crc, 8).expect("corrupt tombstone CRC");
     drop(file);
 
-    let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+    let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
     assert_eq!(
         cache.stats().entries,
         3,
@@ -1788,7 +1799,7 @@ async fn corrupt_index_quarantines_only_its_slab() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     {
-        let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+        let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
         fill_separate_slabs(&cache, &store, &paths, &values).await;
         cache.close().await.expect("close");
     }
@@ -1798,7 +1809,7 @@ async fn corrupt_index_quarantines_only_its_slab() {
     )
     .expect("corrupt index");
 
-    let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+    let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
     assert_eq!(
         cache.stats().entries,
         3,
@@ -1965,4 +1976,44 @@ async fn unreadable_volume_at_open_admits_nothing() {
     read_check(&cached, &p, 0..2 * MIB, &bytes).await;
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eviction_proceeds_with_both_streams_open() {
+    // 1 MiB blocks under a 64 MiB budget: slabs of an eighth, 8 MiB, seven
+    // entries each, as a 1 GiB budget gets 128 MiB slabs. One uploaded block
+    // keeps the upload stream's slab open while reads fill 96 MiB, past the
+    // budget: reclaims take sealed fill slabs, so no fill is dropped for
+    // room, the cache stays within its budget, and the upload stays resident.
+    let store = Arc::new(TestStore::default());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let budget = 64 * MIB;
+    let cache = open(tmp.path(), budget, MIB, one_writer()).await;
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    let uploaded = Path::from("t/uploaded.vortex");
+    let up_bytes = data(60, MIB);
+    cached
+        .put(
+            &uploaded,
+            object_store::PutPayload::from_bytes(up_bytes.clone()),
+        )
+        .await
+        .expect("upload");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().written_through_bytes, MIB);
+    let p = Path::from("t/read.vortex");
+    let bytes = data(61, 96 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    for i in 0..96 {
+        read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
+        cache.wait_idle().await;
+    }
+    let stats = cache.stats();
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
+    assert!(stats.evicted_bytes_size >= 32 * MIB, "{stats:?}");
+    assert!(stats.used_bytes <= budget, "{stats:?}");
+    assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
+    let gets = store.gets();
+    read_check(&cached, &uploaded, 0..MIB, &up_bytes).await;
+    assert_eq!(store.gets() - gets, 0, "the uploaded block was evicted");
 }

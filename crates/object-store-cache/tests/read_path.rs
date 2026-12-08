@@ -2190,6 +2190,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
         Tuning {
             block_bytes: BLOCK,
             concurrent_writes: 1,
+            slab_bytes: Some(budget / 4),
             ..Tuning::default()
         },
     )
