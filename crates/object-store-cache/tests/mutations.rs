@@ -30,7 +30,7 @@ use futures::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::testing::{
-    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Tuning, entry_len,
+    self, BlockKey, BlockStore, ObjectKey, SlabStore, StoredMeta, Stream, Tuning, entry_len,
 };
 use object_store_cache::{Cacheable, Error, NodeCache};
 use parking_lot::Mutex;
@@ -513,7 +513,7 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
     };
     let small = key("t/small.vortex", 4096);
     slabs
-        .put(&small, data(40, 4096), &StoredMeta::NONE)
+        .put(&small, data(40, 4096), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put small");
     let del = tmp.path().join("slabs").join("slab-00000000.del");
@@ -527,7 +527,11 @@ async fn write_into_a_discarded_slab_is_not_left_outside_the_budget() {
         let slabs = Arc::clone(&slabs);
         let big = big.clone();
         let bytes = Bytes::from(vec![7u8; usize::try_from(big_len).expect("len")]);
-        tokio::spawn(async move { slabs.put(&big, bytes, &StoredMeta::NONE).await })
+        tokio::spawn(async move {
+            slabs
+                .put(&big, bytes, &StoredMeta::NONE, Stream::Fill)
+                .await
+        })
     };
     poll_until(
         Duration::from_secs(5),

@@ -38,7 +38,8 @@ use bytes::Bytes;
 use chrono::DateTime;
 use futures::StreamExt;
 use object_store_cache::testing::{
-    BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Tuning, entry_len, open_with,
+    BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Stream, Tuning, entry_len,
+    open_with,
 };
 use object_store_cache::{Error as CacheError, NodeCache, NodeCacheConfig};
 
@@ -139,7 +140,7 @@ async fn fill(dir: &Path, entries: u64) -> Result<(), Error> {
             let data = data.clone();
             async move {
                 let (key, meta) = block_key(n);
-                store_ref.put(&key, data, &meta).await
+                store_ref.put(&key, data, &meta, Stream::Fill).await
             }
         })
         .buffer_unordered(PUTS_IN_FLIGHT);

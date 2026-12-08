@@ -39,7 +39,7 @@ use object_store::{
 };
 use object_store_cache::testing::{
     self, BlockHeat, BlockKey, BlockStore, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
-    StoreCounters, StoredMeta, Tuning,
+    StoreCounters, StoredMeta, Stream, Tuning,
 };
 use object_store_cache::{Cacheable, Error, NodeCache, NodeCacheConfig, Space, VolumeSpace};
 use parking_lot::Mutex;
@@ -111,6 +111,7 @@ impl BlockStore for FaultStore {
         key: &BlockKey,
         bytes: Bytes,
         meta: &StoredMeta,
+        stream: Stream,
     ) -> object_store_cache::Result<()> {
         self.puts_started.fetch_add(1, Ordering::SeqCst);
         if self.gate_puts.load(Ordering::SeqCst) {
@@ -124,7 +125,7 @@ impl BlockStore for FaultStore {
         if !self.put_delay.is_zero() {
             tokio::time::sleep(self.put_delay).await;
         }
-        self.inner.put(key, bytes, meta).await
+        self.inner.put(key, bytes, meta, stream).await
     }
     async fn get(&self, key: &BlockKey) -> object_store_cache::Result<Option<Bytes>> {
         if self.slow_gets.load(Ordering::SeqCst) {

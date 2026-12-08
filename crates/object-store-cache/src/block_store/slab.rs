@@ -17,14 +17,16 @@ limitations under the License.
 //! Packed slab files: `<dir>/slabs/slab-<id>.dat`, append-only, each entry in
 //! the shared format (4 KiB header page, then the data padded to 4 KiB).
 //!
-//! - **Writes** reserve an offset in the one active slab under a lock and write
-//!   outside it, so writes run concurrently. A full slab is sealed: once its
-//!   last reserved write completes, its index (`slab-<id>.idx`: the objects its
-//!   entries belong to, and the digest, offset, length and object of every
-//!   entry, with a CRC32C) is written to a temporary name and renamed into
-//!   place.
+//! - **Writes** reserve an offset in their stream's active slab under a lock
+//!   and write outside it, so writes run concurrently. Uploads and read fills
+//!   ([`Stream`]) each append to their own active slab, so a slab of blocks
+//!   written once is reclaimed without the blocks reads filled. A full slab
+//!   is sealed: once its last reserved write completes, its index
+//!   (`slab-<id>.idx`: the objects its entries belong to, and the digest,
+//!   offset, length and object of every entry, with a CRC32C) is written to
+//!   a temporary name and renamed into place.
 //! - **Open** loads every sealed slab's `.idx` (one read per slab) and scans
-//!   a slab without one (the slab active at a crash) from its start, following
+//!   a slab without one (a slab active at a crash) from its start, following
 //!   entry lengths. An entry is listed only if its header, key and data CRC32C
 //!   verify, so a torn entry is never listed, and the scan stops at the first
 //!   entry that does not (a torn write, or a write that failed after
@@ -58,16 +60,18 @@ limitations under the License.
 //! - **Owner only.** The directory is mode `0700` and every file `0600`,
 //!   whatever the process umask.
 //! - **Space** is reclaimed by whole slab: [`BlockStore::reclaim`] drops the
-//!   sealed slabs whose live entries are worth the least per byte of their
-//!   file first, an entry's worth being its length times one plus its
-//!   read-frequency estimate (the oldest slab on ties), with every entry still
-//!   in them. The slabs are weighed once per call, off the async threads, and
-//!   again only once that order is used up. When no sealed slab can go, it
-//!   drops the active slab once no write is pending in it, so a cache that
-//!   stopped writing can still shrink. A slab stays listed, entries and all,
-//!   until its `.dat` is gone, so a removal meanwhile still tombstones its
-//!   entries. There is no compaction (copying live entries out of a mostly
-//!   dead slab).
+//!   slabs with no write pending, sealed or a stream's active one, whose live
+//!   entries are worth the least per byte of their file first, an entry's
+//!   worth being its length times one plus its read-frequency estimate (the
+//!   oldest slab on ties), with every entry still in them. A stream that
+//!   stopped writing so keeps no cold blocks while the other stream's read
+//!   ones go, and a cache that stopped writing can still shrink. The slabs
+//!   are weighed once per call, off the async threads, and again only once
+//!   that order is used up. A slab left with no live entry is deleted at
+//!   once, active or not. A slab stays listed, entries and all, until its
+//!   `.dat` is gone, so a removal meanwhile still tombstones its entries.
+//!   There is no compaction (copying live entries out of a mostly dead
+//!   slab).
 //! - **CPU work runs off the async threads.** Encoding an entry and checking
 //!   its CRC32C run in the same blocking task as the file I/O.
 //! - **Objects.** The store keeps the digests of each object's resident
@@ -78,6 +82,18 @@ limitations under the License.
 //!   table's metadata counts only for objects with a live entry in that slab,
 //!   so a slab whose entries of an object were all removed never lends the
 //!   object an old size or version.
+//! - **One version per object at open.** Slab numbers do not follow write
+//!   order across streams, and offsets within a slab follow reservation, not
+//!   admission, so neither can tell which of two versions the store admitted
+//!   when a crash beat a refused entry's tombstone. An object whose live
+//!   entries name more than one version at open, in any slabs, keeps none of
+//!   them, and nor does one with two copies of a block not both known to be
+//!   of one version: a miss rather than a version the store may have
+//!   refused. Their entries are tombstoned slab by slab before any scanned
+//!   slab's `.idx` is written. A second crash part way through those
+//!   tombstones can leave one version's entries listed at the next open, the
+//!   refused one among them: still one version per object, each entry with
+//!   its own bytes.
 //! - **Format versions.** A slab written by another entry or index version
 //!   is quarantined at open: an `.idx` of another version does not verify,
 //!   and a slab without one whose first entry does not decode is dropped
@@ -104,14 +120,42 @@ use super::codec::{self, HEADER_LEN, entry_len};
 use super::objects::Objects;
 use super::{
     BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
-    StoreCounters, StoredMeta,
+    StoreCounters, StoredMeta, Stream,
 };
 use crate::Result;
 use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu, OtherVersionSnafu};
 use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
-/// Default slab size.
+/// Upper bound of the slab size a budget gets.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
+/// Write streams, each with its own active slab.
+const STREAMS: usize = 2;
+
+/// The slab size of each write stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// Slab size of the upload stream, and of the only stream when
+    /// `one_stream` is set.
+    pub upload_slab_bytes: u64,
+    pub fill_slab_bytes: u64,
+    /// Fills append to the upload stream's slab: every write shares one
+    /// active slab. Only tests and benchmarks set it, to compare with two.
+    #[cfg(any(test, feature = "test-util"))]
+    pub one_stream: bool,
+}
+
+impl Layout {
+    /// Two streams, each with slabs of `slab_bytes`.
+    #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn uniform(slab_bytes: u64) -> Self {
+        Self {
+            upload_slab_bytes: slab_bytes,
+            fill_slab_bytes: slab_bytes,
+            one_stream: false,
+        }
+    }
+}
 /// The block store's subdirectory of the cache directory.
 pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
@@ -172,7 +216,7 @@ type Candidate = (u32, u64, Arc<Vec<IdxEntry>>);
 /// sealed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Takes appends: the active slab.
+    /// Takes appends: a stream's active slab.
     #[default]
     Open,
     /// Takes no more appends; its `.idx` is not written yet.
@@ -183,7 +227,7 @@ enum Phase {
 
 #[derive(Debug, Default)]
 struct SlabState {
-    /// End of the reserved region (active slab only grows it).
+    /// End of the reserved region (only an active slab grows it).
     reserved_end: u64,
     /// Reserved writes not yet finished.
     pending: usize,
@@ -233,12 +277,22 @@ impl SlabState {
 #[derive(Debug, Default)]
 struct Slabs {
     map: BTreeMap<u32, SlabState>,
-    active: Option<u32>,
+    /// The active slab of each stream ([`SlabStore::lane`]).
+    active: [Option<u32>; STREAMS],
     /// The next slab number; past `u32::MAX` no slab can be created.
     next_id: u64,
 }
 
 impl Slabs {
+    /// Stops slab `id` being a stream's active slab.
+    fn deactivate(&mut self, id: u32) {
+        for active in &mut self.active {
+            if *active == Some(id) {
+                *active = None;
+            }
+        }
+    }
+
     /// Ends one write reserved in slab `id`. Returns the slab when that was
     /// the last write of a discarded slab, which leaves the map with it: the
     /// caller stops counting its bytes on disk.
@@ -390,7 +444,10 @@ impl SlabPutHook {
 #[derive(Debug)]
 pub struct SlabStore {
     root: PathBuf,
-    slab_bytes: u64,
+    /// Slab size per lane ([`SlabStore::lane`]).
+    slab_bytes: [u64; STREAMS],
+    #[cfg(any(test, feature = "test-util"))]
+    one_stream: bool,
     /// Shared, so a reclaim weighs slabs off the async threads.
     index: Arc<RwLock<HashMap<Digest, Loc>>>,
     /// Objects with resident blocks.
@@ -448,6 +505,12 @@ impl std::fmt::Debug for ReadHook {
         f.write_str("ReadHook")
     }
 }
+
+/// Hooks an open of a slab directory runs once it has tombstoned the entries
+/// it drops, before it writes the `.idx` of scanned slabs: integration tests
+/// stop the open there.
+#[cfg(feature = "test-util")]
+static SETTLE_HOOKS: Mutex<Vec<(PathBuf, ReadHook)>> = Mutex::new(Vec::new());
 
 /// A put's reserved bytes, counted in [`SlabStore::pending_bytes`] until the
 /// put returns or is dropped.
@@ -766,6 +829,10 @@ fn data_verifies(file: &File, offset: u64, h: &codec::Header) -> std::io::Result
 /// written under its key. The entries after it are dropped, so they are
 /// later misses; the file still counts its whole length on disk.
 ///
+/// An object's metadata is its entries' merged; one whose entries name two
+/// versions is listed with both, so the open drops it (see
+/// [`SlabStore::assemble`]) whichever slabs hold its versions.
+///
 /// A slab whose first header is of another format version is an
 /// [`std::io::ErrorKind::InvalidData`] error, and is quarantined: another
 /// release wrote it, and nothing in it would be listed. A first entry that
@@ -776,7 +843,10 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
     let len = file.metadata()?.len();
     let page_len = HEADER_LEN as u64;
     let mut scanned = Vec::new();
-    let mut objects: HashMap<ObjectKey, (Arc<ObjectKey>, StoredMeta)> = HashMap::new();
+    // Per object: its shared key, its entries' merged metadata, and a version
+    // found to differ from it.
+    let mut objects: HashMap<ObjectKey, (Arc<ObjectKey>, StoredMeta, Option<StoredMeta>)> =
+        HashMap::new();
     let mut offset = 0u64;
     let mut page = vec![0u8; HEADER_LEN];
     while offset + page_len <= len {
@@ -800,19 +870,18 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
         if !dead.contains(&offset) {
             let slot = objects
                 .entry(object.clone())
-                .or_insert_with(|| (Arc::new(object), StoredMeta::NONE));
-            if !meta.is_empty() {
-                slot.1 = meta.clone();
+                .or_insert_with(|| (Arc::new(object), StoredMeta::NONE, None));
+            if !slot.1.same_version(&meta) {
+                slot.2.get_or_insert(meta);
+            } else if !meta.is_empty() {
+                slot.1 = slot.1.merged(&meta);
             }
-            scanned.push((
-                IdxEntry {
-                    digest: key.digest(),
-                    offset,
-                    data_len: u32::try_from(h.data_len).unwrap_or(u32::MAX),
-                    object: Arc::clone(&slot.0),
-                },
-                meta,
-            ));
+            scanned.push(IdxEntry {
+                digest: key.digest(),
+                offset,
+                data_len: u32::try_from(h.data_len).unwrap_or(u32::MAX),
+                object: Arc::clone(&slot.0),
+            });
         }
         offset += entry_len;
     }
@@ -822,25 +891,32 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
             return Err(std::io::ErrorKind::InvalidData.into());
         }
     }
-    let out = scanned
-        .into_iter()
-        .filter_map(|(entry, meta)| {
-            objects
-                .get(&*entry.object)
-                .is_some_and(|(_, chosen)| chosen.same_version(&meta))
-                .then_some(entry)
-        })
-        .collect();
-    let metas = objects
-        .into_values()
-        .filter(|(_, m)| !m.is_empty())
-        .collect();
-    Ok(((out, metas), len))
+    let mut metas = Vec::with_capacity(objects.len());
+    for (key, merged, other) in objects.into_values() {
+        if let Some(other) = other {
+            metas.push((Arc::clone(&key), other));
+        }
+        if !merged.is_empty() {
+            metas.push((key, merged));
+        }
+    }
+    Ok(((scanned, metas), len))
 }
 
-/// One slab found at open: its number, its entries (tombstoned ones
-/// dropped), the metadata of their objects, and its `.dat` file's length.
-type Loaded = (u32, Vec<IdxEntry>, Vec<(Arc<ObjectKey>, StoredMeta)>, u64);
+/// One slab found at open.
+struct Loaded {
+    id: u32,
+    /// Its entries, tombstoned ones dropped.
+    entries: Vec<IdxEntry>,
+    /// The metadata of their objects; two for an object found with two
+    /// versions in a scanned slab.
+    metas: Vec<(Arc<ObjectKey>, StoredMeta)>,
+    /// Its `.dat` file's length.
+    len: u64,
+    /// Scanned for want of an `.idx`: its `.idx` is written once the open
+    /// has settled its entries.
+    scanned: bool,
+}
 
 /// Deletes a slab's files, the `.dat` first. If the `.dat` cannot be deleted,
 /// its `.idx` and `.del` stay too, so the next open quarantines it again
@@ -853,14 +929,11 @@ fn quarantine_slab(root: &Path, id: u32) {
     }
 }
 
-/// One slab's entries, tombstoned ones dropped, the metadata of their
-/// objects, and the length of its `.dat`, whether it was scanned for want of
-/// an `.idx`, and the error writing the `.idx` of a rescanned slab: the rescan
-/// is complete without it, so the slab is served and rescanned again at the
-/// next open. An `.idx` or `.del` that does not verify is an
-/// [`std::io::ErrorKind::InvalidData`] error, and the caller quarantines the
-/// slab; a file that cannot be read is any other error, and fails the open.
-fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool, Option<crate::Error>)> {
+/// One slab, from its `.idx` or by scanning its `.dat`. An `.idx` or `.del`
+/// that does not verify is an [`std::io::ErrorKind::InvalidData`] error, and
+/// the caller quarantines the slab; a file that cannot be read is any other
+/// error, and fails the open.
+fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
     let idx = idx_path(root, id);
     let dat = dat_path(root, id);
     let dead = read_tombstones(root, id).context(IoSnafu {
@@ -885,7 +958,6 @@ fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool, Option<crate::Error>
         }
     };
     let indexed = from_idx.is_some();
-    let mut unindexed = None;
     let ((mut entries, metas), len) = if let Some(listed) = from_idx {
         let len = std::fs::metadata(&dat)
             .context(IoSnafu {
@@ -895,48 +967,31 @@ fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool, Option<crate::Error>
             .len();
         (listed, len)
     } else {
-        let ((entries, metas), len) = scan_slab(&dat, &dead).context(IoSnafu {
+        scan_slab(&dat, &dead).context(IoSnafu {
             action: "scan",
             path: dat,
-        })?;
-        let by_object: HashMap<&ObjectKey, &StoredMeta> =
-            metas.iter().map(|(key, meta)| (&**key, meta)).collect();
-        unindexed = write_idx(root, id, &entries, |object| {
-            by_object
-                .get(object)
-                .map(|meta| (*meta).clone())
-                .unwrap_or_default()
-        })
-        .context(IoSnafu {
-            action: "write",
-            path: idx_path(root, id),
-        })
-        .err();
-        drop(by_object);
-        ((entries, metas), len)
+        })?
     };
     if indexed && !dead.is_empty() {
         entries.retain(|entry| !dead.contains(&entry.offset));
     }
-    Ok(((id, entries, metas, len), !indexed, unindexed))
+    Ok(Loaded {
+        id,
+        entries,
+        metas,
+        len,
+        scanned: !indexed,
+    })
 }
 
-/// The slabs of `ids` that load, how many of them were scanned, and the errors
-/// writing the `.idx` of those rescanned without one being written; a slab
-/// whose files do not verify is quarantined. The first slab that could not be
-/// read is an error, and its files are left in place, since the error may
-/// pass.
-fn load_slabs(root: &Path, ids: &[u32]) -> Result<(Vec<Loaded>, u64, Vec<crate::Error>)> {
+/// The slabs of `ids` that load; a slab whose files do not verify is
+/// quarantined. The first slab that could not be read is an error, and its
+/// files are left in place, since the error may pass.
+fn load_slabs(root: &Path, ids: &[u32]) -> Result<Vec<Loaded>> {
     let mut out = Vec::with_capacity(ids.len());
-    let mut scanned = 0;
-    let mut unindexed = Vec::new();
     for &id in ids {
         match load_slab(root, id) {
-            Ok((loaded, was_scanned, error)) => {
-                out.push(loaded);
-                scanned += u64::from(was_scanned);
-                unindexed.extend(error);
-            }
+            Ok(loaded) => out.push(loaded),
             Err(crate::Error::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::InvalidData =>
             {
@@ -945,7 +1000,70 @@ fn load_slabs(root: &Path, ids: &[u32]) -> Result<(Vec<Loaded>, u64, Vec<crate::
             Err(error) => return Err(error),
         }
     }
-    Ok((out, scanned, unindexed))
+    Ok(out)
+}
+
+/// The entry index, the older copies to tombstone per slab, and the objects
+/// whose copies differ ([`index_copies`]).
+type Indexed = (
+    HashMap<Digest, Loc>,
+    BTreeMap<u32, Vec<u64>>,
+    HashSet<ObjectKey>,
+);
+
+/// True when `meta` names a version: a size, an e-tag or a version id.
+fn names_version(meta: &StoredMeta) -> bool {
+    meta.size.is_some() || meta.e_tag.is_some() || meta.version.is_some()
+}
+
+/// The index of `loaded`'s entries, the older copies of blocks listed in
+/// more than one slab (to tombstone), and the objects with two copies of a
+/// block not known to be of one version.
+///
+/// Copies agree only when both slabs name a version for the object and the
+/// two are the same version: their bytes then match, and the newest slab's
+/// is kept. Otherwise they may hold different bytes: an upload's copy names
+/// no version until the upload completes, so it matches any, and the slab
+/// numbers of two streams do not tell which copy was written last. Such an
+/// object keeps no entry: a miss, never another version's bytes.
+fn index_copies(loaded: &[Loaded]) -> Indexed {
+    let listed: usize = loaded.iter().map(|slab| slab.entries.len()).sum();
+    let mut index: HashMap<Digest, Loc> = HashMap::with_capacity(listed);
+    let mut superseded: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    let mut differing = HashSet::new();
+    let slab_meta = |id: u32, object: &ObjectKey| {
+        // `loaded` is sorted by slab number.
+        loaded
+            .binary_search_by_key(&id, |slab| slab.id)
+            .ok()
+            .and_then(|at| loaded.get(at))
+            .and_then(|slab| slab.metas.iter().find(|(key, _)| **key == *object))
+            .map_or(&StoredMeta::NONE, |(_, meta)| meta)
+    };
+    for slab in loaded {
+        for e in &slab.entries {
+            let old = index.insert(
+                e.digest,
+                Loc {
+                    slab: slab.id,
+                    offset: e.offset,
+                    data_len: e.data_len,
+                    object: Arc::clone(&e.object),
+                },
+            );
+            if let Some(old) = old {
+                let (a, b) = (
+                    slab_meta(old.slab, &e.object),
+                    slab_meta(slab.id, &e.object),
+                );
+                if !(names_version(a) && names_version(b) && a.same_version(b)) {
+                    differing.insert((*e.object).clone());
+                }
+                superseded.entry(old.slab).or_default().push(old.offset);
+            }
+        }
+    }
+    (index, superseded, differing)
 }
 
 impl SlabStore {
@@ -956,15 +1074,26 @@ impl SlabStore {
         self.unindexed_cause.as_deref()
     }
 
-    /// Opens (creating if needed) the layout under `dir` and rebuilds the index
-    /// from the slab indexes, scanning any slab without one. A slab whose
-    /// files do not verify is quarantined (see the module documentation).
+    /// [`Self::open_with_layout`] with two streams of `slab_bytes` slabs.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::open_with_layout`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn open(dir: &Path, slab_bytes: u64) -> Result<Arc<Self>> {
+        Self::open_with_layout(dir, Layout::uniform(slab_bytes)).await
+    }
+
+    /// Opens (creating if needed) the store under `dir`, with a slab size per
+    /// stream, and rebuilds the index from the slab indexes, scanning any
+    /// slab without one. A slab whose files do not verify is quarantined (see
+    /// the module documentation).
     ///
     /// # Errors
     ///
     /// An I/O error creating or listing the slab directory, or reading a
     /// slab's files; the files are kept for the next open.
-    pub async fn open(dir: &Path, slab_bytes: u64) -> Result<Arc<Self>> {
+    pub async fn open_with_layout(dir: &Path, layout: Layout) -> Result<Arc<Self>> {
         let root = dir.join(SLAB_DIR);
         let r = root.clone();
         let ids = tokio::task::spawn_blocking(move || -> Result<Vec<u32>> {
@@ -1024,17 +1153,11 @@ impl SlabStore {
             tasks.push(tokio::task::spawn_blocking(move || load_slabs(&r, &group)));
         }
         let mut loaded = Vec::with_capacity(ids.len());
-        let mut rescanned = 0;
-        let mut unindexed = Vec::new();
         let mut unreadable = None;
         // Every load ends before the open returns, so none runs on after it.
         for t in tasks {
             match t.await.context(JoinSnafu)? {
-                Ok((group, scanned, errors)) => {
-                    loaded.extend(group);
-                    rescanned += scanned;
-                    unindexed.extend(errors);
-                }
+                Ok(group) => loaded.extend(group),
                 Err(error) => unreadable = unreadable.or(Some(error)),
             }
         }
@@ -1042,30 +1165,22 @@ impl SlabStore {
             return Err(error);
         }
         // Building the maps of a full cache of small entries takes seconds of
-        // CPU, so it runs on a blocking thread like the loads.
-        tokio::task::spawn_blocking(move || {
-            Arc::new(Self::assemble(
-                root, slab_bytes, &ids, loaded, rescanned, &unindexed,
-            ))
-        })
-        .await
-        .context(JoinSnafu)
+        // CPU, and settling the slabs writes files, so it runs on a blocking
+        // thread like the loads.
+        tokio::task::spawn_blocking(move || Arc::new(Self::assemble(root, layout, &ids, loaded)))
+            .await
+            .context(JoinSnafu)
     }
 
-    /// The store [`Self::open`] builds from the slabs `loaded` of the slab
-    /// numbers `ids`: the entry index, the object table and the slab table.
-    /// `rescanned` slabs had no `.idx`; `unindexed` are the errors writing the
-    /// `.idx` of rescanned slabs.
-    fn assemble(
-        root: PathBuf,
-        slab_bytes: u64,
-        ids: &[u32],
-        mut loaded: Vec<Loaded>,
-        rescanned: u64,
-        unindexed: &[crate::Error],
-    ) -> Self {
-        loaded.sort_unstable_by_key(|(id, _, _, _)| *id);
+    /// The store [`Self::open_with_layout`] builds from the slabs `loaded` of
+    /// the slab numbers `ids`: the entry index, the object table and the slab
+    /// table. Entries that cannot be trusted are tombstoned first, and only
+    /// then are the `.idx` of scanned slabs written, so a crash in between
+    /// scans them again rather than listing those entries from an `.idx`.
+    fn assemble(root: PathBuf, layout: Layout, ids: &[u32], mut loaded: Vec<Loaded>) -> Self {
+        loaded.sort_unstable_by_key(|slab| slab.id);
         let mut quarantined = (ids.len() - loaded.len()) as u64;
+        let rescanned = loaded.iter().filter(|slab| slab.scanned).count() as u64;
         // Past every slab found, quarantined ones included: a slab whose
         // files could not be deleted keeps its number.
         let mut slabs = Slabs {
@@ -1073,64 +1188,69 @@ impl SlabStore {
             ..Slabs::default()
         };
 
-        // Object metadata, the newest slab's when several slabs list it. A
-        // slab's object table counts only for objects it still holds an
-        // entry of: one whose entries of the object were all removed (an
-        // overwrite's eviction) would otherwise lend the object the size and
-        // version of what it was.
+        // Object metadata, merged over the slabs that list it. A slab's object
+        // table counts only for objects it still holds an entry of: one whose
+        // entries of the object were all removed (an overwrite's eviction)
+        // would otherwise lend the object the size and version of what it
+        // was.
+        //
+        // A crash can leave a refused entry without its tombstone, in either
+        // stream's slab, so neither slab numbers nor offsets tell which
+        // version the store admitted. An object whose entries name more than
+        // one version keeps none: each is tombstoned below, so none comes back
+        // once the slab holding the other version is reclaimed. Comparing
+        // with the merged metadata finds every pair of versions that differ.
         let mut metas: HashMap<ObjectKey, StoredMeta> = HashMap::new();
-        for (_, entries, listed, _) in &loaded {
-            let live: HashSet<&ObjectKey> = entries.iter().map(|e| &*e.object).collect();
-            for (key, meta) in listed {
-                if live.contains(&**key) {
-                    metas.insert((**key).clone(), meta.clone());
+        let mut conflicted: HashSet<ObjectKey> = HashSet::new();
+        for slab in &loaded {
+            let live: HashSet<&ObjectKey> = slab.entries.iter().map(|e| &*e.object).collect();
+            for (key, meta) in &slab.metas {
+                if !live.contains(&**key) {
+                    continue;
+                }
+                match metas.get_mut(&**key) {
+                    Some(seen) if !seen.same_version(meta) => {
+                        conflicted.insert((**key).clone());
+                    }
+                    Some(seen) => *seen = seen.merged(meta),
+                    None => {
+                        metas.insert((**key).clone(), meta.clone());
+                    }
                 }
             }
         }
-        // A crash can leave a refused entry in a newer unsealed slab without
-        // its tombstone. Keep only entries compatible with the newest metadata
-        // chosen for their object, so replay cannot combine object versions.
-        for (_, entries, listed, _) in &mut loaded {
-            let local: HashMap<&ObjectKey, &StoredMeta> =
-                listed.iter().map(|(key, meta)| (&**key, meta)).collect();
-            entries.retain(|entry| {
-                let entry_meta = local
-                    .get(&*entry.object)
-                    .copied()
-                    .unwrap_or(&StoredMeta::NONE);
-                metas
-                    .get(&*entry.object)
-                    .is_none_or(|chosen| chosen.same_version(entry_meta))
-            });
-        }
-        let listed: usize = loaded.iter().map(|(_, entries, _, _)| entries.len()).sum();
-        let mut index: HashMap<Digest, Loc> = HashMap::with_capacity(listed);
-        // Copies of a block listed more than once (a write repeated before its
-        // older copy was tombstoned): the newest is kept, and the others are
-        // tombstoned below, so removing the block later removes every copy.
-        let mut superseded: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
-        for (id, entries, _, _) in &loaded {
-            for e in entries {
-                let old = index.insert(
-                    e.digest,
-                    Loc {
-                        slab: *id,
-                        offset: e.offset,
-                        data_len: e.data_len,
-                        object: Arc::clone(&e.object),
-                    },
-                );
-                if let Some(old) = old {
-                    superseded.entry(old.slab).or_default().push(old.offset);
+        let mut dead: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        let mut index: HashMap<Digest, Loc>;
+        loop {
+            if !conflicted.is_empty() {
+                metas.retain(|key, _| !conflicted.contains(key));
+                for slab in &mut loaded {
+                    slab.entries.retain(|entry| {
+                        let keep = !conflicted.contains(&*entry.object);
+                        if !keep {
+                            dead.entry(slab.id).or_default().push(entry.offset);
+                        }
+                        keep
+                    });
                 }
             }
+            let (built, superseded, differing) = index_copies(&loaded);
+            index = built;
+            if differing.is_empty() {
+                for (id, offsets) in superseded {
+                    dead.entry(id).or_default().extend(offsets);
+                }
+                break;
+            }
+            // Dropping the objects whose copies differ leaves no copies of
+            // theirs, so the next pass finds none.
+            conflicted = differing;
         }
-        if !superseded.is_empty() {
-            // A slab whose superseded copies cannot be tombstoned is
-            // quarantined, so no copy of it can come back once the newer one
-            // is removed.
+        if !dead.is_empty() {
+            // A slab whose dropped entries cannot be tombstoned is
+            // quarantined, so none of them can come back.
             let mut failed = Vec::new();
-            for (id, offsets) in superseded {
+            for (id, offsets) in dead {
                 if append_tombstones(&root, id, &offsets).is_err() {
                     quarantine_slab(&root, id);
                     failed.push(id);
@@ -1138,10 +1258,45 @@ impl SlabStore {
             }
             if !failed.is_empty() {
                 quarantined += failed.len() as u64;
-                loaded.retain(|(id, _, _, _)| !failed.contains(id));
+                loaded.retain(|slab| !failed.contains(&slab.id));
                 index.retain(|_, loc| !failed.contains(&loc.slab));
             }
         }
+        #[cfg(feature = "test-util")]
+        {
+            let hook = SETTLE_HOOKS
+                .lock()
+                .iter()
+                .find(|(dir, _)| *dir == root)
+                .map(|(_, hook)| hook.clone());
+            if let Some(hook) = hook {
+                (hook.0)();
+            }
+        }
+        // A scanned slab whose `.idx` cannot be written is served from the
+        // scan, and scanned again at the next open.
+        let unindexed: Vec<crate::Error> = loaded
+            .iter()
+            .filter(|slab| slab.scanned)
+            .filter_map(|slab| {
+                let by_object: HashMap<&ObjectKey, &StoredMeta> = slab
+                    .metas
+                    .iter()
+                    .map(|(key, meta)| (&**key, meta))
+                    .collect();
+                write_idx(&root, slab.id, &slab.entries, |object| {
+                    by_object
+                        .get(object)
+                        .map(|meta| (*meta).clone())
+                        .unwrap_or_default()
+                })
+                .context(IoSnafu {
+                    action: "write",
+                    path: idx_path(&root, slab.id),
+                })
+                .err()
+            })
+            .collect();
         let mut live: HashMap<u32, u64> = HashMap::new();
         let mut resident = 0u64;
         // Entries of one object in one slab share that slab's key: gather the
@@ -1173,11 +1328,14 @@ impl SlabStore {
             }
         }
         let mut disk = 0u64;
-        for (id, entries, _, file_len) in loaded {
+        for Loaded {
+            id, entries, len, ..
+        } in loaded
+        {
             // A reopened slab is sealed; its size on disk is its file's
             // length, holes, a torn tail and a larger earlier slab size
             // included.
-            let reserved_end = file_len;
+            let reserved_end = len;
             disk += reserved_end;
             slabs.map.insert(
                 id,
@@ -1194,7 +1352,9 @@ impl SlabStore {
         }
         Self {
             root,
-            slab_bytes,
+            slab_bytes: [layout.upload_slab_bytes, layout.fill_slab_bytes],
+            #[cfg(any(test, feature = "test-util"))]
+            one_stream: layout.one_stream,
             index: Arc::new(RwLock::new(index)),
             objects: Arc::new(Mutex::new(objects)),
             slabs: Arc::new(Mutex::new(slabs)),
@@ -1230,6 +1390,19 @@ impl SlabStore {
     #[cfg(feature = "test-util")]
     pub fn set_put_hook(&self, hook: SlabPutHook) {
         *self.put_hook.lock() = hook;
+    }
+
+    /// Installs, or with `None` removes, the hook an open of the cache
+    /// directory `dir` runs between tombstoning the entries it drops and
+    /// writing the `.idx` of scanned slabs.
+    #[cfg(feature = "test-util")]
+    pub fn set_settle_hook(dir: &Path, hook: Option<ReadHook>) {
+        let root = dir.join(SLAB_DIR);
+        let mut hooks = SETTLE_HOOKS.lock();
+        hooks.retain(|(at, _)| *at != root);
+        if let Some(hook) = hook {
+            hooks.push((root, hook));
+        }
     }
 
     /// Installs a hook run before each blocking read.
@@ -1412,9 +1585,7 @@ impl SlabStore {
         }
         let gone = {
             let mut slabs = self.slabs.lock();
-            if slabs.active == Some(id) {
-                slabs.active = None;
-            }
+            slabs.deactivate(id);
             let gone = match slabs.map.get_mut(&id) {
                 Some(s) if s.pending > 0 => {
                     s.seal();
@@ -1440,18 +1611,29 @@ impl SlabStore {
         Ok(())
     }
 
-    /// Deletes a sealed, fully written slab with no live bytes left. Its bytes
+    /// Deletes a slab with no write pending and no live bytes left, sealing
+    /// it if it was a stream's active slab. Its bytes
     /// stay counted until its files are gone (counted as freed before, see
     /// [`DiskUse::start_free`]); if removing them fails, the slab goes back
     /// with nothing live in it, so the next reclaim retries it first.
     async fn delete_if_dead(&self, id: u32) -> Result<()> {
         let dead = {
             let mut slabs = self.slabs.lock();
+            // An active slab too: a stream that stopped writing would
+            // otherwise keep the bytes of its removed entries.
             let dead = slabs
                 .map
                 .get(&id)
-                .is_some_and(|s| s.is_sealed() && s.is_idle() && s.live_bytes == 0);
-            if dead { slabs.map.remove(&id) } else { None }
+                .is_some_and(|s| s.is_idle() && s.live_bytes == 0);
+            if dead {
+                slabs.deactivate(id);
+                slabs.map.remove(&id).map(|mut s| {
+                    s.seal();
+                    s
+                })
+            } else {
+                None
+            }
         };
         let Some(mut state) = dead else {
             return Ok(());
@@ -1492,18 +1674,22 @@ impl SlabStore {
         Ok(())
     }
 
-    /// The sealed slabs a reclaim may take, in the order it takes them: the
-    /// least worth per byte of file first, the oldest on ties. A slab's worth
-    /// is that of its live entries, each entry's data length times one plus
-    /// its read-frequency estimate; a slab of dead entries is worth 0. Weighed
-    /// on a blocking thread: it reads every entry of every candidate.
-    async fn reclaim_order(&self, heat: BlockHeat) -> Result<VecDeque<u32>> {
+    /// The slabs a reclaim may take, sealed or a stream's active one, each
+    /// with no write pending, in the order it takes them: the least worth per
+    /// byte of file first, the oldest on ties. An active slab is weighed like
+    /// a sealed one, so a stream that stopped writing does not keep cold
+    /// blocks while the other stream's read ones go. A slab's worth is that
+    /// of its live entries, each entry's data length times one plus its
+    /// read-frequency estimate; a slab of dead entries is worth 0. Weighed on
+    /// a blocking thread: it reads every entry of every candidate. Each slab
+    /// comes with its length when weighed.
+    async fn reclaim_order(&self, heat: BlockHeat) -> Result<VecDeque<(u32, u64)>> {
         let candidates: Vec<Candidate> = self
             .slabs
             .lock()
             .map
             .iter()
-            .filter(|(_, s)| s.is_sealed() && s.is_idle())
+            .filter(|(_, s)| s.is_idle())
             .map(|(id, s)| (*id, s.reserved_end, Arc::clone(&s.entries)))
             .collect();
         if candidates.is_empty() {
@@ -1527,16 +1713,19 @@ impl SlabStore {
                         })
                         .map(|e| u128::from(e.data_len) * (1 + u128::from(heat(&e.digest))))
                         .sum();
-                    (value, (*disk).max(1), *id)
+                    (value, *disk, *id)
                 })
                 .collect();
             // Value per byte, compared by cross-multiplying.
             weighed.sort_unstable_by(|a, b| {
-                let lhs = a.0.saturating_mul(u128::from(b.1));
-                let rhs = b.0.saturating_mul(u128::from(a.1));
+                let lhs = a.0.saturating_mul(u128::from(b.1.max(1)));
+                let rhs = b.0.saturating_mul(u128::from(a.1.max(1)));
                 lhs.cmp(&rhs).then(a.2.cmp(&b.2))
             });
-            weighed.into_iter().map(|(_, _, id)| id).collect()
+            weighed
+                .into_iter()
+                .map(|(_, disk, id)| (id, disk))
+                .collect()
         })
         .await
         .context(JoinSnafu)
@@ -1557,8 +1746,8 @@ impl SlabStore {
             }
             let mut weighed = false;
             let taken = loop {
-                if let Some(id) = order.pop_front() {
-                    match self.reclaim_slab(Some(id)).await? {
+                if let Some((id, weighed_end)) = order.pop_front() {
+                    match self.reclaim_slab(id, weighed_end).await? {
                         Some(bytes) => break Some(bytes),
                         None => continue,
                     }
@@ -1568,10 +1757,6 @@ impl SlabStore {
                 }
                 weighed = true;
                 order = self.reclaim_order(Arc::clone(heat)).await?;
-            };
-            let taken = match taken {
-                Some(bytes) => Some(bytes),
-                None => self.reclaim_slab(None).await?,
             };
             match taken {
                 Some((freed, evicted)) => {
@@ -1583,43 +1768,38 @@ impl SlabStore {
         }
     }
 
-    /// Reclaims sealed slab `victim`, or the active slab for `None`, dropping
-    /// every entry still in it, if it is still idle (no write pending, no
-    /// other reclaim on it). Taking the active slab lets a cache that writes
-    /// nothing still shrink (another writer filled the volume). Returns the
-    /// slab's bytes on disk and live block bytes evicted, or `None` when it
-    /// cannot be reclaimed now.
-    async fn reclaim_slab(&self, victim: Option<u32>) -> Result<Option<(u64, u64)>> {
-        let (id, size) = {
+    /// Reclaims slab `id`, sealed or a stream's active one, dropping every
+    /// entry still in it, if it is still idle (no write pending, no other
+    /// reclaim on it) and still `weighed_end` long, its length when weighed:
+    /// an active slab written to since may hold blocks worth more.
+    /// Returns the slab's bytes on disk and live block bytes evicted, or
+    /// `None` when it cannot be reclaimed now.
+    async fn reclaim_slab(&self, id: u32, weighed_end: u64) -> Result<Option<(u64, u64)>> {
+        let size = {
             // Marked, so no other reclaim takes it. A sealed slab takes no new
-            // writes. The active slab stops being active in the same step, so
-            // the next write starts a new slab.
+            // writes. An active slab stops being active in the same step, so
+            // its stream's next write starts a new slab.
             let mut slabs = self.slabs.lock();
-            let active = slabs.active;
-            let Some(id) = victim.or(active) else {
-                return Ok(None);
-            };
-            let Some(state) = slabs
-                .map
-                .get_mut(&id)
-                .filter(|s| s.is_idle() && (s.is_sealed() || active == Some(id)))
-            else {
+            let active = slabs.active.contains(&Some(id));
+            let Some(state) = slabs.map.get_mut(&id).filter(|s| {
+                s.is_idle() && (s.is_sealed() || active) && s.reserved_end == weighed_end
+            }) else {
                 return Ok(None);
             };
             state.seal();
             state.reclaiming = true;
             // Idle and sealed, so the length no longer changes.
             let size = state.reserved_end;
-            if active == Some(id) {
-                slabs.active = None;
-            }
-            (id, size)
+            slabs.deactivate(id);
+            size
         };
         self.disk.start_free(size);
         // The files go first, the slab and its entries after: until the `.dat`
         // is gone, a removal still finds the entries and tombstones them, so
         // none comes back at the next open if the delete fails or the process
         // dies first.
+        // A slab whose files stay is left sealed, for a later reclaim; if it
+        // was active it has no `.idx` yet, and the close writes it.
         if let Err(e) = self.drop_files(id).await {
             self.disk.abort_free(size);
             if let Some(s) = self.slabs.lock().map.get_mut(&id) {
@@ -1656,21 +1836,39 @@ impl SlabStore {
         Ok(Some((size, evicted)))
     }
 
-    /// Reserves space for an entry of `entry_len` bytes; returns the
-    /// reservation, the offset, and a slab that was sealed by this call and is
-    /// ready for its `.idx` (no writes pending).
-    fn reserve(&self, entry_len: u64) -> Result<(Reservation, u64, ReadyIdx)> {
+    /// The lane of `stream`: the index of its active slab and slab size.
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(
+            clippy::unused_self,
+            reason = "only the test-only one-stream mode reads `self`"
+        )
+    )]
+    fn lane(&self, stream: Stream) -> usize {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.one_stream {
+            return 0;
+        }
+        match stream {
+            Stream::Upload => 0,
+            Stream::Fill => 1,
+        }
+    }
+
+    /// Reserves space for an entry of `entry_len` bytes in the active slab of
+    /// `lane`; returns the reservation, the offset, and a slab that was sealed
+    /// by this call and is ready for its `.idx` (no writes pending).
+    fn reserve(&self, entry_len: u64, lane: usize) -> Result<(Reservation, u64, ReadyIdx)> {
         let mut slabs = self.slabs.lock();
         let mut ready = None;
-        let fits = slabs
-            .active
+        let fits = slabs.active[lane]
             .and_then(|id| slabs.map.get(&id))
-            .is_some_and(|s| s.reserved_end + entry_len <= self.slab_bytes);
+            .is_some_and(|s| s.reserved_end + entry_len <= self.slab_bytes[lane]);
         if !fits {
             let id = u32::try_from(slabs.next_id)
                 .ok()
                 .context(NoSlabIdSnafu { path: &self.root })?;
-            if let Some(old) = slabs.active.take()
+            if let Some(old) = slabs.active[lane].take()
                 && let Some(s) = slabs.map.get_mut(&old)
             {
                 s.seal();
@@ -1678,9 +1876,9 @@ impl SlabStore {
             }
             slabs.next_id += 1;
             slabs.map.insert(id, SlabState::default());
-            slabs.active = Some(id);
+            slabs.active[lane] = Some(id);
         }
-        let id = slabs.active.unwrap_or_default();
+        let id = slabs.active[lane].unwrap_or_default();
         let state = slabs.map.entry(id).or_default();
         let offset = state.reserved_end;
         state.reserved_end += entry_len;
@@ -2144,14 +2342,22 @@ fn read_separately(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRea
 
 #[async_trait]
 impl BlockStore for SlabStore {
-    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()> {
+    async fn put(
+        &self,
+        key: &BlockKey,
+        bytes: Bytes,
+        meta: &StoredMeta,
+        stream: Stream,
+    ) -> Result<()> {
         let enc = Arc::clone(key.encoded());
         let entry_len = entry_len(bytes.len() as u64);
+        let lane = self.lane(stream);
+        let slab_bytes = self.slab_bytes[lane];
         ensure!(
-            entry_len <= self.slab_bytes,
+            entry_len <= slab_bytes,
             BlockTooLargeSnafu {
                 len: bytes.len(),
-                max: to_usize(self.slab_bytes) - HEADER_LEN,
+                max: to_usize(slab_bytes) - HEADER_LEN,
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
@@ -2169,7 +2375,7 @@ impl BlockStore for SlabStore {
         // blocking write: whatever happens to this future, the reservation
         // ends once the write does. A slab this call sealed gets its index
         // after the write.
-        let (reservation, offset, sealed) = self.reserve(entry_len)?;
+        let (reservation, offset, sealed) = self.reserve(entry_len, lane)?;
         let id = reservation.id;
         // Held to the end of this call, so a caller that admitted the entry
         // counts it once while the call runs.
@@ -2384,8 +2590,7 @@ impl BlockStore for SlabStore {
     }
 
     /// Takes slabs in [`SlabStore::reclaim_order`], weighed once and again
-    /// only once that order is used up; when a fresh order has no slab that
-    /// can go, the active slab, once idle.
+    /// only once that order is used up.
     async fn reclaim(&self, heat: BlockHeat, over: &(dyn Fn() -> bool + Send + Sync)) -> Reclaimed {
         let mut reclaimed = Reclaimed::default();
         reclaimed.error = self.reclaim_into(&heat, over, &mut reclaimed).await.err();
@@ -2425,19 +2630,31 @@ impl BlockStore for SlabStore {
         }
     }
 
-    /// Seals the active slab and writes its `.idx` once its writes finish, so a
-    /// clean reopen reads indexes only.
+    /// Seals every stream's active slab and writes the `.idx` of each sealed
+    /// slab without one once its writes finish (an active slab, or one whose
+    /// reclaim could not remove its files), so a clean reopen reads indexes
+    /// only.
     async fn close(&self) -> Result<()> {
-        let ready = {
+        let ready: Vec<(u32, Arc<Vec<IdxEntry>>)> = {
             let mut slabs = self.slabs.lock();
-            let active = slabs.active.take();
-            active.and_then(|id| {
-                let s = slabs.map.get_mut(&id)?;
-                s.seal();
-                s.take_ready(id)
-            })
+            for id in std::mem::take(&mut slabs.active).into_iter().flatten() {
+                if let Some(s) = slabs.map.get_mut(&id) {
+                    s.seal();
+                }
+            }
+            slabs
+                .map
+                .iter_mut()
+                .filter(|(_, s)| !s.reclaiming)
+                .filter_map(|(id, s)| s.take_ready(*id))
+                .collect()
         };
-        self.persist_idx(ready).await
+        let mut first_err = Ok(());
+        for ready in ready {
+            let persisted = self.persist_idx(Some(ready)).await;
+            first_err = first_err.and(persisted);
+        }
+        first_err
     }
 }
 
@@ -2489,11 +2706,16 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         store
-            .put(&first, Bytes::from(vec![0x51; 512 << 10]), &meta)
+            .put(
+                &first,
+                Bytes::from(vec![0x51; 512 << 10]),
+                &meta,
+                Stream::Fill,
+            )
             .await
             .expect("put short entry");
         store
-            .put(&second, valid.clone(), &meta)
+            .put(&second, valid.clone(), &meta, Stream::Fill)
             .await
             .expect("put valid entry");
         let (a, b) = {
@@ -2562,7 +2784,7 @@ mod tests {
         let (bad, good) = (key(0), key(1));
         for k in [&bad, &good] {
             store
-                .put(k, bytes.clone(), &sized(KEY_OBJECT_SIZE))
+                .put(k, bytes.clone(), &sized(KEY_OBJECT_SIZE), Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -2618,7 +2840,7 @@ mod tests {
         let keys = [key(0), key(1), key(2)];
         for k in &keys {
             store
-                .put(k, bytes.clone(), &sized(KEY_OBJECT_SIZE))
+                .put(k, bytes.clone(), &sized(KEY_OBJECT_SIZE), Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -2669,7 +2891,7 @@ mod tests {
         );
         let key = key(0);
         store
-            .put(&key, bytes.clone(), &sized(KEY_OBJECT_SIZE))
+            .put(&key, bytes.clone(), &sized(KEY_OBJECT_SIZE), Stream::Fill)
             .await
             .expect("put");
         let mut got = store
@@ -2706,12 +2928,17 @@ mod tests {
         let d = k.digest();
         let new = Bytes::from(vec![2u8; 10_000]);
         store
-            .put(&k, Bytes::from(vec![1u8; 10_000]), &StoredMeta::NONE)
+            .put(
+                &k,
+                Bytes::from(vec![1u8; 10_000]),
+                &StoredMeta::NONE,
+                Stream::Fill,
+            )
             .await
             .expect("put");
         let stale = store.index.read().get(&d).cloned().expect("listed");
         store
-            .put(&k, new.clone(), &StoredMeta::NONE)
+            .put(&k, new.clone(), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put again");
         let current = store.index.read().get(&d).cloned().expect("listed");
@@ -2781,6 +3008,7 @@ mod tests {
                     &block(&format!("t/o{i}.vortex"), 0),
                     Bytes::from(vec![1u8; 64]),
                     &StoredMeta::NONE,
+                    Stream::Fill,
                 )
                 .await
                 .expect("put other");
@@ -2798,6 +3026,7 @@ mod tests {
                     &block(path, index),
                     Bytes::from(vec![2u8; 100]),
                     &StoredMeta::NONE,
+                    Stream::Fill,
                 )
                 .await
                 .expect("put");

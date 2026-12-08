@@ -27,7 +27,8 @@ use std::sync::atomic::AtomicUsize;
 use bytes::Bytes;
 use futures::FutureExt;
 use object_store_cache::testing::{
-    BlockKey, BlockStore, ObjectKey, SlabPutEvent, SlabPutHook, SlabStore, StoredMeta, entry_len,
+    BlockKey, BlockStore, Layout, ObjectKey, ReadHook, SlabPutEvent, SlabPutHook, SlabStore,
+    StoredMeta, Stream, entry_len,
 };
 use tokio::sync::Notify;
 
@@ -91,7 +92,7 @@ async fn round_trip_survives_reopen() {
         let store = open(tmp.path()).await;
         for (k, v) in &expected {
             store
-                .put(k, v.clone(), &StoredMeta::NONE)
+                .put(k, v.clone(), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -122,15 +123,25 @@ async fn round_trip_survives_reopen() {
     }
 }
 
+/// The stream of entry `i`: every entry a fill, or, with `both`, uploads and
+/// fills in turn, so both streams' slabs are open.
+fn stream_of(i: u64, both: bool) -> Stream {
+    if both && i.is_multiple_of(2) {
+        Stream::Upload
+    } else {
+        Stream::Fill
+    }
+}
+
 #[tokio::test]
 async fn same_length_corruption_is_a_miss() {
-    {
+    for both in [false, true] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = open(tmp.path()).await;
         let entries: Vec<_> = (0..8).map(|i| (key(i), block(i, MIB))).collect();
-        for (k, v) in &entries {
+        for (i, (k, v)) in (0u64..).zip(&entries) {
             store
-                .put(k, v.clone(), &StoredMeta::NONE)
+                .put(k, v.clone(), &StoredMeta::NONE, stream_of(i, both))
                 .await
                 .expect("put");
         }
@@ -144,18 +155,18 @@ async fn same_length_corruption_is_a_miss() {
 
         assert!(
             store.get(k3).await.expect("get").is_none(),
-            "corrupt block served"
+            "corrupt block served (both={both})"
         );
         assert!(
             store.get(k3).await.expect("get").is_none(),
-            "corrupt block kept"
+            "corrupt block kept (both={both})"
         );
-        assert_eq!(store.counters().corrupt_reads, 1);
+        assert_eq!(store.counters().corrupt_reads, 1, "both={both}");
         for (i, (k, v)) in entries.iter().enumerate() {
             if i != 3 {
                 assert!(
                     same(store.get(k).await.expect("get").as_ref(), v),
-                    "key {i}"
+                    "key {i} (both={both})"
                 );
             }
         }
@@ -172,11 +183,11 @@ async fn digest_collision_is_a_miss() {
         .await
         .expect("open");
     store
-        .put(&key(1), block(1, 4096), &StoredMeta::NONE)
+        .put(&key(1), block(1, 4096), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put");
     store
-        .put(&key(2), block(2, 4096), &StoredMeta::NONE)
+        .put(&key(2), block(2, 4096), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put");
     let (path1, data1) = store.data_location(&key(1)).expect("located");
@@ -213,7 +224,7 @@ async fn truncated_entry_is_a_miss() {
         let store = open(tmp.path()).await;
         let v = block(7, MIB);
         store
-            .put(&key(7), v.clone(), &StoredMeta::NONE)
+            .put(&key(7), v.clone(), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
         let (path, data_at) = locate(tmp.path(), &v);
@@ -232,7 +243,7 @@ async fn interrupted_write_leftovers_are_removed_on_open() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = open(tmp.path()).await;
     store
-        .put(&key(1), block(1, 4096), &StoredMeta::NONE)
+        .put(&key(1), block(1, 4096), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put");
     store.close().await.expect("close");
@@ -253,13 +264,27 @@ async fn interrupted_write_leftovers_are_removed_on_open() {
 
 #[tokio::test]
 async fn unsealed_slab_is_rescanned_and_torn_tail_dropped() {
+    for both in [false, true] {
+        unsealed_slabs_are_rescanned(both).await;
+    }
+}
+
+/// Five entries in unsealed slabs (one, or with `both` one per stream), the
+/// last one torn, and no close: a reopen rescans every unsealed slab and lists
+/// the four whole entries.
+async fn unsealed_slabs_are_rescanned(both: bool) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
         .await
         .expect("open");
     for i in 0..5 {
         store
-            .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+            .put(
+                &key(i),
+                block(i, 100_000),
+                &StoredMeta::NONE,
+                stream_of(i, both),
+            )
             .await
             .expect("put");
     }
@@ -276,12 +301,20 @@ async fn unsealed_slab_is_rescanned_and_torn_tail_dropped() {
         .await
         .expect("reopen");
     assert!(tmp.path().join("slabs").join("slab-00000000.idx").exists());
-    assert_eq!(store.len(), 4);
+    assert_eq!(
+        store.counters().rescanned_slabs,
+        if both { 2 } else { 1 },
+        "both={both}"
+    );
+    assert_eq!(store.len(), 4, "both={both}");
     for i in 0..4 {
-        assert!(same(
-            store.get(&key(i)).await.expect("get").as_ref(),
-            &block(i, 100_000)
-        ));
+        assert!(
+            same(
+                store.get(&key(i)).await.expect("get").as_ref(),
+                &block(i, 100_000)
+            ),
+            "key {i} (both={both})"
+        );
     }
     assert!(store.get(&key(4)).await.expect("get").is_none());
     assert_eq!(store.counters().corrupt_reads, 0);
@@ -301,7 +334,7 @@ async fn slab_torn_in_its_first_entry_is_not_quarantined() {
             .expect("open");
         for i in 0..4 {
             store
-                .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+                .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -340,7 +373,7 @@ async fn slab_torn_in_its_first_entry_is_not_quarantined() {
         }
         // The store keeps working.
         store
-            .put(&key(9), block(9, 4096), &StoredMeta::NONE)
+            .put(&key(9), block(9, 4096), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put after reopen");
         assert!(same(
@@ -361,7 +394,7 @@ async fn torn_tail_is_not_relisted() {
     let store = SlabStore::open(tmp.path(), slab).await.expect("open");
     for i in 0..5 {
         store
-            .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+            .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
     }
@@ -401,7 +434,7 @@ async fn removed_entry_stays_removed_after_restart() {
             .expect("open");
         for i in 0..6 {
             store
-                .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+                .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -431,7 +464,7 @@ async fn removed_entry_stays_removed_after_restart() {
             .await
             .expect("reopen");
         store
-            .put(&key(4), block(4, 100_000), &StoredMeta::NONE)
+            .put(&key(4), block(4, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put again");
         store.close().await.expect("close");
@@ -454,7 +487,12 @@ async fn slab_reclaim_drops_the_emptiest_slab() {
     let store = SlabStore::open(tmp.path(), MIB as u64).await.expect("open");
     for i in 0..12 {
         store
-            .put(&key(i), block(i, 256 << 10), &StoredMeta::NONE)
+            .put(
+                &key(i),
+                block(i, 256 << 10),
+                &StoredMeta::NONE,
+                Stream::Fill,
+            )
             .await
             .expect("put");
     }
@@ -501,7 +539,7 @@ async fn holes_in_unsealed_slab_drop_later_entries_and_disk_matches_files() {
         .expect("open");
     for i in 0..5 {
         store
-            .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+            .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
     }
@@ -550,7 +588,7 @@ async fn encoded_entry(k: &BlockKey, data: &Bytes) -> Vec<u8> {
         .await
         .expect("open scratch store");
     store
-        .put(k, data.clone(), &StoredMeta::NONE)
+        .put(k, data.clone(), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put");
     let (path, data_at) = store.data_location(k).expect("located");
@@ -576,12 +614,12 @@ async fn stray_header_in_a_hole_is_not_an_entry() {
         .await
         .expect("open");
     store
-        .put(&key(0), payload.clone(), &StoredMeta::NONE)
+        .put(&key(0), payload.clone(), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put 0");
     for i in 1..5 {
         store
-            .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+            .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
     }
@@ -613,7 +651,7 @@ async fn stray_header_in_a_hole_is_not_an_entry() {
         .expect("open");
     for i in 0..5 {
         store
-            .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+            .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
     }
@@ -672,7 +710,7 @@ async fn torn_tombstone_tail_does_not_hide_later_removals() {
             .expect("open");
         for i in 0..6 {
             store
-                .put(&key(i), block(i, 100_000), &StoredMeta::NONE)
+                .put(&key(i), block(i, 100_000), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -757,7 +795,7 @@ async fn tombstone_racing_reclaim_leaves_no_sidecar() {
     ];
     for (i, k) in keys.iter().enumerate() {
         store
-            .put(k, block(i as u64, len), &StoredMeta::NONE)
+            .put(k, block(i as u64, len), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
     }
@@ -829,15 +867,15 @@ async fn second_copy_of_a_key_stays_removed_after_restart() {
             .expect("open");
         // Two physical copies of key 0 (a put written again), then key 1.
         store
-            .put(&key(0), block(0, 100_000), &StoredMeta::NONE)
+            .put(&key(0), block(0, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put 0");
         store
-            .put(&key(0), block(0, 100_000), &StoredMeta::NONE)
+            .put(&key(0), block(0, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put 0 again");
         store
-            .put(&key(1), block(1, 100_000), &StoredMeta::NONE)
+            .put(&key(1), block(1, 100_000), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put 1");
         if sealed {
@@ -900,7 +938,7 @@ async fn reclaimed_slab_descriptor_is_not_cached() {
             .expect("open");
         for i in 0..slabs {
             store
-                .put(&key(i), block(i, len), &StoredMeta::NONE)
+                .put(&key(i), block(i, len), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -959,7 +997,7 @@ async fn reopen_with_smaller_slab_size_accounts_whole_files() {
             .expect("open");
         for i in 0..6 {
             store
-                .put(&key(i), block(i, MIB), &StoredMeta::NONE)
+                .put(&key(i), block(i, MIB), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -996,7 +1034,12 @@ async fn failed_reclaim_keeps_the_slab_accounted_and_retries() {
     let store = SlabStore::open(tmp.path(), MIB as u64).await.expect("open");
     for i in 0..12 {
         store
-            .put(&key(i), block(i, 256 << 10), &StoredMeta::NONE)
+            .put(
+                &key(i),
+                block(i, 256 << 10),
+                &StoredMeta::NONE,
+                Stream::Fill,
+            )
             .await
             .expect("put");
     }
@@ -1039,14 +1082,16 @@ async fn failed_index_write_does_not_leak_the_reservation() {
         .await
         .expect("open");
     store
-        .put(&key(0), block(0, len), &StoredMeta::NONE)
+        .put(&key(0), block(0, len), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put 0");
 
     // The index write of slab 0 fails: its temporary name is a directory.
     let blocker = tmp.path().join("slabs").join("slab-00000000.idx.tmp");
     std::fs::create_dir(&blocker).expect("block the index write");
-    let second = store.put(&key(1), block(1, len), &StoredMeta::NONE).await;
+    let second = store
+        .put(&key(1), block(1, len), &StoredMeta::NONE, Stream::Fill)
+        .await;
     assert!(
         second.is_err(),
         "put with a failing index write: {second:?}"
@@ -1054,7 +1099,7 @@ async fn failed_index_write_does_not_leak_the_reservation() {
     std::fs::remove_dir(&blocker).expect("restore");
 
     store
-        .put(&key(2), block(2, len), &StoredMeta::NONE)
+        .put(&key(2), block(2, len), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put 2");
     store.close().await.expect("close");
@@ -1089,13 +1134,15 @@ async fn failed_index_rename_leaves_no_temporary() {
         .expect("open");
     let slabs = tmp.path().join("slabs");
     store
-        .put(&key(0), block(0, len), &StoredMeta::NONE)
+        .put(&key(0), block(0, len), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put 0");
     for i in 1..=3u64 {
         let blocker = slabs.join(format!("slab-{:08}.idx", i - 1));
         std::fs::create_dir(&blocker).expect("block the index rename");
-        let sealing = store.put(&key(i), block(i, len), &StoredMeta::NONE).await;
+        let sealing = store
+            .put(&key(i), block(i, len), &StoredMeta::NONE, Stream::Fill)
+            .await;
         assert!(
             sealing.is_err(),
             "put {i} with a failing index: {sealing:?}"
@@ -1126,7 +1173,7 @@ async fn cancelled_put_does_not_leak_the_reservation() {
         .await
         .expect("open");
     store
-        .put(&key(0), block(0, len), &StoredMeta::NONE)
+        .put(&key(0), block(0, len), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put 0");
 
@@ -1134,7 +1181,7 @@ async fn cancelled_put_does_not_leak_the_reservation() {
     let mut cancelled = false;
     for i in 1..20 {
         if store
-            .put(&key(i), block(i, len), &StoredMeta::NONE)
+            .put(&key(i), block(i, len), &StoredMeta::NONE, Stream::Fill)
             .now_or_never()
             .is_none()
         {
@@ -1173,7 +1220,7 @@ async fn index_write_racing_reclaim_leaves_no_orphan_index() {
         .await
         .expect("open");
     store
-        .put(&key(0), block(0, len), &StoredMeta::NONE)
+        .put(&key(0), block(0, len), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put 0");
 
@@ -1189,7 +1236,11 @@ async fn index_write_racing_reclaim_leaves_no_orphan_index() {
     // The second put seals slab 0; its index write waits on the pipe.
     let writer = {
         let store = Arc::clone(&store);
-        tokio::spawn(async move { store.put(&key(1), block(1, len), &StoredMeta::NONE).await })
+        tokio::spawn(async move {
+            store
+                .put(&key(1), block(1, len), &StoredMeta::NONE, Stream::Fill)
+                .await
+        })
     };
     // Reclaim slab 0 while its index write waits. Slab 0 is sealed once the
     // second put has started slab 1 (until then, slab 0 is the active slab,
@@ -1252,7 +1303,9 @@ async fn slab_id_at_u32_max_does_not_overflow() {
         .await
         .expect("open with a slab numbered u32::MAX");
     // No slab number is left for a new slab: the put fails, nothing panics.
-    let put = store.put(&key(1), block(1, 4096), &StoredMeta::NONE).await;
+    let put = store
+        .put(&key(1), block(1, 4096), &StoredMeta::NONE, Stream::Fill)
+        .await;
     assert!(
         matches!(&put, Err(object_store_cache::Error::NoSlabId { path }) if *path == tmp.path().join("slabs")),
         "{put:?}"
@@ -1282,7 +1335,7 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
         let store = SlabStore::open(tmp.path(), slab).await.expect("open");
         for i in 0..9 {
             store
-                .put(&key(i), block(i, len), &StoredMeta::NONE)
+                .put(&key(i), block(i, len), &StoredMeta::NONE, Stream::Fill)
                 .await
                 .expect("put");
         }
@@ -1332,7 +1385,8 @@ async fn untombstonable_superseded_copy_quarantines_only_its_slab() {
     // Two slabs list the same block (a write repeated before the older copy
     // was tombstoned). Open tombstones the older copy; when that append
     // fails, the older copy's slab is dropped instead of failing the open,
-    // and the newer copy is served.
+    // and the newer copy is served. The copies name one version, so open keeps
+    // one rather than dropping both as a conflict.
     let tmp = tempfile::tempdir().expect("tempdir");
     let v = block(1, 4096);
     {
@@ -1340,7 +1394,7 @@ async fn untombstonable_superseded_copy_quarantines_only_its_slab() {
             .await
             .expect("open");
         store
-            .put(&key(1), v.clone(), &StoredMeta::NONE)
+            .put(&key(1), v.clone(), &e_tag("A"), Stream::Fill)
             .await
             .expect("put");
         store.close().await.expect("close");
@@ -1392,16 +1446,18 @@ async fn failed_superseded_copy_tombstone_never_brings_the_copy_back() {
         .expect("open slab store");
     let (k, other) = (key(1), key(2));
     store
-        .put(&k, block(1, LEN), &StoredMeta::NONE)
+        .put(&k, block(1, LEN), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put the first copy");
     store
-        .put(&other, block(3, LEN), &StoredMeta::NONE)
+        .put(&other, block(3, LEN), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put another block");
     let del = tmp.path().join("slabs").join("slab-00000000.del");
     std::fs::create_dir(&del).expect("block slab 0's tombstone file");
-    let superseded = store.put(&k, block(2, LEN), &StoredMeta::NONE).await;
+    let superseded = store
+        .put(&k, block(2, LEN), &StoredMeta::NONE, Stream::Fill)
+        .await;
     store.remove(&k).await.expect("remove the newer copy");
     assert_eq!(store.get(&k).await.expect("get"), None);
     drop(store);
@@ -1436,10 +1492,12 @@ async fn put_of_another_version_is_refused() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = open(tmp.path()).await;
     store
-        .put(&key(0), block(0, 1000), &e_tag("A"))
+        .put(&key(0), block(0, 1000), &e_tag("A"), Stream::Fill)
         .await
         .expect("put of A");
-    let refused = store.put(&key(1), block(1, 1000), &e_tag("B")).await;
+    let refused = store
+        .put(&key(1), block(1, 1000), &e_tag("B"), Stream::Fill)
+        .await;
     assert!(
         matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
         "a put of B beside blocks of A: {refused:?}"
@@ -1450,27 +1508,31 @@ async fn put_of_another_version_is_refused() {
         ..e_tag("A")
     };
     store
-        .put(&key(1), block(1, 1000), &versioned("1"))
+        .put(&key(1), block(1, 1000), &versioned("1"), Stream::Fill)
         .await
         .expect("a put of A that adds a version");
     store
-        .put(&key(2), block(2, 1000), &StoredMeta::NONE)
+        .put(&key(2), block(2, 1000), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("a put that names no version");
-    let refused = store.put(&key(3), block(3, 1000), &versioned("2")).await;
+    let refused = store
+        .put(&key(3), block(3, 1000), &versioned("2"), Stream::Fill)
+        .await;
     assert!(
         matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
         "a put of another version id: {refused:?}"
     );
     // Another object (key 16 is block 0 of the next file) has its own version.
     store
-        .put(&key(16), block(16, 1000), &e_tag("B"))
+        .put(&key(16), block(16, 1000), &e_tag("B"), Stream::Fill)
         .await
         .expect("another object");
     drop(store);
 
     let store = open(tmp.path()).await;
-    let refused = store.put(&key(3), block(3, 1000), &e_tag("B")).await;
+    let refused = store
+        .put(&key(3), block(3, 1000), &e_tag("B"), Stream::Fill)
+        .await;
     assert!(
         matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
         "after a reopen: {refused:?}"
@@ -1480,7 +1542,7 @@ async fn put_of_another_version_is_refused() {
         .await
         .expect("remove the object");
     store
-        .put(&key(3), block(3, 1000), &e_tag("B"))
+        .put(&key(3), block(3, 1000), &e_tag("B"), Stream::Fill)
         .await
         .expect("once removed, another version may be written");
     assert_eq!(store.len(), 2, "block 3 of B and the other object");
@@ -1493,7 +1555,7 @@ async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = open(tmp.path()).await;
     store
-        .put(&key(0), block(0, 1000), &e_tag("A"))
+        .put(&key(0), block(0, 1000), &e_tag("A"), Stream::Fill)
         .await
         .expect("put of A");
     store
@@ -1504,10 +1566,13 @@ async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
                 version: Some("2".to_string()),
                 ..StoredMeta::NONE
             },
+            Stream::Fill,
         )
         .await
         .expect("a put naming only a version id");
-    let refused = store.put(&key(2), block(2, 1000), &e_tag("B")).await;
+    let refused = store
+        .put(&key(2), block(2, 1000), &e_tag("B"), Stream::Fill)
+        .await;
     assert!(
         matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
         "a put of B beside blocks of A: {refused:?}"
@@ -1516,40 +1581,39 @@ async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
 }
 
 /// A process can stop after a different-version entry reaches the unsealed
-/// slab but before its refusal tombstone is durable. Reopening may retain one
-/// version or the other, but it must never list blocks from both as one object.
+/// slab but before its refusal tombstone is durable. Reopening lists neither
+/// version: the slab's order cannot tell which one was admitted.
 #[tokio::test]
 async fn refused_entry_without_its_tombstone_cannot_mix_versions_after_reopen() {
-    refused_entry_crash_lists_one_version(8 * MIB as u64, &e_tag("A"), &e_tag("B")).await;
+    refused_entry_crash_lists_no_version(8 * MIB as u64, &e_tag("A"), &e_tag("B")).await;
 }
 
 /// As above, with each entry in its own slab: the refused entry and the
 /// listed one are in different slabs, both rescanned at the reopen.
 #[tokio::test]
 async fn refused_entry_in_another_slab_cannot_mix_versions_after_reopen() {
-    refused_entry_crash_lists_one_version(entry_len(1000), &e_tag("A"), &e_tag("B")).await;
+    refused_entry_crash_lists_no_version(entry_len(1000), &e_tag("A"), &e_tag("B")).await;
 }
 
 /// The same for two versions that differ only in size: the size is part of
 /// the version, so an object lists blocks of one size, in one slab and in
 /// two.
 #[tokio::test]
-async fn different_size_versions_on_disk_list_one() {
+async fn different_size_versions_on_disk_list_none() {
     let sized = |size: u64| StoredMeta {
         size: Some(size),
         ..StoredMeta::NONE
     };
     for slab_bytes in [8 * MIB as u64, entry_len(1000)] {
-        refused_entry_crash_lists_one_version(slab_bytes, &sized(16 * MIB as u64), &sized(17))
-            .await;
+        refused_entry_crash_lists_no_version(slab_bytes, &sized(16 * MIB as u64), &sized(17)).await;
     }
 }
 
 /// Block 1 of version `b` is written, then block 0 of version `a` is put and
 /// listed, then `b`'s entry is refused and the process stops before its
 /// tombstone is written. Reopens `slab_bytes` slabs and checks that the
-/// object lists blocks of one version, each with its own bytes.
-async fn refused_entry_crash_lists_one_version(slab_bytes: u64, a: &StoredMeta, b: &StoredMeta) {
+/// object lists no block of either version.
+async fn refused_entry_crash_lists_no_version(slab_bytes: u64, a: &StoredMeta, b: &StoredMeta) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = SlabStore::open(tmp.path(), slab_bytes)
         .await
@@ -1586,10 +1650,13 @@ async fn refused_entry_crash_lists_one_version(slab_bytes: u64, a: &StoredMeta, 
     let writing_b = tokio::spawn({
         let store = Arc::clone(&store);
         let b = b.clone();
-        async move { store.put(&key(1), block(1, 1000), &b).await }
+        async move { store.put(&key(1), block(1, 1000), &b, Stream::Fill).await }
     });
     written_reached.notified().await;
-    store.put(&key(0), block(0, 1000), a).await.expect("put A");
+    store
+        .put(&key(0), block(0, 1000), a, Stream::Fill)
+        .await
+        .expect("put A");
     release_written.notify_one();
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -1608,20 +1675,36 @@ async fn refused_entry_crash_lists_one_version(slab_bytes: u64, a: &StoredMeta, 
     let reopened = SlabStore::open(tmp.path(), slab_bytes)
         .await
         .expect("reopen slab store");
-    let resident: Vec<u64> = (0..=1).filter(|i| reopened.contains(&key(*i))).collect();
-    assert!(
-        resident == [0] || resident == [1],
-        "one reopened object must contain blocks of only A or only B: {resident:?}"
+    assert_no_version_listed(&*reopened, &[key(0), key(1)]).await;
+}
+
+/// No block of `keys`' object is listed or served, and the object has no
+/// record.
+async fn assert_no_version_listed(store: &dyn BlockStore, keys: &[BlockKey]) {
+    let resident: Vec<u64> = keys
+        .iter()
+        .filter(|k| store.contains(k))
+        .map(BlockKey::index)
+        .collect();
+    assert_eq!(
+        resident,
+        Vec::<u64>::new(),
+        "an object found with two versions keeps no block"
     );
-    for i in resident {
+    for k in keys {
         assert!(
-            same(
-                reopened.get(&key(i)).await.expect("get").as_ref(),
-                &block(i, 1000)
-            ),
-            "resident block {i} retains its own version's bytes"
+            store.get(k).await.expect("get").is_none(),
+            "block {} served",
+            k.index()
         );
     }
+    let object = keys[0].object();
+    assert_eq!(store.resident_blocks(object), 0);
+    assert_eq!(
+        store.object_info(&object.store, &object.path, object.block_size),
+        None,
+        "the object keeps no metadata"
+    );
 }
 
 /// Puts of two versions of one object racing each other: the blocks listed
@@ -1635,7 +1718,9 @@ async fn racing_puts_of_two_versions_list_one() {
         let store = Arc::clone(&store);
         tokio::spawn(async move {
             let meta = e_tag(if i % 2 == 0 { "A" } else { "B" });
-            store.put(&key(i), block(i, 100_000), &meta).await
+            store
+                .put(&key(i), block(i, 100_000), &meta, Stream::Fill)
+                .await
         })
     });
     let results = futures::future::join_all(puts).await;
@@ -1682,7 +1767,7 @@ async fn reclaim_counts_bytes_freed_before_the_files_go() {
         .expect("open");
     for i in 0..6 {
         store
-            .put(&key(i), block(i, len), &StoredMeta::NONE)
+            .put(&key(i), block(i, len), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
     }
@@ -1737,7 +1822,12 @@ async fn blocks_are_served_only_for_the_size_their_object_holds() {
     let blocks = [block(0, MIB), block(1, MIB), block(2, 10)];
     for (i, bytes) in blocks.iter().enumerate() {
         store
-            .put(&key(i as u64), bytes.clone(), &StoredMeta::NONE)
+            .put(
+                &key(i as u64),
+                bytes.clone(),
+                &StoredMeta::NONE,
+                Stream::Fill,
+            )
             .await
             .expect("put");
     }
@@ -1786,11 +1876,20 @@ async fn removed_entries_lend_no_metadata_at_open() {
         size: Some(1000),
         ..StoredMeta::NONE
     };
-    store.put(&p, block(0, 1000), &old).await.expect("put p");
+    store
+        .put(&p, block(0, 1000), &old, Stream::Fill)
+        .await
+        .expect("put p");
     // Another object keeps the first slab live once p's entry is removed.
-    store.put(&r, block(3, 1000), &old).await.expect("put r");
+    store
+        .put(&r, block(3, 1000), &old, Stream::Fill)
+        .await
+        .expect("put r");
     // Seals the first slab: its index names p with size and e-tag.
-    store.put(&q, block(1, 1000), &old).await.expect("put q");
+    store
+        .put(&q, block(1, 1000), &old, Stream::Fill)
+        .await
+        .expect("put q");
     assert_eq!(
         slab_files(tmp.path(), "idx").len(),
         1,
@@ -1801,7 +1900,7 @@ async fn removed_entries_lend_no_metadata_at_open() {
         .await
         .expect("remove p");
     store
-        .put(&p, block(2, 1000), &StoredMeta::NONE)
+        .put(&p, block(2, 1000), &StoredMeta::NONE, Stream::Fill)
         .await
         .expect("put p without a size");
     store.close().await.expect("close");
@@ -1843,9 +1942,12 @@ async fn rewritten_only_block_keeps_the_object_metadata() {
     let bytes = block(5, 1000);
     {
         let store = open(tmp.path()).await;
-        store.put(&k, bytes.clone(), &full).await.expect("fill");
         store
-            .put(&k, bytes.clone(), &upload)
+            .put(&k, bytes.clone(), &full, Stream::Fill)
+            .await
+            .expect("fill");
+        store
+            .put(&k, bytes.clone(), &upload, Stream::Upload)
             .await
             .expect("upload copy");
         let info = store
@@ -1860,4 +1962,626 @@ async fn rewritten_only_block_keeps_the_object_metadata() {
         .expect("the object holds a block after the reopen");
     assert_eq!(*info.meta, full, "metadata after the reopen");
     assert!(same(store.get(&k).await.expect("get").as_ref(), &bytes));
+}
+
+/// Notifies `reached` when a put of `meta` has written its entry, then holds
+/// it until `release`, before its entry is listed or refused.
+#[derive(Clone)]
+struct HeldPut {
+    meta: StoredMeta,
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl HeldPut {
+    fn new(meta: StoredMeta) -> Self {
+        Self {
+            meta,
+            reached: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+}
+
+/// A put hook that holds each put of `held` at its written entry, and stops
+/// a refused put for good, notifying `refused`: a process killed before the
+/// refusal's tombstone.
+fn hold_puts(held: Vec<HeldPut>, refused: Arc<Notify>) -> SlabPutHook {
+    SlabPutHook(Some(Arc::new(move |event| {
+        let held = held.clone();
+        let refused = Arc::clone(&refused);
+        async move {
+            match event {
+                SlabPutEvent::Written(meta) => {
+                    if let Some(h) = held.iter().find(|h| h.meta == meta) {
+                        h.reached.notify_one();
+                        h.release.notified().await;
+                    }
+                }
+                SlabPutEvent::Refused => {
+                    refused.notify_one();
+                    futures::future::pending::<()>().await;
+                }
+            }
+        }
+        .boxed()
+    })))
+}
+
+/// Version A is written to the fill stream and version B of the same object
+/// to the upload stream, B's put passing admission before A is listed. A is
+/// listed, B is refused, and the process stops before B's tombstone, in
+/// both slab-number orders: B's slab after A's (`b_reserved_first` false), or
+/// before it. Slab numbers follow reservation, not admission, so after a
+/// reopen the object lists neither version, and still none after a second.
+#[tokio::test]
+async fn refused_version_in_either_stream_keeps_no_entries_after_reopen() {
+    for b_reserved_first in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+            .await
+            .expect("open slab store");
+        let (a, b) = (HeldPut::new(e_tag("A")), HeldPut::new(e_tag("B")));
+        let refused = Arc::new(Notify::new());
+        store.set_put_hook(hold_puts(vec![a.clone(), b.clone()], Arc::clone(&refused)));
+        let start = |k: BlockKey, held: &HeldPut, stream: Stream| {
+            let store = Arc::clone(&store);
+            let meta = held.meta.clone();
+            tokio::spawn(async move { store.put(&k, block(k.index(), 1000), &meta, stream).await })
+        };
+        // Each put reserves its slab before it reaches its hold.
+        let (putting_a, putting_b) = if b_reserved_first {
+            let putting_b = start(key(1), &b, Stream::Upload);
+            b.reached.notified().await;
+            let putting_a = start(key(0), &a, Stream::Fill);
+            a.reached.notified().await;
+            (putting_a, putting_b)
+        } else {
+            let putting_a = start(key(0), &a, Stream::Fill);
+            a.reached.notified().await;
+            let putting_b = start(key(1), &b, Stream::Upload);
+            b.reached.notified().await;
+            (putting_a, putting_b)
+        };
+        a.release.notify_one();
+        putting_a.await.expect("join").expect("put of A");
+        let a_slab = store.data_location(&key(0)).expect("A listed").0;
+        let first_slab = slab_dir(tmp.path()).join("slab-00000000.dat");
+        assert_eq!(
+            a_slab == first_slab,
+            !b_reserved_first,
+            "A's slab is {a_slab:?} (b_reserved_first={b_reserved_first})"
+        );
+        b.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), refused.notified())
+            .await
+            .expect("B's entry was refused");
+        assert!(
+            slab_files(tmp.path(), "del").is_empty(),
+            "the refused entry has not reached its tombstone"
+        );
+        putting_b.abort();
+        assert!(putting_b.await.expect_err("aborted put").is_cancelled());
+        drop(store);
+
+        for round in 0..2 {
+            let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+                .await
+                .expect("reopen slab store");
+            if round == 0 {
+                assert_eq!(reopened.counters().rescanned_slabs, 2);
+            }
+            assert_no_version_listed(&*reopened, &[key(0), key(1)]).await;
+            drop(reopened);
+        }
+        assert_eq!(
+            slab_files(tmp.path(), "del").len(),
+            2,
+            "both versions' entries are tombstoned (b_reserved_first={b_reserved_first})"
+        );
+    }
+}
+
+/// Uploads and fills append to separate slabs; with one stream they share
+/// one.
+#[tokio::test]
+async fn uploads_and_fills_land_in_different_slabs() {
+    for one_stream in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SlabStore::open_with_layout(
+            tmp.path(),
+            Layout {
+                one_stream,
+                ..Layout::uniform(8 * MIB as u64)
+            },
+        )
+        .await
+        .expect("open");
+        for i in 0..4 {
+            store
+                .put(
+                    &key(i),
+                    block(i, 1000),
+                    &StoredMeta::NONE,
+                    stream_of(i, true),
+                )
+                .await
+                .expect("put");
+        }
+        let slab = |i: u64| store.data_location(&key(i)).expect("listed").0;
+        assert_eq!(slab(0), slab(2), "uploads share their stream's slab");
+        assert_eq!(slab(1), slab(3), "fills share their stream's slab");
+        assert_eq!(
+            slab(0) == slab(1),
+            one_stream,
+            "upload in {:?}, fill in {:?} (one_stream={one_stream})",
+            slab(0),
+            slab(1)
+        );
+    }
+}
+
+/// A clean close seals both streams' active slabs and writes their indexes,
+/// so the reopen scans nothing.
+#[tokio::test]
+async fn close_with_both_streams_open_rescans_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    for i in 0..2 {
+        store
+            .put(
+                &key(i),
+                block(i, 1000),
+                &StoredMeta::NONE,
+                stream_of(i, true),
+            )
+            .await
+            .expect("put");
+    }
+    store.close().await.expect("close");
+    drop(store);
+    let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("reopen");
+    let counters = reopened.counters();
+    assert_eq!(
+        (counters.slabs_at_open, counters.rescanned_slabs),
+        (2, 0),
+        "{counters:?}"
+    );
+    for i in 0..2 {
+        assert!(same(
+            reopened.get(&key(i)).await.expect("get").as_ref(),
+            &block(i, 1000)
+        ));
+    }
+}
+
+/// With no sealed slab, a reclaim takes the active slab with no write
+/// pending, never one a write is still pending in: with the upload slab busy
+/// and the fill slab idle, the fill slab goes; with both busy, nothing goes
+/// and nothing fails. The held writes then complete and are listed.
+#[tokio::test]
+async fn reclaim_takes_the_idle_active_slab_not_the_busy_one() {
+    for fill_busy in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+            .await
+            .expect("open");
+        let (upload, fill) = (HeldPut::new(e_tag("U")), HeldPut::new(e_tag("F")));
+        let filled = key(16);
+        store
+            .put(&filled, block(16, 1000), &e_tag("idle"), Stream::Fill)
+            .await
+            .expect("fill");
+        store.set_put_hook(hold_puts(
+            vec![upload.clone(), fill.clone()],
+            Arc::new(Notify::new()),
+        ));
+        let start = |k: BlockKey, held: &HeldPut, stream: Stream| {
+            let store = Arc::clone(&store);
+            let meta = held.meta.clone();
+            tokio::spawn(async move { store.put(&k, block(k.index(), 1000), &meta, stream).await })
+        };
+        let uploading = start(key(32), &upload, Stream::Upload);
+        upload.reached.notified().await;
+        let filling = fill_busy.then(|| start(key(48), &fill, Stream::Fill));
+        if fill_busy {
+            fill.reached.notified().await;
+        }
+
+        let freed = reclaim_one(&*store).await.expect("reclaim");
+        if fill_busy {
+            assert_eq!(freed, None, "a busy slab was reclaimed");
+            assert!(store.contains(&filled));
+        } else {
+            assert_eq!(freed, Some(entry_len(1000)), "the idle fill slab");
+            assert!(!store.contains(&filled), "the fill slab's entry stays");
+        }
+
+        upload.release.notify_one();
+        uploading.await.expect("join").expect("held upload");
+        assert!(store.contains(&key(32)), "fill_busy={fill_busy}");
+        if let Some(filling) = filling {
+            fill.release.notify_one();
+            filling.await.expect("join").expect("held fill");
+            assert!(store.contains(&key(48)));
+        }
+    }
+}
+
+/// Version A of an object is listed from the fill slab; puts of version B
+/// were written to the fill slab and to the upload slab before A was listed,
+/// both are refused, and the process stops before either tombstone. The fill
+/// slab holds both versions, the upload slab only B: whichever slab a
+/// version is in, after a reopen the object lists nothing.
+#[tokio::test]
+async fn refused_version_in_both_streams_keeps_no_entries_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    let b_upload_meta = StoredMeta {
+        last_modified: Some(chrono_like_time()),
+        ..e_tag("B")
+    };
+    let a = HeldPut::new(e_tag("A"));
+    let b_fill = HeldPut::new(e_tag("B"));
+    let b_upload = HeldPut::new(b_upload_meta);
+    let refused = Arc::new(Notify::new());
+    store.set_put_hook(hold_puts(
+        vec![a.clone(), b_fill.clone(), b_upload.clone()],
+        Arc::clone(&refused),
+    ));
+    let start = |k: BlockKey, held: &HeldPut, stream: Stream| {
+        let store = Arc::clone(&store);
+        let meta = held.meta.clone();
+        tokio::spawn(async move { store.put(&k, block(k.index(), 1000), &meta, stream).await })
+    };
+    let putting_a = start(key(0), &a, Stream::Fill);
+    a.reached.notified().await;
+    let putting_b_fill = start(key(1), &b_fill, Stream::Fill);
+    b_fill.reached.notified().await;
+    let putting_b_upload = start(key(2), &b_upload, Stream::Upload);
+    b_upload.reached.notified().await;
+    a.release.notify_one();
+    putting_a.await.expect("join").expect("put of A");
+    for held in [&b_fill, &b_upload] {
+        held.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), refused.notified())
+            .await
+            .expect("B's entry was refused");
+    }
+    assert_eq!(
+        slab_files(tmp.path(), "del"),
+        Vec::new(),
+        "the refused entries have not reached their tombstones"
+    );
+    for putting in [putting_b_fill, putting_b_upload] {
+        putting.abort();
+        assert!(putting.await.expect_err("aborted put").is_cancelled());
+    }
+    drop(store);
+
+    let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("reopen slab store");
+    assert_eq!(reopened.counters().rescanned_slabs, 2);
+    assert_no_version_listed(&*reopened, &[key(0), key(1), key(2)]).await;
+}
+
+/// A fixed modification time: metadata of version B that is not equal to
+/// another of B's.
+fn chrono_like_time() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("time")
+}
+
+/// A block filled with version E into the fill slab, then written again by an
+/// upload whose version is not known yet, into the upload slab opened before
+/// it (a lower slab number), and the process stops before the fill copy's
+/// tombstone. Neither copy is known to be of the other's version, so after a
+/// reopen the block is a miss, never the fill copy's older bytes.
+#[tokio::test]
+async fn copies_of_a_block_of_unknown_versions_are_dropped_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    // Slab 0, the upload stream's.
+    store
+        .put(&key(32), block(32, 1000), &StoredMeta::NONE, Stream::Upload)
+        .await
+        .expect("open the upload slab");
+    let filled = block(100, 1000);
+    let uploaded = block(200, 1000);
+    // Slab 1, the fill stream's.
+    store
+        .put(&key(0), filled.clone(), &e_tag("E"), Stream::Fill)
+        .await
+        .expect("fill of E");
+    let upload = HeldPut::new(StoredMeta::NONE);
+    store.set_put_hook(hold_puts(vec![upload.clone()], Arc::new(Notify::new())));
+    let uploading = {
+        let store = Arc::clone(&store);
+        let uploaded = uploaded.clone();
+        tokio::spawn(async move {
+            store
+                .put(&key(0), uploaded, &StoredMeta::NONE, Stream::Upload)
+                .await
+        })
+    };
+    // The upload's copy is on disk; the fill copy is not yet superseded.
+    upload.reached.notified().await;
+    uploading.abort();
+    assert!(uploading.await.expect_err("aborted put").is_cancelled());
+    drop(store);
+
+    let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("reopen slab store");
+    let got = reopened.get(&key(0)).await.expect("get");
+    assert!(
+        got.is_none(),
+        "block 0 served after a reopen: the fill copy's older bytes: {}, the upload's: {}",
+        got.as_ref() == Some(&filled),
+        got.as_ref() == Some(&uploaded),
+    );
+    assert_no_version_listed(&*reopened, &[key(0)]).await;
+    assert!(reopened.contains(&key(32)), "another object is kept");
+}
+
+/// A reclaim that takes an idle active slab but cannot remove its files
+/// leaves it sealed; a clean close still writes its index, so the reopen
+/// scans nothing and lists every entry.
+#[tokio::test]
+async fn slab_whose_reclaim_failed_is_indexed_at_close() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    store
+        .put(&key(0), block(0, 1000), &StoredMeta::NONE, Stream::Upload)
+        .await
+        .expect("upload");
+    store
+        .put(&key(16), block(16, 1000), &StoredMeta::NONE, Stream::Fill)
+        .await
+        .expect("fill");
+    let slabs = slab_dir(tmp.path());
+    set_mode(&slabs, 0o555);
+    let reclaimed = reclaim_one(&*store).await;
+    set_mode(&slabs, 0o755);
+    assert!(reclaimed.is_err(), "the reclaim could not remove the files");
+    assert_eq!(store.len(), 2, "a failed reclaim drops nothing");
+    store.close().await.expect("close");
+    drop(store);
+    let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("reopen slab store");
+    let counters = reopened.counters();
+    assert_eq!(
+        (counters.slabs_at_open, counters.rescanned_slabs),
+        (2, 0),
+        "{counters:?}"
+    );
+    assert_eq!(reopened.len(), 2);
+}
+
+/// 4 KiB blocks in slabs of seven entries.
+const SMALL: usize = 4096;
+
+fn small_slabs() -> u64 {
+    7 * entry_len(SMALL as u64)
+}
+
+/// Every entry of an idle upload slab is removed while it is still the
+/// stream's active slab: its file goes at once, as a sealed slab's would.
+#[tokio::test]
+async fn dead_active_slab_is_deleted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), small_slabs())
+        .await
+        .expect("open");
+    for i in 0..7 {
+        store
+            .put(&key(i), block(i, SMALL), &StoredMeta::NONE, Stream::Upload)
+            .await
+            .expect("upload");
+    }
+    store
+        .remove_objects(&[key(0).object().clone()])
+        .await
+        .expect("remove");
+    assert_eq!(store.len(), 0);
+    assert_eq!(
+        (store.disk_bytes(), slab_files(tmp.path(), "dat").len()),
+        (0, 0),
+        "the dead upload slab is kept"
+    );
+}
+
+/// Writes `first` then `second`, each block once, in slabs of seven, reclaims
+/// one slab with the blocks of `hot` read five times and the rest never, and
+/// returns how many of `first` and of `second` are kept.
+async fn reclaim_one_slab(
+    first: (&[BlockKey], Stream),
+    second: (&[BlockKey], Stream),
+    hot: &[BlockKey],
+) -> (usize, usize) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), small_slabs())
+        .await
+        .expect("open");
+    for (keys, stream) in [first, second] {
+        for k in keys {
+            store
+                .put(k, block(k.index(), SMALL), &StoredMeta::NONE, stream)
+                .await
+                .expect("put");
+        }
+    }
+    let hot: std::collections::HashSet<_> = hot.iter().map(BlockKey::digest).collect();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let reclaimed = store
+        .reclaim(
+            Arc::new(move |d| if hot.contains(d) { 5 } else { 0 }),
+            &|| once.swap(false, std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+    assert!(reclaimed.error.is_none(), "{:?}", reclaimed.error);
+    let kept = |keys: &[BlockKey]| keys.iter().filter(|k| store.contains(k)).count();
+    (kept(first.0), kept(second.0))
+}
+
+/// An idle upload slab of blocks never read, the newest slab, is reclaimed
+/// before older fill slabs of blocks read often: the active slabs are weighed
+/// with the sealed ones, by value before age.
+#[tokio::test]
+async fn reclaim_weighs_idle_active_slabs_with_sealed_ones() {
+    // A sealed fill slab and a full active one, then a full upload slab.
+    let fills: Vec<BlockKey> = (16..30).map(key).collect();
+    let uploads: Vec<BlockKey> = (0..7).map(key).collect();
+    assert_eq!(
+        reclaim_one_slab((&fills, Stream::Fill), (&uploads, Stream::Upload), &fills).await,
+        (fills.len(), 0),
+        "the cold upload slab goes, every hot fill stays"
+    );
+}
+
+/// The converse: an idle upload slab of blocks read often, the oldest slab,
+/// outlives a newer sealed fill slab of blocks never read.
+#[tokio::test]
+async fn reclaim_keeps_a_hot_idle_active_slab_over_a_cold_sealed_one() {
+    let uploads: Vec<BlockKey> = (0..7).map(key).collect();
+    // A sealed fill slab and a full active one.
+    let fills: Vec<BlockKey> = (16..30).map(key).collect();
+    assert_eq!(
+        reclaim_one_slab((&uploads, Stream::Upload), (&fills, Stream::Fill), &uploads).await,
+        (uploads.len(), 7),
+        "one cold fill slab goes, every hot upload stays"
+    );
+}
+
+/// Two copies of a block, a fill's and an upload's, in two slabs, the
+/// process stopped before the older copy's tombstone, with `fill` and
+/// `upload` the metadata each copy was written with. Returns the reopened
+/// store.
+async fn two_copies_after_a_crash(
+    dir: &Path,
+    fill: &StoredMeta,
+    upload: &StoredMeta,
+) -> Arc<SlabStore> {
+    let store = SlabStore::open(dir, 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    store
+        .put(&key(32), block(32, 1000), &StoredMeta::NONE, Stream::Upload)
+        .await
+        .expect("open the upload slab");
+    store
+        .put(&key(0), block(0, 1000), fill, Stream::Fill)
+        .await
+        .expect("fill");
+    let held = HeldPut::new(upload.clone());
+    store.set_put_hook(hold_puts(vec![held.clone()], Arc::new(Notify::new())));
+    let uploading = {
+        let store = Arc::clone(&store);
+        let upload = upload.clone();
+        tokio::spawn(async move {
+            store
+                .put(&key(0), block(0, 1000), &upload, Stream::Upload)
+                .await
+        })
+    };
+    held.reached.notified().await;
+    uploading.abort();
+    assert!(uploading.await.expect_err("aborted put").is_cancelled());
+    drop(store);
+    SlabStore::open(dir, 8 * MIB as u64)
+        .await
+        .expect("reopen slab store")
+}
+
+/// Two copies whose slabs name no version cannot be told apart: the
+/// object keeps neither.
+#[tokio::test]
+async fn copies_naming_no_version_are_dropped_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let reopened = two_copies_after_a_crash(tmp.path(), &StoredMeta::NONE, &StoredMeta::NONE).await;
+    assert_no_version_listed(&*reopened, &[key(0)]).await;
+}
+
+/// Two copies of one version whose metadata differ only in modification
+/// time are of one version: the block stays listed and served.
+#[tokio::test]
+async fn copies_of_one_version_are_kept_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fill = StoredMeta {
+        size: Some(1000),
+        ..e_tag("A")
+    };
+    let upload = StoredMeta {
+        last_modified: Some(chrono_like_time()),
+        ..fill.clone()
+    };
+    let reopened = two_copies_after_a_crash(tmp.path(), &fill, &upload).await;
+    assert!(
+        same(
+            reopened.get(&key(0)).await.expect("get").as_ref(),
+            &block(0, 1000)
+        ),
+        "a block of one version was dropped"
+    );
+}
+
+/// An open that stops after tombstoning the entries it drops, before it
+/// writes the `.idx` of the slabs it scanned, leaves them to be scanned
+/// again: the next open rescans both and lists neither version.
+#[tokio::test]
+async fn open_stopped_before_indexing_rescans_and_lists_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    let (a, b) = (HeldPut::new(e_tag("A")), HeldPut::new(e_tag("B")));
+    let refused = Arc::new(Notify::new());
+    store.set_put_hook(hold_puts(vec![a.clone(), b.clone()], Arc::clone(&refused)));
+    let start = |k: BlockKey, held: &HeldPut, stream: Stream| {
+        let store = Arc::clone(&store);
+        let meta = held.meta.clone();
+        tokio::spawn(async move { store.put(&k, block(k.index(), 1000), &meta, stream).await })
+    };
+    let putting_a = start(key(0), &a, Stream::Fill);
+    a.reached.notified().await;
+    let putting_b = start(key(1), &b, Stream::Upload);
+    b.reached.notified().await;
+    a.release.notify_one();
+    putting_a.await.expect("join").expect("put of A");
+    b.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), refused.notified())
+        .await
+        .expect("B's entry was refused");
+    putting_b.abort();
+    assert!(putting_b.await.expect_err("aborted put").is_cancelled());
+    drop(store);
+
+    SlabStore::set_settle_hook(
+        tmp.path(),
+        Some(ReadHook(Arc::new(|| panic!("the open stops here")))),
+    );
+    let stopped = SlabStore::open(tmp.path(), 8 * MIB as u64).await;
+    SlabStore::set_settle_hook(tmp.path(), None);
+    assert!(
+        matches!(stopped, Err(object_store_cache::Error::Join { .. })),
+        "the open was stopped: {stopped:?}"
+    );
+    let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("reopen slab store");
+    assert_eq!(
+        reopened.counters().rescanned_slabs,
+        2,
+        "an `.idx` was written before the tombstones"
+    );
+    assert_no_version_listed(&*reopened, &[key(0), key(1)]).await;
 }

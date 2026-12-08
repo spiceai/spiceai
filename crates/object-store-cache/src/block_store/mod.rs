@@ -360,6 +360,17 @@ pub struct ObjectInfo {
     pub meta: Arc<StoredMeta>,
 }
 
+/// Which write stream an entry comes from. Each stream appends to its own
+/// open slab, so a reclaim of a slab of blocks uploaded once does not take
+/// blocks that reads filled, which are read again more often.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// A copy of a block written through the cache to the object store.
+    Upload,
+    /// A block a read fetched from the object store.
+    Fill,
+}
+
 /// An estimate of how often a block is read: the node cache's frequency
 /// sketch. A store keeps what is read often over what is not when it chooses
 /// what to reclaim. Shared, so a store can weigh its entries off the async
@@ -441,7 +452,14 @@ pub trait BlockStore: Send + Sync + Debug {
     /// blocks are of one version: an entry whose `meta` names another version
     /// than theirs ([`StoredMeta::same_version`]) is refused with
     /// [`Error::OtherVersion`](crate::Error::OtherVersion) and never listed.
-    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()>;
+    /// `stream` picks the open slab the entry is appended to.
+    async fn put(
+        &self,
+        key: &BlockKey,
+        bytes: Bytes,
+        meta: &StoredMeta,
+        stream: Stream,
+    ) -> Result<()>;
 
     /// The block's bytes, verified, or `None`. The entry is returned at the
     /// length it was stored with, whatever its object's metadata holds.
@@ -531,8 +549,8 @@ pub trait BlockStore: Send + Sync + Debug {
 
     fn counters(&self) -> StoreCounters;
 
-    /// Flushes buffered state: seals the slab being written and writes its
-    /// index once its writes finish, so a clean reopen reads indexes only.
+    /// Flushes buffered state: seals the slabs being written and writes their
+    /// indexes once their writes finish, so a clean reopen reads indexes only.
     async fn close(&self) -> Result<()>;
 }
 
