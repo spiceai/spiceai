@@ -55,7 +55,7 @@ use datafusion::common::TableReference;
 use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -557,6 +557,12 @@ pub struct CayenneAccelerator {
     /// live here, in `.spice/data/.instance/`, rather than in the shared location
     /// (see [`metastore::object_native_location`]).
     instance_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    /// Datasets the runtime will not open in this process
+    /// ([`DataAccelerator::dataset_will_not_open`]), applied to each
+    /// object-native catalog once it is open. Held while a catalog is checked
+    /// for and while one just opened applies them, so a refusal racing a
+    /// catalog's opening reaches it either way.
+    refused_datasets: parking_lot::Mutex<BTreeSet<String>>,
     /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
     /// the line is logged once per dataset, not on every metastore lookup.
     vnext_notices: parking_lot::Mutex<HashSet<String>>,
@@ -942,9 +948,8 @@ fn to_cayenne_storage_class(
 /// Under memory pressure the in-memory CDC tier spills to this volume; if it fills,
 /// ingestion fails — so surface it at startup rather than discovering it on a crash.
 async fn warn_if_low_disk(label: &str, path: &str) {
-    // `disk_space_bytes` canonicalizes + enumerates every mount (blocking OS I/O);
-    // run it off the Tokio runtime so it can't stall a worker during concurrent
-    // table registration.
+    // `disk_space_bytes` is a blocking `statvfs`; run it off the Tokio runtime so it
+    // can't stall a worker during concurrent table registration.
     let label = label.to_string();
     let path = path.to_string();
     let _ = tokio::task::spawn_blocking(move || warn_if_low_disk_blocking(&label, &path)).await;
@@ -959,7 +964,7 @@ fn warn_if_low_disk_blocking(label: &str, path: &str) {
         LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
     // Check each distinct canonicalized path once per process, BEFORE probing free
-    // space (`disk_space_bytes` re-enumerates every mount). Canonicalizing collapses
+    // space (`disk_space_bytes` is a blocking syscall). Canonicalizing collapses
     // equivalent paths (trailing slash, symlinks); distinct dirs on the same mount
     // each warn once — keyed by path, not mount point.
     let key = std::path::Path::new(path)
@@ -1825,6 +1830,7 @@ impl CayenneAccelerator {
             catalogs: parking_lot::Mutex::new(HashMap::new()),
             native_catalog: Arc::new(OnceCell::new()),
             instance_catalog: Arc::new(OnceCell::new()),
+            refused_datasets: parking_lot::Mutex::new(BTreeSet::new()),
             vnext_notices: parking_lot::Mutex::new(HashSet::new()),
             memory_catalog: Arc::new(OnceCell::new()),
             instance_id: CAYENNE_ACCELERATOR_INSTANCE_COUNTER
@@ -4711,6 +4717,18 @@ impl DataAccelerator for CayenneAccelerator {
         if let Some(catalog) = self.native_catalog.get() {
             catalog.release_writer_leases().await;
         }
+    }
+
+    fn dataset_will_not_open(&self, dataset: &TableReference) {
+        let dataset = dataset.to_string();
+        let mut refused = self.refused_datasets.lock();
+        refused.insert(dataset.clone());
+        for cell in [&self.native_catalog, &self.instance_catalog] {
+            if let Some(catalog) = cell.get() {
+                catalog.refuse_dataset(&dataset);
+            }
+        }
+        drop(refused);
     }
 
     async fn shared_location_id(

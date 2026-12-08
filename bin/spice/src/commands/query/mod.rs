@@ -216,11 +216,7 @@ async fn execute_subcommand(client: &Arc<Client>, cmd: &QuerySubcommand) -> Resu
 
             let mut table = TableOutput::new(vec!["QUERY ID", "STATE", "CREATED", "SQL PREVIEW"]);
             for q in &resp.queries {
-                let sql = if q.sql_preview.len() > 47 {
-                    format!("{}...", &q.sql_preview[..47])
-                } else {
-                    q.sql_preview.clone()
-                };
+                let sql = sql_preview(&q.sql_preview, 47);
                 table.add_row(vec![
                     q.query_id.clone(),
                     q.status.to_string(),
@@ -568,11 +564,7 @@ async fn handle_special_command(
             let mut table = TableOutput::new(vec!["QUERY ID", "STATUS", "SUBMITTED", "SQL"]);
             for q in tracked_queries.values() {
                 let ago = format_duration_ago(q.submitted_at.elapsed());
-                let sql = if q.sql.len() > 37 {
-                    format!("{}...", &q.sql[..37])
-                } else {
-                    q.sql.clone()
-                };
+                let sql = sql_preview(&q.sql, 37);
                 table.add_row(vec![q.query_id.clone(), q.status.clone(), ago, sql]);
             }
             table.print();
@@ -951,6 +943,14 @@ fn print_query_help() {
     println!();
 }
 
+/// The first `max_chars` characters of `sql`, followed by `...` when it is longer.
+fn sql_preview(sql: &str, max_chars: usize) -> String {
+    match sql.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}...", &sql[..end]),
+        None => sql.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +958,13 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[test]
+    fn a_long_query_is_cut_after_whole_characters() {
+        assert_eq!(sql_preview("SELECT 'é'", 9), "SELECT 'é...");
+        assert_eq!(sql_preview("SELECT 'é'", 10), "SELECT 'é'");
+        assert_eq!(sql_preview("SELECT 1", 3), "SEL...");
+    }
 
     const API_KEY: &str = "cli-api-key-must-not-leak";
 
