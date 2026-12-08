@@ -21,8 +21,8 @@
 //! 2. Every column `C` references has an exact null count of 0 in the file's
 //!    footer, so `C` is TRUE or FALSE on every row of the file, never NULL.
 //! 3. `DataFusion`'s [`PruningPredicate`] for `NOT C`, given only the footer's
-//!    *exact* minimum, maximum, null count and row count, proves that no row of
-//!    the file can make `NOT C` TRUE.
+//!    minimum and maximum (as bounds, below), null count and row count, proves
+//!    that no row of the file can make `NOT C` TRUE.
 //!
 //! By 2, no row makes `C` NULL, and by 3, no row makes it FALSE, so `C` is TRUE
 //! for every row of the file, and so for every subset of its rows a split, a row
@@ -32,6 +32,15 @@
 //! of the file. Statistics a table provider supplies through
 //! `PartitionedFile::statistics` are not used: they may have been restored from
 //! elsewhere or downgraded to estimates.
+//!
+//! A footer minimum or maximum marked `Inexact` is a bound: Vortex defines an
+//! `Inexact` min as at most the true min and an `Inexact` max as at least the
+//! true max, and it records the bounds of string and binary columns that way
+//! even when no value was truncated. Bounds enclose every value of the column,
+//! so a `NOT C` that no value between them can make TRUE is made TRUE by no
+//! row. They are read as exact here, as file pruning reads them
+//! ([`file_with_footer_bounds_for_pruning`](super::format::file_with_footer_bounds_for_pruning)),
+//! and the statistics built for the proof are never given to the planner.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -282,9 +291,10 @@ fn negation_cannot_hold(
 }
 
 /// The footer statistics of the `needed` columns as `DataFusion` statistics,
-/// with the minimum and maximum of each marked exact only where the footer
-/// records them as exact; every other column is unknown. `PrunableStatistics`
-/// reads only exact values.
+/// with the minimum and maximum of each marked exact whether the footer records
+/// them as exact or as bounds (see the module documentation); every other
+/// column is unknown. `PrunableStatistics` reads only exact values. Never give
+/// the result to the planner: it would answer `MIN`/`MAX` from a bound.
 fn exact_statistics(file: &FileFacts<'_>, needed: &HashSet<&str>) -> Statistics {
     let column_statistics = file
         .schema
@@ -336,15 +346,17 @@ fn column_statistics(file: &FileFacts<'_>, field: &Field) -> ColumnStatistics {
             ..unknown
         };
     };
-    let bound = |stat: Stat| {
-        stat_bound_to_df(
-            stat,
-            stats_set.get(stat),
-            &stats_dtype,
-            &target_dtype,
-            value_type,
-        )
-        .to_df()
+    let bound = |stat: Stat| match stat_bound_to_df(
+        stat,
+        stats_set.get(stat),
+        &stats_dtype,
+        &target_dtype,
+        value_type,
+    )
+    .to_df()
+    {
+        Precision::Inexact(value) => Precision::Exact(value),
+        bound => bound,
     };
     ColumnStatistics {
         null_count,
@@ -647,11 +659,21 @@ mod tests {
         ));
     }
 
+    /// Inexact bounds enclose the values, so they prove what every value
+    /// between them satisfies and nothing a value at a bound could break.
     #[test]
-    fn inexact_bounds_prove_nothing() {
+    fn inexact_bounds_prove_what_they_enclose() {
         let file = stats([(10, 20, 0, false), (-5, 5, 0, true)]);
-        assert!(!proven(&col("v").gt(lit(9_i64)), &file));
-        assert!(!proven(&col("v").lt(lit(21_i64)), &file));
+        for (expr, expected) in [
+            (col("v").gt(lit(9_i64)), true),
+            (col("v").lt(lit(21_i64)), true),
+            (col("v").not_eq(lit(25_i64)), true),
+            (col("v").gt(lit(10_i64)), false),
+            (col("v").lt(lit(20_i64)), false),
+            (col("v").eq(lit(15_i64)), false),
+        ] {
+            assert_eq!(proven(&expr, &file), expected, "{expr}");
+        }
     }
 
     #[test]

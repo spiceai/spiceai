@@ -65,6 +65,12 @@ const DELETE_FILE: i64 = 1;
 /// below which Cayenne keeps each file in one split, so that a session with
 /// several partitions splits the files by byte range.
 const PAD_BYTES: usize = 160;
+/// Bytes Vortex keeps of a string column's values in its footer bounds; a
+/// longer minimum is cut to a prefix and a longer maximum is cut and rounded up.
+const STRING_BOUND_BYTES: usize = 64;
+/// Bytes appended to each `ls` value, which take it past
+/// [`STRING_BOUND_BYTES`], so `ls` has truncated footer bounds.
+const LONG_SUFFIX_BYTES: usize = 80;
 /// Every column but `pad`, which the queries leave out.
 const COLUMNS: &str = "id, ts, ts_ns, k, n, s, sv, sd, sev";
 
@@ -91,6 +97,7 @@ fn schema() -> SchemaRef {
             false,
         ),
         Field::new("sev", DataType::Utf8, false),
+        Field::new("ls", DataType::Utf8, false),
         Field::new("pad", DataType::Binary, false),
     ]))
 }
@@ -108,6 +115,12 @@ fn pad(id: i64) -> Vec<u8> {
     }
     bytes.truncate(PAD_BYTES);
     bytes
+}
+
+/// Row `row`'s `ls` in the file whose `s` starts with `letter`: its `s`
+/// followed by [`LONG_SUFFIX_BYTES`] of `~`.
+fn long_text(letter: char, row: i64) -> String {
+    format!("{letter}{row:06}{}", "~".repeat(LONG_SUFFIX_BYTES))
 }
 
 /// The rows of file `k`.
@@ -152,6 +165,9 @@ fn file_batch(k: i64) -> RecordBatch {
         Arc::new(StringArray::from_iter_values(
             rows.clone()
                 .map(|row| if row % 13 == 0 { "ERROR" } else { "INFO" }),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.clone().map(|row| long_text(letter, row)),
         )),
         Arc::new(BinaryArray::from_iter_values(
             rows.map(|row| pad(k * ROWS + row)),
@@ -227,6 +243,22 @@ fn cases() -> Vec<Case> {
         case("utf8_range", "s >= 'b'"),
         case("utf8view_range", "sv < 'c'"),
         case("dictionary_range", "sd >= 'b'"),
+        // `ls`'s footer bounds are truncated: a prefix of its minimum, which
+        // still proves a lower range, and its maximum cut and rounded up,
+        // which still proves an upper one.
+        case("truncated_min_range", "ls >= 'b'"),
+        case("truncated_max_range", "ls < 'e'"),
+        // The cut of the first file's largest `ls` sorts below that value, so
+        // `ls <= cut` holds for every row of that file but its largest: it is
+        // not proven, and the largest row must not be returned. A maximum cut
+        // without rounding up would prove it and return that row.
+        case(
+            "truncated_max_is_not_the_max",
+            &format!(
+                "ls <= '{}'",
+                &long_text('a', r - 1)[..STRING_BOUND_BYTES]
+            ),
+        ),
     ];
     let between = Case {
         name: "between",
