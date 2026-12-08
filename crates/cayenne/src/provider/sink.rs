@@ -449,10 +449,8 @@ impl CayenneDataSink {
         // A write that failed part way commits what it already handed to the
         // catalog too, as it would have outside the group, so nothing applied
         // there is left unpublished.
-        let committed = self
-            .table
-            .catalog()
-            .commit_pending_for(self.table.table_id())
+        let committed = after_commit
+            .commit_pending_for(self.table.catalog().as_ref(), self.table.table_id())
             .await;
         if committed.is_ok() {
             after_commit.run().await;

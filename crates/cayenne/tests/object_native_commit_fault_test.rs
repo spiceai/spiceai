@@ -816,6 +816,102 @@ async fn a_scope_that_flushes_only_after_a_reopen_dropped_its_change_is_not_ackn
     );
 }
 
+/// The owner of a same-record scope commits after the scope returns. When a
+/// reopen dropped the scope's change in between, the owner's commit through
+/// the scope's [`cayenne::catalog::AfterCommit`] is not acknowledged.
+#[tokio::test]
+async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_not_acknowledged() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+
+    // The scope buffers its change and returns; its owner commits later.
+    let (written, after_commit) = cayenne::catalog::with_same_record_commits(
+        catalog.set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec())),
+    )
+    .await;
+    written.expect("the change buffers");
+
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        after_commit.commit_pending_for(catalog.as_ref(), &orders),
+    )
+    .await
+    .expect("the owner's commit is answered");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("owner answered {answered:?}; the log holds {committed:?}");
+    assert_eq!(committed, None, "the reopen dropped the scope's change");
+    assert!(
+        answered.is_err(),
+        "an owner whose scope's change the log does not hold was acknowledged"
+    );
+}
+
 /// One group commit of more changes than any fixed number of outcomes kept
 /// is acknowledged: the outcomes its own flush waits on are never dropped.
 #[tokio::test]

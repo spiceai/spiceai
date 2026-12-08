@@ -1158,58 +1158,66 @@ impl CayenneTableProvider {
         let mut stopped: BTreeMap<String, bool> = BTreeMap::new();
         // Those later batches, answered once the record's outcome is known.
         let mut skipped: Vec<(Reply, AcceptedBatch, bool)> = Vec::new();
-        crate::catalog::with_deferred_commits(async {
-            for (reply, batch) in accepted {
-                if let Some(refused) = stopped.get(&batch.id.slice) {
-                    skipped.push((reply, batch, *refused));
-                    continue;
-                }
-                let position = SlicePosition {
-                    key: key.clone(),
-                    slice: &batch.id.slice,
-                    number: batch.position_number,
-                    rows: batch.rows,
-                };
-                let reserved_delta = self.reserve_live_rows_delta();
-                let batch_started = Instant::now();
-                let added = if batch.rows == 0 {
-                    match self.native_catalog() {
-                        Ok(catalog) => catalog
-                            .advance_sidecar_counters(
-                                &position.key,
-                                &[(position.slice.to_string(), position.number)],
-                            )
-                            .await
-                            .map_err(|source| Error::Catalog { source }),
-                        Err(error) => Err(error),
+        // The round's commit, below, answers for every change its deferred
+        // scope buffered.
+        let receipts = crate::catalog::CommitReceipts::default();
+        receipts
+            .within(crate::catalog::with_deferred_commits(async {
+                for (reply, batch) in accepted {
+                    if let Some(refused) = stopped.get(&batch.id.slice) {
+                        skipped.push((reply, batch, *refused));
+                        continue;
                     }
-                } else {
-                    let sequence = next_sequence;
-                    next_sequence += 1;
-                    self.commit_files_at_slice_position(
-                        &current,
-                        &batch.files,
-                        Some(sequence),
-                        &position,
-                    )
-                    .await
-                };
-                record_cayenne_write_phase(self.table_name(), "staged_batch_record", batch_started);
-                match added {
-                    Ok(()) => buffered.push((reply, batch, reserved_delta)),
-                    Err(error) => {
-                        let refused = matches!(error, Error::StagedBatchRefused { .. });
-                        stopped.insert(batch.id.slice.clone(), refused);
-                        if refused && !buffered.is_empty() {
-                            behind_buffered.push((reply, error));
-                        } else {
-                            recorded.answers.push((reply, Err(error)));
+                    let position = SlicePosition {
+                        key: key.clone(),
+                        slice: &batch.id.slice,
+                        number: batch.position_number,
+                        rows: batch.rows,
+                    };
+                    let reserved_delta = self.reserve_live_rows_delta();
+                    let batch_started = Instant::now();
+                    let added = if batch.rows == 0 {
+                        match self.native_catalog() {
+                            Ok(catalog) => catalog
+                                .advance_sidecar_counters(
+                                    &position.key,
+                                    &[(position.slice.to_string(), position.number)],
+                                )
+                                .await
+                                .map_err(|source| Error::Catalog { source }),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        let sequence = next_sequence;
+                        next_sequence += 1;
+                        self.commit_files_at_slice_position(
+                            &current,
+                            &batch.files,
+                            Some(sequence),
+                            &position,
+                        )
+                        .await
+                    };
+                    record_cayenne_write_phase(
+                        self.table_name(),
+                        "staged_batch_record",
+                        batch_started,
+                    );
+                    match added {
+                        Ok(()) => buffered.push((reply, batch, reserved_delta)),
+                        Err(error) => {
+                            let refused = matches!(error, Error::StagedBatchRefused { .. });
+                            stopped.insert(batch.id.slice.clone(), refused);
+                            if refused && !buffered.is_empty() {
+                                behind_buffered.push((reply, error));
+                            } else {
+                                recorded.answers.push((reply, Err(error)));
+                            }
                         }
                     }
                 }
-            }
-        })
-        .await;
+            }))
+            .await;
         if buffered.is_empty() {
             for (reply, error) in behind_buffered {
                 recorded.answers.push((reply, Err(error)));
@@ -1219,7 +1227,9 @@ impl CayenneTableProvider {
         }
         record_cayenne_write_phase(self.table_name(), "staged_round_record", record_started);
         let commit_started = Instant::now();
-        let flushed = self.catalog().commit_pending_for(self.table_id()).await;
+        let flushed = receipts
+            .within(self.catalog().commit_pending_for(self.table_id()))
+            .await;
         record_cayenne_write_phase(self.table_name(), "staged_round_commit", commit_started);
         recorded.answer_started = Some(Instant::now());
         let mut published = Vec::new();

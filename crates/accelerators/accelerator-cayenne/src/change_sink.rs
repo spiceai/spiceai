@@ -263,8 +263,8 @@ impl CayenneChangeSinkBackend {
                 .await;
             finished?;
             after_commit.extend(finalize_after_commit);
-            catalog
-                .commit_pending_for(&table_id)
+            after_commit
+                .commit_pending_for(catalog.as_ref(), &table_id)
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             // Only now that the record has committed do the rows become visible,

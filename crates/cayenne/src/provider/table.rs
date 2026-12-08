@@ -43422,12 +43422,18 @@ impl CayenneTableProvider {
             let inner_start = Instant::now();
             // The checkpoint's metastore changes commit as one record, before
             // `fire_slot_advancer` acknowledges the source.
-            let result =
-                crate::catalog::with_deferred_commits(self.checkpoint_mem_tier_inner(write)).await;
-            let result = match (
-                result,
-                self.catalog().commit_pending_for(self.table_id()).await,
-            ) {
+            // Its commit answers for every change the deferred scope buffered.
+            let result = crate::catalog::with_commit_receipts(async {
+                let result =
+                    crate::catalog::with_deferred_commits(self.checkpoint_mem_tier_inner(write))
+                        .await;
+                (
+                    result,
+                    self.catalog().commit_pending_for(self.table_id()).await,
+                )
+            })
+            .await;
+            let result = match result {
                 (Ok(_), Err(error)) => Err(error.into()),
                 (result, _) => result,
             };
@@ -43525,14 +43531,18 @@ impl CayenneTableProvider {
                 .checkpoint_mem_tier_inner(owned_capture_write_lock)
                 .await;
         }
-        let result = crate::catalog::with_deferred_commits(
-            self.checkpoint_mem_tier_inner(owned_capture_write_lock),
-        )
+        let result = crate::catalog::with_commit_receipts(async {
+            let result = crate::catalog::with_deferred_commits(
+                self.checkpoint_mem_tier_inner(owned_capture_write_lock),
+            )
+            .await;
+            (
+                result,
+                self.catalog().commit_pending_for(self.table_id()).await,
+            )
+        })
         .await;
-        match (
-            result,
-            self.catalog().commit_pending_for(self.table_id()).await,
-        ) {
+        match result {
             (Ok(_), Err(error)) => Err(error.into()),
             (result, _) => result,
         }
@@ -44481,12 +44491,16 @@ impl CayenneTableProvider {
         // The seal's metastore changes and the source position it acknowledges
         // commit as one record, as a checkpoint's do: `fire_slot_advancer` stages
         // the position into this scope and commits the table's changes.
-        let result =
-            crate::catalog::with_deferred_commits(self.seal_mem_tier_durable_inner()).await;
-        match (
-            result,
-            self.catalog().commit_pending_for(self.table_id()).await,
-        ) {
+        let result = crate::catalog::with_commit_receipts(async {
+            let result =
+                crate::catalog::with_deferred_commits(self.seal_mem_tier_durable_inner()).await;
+            (
+                result,
+                self.catalog().commit_pending_for(self.table_id()).await,
+            )
+        })
+        .await;
+        match result {
             (Ok(_), Err(error)) => Err(error.into()),
             (result, _) => result,
         }
@@ -45135,6 +45149,11 @@ impl CayenneTableProvider {
     /// up (memory mode). A no-op in file mode / when the runtime did not install
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
+        // Its commit answers for the position the deferred scope buffers.
+        crate::catalog::with_commit_receipts(self.fire_slot_advancer_inner(durable_epoch)).await;
+    }
+
+    async fn fire_slot_advancer_inner(&self, durable_epoch: u64) {
         let advancer = self.slot_advancer.lock().clone();
         // A metastore that commits the source position in the same record as the
         // data it covers stages it here; it commits just below, and only then is
@@ -46012,8 +46031,8 @@ impl CayenneTableProvider {
                 })
                 .await;
                 recorded?;
-                self.catalog
-                    .commit_pending_for(&self.table_metadata.table_id)
+                deletes
+                    .commit_pending_for(self.catalog.as_ref(), &self.table_metadata.table_id)
                     .await?;
                 deletes.run().await;
                 self.uncommitted_files.forget(&current_snapshot_id);

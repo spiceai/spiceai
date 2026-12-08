@@ -734,7 +734,7 @@ tokio::task_local! {
 /// from what committed, is then answered with its recorded failure, never
 /// taken as committed because nothing is left to wait for.
 #[derive(Default)]
-pub(crate) struct ScopeChanges(parking_lot::Mutex<Vec<ScopeChange>>);
+pub struct ScopeChanges(parking_lot::Mutex<Vec<ScopeChange>>);
 
 struct ScopeChange {
     log: Arc<tokio::sync::Notify>,
@@ -794,11 +794,43 @@ pub(crate) fn forget_scope_changes(
     });
 }
 
-/// `work` inside the current scope's [`ScopeChanges`], or a new one when the
-/// task is in none: a nested scope's changes are its enclosing scope's too.
+/// The current task's [`ScopeChanges`], or a new one when it has none: a
+/// nested scope's changes are its enclosing scope's too.
+fn current_scope_changes() -> Arc<ScopeChanges> {
+    SCOPE_CHANGES.try_with(Arc::clone).unwrap_or_default()
+}
+
+/// `work` inside the current task's [`ScopeChanges`], or a new one.
 async fn with_scope_changes<F: std::future::Future>(work: F) -> F::Output {
-    let changes = SCOPE_CHANGES.try_with(Arc::clone).unwrap_or_default();
-    SCOPE_CHANGES.scope(changes, work).await
+    CommitReceipts::default().within(work).await
+}
+
+/// The changes deferred scopes run [`within`](Self::within) these receipts
+/// buffered, for a commit run within them to answer for: one the catalog
+/// dropped before that commit began fails it, though nothing of the scopes is
+/// left to commit. For a deferred scope ([`with_deferred_commits`]) whose
+/// commit runs after the scope returns. A new value joins the current task's
+/// receipts, when it has any.
+#[derive(Clone)]
+pub struct CommitReceipts(Arc<ScopeChanges>);
+
+impl Default for CommitReceipts {
+    fn default() -> Self {
+        Self(current_scope_changes())
+    }
+}
+
+impl CommitReceipts {
+    /// Run `work` within these receipts.
+    pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
+        SCOPE_CHANGES.scope(Arc::clone(&self.0), work).await
+    }
+}
+
+/// Run `work`, which defers changes ([`with_deferred_commits`]) and commits
+/// them after the deferred scope returns, within one [`CommitReceipts`].
+pub async fn with_commit_receipts<F: std::future::Future>(work: F) -> F::Output {
+    with_scope_changes(work).await
 }
 
 /// Run `work` with its catalog reads served from the writer's buffered state,
@@ -896,11 +928,17 @@ pub struct AfterCommit {
     scope: u64,
     publishes: parking_lot::Mutex<Vec<LeftForCommit<()>>>,
     deletes: parking_lot::Mutex<Vec<LeftForCommit<Result<(), String>>>>,
+    /// The changes the scope buffered, which its owner's commit must answer
+    /// for ([`Self::commit_pending_for`]).
+    receipts: Arc<ScopeChanges>,
 }
 
 impl Default for AfterCommit {
     fn default() -> Self {
-        Self::in_scope(NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        Self::in_scope(
+            NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            current_scope_changes(),
+        )
     }
 }
 
@@ -910,17 +948,42 @@ impl std::fmt::Debug for AfterCommit {
             .field("scope", &self.scope)
             .field("publishes", &self.publishes.lock().len())
             .field("deletes", &self.deletes.lock().len())
+            .field("receipts", &self.receipts.0.lock().len())
             .finish()
     }
 }
 
 impl AfterCommit {
-    fn in_scope(scope: u64) -> Self {
+    fn in_scope(scope: u64, receipts: Arc<ScopeChanges>) -> Self {
         Self {
             scope,
             publishes: parking_lot::Mutex::new(Vec::new()),
             deletes: parking_lot::Mutex::new(Vec::new()),
+            receipts,
         }
+    }
+
+    /// Commit the changes pending for `table_id` on `catalog`, as
+    /// [`MetadataCatalog::commit_pending_for`] does, answering for every
+    /// change this scope buffered: one the catalog dropped before this commit
+    /// began fails it, though nothing of the scope is left to commit. The
+    /// owner of a [`with_same_record_commits`] scope commits through this.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the commit is not accepted, or when a change
+    /// of this scope will never commit.
+    pub async fn commit_pending_for(
+        &self,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        SCOPE_CHANGES
+            .scope(
+                Arc::clone(&self.receipts),
+                catalog.commit_pending_for(table_id),
+            )
+            .await
     }
 
     /// Publish the writes' rows, in the order the writes left them, then send
@@ -954,6 +1017,10 @@ impl AfterCommit {
         self.publishes.lock().append(&mut publishes);
         let mut deletes = std::mem::take(&mut *other.deletes.lock());
         self.deletes.lock().append(&mut deletes);
+        if !Arc::ptr_eq(&self.receipts, &other.receipts) {
+            let mut receipts = std::mem::take(&mut *other.receipts.0.lock());
+            self.receipts.0.lock().append(&mut receipts);
+        }
         // Empty now, so dropping it abandons nothing.
         drop(other);
     }
@@ -966,7 +1033,11 @@ impl AfterCommit {
         &self,
         work: F,
     ) -> (F::Output, AfterCommit) {
-        same_record_scope(Arc::new(Self::in_scope(self.scope)), work).await
+        same_record_scope(
+            Arc::new(Self::in_scope(self.scope, Arc::clone(&self.receipts))),
+            work,
+        )
+        .await
     }
 
     /// The scope's id, as the tables it writes know it.
@@ -979,6 +1050,7 @@ impl AfterCommit {
             scope: self.scope,
             publishes: parking_lot::Mutex::new(std::mem::take(&mut *self.publishes.lock())),
             deletes: parking_lot::Mutex::new(std::mem::take(&mut *self.deletes.lock())),
+            receipts: Arc::clone(&self.receipts),
         }
     }
 }
@@ -1073,7 +1145,10 @@ async fn same_record_scope<F: std::future::Future>(
     let output = DEFERRED_COMMITS
         .scope(
             CommitScope::SameRecord,
-            with_scope_changes(AFTER_COMMIT.scope(Arc::clone(&after), work)),
+            SCOPE_CHANGES.scope(
+                Arc::clone(&after.receipts),
+                AFTER_COMMIT.scope(Arc::clone(&after), work),
+            ),
         )
         .await;
     (output, after.take())
