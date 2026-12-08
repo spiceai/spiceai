@@ -599,6 +599,64 @@ async fn limit_over_a_file_read_unfiltered_keeps_deletes() {
     }
 }
 
+/// A cast into a dictionary whose keys cannot index every value fails on a
+/// batch with more distinct values than its keys hold, so a conjunct that
+/// casts so is never left out of a file's scan: the query fails, as it does
+/// over the same rows without Cayenne. Every file holds 24,000 distinct `s`
+/// values, past the 128 an `Int8` key indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cast_into_a_dictionary_its_keys_cannot_index_still_fails() {
+    const OVERFLOW: &str = "Dictionary key bigger than the key type";
+    let fixture = common::TestFixture::new(common::BackendType::Sqlite)
+        .await
+        .expect("fixture");
+    let table = build_table(&fixture).await;
+    let ctx = session(1);
+    ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    let oracle = SessionContext::new();
+    oracle
+        .register_table("t", Oracle::new().table as Arc<dyn TableProvider>)
+        .expect("register the oracle");
+
+    let sql = "SELECT count(*) FROM t WHERE arrow_cast(s, 'Dictionary(Int8, Utf8)') >= 'a'";
+    let expected = oracle
+        .sql(sql)
+        .await
+        .expect("the oracle plans the query")
+        .collect()
+        .await
+        .expect_err("DataFusion fails the cast");
+    assert!(
+        expected.to_string().contains(OVERFLOW),
+        "the oracle's error: {expected}"
+    );
+
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let result = collect(Arc::clone(&plan), ctx.task_ctx()).await;
+    let left_out: usize = VortexMetricsFinder::find_all(plan.as_ref())
+        .iter()
+        .flat_map(MetricsSet::iter)
+        .filter(|metric| metric.value().name() == CONJUNCTS_PROVEN_TRUE_METRIC)
+        .map(|metric| metric.value().as_usize())
+        .sum();
+    let error = match result {
+        Ok(batches) => panic!(
+            "the query answered instead of failing ({left_out} conjuncts left out): {:?}",
+            rendered(&batches)
+        ),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains(OVERFLOW), "{error}");
+    assert_eq!(left_out, 0, "no conjunct with the cast is left out");
+}
+
 /// A key lookup on a table with a primary key: the scan answers `id = K` from
 /// the file's key blocks and reads only their rows (a point read), while the
 /// time window beside it is proven for every row of the file and left out.
