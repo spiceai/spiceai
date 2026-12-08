@@ -37835,6 +37835,24 @@ impl CayenneTableProvider {
         Ok(())
     }
 
+    /// Confirm the dataset head and return the catalog revision this table now
+    /// holds. A replica uses this to rebuild sidecar search indexes from the
+    /// committed contents the next scan would serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the head cannot be read or the cached catalog
+    /// state cannot be reloaded.
+    pub async fn follow_committed_revision(&self) -> Result<u64> {
+        let _guard = self.write_lock.lock().await;
+        // Match the query/rewrite lock order, as the replica view refresh does:
+        // keep scan-view captures out while the reload awaits I/O, so a capture
+        // never sees catalog state change under it and exhausts its retries.
+        let _build_permit = self.scan_view_cache.build_lock.lock().await;
+        self.confirm_head().await?;
+        Ok(self.loaded_revision.load(Ordering::Acquire))
+    }
+
     /// [`MetadataCatalog::follow_commits`] for this table, bounded by
     /// [`crate::metastore_layout::HEAD_CONFIRM_DEADLINE`] from when the read is
     /// sent. A read the location does not answer in time, or answers with a
