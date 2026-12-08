@@ -252,6 +252,26 @@ impl PreparedOverwrite {
                 table_statistics.as_ref(),
             )
             .await;
+        // A failed publication can still have replaced the snapshot. Read its
+        // durable outcome before discarding the prepared view; if it remains
+        // unreadable, the old view must refuse work until the dataset reloads.
+        let committed = match committed {
+            Err(error) if self.table.data_in_object_native_location() => {
+                match super::append_commit::once_readable(|| {
+                    self.table.catalog().get_table(self.table.table_name())
+                })
+                .await
+                {
+                    Ok(metadata) if metadata.current_snapshot_id == self.new_snapshot_id => Ok(()),
+                    Ok(_) => Err(error),
+                    Err(_) => {
+                        self.table.mark_publication_outcome_unknown();
+                        Err(error)
+                    }
+                }
+            }
+            outcome => outcome,
+        };
         if committed.is_ok() {
             self.table.drop_replaced_table_stats_locked();
             let _ = self.committed_statistics.set(table_statistics);
