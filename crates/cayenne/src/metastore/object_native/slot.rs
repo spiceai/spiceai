@@ -133,11 +133,19 @@ impl StateSlot {
             let notified = self.available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let flight_allows = during_flight || !self.lending.load(Ordering::Acquire);
-            let inner = if flight_allows && (holder || !self.reserved.load(Ordering::Acquire)) {
-                self.inner.lock().take()
-            } else {
-                None
+            // Checked under the state's lock, with the take: lending and the
+            // reservation are only ever set while their setter holds the state,
+            // which it returns under this lock. Checked before taking the lock,
+            // a commit could start and return the state in between, and a
+            // caller that must wait for it would take the state anyway.
+            let inner = {
+                let mut state = self.inner.lock();
+                let flight_allows = during_flight || !self.lending.load(Ordering::Acquire);
+                if flight_allows && (holder || !self.reserved.load(Ordering::Acquire)) {
+                    state.take()
+                } else {
+                    None
+                }
             };
             if let Some(inner) = inner {
                 return StateLease {
