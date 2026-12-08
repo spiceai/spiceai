@@ -4109,11 +4109,9 @@ pub struct CayenneTableProvider {
     /// Bumped by every retirement into `retired_snapshot_dirs`, so the follow-up
     /// sweep knows to keep going for directories retired while it runs.
     retired_snapshot_generation: Arc<AtomicU64>,
-    /// Guards the single in-flight follow-up of `sweep_retired_snapshot_dirs`.
-    retired_snapshot_follow_up: Arc<AtomicBool>,
-    /// Wakes a follow-up waiting out the retention of retired files when
-    /// [`Self::elapse_data_file_retention`] ends it, as the clock would.
-    retention_elapsed: Arc<tokio::sync::Notify>,
+    /// When the single follow-up of `sweep_retired_snapshot_dirs` runs: at the
+    /// earliest time any caller asked for.
+    retired_snapshot_follow_up: Arc<super::sweep_follow_up::SweepFollowUp>,
     /// Per-snapshot IN-FLIGHT-SCAN ref-count: `snapshot_id -> live scan count`.
     /// A scan increments the ids it reads (under `listing_fence.read()`, via
     /// [`crate::provider::scan::SnapshotScanRef`]) and decrements when its
@@ -9655,26 +9653,34 @@ impl CayenneTableProvider {
     /// re-sweeps a directory retired by a table's last commit (a compaction with
     /// no write after it, or a reader, which never commits), nor one a query held
     /// past the first pass. At most one follow-up runs per table, so a high
-    /// retirement rate cannot multiply them; a retirement it may have missed while
-    /// finishing starts another.
+    /// retirement rate cannot multiply them. It sweeps at the earliest time any
+    /// caller asks for: a call while it waits moves its sweep earlier when `wait`
+    /// ends sooner, and a retirement or call it may have missed while finishing
+    /// starts another.
     fn follow_up_retired_snapshot_dirs(&self, wait: std::time::Duration) {
-        if !self.maintenance_still_admitted()
-            || self.retired_snapshot_follow_up.swap(true, Ordering::AcqRel)
-        {
+        if !self.maintenance_still_admitted() {
+            return;
+        }
+        let reclaims_files = self.reclaims_retired_files();
+        // The wait may be the rest of a retired file's retention, and no sweep
+        // comes back sooner than the grace.
+        let wait = if reclaims_files {
+            wait.max(Self::SNAPSHOT_CLEANUP_GRACE)
+        } else {
+            wait
+        };
+        let follow_up = &self.retired_snapshot_follow_up;
+        if !follow_up.schedule(super::sweep_follow_up::after(wait)) {
             return;
         }
         let table = self.clone_for_write();
         tokio::spawn(async move {
-            if table.reclaims_retired_files() {
-                // The wait may be the rest of a retired file's retention: ending
-                // the retention early ends it too.
-                tokio::select! {
-                    () = tokio::time::sleep(wait.max(Self::SNAPSHOT_CLEANUP_GRACE)) => {}
-                    () = table.retention_elapsed.notified() => {}
-                }
-                table
-                    .retired_snapshot_follow_up
-                    .store(false, Ordering::Release);
+            let follow_up = &table.retired_snapshot_follow_up;
+            if reclaims_files {
+                follow_up.wait_until_due().await;
+                // The sweep below re-asks for whatever it must defer, so a
+                // call made since the wait ended is served by it.
+                follow_up.finish();
                 if !table.is_maintenance_closed() {
                     table.sweep_retired_snapshot_dirs();
                 }
@@ -9682,8 +9688,8 @@ impl CayenneTableProvider {
             }
             let mut seen = table.retired_snapshot_generation.load(Ordering::Acquire);
             let mut left = Self::SNAPSHOT_CLEANUP_REARMS;
-            while left > 0 {
-                tokio::time::sleep(wait).await;
+            loop {
+                follow_up.wait_until_due().await;
                 if table.is_maintenance_closed() || table.retired_snapshot_dirs.lock().is_empty() {
                     break;
                 }
@@ -9695,10 +9701,17 @@ impl CayenneTableProvider {
                     seen = now;
                     left = Self::SNAPSHOT_CLEANUP_REARMS;
                 }
+                if left == 0 {
+                    break;
+                }
+                follow_up.rearm(super::sweep_follow_up::after(wait));
             }
-            table
-                .retired_snapshot_follow_up
-                .store(false, Ordering::Release);
+            let asked = follow_up.finish();
+            if let Some(at) = asked {
+                table.follow_up_retired_snapshot_dirs(
+                    at.saturating_duration_since(tokio::time::Instant::now()),
+                );
+            }
             if table.retired_snapshot_generation.load(Ordering::Acquire) != seen {
                 table.follow_up_retired_snapshot_dirs(wait);
             }
@@ -11435,7 +11448,8 @@ impl CayenneTableProvider {
         for observed in self.retired_file_timers.lock().values_mut() {
             *observed = past;
         }
-        self.retention_elapsed.notify_waiters();
+        self.retired_snapshot_follow_up
+            .hasten(tokio::time::Instant::now());
     }
 
     /// Group retired snapshots' deletions into batches of at most
@@ -13658,8 +13672,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearmed: Arc::new(AtomicBool::new(false)),
             snapshot_cleanup_rearms_left: Arc::new(AtomicU8::new(0)),
             retired_snapshot_generation: Arc::new(AtomicU64::new(0)),
-            retired_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
-            retention_elapsed: Arc::new(tokio::sync::Notify::new()),
+            retired_snapshot_follow_up: Arc::default(),
             maintained_aggregates,
             filter_column_observations: Arc::new(
                 super::predicate_stats::FilterColumnObservations::new(),
@@ -16297,7 +16310,6 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::clone(&self.snapshot_cleanup_rearms_left),
             retired_snapshot_generation: Arc::clone(&self.retired_snapshot_generation),
             retired_snapshot_follow_up: Arc::clone(&self.retired_snapshot_follow_up),
-            retention_elapsed: Arc::clone(&self.retention_elapsed),
             maintained_aggregates: Arc::clone(&self.maintained_aggregates),
             filter_column_observations: Arc::clone(&self.filter_column_observations),
             maintained_aggregate_epoch: Arc::clone(&self.maintained_aggregate_epoch),
