@@ -4,7 +4,7 @@ Driver output of `cayenne-metastore-model` for the `transactions` family, replay
 through two real dataset logs by
 `src/metastore/object_native/transactions/replay_tests.rs` (on `InMemory` and
 `LocalConditionalPut::new_durable`). The module's doc comment gives the mapping
-from model actions to prototype calls and the guarantees checked after every
+from model actions to catalog calls and the guarantees checked after every
 action.
 
 | File | Run | Content |
@@ -25,7 +25,7 @@ Generated serially from the repository root (TRACE_JSON appends):
     EXHAUST=1 WALK=42:20:40 TRACE_JSON=$R/txn.jsonl target/release/cayenne-metastore-model run transactions-txn-1-exhaust
     EXHAUST=1 TRACE_JSON=$R/control-<c>.jsonl target/release/cayenne-metastore-model run transactions-txn-no-<c>-<bound>-exhaust
 
-The `no-reader-log` control has no counterpart: the prototype's readers never
+The `no-reader-log` control has no counterpart: the catalog's readers never
 read the decision object. `no-owner-resolve` removes a capability rather than
 breaking an invariant, and the positive set already reaches a non-owner
 `Resolve` after turnover. `no-roots` removes a participant's staged objects
@@ -35,9 +35,9 @@ the replay counts it rather than drives it.
 ## Coverage
 
 Every trace replays to its end on both backends: the model writes a `Prepare`
-only under the coordinator's lease, as the prototype does.
+only under the coordinator's lease, as the catalog does.
 
-A `Report` is the prototype's `confirmed_outcome`, which `commit_across` reports
+A `Report` is the catalog's `confirmed_outcome`, which `commit_across` reports
 by. The coordinator's retries until the deadline, the switch to an abort and the
 background finish are covered by `object_native_transaction_test`, not by
 replay.
@@ -46,16 +46,16 @@ The coordinator's removal is checked against the model's coordinator state,
 not driven through `commit_across`: the replay refuses `Forget(0)` while the
 model's coordinator has a `Prepare` in flight, which `commit_across` never does
 because it removes the records only after every `Prepare` it sent has returned
-(code inspection). Another process's removal is the prototype's
+(code inspection). Another process's removal is the catalog's
 `remove_if_finished`, from storage alone.
 
 ## Controls
 
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
-decision or a removal, the prototype refuses it. The checked-in tests replay
-only against the safe prototype. When each safeguard was removed from the
-prototype by hand, the control reported the broken guarantee below; that
+decision or a removal, the catalog refuses it. The checked-in tests replay
+only against the safe code. When each safeguard was removed from the
+code by hand, the control reported the broken guarantee below; that
 experiment is not a checked-in test, so it is not re-run:
 
 | Safeguard removed | Test | Reported |

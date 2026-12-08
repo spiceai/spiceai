@@ -1815,7 +1815,7 @@ themselves are in the direction document.
 1. **Shadowing the SQL catalog** with the native one and comparing them call by
    call: the two catalogs diverge internally, so the comparison is the wrong
    check. Checks that share no code with the native catalog take that role:
-   Cayenne's suites run against it, prototype traces replay against the model,
+   Cayenne's suites run against it, model traces replay against the code,
    and spicescript variants compare answers with SQLite and the source.
 2. **A shared flush per group of local writes:** a plain `fsync` per file,
    then one `F_FULLFSYNC` (macOS) or `syncfs` (Linux) before the head and another

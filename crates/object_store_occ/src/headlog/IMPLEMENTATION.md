@@ -1,4 +1,4 @@
-# Head log prototype implementation
+# Head log implementation
 
 This is an internal library, separate from `wal/` and `WalStateStore`.
 Cayenne's object-native metastore (`runtime.params.cayenne_vnext`,
@@ -25,8 +25,8 @@ stores, and optionally S3.
 **Not implemented:** pins, reference admission, or reachability of the
 objects callers' payloads reference; those are the caller's to collect.
 Callers are responsible for interpreting opaque actions, applying guards, and
-checking referenced data/page objects. This prototype alone does not implement
-those Cayenne state-machine responsibilities.
+checking referenced data/page objects. The head log does not implement those
+Cayenne state-machine responsibilities.
 
 ## Public API
 
@@ -131,7 +131,7 @@ third. There is no published successor to finalize the two-record batch and no
 checkpoint boundary. Preparation reports a structured error rather than exceeding
 H or sealing from the unpublished proposal. Choose headroom for the metadata and
 checkpoint before the index consumes it. A complete budgeting contract should
-reserve this overhead explicitly; this prototype does not silently reinterpret H
+reserve this overhead explicitly; the head log does not silently reinterpret H
 as a window-only budget. The test output records the actual encoded sizes.
 
 ## Validation
