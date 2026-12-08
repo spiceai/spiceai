@@ -119,7 +119,8 @@ impl JsonKeyColumnScan for AcceleratedJsonKeyScan<'_> {
     }
 
     fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool {
-        self.table().is_some_and(|table| table.stores_dictionary(key))
+        self.table()
+            .is_some_and(|table| table.stores_dictionary(key))
     }
 
     async fn scan_with_json_keys(
@@ -146,7 +147,10 @@ impl JsonKeyColumnScan for AcceleratedJsonKeyScan<'_> {
         fields.extend(keys.iter().map(JsonKeyColumn::field));
         Ok(Some(Arc::new(SchemaCastScanExec::new(
             plan,
-            Arc::new(Schema::new_with_metadata(fields, scanned.metadata().clone())),
+            Arc::new(Schema::new_with_metadata(
+                fields,
+                scanned.metadata().clone(),
+            )),
         ))))
     }
 }

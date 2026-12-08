@@ -1471,9 +1471,11 @@ pub(crate) fn cayenne_write_profile(
         .iter()
         .find(|registration| registration.engine == runtime_acceleration::Engine::Cayenne)
         .and_then(|registration| {
-            registration
-                .build_with_defaults()?
-                .spicepod_write_profile(acceleration, unset_refresh_mode, connector)
+            registration.build_with_defaults()?.spicepod_write_profile(
+                acceleration,
+                unset_refresh_mode,
+                connector,
+            )
         })
 }
 
@@ -1955,10 +1957,7 @@ mod test {
                 .build(),
         );
         assert_eq!(
-            estimate_cayenne_reservation_bytes(
-                Some(&app),
-                &HashMap::new()
-            ),
+            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new()),
             0,
             "a pod with no Cayenne table reserves nothing, segment cache included"
         );
@@ -2008,10 +2007,7 @@ mod test {
     /// estimate, which reads it between the two reads here, matches one of them.
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
-        let estimate = estimate_cayenne_reservation_bytes(
-            Some(app),
-            &HashMap::new()
-        );
+        let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         assert!(
             estimate == write_path + cache_before || estimate == write_path + cache_after,
@@ -2033,10 +2029,7 @@ mod test {
             "a `from: cayenne` catalog must be recognized"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(
-                Some(&app),
-                &HashMap::new()
-            ) > 0
+            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new()) > 0
                 || vortex_datafusion::process_segment_cache_capacity_bytes().is_none(),
             "a catalog-only pod reserves the shared cache when one is installed"
         );
@@ -2807,14 +2800,8 @@ mod test {
             // The catalog's own accelerator params reach the budget, so a per-table
             // cap the catalog sets is the cap the reservation is sized against.
             assert_eq!(
-                estimate_cayenne_reservation_bytes(
-                    Some(&catalog),
-                    &HashMap::new()
-                ),
-                estimate_cayenne_reservation_bytes(
-                    Some(&dataset),
-                    &HashMap::new()
-                ),
+                estimate_cayenne_reservation_bytes(Some(&catalog), &HashMap::new()),
+                estimate_cayenne_reservation_bytes(Some(&dataset), &HashMap::new()),
                 "{mode:?}"
             );
         }
@@ -2834,10 +2821,7 @@ mod test {
             "mode: memory never writes a Vortex file for compaction to consolidate"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(
-                Some(&memory),
-                &HashMap::new()
-            ) > 0,
+            estimate_cayenne_reservation_bytes(Some(&memory), &HashMap::new()) > 0,
             "a catalog-only pod holds off-pool Cayenne caches, so the query pool must be reduced for them"
         );
 
@@ -2854,10 +2838,7 @@ mod test {
         let plain = catalog_test_app(test_catalog(None));
         assert!(!cayenne_workload(Some(&plain)).is_configured());
         assert_eq!(
-            estimate_cayenne_reservation_bytes(
-                Some(&plain),
-                &HashMap::new()
-            ),
+            estimate_cayenne_reservation_bytes(Some(&plain), &HashMap::new()),
             0
         );
     }

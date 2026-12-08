@@ -1343,8 +1343,7 @@ mod tests {
         assert!(
             otlp_logs_decode::decode_parallel_within(
                 &body,
-                needed
-                    + otlp_logs_decode::MAX_TASKS_PER_EXPORT * otlp_logs_decode::BUDGET_CLAIM
+                needed + otlp_logs_decode::MAX_TASKS_PER_EXPORT * otlp_logs_decode::BUDGET_CLAIM
             )
             .is_some(),
             "the export decodes in parallel"

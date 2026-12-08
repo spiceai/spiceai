@@ -46851,25 +46851,15 @@ impl CayenneTableProvider {
         }
     }
 
-    /// The data files under a local staging directory, by name.
+    /// The data files under a local staging directory, by name. A missing
+    /// directory lists none, which the staging WAL then refuses to publish.
     async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<String>> {
-        let staging_dir = Self::snapshot_dir_path(
-            &self.table_metadata.path,
-            &self.table_metadata.table_id,
-            staging_snapshot_id,
-        );
-        let mut files = Vec::new();
-        let mut entries = tokio::fs::read_dir(&staging_dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if !entry.file_type().await?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name != STAGING_WAL_FILENAME && name != STAGING_WAL_TMP_FILENAME {
-                files.push(name);
-            }
-        }
-        Ok(files)
+        Ok(self
+            .list_snapshot_files_with_sizes_local(staging_snapshot_id)
+            .await?
+            .into_iter()
+            .map(|(name, _size)| name)
+            .collect())
     }
 
     /// How many of `entry_ids` are still in the inline corpus.
@@ -52447,8 +52437,11 @@ impl CayenneTableProvider {
         }
         // The key columns follow the table columns in the scan's output, as in
         // the planned schema.
-        let planned =
-            json_shred::schema_with_json_keys(&planned_schema, projection.map(Vec::as_slice), json_keys)?;
+        let planned = json_shred::schema_with_json_keys(
+            &planned_schema,
+            projection.map(Vec::as_slice),
+            json_keys,
+        )?;
         conform_scan_to_planned_schema(plan, &planned)
     }
 }

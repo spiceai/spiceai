@@ -34,8 +34,8 @@ use crate::{
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 pub(crate) use data_accelerator_api::CayenneOptimizerRules;
-use data_accelerator_api::{AccelerationRead, DataAccelerator};
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
+use data_accelerator_api::{AccelerationRead, DataAccelerator};
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;

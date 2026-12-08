@@ -11240,8 +11240,14 @@ mod tests {
                 .await
                 .expect("config should be valid");
 
-            assert_eq!(config.inline_max_rows, STREAM_APPEND_INLINE_MAX_ROWS, "{table_name}");
-            assert_eq!(config.inline_max_bytes, STREAM_APPEND_INLINE_MAX_BYTES, "{table_name}");
+            assert_eq!(
+                config.inline_max_rows, STREAM_APPEND_INLINE_MAX_ROWS,
+                "{table_name}"
+            );
+            assert_eq!(
+                config.inline_max_bytes, STREAM_APPEND_INLINE_MAX_BYTES,
+                "{table_name}"
+            );
             assert_eq!(
                 config.inline_max_buffer_bytes, STREAM_APPEND_INLINE_MAX_BYTES,
                 "{table_name}"

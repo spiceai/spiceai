@@ -765,7 +765,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn parse_accepts_auto_and_levels() {
         assert_eq!("auto".parse::<DeltaEncoding>(), Ok(DeltaEncoding::Auto));
