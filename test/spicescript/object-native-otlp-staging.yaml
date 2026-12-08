@@ -25,9 +25,10 @@ sources:
   lake: { kind: rustfs }
 
 variants:
-  a: { env: { SPICE_TEST_OTLP_STAGING: '${matrix.a_mode}' } }
+  a: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_OTLP_STAGING: '${matrix.a_mode}' } }
   b:
     env:
+      SPICE_TEST_STAGED_BATCHES: enabled
       SPICE_TEST_OTLP_STAGING: non_publisher
       SPICE_TEST_OTLP_STAGING_LANES: '2'
       SPICE_TEST_OTLP_STAGING_DEPTH: '8'
@@ -35,6 +36,7 @@ variants:
       SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'
   c:
     env:
+      SPICE_TEST_STAGED_BATCHES: enabled
       SPICE_TEST_OTLP_STAGING: non_publisher
       SPICE_TEST_OTLP_STAGING_DEPTH: '1'
       SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'

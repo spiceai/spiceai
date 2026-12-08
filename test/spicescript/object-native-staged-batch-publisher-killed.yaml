@@ -27,10 +27,11 @@ variants:
   # The pause acts only where the staged-ingest test hook is enabled too.
   a:
     env:
+      SPICE_TEST_STAGED_BATCHES: enabled
       SPICE_TEST_STAGED_BATCH_PAUSE: '${matrix.point}:2:300'
       SPICE_TEST_STAGED_INGEST_HOOK: enabled
   # B serves the test hook that stages a batch and sends it.
-  b: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+  b: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
 
 spicepod:
   version: v1

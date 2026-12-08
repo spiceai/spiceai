@@ -8,7 +8,8 @@ description: >
   sends each batch's declaration to A in the `CommitStagedBatch` RPC of the
   internal `PublisherService`, at the internal address A's writer lease names;
   A commits it. Both instances run with `--allow-insecure-connections` (no
-  cluster mTLS), so A, a server, serves `PublisherService` in plaintext on its
+  cluster mTLS) and the test-only `SPICE_TEST_STAGED_BATCHES=enabled`, so A,
+  a server, serves `PublisherService` in plaintext on its
   internal port (`--node-bind-address`, a loopback port of its own). Both
   instances then read the source's rows and each committed batch's rows
   exactly once. A batch whose first answer A loses (a test fault) is reported
@@ -24,10 +25,11 @@ sources:
   lake: { kind: rustfs }
 
 variants:
-  # A drops the answer to the first batch it commits.
-  a: { env: { SPICE_TEST_STAGED_BATCH_DROP_REPLIES: '1' } }
+  # Each serves `PublisherService` while it writes the dataset (the
+  # test-only switch). A drops the answer to the first batch it commits.
+  a: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_STAGED_BATCH_DROP_REPLIES: '1' } }
   # B serves the test hook that stages a batch and sends it.
-  b: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+  b: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
 
 spicepod:
   version: v1

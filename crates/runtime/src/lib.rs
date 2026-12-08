@@ -1087,19 +1087,25 @@ impl Runtime {
     }
 
     /// Whether this instance serves `PublisherService` on its internal port:
-    /// see [`staged_ingest::serves_publisher`]. Only an instance that shares
-    /// state through `runtime.state.location` has staged batches to commit.
+    /// only under its test switch ([`staged_ingest::publisher_switched_on`]),
+    /// then see [`staged_ingest::serves_publisher`]. Only an instance that
+    /// shares state through `runtime.state.location` has staged batches to
+    /// commit.
     pub(crate) fn serves_publisher(&self) -> bool {
-        staged_ingest::serves_publisher(
-            &self.df.cluster_config,
-            self.state_location_check.is_some(),
-        )
+        staged_ingest::publisher_switched_on()
+            && staged_ingest::serves_publisher(
+                &self.df.cluster_config,
+                self.state_location_check.is_some(),
+            )
     }
 
     /// The internal address other instances send this one staged batches at,
     /// when it serves `PublisherService` ([`Self::serves_publisher`]).
     #[must_use]
     pub fn publisher_endpoint(&self) -> Option<String> {
+        if !staged_ingest::publisher_switched_on() {
+            return None;
+        }
         staged_ingest::internal_endpoint(
             &self.df.cluster_config,
             self.state_location_check.is_some(),

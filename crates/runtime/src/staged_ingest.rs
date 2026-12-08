@@ -23,8 +23,9 @@ limitations under the License.
 //! `PublisherService`, whose request and reply are the
 //! `CommitStagedBatchRequest` and `CommitStagedBatchReply` messages of
 //! `runtime-proto`. A server serves it on its internal port
-//! (`--node-bind-address`), never a public one, and only in plaintext under
-//! `--allow-insecure-connections` ([`serves_publisher`]). The publisher is the
+//! (`--node-bind-address`), never a public one, only under the test switch
+//! `SPICE_TEST_STAGED_BATCHES=enabled` ([`publisher_switched_on`]), and only
+//! in plaintext under `--allow-insecure-connections` ([`serves_publisher`]). The publisher is the
 //! instance the dataset's writer lease names, reached at the internal address
 //! that lease names ([`util::instance_id::endpoint_of`]; [`internal_endpoint`]
 //! is what this instance names). A batch goes to another instance only in
@@ -639,8 +640,22 @@ fn classify_status(status: &Status, dataset: &str, id: &str) -> Result<Sent> {
     }
 }
 
+/// For tests: when set to `enabled`, this instance may serve
+/// `PublisherService` ([`Runtime::serves_publisher`](crate::Runtime)); without
+/// it the instance opens no internal publisher port and names no internal
+/// address in its writer leases. Not a setting.
+const PUBLISHER_ENV: &str = "SPICE_TEST_STAGED_BATCHES";
+
+/// Whether the test switch [`PUBLISHER_ENV`] lets this instance serve
+/// `PublisherService`.
+#[must_use]
+pub fn publisher_switched_on() -> bool {
+    std::env::var(PUBLISHER_ENV).is_ok_and(|value| value == "enabled")
+}
+
 /// Whether this instance serves `PublisherService` on its internal port
-/// (`--node-bind-address`): only a server (`--role server`, the default) run
+/// (`--node-bind-address`), once the test switch allows it
+/// ([`publisher_switched_on`]): only a server (`--role server`, the default) run
 /// with `--allow-insecure-connections` and without cluster mTLS, over which
 /// staged batches are not supported yet, that shares state with other
 /// instances through `runtime.state.location` (`shares_state`): without it

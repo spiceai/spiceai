@@ -17,7 +17,8 @@ sources:
   lake: { kind: rustfs }
 
 variants:
-  a: {}
+  # Only A, the publisher, serves `PublisherService` (the test-only switch).
+  a: { env: { SPICE_TEST_STAGED_BATCHES: enabled } }
   # B, C and D serve the test hook that stages batches and sends them.
   b: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
   c: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
@@ -75,6 +76,14 @@ steps:
   - assert-status: { dataset: ev, fields: { writer: '${instances.a.id}' } }
     eventually: 30s
     only: [a, b, c, d]
+  # Without the switch, B, C and D open no publisher port, though each runs
+  # with `--allow-insecure-connections` and shares the state location.
+  - assert-log:
+      contains: "Serving staged batches from other instances in plaintext"
+    only: a
+  - assert-log:
+      lacks: "Serving staged batches from other instances"
+    only: [b, c, d]
 
   # B, C and D send at once: slices `<instance>-1` and `<instance>-2`, five
   # batches each. Batch n of slice s of B holds the row

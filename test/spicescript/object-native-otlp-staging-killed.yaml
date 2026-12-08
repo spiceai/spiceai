@@ -23,14 +23,15 @@ sources:
   lake: { kind: rustfs }
 
 variants:
-  a: { env: { SPICE_TEST_OTLP_STAGING: non_publisher } }
+  a: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_OTLP_STAGING: non_publisher } }
   b:
     env:
+      SPICE_TEST_STAGED_BATCHES: enabled
       SPICE_TEST_OTLP_STAGING: non_publisher
       SPICE_TEST_OTLP_STAGING_LANES: '2'
       SPICE_TEST_OTLP_STAGING_DEPTH: '8'
       SPICE_TEST_OTLP_STAGING_LINGER_MS: '50'
-  c: { env: { SPICE_TEST_OTLP_STAGING: non_publisher, SPICE_TEST_OTLP_STAGING_DEPTH: '1' } }
+  c: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_OTLP_STAGING: non_publisher, SPICE_TEST_OTLP_STAGING_DEPTH: '1' } }
 
 spicepod:
   version: v1
