@@ -15,7 +15,8 @@ limitations under the License.
 */
 
 //! A Spicepod dependency starts a program on the host only when the root
-//! `spicepod.yaml` trusts it.
+//! `spicepod.yaml` trusts it, and cannot declare a component under a name the
+//! root uses.
 //!
 //! The dependency declares a view and a stdio MCP tool whose "server" is
 //! `touch <marker>`, so a started program leaves a file behind. These run the
@@ -213,4 +214,33 @@ fn a_trusted_dependency_starts_its_stdio_tool() {
         "a trusted dependency is not refused: {}",
         spiced.printed()
     );
+}
+
+/// A dependency's view named like a root view does not load in its place:
+/// `spiced` does not start, and the error names both.
+#[test]
+fn a_dependency_cannot_take_a_root_component_name() {
+    let (_root, instance, _marker) = app("thirdparty");
+    std::fs::write(
+        instance.join("spicepod.yaml"),
+        "version: v2\nkind: Spicepod\nname: app\ndependencies:\n  - thirdparty\nviews:\n  - name: answer\n    sql: SELECT 1 AS answer\n",
+    )
+    .expect("write spicepod.yaml");
+    let mut spiced = Spiced::start(&instance);
+
+    let deadline = Instant::now() + Duration::from_mins(2);
+    let status = loop {
+        if let Some(status) = spiced.child.try_wait().expect("poll spiced") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "spiced kept running: {}",
+            spiced.printed()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(!status.success(), "spiced exited with {status}");
+    let error = "Spicepod dependency 'thirdparty' declares view 'answer', but spicepod.yaml already declares view 'answer', and the runtime keeps one component per name: rename one of them.";
+    assert!(spiced.printed().contains(error), "{}", spiced.printed());
 }

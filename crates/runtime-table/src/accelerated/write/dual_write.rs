@@ -37,7 +37,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use cayenne::{CayenneStagedAppend, CayenneTableProvider};
+use data_accelerator_api::{AcceleratedStore, StagedAppend};
 use data_components::delete::{DeletionExec, DeletionSink};
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::Session;
@@ -66,15 +66,28 @@ use runtime_table_partition::provider::PartitionTableProvider;
 /// Target for Cayenne-based dual-write operations.
 #[derive(Debug)]
 pub enum CayenneWriteTarget {
-    Staged(Box<CayenneTableProvider>),
+    Staged(Arc<dyn AcceleratedStore>),
     Partitioned(Arc<dyn TableProvider>),
 }
 
 impl Clone for CayenneWriteTarget {
     fn clone(&self) -> Self {
         match self {
-            Self::Staged(provider) => Self::Staged(Box::new(provider.clone_for_write_operations())),
+            Self::Staged(store) => Self::Staged(store.clone_for_write()),
             Self::Partitioned(provider) => Self::Partitioned(Arc::clone(provider)),
+        }
+    }
+}
+
+impl CayenneWriteTarget {
+    /// Refuse a write the acceleration may not take now (another instance
+    /// writes it), before the source is written either.
+    pub(crate) fn ensure_writes_allowed(&self) -> datafusion::common::Result<()> {
+        match self {
+            Self::Staged(provider) => provider.ensure_writes_allowed(),
+            // A partitioned acceleration is not in the object-native metastore,
+            // so no other instance writes it.
+            Self::Partitioned(_) => Ok(()),
         }
     }
 }
@@ -90,6 +103,7 @@ pub(crate) fn insert_dual_write(
     refresher: &Arc<refresh::Refresher>,
     schema: SchemaRef,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     match overwrite {
         InsertOp::Append => Ok(Arc::new(DataSinkExec::new(
             input,
@@ -178,11 +192,14 @@ impl DataSink for DualWriteDataSink {
         let CayenneWriteTarget::Staged(accelerator) = &self.accelerator else {
             unreachable!("partitioned Cayenne path is handled before staged writes")
         };
+        // Checked again before the source is written: the plan may run after
+        // this instance stopped writing the acceleration.
+        accelerator.ensure_writes_allowed()?;
 
         let source_task =
             spawn_federated_insert(Arc::clone(&self.federated), Arc::clone(&schema), source_rx);
         let staged_task = spawn_staged_append(
-            accelerator.clone_for_write_operations(),
+            accelerator.clone_for_write(),
             Arc::clone(&schema),
             accelerator_rx,
             target_partitions,
@@ -402,7 +419,7 @@ async fn write_all_with_partitioned_cayenne(
                         let partition_provider = partitioned
                             .get_or_create_partition_provider(partition_values)
                             .await?;
-                        let cayenne = downcast_to_cayenne(&partition_provider)
+                        let cayenne = engine_store(&partition_provider)
                             .ok_or_else(|| {
                                 DataFusionError::Execution(
                                     "Dual-write partitioned Cayenne path requires Cayenne-backed partition providers"
@@ -413,7 +430,7 @@ async fn write_all_with_partitioned_cayenne(
                         let (partition_tx, partition_rx) = mpsc::channel(8);
                         partition_senders.insert(partition_key, partition_tx.clone());
                         partition_handles.push(spawn_staged_append(
-                            cayenne.clone_for_write_operations(),
+                            cayenne,
                             Arc::clone(&schema),
                             partition_rx,
                             target_partitions,
@@ -479,9 +496,9 @@ async fn write_all_with_partitioned_cayenne(
     .await
 }
 
-/// Attempts to downcast a partition provider to [`CayenneTableProvider`].
-fn downcast_to_cayenne(provider: &Arc<dyn TableProvider>) -> Option<&CayenneTableProvider> {
-    provider.downcast_ref::<CayenneTableProvider>()
+/// The engine handle for a partition provider, when the partition is an engine table.
+fn engine_store(provider: &Arc<dyn TableProvider>) -> Option<Arc<dyn AcceleratedStore>> {
+    data_accelerator_api::engine_store(provider.as_ref())
 }
 
 fn spawn_federated_insert(
@@ -509,7 +526,7 @@ fn spawn_federated_insert(
 /// The staged appends of one dual write: one for a table, one per partition for a partitioned
 /// table.
 struct StagedAppends {
-    staged_appends: Vec<CayenneStagedAppend>,
+    staged_appends: Vec<Box<dyn StagedAppend>>,
     row_count: u64,
 }
 
@@ -522,8 +539,8 @@ impl std::fmt::Debug for StagedAppends {
     }
 }
 
-impl From<CayenneStagedAppend> for StagedAppends {
-    fn from(staged_append: CayenneStagedAppend) -> Self {
+impl From<Box<dyn StagedAppend>> for StagedAppends {
+    fn from(staged_append: Box<dyn StagedAppend>) -> Self {
         Self {
             row_count: staged_append.row_count(),
             staged_appends: vec![staged_append],
@@ -534,10 +551,7 @@ impl From<CayenneStagedAppend> for StagedAppends {
 impl StagedAppends {
     async fn commit(self) -> datafusion::common::Result<u64> {
         for staged_append in self.staged_appends {
-            staged_append
-                .commit()
-                .await
-                .map_err(DataFusionError::from)?;
+            staged_append.commit().await?;
         }
         Ok(self.row_count)
     }
@@ -549,7 +563,7 @@ impl StagedAppends {
             if let Err(error) = staged_append.rollback().await
                 && failure.is_none()
             {
-                failure = Some(DataFusionError::from(error));
+                failure = Some(error);
             }
         }
         failure.map_or(Ok(()), Err)
@@ -579,7 +593,7 @@ fn create_partition_physical_exprs(
 /// Joins every partition's staging task. If any failed, the rows the others staged are rolled
 /// back and the first failure, in partition order, is returned.
 async fn join_partitioned_staged_tasks(
-    handles: Vec<JoinHandle<datafusion::common::Result<CayenneStagedAppend>>>,
+    handles: Vec<JoinHandle<datafusion::common::Result<Box<dyn StagedAppend>>>>,
 ) -> datafusion::common::Result<StagedAppends> {
     let mut staged_appends = Vec::with_capacity(handles.len());
     let mut row_count = 0_u64;
@@ -615,10 +629,8 @@ async fn join_partitioned_staged_tasks(
 pub fn extract_cayenne_write_target(
     table_provider: &Arc<dyn TableProvider>,
 ) -> Option<CayenneWriteTarget> {
-    if let Some(cayenne) = table_provider.downcast_ref::<CayenneTableProvider>() {
-        return Some(CayenneWriteTarget::Staged(Box::new(
-            cayenne.clone_for_write_operations(),
-        )));
+    if let Some(store) = engine_store(table_provider) {
+        return Some(CayenneWriteTarget::Staged(store));
     }
 
     if let Some(partitioned) = table_provider.downcast_ref::<PartitionTableProvider>()
@@ -657,11 +669,11 @@ pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>
     let mut instances = Vec::new();
     let mut pending = vec![Arc::clone(table_provider)];
     while let Some(provider) = pending.pop() {
-        if let Some(cayenne) = spice_table::find_concrete::<CayenneTableProvider>(
+        if let Some(store) = data_accelerator_api::find_engine_store(
             provider.as_ref(),
             spice_table::LayerWalk::Write,
         ) {
-            instances.push(cayenne.clone_for_write_operations());
+            instances.push(store);
         } else if let Some(partitioned) = spice_table::find_concrete::<PartitionTableProvider>(
             provider.as_ref(),
             spice_table::LayerWalk::Write,
@@ -679,20 +691,19 @@ pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>
             pending.push(Arc::clone(upsert_dedup.inner()));
         }
     }
-    futures::future::join_all(instances.iter().map(CayenneTableProvider::quiesce)).await;
+    futures::future::join_all(instances.iter().map(|store| store.quiesce())).await;
 }
 
 fn spawn_staged_append(
-    accelerator: CayenneTableProvider,
+    accelerator: Arc<dyn AcceleratedStore>,
     schema: SchemaRef,
     receiver: mpsc::Receiver<PathMessage>,
     target_partitions: usize,
-) -> JoinHandle<datafusion::common::Result<CayenneStagedAppend>> {
+) -> JoinHandle<datafusion::common::Result<Box<dyn StagedAppend>>> {
     tokio::spawn(async move {
         accelerator
             .begin_staged_append(path_input(schema, receiver), target_partitions)
             .await
-            .map_err(Into::into)
     })
 }
 
@@ -708,8 +719,8 @@ async fn join_source_task(
 }
 
 async fn join_staged_task(
-    handle: JoinHandle<datafusion::common::Result<CayenneStagedAppend>>,
-) -> datafusion::common::Result<CayenneStagedAppend> {
+    handle: JoinHandle<datafusion::common::Result<Box<dyn StagedAppend>>>,
+) -> datafusion::common::Result<Box<dyn StagedAppend>> {
     match handle.await {
         Ok(result) => result,
         Err(error) => Err(DataFusionError::Execution(format!(
@@ -734,6 +745,7 @@ pub(crate) async fn delete_dual_write(
     cayenne_target: &CayenneWriteTarget,
     federated_provider: Arc<dyn TableProvider>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     let accelerator = cayenne_target_as_provider(cayenne_target);
     let federated_plan = federated_provider
         .delete_from(state, filters.clone())
@@ -753,6 +765,7 @@ pub(crate) async fn delete_dual_write(
             federated_plan,
             accelerator_plan,
             session_state,
+            accelerator: cayenne_target.clone(),
         },
     ))))
 }
@@ -761,6 +774,9 @@ struct DualWriteDeletionSink {
     federated_plan: Arc<dyn ExecutionPlan>,
     accelerator_plan: Arc<dyn ExecutionPlan>,
     session_state: SessionState,
+    /// Checked again before the source is changed: the plan may run after
+    /// this instance stopped writing the acceleration.
+    accelerator: CayenneWriteTarget,
 }
 
 #[async_trait]
@@ -769,6 +785,7 @@ impl DeletionSink for DualWriteDeletionSink {
         &self,
         context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.accelerator.ensure_writes_allowed()?;
         let federated_batches = datafusion::physical_plan::collect(
             Arc::clone(&self.federated_plan),
             self.session_state.task_ctx(),
@@ -797,6 +814,7 @@ pub(crate) async fn update_dual_write(
     cayenne_target: &CayenneWriteTarget,
     federated_provider: Arc<dyn TableProvider>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     let accelerator = cayenne_target_as_provider(cayenne_target);
     let federated_plan = federated_provider
         .update(state, assignments.clone(), filters.clone())
@@ -815,6 +833,7 @@ pub(crate) async fn update_dual_write(
         federated_plan,
         accelerator_plan,
         session_state,
+        accelerator: cayenne_target.clone(),
     }))))
 }
 
@@ -822,6 +841,9 @@ struct DualWriteUpdateSink {
     federated_plan: Arc<dyn ExecutionPlan>,
     accelerator_plan: Arc<dyn ExecutionPlan>,
     session_state: SessionState,
+    /// Checked again before the source is changed: the plan may run after
+    /// this instance stopped writing the acceleration.
+    accelerator: CayenneWriteTarget,
 }
 
 #[async_trait]
@@ -830,6 +852,7 @@ impl DeletionSink for DualWriteUpdateSink {
         &self,
         context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.accelerator.ensure_writes_allowed()?;
         let federated_batches = datafusion::physical_plan::collect(
             Arc::clone(&self.federated_plan),
             self.session_state.task_ctx(),
@@ -850,7 +873,7 @@ impl DeletionSink for DualWriteUpdateSink {
 
 fn cayenne_target_as_provider(target: &CayenneWriteTarget) -> Arc<dyn TableProvider> {
     match target {
-        CayenneWriteTarget::Staged(p) => Arc::new(p.clone_for_write_operations()),
+        CayenneWriteTarget::Staged(store) => store.clone_for_write().table_provider(),
         CayenneWriteTarget::Partitioned(p) => Arc::clone(p),
     }
 }
@@ -967,6 +990,15 @@ mod tests {
         }
     }
 
+    /// A target no other instance writes, so the sinks' recheck allows it.
+    fn unshared_target() -> super::CayenneWriteTarget {
+        super::CayenneWriteTarget::Partitioned(Arc::new(
+            datafusion::datasource::empty::EmptyTable::new(Arc::new(
+                arrow::datatypes::Schema::empty(),
+            )),
+        ))
+    }
+
     // ── DualWriteDeletionSink ─────────────────────────────────────────
 
     #[tokio::test]
@@ -975,6 +1007,7 @@ mod tests {
             federated_plan: count_exec(5),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let count = sink
@@ -990,6 +1023,7 @@ mod tests {
             federated_plan: ErrorExec::new_arc("federated delete failed"),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1005,6 +1039,7 @@ mod tests {
             federated_plan: count_exec(5),
             accelerator_plan: ErrorExec::new_arc("accelerator delete failed"),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1022,6 +1057,7 @@ mod tests {
             federated_plan: count_exec(3),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let count = sink
@@ -1037,6 +1073,7 @@ mod tests {
             federated_plan: ErrorExec::new_arc("federated update failed"),
             accelerator_plan: count_exec(0),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1052,6 +1089,7 @@ mod tests {
             federated_plan: count_exec(3),
             accelerator_plan: ErrorExec::new_arc("accelerator update failed"),
             session_state: SessionContext::new().state(),
+            accelerator: unshared_target(),
         };
 
         let err = sink
@@ -1499,8 +1537,10 @@ mod tests {
                     }
                     Shape::Table => {
                         let sink = super::super::DualWriteDataSink::new(
-                            super::super::CayenneWriteTarget::Staged(Box::new(
-                                self.partition("a").await,
+                            super::super::CayenneWriteTarget::Staged(Arc::new(
+                                accelerator_cayenne::store::CayenneStore(Arc::new(
+                                    self.partition("a").await,
+                                )),
                             )),
                             federated,
                             refresher,

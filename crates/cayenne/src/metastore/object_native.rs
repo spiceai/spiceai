@@ -70,6 +70,11 @@ struct Domain {
     /// holder, and once this instance stops writing a log whose unit it
     /// declined. Only reported for a log with a lease.
     writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+    /// Rises each time a table of this log asks to be reopened from what
+    /// committed with its writer unchanged, after a write whose outcome it
+    /// could not learn left its in-memory view possibly different from its
+    /// state ([`ObjectNativeCatalog::reopen_watch`]).
+    reopens: tokio::sync::watch::Sender<u64>,
     /// Set while this instance's Spicepod defines the dataset differently from
     /// its copy: the instance then writes no member of the log's unit, so it
     /// never becomes the writer of a copy it does not serve.
@@ -115,6 +120,10 @@ pub struct LeaseSettings {
     /// The instance identity the lease names; `None` for this process's
     /// [`util::instance_id::instance_id`]. Tests give each instance its own.
     pub identity: Option<&'static str>,
+    /// The process the lease names; `None` for this process's
+    /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
+    /// of one identity give each its own.
+    pub process: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
@@ -122,8 +131,17 @@ impl Default for LeaseSettings {
         Self {
             duration: std::time::Duration::from_secs(30),
             identity: None,
+            process: None,
         }
     }
+}
+
+/// A commit whose outcome is unknown: the prepared attempt, whose bytes and
+/// condition a resend repeats exactly, and the record it carries, applied to
+/// the state already.
+struct UnresolvedAttempt {
+    attempt: object_store_occ::headlog::PreparedAttempt,
+    record: Record,
 }
 
 struct Inner {
@@ -154,6 +172,10 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// The commit whose outcome left the log [`Stop::Unresolved`], when its
+    /// prepared attempt is known: recovery resolves it from the head, which
+    /// takes one read once the store answers, before reopening the log.
+    unresolved_attempt: Option<UnresolvedAttempt>,
     /// How the log is taken over again after a commit whose outcome is unknown.
     retake: Retake,
     /// The dataset this log holds, for what it reports; empty for the registry.
@@ -166,6 +188,14 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// The checkpoint uploading beside the commits, and its commit. Its floor
+    /// is recorded at the first commit after the upload finishes. A commit
+    /// waits for the upload only once the head lists as many batches above its
+    /// floor as `upload_backlog_bound` allows, which may be right after staging.
+    checkpoint_upload: Option<(
+        u64,
+        tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
+    )>,
     /// Changes accepted and visible on this node but not yet committed, one
     /// buffer per set of tables they touch, oldest first. A buffer commits as one
     /// record at an acknowledgement point for one of its tables, or with the
@@ -226,6 +256,9 @@ pub struct NativeCatalogConfig {
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
     pub retry_delay: std::time::Duration,
+    /// How long a read of a log that is reading its state back waits for it
+    /// before it fails as the stopped log does ([`READ_BACK_WAIT`]).
+    pub read_back_wait: std::time::Duration,
     /// Commit each change to a dataset's log as its own record when it is
     /// staged, even inside a deferred scope, instead of at the scope's
     /// acknowledgement point. Then every staging call is one record, so a test
@@ -248,6 +281,7 @@ impl Default for NativeCatalogConfig {
             transaction_deadline: std::time::Duration::from_secs(60),
             publish_attempts: 8,
             retry_delay: std::time::Duration::from_millis(100),
+            read_back_wait: READ_BACK_WAIT,
             commit_each_change: false,
         }
     }
@@ -273,22 +307,31 @@ fn position(source: &str, partition: &str, value: Option<Vec<u8>>) -> Action {
 /// the oldest one remembered.
 const FOLLOWED_REVISIONS_KEPT: usize = 256;
 
-fn invalid(error: impl std::fmt::Display) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
-        message: error.to_string(),
+/// A failed request to the store holding the metastore, kept as the error's source
+/// so a caller can tell an unreachable store from an invalid metastore.
+fn store_error(source: object_store::Error) -> CatalogError {
+    CatalogError::ObjectStore { source }
+}
+/// An invalid operation caused by `error`, kept as the error's source.
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
+    CatalogError::InvalidOperationCausedBy {
+        source: error.into(),
     }
 }
 /// A failed read of a log: [`CatalogError::LocationUnreachable`] when the
 /// store did not answer (a transport failure or a server error, after the
 /// store's own retries), any other error when its answer cannot be used.
 fn read_failure(error: object_store_occ::headlog::Error) -> CatalogError {
-    match &error {
+    match error {
         object_store_occ::headlog::Error::Storage {
-            source: object_store::Error::Generic { .. } | object_store::Error::JoinError { .. },
+            source:
+                source @ (object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }),
         } => CatalogError::LocationUnreachable {
-            message: error.to_string(),
+            // The text `headlog::Error::Storage` displays.
+            message: format!("Head log storage error: {source}"),
+            source,
         },
-        _ => invalid(error),
+        error => invalid(error),
     }
 }
 fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
@@ -296,6 +339,12 @@ fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
         .map_err(|_| invalid(format!("{name} is not a valid UUID: {value}")))?;
     Ok(())
 }
+
+/// How long a caller that needs what committed waits for a dataset to read its
+/// state back after a commit whose outcome is unknown: a read, or a write
+/// learning whether its own commit landed. The background read-back retries
+/// until it succeeds; a caller that waits longer gets the stopped log's error.
+pub(crate) const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// How a writer takes its log over again after a commit whose outcome is
 /// unknown.

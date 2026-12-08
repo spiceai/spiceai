@@ -44,6 +44,11 @@ pub enum Tag {
     /// runners have no Docker, so every source must be `files`, `mock-http` or
     /// `duckdb`.
     MacosSmoke,
+    /// Needs a resource that costs money while it runs and that CI starts only
+    /// on request, such as a Databricks Spark Connect cluster: the scheduled
+    /// live run on trunk runs `--exclude-tag manual`, and a `trunk_tests.yml`
+    /// dispatch with `manual_live` set starts the resource and runs these too.
+    Manual,
 }
 
 /// Source kinds that run on the host rather than in a container.
@@ -261,23 +266,24 @@ pub struct VariantSpec {
     /// Extra environment for this variant's `spiced`.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The address this variant's `spiced` serves HTTP on.
+    /// The addresses this variant's `spiced` listens on: `loopback` (the default) or
+    /// `every-interface` (`0.0.0.0`), for scripts about what a listener beyond loopback serves.
+    /// The runner still reaches it at loopback.
     #[serde(default)]
-    pub http_bind: HttpBind,
+    pub listen: Listen,
     /// Run this variant only in matrix combinations with these values.
     #[serde(default)]
     pub when: Map<String, Value>,
 }
 
-/// Where a variant's `spiced` serves HTTP. The runner reaches it at
-/// `127.0.0.1` either way.
+/// The addresses a `spiced` listens on (`listen:` on a variant).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum HttpBind {
-    /// `127.0.0.1`, the default.
+pub enum Listen {
+    /// HTTP, Flight, metrics and OpenTelemetry on `127.0.0.1`.
     #[default]
     Loopback,
-    /// `0.0.0.0`, as in a container or on a server.
+    /// HTTP, Flight, metrics and OpenTelemetry on `0.0.0.0`.
     EveryInterface,
 }
 
@@ -3711,8 +3717,15 @@ mod tests {
             .expect_err("unknown tag");
         assert_eq!(
             error.to_string(),
-            "unknown variant `slow`, expected `long` or `macos-smoke`"
+            "unknown variant `slow`, expected one of `long`, `macos-smoke`, `manual`"
         );
+    }
+
+    #[test]
+    fn tags_parse_manual() {
+        let script =
+            Script::parse("name: s\ntags: [manual]\nspicepod: {}\nsteps: []").expect("tags parse");
+        assert_eq!(script.tags, vec![Tag::Manual]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 name: postgres-cdc-parity
-duration: 328s
+duration: 331s
 description: >
   Postgres CDC converges to the source after inserts, updates, deletes, key
   changes and large transactions, across a clean restart and a kill: Cayenne
@@ -99,6 +99,16 @@ spicepod:
         refresh_mode: changes
         primary_key: c_id
         on_conflict: { c_id: upsert }
+    # A primary key with a date column: its deletes match on the date (#17165).
+    - from: postgres:public.shipments
+      name: shipments
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: '(s_id, s_day)'
 
 defaults:
   expect: { oracle: src }
@@ -132,6 +142,12 @@ steps:
           o_updated  timestamptz,
           o_payload  bytea
         );
+        CREATE TABLE shipments (
+          s_id   integer,
+          s_day  date,
+          s_note text,
+          PRIMARY KEY (s_id, s_day)
+        );
         INSERT INTO customers
           SELECT i, 'Customer#' || i, (ARRAY['AUTO', 'BUILDING', 'FURNITURE', NULL])[1 + i % 4],
                  (i * 37 % 10000) / 7.0, i % 3 <> 0, DATE '2020-01-01' + i
@@ -143,6 +159,11 @@ steps:
                  TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '41 seconds',
                  decode(lpad(to_hex(i), 8, '0'), 'hex')
           FROM generate_series(1, 20000) AS i;
+        -- Each s_id has three dates, so a change matches its row only on both
+        -- parts of the key.
+        INSERT INTO shipments
+          SELECT i, DATE '2024-06-01' + d, 'shipment ' || i || '/' || d
+          FROM generate_series(1, 100) AS i, generate_series(0, 2) AS d;
 
   - start: {}
 
@@ -150,6 +171,8 @@ steps:
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT * FROM shipments
     eventually: 30s
 
   # Single-row changes on every path.
@@ -167,9 +190,16 @@ steps:
           DELETE FROM orders WHERE o_id BETWEEN 200 AND 260;
           INSERT INTO orders (o_id, o_custkey, o_status, o_note) SELECT i, 1, 'X', 'reinserted' FROM generate_series(200, 260) AS i;
           COMMIT;
+        # Changes to a key with a date column: a value update, a change of the
+        # date part of the key, and deletes.
+        - UPDATE shipments SET s_note = 'updated' WHERE s_id % 10 = 0 AND s_day = DATE '2024-06-02'
+        - UPDATE shipments SET s_day = s_day + 200 WHERE s_id BETWEEN 1 AND 20 AND s_day = DATE '2024-06-01'
+        - DELETE FROM shipments WHERE s_id > 90 AND s_day = DATE '2024-06-03'
   - query: SELECT * FROM orders
     eventually: 60s
   - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT * FROM shipments
     eventually: 30s
 
   # One large transaction touching most rows.
@@ -219,24 +249,32 @@ steps:
         - DELETE FROM customers WHERE c_id BETWEEN 10 AND 30
         - INSERT INTO orders (o_id, o_custkey, o_status) SELECT i, 7, 'N' FROM generate_series(2000000, 2000500) AS i
         - UPDATE orders SET o_status = 'S' WHERE o_custkey = 7
+        - DELETE FROM shipments WHERE s_id BETWEEN 30 AND 40 AND s_day = DATE '2024-06-02'
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
     eventually: 30s
+  - query: SELECT * FROM shipments
+    eventually: 30s
 
   # The same after a kill, with changes in flight when it dies.
   - source-exec:
-      src: UPDATE orders SET o_weight = o_weight * 2 WHERE o_id % 5 = 0
+      src:
+        - UPDATE orders SET o_weight = o_weight * 2 WHERE o_id % 5 = 0
+        - UPDATE shipments SET s_day = s_day + 1 WHERE s_id BETWEEN 50 AND 60 AND s_day = DATE '2024-06-03'
   - kill-spiced: {}
   - source-exec:
       src:
         - DELETE FROM orders WHERE o_id % 11 = 0
         - UPDATE customers SET c_active = NOT c_active
+        - DELETE FROM shipments WHERE s_id BETWEEN 70 AND 80 AND s_day = DATE '2024-06-01'
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT * FROM shipments
     eventually: 30s
   - query: SELECT o_status, count(*), sum(o_total), min(o_placed), max(o_updated) FROM orders GROUP BY o_status ORDER BY o_status NULLS LAST
     eventually: 30s

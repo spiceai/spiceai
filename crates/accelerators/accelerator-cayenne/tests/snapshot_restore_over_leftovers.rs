@@ -227,6 +227,9 @@ impl DatasetCheckpointer for NoCheckpoint {
     async fn set_schema(&self, _: &SchemaRef) -> dataset_checkpoint::Result<()> {
         Ok(())
     }
+    async fn record_schema(&self, _: &SchemaRef) -> dataset_checkpoint::Result<()> {
+        Ok(())
+    }
     async fn delete(&self) -> dataset_checkpoint::Result<()> {
         Ok(())
     }

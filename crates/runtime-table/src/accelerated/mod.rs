@@ -1589,7 +1589,7 @@ impl Builder {
                     if cayenne.is_durable_write_back() =>
                 {
                     Some(write_back_worker::WriteBackWorker::new(
-                        *cayenne,
+                        cayenne,
                         Arc::clone(&self.federated),
                         self.dataset_name.to_string(),
                         self.write_back_deliverer.clone(),

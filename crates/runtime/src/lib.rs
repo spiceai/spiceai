@@ -351,6 +351,18 @@ pub enum Error {
     ))]
     ViewVectorEngineRemoved { view_name: String },
 
+    /// A dataset reads only acceleration snapshots (`refresh_mode: snapshot` or
+    /// `file_format: snapshot`), which are disabled. Only that dataset fails to load.
+    #[snafu(display(
+        "Failed to load dataset '{}': {}",
+        dataset.escape_debug(),
+        runtime_acceleration::snapshot::disabled::snapshot_only_dataset_message(setting)
+    ))]
+    DatasetReadsOnlySnapshots {
+        dataset: String,
+        setting: &'static str,
+    },
+
     /// A dataset's acceleration sets an engine removed in v2.5. Only that dataset fails to
     /// load: Spice never switches it to Cayenne on its own.
     #[snafu(display(
@@ -806,6 +818,11 @@ pub struct Runtime {
     /// The dataset loads still retrying, so a Spicepod change can stop the load
     /// of a configuration it replaces or removes.
     dataset_loads: Arc<init::dataset_loads::DatasetLoads>,
+    /// The datasets a catalog synthesized for its tables (catalog-level
+    /// acceleration), by name. They are not in the Spicepod, so a reload that
+    /// looks a dataset up by name (a change of writer) finds them here.
+    synthesized_datasets:
+        Arc<parking_lot::RwLock<HashMap<TableReference, Arc<crate::component::dataset::Dataset>>>>,
     /// The model loads in progress, so a Spicepod change can stop the load of a
     /// configuration it replaces or removes.
     model_loads: Arc<init::model::LoadTasks>,
@@ -1654,6 +1671,20 @@ impl Runtime {
         }
     }
 
+    /// The shared slot [`Self::set_job_executor`] fills, for servers that start before the
+    /// scheduler installs its executor and so must resolve it per request.
+    ///
+    /// `None` when this runtime is not a cluster scheduler.
+    #[must_use]
+    pub(crate) fn job_executor_handle(
+        &self,
+    ) -> Option<Arc<tokio::sync::RwLock<Option<Arc<jobs::JobExecutor>>>>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler { job_executor, .. }) => Some(Arc::clone(job_executor)),
+            None | Some(DistributedNode::Executor { .. }) => None,
+        }
+    }
+
     /// Sets the job executor for async SQL queries.
     pub async fn set_job_executor(&self, executor: Arc<jobs::JobExecutor>) {
         match self.distributed.as_ref() {
@@ -1754,16 +1785,6 @@ impl Runtime {
         tls_config: Option<Arc<TlsConfig>>,
         endpoint_auth: EndpointAuth,
     ) -> Result<()> {
-        // A request with no principal may call read-write tools only when the runtime
-        // authenticates no caller, as it may then write through `/v1/sql`.
-        ::tools::set_runtime_authenticates_callers(
-            endpoint_auth.http_auth.is_some()
-                || !matches!(
-                    endpoint_auth.identity_source,
-                    runtime_auth::IdentitySource::Anonymous
-                ),
-        );
-
         // Executors: mark cluster status Initializing before any await so a
         // concurrent `load_components` cannot report ready from dataset-only
         // status while task slots are still closed (Fix B for #11758).
@@ -2428,6 +2449,8 @@ impl Runtime {
         }
 
         self.status.mark_shutdown();
+        // The catalogs' datasets hold the runtime; nothing reloads them now.
+        self.synthesized_datasets.write().clear();
 
         let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
             app.runtime.shutdown_timeout().unwrap_or_else(|err| {
@@ -2450,7 +2473,9 @@ impl Runtime {
         // Stop new Cayenne compaction-runtime passes as soon as shutdown begins.
         // In-flight passes remain counted and are drained below before the
         // dedicated compaction runtime itself can be dropped.
-        cayenne::begin_compaction_shutdown();
+        if let Some(engine) = &self.df.accelerator_engine {
+            engine.begin_shutdown();
+        }
 
         let start_time = Instant::now();
 
@@ -2515,20 +2540,23 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
-        let in_flight = cayenne::in_flight_compaction_tasks();
-        if in_flight > 0 {
-            let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
-            tracing::debug!(
-                in_flight,
-                ?compaction_timeout,
-                "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
-            );
-            if !cayenne::drain_compaction_tasks(compaction_timeout).await {
-                tracing::warn!(
-                    remaining = cayenne::in_flight_compaction_tasks(),
+        if let Some(engine) = &self.df.accelerator_engine {
+            let in_flight = engine.in_flight_tasks();
+            if in_flight > 0 {
+                let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
+                tracing::debug!(
+                    in_flight,
                     ?compaction_timeout,
-                    "Timed out waiting for Cayenne compaction passes during shutdown"
+                    "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
                 );
+                let outcome = engine.drain(compaction_timeout).await;
+                if !outcome.drained {
+                    tracing::warn!(
+                        remaining = outcome.remaining,
+                        ?compaction_timeout,
+                        "Timed out waiting for Cayenne compaction passes during shutdown"
+                    );
+                }
             }
         }
 
