@@ -263,10 +263,24 @@ impl WritePermit {
     /// ([`WriteAdmission::admit`]). A task `write` spawns is not part of it:
     /// take a permit within `write` and move it into the task, which is then
     /// admitted as part of this write.
-    pub async fn within<F: std::future::Future>(&self, write: F) -> F::Output {
-        let mut held = ADMITTED.try_with(Clone::clone).unwrap_or_default();
-        held.push(Arc::clone(&self.admission));
-        ADMITTED.scope(held, write).await
+    ///
+    /// `write` is boxed when this is called: writes nest (a CDC batch's
+    /// groups, a MERGE's legs, the appends of a write), and a caller that held
+    /// each nested write inline would copy it through its own stack frame when
+    /// it starts it, so a deep write could overflow the thread's stack. The
+    /// admissions it runs within are read when the returned future is first
+    /// polled, in the task that polls it.
+    pub fn within<F: std::future::Future>(
+        &self,
+        write: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        let admission = Arc::clone(&self.admission);
+        let write = Box::pin(write);
+        async move {
+            let mut held = ADMITTED.try_with(Clone::clone).unwrap_or_default();
+            held.push(admission);
+            ADMITTED.scope(held, write).await
+        }
     }
 }
 
