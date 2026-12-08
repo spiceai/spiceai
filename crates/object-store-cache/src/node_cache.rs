@@ -285,16 +285,19 @@ pub struct Tuning {
     /// `None`: the free space [`volume_floor_bytes`] names for the config.
     pub volume_reserve: Option<Reserve>,
     /// `None`: a quarter of the budget, at most 256 MiB.
+    #[cfg(feature = "test-util")]
     pub slab_bytes: Option<u64>,
     /// Uploads through the wrapper are copied into the cache.
+    #[cfg(feature = "test-util")]
     pub write_through: bool,
     /// A read waits on another read's fetch of the same block instead of
     /// fetching it again.
+    #[cfg(feature = "test-util")]
     pub single_flight: bool,
     #[cfg(feature = "test-util")]
     pub eviction: Eviction,
     /// Run before each blocking read of the slab store.
-    #[cfg(feature = "test-util")]
+    #[cfg(all(unix, feature = "test-util"))]
     pub read_hook: Option<crate::block_store::slab::ReadHook>,
 }
 
@@ -307,6 +310,92 @@ pub enum Eviction {
     ValuePerByte,
     /// The slab whose most recently read live block was read longest ago.
     LeastRecentlyRead,
+}
+
+/// Per block, the read clock of its latest read, in a fixed array indexed by
+/// digest bits like the frequency sketch: no lock, no growth, so nothing to
+/// prune on eviction. Blocks sharing a slot share the latest clock, which can
+/// only make a block look more recently read than it is.
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+struct Recency {
+    clock: std::sync::atomic::AtomicU32,
+    slots: Box<[std::sync::atomic::AtomicU32]>,
+    mask: usize,
+}
+
+#[cfg(feature = "test-util")]
+impl Recency {
+    /// Four slots per block of the budget, a power of two from 1,024 to 2^24.
+    fn new(blocks: u64) -> Self {
+        let width = usize::try_from(blocks.saturating_mul(4))
+            .unwrap_or(1 << 24)
+            .clamp(1 << 10, 1 << 24)
+            .next_power_of_two();
+        Self {
+            clock: std::sync::atomic::AtomicU32::new(0),
+            slots: (0..width)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            mask: width - 1,
+        }
+    }
+
+    fn slot(&self, d: &Digest) -> &std::sync::atomic::AtomicU32 {
+        let word = u64::from_le_bytes([
+            d.0[8], d.0[9], d.0[10], d.0[11], d.0[12], d.0[13], d.0[14], d.0[15],
+        ]);
+        #[expect(clippy::cast_possible_truncation, reason = "masked to the slot count")]
+        let i = word as usize & self.mask;
+        &self.slots[i]
+    }
+
+    fn record(&self, digests: &[Digest]) {
+        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        for d in digests {
+            self.slot(d).fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    fn last(&self, d: &Digest) -> u32 {
+        self.slot(d).load(Ordering::Relaxed)
+    }
+}
+
+/// The test-only knobs, as shipped when the `test-util` feature is off.
+impl Tuning {
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn slab_override(&self) -> Option<u64> {
+        #[cfg(feature = "test-util")]
+        return self.slab_bytes;
+        #[cfg(not(feature = "test-util"))]
+        None
+    }
+
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn writes_through(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        return self.write_through;
+        #[cfg(not(feature = "test-util"))]
+        true
+    }
+
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn single_flight_on(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        return self.single_flight;
+        #[cfg(not(feature = "test-util"))]
+        true
+    }
 }
 
 impl Default for Tuning {
@@ -322,12 +411,15 @@ impl Default for Tuning {
             write_through_backlog_bytes: WRITE_THROUGH_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: None,
+            #[cfg(feature = "test-util")]
             slab_bytes: None,
+            #[cfg(feature = "test-util")]
             write_through: true,
+            #[cfg(feature = "test-util")]
             single_flight: true,
             #[cfg(feature = "test-util")]
             eviction: Eviction::ValuePerByte,
-            #[cfg(feature = "test-util")]
+            #[cfg(all(unix, feature = "test-util"))]
             read_hook: None,
         }
     }
@@ -795,11 +887,9 @@ struct Core {
     fill_queue: Mutex<()>,
     idle: Notify,
     sketch: Arc<FrequencySketch>,
-    /// Per block, the read clock when it was last read ([`Eviction::LeastRecentlyRead`]).
+    /// Read recency for [`Eviction::LeastRecentlyRead`]; `None` otherwise.
     #[cfg(feature = "test-util")]
-    last_read: Arc<Mutex<HashMap<Digest, u32>>>,
-    #[cfg(feature = "test-util")]
-    read_clock: std::sync::atomic::AtomicU32,
+    recency: Option<Arc<Recency>>,
     limits: Mutex<Limits>,
     /// Bytes of entry writes admitted under the budget and not yet finished.
     admitted: Mutex<u64>,
@@ -1380,7 +1470,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         .await
         .context(JoinSnafu)??;
         let slab_bytes = tuning
-            .slab_bytes
+            .slab_override()
             .unwrap_or_else(|| slab_bytes(config.budget_bytes, tuning.block_bytes));
         let store = SlabStore::open(&config.dir, slab_bytes).await?;
         #[cfg(feature = "test-util")]
@@ -1500,6 +1590,9 @@ impl NodeCache {
         let sketch = Arc::new(FrequencySketch::new(
             config.budget_bytes / tuning.block_bytes,
         ));
+        #[cfg(feature = "test-util")]
+        let recency = (tuning.eviction == Eviction::LeastRecentlyRead)
+            .then(|| Arc::new(Recency::new(cap / tuning.block_bytes)));
         let core = Arc::new(Core {
             config,
             tuning,
@@ -1512,9 +1605,7 @@ impl NodeCache {
             fill_queue: Mutex::new(()),
             sketch,
             #[cfg(feature = "test-util")]
-            last_read: Arc::default(),
-            #[cfg(feature = "test-util")]
-            read_clock: std::sync::atomic::AtomicU32::new(1),
+            recency,
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
                 at: None,
@@ -2525,10 +2616,8 @@ impl Core {
             due |= self.sketch.record(d);
         }
         #[cfg(feature = "test-util")]
-        if self.tuning.eviction == Eviction::LeastRecentlyRead {
-            let now = self.read_clock.fetch_add(1, Ordering::Relaxed);
-            let mut last = self.last_read.lock();
-            last.extend(digests.iter().map(|d| (*d, now)));
+        if let Some(recency) = &self.recency {
+            recency.record(digests);
         }
         if due {
             let sketch = Arc::clone(&self.sketch);
@@ -2554,7 +2643,7 @@ impl Core {
         let mut inflight = self.inflight.lock();
         for (j, digest) in digests.into_iter().enumerate() {
             let key = (digest, generation);
-            if self.tuning.single_flight
+            if self.tuning.single_flight_on()
                 && let Some((_, rx)) = inflight.map.get(&key)
             {
                 wait.push((j, rx.clone()));
@@ -2958,11 +3047,12 @@ impl Core {
         let sketch = Arc::clone(&self.sketch);
         let heat: BlockHeat = Arc::new(move |d: &Digest| sketch.estimate(d));
         #[cfg(feature = "test-util")]
-        let heat: BlockHeat = if self.tuning.eviction == Eviction::LeastRecentlyRead {
-            let last = Arc::clone(&self.last_read);
-            Arc::new(move |d: &Digest| last.lock().get(d).copied().unwrap_or(0))
-        } else {
-            heat
+        let heat: BlockHeat = match &self.recency {
+            Some(recency) => {
+                let recency = Arc::clone(recency);
+                Arc::new(move |d: &Digest| recency.last(d))
+            }
+            None => heat,
         };
         let reclaimed = self.store.reclaim(heat, &|| over(self)).await;
         add(&self.counters.evicted_size, reclaimed.evicted_bytes);
@@ -3278,7 +3368,11 @@ impl Upload {
         let offset = self.fed;
         let len = payload.content_length() as u64;
         self.fed = self.fed.saturating_add(len);
-        let Some(feed) = self.feed.as_ref().filter(|_| self.core.tuning.write_through) else {
+        let Some(feed) = self
+            .feed
+            .as_ref()
+            .filter(|_| self.core.tuning.writes_through())
+        else {
             return;
         };
         if len == 0 {
@@ -3449,11 +3543,14 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
         }
     );
     ensure!(
-        tuning.slab_bytes.is_none_or(|s| {
-            s >= entry_len(tuning.block_bytes) && s % HEADER_LEN as u64 == 0
+        tuning.slab_override().is_none_or(|s| {
+            s >= entry_len(tuning.block_bytes)
+                && s <= config.budget_bytes / 2
+                && s % HEADER_LEN as u64 == 0
         }),
         InvalidConfigSnafu {
-            reason: "a slab must hold one entry and be a multiple of the entry header size"
+            reason: "a slab must hold one entry, be at most half the budget (a reclaim \
+                     frees a whole slab), and be a multiple of 4 KiB"
                 .to_string(),
         }
     );

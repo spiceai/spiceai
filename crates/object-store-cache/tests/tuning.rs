@@ -27,8 +27,7 @@ use object_store_cache::testing::{Eviction, Tuning, entry_len};
 use object_store_cache::{NodeCache, NodeCacheConfig};
 
 use crate::support::{
-    MIB, TestStore, TestVolume, all_paths, assert_same, data, open_retrying, put, slab_names,
-    slice,
+    MIB, TestStore, TestVolume, all_paths, assert_same, data, open_retrying, put, slab_names, slice,
 };
 
 async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCache> {
@@ -42,7 +41,11 @@ async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCac
 }
 
 fn wrap(cache: &Arc<NodeCache>, store: &Arc<TestStore>) -> Arc<dyn ObjectStore> {
-    cache.wrap("bucket", Arc::clone(store) as Arc<dyn ObjectStore>, all_paths())
+    cache.wrap(
+        "bucket",
+        Arc::clone(store) as Arc<dyn ObjectStore>,
+        all_paths(),
+    )
 }
 
 fn dat_files(dir: &std::path::Path) -> usize {
@@ -115,7 +118,10 @@ async fn write_through_off_copies_no_upload() {
         let cached = wrap(&cache, &store);
         let want = data(2, 3 * MIB);
         cached
-            .put(&Path::from("t/new.vortex"), PutPayload::from_bytes(want.clone()))
+            .put(
+                &Path::from("t/new.vortex"),
+                PutPayload::from_bytes(want.clone()),
+            )
             .await
             .expect("put");
         cache.wait_idle().await;
@@ -199,10 +205,11 @@ async fn merge_off_fetches_one_block_per_get() {
     assert_eq!(gets, vec![1, 4], "GETs: merged, then one per block");
 }
 
-/// Slabs of three blocks under a budget of four: object `a` is read often
-/// but first, `b`, `c` and `d` once each after it. A fifth slab forces one
-/// reclaim. By value per byte the least read slab goes (`b`, the oldest of
-/// the equally cold), so `a` stays; by recency `a` goes.
+/// Slabs of three blocks under a budget of four, one object per slab. `a` is
+/// read five times, `b` three, `c` and `d` once, then `a` once more (a hit),
+/// and `e` forces one reclaim. By value per byte the coldest slab goes (`c`),
+/// by recency the one read longest ago (`b`); oldest-first would take `a`.
+/// Then `a` and `b` are read again, counting GETs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn least_recently_read_reclaims_the_slab_read_longest_ago() {
     let mut refetched = Vec::new();
@@ -229,22 +236,63 @@ async fn least_recently_read_reclaims_the_slab_read_longest_ago() {
         )
         .await;
         let cached = wrap(&cache, &store);
-        for _ in 0..5 {
-            read_blocks(&cached, &objects[0].0, &objects[0].1).await;
-            cache.wait_idle().await;
-        }
-        for (p, b) in &objects[1..] {
-            read_blocks(&cached, p, b).await;
+        for i in [0, 0, 0, 0, 0, 1, 1, 1, 2, 3, 0, 4] {
+            read_blocks(&cached, &objects[i].0, &objects[i].1).await;
             cache.wait_idle().await;
         }
         assert!(cache.stats().evicted_bytes_size > 0, "a slab was reclaimed");
-        let before = store.gets();
-        read_blocks(&cached, &objects[0].0, &objects[0].1).await;
-        refetched.push(store.gets() - before);
+        let mut gets = Vec::new();
+        for i in [0, 1] {
+            let before = store.gets();
+            read_blocks(&cached, &objects[i].0, &objects[i].1).await;
+            cache.wait_idle().await;
+            gets.push(store.gets() - before);
+        }
+        refetched.push(gets);
     }
     assert_eq!(
         refetched,
-        vec![0, 3],
-        "GETs re-reading the often-read object: value per byte, then least recently read"
+        vec![vec![0, 0], vec![0, 3]],
+        "GETs re-reading a, then b: value per byte, then least recently read"
+    );
+}
+
+/// A slab override larger than half the budget, not a multiple of 4 KiB, or
+/// too small for one entry is refused; one that fits is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slab_size_override_is_validated() {
+    let budget = 64 * MIB;
+    let mut seen = Vec::new();
+    for slab in [
+        budget / 2 + 4096,
+        budget / 2 + 1,
+        4096,
+        budget / 2,
+        3 * entry_len(MIB),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = NodeCacheConfig {
+            dir: dir.path().to_path_buf(),
+            budget_bytes: budget,
+            volume: Arc::new(TestVolume::roomy()),
+            in_container: false,
+        };
+        let tuning = Tuning {
+            slab_bytes: Some(slab),
+            ..Tuning::default()
+        };
+        let result = object_store_cache::testing::open_with(config, tuning).await;
+        seen.push(matches!(
+            result,
+            Err(object_store_cache::Error::InvalidConfig { .. })
+        ));
+        if let Ok(cache) = result {
+            cache.close().await.expect("close");
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![true, true, true, false, false],
+        "refused: over half the budget, unaligned, too small; accepted: half, three entries"
     );
 }
