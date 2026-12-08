@@ -87,6 +87,7 @@ use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
 use super::source::VortexSource;
 use super::upload::FileUpload;
+use super::upload::StagingBudget;
 use super::write_observer::VortexWriteObserver;
 use crate::PrecisionExt as _;
 use crate::convert::TryToDataFusion;
@@ -1186,6 +1187,7 @@ impl FileFormat for VortexFormat {
                 session: self.session.clone(),
                 strategy: self.write_strategy.clone(),
                 upload: self.file_upload,
+                staging_budget: StagingBudget::default(),
             },
             target_file_size,
             shard_spec,

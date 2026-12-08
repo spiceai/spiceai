@@ -41,6 +41,11 @@ const TABLE: &str = "orders";
 /// Short, so a lapse takes well under a second.
 const LEASE: Duration = Duration::from_millis(600);
 
+/// One OS process: a fresh process id, even when two instances share an identity.
+fn unique_process() -> &'static str {
+    Box::leak(uuid::Uuid::now_v7().to_string().into_boxed_str())
+}
+
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -87,6 +92,7 @@ impl Instance {
                 access: Access::Leased(LeaseSettings {
                     duration: lease,
                     identity: Some(identity),
+                    process: Some(unique_process()),
                 }),
                 ..NativeCatalogConfig::default()
             },
@@ -362,31 +368,83 @@ async fn the_first_instance_writes_and_a_second_follows() {
     assert_eq!(b.writes(), Vec::<String>::new(), "a replica writes nothing");
 }
 
-/// A restarted instance, with the same identity, takes over at once rather
-/// than wait out its previous run's lease; the previous run's next write is
-/// refused, and it then follows the new one.
+/// Two live processes of one identity: the first keeps writing, the second
+/// serves as a replica and never takes the lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_instance_takes_over_at_once() {
+async fn two_live_processes_of_one_identity_do_not_both_write() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // A long lease: waiting it out would fail the test.
+    let first = Instance::start(&objects, "a", LEASE).await;
+    let data_url = first.create().await;
+    first
+        .insert(1, 100)
+        .await
+        .expect("the first process writes");
+
+    let second = Instance::start(&objects, "a", LEASE).await;
+    second.open_table(&data_url).await;
+    assert_eq!(second.count_and_sum().await, expected(1..=100));
+    let refused = second
+        .insert(1_000, 1_000)
+        .await
+        .expect_err("the second process is a replica");
+    assert!(
+        refused
+            .to_string()
+            .contains("accepts no change from this table"),
+        "{refused}"
+    );
+    // Several renewals (every third of the short lease) and lapse windows.
+    tokio::time::sleep(LEASE * 5).await;
+    first
+        .insert(101, 200)
+        .await
+        .expect("the first process still writes");
+    assert_eq!(second.count_and_sum().await, expected(1..=200));
+    assert_eq!(
+        second.writes(),
+        Vec::<String>::new(),
+        "the second process of the same identity writes nothing"
+    );
+}
+
+/// A restarted instance, with the same identity, waits out its previous run's
+/// lease, then takes over; the previous run's next write is refused, and it
+/// then follows the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_instance_takes_over_after_the_previous_run_lapses() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let old = Instance::start(&objects, "a", LEASE).await;
+    let data_url = old.create().await;
+    old.insert(1, 100).await.expect("the first run writes");
+
+    drop(old);
+    let new = Instance::start(&objects, "a", LEASE).await;
+    let waited = new.insert_once_writer(&data_url, 101, 200).await;
+    assert!(
+        waited >= LEASE / 2,
+        "took over {waited:?} after the previous run stopped, before its lease could lapse"
+    );
+    assert_eq!(new.count_and_sum().await, expected(1..=200));
+}
+
+/// A restarted instance takes over at once when the previous run released the
+/// lease; waiting it out would fail this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_instance_takes_over_at_once_after_a_clean_release() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let lease = Duration::from_secs(60);
     let old = Instance::start(&objects, "a", lease).await;
     let data_url = old.create().await;
     old.insert(1, 100).await.expect("the first run writes");
+    old.catalog
+        .shutdown()
+        .await
+        .expect("release the writer lease");
 
     let new = Instance::start(&objects, "a", lease).await;
     let waited = new.insert_once_writer(&data_url, 101, 200).await;
     assert!(waited < Duration::from_secs(5), "took {waited:?}");
     assert_eq!(new.count_and_sum().await, expected(1..=200));
-
-    old.insert(1_000, 1_000)
-        .await
-        .expect_err("the previous run was fenced");
-    assert_eq!(
-        old.count_and_sum().await,
-        expected(1..=200),
-        "the previous run follows the new one"
-    );
 }
 
 /// A writer that stops renewing (a crash) is replaced once its lease lapses:
@@ -2060,6 +2118,7 @@ impl Node {
                 access: Access::Leased(LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    process: None,
                 }),
                 ..NativeCatalogConfig::default()
             },
@@ -2805,4 +2864,108 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
         ),
         "the two runs over a gone file are retired, the registered one unregistered, in one commit"
     );
+}
+
+/// A log writer that keeps what the subscriber formats.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Two live processes of one identity on a `file://` state location: the one
+/// that watches the other renew logs exactly one error, and it names the
+/// configured `runtime.state.location`, not the catalog's object key.
+#[tokio::test]
+async fn two_live_processes_of_one_identity_log_one_error_naming_the_state_location() {
+    const STATE_LOCATION: &str = "file:///var/lib/spice/state";
+    let logs = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    // tracing-core's single-dispatcher callsite cache consults the registering
+    // thread's default subscriber. Another test can register the
+    // duplicate-identity event without this subscriber; a second dispatcher
+    // makes its interest depend on all registered subscribers instead.
+    let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open = |process: &'static str| {
+        let objects = Arc::clone(&objects);
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_units(
+                objects,
+                Path::from(crate::common::LOCATION_CATALOG),
+                &format!("{STATE_LOCATION}/cayenne/v1"),
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("a"),
+                        process: Some(process),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+                cayenne::metastore::object_native::WriteUnits::default(),
+            )
+            .await
+            .expect("open the object-native catalog")
+        }
+    };
+    let duplicates = || {
+        logs.text()
+            .lines()
+            .filter(|line| line.contains("Another running instance uses SPICE_INSTANCE_ID"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let first = open(unique_process()).await;
+    let second = open(unique_process()).await;
+    let deadline = Instant::now() + LEASE * 20;
+    while duplicates().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the second process never logged a duplicate identity: {}",
+            logs.text()
+        );
+        tokio::time::sleep(LEASE / 6).await;
+    }
+    // More renewals by both: still the one error.
+    tokio::time::sleep(LEASE * 5).await;
+    let errors = duplicates();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains(&format!("state location '{STATE_LOCATION}'")),
+        "{}",
+        errors[0]
+    );
+    assert!(
+        !errors[0].contains(crate::common::LOCATION_CATALOG),
+        "{}",
+        errors[0]
+    );
+    drop((first, second));
 }

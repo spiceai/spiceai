@@ -2190,6 +2190,7 @@ mod tests {
             access: Access::Leased(LeaseSettings {
                 duration: std::time::Duration::from_secs(60),
                 identity: Some(identity),
+                process: None,
             }),
             ..NativeCatalogConfig::default()
         }
@@ -2218,8 +2219,10 @@ mod tests {
             LeaseSettings {
                 duration: std::time::Duration::from_secs(60),
                 identity: Some(identity),
+                process: None,
             },
             WriteUnits::default(),
+            Arc::from("s3://bucket/state"),
         )
     }
 
