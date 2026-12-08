@@ -122,6 +122,7 @@ pub(crate) mod scan_file_statistics;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
+pub(crate) mod staged_files;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
 pub(crate) mod streaming;
@@ -172,6 +173,7 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::{StagedBatch, StagedBatchId, StagedCommit, StagedFile};
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
@@ -316,6 +318,42 @@ pub enum Error {
     /// what each refuses until Spice learns the outcome, and the cause.
     #[snafu(display("{message}"))]
     TransactionOutcomeUnknown { message: String },
+
+    /// A table whose appends cannot be staged on one instance and committed
+    /// by its publisher.
+    #[snafu(display(
+        "Failed to stage an append for dataset '{table}': {reason}, so its appends commit where they are written"
+    ))]
+    StagedAppendUnsupported { table: String, reason: &'static str },
+
+    /// A staged batch that is incomplete or does not match its declaration;
+    /// none of its rows were added.
+    #[snafu(display(
+        "Failed to commit {rows} staged row(s) to dataset '{table}', so none of them were added: {reason}. Write the rows again"
+    ))]
+    StagedBatchRefused {
+        table: String,
+        rows: u64,
+        reason: String,
+    },
+
+    /// Bytes that are not a staged batch this build can read.
+    #[snafu(display(
+        "Failed to read a staged batch sent by another instance: {reason}. Write the rows again"
+    ))]
+    StagedBatchUndecodable { reason: String },
+
+    /// A staged batch whose slice has not committed the batch before it; none
+    /// of its rows were added.
+    #[snafu(display(
+        "Failed to commit batch {number} of staged slice '{slice}' to dataset '{table}': the slice has committed through batch {position}, and its batches commit in order. Send the slice's batches again from the first not acknowledged"
+    ))]
+    StagedBatchOutOfOrder {
+        table: String,
+        slice: String,
+        number: u64,
+        position: u64,
+    },
 
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]

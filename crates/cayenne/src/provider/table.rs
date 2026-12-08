@@ -10481,23 +10481,47 @@ impl CayenneTableProvider {
     }
 
     /// Records `files` (`(file name, size)` in `snapshot_id`'s directory) in the
-    /// snapshot's manifest in one commit. A file new to the current snapshot gets
-    /// the range `[0, current sequence]`, as the listing-based rebuild gives it.
+    /// snapshot's manifest in one commit. With `sequence`, every file gets the
+    /// range `[sequence, sequence]`: the files of one write committed at that
+    /// sequence. Without, a file new to the current snapshot gets the range
+    /// `[0, current sequence]`, as the listing-based rebuild gives it.
     pub(crate) async fn record_files_in_manifest(
         &self,
         snapshot_id: &str,
         files: &[(String, u64)],
+        sequence: Option<i64>,
     ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
-        let table_id = self.table_metadata.table_id.clone();
-        let max_sequence = self
-            .catalog
-            .get_snapshot_sequence(&table_id, snapshot_id)
+        let rows = self
+            .snapshot_file_rows(snapshot_id, files, sequence)
+            .await?;
+        self.catalog
+            .upsert_snapshot_files(&rows)
             .await
-            .map_err(|source| Error::Catalog { source })?
-            .unwrap_or(0);
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// The manifest rows [`Self::record_files_in_manifest`] records for `files`.
+    pub(super) async fn snapshot_file_rows(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+        sequence: Option<i64>,
+    ) -> Result<Vec<SnapshotFile>> {
+        let table_id = self.table_metadata.table_id.clone();
+        let (min_sequence, max_sequence) = match sequence {
+            Some(sequence) => (sequence, sequence),
+            None => (
+                0,
+                self.catalog
+                    .get_snapshot_sequence(&table_id, snapshot_id)
+                    .await
+                    .map_err(|source| Error::Catalog { source })?
+                    .unwrap_or(0),
+            ),
+        };
         let records_digests = self.records_data_file_digests();
         let mut rows: Vec<SnapshotFile> = Vec::with_capacity(files.len());
         for (file_path, size) in files {
@@ -10513,16 +10537,13 @@ impl CayenneTableProvider {
                 file_path: file_path.clone(),
                 row_count,
                 file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
-                min_sequence: 0,
+                min_sequence,
                 max_sequence,
                 digest,
                 recorded_statistics,
             });
         }
-        self.catalog
-            .upsert_snapshot_files(&rows)
-            .await
-            .map_err(|source| Error::Catalog { source })
+        Ok(rows)
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -11909,7 +11930,13 @@ impl CayenneTableProvider {
             .final_key_directory(staging_snapshot_id)
         {
             return self
-                .commit_final_key_write(staging_snapshot_id, &directory, target_snapshot_id)
+                .commit_final_key_write(
+                    staging_snapshot_id,
+                    &directory,
+                    target_snapshot_id,
+                    None,
+                    None,
+                )
                 .await;
         }
         if self.data_in_store() {
@@ -11945,11 +11972,18 @@ impl CayenneTableProvider {
     /// that landed is published as committed, so the table's rows never miss a
     /// commit its catalog holds, which a refresh resuming from those rows
     /// would append again.
-    async fn commit_final_key_write(
+    ///
+    /// `sequence` tags the files as [`Self::record_files_in_manifest`] does.
+    /// With `position`, the same commit advances that slice's position
+    /// ([`Self::commit_files_at_slice_position`]), so the read-back that finds
+    /// the files committed finds the position committed too.
+    pub(crate) async fn commit_final_key_write(
         &self,
         write_key: &str,
         directory: &str,
         target_snapshot_id: &str,
+        sequence: Option<i64>,
+        position: Option<&super::staged_files::SlicePosition<'_>>,
     ) -> Result<()> {
         ensure!(
             directory == target_snapshot_id
@@ -11962,10 +11996,17 @@ impl CayenneTableProvider {
             }
         );
         let files = self.uncommitted_files.files(write_key);
-        if let Err(error) = self
-            .record_files_in_manifest(target_snapshot_id, &files)
-            .await
-        {
+        let committed = match position {
+            None => {
+                self.record_files_in_manifest(target_snapshot_id, &files, sequence)
+                    .await
+            }
+            Some(position) => {
+                self.commit_files_at_slice_position(target_snapshot_id, &files, sequence, position)
+                    .await
+            }
+        };
+        if let Err(error) = committed {
             if !self.data_in_object_native_location() {
                 self.uncommitted_files.end_final_key_write(write_key);
                 return Err(error);
@@ -12388,7 +12429,7 @@ impl CayenneTableProvider {
         // crash before it leaves copies no scan reads, which recovery does not
         // adopt and the orphan sweep reclaims.
         if self.scans_from_manifest() {
-            self.record_files_in_manifest(current_snapshot, &moved_files)
+            self.record_files_in_manifest(current_snapshot, &moved_files, None)
                 .await?;
         }
         self.uncommitted_files.forget(staging_snapshot_id);
@@ -28479,6 +28520,14 @@ impl CayenneTableProvider {
         &self.uncommitted_files
     }
 
+    /// [`Self::uncommitted_files`], shared: what a staged batch holds its
+    /// files in until it is handed off.
+    pub(crate) fn uncommitted_files_shared(
+        &self,
+    ) -> Arc<super::uncommitted_files::UncommittedFiles> {
+        Arc::clone(&self.uncommitted_files)
+    }
+
     async fn list_compaction_candidate_files_with_sizes(
         &self,
         current_snapshot_id: &str,
@@ -28924,7 +28973,7 @@ impl CayenneTableProvider {
                 files.push((file_name, size));
             }
         }
-        self.record_files_in_manifest(snapshot_id, &files).await
+        self.record_files_in_manifest(snapshot_id, &files, None).await
     }
 
     /// Open a local data file for a read that streams or collects its bytes:
@@ -43869,7 +43918,7 @@ impl CayenneTableProvider {
             // before its rows leave memory.
             if self.data_in_object_native_location() {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
-                self.record_files_in_manifest(&current_snapshot_id, &written)
+                self.record_files_in_manifest(&current_snapshot_id, &written, None)
                     .await?;
                 self.uncommitted_files.forget(&current_snapshot_id);
             }
@@ -45844,8 +45893,12 @@ impl CayenneTableProvider {
                 self.clear_inlined_metadata_after_checkpoint().await?;
             } else {
                 let (recorded, deletes) = crate::catalog::with_same_record_commits(async {
-                    self.record_files_in_manifest(&current_snapshot_id, &flushed_into_current)
-                        .await?;
+                    self.record_files_in_manifest(
+                        &current_snapshot_id,
+                        &flushed_into_current,
+                        None,
+                    )
+                    .await?;
                     self.clear_inlined_metadata_after_checkpoint().await
                 })
                 .await;
@@ -93558,5 +93611,6 @@ mod tests {
     mod repeated_keys;
     mod replica_read_deadline;
     mod scan_deletes_across_compaction;
+    mod staged_files;
     mod update_visibility;
 }

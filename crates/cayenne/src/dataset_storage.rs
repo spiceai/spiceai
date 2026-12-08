@@ -44,7 +44,8 @@ use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions,
 };
 
 use crate::CAYENNE_DOCS_URL as CAYENNE_DOCS;
@@ -618,6 +619,50 @@ impl MultipartUpload for GatedUpload {
     }
 }
 
+/// A multipart upload of a new data file by an instance that does not write
+/// the dataset. No store this crate reaches can complete a multipart upload
+/// only if the object does not exist (`object_store` takes no mode for one,
+/// and the in-memory and local stores replace the object at completion), so
+/// the parts are held in memory and sent at completion as one PUT that
+/// creates the object or fails with [`ObjectStoreError::AlreadyExists`]:
+/// such an instance never replaces an object. The whole file is in memory
+/// until then.
+#[derive(Debug)]
+struct CreateOnlyUpload {
+    inner: Arc<dyn ObjectStore>,
+    location: Path,
+    parts: Vec<Bytes>,
+    opts: PutOptions,
+}
+
+#[async_trait]
+impl MultipartUpload for CreateOnlyUpload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        self.parts.extend(data);
+        Box::pin(async { Ok(()) })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
+        let payload: PutPayload = std::mem::take(&mut self.parts).into_iter().collect();
+        self.inner
+            .put_opts(&self.location, payload, self.opts.clone())
+            .await
+    }
+
+    async fn abort(&mut self) -> Result<(), ObjectStoreError> {
+        self.parts.clear();
+        Ok(())
+    }
+}
+
+/// Whether an instance that does not write the dataset may create the object
+/// at `location`: a data file outside a staging directory, which a writer's
+/// commit can name. Nothing else, a deletion vector included, is written
+/// except by the writer.
+fn creatable_without_writing(location: &Path) -> bool {
+    DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
+}
+
 /// The refusal of a data write on an instance that does not write `dataset`.
 fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
@@ -652,13 +697,37 @@ struct DatasetScopedStore {
     /// committed file the store cannot serve.
     dataset: Arc<str>,
     table_path: Arc<str>,
-    /// Closed while another instance writes the dataset: then this store sends
-    /// no write or delete, so this instance leaves no object behind. A request
-    /// already sent when it closes is not recalled.
+    /// Closed while another instance writes the dataset: then this store
+    /// replaces, copies, renames and deletes nothing, and creates only new
+    /// data files ([`creatable_without_writing`]), each with a PUT that fails
+    /// if the object exists, for the writer to commit. A request already sent
+    /// when it closes is not recalled.
     writes: crate::catalog::DataWriteGate,
 }
 
 impl DatasetScopedStore {
+    /// The options a PUT of `location` goes with: `opts` while this instance
+    /// writes the dataset; otherwise `opts` made create-only, for a new data
+    /// file only ([`creatable_without_writing`]).
+    fn put_options(
+        &self,
+        location: &Path,
+        opts: PutOptions,
+    ) -> Result<PutOptions, ObjectStoreError> {
+        if self.writes.allows() {
+            return Ok(opts);
+        }
+        match opts.mode {
+            PutMode::Overwrite | PutMode::Create if creatable_without_writing(location) => {
+                Ok(PutOptions {
+                    mode: PutMode::Create,
+                    ..opts
+                })
+            }
+            _ => Err(replica_write(&self.writes, &self.dataset)),
+        }
+    }
+
     /// `Err` when another instance writes the dataset.
     fn check_writes(&self) -> Result<(), ObjectStoreError> {
         if self.writes.allows() {
@@ -766,7 +835,7 @@ impl ObjectStore for DatasetScopedStore {
         opts: PutOptions,
     ) -> Result<PutResult, ObjectStoreError> {
         self.check(location)?;
-        self.check_writes()?;
+        let opts = self.put_options(location, opts)?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -776,7 +845,28 @@ impl ObjectStore for DatasetScopedStore {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
         self.check(location)?;
-        self.check_writes()?;
+        if !self.writes.allows() {
+            let PutMultipartOptions {
+                tags,
+                attributes,
+                extensions,
+            } = opts;
+            let opts = self.put_options(
+                location,
+                PutOptions {
+                    mode: PutMode::Create,
+                    tags,
+                    attributes,
+                    extensions,
+                },
+            )?;
+            return Ok(Box::new(CreateOnlyUpload {
+                inner: Arc::clone(&self.inner),
+                location: location.clone(),
+                parts: Vec::new(),
+                opts,
+            }));
+        }
         let upload = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(GatedUpload {
             inner: upload,
@@ -1224,46 +1314,178 @@ mod tests {
         );
     }
 
-    /// A single PUT, how a small data file is uploaded to a remote store, is
-    /// refused once another instance writes the dataset: it is never sent, so
-    /// the object never exists.
-    #[tokio::test]
-    async fn a_put_is_refused_once_the_instance_stops_writing() {
-        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    /// Once another instance writes the dataset, this instance creates new
+    /// data files only, by a single PUT (how a small file goes to a remote
+    /// store) or a multipart upload, and never replaces, deletes or writes
+    /// anything else: an existing data file keeps its bytes, and a deletion
+    /// vector, a staging file or a conditional update is never stored. Run on
+    /// the in-memory store and on a local directory.
+    async fn assert_only_new_data_files_are_created(inner: Arc<dyn ObjectStore>, table_path: &str) {
         let gate = crate::catalog::DataWriteGate::open();
         let storage = DatasetStorage::new(
             "orders",
-            "s3://bucket/p/a",
+            table_path,
             "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
             Arc::clone(&inner),
             gate.for_table(),
         )
         .expect("storage");
-        let written = Path::from("p/a/written.vortex");
-        storage
-            .store()
+        let key = |name: &str| crate::object_child(storage.prefix(), name);
+        let store = storage.store();
+        let written = key("written.vortex");
+        store
             .put(&written, PutPayload::from_static(b"first"))
             .await
             .expect("a put goes while this instance writes");
-        assert!(inner.head(&written).await.is_ok(), "the put is stored");
+        let bytes_of = |path: Path| {
+            let inner = Arc::clone(&inner);
+            async move {
+                inner
+                    .get(&path)
+                    .await
+                    .expect("the object")
+                    .bytes()
+                    .await
+                    .expect("its bytes")
+            }
+        };
 
         gate.set(false);
-        let path = Path::from("p/a/file.vortex");
-        let refused = storage
-            .store()
-            .put(&path, PutPayload::from_static(b"second"))
-            .await
-            .expect_err("no put goes once another instance writes");
-        // No lease names the writer: the refusal names none.
+        // No lease names the writer: each refusal names none.
         let refusal = runtime_status::write_stopped_off_writer_message("orders", None);
-        assert!(refused.to_string().contains(&refusal), "{refused}");
+        let created = key("created.vortex");
+        store
+            .put(&created, PutPayload::from_static(b"second"))
+            .await
+            .expect("a new data file is created by a put");
+        assert_eq!(bytes_of(created).await.as_ref(), b"second");
+
+        let uploaded = key("uploaded.vortex");
+        let mut upload = store
+            .put_multipart(&uploaded)
+            .await
+            .expect("a new data file's upload starts");
+        upload
+            .put_part(PutPayload::from_static(b"part one,"))
+            .await
+            .expect("a part goes");
+        upload
+            .put_part(PutPayload::from_static(b" part two"))
+            .await
+            .expect("a second part goes");
+        upload
+            .complete()
+            .await
+            .expect("the new data file is created");
+        assert_eq!(bytes_of(uploaded).await.as_ref(), b"part one, part two");
+
+        let overwrite = store
+            .put(&written, PutPayload::from_static(b"replaced"))
+            .await
+            .expect_err("an existing data file is not replaced by a put");
         assert!(
-            matches!(
-                inner.head(&path).await,
-                Err(object_store::Error::NotFound { .. })
-            ),
-            "the object never exists"
+            matches!(overwrite, ObjectStoreError::AlreadyExists { .. }),
+            "{overwrite}"
         );
+        let mut upload = store
+            .put_multipart(&written)
+            .await
+            .expect("an upload starts");
+        upload
+            .put_part(PutPayload::from_static(b"replaced"))
+            .await
+            .expect("a part goes");
+        let overwrite = upload
+            .complete()
+            .await
+            .expect_err("an existing data file is not replaced by an upload");
+        assert!(
+            matches!(overwrite, ObjectStoreError::AlreadyExists { .. }),
+            "{overwrite}"
+        );
+        let update = store
+            .put_opts(
+                &written,
+                PutPayload::from_static(b"replaced"),
+                PutOptions {
+                    mode: PutMode::Update(object_store::UpdateVersion {
+                        e_tag: None,
+                        version: None,
+                    }),
+                    ..PutOptions::default()
+                },
+            )
+            .await
+            .expect_err("no conditional update goes");
+        assert!(
+            update
+                .to_string()
+                .contains(&refusal),
+            "{update}"
+        );
+        let delete = store.delete(&written).await.expect_err("no delete goes");
+        assert!(
+            delete
+                .to_string()
+                .contains(&refusal),
+            "{delete}"
+        );
+        assert_eq!(
+            bytes_of(written).await.as_ref(),
+            b"first",
+            "the file keeps its bytes"
+        );
+
+        for name in [
+            "deletions/1.arrow",
+            "_staging/0193/file.vortex",
+            "other.json",
+        ] {
+            let path = key(name);
+            let refused = store
+                .put(&path, PutPayload::from_static(b"x"))
+                .await
+                .expect_err("only a data file is created");
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&refusal),
+                "{name}: {refused}"
+            );
+            let refused = store
+                .put_multipart(&path)
+                .await
+                .expect_err("only a data file's upload starts");
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&refusal),
+                "{name}: {refused}"
+            );
+            assert!(
+                matches!(
+                    inner.head(&path).await,
+                    Err(object_store::Error::NotFound { .. })
+                ),
+                "{name} never exists"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_creates_only_new_data_files_in_memory() {
+        assert_only_new_data_files_are_created(Arc::new(InMemory::new()), "s3://bucket/p/a").await;
+    }
+
+    #[tokio::test]
+    async fn a_replica_creates_only_new_data_files_in_a_local_directory() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let url = url::Url::from_directory_path(directory.path()).expect("a directory URL");
+        assert_only_new_data_files_are_created(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            url.as_str(),
+        )
+        .await;
     }
 
     #[tokio::test]

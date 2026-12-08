@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
-    metadata::{CreateTableOptions, TableStatistics},
+    metadata::{CreateTableOptions, SnapshotFile, TableStatistics},
 };
 use arrow_schema::SchemaRef;
 use cayenne_metastore_actions::{Action, DatasetState, Kind, ObjRef, Record, proto};
@@ -1052,14 +1052,6 @@ impl Domain {
             ValueChange::Set(value) => Some(Some(value)),
             ValueChange::Remove => Some(None),
         };
-        let mut highest = std::collections::BTreeMap::<&str, i64>::new();
-        for (name, count) in counters {
-            if name.is_empty() {
-                return Err(invalid(format!("a counter under '{key}' has no name")));
-            }
-            let entry = highest.entry(name.as_str()).or_insert(*count);
-            *entry = (*entry).max(*count);
-        }
         let mut inner = self.inner.take().await;
         let mut actions = Vec::new();
         if let Some(value) = value
@@ -1079,27 +1071,30 @@ impl Domain {
                 },
             )));
         }
-        for (name, count) in highest {
-            let stored = inner
-                .reader
-                .state
-                .positions
-                .get(&(key.to_string(), name.to_string()))
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-                .map(i64::from_be_bytes);
-            if stored.is_some_and(|stored| stored >= count) {
-                continue;
-            }
-            actions.push(Action::new(Kind::AdvanceSourcePosition(
-                proto::AdvanceSourcePosition {
-                    source: key.to_string(),
-                    partition: name.to_string(),
-                    position: count.to_be_bytes().to_vec(),
-                    clear: false,
-                },
-            )));
-        }
+        actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         if actions.is_empty() && inner.stop.is_none() {
+            return Ok(());
+        }
+        inner.commit(actions).await
+    }
+
+    /// Record `files` in their snapshots' manifests and advance the counters
+    /// under `key` as [`Self::set_sidecar_value_and_counters`] does, in one
+    /// commit (or in the enclosing deferred record): the counters never commit
+    /// without the files, nor the files without the counters, whatever other
+    /// change of the same table commits meanwhile.
+    /// # Errors
+    /// Returns an error when a counter name is empty or the commit is not accepted.
+    pub(super) async fn upsert_snapshot_files_and_advance_counters(
+        &self,
+        files: &[SnapshotFile],
+        key: &str,
+        counters: &[(String, i64)],
+    ) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        let mut actions = snapshot_file_actions(files);
+        actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        if actions.is_empty() {
             return Ok(());
         }
         inner.commit(actions).await
@@ -2089,6 +2084,63 @@ fn replica_error(dataset: &str) -> CatalogError {
     CatalogError::InvalidOperationNoSource {
         message: replica_change_message(dataset),
     }
+}
+
+/// The actions that move each named counter under `key` up to its given value,
+/// keeping the larger of the stored and given values; none for a counter
+/// already at or past it.
+fn counter_actions(
+    state: &DatasetState,
+    key: &str,
+    counters: &[(String, i64)],
+) -> CatalogResult<Vec<Action>> {
+    let mut highest = std::collections::BTreeMap::<&str, i64>::new();
+    for (name, count) in counters {
+        if name.is_empty() {
+            return Err(invalid(format!("a counter under '{key}' has no name")));
+        }
+        let entry = highest.entry(name.as_str()).or_insert(*count);
+        *entry = (*entry).max(*count);
+    }
+    let mut actions = Vec::new();
+    for (name, count) in highest {
+        let stored = state
+            .positions
+            .get(&(key.to_string(), name.to_string()))
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(i64::from_be_bytes);
+        if stored.is_some_and(|stored| stored >= count) {
+            continue;
+        }
+        actions.push(Action::new(Kind::AdvanceSourcePosition(
+            proto::AdvanceSourcePosition {
+                source: key.to_string(),
+                partition: name.to_string(),
+                position: count.to_be_bytes().to_vec(),
+                clear: false,
+            },
+        )));
+    }
+    Ok(actions)
+}
+
+/// The actions that record `files` in their snapshots' manifests, one per
+/// `(table, snapshot)`, replacing rows a snapshot already names.
+pub(super) fn snapshot_file_actions(files: &[SnapshotFile]) -> Vec<Action> {
+    let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
+    for file in files {
+        match groups
+            .iter_mut()
+            .find(|(table, snapshot, _)| *table == file.table_id && *snapshot == file.snapshot_id)
+        {
+            Some((_, _, rows)) => rows.push(file.clone()),
+            None => groups.push((&file.table_id, &file.snapshot_id, vec![file.clone()])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, true))
+        .collect()
 }
 
 #[cfg(test)]

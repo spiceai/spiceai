@@ -1491,24 +1491,10 @@ impl MetadataCatalog for Domain {
         if files.is_empty() {
             return Ok(());
         }
-        let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
-        for file in files {
-            match groups.iter_mut().find(|(table, snapshot, _)| {
-                *table == file.table_id && *snapshot == file.snapshot_id
-            }) {
-                Some((_, _, rows)) => rows.push(file.clone()),
-                None => groups.push((&file.table_id, &file.snapshot_id, vec![file.clone()])),
-            }
-        }
         self.inner
             .take()
             .await
-            .commit(
-                groups
-                    .iter()
-                    .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, true))
-                    .collect(),
-            )
+            .commit(super::domain::snapshot_file_actions(files))
             .await
     }
 }
