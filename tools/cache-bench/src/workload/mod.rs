@@ -304,6 +304,9 @@ pub async fn upload(
 pub enum C {
     /// Point reads.
     Lookup,
+    /// Point reads of a file uploaded through the cache moments before
+    /// (`mix`: table `f`'s newest files), mostly its first reads.
+    Fresh,
     /// Multi-block reads of an analytical query.
     Analytical,
     /// Whole analytical queries.
@@ -316,8 +319,9 @@ pub enum C {
     Metadata,
 }
 
-const CLASSES: [(C, &str); 6] = [
+const CLASSES: [(C, &str); 7] = [
     (C::Lookup, "lookup"),
+    (C::Fresh, "fresh"),
     (C::Analytical, "analytical"),
     (C::Query, "query"),
     (C::Scan, "scan"),
@@ -433,7 +437,7 @@ impl Class {
 /// was scheduled in, and the phase's line waits for its last request.
 #[derive(Default)]
 pub struct Phase {
-    classes: [Class; 6],
+    classes: [Class; CLASSES.len()],
     inflight: AtomicU64,
     idle: Notify,
     extra: Mutex<Map<String, Value>>,
@@ -684,6 +688,12 @@ impl Env {
         if env.common.arm == Arm::Disk {
             env.attach().await?;
         }
+        // Every result line carries the binary's hash; waiting for it here,
+        // off the clock, keeps a phase's line from stalling the run that
+        // times the next phase.
+        tokio::task::spawn_blocking(crate::sources::binary_sha256)
+            .await
+            .context("hashing the binary")?;
         Ok(env)
     }
 

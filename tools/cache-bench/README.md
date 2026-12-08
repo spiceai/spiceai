@@ -144,7 +144,7 @@ The layout study's mixed workload. At `--size-scale 1`:
 | `b` | 8 × 64 MiB | lookups, analytical reads (1 of 3 queries) |
 | `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
 | `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` (15) by uploads through the cache, then the old generation evicted (`evict_unreferenced`) and deleted |
-| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups on the newest 16 |
+| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups on the newest 16, class `fresh` (mostly first reads after a commit) |
 | `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
 
 Lookups at `--lookup-rate` (2,000/s) pick one of `b c d e f g` uniformly and a
@@ -230,7 +230,7 @@ One JSON line per run and phase:
 | `git`, `src` | the workspace commit and this crate's source hash |
 | `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, canary) |
 | `phase`, `secs` | |
-| `classes.<class>` | per request class (`lookup`, `analytical`, `query`, `scan`, `upload`, `metadata`): `offered` (requests sent), `completed` (= `n`, the latency samples), `errors` (of them `errors_not_found`), `timeouts`, `panicked`, `unfinished` (none of these when the line was written); `offered_rps` over the span of due times and `achieved_rps` over the span of completions (neither counts drain or settle; null below two requests; meaningful for the open-loop classes `lookup`, `query`, `upload`, not for the closed-loop `scan` and `analytical` reads, sent as soon as one in flight ends); `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`; `send_late_p99_ms`, `send_late_max_ms` (how late the load generator sent requests after they were due); `mib` |
+| `classes.<class>` | per request class (`lookup`, `fresh`, `analytical`, `query`, `scan`, `upload`, `metadata`): `offered` (requests sent), `completed` (= `n`, the latency samples), `errors` (of them `errors_not_found`), `timeouts`, `panicked`, `unfinished` (none of these when the line was written); `offered_rps` over the span of due times and `achieved_rps` over the span of completions (neither counts drain or settle; null below two requests; meaningful for the open-loop classes `lookup`, `query`, `upload`, not for the closed-loop `scan` and `analytical` reads, sent as soon as one in flight ends); `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`; `send_late_p99_ms`, `send_late_max_ms` (how late the load generator sent requests after they were due); `mib` |
 | `store_gets`, `store_get_bytes`, `store_heads`, `store_puts`, `store_put_bytes` | requests that reached the store in the phase |
 | `refetched_blocks`, `refetched_bytes` | of those GETs, blocks an earlier GET had fetched |
 | `cache` | the cache's counters in the phase (`null` on `--arm none`): `accesses`, `hits`, `hit_ratio` (blocks), `fetched_bytes`, `inserted_read_bytes`, `inserted_write_bytes`, `evicted_size_bytes`, `evicted_unreferenced_bytes`, `dropped_queue_full_bytes`, `dropped_no_room_bytes`, `dropped_changed_bytes`, errors and timeouts by kind; and at the phase's end `resident_bytes`, `used_bytes`, `capacity_bytes`, `entries` |

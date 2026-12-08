@@ -23,7 +23,7 @@ limitations under the License.
 //! | `b` | 8 × 64 MiB | lookups and analytical reads (1 of 3 queries) |
 //! | `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
 //! | `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` through the cache |
-//! | `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, lookups on the newest 16 |
+//! | `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, lookups on the newest 16 (class `fresh`) |
 //! | `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
 //!
 //! Lookups pick one of `b c d e f g` uniformly and a file 90 % of the time in
@@ -174,10 +174,14 @@ pub async fn run(a: MixArgs) -> Result<()> {
                 let mut rng = Rng::for_client(seed, counter.fetch_add(1, Ordering::Relaxed));
                 async move {
                     let pick = rng.below(6);
+                    let mut class = C::Lookup;
                     let (path, size) = if pick == 4 {
                         #[expect(clippy::cast_possible_truncation, reason = "below 16")]
                         let nth = rng.below(16) as usize;
                         let newest = newest_f.lock().iter().rev().nth(nth).cloned();
+                        if newest.is_some() {
+                            class = C::Fresh;
+                        }
                         newest.unwrap_or_else(|| {
                             let g = &tables[5];
                             (env.data_path(g.name, 0, skewed(&mut rng, g.files)), g.size)
@@ -197,7 +201,7 @@ pub async fn run(a: MixArgs) -> Result<()> {
                     let len = lookup_size(&mut rng, small).min(size);
                     let off = rng.below(size - len + 1);
                     let ph = env.phase();
-                    env.read(&ph, C::Lookup, &path, off..off + len, due).await;
+                    env.read(&ph, class, &path, off..off + len, due).await;
                 }
             },
         ));
@@ -355,4 +359,70 @@ pub async fn run(a: MixArgs) -> Result<()> {
         super::note_join(r);
     }
     env.finish().await
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use serde_json::Value;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        a: MixArgs,
+    }
+
+    /// Lookups on files just uploaded through the cache are their own class,
+    /// `fresh`, and with write-through on they are served without a GET of
+    /// those files: every first read after a commit is a hit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fresh_lookups_are_their_own_class() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("r.jsonl");
+        let flags = [
+            "t",
+            "--store",
+            "mem",
+            "--profile",
+            "none",
+            "--size-scale",
+            "0.01",
+            "--warm-secs",
+            "0.3",
+            "--secs",
+            "1",
+            "--lookup-rate",
+            "1200",
+            "--query-rate",
+            "0",
+            "--write-mib-s",
+            "8",
+            "--disk-mb",
+            "256",
+        ];
+        let mut argv: Vec<String> = flags.iter().map(ToString::to_string).collect();
+        argv.extend(["--out".to_string(), out.display().to_string()]);
+        let a = Cli::try_parse_from(argv).expect("arguments").a;
+        run(a).await.expect("mix workload");
+        let lines: Vec<Value> = std::fs::read_to_string(&out)
+            .expect("results")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a JSON line"))
+            .collect();
+        let measured = lines
+            .iter()
+            .find(|l| l["phase"] == "measured")
+            .expect("a measured phase");
+        let fresh = measured["classes"]["fresh"]["n"].as_u64().unwrap_or(0);
+        let lookup = measured["classes"]["lookup"]["n"].as_u64().unwrap_or(0);
+        // One pick in six is table f; it falls back to table g only before
+        // the first upload, in the warm phase.
+        assert!(
+            fresh > 100 && lookup > 4 * fresh,
+            "fresh {fresh}, lookup {lookup}: {measured}"
+        );
+        assert_eq!(measured["run_wrong_reads"], 0);
+    }
 }
