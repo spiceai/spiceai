@@ -1979,12 +1979,13 @@ async fn unreadable_volume_at_open_admits_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn eviction_proceeds_with_both_streams_open() {
+async fn eviction_weighs_both_streams_by_value() {
     // 1 MiB blocks under a 64 MiB budget: slabs of an eighth, 8 MiB, seven
-    // entries each, as a 1 GiB budget gets 128 MiB slabs. One uploaded block
-    // keeps the upload stream's slab open while reads fill 96 MiB, past the
-    // budget: reclaims take sealed fill slabs, so no fill is dropped for
-    // room, the cache stays within its budget, and the upload stays resident.
+    // entries each, as a 1 GiB budget gets 128 MiB slabs. One uploaded block,
+    // never read, keeps the upload stream's slab open while reads fill
+    // 96 MiB, past the budget, each block read once. The idle upload slab is
+    // worth the least per byte, so the first reclaim takes it; no fill is
+    // dropped for room and the cache stays within its budget.
     let store = Arc::new(TestStore::default());
     let tmp = tempfile::tempdir().expect("tempdir");
     let budget = 64 * MIB;
@@ -2004,16 +2005,106 @@ async fn eviction_proceeds_with_both_streams_open() {
     let p = Path::from("t/read.vortex");
     let bytes = data(61, 96 * MIB);
     put(&store, p.as_ref(), &bytes).await;
+    let mut checked = false;
     for i in 0..96 {
         read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
         cache.wait_idle().await;
+        if cache.stats().evicted_bytes_size > 0 && !checked {
+            checked = true;
+            let gets = store.gets();
+            read_check(&cached, &uploaded, 0..MIB, &up_bytes).await;
+            cache.wait_idle().await;
+            assert_eq!(
+                store.gets() - gets,
+                1,
+                "the first reclaim takes the cold uploaded block: {:?}",
+                cache.stats()
+            );
+        }
+    }
+    assert!(checked, "the reads never reclaimed: {:?}", cache.stats());
+    let stats = cache.stats();
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
+    assert!(stats.used_bytes <= budget, "{stats:?}");
+    assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_makes_room_beside_a_busy_upload_slab() {
+    // Both streams' slabs are active and none is sealed: the upload slab has
+    // a write pending, the fill slab is idle. A fill past the budget takes
+    // the idle fill slab and is written.
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/read.vortex");
+    let bytes = data(70, 8 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 8 * MIB).await.expect("slabs");
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    slabs.set_put_hook(testing::SlabPutHook(Some(Arc::new({
+        let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+        move |event| {
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            let hold = matches!(event, testing::SlabPutEvent::Written(_))
+                && first.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                // The first entry written is the upload's, before any fill.
+                if hold {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+            })
+        }
+    }))));
+    let budget = 6 * MIB;
+    let cache = testing::with_block_store(
+        roomy_config(tmp.path(), budget),
+        Tuning {
+            block_bytes: MIB,
+            ..roomy()
+        },
+        Arc::clone(&slabs) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    let uploading = {
+        let cached = Arc::clone(&cached);
+        tokio::spawn(async move {
+            cached
+                .put(
+                    &Path::from("t/uploaded.vortex"),
+                    object_store::PutPayload::from_bytes(data(71, MIB)),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the upload's entry is written and held");
+    // Four fills fit beside the held upload; the fifth needs a reclaim.
+    for i in 0..5u64 {
+        read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
+        let want = (i + 1) * MIB;
+        wait_for(
+            &cache,
+            Duration::from_secs(10),
+            "fill written or dropped",
+            |s| s.read_fill_bytes == want || s.dropped_bytes_no_room > 0,
+        )
+        .await;
     }
     let stats = cache.stats();
     assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
-    assert!(stats.evicted_bytes_size >= 32 * MIB, "{stats:?}");
-    assert!(stats.used_bytes <= budget, "{stats:?}");
-    assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
-    let gets = store.gets();
-    read_check(&cached, &uploaded, 0..MIB, &up_bytes).await;
-    assert_eq!(store.gets() - gets, 0, "the uploaded block was evicted");
+    assert_eq!(stats.read_fill_bytes, 5 * MIB, "{stats:?}");
+    assert_eq!(
+        stats.evicted_bytes_size,
+        4 * MIB,
+        "the idle fill slab: {stats:?}"
+    );
+    release.notify_one();
+    uploading.await.expect("join").expect("upload");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().written_through_bytes, MIB);
 }

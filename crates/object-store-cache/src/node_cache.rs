@@ -286,11 +286,14 @@ pub struct Tuning {
     pub volume_reserve: Option<Reserve>,
     /// Write streams with an active slab of their own: 2 (uploads and fills
     /// apart), or 1 (every write shares one slab), for comparisons.
+    #[cfg(any(test, feature = "test-util"))]
     pub streams: usize,
     /// The upload stream's slab size, and the only stream's with one stream;
     /// `None`: [`slab_bytes`] of the budget.
+    #[cfg(any(test, feature = "test-util"))]
     pub slab_bytes: Option<u64>,
     /// The fill stream's slab size; `None`: as the upload stream's.
+    #[cfg(any(test, feature = "test-util"))]
     pub fill_slab_bytes: Option<u64>,
 }
 
@@ -307,8 +310,11 @@ impl Default for Tuning {
             write_through_backlog_bytes: WRITE_THROUGH_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: None,
+            #[cfg(any(test, feature = "test-util"))]
             streams: 2,
+            #[cfg(any(test, feature = "test-util"))]
             slab_bytes: None,
+            #[cfg(any(test, feature = "test-util"))]
             fill_slab_bytes: None,
         }
     }
@@ -1340,7 +1346,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
     validate(&config, &tuning)?;
     #[cfg(unix)]
     {
-        use crate::block_store::slab::{Layout, SlabStore};
+        use crate::block_store::slab::SlabStore;
         use crate::error::JoinSnafu;
         // Locked before anything in the directory is touched: the slab
         // store's open removes temporary files another cache could be
@@ -1365,18 +1371,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let block = tuning.block_bytes;
-        let upload_slab_bytes = tuning.slab_bytes.map_or_else(
-            || slab_bytes(config.budget_bytes, block),
-            |bytes| aligned_slab_bytes(bytes, block),
-        );
-        let layout = Layout {
-            upload_slab_bytes,
-            fill_slab_bytes: tuning
-                .fill_slab_bytes
-                .map_or(upload_slab_bytes, |bytes| aligned_slab_bytes(bytes, block)),
-            one_stream: tuning.streams == 1,
-        };
+        let layout = slab_layout(config.budget_bytes, &tuning);
         let store = SlabStore::open_with_layout(&config.dir, layout).await?;
         let unindexed = (
             store.counters().unindexed_slabs,
@@ -3429,6 +3424,23 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
                 .to_string(),
         }
     );
+    #[cfg(any(test, feature = "test-util"))]
+    validate_streams(config, tuning)?;
+    ensure!(
+        !tuning.budget_check_interval.is_zero()
+            && tuning
+                .volume_reserve
+                .is_none_or(|r| r.permille <= 1000 && r.refill_permille <= 1000),
+        InvalidConfigSnafu {
+            reason: "the budget check interval must be above zero, and the volume reserve and refill at most 1000 thousandths".to_string(),
+        }
+    );
+    Ok(())
+}
+
+/// The test-only stream count and slab size overrides.
+#[cfg(any(test, feature = "test-util"))]
+fn validate_streams(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     ensure!(
         matches!(tuning.streams, 1 | 2),
         InvalidConfigSnafu {
@@ -3450,16 +3462,34 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
             ),
         }
     );
-    ensure!(
-        !tuning.budget_check_interval.is_zero()
-            && tuning
-                .volume_reserve
-                .is_none_or(|r| r.permille <= 1000 && r.refill_permille <= 1000),
-        InvalidConfigSnafu {
-            reason: "the budget check interval must be above zero, and the volume reserve and refill at most 1000 thousandths".to_string(),
-        }
-    );
     Ok(())
+}
+
+/// Each stream's slab size: [`slab_bytes`] of the budget, unless a test
+/// overrides it.
+#[cfg(unix)]
+fn slab_layout(budget: u64, tuning: &Tuning) -> crate::block_store::slab::Layout {
+    use crate::block_store::slab::Layout;
+    let block = tuning.block_bytes;
+    let default = slab_bytes(budget, block);
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        let upload_slab_bytes = tuning
+            .slab_bytes
+            .map_or(default, |bytes| aligned_slab_bytes(bytes, block));
+        Layout {
+            upload_slab_bytes,
+            fill_slab_bytes: tuning
+                .fill_slab_bytes
+                .map_or(upload_slab_bytes, |bytes| aligned_slab_bytes(bytes, block)),
+            one_stream: tuning.streams == 1,
+        }
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    Layout {
+        upload_slab_bytes: default,
+        fill_slab_bytes: default,
+    }
 }
 
 /// The slab size of each write stream: an eighth of `budget`, at most

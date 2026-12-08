@@ -27,8 +27,8 @@ use std::sync::atomic::AtomicUsize;
 use bytes::Bytes;
 use futures::FutureExt;
 use object_store_cache::testing::{
-    BlockKey, BlockStore, Layout, ObjectKey, SlabPutEvent, SlabPutHook, SlabStore, StoredMeta,
-    Stream, entry_len,
+    BlockKey, BlockStore, Layout, ObjectKey, ReadHook, SlabPutEvent, SlabPutHook, SlabStore,
+    StoredMeta, Stream, entry_len,
 };
 use tokio::sync::Notify;
 
@@ -1385,7 +1385,8 @@ async fn untombstonable_superseded_copy_quarantines_only_its_slab() {
     // Two slabs list the same block (a write repeated before the older copy
     // was tombstoned). Open tombstones the older copy; when that append
     // fails, the older copy's slab is dropped instead of failing the open,
-    // and the newer copy is served.
+    // and the newer copy is served. The copies name one version, so open keeps
+    // one rather than dropping both as a conflict.
     let tmp = tempfile::tempdir().expect("tempdir");
     let v = block(1, 4096);
     {
@@ -1393,7 +1394,7 @@ async fn untombstonable_superseded_copy_quarantines_only_its_slab() {
             .await
             .expect("open");
         store
-            .put(&key(1), v.clone(), &StoredMeta::NONE, Stream::Fill)
+            .put(&key(1), v.clone(), &e_tag("A"), Stream::Fill)
             .await
             .expect("put");
         store.close().await.expect("close");
@@ -1584,28 +1585,27 @@ async fn put_naming_part_of_the_version_keeps_the_recorded_e_tag() {
 /// version: the slab's order cannot tell which one was admitted.
 #[tokio::test]
 async fn refused_entry_without_its_tombstone_cannot_mix_versions_after_reopen() {
-    refused_entry_crash_lists_one_version(8 * MIB as u64, &e_tag("A"), &e_tag("B")).await;
+    refused_entry_crash_lists_no_version(8 * MIB as u64, &e_tag("A"), &e_tag("B")).await;
 }
 
 /// As above, with each entry in its own slab: the refused entry and the
 /// listed one are in different slabs, both rescanned at the reopen.
 #[tokio::test]
 async fn refused_entry_in_another_slab_cannot_mix_versions_after_reopen() {
-    refused_entry_crash_lists_one_version(entry_len(1000), &e_tag("A"), &e_tag("B")).await;
+    refused_entry_crash_lists_no_version(entry_len(1000), &e_tag("A"), &e_tag("B")).await;
 }
 
 /// The same for two versions that differ only in size: the size is part of
 /// the version, so an object lists blocks of one size, in one slab and in
 /// two.
 #[tokio::test]
-async fn different_size_versions_on_disk_list_one() {
+async fn different_size_versions_on_disk_list_none() {
     let sized = |size: u64| StoredMeta {
         size: Some(size),
         ..StoredMeta::NONE
     };
     for slab_bytes in [8 * MIB as u64, entry_len(1000)] {
-        refused_entry_crash_lists_one_version(slab_bytes, &sized(16 * MIB as u64), &sized(17))
-            .await;
+        refused_entry_crash_lists_no_version(slab_bytes, &sized(16 * MIB as u64), &sized(17)).await;
     }
 }
 
@@ -1613,7 +1613,7 @@ async fn different_size_versions_on_disk_list_one() {
 /// listed, then `b`'s entry is refused and the process stops before its
 /// tombstone is written. Reopens `slab_bytes` slabs and checks that the
 /// object lists no block of either version.
-async fn refused_entry_crash_lists_one_version(slab_bytes: u64, a: &StoredMeta, b: &StoredMeta) {
+async fn refused_entry_crash_lists_no_version(slab_bytes: u64, a: &StoredMeta, b: &StoredMeta) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = SlabStore::open(tmp.path(), slab_bytes)
         .await
@@ -1947,7 +1947,7 @@ async fn rewritten_only_block_keeps_the_object_metadata() {
             .await
             .expect("fill");
         store
-            .put(&k, bytes.clone(), &upload, Stream::Fill)
+            .put(&k, bytes.clone(), &upload, Stream::Upload)
             .await
             .expect("upload copy");
         let info = store
@@ -2365,4 +2365,207 @@ async fn slab_whose_reclaim_failed_is_indexed_at_close() {
         "{counters:?}"
     );
     assert_eq!(reopened.len(), 2);
+}
+
+/// 4 KiB blocks in slabs of seven entries.
+const SMALL: usize = 4096;
+
+fn small_slabs() -> u64 {
+    7 * entry_len(SMALL as u64)
+}
+
+/// Every entry of an idle upload slab is removed while it is still the
+/// stream's active slab: its file goes at once, as a sealed slab's would.
+#[tokio::test]
+async fn dead_active_slab_is_deleted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), small_slabs())
+        .await
+        .expect("open");
+    for i in 0..7 {
+        store
+            .put(&key(i), block(i, SMALL), &StoredMeta::NONE, Stream::Upload)
+            .await
+            .expect("upload");
+    }
+    store
+        .remove_objects(&[key(0).object().clone()])
+        .await
+        .expect("remove");
+    assert_eq!(store.len(), 0);
+    assert_eq!(
+        (store.disk_bytes(), slab_files(tmp.path(), "dat").len()),
+        (0, 0),
+        "the dead upload slab is kept"
+    );
+}
+
+/// An idle upload slab of blocks never read is reclaimed before sealed fill
+/// slabs of blocks read often: the active slabs are weighed with the sealed
+/// ones.
+#[tokio::test]
+async fn reclaim_weighs_idle_active_slabs_with_sealed_ones() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), small_slabs())
+        .await
+        .expect("open");
+    let uploads: Vec<BlockKey> = (0..7).map(key).collect();
+    // Two sealed fill slabs and one more fill in the active one.
+    let fills: Vec<BlockKey> = (16..31).map(key).collect();
+    for k in &uploads {
+        store
+            .put(
+                k,
+                block(k.index(), SMALL),
+                &StoredMeta::NONE,
+                Stream::Upload,
+            )
+            .await
+            .expect("upload");
+    }
+    for k in &fills {
+        store
+            .put(k, block(k.index(), SMALL), &StoredMeta::NONE, Stream::Fill)
+            .await
+            .expect("fill");
+    }
+    let hot: std::collections::HashSet<_> = fills.iter().map(BlockKey::digest).collect();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let reclaimed = store
+        .reclaim(
+            Arc::new(move |d| if hot.contains(d) { 5 } else { 0 }),
+            &|| once.swap(false, std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+    assert!(reclaimed.error.is_none(), "{:?}", reclaimed.error);
+    let kept = |keys: &[BlockKey]| keys.iter().filter(|k| store.contains(k)).count();
+    assert_eq!(
+        (kept(&uploads), kept(&fills)),
+        (0, fills.len()),
+        "the cold upload slab goes, every hot fill stays"
+    );
+}
+
+/// Two copies of a block, a fill's and an upload's, in two slabs, the
+/// process stopped before the older copy's tombstone, with `fill` and
+/// `upload` the metadata each copy was written with. Returns the reopened
+/// store.
+async fn two_copies_after_a_crash(
+    dir: &Path,
+    fill: &StoredMeta,
+    upload: &StoredMeta,
+) -> Arc<SlabStore> {
+    let store = SlabStore::open(dir, 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    store
+        .put(&key(32), block(32, 1000), &StoredMeta::NONE, Stream::Upload)
+        .await
+        .expect("open the upload slab");
+    store
+        .put(&key(0), block(0, 1000), fill, Stream::Fill)
+        .await
+        .expect("fill");
+    let held = HeldPut::new(upload.clone());
+    store.set_put_hook(hold_puts(vec![held.clone()], Arc::new(Notify::new())));
+    let uploading = {
+        let store = Arc::clone(&store);
+        let upload = upload.clone();
+        tokio::spawn(async move {
+            store
+                .put(&key(0), block(0, 1000), &upload, Stream::Upload)
+                .await
+        })
+    };
+    held.reached.notified().await;
+    uploading.abort();
+    assert!(uploading.await.expect_err("aborted put").is_cancelled());
+    drop(store);
+    SlabStore::open(dir, 8 * MIB as u64)
+        .await
+        .expect("reopen slab store")
+}
+
+/// Two copies whose slabs name no version cannot be told apart: the
+/// object keeps neither.
+#[tokio::test]
+async fn copies_naming_no_version_are_dropped_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let reopened = two_copies_after_a_crash(tmp.path(), &StoredMeta::NONE, &StoredMeta::NONE).await;
+    assert_no_version_listed(&*reopened, &[key(0)]).await;
+}
+
+/// Two copies of one version whose metadata differ only in modification
+/// time are of one version: the block stays listed and served.
+#[tokio::test]
+async fn copies_of_one_version_are_kept_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fill = StoredMeta {
+        size: Some(1000),
+        ..e_tag("A")
+    };
+    let upload = StoredMeta {
+        last_modified: Some(chrono_like_time()),
+        ..fill.clone()
+    };
+    let reopened = two_copies_after_a_crash(tmp.path(), &fill, &upload).await;
+    assert!(
+        same(
+            reopened.get(&key(0)).await.expect("get").as_ref(),
+            &block(0, 1000)
+        ),
+        "a block of one version was dropped"
+    );
+}
+
+/// An open that stops after tombstoning the entries it drops, before it
+/// writes the `.idx` of the slabs it scanned, leaves them to be scanned
+/// again: the next open rescans both and lists neither version.
+#[tokio::test]
+async fn open_stopped_before_indexing_rescans_and_lists_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("open slab store");
+    let (a, b) = (HeldPut::new(e_tag("A")), HeldPut::new(e_tag("B")));
+    let refused = Arc::new(Notify::new());
+    store.set_put_hook(hold_puts(vec![a.clone(), b.clone()], Arc::clone(&refused)));
+    let start = |k: BlockKey, held: &HeldPut, stream: Stream| {
+        let store = Arc::clone(&store);
+        let meta = held.meta.clone();
+        tokio::spawn(async move { store.put(&k, block(k.index(), 1000), &meta, stream).await })
+    };
+    let putting_a = start(key(0), &a, Stream::Fill);
+    a.reached.notified().await;
+    let putting_b = start(key(1), &b, Stream::Upload);
+    b.reached.notified().await;
+    a.release.notify_one();
+    putting_a.await.expect("join").expect("put of A");
+    b.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), refused.notified())
+        .await
+        .expect("B's entry was refused");
+    putting_b.abort();
+    assert!(putting_b.await.expect_err("aborted put").is_cancelled());
+    drop(store);
+
+    SlabStore::set_settle_hook(
+        tmp.path(),
+        Some(ReadHook(Arc::new(|| panic!("the open stops here")))),
+    );
+    let stopped = SlabStore::open(tmp.path(), 8 * MIB as u64).await;
+    SlabStore::set_settle_hook(tmp.path(), None);
+    assert!(
+        matches!(stopped, Err(object_store_cache::Error::Join { .. })),
+        "the open was stopped: {stopped:?}"
+    );
+    let reopened = SlabStore::open(tmp.path(), 8 * MIB as u64)
+        .await
+        .expect("reopen slab store");
+    assert_eq!(
+        reopened.counters().rescanned_slabs,
+        2,
+        "an `.idx` was written before the tombstones"
+    );
+    assert_no_version_listed(&*reopened, &[key(0), key(1)]).await;
 }

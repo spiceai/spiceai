@@ -349,10 +349,10 @@ volume.
 
 Space is freed by deleting a whole slab, never by reusing space inside one,
 so every byte on disk is written once and an index never names a rewritten
-region. A reclaim takes the sealed slab whose live entries are worth least
-per byte, where an entry is worth `data length × (1 + estimated reads)`,
-oldest first on ties; a slab of dead entries is worth 0. When no sealed slab
-can go, the active slab worth least with no write pending in it is taken.
+region. A reclaim takes the slab with no write pending, sealed or active,
+whose live entries are worth least per byte, where an entry is worth
+`data length × (1 + estimated reads)`, oldest first on ties; an active slab
+taken is sealed first. A slab whose entries are all dead is deleted at once.
 
 The estimate is a count-min sketch, TinyLFU's frequency filter: four rows of
 counters that saturate at 15, a byte each, indexed by the block digest, sized
@@ -393,7 +393,7 @@ never a failed query or a wrong row.
 | Store returns another size or version | The read goes to the store; the object is evicted |
 | Store outage | Resident blocks are served with their size from disk and no HEAD, including a file this instance uploaded, whose modification time reads as the Unix epoch. Misses fail with the store's error. Writer only in v1 |
 | Live file deleted from the store out of band | A resident copy is still served until reconciliation evicts it; a node without it fails with the existing missing-file error |
-| Crash or kill | The unsealed slab is rescanned and its torn tail dropped: only refetches |
+| Crash or kill | The two active slabs are rescanned and their torn tails dropped: only refetches |
 | Eviction cannot be made durable | The cache turns off for that namespace and writes the discard marker; the change proceeds |
 | Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the last slab |
 
@@ -629,10 +629,12 @@ Opening the cache rebuilds the in-memory index from the slabs:
 6. **Resolve duplicates.** An object whose entries name more than one version
    (a crash beat a refused entry's tombstone) keeps none: slab numbers and
    offsets follow reservation, not admission, so neither tells which version
-   was admitted. So does an object with two copies of a block under different
-   metadata (an upload's copy has no version until the upload completes).
-   Otherwise a block in two slabs keeps its newest copy. Dropped entries and
-   older copies are tombstoned (or their slab quarantined).
+   was admitted. So does an object with two copies of a block not both
+   known to be of one version (an upload's copy has no version until the
+   upload completes). Otherwise a block in two slabs keeps its newest copy. Dropped entries and
+   older copies are tombstoned (or their slab quarantined). A second crash
+   part way through these tombstones can leave one version listed, possibly
+   the refused one; an object never lists two.
 
 A clean close skips queued writes, waits for running ones, seals the active
 slabs and writes their indexes, so the next open reads indexes only. The runtime
