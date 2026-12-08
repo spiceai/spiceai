@@ -21,88 +21,6 @@ mod crash_tests;
 #[cfg(test)]
 mod tests;
 
-/// Test-only pause of a same-record CDC batch's finalizer once its data and
-/// positions are in the batch's record and before that record commits, so a
-/// test can act in the gap: the staged write has ended, and only the batch's
-/// own admission still holds a reload's replacement off.
-#[cfg(test)]
-pub(crate) mod record_commit_pause {
-    use tokio::sync::oneshot;
-
-    struct Armed {
-        table_id: String,
-        reached: oneshot::Sender<()>,
-        resume: oneshot::Receiver<()>,
-    }
-
-    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
-
-    /// A pause armed for one table; dropped, it disarms what it has not used
-    /// and lets a finalizer it paused go on.
-    pub(crate) struct Pause {
-        table_id: String,
-        reached: Option<oneshot::Receiver<()>>,
-        resume: Option<oneshot::Sender<()>>,
-    }
-
-    impl Pause {
-        /// Whether a finalizer of the table reached the pause within 30 s.
-        pub(crate) async fn reached(&mut self) -> bool {
-            let Some(reached) = self.reached.take() else {
-                return false;
-            };
-            tokio::time::timeout(std::time::Duration::from_secs(30), reached)
-                .await
-                .is_ok_and(|reached| reached.is_ok())
-        }
-
-        /// Lets the paused finalizer commit its record.
-        pub(crate) fn resume(&mut self) {
-            if let Some(resume) = self.resume.take() {
-                let _ = resume.send(());
-            }
-        }
-    }
-
-    impl Drop for Pause {
-        fn drop(&mut self) {
-            ARMED
-                .lock()
-                .retain(|armed| armed.table_id != self.table_id);
-        }
-    }
-
-    /// Pause the next same-record finalizer of the table `table_id`.
-    pub(crate) fn arm(table_id: &str) -> Pause {
-        let (reached, reached_rx) = oneshot::channel();
-        let (resume_tx, resume) = oneshot::channel();
-        ARMED.lock().push(Armed {
-            table_id: table_id.to_string(),
-            reached,
-            resume,
-        });
-        Pause {
-            table_id: table_id.to_string(),
-            reached: Some(reached_rx),
-            resume: Some(resume_tx),
-        }
-    }
-
-    pub(super) async fn at_record_commit(table_id: &str) {
-        let armed = {
-            let mut armed = ARMED.lock();
-            armed
-                .iter()
-                .position(|armed| armed.table_id == table_id)
-                .map(|at| armed.swap_remove(at))
-        };
-        if let Some(armed) = armed {
-            let _ = armed.reached.send(());
-            let _ = armed.resume.await;
-        }
-    }
-}
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -721,5 +639,85 @@ impl ChangeSinkBackend for CayenneChangeSinkBackend {
             .evolve_schema_live(plan)
             .await
             .map_err(DataFusionError::from)
+    }
+}
+
+/// Test-only pause of a same-record CDC batch's finalizer once its data and
+/// positions are in the batch's record and before that record commits, so a
+/// test can act in the gap: the staged write has ended, and only the batch's
+/// own admission still holds a reload's replacement off.
+#[cfg(test)]
+pub(crate) mod record_commit_pause {
+    use tokio::sync::oneshot;
+
+    struct Armed {
+        table_id: String,
+        reached: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
+
+    /// A pause armed for one table; dropped, it disarms what it has not used
+    /// and lets a finalizer it paused go on.
+    pub(crate) struct Pause {
+        table_id: String,
+        reached: Option<oneshot::Receiver<()>>,
+        resume: Option<oneshot::Sender<()>>,
+    }
+
+    impl Pause {
+        /// Whether a finalizer of the table reached the pause within 30 s.
+        pub(crate) async fn reached(&mut self) -> bool {
+            let Some(reached) = self.reached.take() else {
+                return false;
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+                .await
+                .is_ok_and(|reached| reached.is_ok())
+        }
+
+        /// Lets the paused finalizer commit its record.
+        pub(crate) fn resume(&mut self) {
+            if let Some(resume) = self.resume.take() {
+                let _ = resume.send(());
+            }
+        }
+    }
+
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            ARMED.lock().retain(|armed| armed.table_id != self.table_id);
+        }
+    }
+
+    /// Pause the next same-record finalizer of the table `table_id`.
+    pub(crate) fn arm(table_id: &str) -> Pause {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        ARMED.lock().push(Armed {
+            table_id: table_id.to_string(),
+            reached,
+            resume,
+        });
+        Pause {
+            table_id: table_id.to_string(),
+            reached: Some(reached_rx),
+            resume: Some(resume_tx),
+        }
+    }
+
+    pub(super) async fn at_record_commit(table_id: &str) {
+        let armed = {
+            let mut armed = ARMED.lock();
+            armed
+                .iter()
+                .position(|armed| armed.table_id == table_id)
+                .map(|at| armed.swap_remove(at))
+        };
+        if let Some(armed) = armed {
+            let _ = armed.reached.send(());
+            let _ = armed.resume.await;
+        }
     }
 }

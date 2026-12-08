@@ -1290,9 +1290,10 @@ async fn a_reloads_replacement_waits_for_a_staged_cdc_batchs_record() {
             .await
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     });
+    let (change, _) = ChangeBatch::cdc(CdcBatch::try_new(record).expect("CDC batch")).into_parts();
     let mut write = backend
-        .apply_cdc(
-            CdcBatch::try_new(record).expect("CDC batch"),
+        .apply(
+            change,
             WriteOptions {
                 recovery: Recovery::Durable,
                 ..WriteOptions::default()
@@ -1611,6 +1612,11 @@ async fn a_reloads_replacement_waits_for_both_legs_of_a_scope_replacement() {
         .await
         .expect("seed receipt");
     seed.published().await.expect("publish the seed");
+    // Stopped before the store holds a head write: the held write is then the
+    // scope replacement's, never a maintenance commit the stop would wait for.
+    tokio::time::timeout(Duration::from_secs(30), table.quiesce())
+        .await
+        .expect("the first table's maintenance stops");
 
     let (reached, resume) = held.arm();
     let replace = ChangeBatch::Replace {
@@ -1638,9 +1644,6 @@ async fn a_reloads_replacement_waits_for_both_legs_of_a_scope_replacement() {
         .await
         .expect("the scope replacement commits a record")
         .expect("the held head write signals");
-    tokio::time::timeout(Duration::from_secs(30), table.quiesce())
-        .await
-        .expect("the first table's maintenance stops");
     let opening = {
         let builder = CayenneTableProviderBuilder::new(
             Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
