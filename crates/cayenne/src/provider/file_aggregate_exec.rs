@@ -27,7 +27,7 @@ limitations under the License.
 //!   the plan that scans only that file (one partition per byte range the scan
 //!   had split it into), and its state is kept once every range has finished.
 //! * Every other file, and the table's in-memory rows: read by a copy of the
-//!   plan whose scan lists only those files, exactly as before.
+//!   plan whose scan lists only those files.
 //!
 //! Each output partition runs its share of the ordinary scan, then takes
 //! cached states and per-file work from one queue shared by every partition,

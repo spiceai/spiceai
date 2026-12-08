@@ -26,7 +26,7 @@ limitations under the License.
 //! compressing again, when it is handed exactly those batches. Batches are
 //! matched by the buffers they share, so a batch the write path rebuilt from
 //! new buffers, or under another schema, finds nothing and is encoded inside
-//! the write as before. A payload made from the same buffers under the same
+//! the write. A payload made from the same buffers under the same
 //! schema is the payload the write would make.
 //!
 //! A write handed several appends' batches in a row (the runtime coalesces

@@ -398,8 +398,8 @@ impl StoredJsonKeys {
             .collect()
     }
 
-    /// The same stored keys without their answers: what a write stored before it
-    /// stored answers. For benchmarks of what the answers cost.
+    /// The same stored keys without their answers, for benchmarks that measure
+    /// what storing the answers costs.
     #[doc(hidden)]
     #[must_use]
     pub fn without_answers(&self) -> Self {

@@ -5886,11 +5886,11 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
 
-        // Lever B2: NO counter mutation here. Allocation moved to the in-memory
-        // `SeqAllocator` on the provider; the DB high-water is kept at-or-ahead
-        // by the allocator's reserve-ahead refill, so the appended row is
+        // No counter mutation here: sequences come from the provider's
+        // in-memory `SeqAllocator`, whose reserve-ahead refill keeps the
+        // database high-water at or ahead of them, so the appended row is
         // stamped directly from `assigned_sequence` (a bound parameter) instead
-        // of bumping + reading back the counter.
+        // of bumping and reading back the counter.
         //
         // The statements run as one transaction in one trip to the writer, and
         // a retry sends the same shared statements again. A transaction that

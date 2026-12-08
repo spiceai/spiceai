@@ -1350,9 +1350,11 @@ fn apply_refresh_mode_defaults(
                 SMALL_WRITE_COMPACTION_TRIGGER_SNAPSHOT_AGE_MS;
             config.compaction_background_interval_ms =
                 SMALL_WRITE_COMPACTION_BACKGROUND_INTERVAL_MS;
-            // Per-entry inline-admission caps stay static by design: inlined entries
-            // are re-read on every scan with no zone-map pruning, so raising them is
-            // pure read-amp (see `provider::table` inlining-caps comment).
+            // The per-write inline admission caps are fixed per profile, not sized
+            // from the host: a small write admits one CDC delta, and a stream append
+            // a whole group of appends the runtime writes together. Inlined entries
+            // are re-read on every scan with no zone-map pruning, so how much a scan
+            // reads from the inline tier is bounded by the flush caps below.
             (
                 config.inline_max_rows,
                 config.inline_max_bytes,

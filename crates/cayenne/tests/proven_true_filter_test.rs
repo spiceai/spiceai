@@ -254,10 +254,7 @@ fn cases() -> Vec<Case> {
         // without rounding up would prove it and return that row.
         case(
             "truncated_max_is_not_the_max",
-            &format!(
-                "ls <= '{}'",
-                &long_text('a', r - 1)[..STRING_BOUND_BYTES]
-            ),
+            &format!("ls <= '{}'", &long_text('a', r - 1)[..STRING_BOUND_BYTES]),
         ),
     ];
     let between = Case {

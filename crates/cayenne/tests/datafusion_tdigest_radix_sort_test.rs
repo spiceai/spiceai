@@ -141,8 +141,8 @@ fn digest_bits(digest: &TDigest) -> Vec<u64> {
     bits
 }
 
-/// Merges a batch into `digest` as `approx_percentile_cont` did before the
-/// radix sort: without its nulls, sorted by arrow's comparison sort.
+/// Merges a batch into `digest` with the reference sort the radix sort must
+/// match: without its nulls, sorted by arrow's comparison sort.
 fn merge_comparison_sorted(digest: &TDigest, batch: &ArrayRef) -> TestResult<TDigest> {
     let valid = filter(batch, &is_not_null(batch)?)?;
     let sorted = arrow::compute::sort(&valid, None)?;

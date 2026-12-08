@@ -34,12 +34,12 @@ limitations under the License.
 //! the column-wise group values have.
 //!
 //! A key of dictionaries and integer-like primitives packs into one integer
-//! (fork branch `autoresearch/dict-multi-group`); the fifth test pins that path
+//! (spiceai/datafusion#325); the fifth test pins that path
 //! and its group numbering, NULLs and partial emission. The next guards the
 //! fork's fix to the column-wise group values' partial emission.
 //!
 //! The fork keeps a column's statistics through a cast that packs it into a
-//! dictionary (branch `autoresearch/dict-cast-statistics`); the last test
+//! dictionary (spiceai/datafusion#325); the last test
 //! requires that they stay exact only where the dictionary's keys index every
 //! value, so a `COUNT` over a cast that runs out of keys fails rather than being
 //! answered from them.

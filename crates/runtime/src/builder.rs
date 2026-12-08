@@ -1493,12 +1493,15 @@ pub(crate) fn cayenne_write_profile(
 ///   per-acceleration fold, at whatever capacity was installed — so adding a table
 ///   divides that pool rather than reserving another cache. Its presence in this
 ///   estimate is gated on the pod having something to read through it at all.
-/// * The **PK keyset, CDC coalesce buffer, and inline memtable** are write-path
-///   state that only a small-write (CDC-profile) table populates, so they are
-///   counted only for those.
+/// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
+///   table on the in-memory CDC tier (the small-write profile) populates, so they
+///   are counted only for those.
+/// * The **inline memtable** holds inlined writes until a flush on every profile
+///   that inlines writes and keeps them across writes (small writes, and appends
+///   to a `sink` dataset), so it is counted for those.
 /// * The **inline-admission buffer plus the serialized entry it produces** are
-///   counted for every profile that inlines small writes, which now includes the
-///   whole-table replace. One of each per acceleration is exact for the overwrite
+///   counted for every profile that inlines small writes, the whole-table replace
+///   included. One of each per acceleration is exact for the overwrite
 ///   path: `CayenneContext` hands out a single inline-admission slot, and a
 ///   partitioned dataset's children share the parent's context
 ///   (`CayennePartitionCreator::new`), so N concurrent partition overwrites still

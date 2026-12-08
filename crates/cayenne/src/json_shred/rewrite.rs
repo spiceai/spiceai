@@ -597,7 +597,7 @@ impl CayenneJsonKeyRewrite {
         };
 
         // The scan reads what the new expressions, the filters and the scan's own
-        // filters read: the dictionaries, and no longer the columns they replace.
+        // filters read: the dictionaries, not the columns they replace.
         let read: HashSet<&str> = exprs
             .iter()
             .chain(filters.iter().copied())

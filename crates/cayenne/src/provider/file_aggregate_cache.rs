@@ -33,7 +33,7 @@ limitations under the License.
 //! the final aggregate, which merges states regardless of how the rows were
 //! split; one file's state is one more such split. The run therefore answers a
 //! query from: the states of cached files, the states of files it computes, and
-//! the state of every other input it reads as before. Each row of the scan
+//! the state of every other input, which it reads in full. Each row of the scan
 //! reaches the final aggregate through exactly one of them.
 //!
 //! An entry may be reused only when it holds the state the run would compute
