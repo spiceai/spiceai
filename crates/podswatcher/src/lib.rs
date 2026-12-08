@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 use notify::{EventKind, RecursiveMode, Watcher};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use spicepod::component::ComponentOrReference;
 use std::{
     path::{Path, PathBuf},
@@ -23,30 +23,20 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
 };
 use tokio::{
     runtime::Handle,
-    sync::mpsc::{Receiver, channel, error::TrySendError},
-    task::JoinHandle,
-    time::MissedTickBehavior,
+    sync::mpsc::{Receiver, channel},
 };
 
-/// How often the root manifests are checked for edits the platform watcher has not reported.
-const ROOT_SPICEPOD_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(target_os = "macos")]
+mod root_manifests;
 
 pub struct PodsWatcher {
     root_path: PathBuf,
     watcher: Option<notify::RecommendedWatcher>,
-    root_spicepod_check: Option<JoinHandle<()>>,
-}
-
-impl Drop for PodsWatcher {
-    fn drop(&mut self) {
-        if let Some(check) = self.root_spicepod_check.take() {
-            check.abort();
-        }
-    }
+    #[cfg(target_os = "macos")]
+    root_manifests: Option<root_manifests::RootManifestWatch>,
 }
 
 impl PodsWatcher {
@@ -55,7 +45,8 @@ impl PodsWatcher {
         Self {
             root_path: path.into(),
             watcher: None,
-            root_spicepod_check: None,
+            #[cfg(target_os = "macos")]
+            root_manifests: None,
         }
     }
 
@@ -79,12 +70,12 @@ impl PodsWatcher {
         let watch_paths = Arc::new(RwLock::new(get_watch_paths(&root_path).await));
         let refresh_generation = Arc::new(AtomicU64::new(0));
 
-        let reported = Arc::new(Mutex::new(read_manifest_states(&root_spicepod_path).await));
-
-        let root_spicepod_check = check_root_spicepods(
-            Arc::new(root_spicepod_path.clone()),
-            Arc::clone(&reported),
-            ROOT_SPICEPOD_CHECK_INTERVAL,
+        // On macOS the root manifests are also watched through `kqueue`, which reports their
+        // edits as they happen, and the platform watcher leaves those edits to it while it runs.
+        #[cfg(target_os = "macos")]
+        let root_manifests = root_manifests::RootManifestWatch::start(
+            &root_path,
+            root_spicepod_path.clone(),
             {
                 let runtime_handle = runtime_handle.clone();
                 let watch_paths = Arc::clone(&watch_paths);
@@ -98,16 +89,36 @@ impl PodsWatcher {
                         &refresh_generation,
                         &root_path,
                     );
-                    !matches!(tx.try_send(root_path.clone()), Err(TrySendError::Closed(_)))
+                    tracing::debug!("Detected root spicepod changes through kqueue");
+                    !matches!(
+                        tx.try_send(root_path.clone()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                    )
                 }
             },
-        );
+        )
+        .inspect_err(|err| {
+            tracing::debug!("Watching the root spicepod with kqueue failed, so FSEvents reports its edits: {err}");
+        })
+        .ok();
+        #[cfg(target_os = "macos")]
+        let root_manifests_running = root_manifests
+            .as_ref()
+            .map(root_manifests::RootManifestWatch::running);
 
         let mut watcher = notify::recommended_watcher(
             move |res: Result<notify::Event, notify::Error>| match res {
                 Ok(event) => {
                     let root_spicepod_edit = is_root_spicepod_event(&root_spicepod_path, &event)
                         && is_relevant_spicepods_event_kind(event.kind);
+                    #[cfg(target_os = "macos")]
+                    if root_spicepod_edit
+                        && root_manifests_running
+                            .as_ref()
+                            .is_some_and(|running| running.load(Ordering::Acquire))
+                    {
+                        return;
+                    }
                     if root_spicepod_edit {
                         refresh_watch_paths(
                             &runtime_handle,
@@ -117,20 +128,14 @@ impl PodsWatcher {
                         );
                     }
 
-                    if !is_spicepods_modification_event(&watch_paths.read(), &event) {
+                    let current_watch_paths = watch_paths.read();
+
+                    if !is_spicepods_modification_event(&current_watch_paths, &event) {
                         return;
                     }
 
                     tracing::debug!("Detected pods content changes: {:?}", event);
 
-                    // Recording a root manifest edit and notifying under one lock keeps the
-                    // manifest check from reporting it a second time. Only a root manifest
-                    // event records: the check refreshes the watch paths for an edit it finds.
-                    let _recorded = root_spicepod_edit.then(|| {
-                        let mut reported = reported.lock();
-                        *reported = read_manifest_states_blocking(&root_spicepod_path);
-                        reported
-                    });
                     let _ = tx.try_send(root_path.clone());
                 }
                 Err(e) => tracing::error!("Pods content watcher error: {e}"),
@@ -140,99 +145,13 @@ impl PodsWatcher {
         watch_root(&mut watcher, &self.root_path)?;
 
         self.watcher = Some(watcher);
-        if let Some(previous) = self
-            .root_spicepod_check
-            .replace(Handle::current().spawn(root_spicepod_check))
+        #[cfg(target_os = "macos")]
         {
-            previous.abort();
+            self.root_manifests = root_manifests;
         }
 
         Ok(rx)
     }
-}
-
-/// Call `on_change` each time a check every `interval` finds the root manifests differ from
-/// `reported`, until `on_change` returns `false`.
-///
-/// The platform watcher can report an edit late or never: macOS `FSEvents` delivers through a
-/// system daemon that falls behind on a busy machine, and `notify` does not report a stream that
-/// failed to start. Checking the two root manifests directly bounds how long an edit to them goes
-/// unreported.
-///
-/// `reported` holds the manifests as of the last notification. A check records what it found
-/// there, and so does the platform watcher before it notifies of a root manifest edit, so the
-/// check stays quiet about an edit the platform watcher has already reported. A platform event
-/// that arrives after the check reported its edit still notifies; the reload is a no-op.
-async fn check_root_spicepods(
-    paths: Arc<[PathBuf; 2]>,
-    reported: Arc<Mutex<ManifestStates>>,
-    interval: Duration,
-    mut on_change: impl FnMut() -> bool,
-) {
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // The first tick completes at once, and `reported` already describes the manifests then.
-    ticker.tick().await;
-    loop {
-        ticker.tick().await;
-        let changed = tokio::task::spawn_blocking({
-            let paths = Arc::clone(&paths);
-            let reported = Arc::clone(&reported);
-            move || record_manifest_states(&reported, &paths)
-        })
-        .await;
-        // The closure cannot panic, so only a runtime shutting down ends it early.
-        let Ok(changed) = changed else {
-            return;
-        };
-        if changed && !on_change() {
-            return;
-        }
-    }
-}
-
-/// What a manifest check compares: a manifest that is absent or unreadable has no state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ManifestState {
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
-/// The states of `spicepod.yaml` and `spicepod.yml`, in that order.
-type ManifestStates = [Option<ManifestState>; 2];
-
-/// Record the manifests' current states in `reported`, and return whether they differ from
-/// what it held. Reading and recording under one lock keeps a concurrent notification from
-/// interleaving with the comparison.
-fn record_manifest_states(reported: &Mutex<ManifestStates>, paths: &[PathBuf; 2]) -> bool {
-    let mut reported = reported.lock();
-    let current = read_manifest_states_blocking(paths);
-    if *reported == current {
-        return false;
-    }
-    *reported = current;
-    true
-}
-
-async fn read_manifest_states(paths: &[PathBuf; 2]) -> ManifestStates {
-    [
-        manifest_state(tokio::fs::metadata(&paths[0]).await),
-        manifest_state(tokio::fs::metadata(&paths[1]).await),
-    ]
-}
-
-/// Blocks on file I/O, so it must not run on a runtime worker thread.
-fn read_manifest_states_blocking(paths: &[PathBuf; 2]) -> ManifestStates {
-    paths
-        .each_ref()
-        .map(|path| manifest_state(std::fs::metadata(path)))
-}
-
-fn manifest_state(metadata: std::io::Result<std::fs::Metadata>) -> Option<ManifestState> {
-    metadata.ok().map(|metadata| ManifestState {
-        modified: metadata.modified().ok(),
-        len: metadata.len(),
-    })
 }
 
 /// Watch `root_path` for Spicepod changes, covering the directory alone when its subtree
@@ -582,8 +501,8 @@ mod tests {
     /// On Linux the recursive walk is what fails, so this exercises the fallback directly. On
     /// macOS `FSEvents` does not walk the tree, so the recursive watch succeeds and this asserts
     /// the same end state by the ordinary path — either way an unreadable neighbour must not
-    /// stop the watcher, and edits to `spicepod.yaml` must still arrive. The manifest check
-    /// reports that edit whatever the platform watcher does, so the root must also still be
+    /// stop the watcher, and edits to `spicepod.yaml` must still arrive. On macOS the `kqueue`
+    /// watch reports that edit whatever the platform watcher does, so the root must also still be
     /// registered with the platform watcher, which reports edits to the files it references.
     #[cfg(unix)]
     #[tokio::test]
@@ -593,8 +512,7 @@ mod tests {
         let root = tempfile::tempdir().expect("failed to create temp dir");
         // The watcher matches event paths against the paths it was given, and the platform
         // backend reports resolved ones — on macOS the temp dir is `/var/…`, a symlink to
-        // `/private/var/…`, so an unresolved root would leave only the manifest check to report
-        // the edit below.
+        // `/private/var/…`, so an unresolved root would match no platform watcher event.
         let root_path = root
             .path()
             .canonicalize()
@@ -645,69 +563,6 @@ mod tests {
         registered
             .expect("the platform watcher must be running")
             .expect("the root must still be registered with the platform watcher");
-    }
-
-    /// The manifest check is what reports an edit the platform watcher does not, so it must see
-    /// one with no platform watcher running at all. It must report each edit once — not while
-    /// nothing changes, not again on later checks, and not after the platform watcher has
-    /// reported it — or the app reloads for nothing.
-    #[tokio::test]
-    async fn the_manifest_check_reports_each_edit_once() {
-        let root = tempfile::tempdir().expect("failed to create temp dir");
-        let paths = [
-            root.path().join("spicepod.yaml"),
-            root.path().join("spicepod.yml"),
-        ];
-        std::fs::write(&paths[0], "version: v1\nkind: Spicepod\nname: test\n")
-            .expect("failed to write spicepod");
-        let quiet = Duration::from_millis(200);
-
-        let reported = Arc::new(Mutex::new(read_manifest_states(&paths).await));
-        let (tx, mut rx) = channel(10);
-        let check = tokio::spawn(check_root_spicepods(
-            Arc::new(paths.clone()),
-            Arc::clone(&reported),
-            Duration::from_millis(20),
-            move || tx.try_send(()).is_ok(),
-        ));
-
-        let unchanged = tokio::time::timeout(quiet, rx.recv()).await;
-        // Replaced by a rename, so no check sees the file truncated between two states.
-        let staged = root.path().join("spicepod.yaml.staged");
-        std::fs::write(&staged, "version: v1\nkind: Spicepod\nname: changed\n")
-            .expect("failed to stage spicepod");
-        std::fs::rename(&staged, &paths[0]).expect("failed to replace spicepod");
-        let changed = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
-        let repeated = tokio::time::timeout(quiet, rx.recv()).await;
-        // What the platform watcher's callback does when it reports an edit.
-        {
-            let mut reported = reported.lock();
-            std::fs::write(
-                &paths[0],
-                "version: v1\nkind: Spicepod\nname: changed again\n",
-            )
-            .expect("failed to modify spicepod");
-            *reported = read_manifest_states_blocking(&paths);
-        }
-        let already_reported = tokio::time::timeout(quiet, rx.recv()).await;
-        // A later edit is still reported, so the quiet periods above were spent checking.
-        std::fs::write(&staged, "version: v1\nkind: Spicepod\nname: changed last\n")
-            .expect("failed to stage spicepod");
-        std::fs::rename(&staged, &paths[0]).expect("failed to replace spicepod");
-        let later = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
-        check.abort();
-
-        unchanged.expect_err("an unchanged manifest must not be reported");
-        assert_eq!(
-            changed.expect("timed out waiting for the check to report the edit"),
-            Some(())
-        );
-        repeated.expect_err("a reported edit must not be reported again");
-        already_reported.expect_err("an edit the platform watcher reported must not be reported");
-        assert_eq!(
-            later.expect("timed out waiting for the check to report a later edit"),
-            Some(())
-        );
     }
 
     /// The fallback narrows the watch to `root_path`, which only means anything if the

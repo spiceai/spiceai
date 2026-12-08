@@ -12,8 +12,13 @@ version.workspace = true
 notify = "8.2.0"
 parking_lot.workspace = true
 spicepod = { path = "../spicepod" }
-tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue = "1.2.0"
+libc = "0.2"
+snafu.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

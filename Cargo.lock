@@ -15650,8 +15650,11 @@ dependencies = [
 name = "podswatcher"
 version = "2.5.0-unstable"
 dependencies = [
+ "kqueue",
+ "libc",
  "notify",
  "parking_lot",
+ "snafu",
  "spicepod",
  "tempfile",
  "tokio",
