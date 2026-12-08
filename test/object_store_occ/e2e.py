@@ -435,6 +435,15 @@ def object_store_url(value):
     return value
 
 
+def pinned_version(package):
+    """The version requirements.in pins for an oracle package."""
+    for line in Path(__file__).with_name("requirements.in").read_text().splitlines():
+        name, pinned, version = line.split("#", 1)[0].partition("==")
+        if pinned and name.strip() == package:
+            return version.strip()
+    raise SystemExit(f"requirements.in pins no version of {package}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver", type=Path, required=True)
@@ -451,12 +460,17 @@ def main():
     print(f"WAL store: {stores.url or stores.local}", flush=True)
     if args.slatedb:
         version = importlib.metadata.version("slatedb")
-        assert version == "0.17.0", f"expected SlateDB 0.17.0, found {version}"
+        pinned = pinned_version("slatedb")
+        assert version == pinned, f"expected SlateDB {pinned} as requirements.in pins, found {version}"
         print(f"independent oracle: SlateDB {version}", flush=True)
     else:
         print("SlateDB differential testing NOT RUN (pass --slatedb)", flush=True)
     if args.redis_url:
         from redis_oracle import RedisOracle
+
+        version = importlib.metadata.version("redis")
+        pinned = pinned_version("redis")
+        assert version == pinned, f"expected redis-py {pinned} as requirements.in pins, found {version}"
     else:
         print("Redis differential testing NOT RUN (pass --redis-url)", flush=True)
     check_conditional_writes(driver, stores.location("probe"))
