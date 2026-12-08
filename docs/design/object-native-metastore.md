@@ -143,6 +143,41 @@ rules the metastore can enforce (decisions 10 to 14).
   with one conditional read of the head. Incremental checkpoints bound the
   cost of opening a dataset and of recovery.
 
+## How the design is checked
+
+The commit, lease, recovery and GC rules are specified as a
+[Stateright](https://github.com/stateright/stateright) model of the protocol
+([protocol model](../../crates/cayenne-metastore-model/README.md)). It is a
+finite abstraction, not the engine or a real object store. A run explores the
+interleavings of writers, readers, maintenance, GC, crashes, takeovers and
+lost or late store responses, exhaustively within a stated bound or by
+sampling, and checks the design's properties on every state it reaches: no
+change applied twice or acknowledged without a commit, no commit accepted from
+a fenced writer, no read that returns rows other than a committed state's.
+Each run is one of five kinds:
+
+- **holds:** the properties hold, exhaustively within the bound, or on the
+  sampled paths of a simulation run, which cannot show they hold everywhere;
+- **rule-required:** a safeguard or assumption is removed and the run must
+  find the named failure. This is what supports a claim that the design needs
+  a rule;
+- **rule-not-required:** a safeguard is removed and every property still
+  holds, so the rule is not needed for safety in that graph;
+- **stronger-property:** the run checks a property stronger than the design
+  promises and must find a failure, which shows where the guarantee stops;
+- **current-defect:** the run follows today's code rather than the design and
+  reproduces a known defect.
+
+Most runs check the design, not the code. The implementation's tests replay
+some runs' traces against the real head log and Cayenne, and those
+runs are marked as replayed. A statement here or in the
+[technical design](object-native-metastore-technical.md) that rests on the
+model names its runs, as `(model: <run>)`; `cayenne-metastore-model cite-check`
+fails CI when a cited run does not exist or such a statement names none. The
+merge queue runs the quick set of runs when the model changes, and the trunk
+tests run them all. A change to the protocol updates this design and the model
+together.
+
 ## Scopes
 
 The design has three scopes, each removing the main limit the one before it
