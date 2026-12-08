@@ -194,7 +194,8 @@ and runs the full comparison on Linux and macOS. See that check on PR #14732 for
 its captured output and downloadable histories; the local model run above is not
 a substitute for an oracle run. PyPI was unreachable from the local sandbox.
 
-The Linux job also requires a Redis 7.4.11 service container and redis-py 6.4.0.
+The Linux job also requires a Redis 7.4.11 service container and the redis-py
+version `test/object_store_occ/requirements.in` pins.
 Each committed history is compared across WAL, SlateDB and Redis; Redis receives
 the original mutations in an atomic `MULTI`/`EXEC` batch. Its JSONL artifacts
 include server/client versions, mutations, EXEC replies, point reads and full

@@ -3170,6 +3170,11 @@ pub struct CayenneTableProvider {
     /// bucket/endpoint than `object_store_config` (the warm tier). Registered
     /// with the query `RuntimeEnv` at scan time via `register_object_store_if_needed`.
     cold_object_store_config: Option<crate::metadata::ObjectStoreConfig>,
+    /// The node disk cache this table's data store reads through, for a table
+    /// whose data is in the object-native location; the table keeps what the
+    /// cache holds of it in step with its committed state
+    /// ([`Self::reconcile_disk_cache`]).
+    disk_cache: Option<Arc<crate::disk_cache::TableDiskCache>>,
     /// The `RuntimeEnv`s where `object_store_config` has already been
     /// verified/registered, held weakly (see
     /// [`Self::register_object_store_for_runtime`]). This avoids probing the
@@ -4287,6 +4292,7 @@ pub struct CayenneTableProviderBuilder {
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
     object_store_config: Option<crate::metadata::ObjectStoreConfig>,
     cold_object_store_config: Option<crate::metadata::ObjectStoreConfig>,
+    disk_cache: Option<crate::disk_cache::DiskCacheBinding>,
     context: Option<Arc<CayenneContext>>,
     maintained_aggregates: Vec<MaintainedAggregateSpec>,
     durable_write_back: bool,
@@ -4465,6 +4471,7 @@ struct CayenneTableProviderOpenOptions {
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
     object_store_config: Option<crate::metadata::ObjectStoreConfig>,
     cold_object_store_config: Option<crate::metadata::ObjectStoreConfig>,
+    disk_cache: Option<crate::disk_cache::DiskCacheBinding>,
     context: Option<Arc<CayenneContext>>,
     maintained_aggregate_specs: Vec<MaintainedAggregateSpec>,
     durable_write_back: bool,
@@ -4538,6 +4545,7 @@ impl CayenneTableProviderBuilder {
             time_retention_filter_builder: None,
             object_store_config: None,
             cold_object_store_config: None,
+            disk_cache: None,
             context: None,
             maintained_aggregates: Vec::new(),
             durable_write_back: false,
@@ -4623,6 +4631,16 @@ impl CayenneTableProviderBuilder {
     #[must_use]
     pub fn with_cold_object_store(mut self, config: crate::metadata::ObjectStoreConfig) -> Self {
         self.cold_object_store_config = Some(config);
+        self
+    }
+
+    /// The node disk cache the table's object store (see
+    /// [`Self::with_object_store`]) reads through. A table whose data is in the
+    /// object-native location then evicts from it what its committed state no
+    /// longer names.
+    #[must_use]
+    pub fn with_disk_cache(mut self, binding: crate::disk_cache::DiskCacheBinding) -> Self {
+        self.disk_cache = Some(binding);
         self
     }
 
@@ -4724,6 +4742,7 @@ impl CayenneTableProviderBuilder {
             time_retention_filter_builder: self.time_retention_filter_builder,
             object_store_config: self.object_store_config,
             cold_object_store_config: self.cold_object_store_config,
+            disk_cache: self.disk_cache,
             context: self.context,
             maintained_aggregate_specs: self.maintained_aggregates,
             durable_write_back: self.durable_write_back,
@@ -4768,6 +4787,7 @@ impl CayenneTableProviderBuilder {
             time_retention_filter_builder: self.time_retention_filter_builder,
             object_store_config: self.object_store_config,
             cold_object_store_config: self.cold_object_store_config,
+            disk_cache: self.disk_cache,
             context: self.context,
             maintained_aggregate_specs: self.maintained_aggregates,
             durable_write_back: self.durable_write_back,
@@ -11055,6 +11075,72 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Keep what the node disk cache holds of this table in step with its
+    /// committed state. Evicts the cached files of the table's dataset folder
+    /// that the current snapshot does not name, retired files included: the
+    /// retention keeps those in the object store for scans on an older
+    /// snapshot, which read them from there. Does nothing while the committed
+    /// state is not settled.
+    async fn reconcile_disk_cache(&self) {
+        let Some(disk_cache) = self.disk_cache.as_deref() else {
+            return;
+        };
+        if !self.data_in_object_native_location() {
+            return;
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return;
+        };
+        let table_name = self.table_metadata.table_name.as_str();
+        let files = match native.cacheable_files(&self.table_metadata.table_id).await {
+            Ok(Some(files)) => files,
+            Ok(None) => return,
+            Err(error) => {
+                disk_cache.report_failure(table_name, &error.to_string());
+                return;
+            }
+        };
+        let (Ok(root), Some(storage)) = (
+            self.snapshot_root_key_prefix(),
+            self.dataset_storage.as_ref(),
+        ) else {
+            return;
+        };
+        // Starts the retired files' store-side retention as early as the
+        // sweep would; the cache itself keeps none of them.
+        self.observe_retired_files(&files.retired);
+        let cache = disk_cache.binding.cache();
+        let namespace = disk_cache.binding.namespace();
+        let keep: HashSet<ObjectStorePath> = files
+            .data
+            .iter()
+            .chain(&files.deletions)
+            .map(|file| Self::retired_file_location(&root, file.key.as_str()))
+            .collect();
+        // A data path belongs to one table, the only table in its dataset's
+        // log (partitioned datasets stay on the SQLite metastore, and a new or
+        // rebuilt dataset gets a fresh folder), so what this table's committed
+        // state does not name under it is unreferenced.
+        let evicted = cache
+            .evict_unreferenced(namespace, storage.prefix(), |path| keep.contains(path))
+            .await;
+        tracing::debug!(
+            table = table_name,
+            evicted_bytes = evicted,
+            "Reconciled the disk cache with the table's committed files"
+        );
+    }
+
+    /// Test-only: one [`Self::reconcile_disk_cache`] round now.
+    #[doc(hidden)]
+    pub async fn reconcile_disk_cache_now(&self) {
+        self.reconcile_disk_cache().await;
+    }
+
     /// The object a retired file's key names: a deletion vector
     /// (`<snapshot>/deletions/<file>.arrow`) beside the table's directory, any
     /// other file under it.
@@ -12930,6 +13016,7 @@ impl CayenneTableProvider {
             time_retention_filter_builder,
             object_store_config,
             cold_object_store_config,
+            disk_cache,
             context,
             maintained_aggregate_specs,
             durable_write_back,
@@ -13387,6 +13474,8 @@ impl CayenneTableProvider {
             dataset_storage,
             data_root,
             cold_object_store_config,
+            disk_cache: disk_cache
+                .map(|binding| Arc::new(crate::disk_cache::TableDiskCache::new(binding))),
             object_store_registered_runtime_envs: Arc::new(ParkingMutex::new(
                 object_store_registered_runtime_envs,
             )),
@@ -15913,6 +16002,7 @@ impl CayenneTableProvider {
             dataset_storage: self.dataset_storage.clone(),
             data_root: Arc::clone(&self.data_root),
             cold_object_store_config: self.cold_object_store_config.clone(),
+            disk_cache: self.disk_cache.clone(),
             object_store_registered_runtime_envs: Arc::clone(
                 &self.object_store_registered_runtime_envs,
             ),
@@ -37903,6 +37993,9 @@ impl CayenneTableProvider {
             "Refreshed in-memory state for table {} from catalog",
             self.table_metadata.table_name
         );
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.wake.notify_one();
+        }
 
         Ok(())
     }
@@ -40963,6 +41056,11 @@ impl CayenneTableProvider {
     const WRITER_REFRESH_RECHECK: Duration = Duration::from_secs(30);
     /// The shortest period between a replica's background view refreshes.
     const REPLICA_VIEW_REFRESH_MIN_PERIOD: Duration = Duration::from_millis(100);
+    /// How long after its last round the disk-cache reconciler runs one
+    /// without a reload waking it.
+    const DISK_CACHE_SWEEP_PERIOD: Duration = Duration::from_mins(5);
+    /// The shortest period between two disk-cache reconciliation rounds.
+    const DISK_CACHE_MIN_ROUND_GAP: Duration = Duration::from_secs(1);
 
     /// Initialize the demand scan-view cache once the provider is wrapped in an `Arc`:
     /// record a weak self-reference (so the cache can obtain an owned `Arc<Self>` for
@@ -40978,6 +41076,9 @@ impl CayenneTableProvider {
             task::spawn(Self::run_scan_view_evictor(Arc::downgrade(self)));
             if self.data_in_object_native_location() {
                 task::spawn(Self::run_replica_view_refresh(Arc::downgrade(self)));
+                if self.disk_cache.is_some() {
+                    task::spawn(Self::run_disk_cache_reconciler(Arc::downgrade(self)));
+                }
                 let mut tables = OBJECT_NATIVE_TABLES.lock();
                 tables.retain(|table| table.strong_count() > 0);
                 tables.push(Arc::downgrade(self));
@@ -41082,6 +41183,32 @@ impl CayenneTableProvider {
                 );
             }
         }
+    }
+
+    /// Background reconciliation of the node disk cache with this table's
+    /// committed files ([`Self::reconcile_disk_cache`]): a round at once, after
+    /// each reload from the catalog, and [`Self::DISK_CACHE_SWEEP_PERIOD`]
+    /// after the last one, at most one a [`Self::DISK_CACHE_MIN_ROUND_GAP`].
+    /// Holds only a `Weak<Self>` between rounds and exits after the table is
+    /// torn down or its maintenance closed.
+    async fn run_disk_cache_reconciler(weak: std::sync::Weak<Self>) {
+        crate::disk_cache::reconcile_rounds(
+            || {
+                let weak = std::sync::Weak::clone(&weak);
+                async move {
+                    let provider = weak.upgrade()?;
+                    if provider.is_maintenance_closed() {
+                        return None;
+                    }
+                    provider.reconcile_disk_cache().await;
+                    let disk_cache = provider.disk_cache.as_ref()?;
+                    Some(Arc::clone(&disk_cache.wake))
+                }
+            },
+            Self::DISK_CACHE_SWEEP_PERIOD,
+            Self::DISK_CACHE_MIN_ROUND_GAP,
+        )
+        .await;
     }
 
     /// Whether a query planned a scan of this table within the idle window
