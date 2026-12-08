@@ -35361,6 +35361,8 @@ impl CayenneTableProvider {
             None,
             None,
             None,
+            &[],
+            None,
         )
         .await
     }
@@ -46579,6 +46581,50 @@ impl CayenneTableProvider {
             rows: u64::try_from(rows).unwrap_or(u64::MAX),
             removed: true,
         })
+    }
+
+    /// Writes `stream` into a new protected snapshot and commits it at
+    /// `sequence_number` with its files, as a primary-key table's inline flush
+    /// publishes one, without removing any inline entry. Seeds a table's
+    /// first snapshot at a chosen sequence in tests.
+    #[cfg(test)]
+    async fn seed_protected_snapshot_at_sequence(
+        &self,
+        stream: SendableRecordBatchStream,
+        sequence_number: i64,
+        target_partitions: usize,
+        estimated_bytes: Option<u64>,
+    ) -> Result<()> {
+        let snapshot_id = uuid::Uuid::now_v7().to_string();
+        self.write_to_snapshot(
+            stream,
+            self.context.target_file_size_bytes(),
+            &snapshot_id,
+            target_partitions,
+            estimated_bytes,
+            super::delta_encoding::WritePolicy::DELTA,
+        )
+        .await?;
+        self.sync_local_snapshot_dir(&snapshot_id).await?;
+        let manifest_files = self
+            .new_protected_snapshot_manifest(&snapshot_id, sequence_number)
+            .await?;
+        self.catalog
+            .commit_mem_tier_durable(MemTierDurableCommit {
+                table_id: self.table_metadata.table_id.clone(),
+                sequence_number,
+                snapshot_sequence: Some(SnapshotSequenceCommit {
+                    snapshot_id: snapshot_id.clone(),
+                    sequence_number,
+                }),
+                manifest_files,
+                ..MemTierDurableCommit::default()
+            })
+            .await?;
+        self.uncommitted_files.forget(&snapshot_id);
+        self.commit_protected_snapshot_with_scan_lock(&snapshot_id, sequence_number)
+            .await;
+        Ok(())
     }
 
     /// Publish a primary-key table's flush: one commit registers the new

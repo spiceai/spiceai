@@ -771,7 +771,7 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
         }
     }
 
-    fn file_written(&self, file_path: &Path, size: u64) {
+    fn file_written(&self, file_path: &Path, size: u64, _footer: &vortex::file::Footer) {
         let Some(positions) = self.files.lock().remove(file_path) else {
             return;
         };

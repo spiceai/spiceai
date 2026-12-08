@@ -310,6 +310,8 @@ impl CayenneJsonKeyRewrite {
                 .map(|(position, _)| table_columns + position),
         );
 
+        // `served` borrows `table`, which the rewritten scan takes over.
+        drop(served);
         let rewritten_table: Arc<dyn TableProvider> = Arc::new(JsonKeyScanTable::new(
             table,
             table_schema,
@@ -633,6 +635,8 @@ impl CayenneJsonKeyRewrite {
             return Ok(None);
         }
 
+        // `served` borrows `table`, which the rewritten scan takes over.
+        drop(served);
         let rewritten_table: Arc<dyn TableProvider> = Arc::new(JsonKeyScanTable::new(
             table,
             table_schema,
