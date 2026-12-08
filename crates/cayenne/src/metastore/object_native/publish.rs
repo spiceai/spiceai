@@ -69,10 +69,11 @@ impl Inner {
             }
         }
         // Merge every buffer this record shares a table with, oldest first.
+        let id = self.outcomes.allocate();
         let mut merged = Pending {
             tables: tables.clone(),
             actions: Vec::new(),
-            ids: vec![self.outcomes.allocate()],
+            ids: vec![id],
         };
         let mut kept = Vec::with_capacity(self.pending.len());
         for buffer in std::mem::take(&mut self.pending) {
@@ -93,6 +94,7 @@ impl Inner {
         if self.immediate || !crate::catalog::commits_deferred() {
             return self.publish_buffers(vec![merged]).await;
         }
+        crate::catalog::note_scope_change(&self.outcomes.changed, id, &merged.tables);
         self.pending.push(merged);
         Ok(())
     }

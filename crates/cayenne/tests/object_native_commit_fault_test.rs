@@ -707,6 +707,115 @@ async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commit
     );
 }
 
+/// A scope that buffered a change behind a group commit whose outcome stays
+/// unknown, and starts its flush only after the log reopened and dropped that
+/// change, is not acknowledged: nothing of the scope is left to wait for, but
+/// its change was never saved.
+#[tokio::test]
+async fn a_scope_that_flushes_only_after_a_reopen_dropped_its_change_is_not_acknowledged() {
+    use cayenne::MetadataCatalog;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    let orders = create(&catalog, "orders").await;
+    catalog
+        .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    let log = catalog.dataset_log("orders").expect("orders has a log");
+    let orders_head_path = log.clone().join("head");
+    let is_orders_head = move |path: &Path| path == &orders_head_path;
+
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    let first = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"2".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+
+    // The scope buffers its change, then waits before it flushes.
+    let (buffered_tx, buffered_rx) = tokio::sync::oneshot::channel();
+    let (flush_tx, flush_rx) = tokio::sync::oneshot::channel::<()>();
+    let scope = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_checkpoint/orders", Some(b"b".to_vec()))
+                    .await?;
+                buffered_tx.send(()).expect("report the change buffered");
+                flush_rx.await.expect("told to flush");
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    buffered_rx.await.expect("the scope buffered its change");
+
+    faults.fail_while(Op::Get, is_orders_head.clone());
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let first = first.await.expect("the first commit's task");
+    assert!(
+        first.is_err(),
+        "the first commit's outcome is unknown: {first:?}"
+    );
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while catalog
+        .sidecar_value("spice_sys_applied_lsn/orders")
+        .await
+        .ok()
+        .flatten()
+        != Some(b"2".to_vec())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log reads back the commit that landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    flush_tx.send(()).expect("let the scope flush");
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(20), scope)
+        .await
+        .expect("the scope's flush is answered")
+        .expect("the scope's task");
+    let committed = committed_value(&store, "spice_sys_checkpoint/orders").await;
+    eprintln!("scope answered {answered:?}; the log holds {committed:?}");
+    assert_eq!(committed, None, "the reopen dropped the scope's change");
+    assert!(
+        answered.is_err(),
+        "a scope whose change the log does not hold was acknowledged"
+    );
+}
+
 /// One group commit of more changes than any fixed number of outcomes kept
 /// is acknowledged: the outcomes its own flush waits on are never dropped.
 #[tokio::test]

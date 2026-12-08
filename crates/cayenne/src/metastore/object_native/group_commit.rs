@@ -367,18 +367,33 @@ impl Domain {
             let notified = changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let ids = watched.get_or_insert_with(|| inner.due_ids(table));
-            let due = match inner.waited(ids)? {
-                Waited::Committed => return inner.flush_settled(table),
-                Waited::Waiting { due } => due,
+            let ids = watched.get_or_insert_with(|| {
+                let mut ids = inner.due_ids(table);
+                ids.extend(crate::catalog::scope_changes_due(&changed, table));
+                ids
+            });
+            let due = match inner.waited(ids) {
+                Ok(Waited::Waiting { due }) => due,
+                // Settled: committed, or failed and answered here once, so a
+                // retry later in the scope waits only for its own changes.
+                settled => {
+                    crate::catalog::forget_scope_changes(&changed, ids);
+                    settled?;
+                    return inner.flush_settled(table);
+                }
             };
             if inner.in_flight.is_some() || !due {
                 drop(inner);
                 notified.await;
                 continue;
             }
-            let Some(flight) = inner.begin_flight(table).await? else {
-                continue;
+            let flight = match inner.begin_flight(table).await {
+                Ok(Some(flight)) => flight,
+                Ok(None) => continue,
+                Err(error) => {
+                    crate::catalog::forget_scope_changes(&changed, ids);
+                    return Err(error);
+                }
             };
             let lending = self.inner.lend();
             let attempts = inner.config.publish_attempts;

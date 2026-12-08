@@ -721,9 +721,84 @@ enum CommitScope {
 
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
+    static SCOPE_CHANGES: Arc<ScopeChanges>;
     static AFTER_COMMIT: Arc<AfterCommit>;
     static READS_BUFFERED: ();
     static GROUPED_INLINE: Arc<GroupedInline>;
+}
+
+/// The changes a deferred scope buffered and has not yet seen committed, each
+/// under the log that buffered it, named by that log's outcome notifier. A
+/// flush in the scope waits for them as well as for what is buffered when it
+/// starts: a change the log dropped before the flush began, say by reopening
+/// from what committed, is then answered with its recorded failure, never
+/// taken as committed because nothing is left to wait for.
+#[derive(Default)]
+pub(crate) struct ScopeChanges(parking_lot::Mutex<Vec<ScopeChange>>);
+
+struct ScopeChange {
+    log: Arc<tokio::sync::Notify>,
+    id: u64,
+    tables: std::collections::BTreeSet<String>,
+}
+
+/// Note, in the current deferred scope, that the log named by `log` buffered
+/// change `id` for `tables`. Nothing outside a deferred scope.
+pub(crate) fn note_scope_change(
+    log: &Arc<tokio::sync::Notify>,
+    id: u64,
+    tables: &std::collections::BTreeSet<String>,
+) {
+    let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
+        changes.0.lock().push(ScopeChange {
+            log: Arc::clone(log),
+            id,
+            tables: tables.clone(),
+        });
+    });
+}
+
+/// The ids of the current scope's changes on the log named by `log` that a
+/// flush for `table` commits (every one when `None`): each of the table's,
+/// and each no table owns.
+pub(crate) fn scope_changes_due(log: &Arc<tokio::sync::Notify>, table: Option<&str>) -> Vec<u64> {
+    SCOPE_CHANGES
+        .try_with(|changes| {
+            changes
+                .0
+                .lock()
+                .iter()
+                .filter(|change| Arc::ptr_eq(&change.log, log))
+                .filter(|change| {
+                    table.is_none_or(|table| {
+                        change.tables.contains(table) || change.tables.contains("")
+                    })
+                })
+                .map(|change| change.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Forget the current scope's changes `ids` on the log named by `log`, once
+/// a flush saw them committed.
+pub(crate) fn forget_scope_changes(
+    log: &Arc<tokio::sync::Notify>,
+    ids: &std::collections::BTreeSet<u64>,
+) {
+    let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
+        changes
+            .0
+            .lock()
+            .retain(|change| !(Arc::ptr_eq(&change.log, log) && ids.contains(&change.id)));
+    });
+}
+
+/// `work` inside the current scope's [`ScopeChanges`], or a new one when the
+/// task is in none: a nested scope's changes are its enclosing scope's too.
+async fn with_scope_changes<F: std::future::Future>(work: F) -> F::Output {
+    let changes = SCOPE_CHANGES.try_with(Arc::clone).unwrap_or_default();
+    SCOPE_CHANGES.scope(changes, work).await
 }
 
 /// Run `work` with its catalog reads served from the writer's buffered state,
@@ -975,7 +1050,9 @@ pub(crate) fn commit_left_to_scope_owner() -> bool {
 /// instead of one commit per change. The caller must call `commit_pending`
 /// before acknowledging anything that depends on them.
 pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output {
-    DEFERRED_COMMITS.scope(CommitScope::Deferred, work).await
+    DEFERRED_COMMITS
+        .scope(CommitScope::Deferred, with_scope_changes(work))
+        .await
 }
 
 /// [`with_deferred_commits`], where a write path inside `work` that would commit
@@ -996,7 +1073,7 @@ async fn same_record_scope<F: std::future::Future>(
     let output = DEFERRED_COMMITS
         .scope(
             CommitScope::SameRecord,
-            AFTER_COMMIT.scope(Arc::clone(&after), work),
+            with_scope_changes(AFTER_COMMIT.scope(Arc::clone(&after), work)),
         )
         .await;
     (output, after.take())
