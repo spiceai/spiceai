@@ -1028,9 +1028,13 @@ impl CayenneDeletionSink {
             Vec::new()
         };
         let delete_files = prepared.delete_files().to_vec();
-        prepared.catalog_commit_started(&self.catalog, &self.table_metadata.table_id);
-        if replaced.is_empty() {
-            self.catalog.add_delete_files(delete_files).await?;
+        prepared.catalog_commit_started(
+            &self.catalog,
+            &self.table_metadata.table_id,
+            self.publication_outcome_unknown.as_ref(),
+        );
+        let committed = if replaced.is_empty() {
+            self.catalog.add_delete_files(delete_files).await
         } else {
             self.catalog
                 .commit_delete_files_with_inlined_rewrite(
@@ -1043,8 +1047,12 @@ impl CayenneDeletionSink {
                         .map(|row| row.delete_file_id.clone())
                         .collect(),
                 )
-                .await?;
+                .await
+        };
+        if committed.is_err() {
+            prepared.catalog_commit_returned_error();
         }
+        committed?;
         prepared.mark_catalog_committed();
         let deleted = prepared.deleted_count();
         prepared.publish()?;

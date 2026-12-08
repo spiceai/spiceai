@@ -768,6 +768,11 @@ fn rows_with_ids(ranges: &[std::ops::Range<i64>]) -> Vec<(i64, i64)> {
     rows
 }
 
+/// The `(id, id * 10)` rows of the ids in `ids`, sorted.
+fn rows_in(ids: std::ops::Range<i64>) -> Vec<(i64, i64)> {
+    rows_with_ids(std::slice::from_ref(&ids))
+}
+
 /// `count(*)` of the table, as a query plans it: from the table's statistics
 /// when it holds them exact.
 async fn count_star(provider: &CayenneTableProvider) -> i64 {
@@ -1966,7 +1971,7 @@ async fn cancelled_insert_publication_across_a_take_over(name: &'static str, sha
         "the replacement's open waits for the cancelled INSERT's publication"
     );
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_with_ids(&[0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE]);
+    let expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
     assert_eq!(
         rows_on_open, expected,
         "the rows the replacement serves once it opens"
@@ -2118,7 +2123,7 @@ async fn a_replaced_provider_commits_no_maintenance() {
     let reopened = placed.reopen().await;
     let rows_after_reopen = sorted_rows(&reopened).await;
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_with_ids(&[0..SEEDED_WRITES * ROWS_PER_WRITE]);
+    let expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     assert!(
         refused,
         "the replaced provider's rewrite is refused as reloaded: {rewritten:?}"
@@ -2174,6 +2179,38 @@ async fn local_position_table(
     provider
 }
 
+/// A key-delete table keyed on `id` in a `SQLite` catalog under `dir`, its
+/// data in `dir` too.
+async fn local_key_table(dir: &tempfile::TempDir, name: &str) -> CayenneTableProvider {
+    let catalog = local_catalog(dir).await;
+    let provider = CayenneTableProviderBuilder::new(catalog, SessionContext::new().runtime_env())
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: schema(),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: dir.path().join("data").to_string_lossy().into_owned(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                deletion_mode: DeletionMode::Key,
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                compaction_background_interval_ms: 3_600_000,
+                compaction_trigger_files: 1_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the local key table");
+    assert!(
+        !provider.data_in_object_native_location()
+            && !provider.pk_deletion_strategy.is_position_based(),
+        "precondition: a key-delete table outside the object-native location"
+    );
+    provider
+}
+
 /// The `SQLite` catalog in `dir`, as a new process opens it.
 async fn local_catalog(dir: &tempfile::TempDir) -> Arc<dyn MetadataCatalog> {
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(
@@ -2189,7 +2226,7 @@ async fn local_catalog(dir: &tempfile::TempDir) -> Arc<dyn MetadataCatalog> {
 
 /// Opens a provider of the local table `name` over `provider`'s pins, on its
 /// catalog, as a reload's replacement is opened.
-async fn open_local_replacement(
+fn open_local_replacement(
     provider: &CayenneTableProvider,
     name: &'static str,
 ) -> tokio::task::JoinHandle<Result<CayenneTableProvider>> {
@@ -2232,7 +2269,7 @@ async fn a_replaced_providers_inline_flush_in_a_local_directory_writes_nothing()
     provider.quiesce().await;
     let replacement = tokio::time::timeout(
         Duration::from_secs(30),
-        open_local_replacement(&provider, name).await,
+        open_local_replacement(&provider, name),
     )
     .await
     .expect("the replacement opens")
@@ -2256,7 +2293,7 @@ async fn a_replaced_providers_inline_flush_in_a_local_directory_writes_nothing()
     .expect("reopen the local table");
     let rows_after_reopen = sorted_rows(&reopened).await;
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_with_ids(&[0..10]);
+    let expected = rows_in(0..10);
     assert!(
         refused,
         "the replaced provider's flush is refused as a write conflict: {flushed:?}"
@@ -2320,7 +2357,7 @@ async fn a_live_schema_change_admitted_before_a_take_over_lands_before_the_repla
         .expect("the change reaches its catalog update")
         .expect("the change reports its arrival");
     let waits_for_writes = provider.snapshot_dir_pins().hand_over.on_wait_for_writes();
-    let opening = open_local_replacement(&provider, name).await;
+    let opening = open_local_replacement(&provider, name);
     let deadline = Instant::now() + Duration::from_secs(30);
     while !provider.is_handed_over() {
         assert!(
@@ -2375,7 +2412,7 @@ async fn a_live_schema_change_admitted_before_a_take_over_lands_before_the_repla
     // Expected columns and rows come from the plans and generated ids, never
     // from the table.
     let expected_columns = vec!["id".to_string(), "v".to_string(), "added".to_string()];
-    let expected = rows_with_ids(&[0..10]);
+    let expected = rows_in(0..10);
     assert!(
         waited,
         "the open waits for the live schema change admitted before it"
@@ -2416,7 +2453,9 @@ fn deletion_vector_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "arrow")
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "arrow")
                 && path
                     .parent()
                     .and_then(std::path::Path::file_name)
@@ -2500,7 +2539,7 @@ async fn a_cancelled_deletes_commit_keeps_the_deletion_vectors_it_names() {
     };
 
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_with_ids(&[10..100]);
+    let expected = rows_in(10..100);
     assert!(
         cancelled
             .as_ref()
@@ -2572,7 +2611,7 @@ async fn a_replacement_waits_for_a_cancelled_deletes_commit_in_a_sqlite_catalog(
          {cancelled:?}"
     );
     let settles = provider.snapshot_dir_pins().hand_over.on_settle();
-    let mut opening = open_local_replacement(&provider, name).await;
+    let mut opening = open_local_replacement(&provider, name);
     let deadline = Instant::now() + Duration::from_secs(30);
     while !provider.is_handed_over() {
         assert!(
@@ -2611,7 +2650,7 @@ async fn a_replacement_waits_for_a_cancelled_deletes_commit_in_a_sqlite_catalog(
     .expect("reopen the local table");
     let rows_after_reopen = sorted_rows(&reopened).await;
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_with_ids(&[deleted_below..100]);
+    let expected = rows_in(deleted_below..100);
     assert!(
         open_waited_for_the_commit,
         "the replacement's open waits for the cancelled DELETE's COMMIT"
@@ -2621,4 +2660,117 @@ async fn a_replacement_waits_for_a_cancelled_deletes_commit_in_a_sqlite_catalog(
         "the rows the replacement serves once it opens"
     );
     assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
+}
+
+/// A `DELETE` whose caller is cancelled once its catalog transaction's
+/// `COMMIT` is bound to run on the `SQLite` writer thread leaves its table
+/// refusing writes and maintenance until the table is reloaded: the `COMMIT`
+/// lands, but the table never published the delete in memory. Let through, an
+/// insert and a full compaction on that table rewrote the deleted rows into
+/// new files and retired the files the deletion vectors named, so a reopen
+/// served the deleted rows again.
+/// The table deletes by position here, and by key below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_whose_deletes_commit_was_cancelled_refuses_writes_until_reloaded() {
+    let dir = tempfile::tempdir().expect("a table directory");
+    let name = "cancelled_delete_refuses_writes";
+    let provider = local_position_table(&dir, name, false).await;
+    cancelled_delete_commit_then_writes(&dir, name, provider).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_table_whose_deletes_commit_was_cancelled_refuses_writes_until_reloaded() {
+    let dir = tempfile::tempdir().expect("a table directory");
+    let name = "cancelled_key_delete_refuses_writes";
+    let provider = local_key_table(&dir, name).await;
+    cancelled_delete_commit_then_writes(&dir, name, provider).await;
+}
+
+/// Cancels a `DELETE` of `provider`'s ids below 10 while its `COMMIT` is paused,
+/// lets the `COMMIT` land, asks the same table for an insert and a full
+/// compaction, and checks a reopen serves exactly the rows the `DELETE` kept.
+async fn cancelled_delete_commit_then_writes(
+    dir: &tempfile::TempDir,
+    name: &str,
+    provider: CayenneTableProvider,
+) {
+    // Two data files, so a full compaction has files to merge whether or not
+    // the insert below lands.
+    insert_batch(&provider, rows(0, 50)).await;
+    insert_batch(&provider, rows(50, 50)).await;
+    tokio::time::timeout(Duration::from_secs(30), provider.quiesce())
+        .await
+        .expect("the provider's maintenance stops");
+    let (reached, resume) =
+        crate::metastore::sqlite::commit_pause::arm(&dir.path().join("catalog.db"));
+    let deleting = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move {
+            try_delete(
+                &table,
+                datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64)),
+            )
+            .await
+        })
+    };
+    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(30)))
+        .await
+        .expect("the wait for the COMMIT ran")
+        .expect("the DELETE's COMMIT reaches the writer thread");
+    deleting.abort();
+    let cancelled = tokio::time::timeout(Duration::from_secs(30), deleting)
+        .await
+        .expect("the DELETE's caller ends once cancelled");
+    resume.send(()).expect("the COMMIT is paused");
+    provider
+        .catalog
+        .settle_changes()
+        .await
+        .expect("the catalog settles once the COMMIT lands");
+
+    let inserted = try_write(&provider, InsertOp::Append, rows(100, 50)).await;
+    let compacted = provider
+        .force_full_compaction()
+        .await
+        .map_err(|error| error.to_string());
+    drop(provider);
+    let reopened = CayenneTableProviderBuilder::new(
+        local_catalog(dir).await,
+        SessionContext::new().runtime_env(),
+    )
+    .open(name)
+    .await
+    .map_err(|error| error.to_string());
+    let rows_after_reopen = match &reopened {
+        Ok(reopened) => Some(sorted_rows(reopened).await),
+        Err(_) => None,
+    };
+
+    // Expected rows come from the generated ids, never from the table: the
+    // DELETE removed ids below 10, and the insert of 100..150 was refused.
+    let expected = rows_in(10..100);
+    assert!(
+        cancelled
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "precondition: the DELETE's caller was cancelled while its COMMIT was bound \
+         to run: {cancelled:?}"
+    );
+    assert!(
+        inserted.as_ref().is_err_and(|error| error
+            .to_string()
+            .contains("an earlier write could not confirm whether it committed")),
+        "the table refuses an insert until it is reloaded: {inserted:?}"
+    );
+    assert_eq!(
+        compacted,
+        Ok(false),
+        "the table declines a compaction until it is reloaded"
+    );
+    assert!(reopened.is_ok(), "the table reopens: {:?}", reopened.err());
+    assert_eq!(
+        rows_after_reopen,
+        Some(expected),
+        "the rows after a reopen, without the deleted ones"
+    );
 }

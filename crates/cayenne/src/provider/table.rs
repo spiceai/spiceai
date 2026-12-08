@@ -9593,6 +9593,13 @@ impl CayenneTableProvider {
         self.request_reopen();
     }
 
+    /// The mark [`Self::mark_publication_outcome_unknown`] sets, for a write
+    /// that holds it past its own scope: a delete sets it when it is dropped
+    /// while its catalog commit is in flight.
+    pub(crate) fn publication_outcome_flag(&self) -> &Arc<AtomicBool> {
+        &self.publication_outcome_unknown
+    }
+
     /// Whether this table refuses every write and query until it is reloaded
     /// from its catalog ([`Self::mark_publication_outcome_unknown`]): nothing it
     /// had not saved can be saved any more, and the table that replaces it

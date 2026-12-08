@@ -3105,14 +3105,17 @@ mod tests {
             settled = &mut settling => Some(settled.is_ok()),
             () = &mut past_the_timeout => None,
         };
-        release_first.send(()).expect("the first job holds the writer");
+        release_first
+            .send(())
+            .expect("the first job holds the writer");
         tokio::time::timeout(std::time::Duration::from_secs(30), second_started)
             .await
             .expect("the second job starts once the first ends")
             .expect("the second job reports its start");
-        let settled_while_second_held = tokio::time::timeout(std::time::Duration::from_secs(5), &mut settling)
-            .await
-            .map(|settled| settled.is_ok());
+        let settled_while_second_held =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut settling)
+                .await
+                .map(|settled| settled.is_ok());
         release_second
             .send(())
             .expect("the second job holds the writer");
@@ -3135,7 +3138,10 @@ mod tests {
             "the barrier returns once the writes before it end, while the write queued \
              after it still holds the writer"
         );
-        assert!(first && second, "both jobs ran (first: {first}; second: {second})");
+        assert!(
+            first && second,
+            "both jobs ran (first: {first}; second: {second})"
+        );
     }
 
     /// A write that waits out its turn on the writer connection gets exactly the

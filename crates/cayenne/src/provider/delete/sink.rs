@@ -97,7 +97,7 @@ use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex as TokioMutex;
 
 // Position-based deletion methods implemented in sink/position_based.rs
@@ -192,6 +192,13 @@ pub(crate) struct PreparedDeletionPublish {
 pub(crate) struct DeleteCommitInFlight {
     catalog: Arc<dyn MetadataCatalog>,
     table_id: String,
+    /// The table's mark that the catalog may hold a change its memory does not
+    /// ([`crate::CayenneTableProvider::mark_publication_outcome_unknown`]), set
+    /// when the delete is dropped before its commit returned: a commit that
+    /// lands then is in the catalog but was never published, and the table
+    /// would go on serving and rewriting the rows it deleted. `None` once the
+    /// commit returned an error, which its caller reports.
+    outcome_unknown: Option<Arc<AtomicBool>>,
 }
 
 impl DeleteCommitInFlight {
@@ -383,21 +390,43 @@ impl PreparedDeletionPublish {
 
     /// Record that the catalog commit naming the files is about to be asked
     /// for on `catalog`: from here until [`Self::mark_catalog_committed`], a
-    /// drop removes only the files that commit did not name.
+    /// drop removes only the files that commit did not name, and a drop before
+    /// the commit returned sets `outcome_unknown`, the table's mark that it must
+    /// reload from its catalog before it works again.
     pub(crate) fn catalog_commit_started(
         &mut self,
         catalog: &Arc<dyn MetadataCatalog>,
         table_id: &str,
+        outcome_unknown: Option<&Arc<AtomicBool>>,
     ) {
         self.commit_in_flight = Some(DeleteCommitInFlight {
             catalog: Arc::clone(catalog),
             table_id: table_id.to_string(),
+            outcome_unknown: outcome_unknown.map(Arc::clone),
         });
+    }
+
+    /// Record that the catalog commit returned an error, which the caller
+    /// reports: the table's mark is not set, and a drop still removes only the
+    /// files the catalog does not name.
+    pub(crate) fn catalog_commit_returned_error(&mut self) {
+        if let Some(commit) = &mut self.commit_in_flight {
+            commit.outcome_unknown = None;
+        }
     }
 }
 
 impl Drop for PreparedDeletionPublish {
     fn drop(&mut self) {
+        if let Some(commit) = &self.commit_in_flight
+            && let Some(outcome_unknown) = &commit.outcome_unknown
+        {
+            tracing::debug!(
+                table_id = %commit.table_id,
+                "A delete was cancelled before its commit returned, so the table reloads from its catalog"
+            );
+            outcome_unknown.store(true, Ordering::Release);
+        }
         if !self.cleanup_armed {
             return;
         }
@@ -1768,12 +1797,17 @@ impl DeletionSink for CayenneDeletionSink {
         let Some(mut prepared) = prepared else {
             return Ok(0);
         };
-        prepared.catalog_commit_started(&self.catalog, &self.table_metadata.table_id);
+        prepared.catalog_commit_started(
+            &self.catalog,
+            &self.table_metadata.table_id,
+            self.publication_outcome_unknown.as_ref(),
+        );
         if let Err(error) = self
             .catalog
             .add_delete_files(prepared.delete_files().to_vec())
             .await
         {
+            prepared.catalog_commit_returned_error();
             return Err(Box::new(error));
         }
         let deleted = prepared.deleted_count();

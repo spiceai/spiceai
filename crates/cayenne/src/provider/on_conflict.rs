@@ -775,6 +775,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                 prepared.catalog_commit_started(
                     self.table.metadata_catalog(),
                     self.table.table_id(),
+                    Some(self.table.publication_outcome_flag()),
                 );
             }
             if let Err(error) = self
@@ -792,6 +793,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 )
                 .await
             {
+                if let Some(prepared) = &mut prepared_file_delete {
+                    prepared.catalog_commit_returned_error();
+                }
                 self.table
                     .release_replaced_inlined_entries(&awaiting_publish);
                 return Err(Box::new(error));
