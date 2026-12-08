@@ -68,6 +68,9 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteUnits {
     consumers: BTreeMap<String, Arc<str>>,
+    /// Datasets that will not open in this process ([`Units::refuse`]): they
+    /// stay grouped with their consumer, but its unit does not wait for them.
+    refused: BTreeSet<String>,
 }
 
 impl WriteUnits {
@@ -92,10 +95,14 @@ impl WriteUnits {
         self.consumers.get(dataset)
     }
 
+    /// The datasets the unit of consumer `consumer` waits for: every one
+    /// grouped with it, except those that will not open in this process.
     fn members_of(&self, consumer: &str) -> BTreeSet<String> {
         self.consumers
             .iter()
-            .filter(|(_, of)| of.as_ref() == consumer)
+            .filter(|(dataset, of)| {
+                of.as_ref() == consumer && !self.refused.contains(dataset.as_str())
+            })
             .map(|(dataset, _)| dataset.clone())
             .collect()
     }
@@ -144,6 +151,16 @@ pub(super) struct Units {
     leases: Path,
     settings: LeaseSettings,
     identity: Arc<str>,
+    /// The process this instance's leases name: once per OS process, matching
+    /// snapshot writer leases, so a sequential reopen in this process renews a
+    /// live lease this process still holds, while another process under the
+    /// same identity (for example a restarted pod) does not.
+    process: Arc<str>,
+    /// The state location, as the duplicate-identity error names it.
+    location: Arc<str>,
+    /// Set once this process has logged that another running process uses its
+    /// identity at this location.
+    logged_duplicate: AtomicBool,
     /// Set by the Spicepod, and by each catalog declaring the tables it finds.
     /// A declaration replaces the members it discovered and keeps those the
     /// Spicepod configures; a dataset's open log keeps the unit it opened
@@ -160,22 +177,36 @@ pub(super) struct Units {
 }
 
 impl Units {
+    /// The state location the duplicate-identity error names.
+    #[cfg(test)]
+    pub(super) fn location(&self) -> &str {
+        &self.location
+    }
+
     pub(super) fn new(
         store: Arc<dyn ObjectStore>,
         leases: Path,
         settings: LeaseSettings,
         groups: WriteUnits,
+        location: Arc<str>,
     ) -> Arc<Self> {
         let identity: Arc<str> = Arc::from(
             settings
                 .identity
                 .unwrap_or_else(util::instance_id::instance_id),
         );
+        let process: Arc<str> = settings.process.map_or_else(
+            || Arc::from(util::instance_id::process_id().to_string()),
+            Arc::from,
+        );
         Arc::new(Self {
             store,
             leases,
             settings,
             identity,
+            process,
+            location,
+            logged_duplicate: AtomicBool::new(false),
             configured: groups.consumers.keys().cloned().collect(),
             groups: parking_lot::RwLock::new(groups),
             by_key: Mutex::new(HashMap::new()),
@@ -188,6 +219,17 @@ impl Units {
     /// consumer's, when it shares one, or else its own. The registry (`""`)
     /// is a unit of its own that is never balanced.
     pub(super) fn unit_for(self: &Arc<Self>, dataset: &str, prefix: &Path) -> Arc<UnitLease> {
+        // A dataset refused earlier that opens now, as after a Spicepod edit,
+        // is waited for again.
+        if self.groups.read().refused.contains(dataset) {
+            let mut groups = self.groups.write();
+            if groups.refused.remove(dataset)
+                && let Some(consumer) = groups.consumer_of(dataset).cloned()
+            {
+                let members = groups.members_of(&consumer);
+                self.set_expected(&consumer, members, &groups);
+            }
+        }
         let groups = self.groups.read();
         let shared = groups.consumer_of(dataset).is_some();
         let (key, path, expected, label, balanced) = match groups.consumer_of(dataset) {
@@ -215,7 +257,7 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
-        let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
+        let holder = Holder::new(Arc::clone(&self.identity), self.process.to_string());
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
             units: Arc::downgrade(self),
@@ -373,6 +415,22 @@ impl Units {
             groups.members_of(consumer)
         };
         self.set_expected(consumer, members, &groups);
+    }
+
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// it, or stopped retrying its load. The unit of the consumer it shares
+    /// stops waiting for it, so the datasets sharing that consumer are written
+    /// without it. It stays grouped with the consumer, so if it opens later it
+    /// opens under the same unit, and is waited for again.
+    pub(super) fn refuse(&self, dataset: &str) {
+        let mut groups = self.groups.write();
+        if !groups.refused.insert(dataset.to_string()) {
+            return;
+        }
+        if let Some(consumer) = groups.consumer_of(dataset).cloned() {
+            let members = groups.members_of(&consumer);
+            self.set_expected(&consumer, members, &groups);
+        }
     }
 
     /// The live unit of the consumer `consumer` now expects `members`. Takes
@@ -710,6 +768,7 @@ impl UnitLease {
         // writes early on a suspend-inclusive clock to cover clock rate
         // differences; a failed clock read closes them until the next renewal.
         let started_boot_ns = crate::boot_clock::now_ns();
+        let previous_version = self.lease.last_seen_version();
         let role = self
             .lease
             .acquire(
@@ -726,6 +785,7 @@ impl UnitLease {
                 ),
                 source: Box::new(error),
             })?;
+        self.log_duplicate_identity(&role, previous_version.as_ref());
         let valid_until_boot_ns = started_boot_ns.map_or(0, |started| {
             holder_deadline_boot_ns(started, self.lease.duration())
         });
@@ -781,6 +841,29 @@ impl UnitLease {
             fresh,
             valid_until_boot_ns,
         })
+    }
+
+    /// Log, once, that another running process uses this instance's identity:
+    /// a live lease under our identity that another process renewed since we
+    /// last read it. A lease that stayed unchanged is a restart of the previous
+    /// run (for example a restarted pod, whose new process has a new process
+    /// ID), which stands by until the lease lapses, not a duplicate.
+    fn log_duplicate_identity(&self, role: &Role, previous: Option<&UpdateVersion>) {
+        if let Role::Standby { holder, .. } = role
+            && holder.as_deref() == Some(self.lease.holder().identity())
+            && previous.is_some()
+            && previous != self.lease.last_seen_version().as_ref()
+            && let Some(units) = self.units.upgrade()
+            && !units.logged_duplicate.swap(true, Ordering::AcqRel)
+        {
+            tracing::error!(
+                "{}",
+                util::instance_id::duplicate_instance_message(
+                    self.lease.holder().identity(),
+                    units.location.as_ref(),
+                )
+            );
+        }
     }
 
     /// Move the lease this process holds to a generation above every member
@@ -1574,6 +1657,7 @@ mod tests {
     mod instances {
         use super::super::super::{Access, Domain, LeaseSettings, NativeCatalogConfig, WriteUnits};
         use super::super::{HandoffRequest, Units, request_path};
+        use super::{Captured, capture_logs};
         use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
         use std::sync::Arc;
 
@@ -1584,6 +1668,7 @@ mod tests {
                 access: Access::Leased(LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    process: None,
                 }),
                 ..NativeCatalogConfig::default()
             }
@@ -1600,8 +1685,10 @@ mod tests {
                 LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    process: None,
                 },
                 groups,
+                Arc::from("s3://bucket/state"),
             )
         }
 
@@ -1873,6 +1960,64 @@ mod tests {
             );
         }
 
+        /// A slot mate the runtime refuses is not waited for: the unit opens
+        /// the writes of the members that did open at its next renewal,
+        /// without a new generation. The refused dataset stays grouped, so
+        /// when it opens after all it joins the same unit and is waited for
+        /// again (regression test for #17191).
+        #[tokio::test]
+        async fn a_refused_slot_mate_does_not_hold_back_the_others() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["ctl", "refused"]),
+            );
+            let ctl = open(&store, &units, "w", "ctl", true).await;
+            keep(&ctl).await;
+            let unit = ctl.unit.as_ref().expect("a leased log has a unit");
+            assert_eq!(
+                (unit.expected.lock().clone(), ctl.data_writes.allows()),
+                (
+                    std::collections::BTreeSet::from(["ctl".to_string(), "refused".to_string()]),
+                    false
+                ),
+                "before the refusal the unit waits for its slot mate"
+            );
+            let generation = ctl.writer_generation().await;
+
+            units.refuse("refused");
+            keep(&ctl).await;
+            let after = ctl.writer_generation().await;
+            assert_eq!(
+                (
+                    unit.expected.lock().clone(),
+                    ctl.data_writes.allows(),
+                    after
+                ),
+                (
+                    std::collections::BTreeSet::from(["ctl".to_string()]),
+                    true,
+                    generation
+                ),
+                "once refused, the slot mate is no longer waited for"
+            );
+
+            let refused = open(&store, &units, "w", "refused", true).await;
+            assert!(
+                Arc::ptr_eq(
+                    unit,
+                    refused.unit.as_ref().expect("a leased log has a unit")
+                ),
+                "a refused dataset that opens joins its consumer's unit"
+            );
+            assert_eq!(
+                unit.expected.lock().clone(),
+                std::collections::BTreeSet::from(["ctl".to_string(), "refused".to_string()]),
+                "and is waited for again"
+            );
+        }
+
         /// Two instances that disagree on whether a dataset shares a consumer
         /// never both write it, whichever opens it first, and stop retaking
         /// it from each other.
@@ -2114,6 +2259,7 @@ mod tests {
                 access: Access::Leased(LeaseSettings {
                     duration: SHORT,
                     identity: Some(identity),
+                    process: None,
                 }),
                 ..NativeCatalogConfig::default()
             };
@@ -2126,8 +2272,10 @@ mod tests {
                     LeaseSettings {
                         duration: SHORT,
                         identity: Some(identity),
+                        process: None,
                     },
                     groups.clone(),
+                    Arc::from("s3://bucket/state"),
                 )
             };
             let open_as =
@@ -2194,5 +2342,151 @@ mod tests {
             );
             let _ = y;
         }
+
+        /// The error lines `logs` holds that name a duplicate identity.
+        fn duplicate_errors(logs: &Captured) -> Vec<String> {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains("Another running instance uses SPICE_INSTANCE_ID"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// The leases of one instance identity, as seen by the OS process `process`.
+        fn units_of_process(
+            store: &Arc<dyn ObjectStore>,
+            identity: &'static str,
+            process: &'static str,
+        ) -> Arc<Units> {
+            Units::new(
+                Arc::clone(store),
+                Path::from("leases"),
+                LeaseSettings {
+                    duration: LEASE,
+                    identity: Some(identity),
+                    process: Some(process),
+                },
+                WriteUnits::default(),
+                Arc::from("s3://bucket/state"),
+            )
+        }
+
+        /// A process of an identity another live process renews the lease of
+        /// logs one error, however many times either renews after.
+        #[tokio::test]
+        async fn another_process_renewing_our_identity_logs_exactly_one_error() {
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let first = units_of_process(&store, "x", "p1");
+            let second = units_of_process(&store, "x", "p2");
+            let holder = open(&store, &first, "x", "a", true).await;
+            keep(&holder).await;
+            let standby = open(&store, &second, "x", "a", false).await;
+            assert!(
+                !standby.data_writes.allows(),
+                "the second process stands by"
+            );
+            keep(&standby).await;
+            assert_eq!(
+                duplicate_errors(&logs),
+                Vec::<String>::new(),
+                "nothing renewed yet, so the second process saw only one lease"
+            );
+            for _ in 0..3 {
+                keep(&holder).await;
+                keep(&standby).await;
+            }
+            let errors = duplicate_errors(&logs);
+            assert_eq!(errors.len(), 1, "one error per process, got {errors:?}");
+            assert!(
+                errors[0].contains("'x'") && errors[0].contains("'s3://bucket/state'"),
+                "{}",
+                errors[0]
+            );
+            assert!(
+                errors[0].contains("ERROR"),
+                "a duplicate identity is an error: {}",
+                errors[0]
+            );
+        }
+
+        /// A restart whose previous run's lease stays unchanged, for the whole
+        /// time this process watches it, is no duplicate: it stands by until the lapse.
+        #[tokio::test]
+        async fn a_restart_watching_an_unchanged_lease_logs_no_error() {
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let previous = units_of_process(&store, "x", "p1");
+            let holder = open(&store, &previous, "x", "a", true).await;
+            keep(&holder).await;
+            // The previous run stops renewing: its units go away with it.
+            let restarted = units_of_process(&store, "x", "p2");
+            let standby = open(&store, &restarted, "x", "a", false).await;
+            assert!(!standby.data_writes.allows(), "the restart waits");
+            for tick in 1..=5 {
+                keep(&standby).await;
+                assert_eq!(standby.writer_generation().await, None, "renewal {tick}");
+            }
+            assert_eq!(
+                duplicate_errors(&logs),
+                Vec::<String>::new(),
+                "a lease nobody renews is a previous run, not a duplicate"
+            );
+            let _ = holder;
+        }
+    }
+
+    /// Everything the subscriber of [`capture_logs`] formatted.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Capture this thread's logs, until the guard drops: a `#[tokio::test]`
+    /// runs everything on this thread.
+    fn capture_logs() -> (
+        Captured,
+        (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+    ) {
+        let logs = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        // tracing-core's single-dispatcher callsite cache consults the
+        // registering thread's default subscriber. Another test can register the
+        // duplicate-identity event without this subscriber; a second dispatcher
+        // makes its interest depend on all registered subscribers instead.
+        let callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        (
+            logs,
+            (
+                tracing::subscriber::set_default(subscriber),
+                callsite_dispatch,
+            ),
+        )
     }
 }

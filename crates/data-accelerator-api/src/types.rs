@@ -64,6 +64,14 @@ impl AcceleratorEngineRegistry {
             .await;
     }
 
+    /// Tell every engine that dataset `dataset` will not open in this process
+    /// ([`DataAccelerator::dataset_will_not_open`]).
+    pub async fn dataset_will_not_open(&self, dataset: &datafusion::common::TableReference) {
+        for engine in self.accelerator_engine_registry.read().await.values() {
+            engine.dataset_will_not_open(dataset);
+        }
+    }
+
     pub async fn register_accelerator_engine(
         &self,
         engine: Engine,
