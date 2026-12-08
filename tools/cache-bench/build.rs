@@ -18,12 +18,14 @@ limitations under the License.
 //! exact sources it was built from next to its results.
 //!
 //! The snapshot is every file of this crate (except build output and dot
-//! files), plus `BUILD` (the workspace commit, and `dirty=` with the `git
-//! status` lines of the crates the harness measures) and `uncommitted.diff`
-//! (their uncommitted changes, empty on a clean tree). Its
-//! hash is the first 8 hex digits of SHA-256 over each file in path order as
-//! `path NUL contents NUL`; `cache-bench report` recomputes it from a snapshot
-//! directory the same way.
+//! files), plus `BUILD` (the workspace commit and `dirty=yes|no|unknown`),
+//! `uncommitted.diff` (`git diff HEAD` over the whole workspace) and
+//! `untracked.txt` (SHA-256, size and path of every untracked, not ignored
+//! file outside `target` and data directories; files over 64 MiB by size
+//! only). `dirty=unknown` means git could not answer, and `cache-bench report`
+//! refuses such results. The hash is the first 8 hex digits of SHA-256 over
+//! each file in path order as `path NUL contents NUL`; `cache-bench report`
+//! recomputes it from a snapshot directory the same way.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -34,16 +36,8 @@ use sha2::{Digest, Sha256};
 
 type BuildResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// The workspace paths whose uncommitted changes the snapshot records: the
-/// harness, the cache and its binding, the file format, and the lockfile.
-const TRACKED: [&str; 6] = [
-    "tools/cache-bench",
-    "crates/object-store-cache",
-    "crates/cayenne",
-    "crates/vortex",
-    "Cargo.toml",
-    "Cargo.lock",
-];
+/// Untracked files larger than this are recorded by size, not content.
+const HASH_LIMIT: u64 = 64 << 20;
 
 fn main() -> BuildResult<()> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
@@ -54,35 +48,45 @@ fn main() -> BuildResult<()> {
     walk(&root, &root, &mut files)?;
     println!("cargo:rerun-if-changed={}", root.display());
 
-    let head = git(&workspace, &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
-    let mut diff_args = vec!["diff", "HEAD", "--"];
-    diff_args.extend(TRACKED);
-    let diff = git(&workspace, &diff_args).unwrap_or_default();
-    // Untracked files too, which `git diff` leaves out.
-    let mut status_args = vec!["status", "--porcelain", "--"];
-    status_args.extend(TRACKED);
-    let status = git(&workspace, &status_args).unwrap_or_else(|| "unknown\n".to_string());
+    let head = git(&workspace, &["rev-parse", "HEAD"]);
+    let diff = git(&workspace, &["diff", "HEAD"]);
+    let untracked = git(
+        &workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .map(|list| untracked_lines(&workspace, &list))
+    .transpose()?;
+    let dirty = match (&head, &diff, &untracked) {
+        (Some(_), Some(d), Some(u)) if d.is_empty() && u.is_empty() => "no",
+        (Some(_), Some(_), Some(_)) => "yes",
+        _ => "unknown",
+    };
+    let head = head.unwrap_or_else(|| "unknown".to_string());
     let build = out.join("BUILD");
-    fs::write(
-        &build,
-        format!(
-            "git_head={}\ndirty={}\n{status}",
-            head.trim(),
-            if status.trim().is_empty() {
-                "no"
-            } else {
-                "yes"
-            }
-        ),
-    )?;
+    fs::write(&build, format!("git_head={}\ndirty={dirty}\n", head.trim()))?;
     let uncommitted = out.join("uncommitted.diff");
-    fs::write(&uncommitted, &diff)?;
+    fs::write(&uncommitted, diff.unwrap_or_default())?;
+    let untracked_list = out.join("untracked.txt");
+    fs::write(&untracked_list, untracked.unwrap_or_default())?;
     files.push(("BUILD".to_string(), build));
     files.push(("uncommitted.diff".to_string(), uncommitted));
+    files.push(("untracked.txt".to_string(), untracked_list));
     files.sort();
 
-    for dep in TRACKED {
-        println!("cargo:rerun-if-changed={}", workspace.join(dep).display());
+    // Any change in the workspace can change the diff: watch every top-level
+    // entry but build output and dot directories, and git's index.
+    for entry in fs::read_dir(&workspace)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with('.') && name != "target" {
+            println!("cargo:rerun-if-changed={}", entry.path().display());
+        }
+    }
+    if let Some(index_path) = git(&workspace, &["rev-parse", "--git-path", "index"]) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            workspace.join(index_path.trim()).display()
+        );
     }
     if let Some(head_path) = git(&workspace, &["rev-parse", "--git-path", "HEAD"]) {
         println!(
@@ -129,6 +133,39 @@ fn main() -> BuildResult<()> {
     writeln!(code, "];")?;
     fs::write(out.join("sources.rs"), code)?;
     Ok(())
+}
+
+/// One line per untracked file in the NUL-separated `list`: SHA-256 (or
+/// `size-only` over `HASH_LIMIT`), size and path. Build output and data
+/// directories (`target`, `*data`) are left out.
+fn untracked_lines(workspace: &Path, list: &str) -> BuildResult<String> {
+    let mut lines = String::new();
+    for rel in list.split('\0').filter(|r| !r.is_empty()) {
+        if rel
+            .split('/')
+            .any(|c| c == "target" || c.to_ascii_lowercase().ends_with("data"))
+        {
+            continue;
+        }
+        let path = workspace.join(rel);
+        let size = fs::symlink_metadata(&path)?.len();
+        let digest = if size > HASH_LIMIT {
+            "size-only".to_string()
+        } else {
+            // A dangling symlink cannot be read: its target names it instead.
+            let bytes = fs::read(&path).or_else(|_| {
+                fs::read_link(&path).map(|t| t.to_string_lossy().into_owned().into_bytes())
+            })?;
+            Sha256::digest(bytes)
+                .iter()
+                .fold(String::new(), |mut s, b| {
+                    let _ = write!(s, "{b:02x}");
+                    s
+                })
+        };
+        writeln!(lines, "{digest} {size} {rel}")?;
+    }
+    Ok(lines)
 }
 
 fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> BuildResult<()> {

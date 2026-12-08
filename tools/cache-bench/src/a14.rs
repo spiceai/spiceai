@@ -811,10 +811,12 @@ pub async fn main(args: A14Args) -> Result<()> {
             label,
             tag,
         } => {
-            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-                crate::sources::write_snapshot(parent)?;
-            }
+            let parent = out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            crate::sources::write_snapshot(parent)?;
             run(
                 &dir,
                 &cell(&name)?,

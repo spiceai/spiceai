@@ -636,9 +636,13 @@ impl Env {
         };
         let out = match &common.out {
             Some(p) => {
-                if let Some(parent) = p.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
+                let parent = p
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                std::fs::create_dir_all(parent)?;
+                // The sources next to the results, which `report` checks.
+                crate::sources::write_snapshot(parent)?;
                 Some(
                     std::fs::OpenOptions::new()
                         .create(true)

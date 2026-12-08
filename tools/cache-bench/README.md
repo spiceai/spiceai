@@ -204,10 +204,13 @@ shipped behaviour.
 delay is a spin to a deadline, since an OS sleep of 100 µs takes about 160 µs
 on macOS; each phase line reports the delay actually planted
 (`run_canary_planted`), which preemption on a loaded machine can lengthen.
+A spin occupies a core for the whole delay, so with several reads in flight
+the canary's effect includes CPU contention between them, not only the added
+disk latency; it overstates a real 100 µs device delay under concurrency.
 `--canary refetch` sends every 1,000th lookup to the store past the cache: one
 extra refetch per 1,000 lookups, exactly. Run a suite's canary
 (`suites/canary-*.toml`) before using the suite to decide anything smaller:
-a suite whose canary does not read "higher" cannot see the effect.
+a suite whose canary does not read HIGHER cannot see the effect.
 
 ## Output
 
@@ -291,14 +294,23 @@ repetition, one fresh process per run, into
   samples, max, refetched MiB, store GETs, P50; timeouts, errors not found
   and other, panicked, unfinished requests, undrained phases), each arm's
   median over repetitions (and range) against the reference's. A metric is
-  "higher" or "lower" only when every repetition of the arm lies outside the
-  reference's range; identical arms read so 2 / C(10, 5) = 0.8 % of the time
-  at 5 repetitions. Below 5 repetitions of either arm the verdict is
-  "insufficient repetitions". Failure counts are flagged whenever either arm
-  has any. Latency rows name the timed-out requests their percentiles leave
-  out. The A/A copy is compared too and should read "no change". The P50 row
-  is a sensitivity check (can the suite see the effect at all), not a
+  HIGHER or LOWER only when every repetition of the arm lies outside the
+  reference's range (touching ranges overlap); otherwise "inconclusive", with
+  the change of the medians, since overlapping ranges do not show the arms
+  are the same. "No change" only for a value equal in every repetition of
+  both arms, or failure counts of 0 in both. Below 5 repetitions of either
+  arm the verdict is "insufficient repetitions". Failure counts are flagged
+  whenever either arm has any. Latency rows name the timed-out requests their
+  percentiles leave out. MISSING: one arm has no value for the metric in the
+  phase (no lines, or every repetition under the sample gate). The P50 row is
+  a sensitivity check (can the suite see the effect at all), not a
   tail-latency result.
+- **Reading many rows**: identical arms read HIGHER or LOWER 2 / C(10, 5) =
+  0.8 % of the time per row at 5 repetitions, and a report has dozens of rows
+  per arm, so one flagged row among many is expected by chance (about one in
+  three reports of 46 rows has one). Trust a difference that shows in related
+  rows together (P50, P99 and P99.9 of a phase, or GETs and refetched MiB)
+  and not in the A/A copy's rows; rerun to confirm a lone flagged row.
 - **A/A differences**: per metric, the median and largest difference between
   an arm and its A/A copy in the same repetition, for reference only: as a
   floor for the difference of medians, it flags identical arms 25–35 % of the
@@ -342,9 +354,12 @@ $B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench --tab
 ## Sources with every result
 
 `build.rs` embeds this crate's files in the binary, plus `BUILD` (the
-workspace commit, and `dirty=yes|no` with the `git status` lines) and
-`uncommitted.diff` (uncommitted changes), both over `tools/cache-bench`,
-`crates/object-store-cache`, `crates/cayenne`, `crates/vortex`, `Cargo.toml`
-and `Cargo.lock`. A suite writes them next to its results as `src-<hash>/`,
-and every result line carries the hash (`src`); `report` recomputes it, shows
-whether the build was dirty, and stops on a mismatch.
+workspace commit and `dirty=yes|no|unknown`), `uncommitted.diff` (`git diff
+HEAD` over the whole workspace) and `untracked.txt` (SHA-256, size and path
+of each untracked, not ignored file, leaving out `target` and directories
+named `*data`; files over 64 MiB by size only). `workload --out`, `a14 run`
+and `suite` write them next to their results as `src-<hash>/`, and every
+result line carries the hash (`src`). `report` recomputes it and stops when
+a line has no hash, a snapshot is missing or does not match, a build did not
+know whether its tree was dirty, or one arm's lines come from two builds.
+Arms from different builds (an A/B of a code change) are expected.

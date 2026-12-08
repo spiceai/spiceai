@@ -20,7 +20,8 @@ limitations under the License.
 //! its counters, and each arm compared with the reference arm. A metric
 //! differs only when every repetition of the arm lies outside the range of the
 //! reference's repetitions, with at least `MIN_REPS` of each: for identical
-//! arms that happens by chance in 2 of C(10, 5) orderings, 0.8 %. Failure
+//! arms that happens by chance in 2 of C(10, 5) orderings, 0.8 % per row.
+//! Overlapping ranges are inconclusive, not "no change". Failure
 //! counts (timeouts, errors, panics, unfinished requests, undrained phases)
 //! are flagged whenever either arm has any. The A/A differences are printed
 //! for reference only. Two lines for one arm, repetition and phase (two runs
@@ -325,12 +326,45 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
     Ok(o)
 }
 
+/// The source check: every result line names the source hash it was built
+/// from, every hash has its snapshot next to the results and recomputes to
+/// itself, and the build knew whether its tree was dirty. Any of these
+/// failing, or one arm's lines coming from two builds, stops the report.
 fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()> {
-    let hashes: BTreeSet<String> = rows
-        .iter()
-        .map(|r| r.s("src").to_string())
-        .filter(|h| !h.is_empty())
-        .collect();
+    let mut problems = Vec::new();
+    let mut hashes: BTreeSet<String> = BTreeSet::new();
+    let mut per_arm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut unhashed = 0;
+    for r in rows {
+        let arm = if !r.s("kind").is_empty() {
+            format!("{}, arm '{}'", r.group(), r.arm())
+        } else if !r.s("cell").is_empty() {
+            format!("a14 cell '{}', arm '{}'", r.s("cell"), r.arm())
+        } else {
+            continue;
+        };
+        match r.s("src") {
+            "" => unhashed += 1,
+            h => {
+                hashes.insert(h.to_string());
+                per_arm.entry(arm).or_default().insert(h.to_string());
+            }
+        }
+    }
+    if unhashed > 0 {
+        problems.push(format!(
+            "{unhashed} result lines carry no source hash (`src`)"
+        ));
+    }
+    for (arm, hs) in &per_arm {
+        if hs.len() > 1 {
+            problems.push(format!(
+                "{arm} has lines from {} builds ({})",
+                hs.len(),
+                hs.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     let commits: BTreeSet<&str> = rows
         .iter()
         .map(|r| r.s("git"))
@@ -347,40 +381,40 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
         "| source hash in results | snapshot | recomputed hash | uncommitted changes | check |"
     )?;
     writeln!(o, "|---|---|---|---|---|")?;
-    let mut mismatched = Vec::new();
     for h in &hashes {
         let found = dirs
             .iter()
             .map(|d| d.join(format!("src-{h}")))
             .find(|d| d.is_dir());
-        match found {
-            Some(d) => {
-                let got = sources::hash_dir(&d)?;
-                let ok = if &got == h { "matches" } else { "MISMATCH" };
-                if &got != h {
-                    mismatched.push(format!("{h} (snapshot {} hashes to {got})", d.display()));
-                }
-                let dirty = std::fs::read_to_string(d.join("BUILD"))
-                    .ok()
-                    .and_then(|b| {
-                        b.lines()
-                            .find_map(|l| l.strip_prefix("dirty=").map(str::to_string))
-                    })
-                    .unwrap_or_else(|| "not recorded".to_string());
-                writeln!(o, "| {h} | `{}` | {got} | {dirty} | {ok} |", d.display())?;
-            }
-            None => writeln!(
-                o,
-                "| {h} | missing | – | – | no snapshot next to the results |"
-            )?,
+        let Some(d) = found else {
+            writeln!(o, "| {h} | MISSING | – | – | NOT CHECKED |")?;
+            problems.push(format!("no snapshot src-{h} next to the results"));
+            continue;
+        };
+        let got = sources::hash_dir(&d)?;
+        if &got != h {
+            problems.push(format!("snapshot {} hashes to {got}, not {h}", d.display()));
         }
+        let dirty = std::fs::read_to_string(d.join("BUILD"))
+            .ok()
+            .and_then(|b| {
+                b.lines()
+                    .find_map(|l| l.strip_prefix("dirty=").map(str::to_string))
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        if dirty != "yes" && dirty != "no" {
+            problems.push(format!(
+                "the build of {h} does not know whether its tree had uncommitted changes"
+            ));
+        }
+        let ok = if &got == h { "matches" } else { "MISMATCH" };
+        writeln!(o, "| {h} | `{}` | {got} | {dirty} | {ok} |", d.display())?;
     }
     writeln!(o)?;
     anyhow::ensure!(
-        mismatched.is_empty(),
-        "the source snapshot does not match the hash in the results: {}; the results cannot be \
-         tied to the sources that produced them",
-        mismatched.join(", ")
+        problems.is_empty(),
+        "the results cannot be tied to the sources that produced them: {}",
+        problems.join("; ")
     );
     Ok(())
 }
@@ -460,20 +494,28 @@ fn verdict(kind: Kind, arm: &[f64], reference: &[f64], timeouts: (f64, f64)) -> 
             median(arm.to_vec()),
             median(reference.to_vec()),
         ) {
-            (Some((lo, hi)), Some((rlo, rhi)), Some(m), Some(rm)) if hi < rlo || lo > rhi => {
+            (Some((lo, hi)), Some((rlo, rhi)), Some(m), Some(rm)) => {
                 let delta = m - rm;
-                format!(
-                    "{} by {:.2}{}: every repetition outside the reference's range",
-                    if delta < 0.0 { "lower" } else { "higher" },
-                    delta.abs(),
+                let change = format!(
+                    "{delta:+.2}{}",
                     if rm == 0.0 {
                         String::new()
                     } else {
-                        format!(" ({:+.0} %)", 100.0 * delta / rm)
+                        format!(", {:+.0} %", 100.0 * delta / rm)
                     }
-                )
+                );
+                if [hi, rlo, rhi].iter().all(|v| v.total_cmp(&lo).is_eq()) {
+                    "no change: the same value in every repetition".to_string()
+                } else if hi < rlo || lo > rhi {
+                    format!(
+                        "{} ({change}): every repetition outside the reference's range",
+                        if delta < 0.0 { "LOWER" } else { "HIGHER" },
+                    )
+                } else {
+                    format!("inconclusive: ranges overlap (median {change})")
+                }
             }
-            _ => "no change (ranges overlap)".to_string(),
+            _ => "inconclusive: no values".to_string(),
         }
     };
     if kind == Kind::Latency && (timeouts.0 > 0.0 || timeouts.1 > 0.0) {
@@ -490,6 +532,17 @@ fn verdict(kind: Kind, arm: &[f64], reference: &[f64], timeouts: (f64, f64)) -> 
 fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<()> {
     let mut noise = String::new();
     let mut cmp = String::new();
+    // Every arm seen in a group: an arm with no value for a metric in a phase
+    // (no lines, or every repetition under the sample gate) gets a row too.
+    let mut group_arms: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for ((g, _, _), metrics) in values {
+        for arms in metrics.values() {
+            group_arms
+                .entry(g.as_str())
+                .or_default()
+                .extend(arms.keys().map(String::as_str));
+        }
+    }
     for ((g, phase, class), metrics) in values {
         let timeouts_of = |arm: &str| -> f64 {
             metrics
@@ -497,8 +550,33 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
                 .and_then(|a| a.get(arm))
                 .map_or(0.0, |r| r.values().sum())
         };
-        for (metric, arms) in metrics {
+        for (metric, _) in METRICS {
+            let empty = BTreeMap::new();
+            let arms = metrics.get(metric).unwrap_or(&empty);
             let kind = kind_of(metric);
+            let missing = |arm: &str| -> Option<String> {
+                let reps = arms.get(arm).map_or(0, BTreeMap::len);
+                let reference_reps = arms.get(reference).map_or(0, BTreeMap::len);
+                match (reps, reference_reps) {
+                    // Neither arm has it (such as P99.9 under the sample
+                    // gate): nothing to compare.
+                    (0, 0) => None,
+                    (0, _) => Some(format!("MISSING in {arm}")),
+                    (_, 0) => Some(format!("MISSING in {reference}")),
+                    _ => None,
+                }
+            };
+            for arm in group_arms.get(g.as_str()).into_iter().flatten() {
+                if *arm == reference {
+                    continue;
+                }
+                if let Some(m) = missing(arm) {
+                    writeln!(
+                        cmp,
+                        "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | – | – | – | {m} |"
+                    )?;
+                }
+            }
             for (arm, per_rep) in arms {
                 let Some(base) = arm.strip_suffix(" (A/A)") else {
                     continue;
@@ -518,7 +596,7 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
                     )?;
                 }
             }
-            let Some(refv) = arms.get(reference) else {
+            let Some(refv) = arms.get(reference).filter(|r| !r.is_empty()) else {
                 continue;
             };
             let ref_vals: Vec<f64> = refv.values().copied().collect();
@@ -555,11 +633,14 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
     } else {
         writeln!(
             o,
-            "Median over repetitions (range in brackets). A metric differs only when every repetition of the arm lies \
-             outside the reference's range, with at least {MIN_REPS} repetitions of each (identical arms: 0.8 % of the time); \
-             otherwise \"no change\". Failure counts are flagged whenever either arm has any. Latency percentiles come from \
-             completed requests only: a row names the timed-out requests they leave out. The A/A copy of an arm is compared \
-             like any arm: it should read \"no change\".\n"
+            "Median over repetitions (range in brackets). HIGHER or LOWER only when every repetition of the arm lies \
+             outside the reference's range, with at least {MIN_REPS} repetitions of each; otherwise \"inconclusive\", with \
+             the change of the medians. \"No change\" only for values equal in every repetition. Identical arms read \
+             HIGHER or LOWER 0.8 % of the time per row, so a report of many rows can show one by chance: trust a \
+             difference that is consistent across related rows (phases, percentiles, counters) and absent from the A/A \
+             copy's rows. Failure counts are flagged whenever either arm has any. Latency percentiles come from completed \
+             requests only: a row names the timed-out requests they leave out. MISSING: an arm has no value (no lines, or \
+             every repetition under the sample gate).\n"
         )?;
         writeln!(
             o,
@@ -663,7 +744,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let (arm, reference) = (draw(), draw());
-            if !verdict(Kind::Latency, &arm, &reference, (0.0, 0.0)).starts_with("no change") {
+            let v = verdict(Kind::Latency, &arm, &reference, (0.0, 0.0));
+            if v.starts_with("HIGHER") || v.starts_with("LOWER") {
                 flagged += 1;
             }
         }
@@ -680,19 +762,41 @@ mod tests {
         let above = [6.0, 7.0, 8.0, 9.0, 10.0];
         assert_eq!(
             verdict(Kind::Latency, &five, &five, (0.0, 0.0)),
-            "no change (ranges overlap)"
+            "inconclusive: ranges overlap (median +0.00, +0 %)"
         );
         assert_eq!(
             verdict(Kind::Counter, &above, &five, (0.0, 0.0)),
-            "higher by 5.00 (+167 %): every repetition outside the reference's range"
+            "HIGHER (+5.00, +167 %): every repetition outside the reference's range"
         );
         assert_eq!(
-            verdict(Kind::Latency, &above[..4], &five[..4], (0.0, 0.0)),
-            "insufficient repetitions (4 and 4; a verdict needs 5 of each)"
+            verdict(Kind::Counter, &five, &above, (0.0, 0.0)),
+            "LOWER (-5.00, -62 %): every repetition outside the reference's range"
+        );
+        // Touching ranges overlap: the arm's highest equals the reference's lowest.
+        assert_eq!(
+            verdict(
+                Kind::Counter,
+                &[1.0, 2.0, 3.0, 4.0, 6.0],
+                &above,
+                (0.0, 0.0)
+            ),
+            "inconclusive: ranges overlap (median -5.00, -62 %)"
+        );
+        assert_eq!(
+            verdict(Kind::Counter, &[20.0; 5], &[20.0; 5], (0.0, 0.0)),
+            "no change: the same value in every repetition"
+        );
+        assert_eq!(
+            verdict(Kind::Latency, &above, &five[..4], (0.0, 0.0)),
+            "insufficient repetitions (5 and 4; a verdict needs 5 of each)"
+        );
+        assert_eq!(
+            verdict(Kind::Latency, &above[..4], &five, (0.0, 0.0)),
+            "insufficient repetitions (4 and 5; a verdict needs 5 of each)"
         );
         assert_eq!(
             verdict(Kind::Latency, &five, &five, (2.0, 0.0)),
-            "no change (ranges overlap); percentiles leave out 2 timed-out requests in the arm and 0 in the reference"
+            "inconclusive: ranges overlap (median +0.00, +0 %); percentiles leave out 2 timed-out requests in the arm and 0 in the reference"
         );
         assert_eq!(
             verdict(Kind::Failure, &[0.0, 0.0, 1.0], &[0.0; 3], (0.0, 0.0)),
@@ -717,16 +821,44 @@ mod tests {
         .to_string()
     }
 
-    fn render_lines(lines: &[String]) -> Result<String> {
+    /// Writes a source snapshot into `dir` as a build would; returns its hash.
+    fn snapshot(dir: &Path) -> String {
+        let mut files = vec![("BUILD".to_string(), b"git_head=x\ndirty=no\n".to_vec())];
+        let hash = sources::hash_files(&mut files);
+        let snap = dir.join(format!("src-{hash}"));
+        std::fs::create_dir_all(&snap).expect("snapshot dir");
+        std::fs::write(snap.join("BUILD"), &files[0].1).expect("write BUILD");
+        hash
+    }
+
+    /// Renders `lines` from a results directory with a matching snapshot;
+    /// `tamper` changes the snapshot after its hash was taken.
+    fn render_in_dir(lines: &[String], tamper: bool) -> Result<String> {
         let dir = tempfile::tempdir().expect("temp dir");
+        let hash = snapshot(dir.path());
+        if tamper {
+            std::fs::write(dir.path().join(format!("src-{hash}/extra")), "x").expect("tamper");
+        }
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(l).expect("test line");
+                v["src"] = json!(hash);
+                v.to_string()
+            })
+            .collect();
         std::fs::write(dir.path().join("results.jsonl"), lines.join("\n")).expect("write results");
         render(&[dir.path().to_path_buf()], Some("base"))
     }
 
+    fn render_lines(lines: &[String]) -> Result<String> {
+        render_in_dir(lines, false)
+    }
+
     /// An A/A suite: the reference, its A/A copy and a second arm whose
-    /// repetitions interleave with the reference's read "no change" on every
-    /// metric. A floor at the median A/A difference (0.02 here) would call the
-    /// second arm's median, 0.05 above the reference's, higher.
+    /// repetitions interleave with the reference's are never HIGHER or LOWER.
+    /// A floor at the median A/A difference (0.02 here) would call the second
+    /// arm's median, 0.05 above the reference's, higher.
     #[test]
     fn identical_suite_reads_no_change() {
         let base = [1.0, 1.4, 1.2, 1.1, 1.3];
@@ -746,7 +878,8 @@ mod tests {
         assert_eq!(verdicts.len(), 2 * METRICS.len(), "{report}");
         for v in &verdicts {
             assert!(
-                v.ends_with("| no change (ranges overlap) |")
+                v.contains("| inconclusive: ranges overlap (median ")
+                    || v.ends_with("| no change: the same value in every repetition |")
                     || v.ends_with("| no change (none in either) |"),
                 "{v}"
             );
@@ -793,5 +926,64 @@ mod tests {
             .expect_err("duplicates must fail")
             .to_string();
         assert!(err.contains("(runs: a, b)"), "{err}");
+    }
+
+    /// The same run id twice for one arm, repetition and phase (one run
+    /// writing a phase twice) is refused too.
+    #[test]
+    fn duplicate_lines_of_one_run_are_refused() {
+        let lines = [
+            line("base", "", 0, "a", 1.0, 0),
+            line("base", "", 0, "a", 1.0, 0),
+        ];
+        let err = render_lines(&lines)
+            .expect_err("duplicates must fail")
+            .to_string();
+        assert!(err.contains("(runs: a)"), "{err}");
+    }
+
+    /// A metric with no value in one arm (here P99.9, under the sample gate
+    /// in every repetition) gets a MISSING row instead of no row.
+    #[test]
+    fn metric_missing_in_one_arm_is_shown() {
+        let mut lines = Vec::new();
+        for rep in 0..MIN_REPS {
+            lines.push(line("base", "", rep, "a", 1.0, 0));
+            let mut v: Value =
+                serde_json::from_str(&line("canary", "", rep, "a", 1.0, 0)).expect("test line");
+            v["classes"]["lookup"]["p999_ms"] = Value::Null;
+            lines.push(v.to_string());
+        }
+        let report = render_lines(&lines).expect("render");
+        assert!(
+            report.contains("| P99.9 ms | canary vs base | – | – | – | MISSING in canary |"),
+            "{report}"
+        );
+    }
+
+    /// A snapshot that does not hash to the results' source hash, a missing
+    /// snapshot and lines without a source hash each stop the report.
+    #[test]
+    fn source_check_failures_stop_the_report() {
+        let lines = [line("base", "", 0, "a", 1.0, 0)];
+        let err = render_in_dir(&lines, true)
+            .expect_err("a tampered snapshot must fail")
+            .to_string();
+        assert!(err.contains("hashes to"), "{err}");
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut v: Value = serde_json::from_str(&lines[0]).expect("test line");
+        v["src"] = json!("0badc0de");
+        std::fs::write(dir.path().join("results.jsonl"), v.to_string()).expect("write");
+        let err = render(&[dir.path().to_path_buf()], Some("base"))
+            .expect_err("a missing snapshot must fail")
+            .to_string();
+        assert!(err.contains("no snapshot src-0badc0de"), "{err}");
+
+        std::fs::write(dir.path().join("results.jsonl"), &lines[0]).expect("write");
+        let err = render(&[dir.path().to_path_buf()], Some("base"))
+            .expect_err("lines without src must fail")
+            .to_string();
+        assert!(err.contains("1 result lines carry no source hash"), "{err}");
     }
 }
