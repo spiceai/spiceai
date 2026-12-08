@@ -14890,6 +14890,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-logs-bench"
+version = "2.5.0-unstable"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "clap",
+ "cpu-budget",
+ "futures",
+ "http 1.4.1",
+ "opentelemetry-proto 0.32.0",
+ "prost 0.14.3",
+ "rand 0.10.4",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
