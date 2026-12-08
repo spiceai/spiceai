@@ -198,7 +198,7 @@ jobs:
         id: oracles
         run: |
           set -euo pipefail
-          # SlateDB 0.17.0 needs Python 3.10 or newer; a macOS python3 can be 3.9.
+          # SlateDB needs Python 3.10 or newer; a macOS python3 can be 3.9.
           python=''
           for candidate in python3.12 python3.13 python3.14 python3.11 python3.10; do
             if python=$(command -v "$candidate"); then
