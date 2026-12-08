@@ -1480,7 +1480,10 @@ Model: `window-storage*`.
   visible when a record references it. No write moves or copies a file after
   its upload ([Writing at final keys](#writing-at-final-keys)).
 - **A data path outside the location is a full URL** (decision D4). No file
-  reference carries a location id; multiple data locations are out of scope.
+  reference carries a location id. Today a dataset's data lives in one place;
+  storage tiers, where data moves between locations, are where the design is
+  going, with each file outside the location recorded by its full URL, as
+  cold-tier files already are (`ColdEntry.url`).
 - **The root folder** `cayenne/v1/` sits beside `results-cache/`,
   `rate-control/`, `cluster/` and `snapshots/`. Its name is on-disk surface
   ([#16979](https://github.com/spiceai/spiceai/issues/16979)).
@@ -1803,7 +1806,7 @@ The direction document links here; this is the one list.
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
 | Multi-region: how an instance is declared a regional reader (for example `runtime.state.replica_of`); readers wait for replication by default, and reading from the source is out of scope | The regional read-only replicas Enhancement |
 | Multi-region: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
-| Multiple data locations: whether footprint digests count as data for residency; the cost of sweeping many locations; the surface | The object-native data design |
+| Storage tiers (decision D4): when data moves between tiers, the sweep of files outside the location, whether footprint digests count as data for residency, and the surface | A design for storage tiers, with its protocol model |
 | Model coverage gaps | The model README's Limits |
 
 ## Considered
