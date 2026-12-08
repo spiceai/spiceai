@@ -119,7 +119,7 @@ better data, not coverage.
 | `result_correctness_vs_chdb_test` | `result-correctness-chdb` | Cayenne ↔ standalone chDB | TPC-H/DS SF1, ClickBench, CH-benCH × modes, SQLLancer, micro |
 | `result_correctness_vs_sqlite_test` | (none) | Cayenne ↔ standalone SQLite | TPC-H/DS SF 0.1, ClickBench, CH-benCH full load, SSB, SQLLancer, micro |
 
-### Runtime crate (`crates/runtime/tests/result_correctness.rs`)
+### Runtime crate (`crates/runtime-http/tests/result_correctness.rs`)
 
 Dedicated binary (not the full `integration` suite):
 

@@ -327,7 +327,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 
 | Patch/Feature              | Test Location               | What It Verifies                            |
 | -------------------------- | --------------------------- | ------------------------------------------- |
-| mTLS cluster communication | `crates/runtime/tests/tls/` | Secure scheduler-executor connections       |
+| mTLS cluster communication | `crates/runtime-http/tests/tls/` | Secure scheduler-executor connections       |
 | UDF synchronization        | Cluster mode tests          | UDFs available across distributed executors |
 | Catalog synchronization    | Cluster mode tests          | Tables visible across cluster               |
 
@@ -359,13 +359,13 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | ------------------------------ | ----------------------------------- | ---------------------------------- |
 | Iceberg-DataFusion integration | `crates/runtime/tests/iceberg/`     | Iceberg table scans via DataFusion |
 | Glue catalog support           | `test/spicescript/live/glue.yaml`   | AWS Glue Iceberg catalog           |
-| REST catalog support           | `crates/runtime/tests/iceberg_api/` | Iceberg REST catalog               |
+| REST catalog support           | `crates/runtime-http/tests/iceberg_api/` | Iceberg REST catalog               |
 
 ### Arrow-RS (`spiceai/arrow-rs`)
 
 | Patch/Feature         | Test Location                  | What It Verifies            |
 | --------------------- | ------------------------------ | --------------------------- |
-| Arrow IPC / Flight    | `crates/runtime/tests/flight/` | Arrow Flight protocol       |
+| Arrow IPC / Flight    | `crates/runtime-http/tests/flight/` | Arrow Flight protocol       |
 | Parquet read/write    | All accelerator tests          | Parquet file operations     |
 | Core array operations | All tests                      | Fundamental data operations |
 
@@ -399,8 +399,8 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 
 | Patch/Feature        | Test Location                           | What It Verifies             |
 | -------------------- | --------------------------------------- | ---------------------------- |
-| ML model inference   | `crates/runtime/tests/models/`          | Local ML model execution     |
-| Embedding generation | `crates/runtime/tests/models/search.rs` | Vector embeddings for search |
+| ML model inference   | `crates/runtime-http/tests/models/`          | Local ML model execution     |
+| Embedding generation | `crates/runtime-http/tests/models/search.rs` | Vector embeddings for search |
 
 ## Common API Changes Reference
 

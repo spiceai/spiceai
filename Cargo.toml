@@ -78,6 +78,7 @@ members = [
     "crates/runtime-state-location",
     "crates/package",
     "crates/runtime",
+    "crates/runtime-http",
     "crates/runtime-component",
     "crates/runtime-config",
     "crates/runtime-api-types",
