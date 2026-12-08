@@ -1648,17 +1648,37 @@ fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) 
     started_boot_ns.saturating_add(held_ns).min(u64::MAX - 1)
 }
 
-/// Remember where the instance `holder` holding a lease is reached, when the
-/// lease names both, for sending it what only it may commit.
+/// Remember where the instance `holder` holding a lease is reached, for
+/// sending it what only it may commit. A lease that names no endpoint for its
+/// holder forgets the one recorded: the holder restarted without one, and the
+/// address it named before may reach another instance or none.
 fn note_holder_endpoint(holder: Option<&str>, endpoint: Option<&str>) {
-    if let (Some(holder), Some(endpoint)) = (holder, endpoint) {
-        util::instance_id::record_instance_endpoint(holder, endpoint);
+    match (holder, endpoint) {
+        (Some(holder), Some(endpoint)) => {
+            util::instance_id::record_instance_endpoint(holder, endpoint);
+        }
+        (Some(holder), None) => util::instance_id::forget_instance_endpoint(holder),
+        (None, _) => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::HandoffRequest;
+
+    /// A writer that restarts without an internal endpoint is not sent
+    /// batches at the endpoint its earlier lease named.
+    #[test]
+    fn a_lease_naming_no_endpoint_forgets_its_holders_earlier_one() {
+        let holder = "note-holder-endpoint-test-instance";
+        super::note_holder_endpoint(Some(holder), Some("http://10.0.0.7:50052"));
+        assert_eq!(
+            util::instance_id::endpoint_of(holder).as_deref(),
+            Some("http://10.0.0.7:50052")
+        );
+        super::note_holder_endpoint(Some(holder), None);
+        assert_eq!(util::instance_id::endpoint_of(holder), None);
+    }
 
     #[test]
     fn lease_holder_deadline_includes_rate_margin() {

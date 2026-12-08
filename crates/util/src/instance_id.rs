@@ -90,6 +90,14 @@ pub fn record_instance_endpoint(id: &str, endpoint: &str) {
         .insert(id.to_string(), Arc::from(endpoint));
 }
 
+/// Forget where instance `id` is reached, as a lease it holds names no
+/// endpoint for it.
+pub fn forget_instance_endpoint(id: &str) {
+    if ENDPOINTS.read().contains_key(id) {
+        ENDPOINTS.write().remove(id);
+    }
+}
+
 /// Where instance `id` is reached: this instance's own endpoint for its own
 /// ID, else the one a lease `id` holds last named.
 #[must_use]
