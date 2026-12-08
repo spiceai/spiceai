@@ -3227,10 +3227,20 @@ pub(super) fn direct_scan_origin(
             provider = adaptor.table_provider.as_ref()?;
         } else if let Some(layer) = provider.downcast_ref::<spice_table::SpiceTable>() {
             if let Some(accelerated) = layer.layer_as::<crate::accelerated::AcceleratedTable>() {
-                return accelerated.direct_scan_provider();
+                provider = accelerated.direct_scan_provider()?;
+            } else if let Some(poly) = layer.layer_as::<data_components::poly::PolyTableProvider>()
+            {
+                // Cayenne attaches accelerator metadata with a read/write split
+                // whose two routes point to the very same storage provider.
+                let below = layer.below();
+                if !poly.routes_only_to(below) {
+                    return None;
+                }
+                provider = below;
+            } else {
+                layer.layer_as::<data_components::MetadataEnrichedTableProvider>()?;
+                provider = layer.below();
             }
-            layer.layer_as::<data_components::MetadataEnrichedTableProvider>()?;
-            provider = layer.below();
         } else {
             return Some(provider);
         }
@@ -4482,6 +4492,34 @@ mod tests {
         );
         provider.init_scan_view_cache();
         let raw: Arc<dyn TableProvider> = Arc::<cayenne::CayenneTableProvider>::clone(&provider);
+        let other: Arc<dyn TableProvider> = Arc::new(
+            datafusion::datasource::MemTable::try_new(Arc::clone(&narrow), vec![vec![]])
+                .expect("same schema, different provider"),
+        );
+        let poly = Arc::new(
+            data_components::poly::PolyTableProvider::new_with_schema_metadata(
+                Arc::clone(&raw),
+                Arc::clone(&raw),
+                std::collections::HashMap::from([(
+                    "spice.accelerator".to_owned(),
+                    "cayenne".to_owned(),
+                )]),
+            ),
+        );
+        let same_routes = Arc::clone(&poly).into_table();
+        let wrong_below = spice_table::SpiceTable::over(poly, Arc::clone(&other));
+        let split_routes = Arc::new(data_components::poly::PolyTableProvider::new(
+            Arc::clone(&raw),
+            other,
+        ))
+        .into_table();
+        for (name, table) in [
+            ("same_routes", same_routes),
+            ("wrong_below", wrong_below),
+            ("split_routes", split_routes),
+        ] {
+            ctx.register_table(name, table).expect("poly table");
+        }
         let wrapped = spice_table::SpiceTable::over(
             Arc::new(data_components::MetadataEnrichedTableProvider::new(
                 &raw,
@@ -4504,6 +4542,20 @@ mod tests {
             .expect("unknown routing");
         let state = ctx.state();
         let engine = accelerator_cayenne::CayenneAccelerator::default();
+        for (sql, is_single) in [
+            ("SELECT k FROM same_routes", true),
+            ("SELECT k FROM wrong_below", false),
+            ("SELECT k FROM split_routes", false),
+        ] {
+            let bound = state.create_logical_plan(sql).await.expect("poly binding");
+            let optimized = state.optimize(&bound).expect("optimized poly scan");
+            let origin = repeatable_scan_origin(&bound, &optimized, &engine);
+            if is_single {
+                assert!(Arc::ptr_eq(&origin.expect("single native route"), &raw));
+            } else {
+                assert!(origin.is_none(), "{sql} cannot certify a native scan");
+            }
+        }
         let masked = state
             .create_logical_plan("SELECT k FROM wrapped")
             .await

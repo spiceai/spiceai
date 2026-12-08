@@ -921,7 +921,7 @@ Now the boxes open. Each flow is a sequence diagram; the prose calls out the dec
 
 ## Flow A — The read path (a scan's lifecycle)
 
-If a column widens while Cayenne is planning a read, an eligible read-only SQL query can bind to the current schema once before execution. A captured value such as `1.5` is never narrowed to an integer to match an older plan. A read that must honor a fixed schema returns an error when that schema cannot safely represent the captured data; prepare a new read against the current schema.
+If a column widens while Cayenne is planning a read, an eligible read-only SQL query can bind to the current schema once before execution. A captured value such as `1.5` is never narrowed to an integer to match an older plan. Retained decimal plans accept only values that convert exactly to their original type; rounding and overflow cause an error. A read that must honor a fixed schema returns an error when that schema cannot safely represent the captured data; prepare a new read against the current schema.
 
 ```mermaid
 sequenceDiagram

@@ -49720,7 +49720,10 @@ fn conform_scan_to_planned_schema(
                     )
             );
         let captured_field = captured.field_with_name(field.name())?;
-        if !exact_type || (captured_field.is_nullable() && !field.is_nullable()) {
+        let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
+        if (!exact_type && !check_decimals)
+            || (captured_field.is_nullable() && !field.is_nullable())
+        {
             let origin = provider.weak_self.get().map(|weak| {
                 let erased: std::sync::Weak<dyn TableProvider> =
                     std::sync::Weak::<CayenneTableProvider>::clone(weak);
@@ -49747,8 +49750,15 @@ fn conform_scan_to_planned_schema(
             )));
         }
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-        let expr = if built.data_type() == field.data_type() {
+        let expr: Arc<dyn PhysicalExpr> = if built.data_type() == field.data_type() {
             column
+        } else if check_decimals {
+            Arc::new(super::exact_decimal_cast::ExactDecimalCast::new(
+                column,
+                to.clone(),
+                provider.table_metadata.table_name.clone(),
+                field.name().clone(),
+            ))
         } else {
             Arc::new(datafusion_physical_expr::expressions::CastExpr::new(
                 column,

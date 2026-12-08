@@ -87,6 +87,7 @@ pub mod deletion_index;
 pub(crate) mod deletion_strategy;
 pub(crate) mod deletion_yield;
 pub mod delta_encoding;
+mod exact_decimal_cast;
 pub(crate) mod fadvise_tier;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
