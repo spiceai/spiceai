@@ -707,6 +707,36 @@ async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commit
     );
 }
 
+/// One group commit of more changes than any fixed number of outcomes kept
+/// is acknowledged: the outcomes its own flush waits on are never dropped.
+#[tokio::test]
+async fn a_group_commit_of_many_changes_is_acknowledged() {
+    use cayenne::MetadataCatalog;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+        .await
+        .expect("create the catalog");
+    let orders = create(&catalog, "orders").await;
+    let changes: u64 = 70_000;
+    cayenne::catalog::with_deferred_commits(async {
+        for n in 1..=changes {
+            catalog
+                .set_sidecar_value(
+                    "spice_sys_checkpoint/orders",
+                    Some(n.to_be_bytes().to_vec()),
+                )
+                .await?;
+        }
+        catalog.commit_pending_for(&orders).await
+    })
+    .await
+    .expect("a large group commit is acknowledged");
+    assert_eq!(
+        committed_value(&store, "spice_sys_checkpoint/orders").await,
+        Some(changes.to_be_bytes().to_vec())
+    );
+}
+
 /// A group commit whose caller stops waiting while the commit uploads its
 /// spilled record. The changes it took are either in the log or gone: the
 /// catalog reads what the log holds, then and after the next commit.

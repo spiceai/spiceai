@@ -45,15 +45,18 @@ use super::{
 use crate::catalog::{CatalogError, CatalogResult};
 use cayenne_metastore_actions::Record;
 
-/// How many decided outcomes are kept for writes still waiting on them. A
-/// write that finds its change's outcome dropped fails rather than guess.
-const OUTCOMES_KEPT: usize = 65_536;
-
-/// The outcome of each buffered change, by id.
+/// The outcome of each buffered change, by id. Ids count up for the life of
+/// the dataset's log in this process, across reopens, so an id names one
+/// change only.
+///
+/// Outcomes are kept as ranges of consecutive ids with the same outcome, and
+/// none is dropped: a write may wait on any of them, and a group commit's ids
+/// are consecutive, so the ranges grow with the failures, not the changes.
 pub(super) struct BufferOutcomes {
     next: u64,
-    /// `None` for committed, `Some(message)` for a change that will never commit.
-    decided: BTreeMap<u64, Option<Arc<str>>>,
+    /// By first id: the id past the range's last, and `None` for committed or
+    /// `Some(message)` for changes that will never commit.
+    decided: BTreeMap<u64, (u64, Option<Arc<str>>)>,
     /// Notified whenever an outcome is recorded.
     pub(super) changed: Arc<Notify>,
 }
@@ -84,18 +87,51 @@ impl BufferOutcomes {
         self.record(ids, Some(&Arc::from(why)));
     }
 
+    /// The outcome recorded for `id`: `None` while it has none.
+    pub(super) fn outcome(&self, id: u64) -> Option<&Option<Arc<str>>> {
+        self.decided
+            .range(..=id)
+            .next_back()
+            .filter(|(_, (end, _))| id < *end)
+            .map(|(_, (_, outcome))| outcome)
+    }
+
+    /// Record `outcome` for each of `ids`. An outcome once recorded is final:
+    /// an id already decided keeps its first outcome.
     fn record(&mut self, ids: impl IntoIterator<Item = u64>, outcome: Option<&Arc<str>>) {
         let mut any = false;
         for id in ids {
-            self.decided.insert(id, outcome.cloned());
+            if self.outcome(id).is_some() {
+                continue;
+            }
+            self.insert(id, outcome);
             any = true;
-        }
-        while self.decided.len() > OUTCOMES_KEPT {
-            self.decided.pop_first();
         }
         if any {
             self.changed.notify_waiters();
         }
+    }
+
+    /// Insert the undecided `id`, joining the ranges on either side that end
+    /// or start next to it with the same outcome.
+    fn insert(&mut self, id: u64, outcome: Option<&Arc<str>>) {
+        let same = |other: &Option<Arc<str>>| other.as_deref() == outcome.map(|why| &**why);
+        let mut start = id;
+        if let Some((&before, (end, kept))) = self.decided.range(..id).next_back()
+            && *end == id
+            && same(kept)
+        {
+            start = before;
+        }
+        let mut end = id + 1;
+        if let Some((_, (after_end, kept))) = self.decided.get_key_value(&end)
+            && same(kept)
+        {
+            let after_end = *after_end;
+            self.decided.remove(&end);
+            end = after_end;
+        }
+        self.decided.insert(start, (end, outcome.cloned()));
     }
 }
 
@@ -148,7 +184,7 @@ impl Inner {
         let mut waiting = false;
         let mut due = false;
         for id in ids {
-            match self.outcomes.decided.get(id) {
+            match self.outcomes.outcome(*id) {
                 Some(None) => {}
                 Some(Some(why)) => {
                     return Err(CatalogError::InvalidOperationNoSource {
@@ -410,4 +446,52 @@ async fn publish_lent(
         outcome = writer.resolve(attempt).await;
     }
     outcome.map_err(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BufferOutcomes;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// The ranges answer every id as a plain map of ids to their first
+    /// recorded outcome does, over seeded runs of commits and failures in
+    /// any order, repeated ids included.
+    #[test]
+    fn outcome_ranges_match_a_map_of_first_outcomes() {
+        for seed in 1..=200_u64 {
+            let mut state = seed;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut outcomes = BufferOutcomes::default();
+            let mut oracle: BTreeMap<u64, Option<Arc<str>>> = BTreeMap::new();
+            for _ in 0..60 {
+                let start = next() % 50 + 1;
+                let ids: Vec<u64> = (start..start + next() % 6).collect();
+                let outcome: Option<Arc<str>> = match next() % 3 {
+                    0 => None,
+                    1 => Some(Arc::from("refused")),
+                    _ => Some(Arc::from("unknown")),
+                };
+                for id in &ids {
+                    oracle.entry(*id).or_insert_with(|| outcome.clone());
+                }
+                match &outcome {
+                    None => outcomes.committed(ids),
+                    Some(why) => outcomes.failed(ids, why),
+                }
+            }
+            for id in 0..=60 {
+                assert_eq!(
+                    outcomes.outcome(id),
+                    oracle.get(&id),
+                    "seed {seed}, id {id}"
+                );
+            }
+        }
+    }
 }
