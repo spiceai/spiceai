@@ -5774,61 +5774,27 @@ mod pool_tests {
         .expect("failed cache drains must settle");
     }
 
-    /// Storage whose next scan, once armed, waits until it is released.
-    #[derive(Debug)]
+    /// A storage layer whose next scan, once armed, waits until it is released.
+    #[derive(Debug, Default)]
     struct GatedScans {
-        inner: Arc<dyn TableProvider>,
         armed: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
-    impl TableProvider for GatedScans {
-        fn schema(&self) -> SchemaRef {
-            self.inner.schema()
-        }
-
-        fn table_type(&self) -> datafusion::datasource::TableType {
-            self.inner.table_type()
-        }
-
-        fn supports_filters_pushdown(
+    impl spice_table::TableLayer for GatedScans {
+        async fn scan_with_args<'a>(
             &self,
-            filters: &[&Expr],
-        ) -> DataFusionResult<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-            self.inner.supports_filters_pushdown(filters)
-        }
-
-        async fn scan(
-            &self,
+            below: &Arc<dyn TableProvider>,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
-            filters: &[Expr],
-            limit: Option<usize>,
-        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            args: datafusion::catalog::ScanArgs<'a>,
+        ) -> DataFusionResult<datafusion::catalog::ScanResult> {
             if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            self.inner.scan(state, projection, filters, limit).await
-        }
-
-        async fn insert_into(
-            &self,
-            state: &dyn datafusion::catalog::Session,
-            input: Arc<dyn ExecutionPlan>,
-            op: InsertOp,
-        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-            self.inner.insert_into(state, input, op).await
-        }
-
-        async fn delete_from(
-            &self,
-            state: &dyn datafusion::catalog::Session,
-            filters: Vec<Expr>,
-        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-            self.inner.delete_from(state, filters).await
+            below.scan_with_args(state, args).await
         }
     }
 
@@ -5895,8 +5861,10 @@ mod pool_tests {
                 })
                 .collect()
         };
-        let storage = Arc::new(GatedScans {
-            inner: memory_table(
+        let gate = Arc::new(GatedScans::default());
+        let storage = spice_table::SpiceTable::over(
+            Arc::clone(&gate) as Arc<dyn spice_table::TableLayer>,
+            memory_table(
                 Arc::new(
                     extend_schema_with_cache_request(
                         "pool_test",
@@ -5907,11 +5875,8 @@ mod pool_tests {
                 ),
                 Vec::new(),
             ),
-            armed: std::sync::atomic::AtomicBool::new(false),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        });
-        let (target, _sink, _) = target_over(&pool, Arc::clone(&storage) as Arc<dyn TableProvider>);
+        );
+        let (target, _sink, _) = target_over(&pool, storage);
         let filters = vec![col("request_path").eq(lit("/items"))];
         let namespace = CacheNamespace::Public;
         let key = compute_cache_key_from_filters_and_namespace(&filters, namespace.storage_id());
@@ -6001,7 +5966,7 @@ mod pool_tests {
         // A lookup queues behind the miss's claim while the miss reads storage.
         let follower = async {
             tokio::select! {
-                () = storage.entered.notified() => {}
+                () = gate.entered.notified() => {}
                 () = answered.notified() => return None,
             }
             let ClaimOutcome::Follower(fetch) =
@@ -6009,12 +5974,10 @@ mod pool_tests {
             else {
                 panic!("the miss holds its key while it reads storage");
             };
-            storage.release.notify_one();
+            gate.release.notify_one();
             Some(fetch)
         };
-        storage
-            .armed
-            .store(true, std::sync::atomic::Ordering::Release);
+        gate.armed.store(true, std::sync::atomic::Ordering::Release);
         let (response, follower) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(miss, follower)
         })
