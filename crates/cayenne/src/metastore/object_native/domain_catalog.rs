@@ -39,11 +39,16 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use cayenne_metastore_actions::{Action, Kind, ObjRef, proto};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[async_trait]
 impl MetadataCatalog for Domain {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
@@ -52,6 +57,13 @@ impl MetadataCatalog for Domain {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.inner.take().await.flush_table(table_id).await
+    }
+
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A change applies to the in-process state before it is written, and
+        // every read returns that state, so a change whose caller went away is
+        // already in what a read returns.
+        Ok(())
     }
 
     fn commits_source_positions(&self) -> bool {

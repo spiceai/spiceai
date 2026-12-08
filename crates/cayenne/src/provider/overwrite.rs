@@ -125,6 +125,9 @@ pub struct PreparedOverwrite {
     /// [`Self::finish`] to publish. Unset when the caller committed through
     /// [`Self::apply_in_txn`], which records no statistics.
     committed_statistics: OnceLock<Option<TableStatistics>>,
+    /// The overwrite's admission as a write of its table, held until it is
+    /// published or rolled back (see [`super::hand_over`]).
+    _permit: super::hand_over::WritePermit,
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -677,6 +680,7 @@ impl CayenneTableProvider {
         let write_guard = self
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
+        let permit = self.admit_write()?;
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this
@@ -722,6 +726,7 @@ impl CayenneTableProvider {
                     position_deletions: HashMap::new(),
                     manifest: None,
                     committed_statistics: OnceLock::new(),
+                    _permit: permit,
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -990,6 +995,7 @@ impl CayenneTableProvider {
             position_deletions,
             manifest,
             committed_statistics: OnceLock::new(),
+            _permit: permit,
         })
     }
 

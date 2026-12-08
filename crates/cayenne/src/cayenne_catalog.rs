@@ -2756,6 +2756,13 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A write or transaction whose caller went away still runs on the
+        // file's writer thread to its end (its `COMMIT` included, once
+        // started), or ends with its abort.
+        self.metastore.backend.settle_writes().await
+    }
+
     fn commits_source_positions(&self) -> bool {
         // Positions are saved by the `SQLite` sidecar, after the data commits.
         false
@@ -2763,6 +2770,10 @@ impl MetadataCatalog for CayenneCatalog {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
     }
 
     async fn list_pending_write_back(

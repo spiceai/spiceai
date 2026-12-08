@@ -642,6 +642,17 @@ impl Writer {
         }
     }
 
+    /// Wait until every write queued on the writer before the call has run or
+    /// been withdrawn: a started write or session runs to its end on the
+    /// writer's thread first. The marker this queues never expires, so a write
+    /// queued after it, by this file's other tables included, never adds to
+    /// the wait. It writes nothing; it rolls back a transaction a failed
+    /// `ROLLBACK` left open, as every write does before it runs, so nothing
+    /// queued before it can still commit once it returns.
+    async fn settle(&self) -> Result<(), tokio_rusqlite::Error<rusqlite::Error>> {
+        self.conn.call(end_leftover_transaction).await
+    }
+
     /// [`Self::try_run`], failing with [`writer_timeout`] when the write's
     /// turn does not come within the busy timeout.
     async fn run<F, R>(
@@ -789,6 +800,10 @@ impl Session {
                 if matches!(step, SessionStep::End) && result_tx.is_closed() {
                     return SessionStep::Abort;
                 }
+                #[cfg(test)]
+                if matches!(step, SessionStep::End) {
+                    commit_pause::at_commit(conn);
+                }
                 let _ = result_tx.send(function(conn));
                 step
             }))
@@ -797,6 +812,57 @@ impl Session {
             .await
             .map_err(|_| tokio_rusqlite::Error::ConnectionClosed)?
             .map_err(tokio_rusqlite::Error::Error)
+    }
+}
+
+/// Test-only pause of a transaction's `COMMIT` on the writer thread, after the
+/// check that its caller still waits and before it runs, so a test can cancel
+/// the caller while the `COMMIT` is bound to run.
+#[cfg(test)]
+pub(crate) mod commit_pause {
+    use std::sync::mpsc;
+
+    struct Armed {
+        path: std::path::PathBuf,
+        reached: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    static ARMED: parking_lot::Mutex<Option<Armed>> = parking_lot::Mutex::new(None);
+
+    /// Pause the next `COMMIT` on the database file at `path`. Returns the
+    /// signal that it is paused, and the sender that lets it run.
+    pub(crate) fn arm(path: &std::path::Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, reached_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *ARMED.lock() = Some(Armed {
+            path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            reached,
+            resume: resume_rx,
+        });
+        (reached_rx, resume)
+    }
+
+    /// Blocks the writer thread while a `COMMIT` on the armed file is paused.
+    pub(super) fn at_commit(conn: &rusqlite::Connection) {
+        let Some(file) = conn
+            .path()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into()))
+        else {
+            return;
+        };
+        let armed = {
+            let mut slot = ARMED.lock();
+            if slot.as_ref().is_some_and(|armed| armed.path == file) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(armed) = armed {
+            let _ = armed.reached.send(());
+            let _ = armed.resume.recv();
+        }
     }
 }
 
@@ -1236,6 +1302,21 @@ impl SqliteMetastore {
         });
         *writer = Arc::downgrade(&opened);
         Ok(opened)
+    }
+
+    /// Wait until every write queued on this file's [`Writer`] before the call
+    /// has run or been withdrawn. That includes a write whose caller stopped
+    /// waiting, which runs to its end once started, and a transaction whose
+    /// caller dropped it, which ends with its abort, or with its `COMMIT` when
+    /// that had already begun.
+    pub(crate) async fn settle_writes(&self) -> CatalogResult<()> {
+        let pool = self.pool().await?;
+        pool.writer
+            .settle()
+            .await
+            .map_err(|e| CatalogError::Database {
+                message: format!("Failed to wait for the catalog's queued writes to finish: {e}"),
+            })
     }
 
     /// Return the connection pool, initialising it lazily on first call.
@@ -2967,6 +3048,94 @@ mod tests {
                     .expect_err("a write issued through query must not get the held lock"),
             ),
         ]
+    }
+
+    /// The barrier a take-over settles a `SQLite` catalog with waits for the
+    /// writes queued on the file's writer before it, and for none queued after
+    /// it, however long the earlier ones hold the writer: past the busy timeout
+    /// it keeps its place in the queue, so a write queued behind it that then
+    /// holds the writer does not hold it off. A barrier that gave its place up
+    /// at each busy timeout and queued again went behind that write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_waits_for_earlier_writes_only_past_the_busy_timeout() {
+        let _guard = CONFIG_LOCK.lock().await;
+        set_sqlite_metastore_config(SqliteMetastoreConfig {
+            busy_timeout_ms: 200,
+            ..SqliteMetastoreConfig::default()
+        });
+        let (_dir, metastore) = temp_metastore();
+        let conn = metastore
+            .pool()
+            .await
+            .expect("open the pool")
+            .writer
+            .conn
+            .clone();
+        // A job that holds the writer's thread from when it starts until it is
+        // released, queued with no turn timeout of its own.
+        let hold = |conn: tokio_rusqlite::Connection| {
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (start, started) = tokio::sync::oneshot::channel::<()>();
+            let job = Box::pin(async move {
+                conn.call(move |_| {
+                    let _ = start.send(());
+                    let _ = released.recv();
+                    Ok::<(), rusqlite::Error>(())
+                })
+                .await
+            });
+            (job, release, started)
+        };
+        let (first, release_first, first_started) = hold(conn.clone());
+        let first = tokio::spawn(first);
+        tokio::time::timeout(std::time::Duration::from_secs(30), first_started)
+            .await
+            .expect("the first job starts")
+            .expect("the first job reports its start");
+        // One poll queues each on the writer, in this order.
+        let mut settling = Box::pin(metastore.settle_writes());
+        let queued_behind_first = futures::poll!(settling.as_mut()).is_pending();
+        let (mut second, release_second, second_started) = hold(conn.clone());
+        let second_queued = futures::poll!(second.as_mut()).is_pending();
+        let second = tokio::spawn(second);
+        // Past the busy timeout, with the barrier polled throughout.
+        let past_the_timeout = tokio::time::sleep(std::time::Duration::from_millis(700));
+        tokio::pin!(past_the_timeout);
+        let settled_while_first_held = tokio::select! {
+            settled = &mut settling => Some(settled.is_ok()),
+            () = &mut past_the_timeout => None,
+        };
+        release_first.send(()).expect("the first job holds the writer");
+        tokio::time::timeout(std::time::Duration::from_secs(30), second_started)
+            .await
+            .expect("the second job starts once the first ends")
+            .expect("the second job reports its start");
+        let settled_while_second_held = tokio::time::timeout(std::time::Duration::from_secs(5), &mut settling)
+            .await
+            .map(|settled| settled.is_ok());
+        release_second
+            .send(())
+            .expect("the second job holds the writer");
+        let first = first.await.expect("the first job's task").is_ok();
+        let second = second.await.expect("the second job's task").is_ok();
+        set_sqlite_metastore_config(SqliteMetastoreConfig::default());
+
+        assert!(
+            queued_behind_first && second_queued,
+            "precondition: the barrier and then the second job queued behind the first \
+             (barrier: {queued_behind_first}; second: {second_queued})"
+        );
+        assert_eq!(
+            settled_while_first_held, None,
+            "the barrier waits for the write queued before it"
+        );
+        assert_eq!(
+            settled_while_second_held,
+            Ok(true),
+            "the barrier returns once the writes before it end, while the write queued \
+             after it still holds the writer"
+        );
+        assert!(first && second, "both jobs ran (first: {first}; second: {second})");
     }
 
     /// A write that waits out its turn on the writer connection gets exactly the

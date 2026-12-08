@@ -1395,6 +1395,11 @@ impl<'a> AppendMutationWriter<'a> {
             target_partitions: self.task_context.session_config().target_partitions(),
             write_policy,
         };
+        // The publication runs in a task of its own
+        // (`PreparedResolvedAppend::commit`), which holds this permit until it
+        // ends (`super::hand_over`). Taken within the caller's write, before
+        // anything is staged.
+        let permit = self.table.admit_write()?;
         let super::append_stage::StagedAppend {
             new_snapshot_id: snapshot_id,
             on_conflict_deletions,
@@ -1427,6 +1432,7 @@ impl<'a> AppendMutationWriter<'a> {
             superseded: superseded_rows,
             into_empty_table: self.into_empty_table,
             first_load_pk_bloom,
+            _permit: permit,
         }
         .commit()
         .await
@@ -1533,6 +1539,11 @@ impl<'a> AppendMutationWriter<'a> {
         if !needs_new_snapshot {
             let target_size_bytes = self.context.target_file_size_bytes();
             let write_start = Instant::now();
+            // The publish below runs in a task of its own, which holds this
+            // permit until it ends (`super::hand_over`). Taken within the
+            // caller's write, before anything is staged: once staged, the
+            // append commits.
+            let permit = self.table.admit_write()?;
             let staged = self
                 .stage_plain_append(prepared_stream, target_size_bytes, estimated_bytes)
                 .await?;
@@ -1553,6 +1564,9 @@ impl<'a> AppendMutationWriter<'a> {
             let outer_write = held.outer_write();
             return tokio::spawn(async move {
                 let _held = held;
+                let _permit = permit;
+                #[cfg(test)]
+                table.run_test_detached_publish_hook().await;
                 let writer = AppendMutationWriter {
                     table: &table,
                     context: &context,

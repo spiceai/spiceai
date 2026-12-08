@@ -99,6 +99,10 @@ pub struct CayenneStagedAppend {
     /// The append's write at final keys, until [`Self::prepare`] hands it to the
     /// prepared append; dropped with this handle, it ends the write.
     final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+    /// The append's admission as a write of its table, held until it commits
+    /// or is dropped (see [`super::hand_over`]); `None` for an append that is
+    /// part of a write holding one.
+    permit: Option<super::hand_over::WritePermit>,
 }
 
 impl std::fmt::Debug for CayenneStagedAppend {
@@ -112,6 +116,7 @@ impl std::fmt::Debug for CayenneStagedAppend {
             .field("target_kind", &self.target_kind)
             .field("row_count", &self.row_count)
             .field("writes_at_final_keys", &self.final_key_write.is_some())
+            .field("admitted", &self.permit.is_some())
             .finish()
     }
 }
@@ -184,6 +189,7 @@ impl CayenneStagedAppend {
             target_kind: StagingWalTargetKind::CurrentSnapshot,
             row_count,
             final_key_write: None,
+            permit: None,
         }
     }
 
@@ -205,6 +211,7 @@ impl CayenneStagedAppend {
             target_kind,
             row_count,
             final_key_write: None,
+            permit: None,
         }
     }
 
@@ -219,6 +226,14 @@ impl CayenneStagedAppend {
         write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
     ) -> Self {
         self.final_key_write = write;
+        self
+    }
+
+    /// Holds the append's admission as a write of its table until it commits or
+    /// is dropped, for an append that is a write of its own.
+    #[must_use]
+    pub(crate) fn holding_permit(mut self, permit: super::hand_over::WritePermit) -> Self {
+        self.permit = Some(permit);
         self
     }
 
@@ -461,6 +476,7 @@ impl CayenneStagedAppend {
             validated_file_keys: None,
             append_sequence: None,
             overlay: false,
+            permit: self.permit,
         })
     }
 
@@ -518,6 +534,9 @@ pub struct PreparedStagedAppend {
     /// snapshot over the unchanged current snapshot, rather than replacing the
     /// current snapshot. See [`CayenneTableProvider::begin_deferred_snapshot_append`].
     overlay: bool,
+    /// The append's admission as a write of its table, until the prepared
+    /// append drops (see [`super::hand_over`]).
+    permit: Option<super::hand_over::WritePermit>,
 }
 
 /// Object-store handle, table-level WAL prefix, and canonical backend identity.
@@ -542,6 +561,7 @@ impl std::fmt::Debug for PreparedStagedAppend {
             )
             .field("append_sequence", &self.append_sequence)
             .field("overlay", &self.overlay)
+            .field("admitted", &self.permit.is_some())
             .finish()
     }
 }
@@ -1454,6 +1474,8 @@ impl CayenneTableProvider {
                 "Cayenne write lock acquisition exceeded threshold in begin_staged_append"
             );
         }
+        // Held by the returned append until it commits or is dropped.
+        let permit = self.admit_write()?;
 
         self.ensure_no_incomplete_write().await?;
 
@@ -1525,7 +1547,8 @@ impl CayenneTableProvider {
             staging_snapshot_id,
             row_count,
         )
-        .holding_final_key_write(final_key_write))
+        .holding_final_key_write(final_key_write)
+        .holding_permit(permit))
     }
 
     /// Begin a staged append whose visibility a cross-partition commit decides.
@@ -1599,6 +1622,8 @@ impl CayenneTableProvider {
             }
         }
         let write_guard = self.write_lock_arc().lock_owned().await;
+        // Held by the returned append until it is published or dropped.
+        let permit = self.admit_write()?;
         self.ensure_no_incomplete_write().await?;
 
         let current_snapshot_id = self.get_current_snapshot_id();
@@ -1727,7 +1752,8 @@ impl CayenneTableProvider {
             target_snapshot_id,
             StagingWalTargetKind::ProtectedSnapshot,
             row_count,
-        );
+        )
+        .holding_permit(permit);
         let mut prepared = staged.prepare().await?;
         if let Some(on_conflict) = prepared_on_conflict {
             prepared.set_prepared_on_conflict(on_conflict);

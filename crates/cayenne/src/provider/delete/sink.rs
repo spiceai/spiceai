@@ -175,9 +175,65 @@ pub(crate) struct PreparedDeletionPublish {
     publish: PreparedDeletionCache,
     deleted_count: u64,
     cleanup_armed: bool,
+    /// Set once the catalog commit that names the files is asked for, until
+    /// [`Self::mark_catalog_committed`]: dropped meanwhile, the publish cannot
+    /// tell whether that commit lands, so it removes only files no commit can
+    /// still name.
+    commit_in_flight: Option<DeleteCommitInFlight>,
     scan_input_version: Option<Arc<AtomicU64>>,
     /// The table's storage, which uncommitted vector files are removed through.
     storage: Option<Arc<DatasetStorage>>,
+}
+
+/// A delete's catalog commit that was asked for and whose outcome its caller
+/// has not seen. It can land after the caller stopped waiting: a `SQLite`
+/// transaction whose `COMMIT` is already on the writer thread commits there, and
+/// an object store may apply a conditional write its caller gave up on.
+pub(crate) struct DeleteCommitInFlight {
+    catalog: Arc<dyn MetadataCatalog>,
+    table_id: String,
+}
+
+impl DeleteCommitInFlight {
+    /// The files of `paths` no commit can still name, which are safe to remove.
+    /// A local file is one the catalog does not name once every change it has
+    /// begun has landed or been abandoned. An object-store file is left for the
+    /// orphan sweep, which retires it only once no commit names it. When the
+    /// catalog cannot tell, every file stays.
+    async fn unnamed(&self, paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+        let local: Vec<std::path::PathBuf> = paths
+            .into_iter()
+            .filter(|path| !crate::is_object_store_path(&path.to_string_lossy()))
+            .collect();
+        if local.is_empty() {
+            return local;
+        }
+        if let Err(error) = self.catalog.settle_changes().await {
+            tracing::debug!(
+                %error,
+                table_id = %self.table_id,
+                "Kept the deletion vectors of a delete whose commit outcome is unknown"
+            );
+            return Vec::new();
+        }
+        match self.catalog.get_table_delete_files(&self.table_id).await {
+            Ok(named) => {
+                let named: HashSet<String> = named.into_iter().map(|file| file.path).collect();
+                local
+                    .into_iter()
+                    .filter(|path| !named.contains(path.to_string_lossy().as_ref()))
+                    .collect()
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    table_id = %self.table_id,
+                    "Kept the deletion vectors of a delete whose commit outcome is unknown"
+                );
+                Vec::new()
+            }
+        }
+    }
 }
 
 enum PreparedDeletionCache {
@@ -322,6 +378,21 @@ impl PreparedDeletionPublish {
 
     pub(crate) fn mark_catalog_committed(&mut self) {
         self.cleanup_armed = false;
+        self.commit_in_flight = None;
+    }
+
+    /// Record that the catalog commit naming the files is about to be asked
+    /// for on `catalog`: from here until [`Self::mark_catalog_committed`], a
+    /// drop removes only the files that commit did not name.
+    pub(crate) fn catalog_commit_started(
+        &mut self,
+        catalog: &Arc<dyn MetadataCatalog>,
+        table_id: &str,
+    ) {
+        self.commit_in_flight = Some(DeleteCommitInFlight {
+            catalog: Arc::clone(catalog),
+            table_id: table_id.to_string(),
+        });
     }
 }
 
@@ -332,11 +403,16 @@ impl Drop for PreparedDeletionPublish {
         }
         let paths = self.cleanup_paths();
         let storage = self.storage.take();
+        let commit_in_flight = self.commit_in_flight.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                let paths = match commit_in_flight {
+                    Some(commit) => commit.unnamed(paths).await,
+                    None => paths,
+                };
                 cleanup_uncommitted_delete_paths(&paths, storage.as_deref()).await;
             });
-        } else {
+        } else if commit_in_flight.is_none() {
             cleanup_uncommitted_delete_paths_blocking(paths);
         }
     }
@@ -1630,6 +1706,7 @@ impl CayenneDeletionSink {
             publish,
             deleted_count,
             cleanup_armed: true,
+            commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
             storage: self.dataset_storage.clone(),
         })
@@ -1691,6 +1768,7 @@ impl DeletionSink for CayenneDeletionSink {
         let Some(mut prepared) = prepared else {
             return Ok(0);
         };
+        prepared.catalog_commit_started(&self.catalog, &self.table_metadata.table_id);
         if let Err(error) = self
             .catalog
             .add_delete_files(prepared.delete_files().to_vec())

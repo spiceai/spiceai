@@ -40,6 +40,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self
     }
 
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
+    }
+
     async fn commit_pending(&self) -> CatalogResult<()> {
         self.on_every_log(|domain| async move { domain.commit_pending().await })
             .await
@@ -171,6 +175,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).commit_pending_for(table_id).await
+    }
+
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A dataset's changes apply to its in-process state before they are
+        // written, and every table opened on this catalog reads that state, so
+        // a change whose caller went away is already in what a read returns.
+        Ok(())
     }
 
     fn commits_source_positions(&self) -> bool {

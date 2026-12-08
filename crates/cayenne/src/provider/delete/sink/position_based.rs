@@ -1028,6 +1028,7 @@ impl CayenneDeletionSink {
             Vec::new()
         };
         let delete_files = prepared.delete_files().to_vec();
+        prepared.catalog_commit_started(&self.catalog, &self.table_metadata.table_id);
         if replaced.is_empty() {
             self.catalog.add_delete_files(delete_files).await?;
         } else {
@@ -1178,6 +1179,7 @@ impl CayenneDeletionSink {
                 },
             )?,
             cleanup_armed: true,
+            commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
             storage: self.dataset_storage.clone(),
         };

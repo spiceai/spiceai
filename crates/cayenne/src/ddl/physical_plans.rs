@@ -638,48 +638,70 @@ async fn execute_merge(
     // would fail, leaving permanently missing rows.
     let matched_keys = validate_no_duplicate_target_keys(&normalized_batches, &target_key_columns)?;
 
-    // Step 3+4: Delete matched rows from the target.
-    //
-    // For PositionBased Cayenne tables, use the fast path: build a HashSet of
-    // matched key tuples and probe each file's rows with O(1) lookups. This
-    // replaces the O(N) filter expression that the legacy path builds and
-    // evaluates against every chunk of every file.
-    let delete_count = if let Some(count) =
-        try_key_probe_delete(&target_provider, &target_key_columns, matched_keys).await?
-    {
-        count
-    } else {
-        // Legacy path: build filter expression and push through delete_from.
-        let delete_filter = build_delete_filter(&normalized_batches, &target_key_columns)?;
-        let delete_plan = target_provider
-            .delete_from(&session_state, vec![delete_filter])
+    let legs = async {
+        // Step 3+4: Delete matched rows from the target.
+        //
+        // For PositionBased Cayenne tables, use the fast path: build a HashSet of
+        // matched key tuples and probe each file's rows with O(1) lookups. This
+        // replaces the O(N) filter expression that the legacy path builds and
+        // evaluates against every chunk of every file.
+        let delete_count = if let Some(count) =
+            try_key_probe_delete(&target_provider, &target_key_columns, matched_keys).await?
+        {
+            count
+        } else {
+            // Legacy path: build filter expression and push through delete_from.
+            let delete_filter = build_delete_filter(&normalized_batches, &target_key_columns)?;
+            let delete_plan = target_provider
+                .delete_from(&session_state, vec![delete_filter])
+                .await?;
+            let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
+            let delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+            extract_dml_count(&delete_batches)
+        };
+
+        // Verify the delete count matches the expected number of rows.
+        if delete_count != total_rows as u64 {
+            return Err(DataFusionError::Execution(format!(
+                "MERGE delete count mismatch: expected {total_rows} rows deleted, got {delete_count}"
+            )));
+        }
+        #[cfg(test)]
+        if let Some(table) = target_provider.downcast_ref::<CayenneTableProvider>() {
+            table.run_test_admitted_write_hook().await;
+        }
+
+        // Step 5: Insert updated rows into the target.
+        let input_exec =
+            MemorySourceConfig::try_new_exec(&[normalized_batches], target_schema, None)?;
+        let insert_plan = target_provider
+            .insert_into(&session_state, input_exec, InsertOp::Append)
             .await?;
-        let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
-        let delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
-        extract_dml_count(&delete_batches)
+        let insert_stream = execute_stream(insert_plan, Arc::clone(&context))?;
+        let insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+
+        // Verify the insert count matches.
+        let insert_count = extract_dml_count(&insert_batches);
+        if insert_count != total_rows as u64 {
+            return Err(DataFusionError::Execution(format!(
+                "MERGE insert count mismatch: expected {total_rows} rows inserted, got {insert_count}"
+            )));
+        }
+        Ok(())
     };
-
-    // Verify the delete count matches the expected number of rows.
-    if delete_count != total_rows as u64 {
-        return Err(DataFusionError::Execution(format!(
-            "MERGE delete count mismatch: expected {total_rows} rows deleted, got {delete_count}"
-        )));
-    }
-
-    // Step 5: Insert updated rows into the target.
-    let input_exec = MemorySourceConfig::try_new_exec(&[normalized_batches], target_schema, None)?;
-    let insert_plan = target_provider
-        .insert_into(&session_state, input_exec, InsertOp::Append)
-        .await?;
-    let insert_stream = execute_stream(insert_plan, Arc::clone(&context))?;
-    let insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
-
-    // Verify the insert count matches.
-    let insert_count = extract_dml_count(&insert_batches);
-    if insert_count != total_rows as u64 {
-        return Err(DataFusionError::Execution(format!(
-            "MERGE insert count mismatch: expected {total_rows} rows inserted, got {insert_count}"
-        )));
+    // The delete and the insert are one write of a Cayenne target
+    // (`crate::provider::hand_over`): a provider opened over the target's pins
+    // between them would load the deleted rows' absence, and refuse the insert
+    // of their updated values, which a retry could not repair, since the rows
+    // it would match are gone.
+    let permit = target_provider
+        .downcast_ref::<CayenneTableProvider>()
+        .map(CayenneTableProvider::admit_write)
+        .transpose()
+        .map_err(DataFusionError::from)?;
+    match &permit {
+        Some(permit) => permit.within(legs).await?,
+        None => legs.await?,
     }
 
     // Step 6: Return the count of updated rows.

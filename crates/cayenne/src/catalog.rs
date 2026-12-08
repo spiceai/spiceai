@@ -142,6 +142,18 @@ pub enum CatalogError {
         id: String,
     },
 
+    /// A provider instance of the table that a reload has replaced asked for a
+    /// change outside any write it admitted, after the writes it admitted had
+    /// ended: the replacement has loaded the table's state, so the change
+    /// would land beside it, unseen.
+    #[snafu(display(
+        "Table '{table_name}' was reloaded while this change ran, so the change was not committed"
+    ))]
+    TableReloaded {
+        /// The table the change was for
+        table_name: String,
+    },
+
     /// IO error
     #[snafu(display("IO error: {source}"))]
     Io {
@@ -1276,6 +1288,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// Access backend-specific operations through a concrete catalog reference.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The catalog a provider instance's hand-over fence forwards to, when
+    /// this is one, and otherwise `None`. A provider opened over the catalog
+    /// handle another instance returned fences its changes against its own
+    /// admission only, and not also against the instance it may replace.
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>>;
+
     /// Commit every table publication together, or leave all tables unchanged.
     async fn commit_publications(
         &self,
@@ -1292,6 +1310,18 @@ pub trait MetadataCatalog: Send + Sync {
     /// single dataset's acknowledgement depends on. Changes to other tables may
     /// stay pending. No default, as for [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// Wait until every change this catalog has begun has finished or been
+    /// abandoned, a change whose caller stopped waiting for it included, so a
+    /// read that starts after this returns sees each such change's outcome. A
+    /// table opened over another table's pins calls it once the other's writes
+    /// have ended and before it reads the table (`crate::provider::hand_over`).
+    /// No default, as for [`Self::commit_pending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog's error when it cannot tell.
+    async fn settle_changes(&self) -> CatalogResult<()>;
 
     /// Whether this catalog commits a dataset's source position in the same
     /// record as the data it covers. When it does, a CDC write stages its

@@ -1195,3 +1195,511 @@ async fn a_durable_cdc_write_whose_rows_are_lost_after_its_position_saves_no_pos
     )
     .await;
 }
+
+/// A change batch committed in one record with its source position holds its
+/// table's write until that record has committed and the batch's rows are
+/// published, which its finalizer does after the batch is staged: a table
+/// opened over this one's pins by a reload waits for the finalizer, then
+/// serves the batch's rows. The finalizer is paused once its staged write has
+/// ended and its data and position are in the record, before the record
+/// commits, where only the batch's own admission still holds a replacement
+/// off. Released once the batch was staged, that admission let the
+/// replacement read the table before the batch's record committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloads_replacement_waits_for_a_staged_cdc_batchs_record() {
+    use arrow::{
+        array::{ListArray, StructArray},
+        buffer::OffsetBuffer,
+    };
+    use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+
+    let ctx = SessionContext::new();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("object-native catalog"),
+    );
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder("held_record")
+    );
+    let object_store_config = || cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&store),
+    };
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .with_object_store(object_store_config())
+        .create(CreateTableOptions {
+            table_name: "held_record".into(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            primary_key: vec!["id".into()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cdc_durability: CdcDurability::File,
+                deletion_mode: DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                // Written to files, the batch's rows are readable only once its
+                // finalizer publishes them, never from the catalog's state
+                // before its record commits.
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create table"),
+    );
+    let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+        TableReference::bare("held_record"),
+        Arc::clone(&table) as Arc<dyn TableProvider>,
+    ))
+    .expect("native backend");
+    let keys = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::new(vec![0_i32, 1, 2].into()),
+        Arc::new(StringArray::from(vec!["id", "id"])),
+        None,
+    )
+    .expect("keys");
+    let record = RecordBatch::try_new(
+        Arc::new(data_components::cdc::changes_schema(&table.schema())),
+        vec![
+            Arc::new(StringArray::from(vec!["c", "c"])),
+            Arc::new(keys),
+            Arc::new(StructArray::from(batch(&table, vec![1, 2]))),
+        ],
+    )
+    .expect("source changes");
+    let saver = Arc::clone(&catalog);
+    let position: runtime_acceleration::change_sink::PositionWrite = Box::pin(async move {
+        saver
+            .set_sidecar_value("spice_sys_applied_lsn/held_record", Some(b"lsn 7".to_vec()))
+            .await
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    });
+    let mut write = backend
+        .apply_cdc(
+            CdcBatch::try_new(record).expect("CDC batch"),
+            WriteOptions {
+                recovery: Recovery::Durable,
+                ..WriteOptions::default()
+            },
+            &ctx,
+            vec![position],
+        )
+        .await
+        .expect("stage the CDC batch");
+    let finalizer = write
+        .finalizer
+        .take()
+        .expect("precondition: the staged batch commits its record in its finalizer");
+
+    tokio::time::timeout(Duration::from_secs(30), table.quiesce())
+        .await
+        .expect("the first table's maintenance stops");
+    let mut pause = super::record_commit_pause::arm(table.table_id());
+    let finalizing = tokio::spawn(finalizer);
+    let paused = pause.reached().await;
+    let admitted_before_the_record_commits = table.admitted_writes_running();
+    let opening = {
+        let builder = CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .with_object_store(object_store_config())
+        .with_snapshot_dir_pins(table.snapshot_dir_pins());
+        tokio::spawn(async move { builder.open("held_record").await })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !table.is_handed_over() {
+        assert!(
+            !opening.is_finished() && std::time::Instant::now() < deadline,
+            "the replacement's open closes the first table to new writes"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The record stays uncommitted until the open ends or 5 s pass: an open
+    // that does not wait for it ends well within that once the first table is
+    // closed, having read the table without the batch.
+    let mut opening = opening;
+    let opened_while_held = tokio::time::timeout(Duration::from_secs(5), &mut opening)
+        .await
+        .ok();
+    let open_waited_for_the_record = opened_while_held.is_none();
+    pause.resume();
+    tokio::time::timeout(Duration::from_secs(30), finalizing)
+        .await
+        .expect("the finalizer ends")
+        .expect("the finalizer's task ran")
+        .expect("the batch's record commits and its rows publish");
+    let opened = match opened_while_held {
+        Some(opened) => opened,
+        None => tokio::time::timeout(Duration::from_secs(30), opening)
+            .await
+            .expect("the open ends once the record has committed"),
+    };
+    let replacement = opened
+        .expect("the open task ran")
+        .expect("open the replacement over the pins");
+    let scan = SessionContext::new();
+    scan.register_table("t", Arc::new(replacement))
+        .expect("register the replacement");
+    let ids: Vec<i64> = scan
+        .sql("SELECT id FROM t ORDER BY id")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan the replacement")
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+
+    assert!(
+        paused,
+        "precondition: the finalizer reached its record's commit"
+    );
+    assert_eq!(
+        admitted_before_the_record_commits, 1,
+        "the batch's admission is held until its record commits"
+    );
+    assert!(
+        open_waited_for_the_record,
+        "the replacement's open waits for the staged batch's record"
+    );
+    assert_eq!(ids, vec![1, 2], "the rows the replacement serves");
+    // Read back from the store by a catalog that holds nothing in memory.
+    let reopened = ObjectNativeCatalog::open_or_create_at(
+        Arc::clone(&store),
+        object_store::path::Path::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+    )
+    .await
+    .expect("reopen the object-native catalog");
+    assert_eq!(
+        reopened
+            .sidecar_value("spice_sys_applied_lsn/held_record")
+            .await
+            .expect("read the position"),
+        Some(b"lsn 7".to_vec()),
+        "the batch's position commits with its record"
+    );
+}
+
+/// A store that holds the first head write made after it is armed, once that
+/// write has landed, until the test lets it go: the write whose commit it is
+/// then pauses just after it committed.
+#[derive(Debug)]
+struct HoldsAHeadWrite {
+    inner: Arc<dyn object_store::ObjectStore>,
+    armed: parking_lot::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+impl HoldsAHeadWrite {
+    /// Hold the next head write. Returns the signal that it landed and is held,
+    /// and the sender that lets it go.
+    fn arm(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        *self.armed.lock() = Some((reached, resume_rx));
+        (reached_rx, resume)
+    }
+}
+
+impl std::fmt::Display for HoldsAHeadWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HoldsAHeadWrite")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for HoldsAHeadWrite {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let result = self.inner.put_opts(location, payload, opts).await;
+        if result.is_ok() && location.filename() == Some("head") {
+            let held = self.armed.lock().take();
+            if let Some((reached, resume)) = held {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
+        result
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A replaced scope's delete and the insert of its rows are one write of the
+/// table: a table opened over this one's pins by a reload once the delete has
+/// committed waits for the insert, then serves the scope's new rows. Admitted
+/// as two writes, the insert was refused once the replacement had taken over,
+/// and the scope's rows were gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloads_replacement_waits_for_both_legs_of_a_scope_replacement() {
+    use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+
+    let name = "scope_replacement";
+    let held = Arc::new(HoldsAHeadWrite {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        armed: parking_lot::Mutex::new(None),
+    });
+    let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&held) as _;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("object-native catalog"),
+    );
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let object_store_config = || cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&store),
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let rows = |ids: Vec<i64>, values: Vec<i64>| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(values)),
+            ],
+        )
+        .expect("rows")
+    };
+    let runtime = SessionContext::new().runtime_env();
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            Arc::clone(&runtime),
+        )
+        .with_object_store(object_store_config())
+        .create(CreateTableOptions {
+            table_name: name.into(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".into()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cdc_durability: CdcDurability::File,
+                deletion_mode: DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create table"),
+    );
+    let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+        TableReference::bare(name),
+        Arc::clone(&table) as Arc<dyn TableProvider>,
+    ))
+    .expect("native backend");
+    let sink = ChangeSink::new(backend, SessionContext::new(), &Handle::current(), 2);
+    let seeded: Vec<i64> = (0..20).collect();
+    let seed = sink
+        .reserve()
+        .await
+        .expect("capacity")
+        .submit(
+            ChangeBatch::append(
+                Arc::clone(&schema),
+                vec![rows(
+                    seeded.clone(),
+                    seeded.iter().map(|id| id * 10).collect(),
+                )],
+            )
+            .expect("append"),
+            WriteOptions::default(),
+        )
+        .expect("admit the seed")
+        .wait()
+        .await
+        .expect("seed receipt");
+    seed.published().await.expect("publish the seed");
+
+    let (reached, resume) = held.arm();
+    let replace = ChangeBatch::Replace {
+        rows: ScopedRows::try_new(
+            SetKey::from_filters(Arc::clone(&schema), &[col("id").eq(lit(5_i64))])
+                .expect("the scope"),
+            Arc::clone(&schema),
+            vec![rows(vec![5], vec![-1])],
+        )
+        .expect("the scope's new rows"),
+        lane: None,
+    };
+    let writing = tokio::spawn(async move {
+        let receipt = sink
+            .reserve()
+            .await
+            .expect("capacity")
+            .submit(replace, WriteOptions::default())
+            .expect("admit the scope replacement")
+            .wait()
+            .await?;
+        receipt.published().await
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .expect("the scope replacement commits a record")
+        .expect("the held head write signals");
+    tokio::time::timeout(Duration::from_secs(30), table.quiesce())
+        .await
+        .expect("the first table's maintenance stops");
+    let opening = {
+        let builder = CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            Arc::clone(&runtime),
+        )
+        .with_object_store(object_store_config())
+        .with_snapshot_dir_pins(table.snapshot_dir_pins());
+        tokio::spawn(async move { builder.open(name).await })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !table.is_handed_over() {
+        assert!(
+            !opening.is_finished() && std::time::Instant::now() < deadline,
+            "the replacement's open closes the first table to new writes"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    resume.send(()).expect("the head write is held");
+    let written = tokio::time::timeout(Duration::from_secs(30), writing)
+        .await
+        .expect("the scope replacement ends")
+        .expect("the scope replacement task ran");
+    let replacement = tokio::time::timeout(Duration::from_secs(30), opening)
+        .await
+        .expect("the open ends once the scope replacement has")
+        .expect("the open task ran")
+        .expect("open the replacement over the pins");
+    let scan = SessionContext::new();
+    scan.register_table("t", Arc::new(replacement))
+        .expect("register the replacement");
+    let served: Vec<(i64, i64)> = scan
+        .sql("SELECT id, v FROM t ORDER BY id")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan the replacement")
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            let values = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), values.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assert!(
+        written.is_ok(),
+        "the scope replacement commits both its delete and its insert: {written:?}"
+    );
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<(i64, i64)> = seeded
+        .iter()
+        .map(|&id| (id, if id == 5 { -1 } else { id * 10 }))
+        .collect();
+    assert_eq!(served, expected, "the rows the replacement serves");
+}

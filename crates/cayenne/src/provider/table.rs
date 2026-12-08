@@ -54,14 +54,15 @@ use super::maintenance_metrics::{
 use super::manifest::{ManifestSequenceTag, SeqPrefixPlan};
 use super::mutation_writer::AppendMutationWriter;
 use super::on_conflict::{
-    BatchValidationResult, CheckpointCorpusKeys, DeletionSinkSource, ExtractedPrimaryKeys,
-    InlineAwareDeletionSink, InlinedDataRewrite, Int64DeletionDelta, OnConflictContext,
-    OnConflictDeletionUpdate, OnConflictDeletions, OnConflictUpdate, OnConflictValidationStream,
-    PendingTombstoneDeltas, PkDeletionSnapshot, PkKeysetInvalidatingDeletionSink,
-    PreparedInsertStream, PreparedOnConflictDeletionPublish, PreparedOnConflictDurablePayload,
-    PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream, ProtectedSnapshotScan,
-    RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta, ShardedApplyBatches,
-    ShardedApplyResult, TombstoneActivation, pk_deletion_snapshot_for_strategy,
+    AdmittedDeletionSink, BatchValidationResult, CheckpointCorpusKeys, DeletionSinkSource,
+    ExtractedPrimaryKeys, InlineAwareDeletionSink, InlinedDataRewrite, Int64DeletionDelta,
+    OnConflictContext, OnConflictDeletionUpdate, OnConflictDeletions, OnConflictUpdate,
+    OnConflictValidationStream, PendingTombstoneDeltas, PkDeletionSnapshot,
+    PkKeysetInvalidatingDeletionSink, PreparedInsertStream, PreparedOnConflictDeletionPublish,
+    PreparedOnConflictDurablePayload, PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream,
+    ProtectedSnapshotScan, RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta,
+    ShardedApplyBatches, ShardedApplyResult, TombstoneActivation,
+    pk_deletion_snapshot_for_strategy,
 };
 use super::pk_deletion_mode::{AutoDeletionMode, AutoKeyTableKind, PkDeletionMode, TableStorage};
 use super::pk_index::{
@@ -625,6 +626,9 @@ pub struct CayenneCdcWrite {
     /// seam). `None` for every durable-path write (file mode, fallback, the
     /// non-pipelined path), which keep the normal per-batch committer.
     in_memory_epoch: Option<u64>,
+    /// The write's admission (see [`super::hand_over`]), held until
+    /// [`Self::finish`] has published it or this handle is dropped.
+    permit: Option<super::hand_over::WritePermit>,
 }
 
 impl CayenneCdcWrite {
@@ -637,6 +641,7 @@ impl CayenneCdcWrite {
             stats: None,
             validated_file_keys: PkDigestSet::default(),
             in_memory_epoch: None,
+            permit: None,
         }
     }
 
@@ -655,6 +660,7 @@ impl CayenneCdcWrite {
             stats: None,
             validated_file_keys: PkDigestSet::default(),
             in_memory_epoch: Some(epoch),
+            permit: None,
         }
     }
 
@@ -673,6 +679,7 @@ impl CayenneCdcWrite {
             stats: Some(stats),
             validated_file_keys,
             in_memory_epoch: None,
+            permit: None,
         }
     }
 
@@ -692,6 +699,7 @@ impl CayenneCdcWrite {
             stats: Some(stats),
             validated_file_keys,
             in_memory_epoch: None,
+            permit: None,
         }
     }
 
@@ -971,6 +979,9 @@ impl CayenneCdcWrite {
     /// position) and commits it, then runs this write's publish. Elsewhere the
     /// record commits here and the rows are published before this returns.
     async fn finish_in_one_record(mut self) -> Result<u64> {
+        // Held until the commit and publish end, in the task below when it
+        // runs in one (`super::hand_over`).
+        let permit = self.permit.take();
         let table = self.table.clone_for_write_operations();
         let (Some(prepared_append), Some(mut prepared)) = (
             self.prepared_append.take(),
@@ -1100,6 +1111,7 @@ impl CayenneCdcWrite {
         // commit that landed names.
         let table_name = table.table_name().to_string();
         tokio::spawn(async move {
+            let _permit = permit;
             let commit_start = Instant::now();
             let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows)
                 .await
@@ -3431,6 +3443,18 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired within an admitted write, so a test can take the
+    /// table over while the write runs: within an `UPDATE` before it reads
+    /// the rows it rewrites, and within a `MERGE` into the table between its
+    /// delete and its insert. Consumed on first fire.
+    #[cfg(test)]
+    test_admitted_write_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired at the start of a publication that runs in a task
+    /// of its own (a plain append's publish, a resolved append's commit), so a
+    /// test can cancel the write's caller while the publication runs.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    test_detached_publish_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after an inline flush's commit and before it lists
     /// the flushed files for scans, so a test can cancel the flush there.
     /// Consumed on first fire.
@@ -4077,6 +4101,12 @@ pub struct CayenneTableProvider {
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
     uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles>,
+    /// Whether this instance may still write: it admits each write
+    /// ([`Self::admit_write`]) until a provider opened over its pins takes the
+    /// table over (see [`super::hand_over`]). Shared by every clone, as is the
+    /// hand-over it is registered with.
+    write_admission: Arc<super::hand_over::WriteAdmission>,
+    hand_over: Arc<super::hand_over::HandOver>,
     /// The orphan sweep's age floor, in milliseconds
     /// ([`super::orphan_sweep::ORPHAN_AGE_FLOOR`] unless a test sets it).
     orphan_age_floor_ms: Arc<AtomicU64>,
@@ -4229,8 +4259,9 @@ pub struct CayenneTableProvider {
     /// `maintenance_closed` stays the flag every path checks; this only ends a
     /// wait early.
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
-    /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
-    /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
+    /// Set once by [`Self::quiesce`], or by the take-over of a provider opened
+    /// over this one's pins (see [`super::hand_over`]), and never cleared:
+    /// this instance no longer starts maintenance — compaction, the orphaned-DV and snapshot-directory
     /// sweeps, inline and mem-tier checkpoints, cold-tier promotion and GC.
     /// Shared across `clone_for_write` copies, so a detached task that holds a
     /// copy observes it too. A replacement instance opens the same table on the
@@ -4635,6 +4666,75 @@ struct ColdKeysetPlan {
     resolved_at_snapshot: Option<String>,
 }
 
+/// What a provider opens with once every instance opened over the same pins
+/// before it has stopped writing ([`super::hand_over::HandOver::take_over`]).
+struct TakenOver {
+    /// The pins the instance opens over: the replaced instance's, or new ones.
+    pins: SnapshotDirPins,
+    /// The open's turn over its pins, held until it returns.
+    opening: super::hand_over::Opening,
+    admission: Arc<super::hand_over::WriteAdmission>,
+    maintenance_closed: Arc<AtomicBool>,
+    maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The catalog, through which the instance's changes go only while its
+    /// admission lets them ([`super::hand_over::FencedCatalog`]).
+    catalog: Arc<dyn MetadataCatalog>,
+}
+
+impl TakenOver {
+    /// Stop every instance opened over `pins` from writing `table_name`, then
+    /// make this instance the one that writes it. Cancelled before those
+    /// instances' writes have ended, the take-over lets them write again. If
+    /// the open fails after this, they stay stopped: what the failed open did
+    /// may have changed the state they loaded.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when it cannot tell whether a change of a stopped
+    /// instance is still running ([`MetadataCatalog::settle_changes`]).
+    async fn take(
+        pins: Option<SnapshotDirPins>,
+        catalog: Arc<dyn MetadataCatalog>,
+        table_name: &str,
+    ) -> Result<Self> {
+        // A replacement inherits the replaced instance's pins; any other
+        // instance starts with none, and so stops no other instance.
+        let pins = pins.unwrap_or_default();
+        let maintenance_closed = Arc::new(AtomicBool::new(false));
+        let maintenance_close = Arc::new(tokio::sync::watch::channel(false).0);
+        let admission = super::hand_over::WriteAdmission::new(
+            Arc::clone(&maintenance_closed),
+            Arc::clone(&maintenance_close),
+        );
+        let opening = pins.hand_over.take_over(&admission).await;
+        // Every write and catalog change a stopped instance admitted has ended,
+        // but a change whose caller went away may still be running in the
+        // catalog (a `SQLite` transaction's `COMMIT` already on the writer
+        // thread): let it land before this instance reads the table.
+        if opening.replaced_any() {
+            #[cfg(test)]
+            pins.hand_over.report_settle();
+            catalog
+                .settle_changes()
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+        }
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(super::hand_over::FencedCatalog::new(
+            catalog,
+            Arc::clone(&admission),
+            table_name,
+        ));
+        Ok(Self {
+            pins,
+            opening,
+            admission,
+            maintenance_closed,
+            maintenance_close,
+            catalog,
+        })
+    }
+}
+
 struct CayenneTableProviderOpenOptions {
     retention_filters: Vec<Expr>,
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
@@ -4649,7 +4749,7 @@ struct CayenneTableProviderOpenOptions {
     index_persistence: IndexPersistence,
     index_word_bits: Option<u32>,
     dataset_name: Option<Arc<str>>,
-    snapshot_dir_pins: Option<SnapshotDirPins>,
+    taken_over: TakenOver,
     /// The conflict detection recorded for the partitioned table this table is a
     /// partition of, if it is one. A partition follows that table turning the check
     /// off, with the conflict action it records cleared to match, as the table's own is:
@@ -4688,8 +4788,13 @@ pub struct SnapshotDirPins {
     retired_orphans: Arc<ParkingMutex<HashMap<String, u64>>>,
     /// The files the table's writes have uploaded and no commit names yet,
     /// shared with a provider opened over these pins: a replaced provider's
-    /// writes may still be in flight, and the new one's sweeps must see them.
+    /// maintenance may still be in flight, and the new one's sweeps must see
+    /// its files.
     uncommitted: Arc<super::uncommitted_files::UncommittedFiles>,
+    /// Which instance opened over these pins writes the table: a provider
+    /// opened over them stops the instances opened before it from writing
+    /// before it loads the table's state (see [`super::hand_over`]).
+    hand_over: Arc<super::hand_over::HandOver>,
 }
 
 impl SnapshotDirPins {
@@ -4702,6 +4807,7 @@ impl SnapshotDirPins {
             && Arc::ptr_eq(&self.retired_files, &other.retired_files)
             && Arc::ptr_eq(&self.retired_orphans, &other.retired_orphans)
             && Arc::ptr_eq(&self.uncommitted, &other.uncommitted)
+            && Arc::ptr_eq(&self.hand_over, &other.hand_over)
     }
 }
 
@@ -4759,6 +4865,13 @@ impl CayenneTableProviderBuilder {
 
     /// Open the table over the pins of the instance this one replaces, so this
     /// instance's sweeps defer the directories that instance's queries still read.
+    ///
+    /// Before it reads any of the table's state, the open stops every instance
+    /// opened over these pins before it from writing: it refuses their new
+    /// writes and waits, with no bound, for the writes they admitted to end
+    /// (see [`super::hand_over`]). It also stops them from starting
+    /// maintenance; [`CayenneTableProvider::quiesce`] each first to wait for
+    /// the maintenance they are running.
     #[must_use]
     pub fn with_snapshot_dir_pins(mut self, pins: SnapshotDirPins) -> Self {
         self.snapshot_dir_pins = Some(pins);
@@ -4911,6 +5024,8 @@ impl CayenneTableProviderBuilder {
     /// Returns an error if the table cannot be found in the catalog, its lookup
     /// indexes are invalid, or the listing table cannot be created.
     pub async fn open(self, table_name: &str) -> Result<CayenneTableProvider> {
+        let taken_over = TakenOver::take(self.snapshot_dir_pins, self.catalog, table_name).await?;
+        let catalog = Arc::clone(&taken_over.catalog);
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
             time_retention_filter_builder: self.time_retention_filter_builder,
@@ -4925,13 +5040,13 @@ impl CayenneTableProviderBuilder {
             index_persistence: self.index_persistence,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
-            snapshot_dir_pins: self.snapshot_dir_pins,
+            taken_over,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
             partition_key: self.partition_key,
             existed: true,
         };
 
-        CayenneTableProvider::new_internal(table_name, self.catalog, self.runtime_env, options)
+        CayenneTableProvider::new_internal(table_name, catalog, self.runtime_env, options)
             .await
             .map_err(Into::into)
     }
@@ -4963,11 +5078,20 @@ impl CayenneTableProviderBuilder {
             options.vortex_config.memory_mode,
             &self.automatic_index_columns,
         )?;
+        // Taken over once the options are known valid, so an open refused for
+        // its options leaves the instances opened before it writing.
+        let taken_over = TakenOver::take(
+            self.snapshot_dir_pins,
+            Arc::clone(&self.catalog),
+            &table_name,
+        )
+        .await?;
+        let catalog = Arc::clone(&taken_over.catalog);
         // A create of a table the catalog holds opens it (a restart creates
         // every table again); an error reading it counts as a new table, which
         // only skips the orphan sweep at open.
-        let existed = self.catalog.get_table(&table_name).await.is_ok();
-        let _table_id = self.catalog.create_table(options).await?;
+        let existed = catalog.get_table(&table_name).await.is_ok();
+        let _table_id = catalog.create_table(options).await?;
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
             time_retention_filter_builder: self.time_retention_filter_builder,
@@ -4982,14 +5106,13 @@ impl CayenneTableProviderBuilder {
             index_persistence: self.index_persistence,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
-            snapshot_dir_pins: self.snapshot_dir_pins,
+            taken_over,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
             partition_key: self.partition_key,
             existed,
         };
 
-        CayenneTableProvider::new_internal(&table_name, self.catalog, self.runtime_env, options)
-            .await
+        CayenneTableProvider::new_internal(&table_name, catalog, self.runtime_env, options).await
     }
 }
 
@@ -8596,6 +8719,20 @@ impl CayenneTableProvider {
     /// fail to drain within [`STAGED_WRITE_DRAIN_TIMEOUT`], or when a
     /// flush/metastore step fails.
     pub async fn evolve_schema_live(&self, plan: &WideningPlan) -> Result<()> {
+        if self.table_schema().as_ref() == plan.evolved_schema.as_ref() {
+            return Ok(());
+        }
+        // The metastore update, the flushes and the swap are one write of the
+        // table (`super::hand_over`): a provider opened over this one's pins
+        // between them would load the evolved schema beside inline rows
+        // encoded with the old one. Refused before anything changed once such
+        // a provider has taken the table over.
+        let permit = self.admit_write()?;
+        permit.within(self.evolve_schema_live_admitted(plan)).await
+    }
+
+    /// [`Self::evolve_schema_live`], within its admission.
+    async fn evolve_schema_live_admitted(&self, plan: &WideningPlan) -> Result<()> {
         let current = self.table_schema();
         if current.as_ref() == plan.evolved_schema.as_ref() {
             return Ok(());
@@ -9489,6 +9626,38 @@ impl CayenneTableProvider {
         });
     }
 
+    /// Admit a write to this table, which may change it until the returned
+    /// permit drops: hold it until the write has committed or failed, the
+    /// commit of what it buffered in a deferred scope included, and run the
+    /// write within it ([`super::hand_over::WritePermit::within`]), so the
+    /// writes of this table it is made of are part of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteConflict`], before the write changed anything, once a
+    /// provider opened over this one's pins has taken the table over (see
+    /// [`super::hand_over`]): the retry reaches that provider. A write within
+    /// another of this table's admitted writes is never refused.
+    pub fn admit_write(&self) -> Result<super::hand_over::WritePermit> {
+        self.write_admission.admit(&self.table_metadata.table_name)
+    }
+
+    /// Whether a provider opened over this one's pins has taken the table
+    /// over, so this one admits no more writes.
+    #[must_use]
+    pub fn is_handed_over(&self) -> bool {
+        self.write_admission.is_closed()
+    }
+
+    /// The writes this instance has admitted that have not ended
+    /// ([`Self::admit_write`]), which a provider opened over its pins waits
+    /// for.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn admitted_writes_running(&self) -> usize {
+        self.write_admission.writes_running()
+    }
+
     /// Refuse a write once an earlier one could not learn whether its catalog
     /// transaction committed: this table's in-memory view may then miss rows the
     /// catalog holds, which only reloading the table from the catalog restores.
@@ -9598,9 +9767,19 @@ impl CayenneTableProvider {
             );
         }
 
-        let result = AppendMutationWriter::new(self, &self.context, task_context)
-            .write_cdc_pipelined(normalized, write_guard)
-            .await;
+        // Held by the returned write until it is published, and the write runs
+        // within it, so the writes it is made of are part of it.
+        let permit = self.admit_write()?;
+        let result = permit
+            .within(
+                AppendMutationWriter::new(self, &self.context, task_context)
+                    .write_cdc_pipelined(normalized, write_guard),
+            )
+            .await
+            .map(|mut cdc_write| {
+                cdc_write.permit = Some(permit);
+                cdc_write
+            });
         // Feed the dynamic auto-tuner's rolling ingest accounting: the batch's row
         // count, its delete count (the delete-fraction signal), the real ingested
         // bytes (tallied above), and the full per-batch apply wall (lock-wait +
@@ -11015,6 +11194,7 @@ impl CayenneTableProvider {
             retired_files: Arc::clone(&self.retired_file_timers),
             retired_orphans: Arc::clone(&self.retired_orphan_sizes),
             uncommitted: Arc::clone(&self.uncommitted_files),
+            hand_over: Arc::clone(&self.hand_over),
         }
     }
 
@@ -14629,11 +14809,20 @@ impl CayenneTableProvider {
             index_persistence,
             index_word_bits,
             dataset_name,
-            snapshot_dir_pins,
+            taken_over,
             partitioned_table_conflict_detection,
             partition_key,
             existed,
         } = options;
+        // `_opening` holds the open's turn over its pins until this returns.
+        let TakenOver {
+            pins: snapshot_dir_pins,
+            opening: _opening,
+            admission: write_admission,
+            maintenance_closed,
+            maintenance_close,
+            catalog: _,
+        } = taken_over;
 
         let mut table_metadata = catalog.get_table(table_name).await?;
         let partition_key = super::partition_key::resolve_stored_partition_key(
@@ -14659,10 +14848,8 @@ impl CayenneTableProvider {
         // The files this table's writers put in its storage and no commit names
         // yet (see `super::uncommitted_files`), shared with its storage for the
         // deletion vectors written through it, and with the provider this one
-        // replaces, whose writes may still be in flight.
-        let uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles> = snapshot_dir_pins
-            .as_ref()
-            .map_or_else(Arc::default, |pins| Arc::clone(&pins.uncommitted));
+        // replaces, whose maintenance may still be in flight.
+        let uncommitted_files = Arc::clone(&snapshot_dir_pins.uncommitted);
         // A table whose data path is an object-store URL reads and writes through
         // its own store, under a URL of its own (see `crate::dataset_storage`).
         // A `file://` table given no store (the `cayenne_vnext` flag off) keeps the
@@ -14870,9 +15057,6 @@ impl CayenneTableProvider {
         // append (`begin_deferred_snapshot_append`) and recover it from here.
         let force_staging_probe_on_startup = dataset_storage.is_some()
             && !crate::metastore_layout::is_object_native_data_path(&table_metadata.path);
-        // A replacement inherits the replaced instance's pins; any other
-        // instance starts with none.
-        let snapshot_dir_pins = snapshot_dir_pins.unwrap_or_default();
 
         // Register the dataset's store in the shared RuntimeEnv once during
         // construction, under the dataset's own URL. Every code path that creates a
@@ -15026,6 +15210,10 @@ impl CayenneTableProvider {
             test_post_scan_input_validation_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_admitted_write_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_detached_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_inline_flush_pre_listing_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
@@ -15211,6 +15399,8 @@ impl CayenneTableProvider {
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
+            write_admission,
+            hand_over: snapshot_dir_pins.hand_over,
             retired_snapshot_dirs: snapshot_dir_pins.retired,
             retired_file_timers: snapshot_dir_pins.retired_files,
             retired_orphan_sizes: snapshot_dir_pins.retired_orphans,
@@ -15232,8 +15422,8 @@ impl CayenneTableProvider {
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             maintenance_ticks_running: Arc::new(AtomicUsize::new(0)),
             maintenance_runtime: tokio::runtime::Handle::try_current().ok(),
-            maintenance_close: Arc::new(tokio::sync::watch::channel(false).0),
-            maintenance_closed: Arc::new(AtomicBool::new(false)),
+            maintenance_close,
+            maintenance_closed,
             orphan_dv_sweep_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             file_deletion_fence: Arc::new(tokio::sync::RwLock::new(())),
             footprint_sample_gate: Arc::new(SampleGate::default()),
@@ -17760,6 +17950,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
+            test_admitted_write_hook: Arc::clone(&self.test_admitted_write_hook),
+            #[cfg(test)]
+            test_detached_publish_hook: Arc::clone(&self.test_detached_publish_hook),
+            #[cfg(test)]
             test_inline_flush_pre_listing_hook: Arc::clone(
                 &self.test_inline_flush_pre_listing_hook,
             ),
@@ -17856,6 +18050,8 @@ impl CayenneTableProvider {
             bake_held_back_by_pending_delete: Arc::clone(&self.bake_held_back_by_pending_delete),
             mem_tier_clears: Arc::clone(&self.mem_tier_clears),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
+            write_admission: Arc::clone(&self.write_admission),
+            hand_over: Arc::clone(&self.hand_over),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
             index_run_covers: Arc::clone(&self.index_run_covers),
@@ -40768,6 +40964,26 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only admitted-write hook, if one is
+    /// installed. See [`Self::test_admitted_write_hook`].
+    #[cfg(test)]
+    pub(crate) async fn run_test_admitted_write_hook(&self) {
+        let hook = self.test_admitted_write_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only detached-publish hook, if one is
+    /// installed. See [`Self::test_detached_publish_hook`].
+    #[cfg(test)]
+    pub(crate) async fn run_test_detached_publish_hook(&self) {
+        let hook = self.test_detached_publish_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only pre-rewrite-commit hook, if one is
     /// installed. See [`Self::test_pre_rewrite_commit_hook`].
     #[cfg(test)]
@@ -45658,6 +45874,7 @@ impl CayenneTableProvider {
         if !(self.supports_in_memory_cdc_deletes() && self.has_slot_advancer()) {
             return Ok(None);
         }
+        let _permit = self.admit_write()?;
         self.ensure_no_incomplete_write().await?;
         let write_start = Instant::now();
         // Serialize with every other writer (the upsert mem path holds this
@@ -48914,6 +49131,17 @@ impl CayenneTableProvider {
     /// directly trigger a checkpoint and observe the generation bump.
     #[doc(hidden)]
     pub async fn checkpoint_inlined_data(&self) -> Result<u64> {
+        // The flush is a write of the table (`super::hand_over`): outside the
+        // object-native location it writes its files into the current snapshot,
+        // where a directory listing finds them, before its catalog change clears
+        // the inline rows they hold. So it is admitted before it writes anything,
+        // and a provider opened over this one's pins waits for it to end.
+        let permit = self.admit_write()?;
+        permit.within(self.checkpoint_inlined_data_admitted()).await
+    }
+
+    /// [`Self::checkpoint_inlined_data`], within its admission.
+    async fn checkpoint_inlined_data_admitted(&self) -> Result<u64> {
         self.ensure_publication_outcome_known()?;
         // The flush clears every inline entry, including one a write whose
         // publish waits for its commit has buffered: that write publishes first.
@@ -54590,7 +54818,7 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
-        Ok(Arc::new(DeletionExec::new(self.taint_row_count_exactness(
+        Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
                 file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
@@ -55116,7 +55344,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.write_lock),
             Arc::clone(&self.listing_fence),
         ));
-        Ok(Arc::new(DeletionExec::new(self.taint_row_count_exactness(
+        Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(PkKeysetInvalidatingDeletionSink {
                 table: self.clone_for_write(),
                 inner: sink,
@@ -55132,6 +55360,15 @@ impl CayenneTableProvider {
         Arc::new(RowCountExactnessTaintingDeletionSink {
             table: self.clone_for_write(),
             inner,
+        })
+    }
+
+    /// The sink a user `DELETE` runs: `inner`, tainting the row count's
+    /// exactness first, admitted as one write ([`AdmittedDeletionSink`]).
+    fn user_delete_sink(&self, inner: Arc<dyn DeletionSink>) -> Arc<dyn DeletionSink> {
+        Arc::new(AdmittedDeletionSink {
+            table: self.clone_for_write(),
+            inner: self.taint_row_count_exactness(inner),
         })
     }
 
@@ -55414,6 +55651,7 @@ impl CayenneTableProvider {
     ) -> datafusion_common::Result<u64> {
         let _write_guard = self.write_lock.lock().await;
         self.ensure_publication_outcome_known()?;
+        let _permit = self.admit_write()?;
         self.mark_maintained_aggregates_stale();
 
         // MERGE key-probe deletes operate on listing-table files only, so
