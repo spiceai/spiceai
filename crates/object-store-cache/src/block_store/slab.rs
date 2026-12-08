@@ -21,11 +21,10 @@ limitations under the License.
 //!   and write outside it, so writes run concurrently. Uploads and read fills
 //!   ([`Stream`]) each append to their own active slab, so a slab of blocks
 //!   written once is reclaimed without the blocks reads filled. A full slab
-//!   is sealed: once its
-//!   last reserved write completes, its index (`slab-<id>.idx`: the objects its
-//!   entries belong to, and the digest, offset, length and object of every
-//!   entry, with a CRC32C) is written to a temporary name and renamed into
-//!   place.
+//!   is sealed: once its last reserved write completes, its index
+//!   (`slab-<id>.idx`: the objects its entries belong to, and the digest,
+//!   offset, length and object of every entry, with a CRC32C) is written to
+//!   a temporary name and renamed into place.
 //! - **Open** loads every sealed slab's `.idx` (one read per slab) and scans
 //!   a slab without one (a slab active at a crash) from its start, following
 //!   entry lengths. An entry is listed only if its header, key and data CRC32C
@@ -66,11 +65,11 @@ limitations under the License.
 //!   read-frequency estimate (the oldest slab on ties), with every entry still
 //!   in them. The slabs are weighed once per call, off the async threads, and
 //!   again only once that order is used up. When no sealed slab can go, it
-//!   drops the active slab worth the least among those with no write pending,
-//!   so a cache that stopped writing can still shrink. A slab stays listed, entries and all,
-//!   until its `.dat` is gone, so a removal meanwhile still tombstones its
-//!   entries. There is no compaction (copying live entries out of a mostly
-//!   dead slab).
+//!   drops the active slab worth the least among those with no write
+//!   pending, so a cache that stopped writing can still shrink. A slab stays
+//!   listed, entries and all, until its `.dat` is gone, so a removal meanwhile
+//!   still tombstones its entries. There is no compaction (copying live
+//!   entries out of a mostly dead slab).
 //! - **CPU work runs off the async threads.** Encoding an entry and checking
 //!   its CRC32C run in the same blocking task as the file I/O.
 //! - **Objects.** The store keeps the digests of each object's resident
@@ -85,8 +84,10 @@ limitations under the License.
 //!   order across streams, and offsets within a slab follow reservation, not
 //!   admission, so neither can tell which of two versions the store admitted
 //!   when a crash beat a refused entry's tombstone. An object whose live
-//!   entries name more than one version at open keeps none of them: a miss,
-//!   never a version the store had refused.
+//!   entries name more than one version at open, in any slabs, keeps none of
+//!   them, and nor does one with two copies of a block under different
+//!   metadata: a miss, never a version the store had refused. Their entries
+//!   are tombstoned before any scanned slab's `.idx` is written.
 //! - **Format versions.** A slab written by another entry or index version
 //!   is quarantined at open: an `.idx` of another version does not verify,
 //!   and a slab without one whose first entry does not decode is dropped
@@ -814,6 +815,10 @@ fn data_verifies(file: &File, offset: u64, h: &codec::Header) -> std::io::Result
 /// written under its key. The entries after it are dropped, so they are
 /// later misses; the file still counts its whole length on disk.
 ///
+/// An object's metadata is its entries' merged; one whose entries name two
+/// versions is listed with both, so the open drops it (see
+/// [`SlabStore::assemble`]) whichever slabs hold its versions.
+///
 /// A slab whose first header is of another format version is an
 /// [`std::io::ErrorKind::InvalidData`] error, and is quarantined: another
 /// release wrote it, and nothing in it would be listed. A first entry that
@@ -824,10 +829,10 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
     let len = file.metadata()?.len();
     let page_len = HEADER_LEN as u64;
     let mut scanned = Vec::new();
-    let mut objects: HashMap<ObjectKey, (Arc<ObjectKey>, StoredMeta)> = HashMap::new();
-    // The versions each object's entries name, to drop an object that has
-    // more than one (see `versions_conflict`).
-    let mut versions: HashMap<ObjectKey, Vec<StoredMeta>> = HashMap::new();
+    // Per object: its shared key, its entries' merged metadata, and a version
+    // found to differ from it.
+    let mut objects: HashMap<ObjectKey, (Arc<ObjectKey>, StoredMeta, Option<StoredMeta>)> =
+        HashMap::new();
     let mut offset = 0u64;
     let mut page = vec![0u8; HEADER_LEN];
     while offset + page_len <= len {
@@ -851,20 +856,18 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
         if !dead.contains(&offset) {
             let slot = objects
                 .entry(object.clone())
-                .or_insert_with(|| (Arc::new(object), StoredMeta::NONE));
-            if !meta.is_empty() {
-                slot.1 = meta.clone();
-                note_version(versions.entry((*slot.0).clone()).or_default(), &meta);
+                .or_insert_with(|| (Arc::new(object), StoredMeta::NONE, None));
+            if !slot.1.same_version(&meta) {
+                slot.2.get_or_insert(meta);
+            } else if !meta.is_empty() {
+                slot.1 = slot.1.merged(&meta);
             }
-            scanned.push((
-                IdxEntry {
-                    digest: key.digest(),
-                    offset,
-                    data_len: u32::try_from(h.data_len).unwrap_or(u32::MAX),
-                    object: Arc::clone(&slot.0),
-                },
-                meta,
-            ));
+            scanned.push(IdxEntry {
+                digest: key.digest(),
+                offset,
+                data_len: u32::try_from(h.data_len).unwrap_or(u32::MAX),
+                object: Arc::clone(&slot.0),
+            });
         }
         offset += entry_len;
     }
@@ -874,43 +877,32 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
             return Err(std::io::ErrorKind::InvalidData.into());
         }
     }
-    objects.retain(|key, _| !versions.get(key).is_some_and(|v| versions_conflict(v)));
-    let out = scanned
-        .into_iter()
-        .filter_map(|(entry, meta)| {
-            objects
-                .get(&*entry.object)
-                .is_some_and(|(_, chosen)| chosen.same_version(&meta))
-                .then_some(entry)
-        })
-        .collect();
-    let metas = objects
-        .into_values()
-        .filter(|(_, m)| !m.is_empty())
-        .collect();
-    Ok(((out, metas), len))
-}
-
-/// Adds `meta` to the distinct versions an object's entries name.
-fn note_version(seen: &mut Vec<StoredMeta>, meta: &StoredMeta) {
-    if !seen.contains(meta) {
-        seen.push(meta.clone());
+    let mut metas = Vec::with_capacity(objects.len());
+    for (key, merged, other) in objects.into_values() {
+        if let Some(other) = other {
+            metas.push((Arc::clone(&key), other));
+        }
+        if !merged.is_empty() {
+            metas.push((key, merged));
+        }
     }
+    Ok(((scanned, metas), len))
 }
 
-/// True when two of `metas` name different versions. Checked pairwise:
-/// [`StoredMeta::same_version`] is not transitive (a size alone matches two
-/// different e-tags).
-fn versions_conflict(metas: &[StoredMeta]) -> bool {
-    metas
-        .iter()
-        .enumerate()
-        .any(|(i, a)| metas[i + 1..].iter().any(|b| !a.same_version(b)))
+/// One slab found at open.
+struct Loaded {
+    id: u32,
+    /// Its entries, tombstoned ones dropped.
+    entries: Vec<IdxEntry>,
+    /// The metadata of their objects; two for an object found with two
+    /// versions in a scanned slab.
+    metas: Vec<(Arc<ObjectKey>, StoredMeta)>,
+    /// Its `.dat` file's length.
+    len: u64,
+    /// Scanned for want of an `.idx`: its `.idx` is written once the open
+    /// has settled its entries.
+    scanned: bool,
 }
-
-/// One slab found at open: its number, its entries (tombstoned ones
-/// dropped), the metadata of their objects, and its `.dat` file's length.
-type Loaded = (u32, Vec<IdxEntry>, Vec<(Arc<ObjectKey>, StoredMeta)>, u64);
 
 /// Deletes a slab's files, the `.dat` first. If the `.dat` cannot be deleted,
 /// its `.idx` and `.del` stay too, so the next open quarantines it again
@@ -923,14 +915,11 @@ fn quarantine_slab(root: &Path, id: u32) {
     }
 }
 
-/// One slab's entries, tombstoned ones dropped, the metadata of their
-/// objects, and the length of its `.dat`, whether it was scanned for want of
-/// an `.idx`, and the error writing the `.idx` of a rescanned slab: the rescan
-/// is complete without it, so the slab is served and rescanned again at the
-/// next open. An `.idx` or `.del` that does not verify is an
-/// [`std::io::ErrorKind::InvalidData`] error, and the caller quarantines the
-/// slab; a file that cannot be read is any other error, and fails the open.
-fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool, Option<crate::Error>)> {
+/// One slab, from its `.idx` or by scanning its `.dat`. An `.idx` or `.del`
+/// that does not verify is an [`std::io::ErrorKind::InvalidData`] error, and
+/// the caller quarantines the slab; a file that cannot be read is any other
+/// error, and fails the open.
+fn load_slab(root: &Path, id: u32) -> Result<Loaded> {
     let idx = idx_path(root, id);
     let dat = dat_path(root, id);
     let dead = read_tombstones(root, id).context(IoSnafu {
@@ -955,7 +944,6 @@ fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool, Option<crate::Error>
         }
     };
     let indexed = from_idx.is_some();
-    let mut unindexed = None;
     let ((mut entries, metas), len) = if let Some(listed) = from_idx {
         let len = std::fs::metadata(&dat)
             .context(IoSnafu {
@@ -965,48 +953,31 @@ fn load_slab(root: &Path, id: u32) -> Result<(Loaded, bool, Option<crate::Error>
             .len();
         (listed, len)
     } else {
-        let ((entries, metas), len) = scan_slab(&dat, &dead).context(IoSnafu {
+        scan_slab(&dat, &dead).context(IoSnafu {
             action: "scan",
             path: dat,
-        })?;
-        let by_object: HashMap<&ObjectKey, &StoredMeta> =
-            metas.iter().map(|(key, meta)| (&**key, meta)).collect();
-        unindexed = write_idx(root, id, &entries, |object| {
-            by_object
-                .get(object)
-                .map(|meta| (*meta).clone())
-                .unwrap_or_default()
-        })
-        .context(IoSnafu {
-            action: "write",
-            path: idx_path(root, id),
-        })
-        .err();
-        drop(by_object);
-        ((entries, metas), len)
+        })?
     };
     if indexed && !dead.is_empty() {
         entries.retain(|entry| !dead.contains(&entry.offset));
     }
-    Ok(((id, entries, metas, len), !indexed, unindexed))
+    Ok(Loaded {
+        id,
+        entries,
+        metas,
+        len,
+        scanned: !indexed,
+    })
 }
 
-/// The slabs of `ids` that load, how many of them were scanned, and the errors
-/// writing the `.idx` of those rescanned without one being written; a slab
-/// whose files do not verify is quarantined. The first slab that could not be
-/// read is an error, and its files are left in place, since the error may
-/// pass.
-fn load_slabs(root: &Path, ids: &[u32]) -> Result<(Vec<Loaded>, u64, Vec<crate::Error>)> {
+/// The slabs of `ids` that load; a slab whose files do not verify is
+/// quarantined. The first slab that could not be read is an error, and its
+/// files are left in place, since the error may pass.
+fn load_slabs(root: &Path, ids: &[u32]) -> Result<Vec<Loaded>> {
     let mut out = Vec::with_capacity(ids.len());
-    let mut scanned = 0;
-    let mut unindexed = Vec::new();
     for &id in ids {
         match load_slab(root, id) {
-            Ok((loaded, was_scanned, error)) => {
-                out.push(loaded);
-                scanned += u64::from(was_scanned);
-                unindexed.extend(error);
-            }
+            Ok(loaded) => out.push(loaded),
             Err(crate::Error::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::InvalidData =>
             {
@@ -1015,7 +986,61 @@ fn load_slabs(root: &Path, ids: &[u32]) -> Result<(Vec<Loaded>, u64, Vec<crate::
             Err(error) => return Err(error),
         }
     }
-    Ok((out, scanned, unindexed))
+    Ok(out)
+}
+
+/// The entry index, the older copies to tombstone per slab, and the objects
+/// whose copies differ ([`index_copies`]).
+type Indexed = (
+    HashMap<Digest, Loc>,
+    BTreeMap<u32, Vec<u64>>,
+    HashSet<ObjectKey>,
+);
+
+/// The index of `loaded`'s entries, the older copies of blocks listed in
+/// more than one slab (to tombstone), and the objects with two copies of a
+/// block whose slabs record different metadata for the object.
+///
+/// Copies under the same metadata are of one version, so their bytes match
+/// and the newest slab's is kept. Copies under different metadata may hold
+/// different bytes: an upload's copy carries no version until the upload
+/// completes, so it matches any, and the slab numbers of two streams do not
+/// tell which copy was written last. Such an object keeps no entry: a miss,
+/// never another version's bytes.
+fn index_copies(loaded: &[Loaded]) -> Indexed {
+    let listed: usize = loaded.iter().map(|slab| slab.entries.len()).sum();
+    let mut index: HashMap<Digest, Loc> = HashMap::with_capacity(listed);
+    let mut superseded: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    let mut differing = HashSet::new();
+    let slab_meta = |id: u32, object: &ObjectKey| {
+        // `loaded` is sorted by slab number.
+        loaded
+            .binary_search_by_key(&id, |slab| slab.id)
+            .ok()
+            .and_then(|at| loaded.get(at))
+            .and_then(|slab| slab.metas.iter().find(|(key, _)| **key == *object))
+            .map_or(&StoredMeta::NONE, |(_, meta)| meta)
+    };
+    for slab in loaded {
+        for e in &slab.entries {
+            let old = index.insert(
+                e.digest,
+                Loc {
+                    slab: slab.id,
+                    offset: e.offset,
+                    data_len: e.data_len,
+                    object: Arc::clone(&e.object),
+                },
+            );
+            if let Some(old) = old {
+                if slab_meta(old.slab, &e.object) != slab_meta(slab.id, &e.object) {
+                    differing.insert((*e.object).clone());
+                }
+                superseded.entry(old.slab).or_default().push(old.offset);
+            }
+        }
+    }
+    (index, superseded, differing)
 }
 
 impl SlabStore {
@@ -1105,17 +1130,11 @@ impl SlabStore {
             tasks.push(tokio::task::spawn_blocking(move || load_slabs(&r, &group)));
         }
         let mut loaded = Vec::with_capacity(ids.len());
-        let mut rescanned = 0;
-        let mut unindexed = Vec::new();
         let mut unreadable = None;
         // Every load ends before the open returns, so none runs on after it.
         for t in tasks {
             match t.await.context(JoinSnafu)? {
-                Ok((group, scanned, errors)) => {
-                    loaded.extend(group);
-                    rescanned += scanned;
-                    unindexed.extend(errors);
-                }
+                Ok(group) => loaded.extend(group),
                 Err(error) => unreadable = unreadable.or(Some(error)),
             }
         }
@@ -1123,30 +1142,22 @@ impl SlabStore {
             return Err(error);
         }
         // Building the maps of a full cache of small entries takes seconds of
-        // CPU, so it runs on a blocking thread like the loads.
-        tokio::task::spawn_blocking(move || {
-            Arc::new(Self::assemble(
-                root, layout, &ids, loaded, rescanned, &unindexed,
-            ))
-        })
-        .await
-        .context(JoinSnafu)
+        // CPU, and settling the slabs writes files, so it runs on a blocking
+        // thread like the loads.
+        tokio::task::spawn_blocking(move || Arc::new(Self::assemble(root, layout, &ids, loaded)))
+            .await
+            .context(JoinSnafu)
     }
 
-    /// The store [`Self::open`] builds from the slabs `loaded` of the slab
-    /// numbers `ids`: the entry index, the object table and the slab table.
-    /// `rescanned` slabs had no `.idx`; `unindexed` are the errors writing the
-    /// `.idx` of rescanned slabs.
-    fn assemble(
-        root: PathBuf,
-        layout: Layout,
-        ids: &[u32],
-        mut loaded: Vec<Loaded>,
-        rescanned: u64,
-        unindexed: &[crate::Error],
-    ) -> Self {
-        loaded.sort_unstable_by_key(|(id, _, _, _)| *id);
+    /// The store [`Self::open_with_layout`] builds from the slabs `loaded` of
+    /// the slab numbers `ids`: the entry index, the object table and the slab
+    /// table. Entries that cannot be trusted are tombstoned first, and only
+    /// then are the `.idx` of scanned slabs written, so a crash in between
+    /// scans them again rather than listing those entries from an `.idx`.
+    fn assemble(root: PathBuf, layout: Layout, ids: &[u32], mut loaded: Vec<Loaded>) -> Self {
+        loaded.sort_unstable_by_key(|slab| slab.id);
         let mut quarantined = (ids.len() - loaded.len()) as u64;
+        let rescanned = loaded.iter().filter(|slab| slab.scanned).count() as u64;
         // Past every slab found, quarantined ones included: a slab whose
         // files could not be deleted keeps its number.
         let mut slabs = Slabs {
@@ -1154,67 +1165,63 @@ impl SlabStore {
             ..Slabs::default()
         };
 
-        // Object metadata, the newest slab's when several slabs list it. A
-        // slab's object table counts only for objects it still holds an
-        // entry of: one whose entries of the object were all removed (an
-        // overwrite's eviction) would otherwise lend the object the size and
-        // version of what it was.
-        let mut metas: HashMap<ObjectKey, StoredMeta> = HashMap::new();
-        let mut versions: HashMap<ObjectKey, Vec<StoredMeta>> = HashMap::new();
-        for (_, entries, listed, _) in &loaded {
-            let live: HashSet<&ObjectKey> = entries.iter().map(|e| &*e.object).collect();
-            for (key, meta) in listed {
-                if live.contains(&**key) {
-                    metas.insert((**key).clone(), meta.clone());
-                    note_version(versions.entry((**key).clone()).or_default(), meta);
-                }
-            }
-        }
+        // Object metadata, merged over the slabs that list it. A slab's object
+        // table counts only for objects it still holds an entry of: one whose
+        // entries of the object were all removed (an overwrite's eviction)
+        // would otherwise lend the object the size and version of what it
+        // was.
+        //
         // A crash can leave a refused entry without its tombstone, in either
         // stream's slab, so neither slab numbers nor offsets tell which
         // version the store admitted. An object whose entries name more than
-        // one version keeps none: each is tombstoned below with the
-        // superseded copies, so none comes back once the slab holding the
-        // other version is reclaimed.
-        let conflicted: HashSet<ObjectKey> = versions
-            .into_iter()
-            .filter(|(_, v)| versions_conflict(v))
-            .map(|(key, _)| key)
-            .collect();
-        let mut dead: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
-        if !conflicted.is_empty() {
-            metas.retain(|key, _| !conflicted.contains(key));
-            for (id, entries, _, _) in &mut loaded {
-                entries.retain(|entry| {
-                    let keep = !conflicted.contains(&*entry.object);
-                    if !keep {
-                        dead.entry(*id).or_default().push(entry.offset);
+        // one version keeps none: each is tombstoned below, so none comes back
+        // once the slab holding the other version is reclaimed. Comparing
+        // with the merged metadata finds every pair of versions that differ.
+        let mut metas: HashMap<ObjectKey, StoredMeta> = HashMap::new();
+        let mut conflicted: HashSet<ObjectKey> = HashSet::new();
+        for slab in &loaded {
+            let live: HashSet<&ObjectKey> = slab.entries.iter().map(|e| &*e.object).collect();
+            for (key, meta) in &slab.metas {
+                if !live.contains(&**key) {
+                    continue;
+                }
+                match metas.get_mut(&**key) {
+                    Some(seen) if !seen.same_version(meta) => {
+                        conflicted.insert((**key).clone());
                     }
-                    keep
-                });
-            }
-        }
-        let listed: usize = loaded.iter().map(|(_, entries, _, _)| entries.len()).sum();
-        let mut index: HashMap<Digest, Loc> = HashMap::with_capacity(listed);
-        // Copies of a block listed more than once (a write repeated before its
-        // older copy was tombstoned), all of one version by now: the newest
-        // slab's is kept, and the others are tombstoned below, so removing the
-        // block later removes every copy.
-        for (id, entries, _, _) in &loaded {
-            for e in entries {
-                let old = index.insert(
-                    e.digest,
-                    Loc {
-                        slab: *id,
-                        offset: e.offset,
-                        data_len: e.data_len,
-                        object: Arc::clone(&e.object),
-                    },
-                );
-                if let Some(old) = old {
-                    dead.entry(old.slab).or_default().push(old.offset);
+                    Some(seen) => *seen = seen.merged(meta),
+                    None => {
+                        metas.insert((**key).clone(), meta.clone());
+                    }
                 }
             }
+        }
+        let mut dead: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        let mut index: HashMap<Digest, Loc>;
+        loop {
+            if !conflicted.is_empty() {
+                metas.retain(|key, _| !conflicted.contains(key));
+                for slab in &mut loaded {
+                    slab.entries.retain(|entry| {
+                        let keep = !conflicted.contains(&*entry.object);
+                        if !keep {
+                            dead.entry(slab.id).or_default().push(entry.offset);
+                        }
+                        keep
+                    });
+                }
+            }
+            let (built, superseded, differing) = index_copies(&loaded);
+            index = built;
+            if differing.is_empty() {
+                for (id, offsets) in superseded {
+                    dead.entry(id).or_default().extend(offsets);
+                }
+                break;
+            }
+            // Dropping the objects whose copies differ leaves no copies of
+            // theirs, so the next pass finds none.
+            conflicted = differing;
         }
         if !dead.is_empty() {
             // A slab whose dropped entries cannot be tombstoned is
@@ -1228,10 +1235,34 @@ impl SlabStore {
             }
             if !failed.is_empty() {
                 quarantined += failed.len() as u64;
-                loaded.retain(|(id, _, _, _)| !failed.contains(id));
+                loaded.retain(|slab| !failed.contains(&slab.id));
                 index.retain(|_, loc| !failed.contains(&loc.slab));
             }
         }
+        // A scanned slab whose `.idx` cannot be written is served from the
+        // scan, and scanned again at the next open.
+        let unindexed: Vec<crate::Error> = loaded
+            .iter()
+            .filter(|slab| slab.scanned)
+            .filter_map(|slab| {
+                let by_object: HashMap<&ObjectKey, &StoredMeta> = slab
+                    .metas
+                    .iter()
+                    .map(|(key, meta)| (&**key, meta))
+                    .collect();
+                write_idx(&root, slab.id, &slab.entries, |object| {
+                    by_object
+                        .get(object)
+                        .map(|meta| (*meta).clone())
+                        .unwrap_or_default()
+                })
+                .context(IoSnafu {
+                    action: "write",
+                    path: idx_path(&root, slab.id),
+                })
+                .err()
+            })
+            .collect();
         let mut live: HashMap<u32, u64> = HashMap::new();
         let mut resident = 0u64;
         // Entries of one object in one slab share that slab's key: gather the
@@ -1263,11 +1294,14 @@ impl SlabStore {
             }
         }
         let mut disk = 0u64;
-        for (id, entries, _, file_len) in loaded {
+        for Loaded {
+            id, entries, len, ..
+        } in loaded
+        {
             // A reopened slab is sealed; its size on disk is its file's
             // length, holes, a torn tail and a larger earlier slab size
             // included.
-            let reserved_end = file_len;
+            let reserved_end = len;
             disk += reserved_end;
             slabs.map.insert(
                 id,
@@ -1716,6 +1750,8 @@ impl SlabStore {
         // is gone, a removal still finds the entries and tombstones them, so
         // none comes back at the next open if the delete fails or the process
         // dies first.
+        // A slab whose files stay is left sealed, for a later reclaim; if it
+        // was active it has no `.idx` yet, and the close writes it.
         if let Err(e) = self.drop_files(id).await {
             self.disk.abort_free(size);
             if let Some(s) = self.slabs.lock().map.get_mut(&id) {
@@ -2536,25 +2572,28 @@ impl BlockStore for SlabStore {
         }
     }
 
-    /// Seals every stream's active slab and writes its `.idx` once its
-    /// writes finish, so a clean reopen reads indexes only.
+    /// Seals every stream's active slab and writes the `.idx` of each sealed
+    /// slab without one once its writes finish (an active slab, or one whose
+    /// reclaim could not remove its files), so a clean reopen reads indexes
+    /// only.
     async fn close(&self) -> Result<()> {
-        let ready: Vec<ReadyIdx> = {
+        let ready: Vec<(u32, Arc<Vec<IdxEntry>>)> = {
             let mut slabs = self.slabs.lock();
-            let active = std::mem::take(&mut slabs.active);
-            active
-                .into_iter()
-                .flatten()
-                .map(|id| {
-                    let s = slabs.map.get_mut(&id)?;
+            for id in std::mem::take(&mut slabs.active).into_iter().flatten() {
+                if let Some(s) = slabs.map.get_mut(&id) {
                     s.seal();
-                    s.take_ready(id)
-                })
+                }
+            }
+            slabs
+                .map
+                .iter_mut()
+                .filter(|(_, s)| !s.reclaiming)
+                .filter_map(|(id, s)| s.take_ready(*id))
                 .collect()
         };
         let mut first_err = Ok(());
         for ready in ready {
-            let persisted = self.persist_idx(ready).await;
+            let persisted = self.persist_idx(Some(ready)).await;
             first_err = first_err.and(persisted);
         }
         first_err

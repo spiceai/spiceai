@@ -1365,16 +1365,16 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let entry = entry_len(tuning.block_bytes);
+        let block = tuning.block_bytes;
         let upload_slab_bytes = tuning.slab_bytes.map_or_else(
-            || slab_bytes(config.budget_bytes, tuning.block_bytes),
-            |bytes| bytes.max(entry),
+            || slab_bytes(config.budget_bytes, block),
+            |bytes| aligned_slab_bytes(bytes, block),
         );
         let layout = Layout {
             upload_slab_bytes,
             fill_slab_bytes: tuning
                 .fill_slab_bytes
-                .map_or(upload_slab_bytes, |bytes| bytes.max(entry)),
+                .map_or(upload_slab_bytes, |bytes| aligned_slab_bytes(bytes, block)),
             one_stream: tuning.streams == 1,
         };
         let store = SlabStore::open_with_layout(&config.dir, layout).await?;
@@ -3435,6 +3435,21 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
             reason: format!("{} write streams; 1 or 2 are supported", tuning.streams),
         }
     );
+    // Room for a slab to reclaim beside each stream's active one.
+    let largest = config.budget_bytes / tuning.streams.max(1) as u64;
+    ensure!(
+        tuning
+            .slab_bytes
+            .into_iter()
+            .chain(tuning.fill_slab_bytes)
+            .all(|bytes| bytes <= largest),
+        InvalidConfigSnafu {
+            reason: format!(
+                "a slab size override must be at most {largest} bytes: the budget over {} write streams",
+                tuning.streams
+            ),
+        }
+    );
     ensure!(
         !tuning.budget_check_interval.is_zero()
             && tuning
@@ -3454,10 +3469,16 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
 /// reclaim freeing an eighth.
 #[cfg(unix)]
 fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
-    let entry = entry_len(block_bytes);
     let eighth = (budget / 8).min(crate::block_store::slab::DEFAULT_SLAB_BYTES);
-    let aligned = eighth - eighth % HEADER_LEN as u64;
-    aligned.max(entry)
+    aligned_slab_bytes(eighth, block_bytes)
+}
+
+/// `bytes` down to a whole number of 4 KiB pages, at least one entry of
+/// `block_bytes`.
+#[cfg(unix)]
+fn aligned_slab_bytes(bytes: u64, block_bytes: u64) -> u64 {
+    let aligned = bytes - bytes % HEADER_LEN as u64;
+    aligned.max(entry_len(block_bytes))
 }
 
 #[cfg(test)]
@@ -3472,6 +3493,31 @@ mod tests {
         }
     }
 
+    /// A slab size override must leave room for another slab beside each
+    /// active one: at most half the budget with two streams, the whole
+    /// budget with one.
+    #[test]
+    fn slab_size_overrides_are_bounded_by_the_budget() {
+        let config = NodeCacheConfig::new("/nonexistent", 64 << 20);
+        let check = |streams: usize, slab: Option<u64>, fill: Option<u64>| {
+            validate(
+                &config,
+                &Tuning {
+                    streams,
+                    slab_bytes: slab,
+                    fill_slab_bytes: fill,
+                    ..Tuning::default()
+                },
+            )
+            .is_ok()
+        };
+        assert!(check(2, Some(32 << 20), Some(32 << 20)));
+        assert!(!check(2, Some((32 << 20) + 4096), None));
+        assert!(!check(2, None, Some((32 << 20) + 4096)));
+        assert!(check(1, Some(64 << 20), None));
+        assert!(!check(1, Some((64 << 20) + 4096), None));
+    }
+
     /// Each stream's slab is an eighth of the budget, at most 256 MiB and at
     /// least one entry, on 4 KiB pages: a 1 GiB budget gets 128 MiB slabs.
     #[test]
@@ -3482,6 +3528,8 @@ mod tests {
         assert_eq!(slab_bytes(64 << 20, block), 8 << 20);
         assert_eq!(slab_bytes((64 << 20) + 4095, block), 8 << 20);
         assert_eq!(slab_bytes(1 << 20, block), entry_len(block));
+        assert_eq!(aligned_slab_bytes((8 << 20) + 4095, block), 8 << 20);
+        assert_eq!(aligned_slab_bytes(4096, block), entry_len(block));
     }
 
     /// An entry write of another version than the object's resident blocks,
