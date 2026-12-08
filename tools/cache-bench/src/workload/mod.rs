@@ -152,6 +152,17 @@ pub struct Common {
     /// streamed chunks ahead; off: one block per GET, one GET in flight.
     #[arg(long, value_enum, default_value = "on")]
     pub merge: OnOff,
+    /// Uploaded bytes held for write-through before uploads go uncached, MiB;
+    /// default: the shipped 256.
+    #[arg(long)]
+    pub write_through_backlog_mib: Option<u64>,
+    /// Read fills queued for their entry writes, in blocks; default: the
+    /// shipped 32 GETs' worth.
+    #[arg(long)]
+    pub write_queue: Option<usize>,
+    /// Entry writes running at once; default: the shipped 4.
+    #[arg(long)]
+    pub concurrent_writes: Option<usize>,
     /// A planted regression, to show a suite can detect it.
     #[arg(long, value_enum, default_value = "none")]
     pub canary: Canary,
@@ -188,6 +199,15 @@ impl Common {
             },
             ..Tuning::default()
         };
+        if let Some(m) = self.write_through_backlog_mib {
+            t.write_through_backlog_bytes = m * MIB;
+        }
+        if let Some(n) = self.write_queue {
+            t.write_queue = n;
+        }
+        if let Some(n) = self.concurrent_writes {
+            t.concurrent_writes = n;
+        }
         if self.merge == OnOff::Off {
             t.max_get_bytes = t.block_bytes;
             t.gets_in_flight = 1;
@@ -210,6 +230,9 @@ impl Common {
             "write_through": on(self.write_through),
             "single_flight": on(self.single_flight),
             "merge": on(self.merge),
+            "write_through_backlog_mib": self.write_through_backlog_mib,
+            "write_queue": self.write_queue,
+            "concurrent_writes": self.concurrent_writes,
             "canary": match self.canary {
                 Canary::None => "none",
                 Canary::SlowRead => "slow-read",
@@ -1235,5 +1258,48 @@ pub async fn main(kind: Kind) -> Result<()> {
         Kind::ScanHot(a) => scan_hot::run(a).await,
         Kind::Mix(a) => mix::run(a).await,
         Kind::Replay(a) => replay::run(a).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        c: Common,
+    }
+
+    /// The write-path knobs reach the cache's tuning, and their absence
+    /// leaves the shipped values.
+    #[test]
+    fn write_path_knobs_reach_the_tuning() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["t"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv).expect("arguments").c.tuning()
+        };
+        let t = parse(&[
+            "--write-through-backlog-mib",
+            "512",
+            "--write-queue",
+            "64",
+            "--concurrent-writes",
+            "8",
+        ]);
+        assert_eq!(t.write_through_backlog_bytes, 512 * MIB);
+        assert_eq!(t.write_queue, 64);
+        assert_eq!(t.concurrent_writes, 8);
+        let shipped = Tuning::default();
+        let t = parse(&[]);
+        assert_eq!(
+            t.write_through_backlog_bytes,
+            shipped.write_through_backlog_bytes
+        );
+        assert_eq!(t.write_queue, shipped.write_queue);
+        assert_eq!(t.concurrent_writes, shipped.concurrent_writes);
     }
 }

@@ -194,6 +194,9 @@ so queueing is understated.
 | `--write-through on\|off` | `on` | `off`: uploads through the cache are not copied into it |
 | `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |
 | `--merge on\|off` | `on` | `off`: one block per GET and one GET in flight (no merging of adjacent misses, no read-ahead) |
+| `--write-through-backlog-mib` | 256 | uploaded bytes held for write-through; past it an upload's bytes are not cached |
+| `--write-queue` | 256 (blocks) | read fills queued for their entry writes; past it a GET's fills are dropped |
+| `--concurrent-writes` | 4 | entry writes running at once |
 
 They set `object_store_cache::testing::Tuning` (feature `test-util`); the
 defaults are the shipped behaviour. This crate enables `test-util` on
@@ -228,7 +231,7 @@ One JSON line per run and phase:
 | `bin_sha256` | SHA-256 of the binary that ran, so arms built differently never share an identity |
 | `run_end` | `true` on the run's last line, written once it finished without wrong reads, panics or failed writes |
 | `git`, `src` | the workspace commit and this crate's source hash |
-| `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, canary) |
+| `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, write-through backlog, write queue, concurrent writes, canary) |
 | `phase`, `secs` | |
 | `classes.<class>` | per request class (`lookup`, `fresh`, `analytical`, `query`, `scan`, `upload`, `metadata`): `offered` (requests sent), `completed` (= `n`, the latency samples), `errors` (of them `errors_not_found`), `timeouts`, `panicked`, `unfinished` (none of these when the line was written); `offered_rps` over the span of due times and `achieved_rps` over the span of completions (neither counts drain or settle; null below two requests; meaningful for the open-loop classes `lookup`, `query`, `upload`, not for the closed-loop `scan` and `analytical` reads, sent as soon as one in flight ends); `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`; `send_late_p99_ms`, `send_late_max_ms` (how late the load generator sent requests after they were due); `mib` |
 | `store_gets`, `store_get_bytes`, `store_heads`, `store_puts`, `store_put_bytes` | requests that reached the store in the phase |
