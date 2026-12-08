@@ -3764,11 +3764,17 @@ impl ExecutionPlan for HttpExec {
                         }
 
                         let num_rows = content_rows.len();
-                        // A request value the query filtered on stays on every page's rows,
-                        // so the filter `DataFusion` applies again keeps them.
+                        // `pagination_query_params` adds to every page's query, the first one
+                        // too, so rows carry the query the scan asked for, which a
+                        // `request_query` filter compares against.
+                        let row_query = if config.query_params.is_some() {
+                            state.query.as_deref().or(state.last_page_query.as_deref())
+                        } else {
+                            state.last_page_query.as_deref()
+                        };
                         let batch = exec.create_batch_from_rows(
-                            state.path.as_deref().or(state.last_page_path.as_deref()),
-                            state.query.as_deref().or(state.last_page_query.as_deref()),
+                            state.last_page_path.as_deref(),
+                            row_query,
                             state.body.as_deref(),
                             state.request_headers.as_deref(),
                             &content_rows,
@@ -3858,8 +3864,8 @@ struct PaginationState {
     request_headers: Option<String>,
     limit: Option<usize>,
     done: bool,
-    /// The path and query of the most recent page fetch, for the `request_path` and
-    /// `request_query` columns of a request value the query did not filter on.
+    /// The actual path/query used for the most recent page fetch.
+    /// Used to populate accurate `request_path`/`request_query` columns.
     last_page_path: Option<String>,
     last_page_query: Option<String>,
     recent_page_urls: VecDeque<String>,
@@ -9828,8 +9834,9 @@ mod tests {
         );
     }
 
-    /// Every page's rows carry the `request_query` the query filtered on, not the
-    /// page's own query string, so the filter `DataFusion` applies again keeps them.
+    /// With `pagination_query_params`, every page's rows carry the `request_query` the
+    /// query filtered on, not the page's own query string, so the filter `DataFusion`
+    /// applies again keeps them.
     #[tokio::test]
     async fn test_query_param_pagination_rows_keep_the_request_query_filter_value() {
         use datafusion::arrow::array::AsArray;
