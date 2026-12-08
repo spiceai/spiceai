@@ -81,7 +81,13 @@ fn batch() -> TestResult<RecordBatch> {
 
     let ids: Vec<i64> = (0..CUSTOMER_ROWS).collect();
     let amts: Vec<i128> = (0..rows)
-        .map(|row| if row + 1 == rows { last_amt } else { common_amt })
+        .map(|row| {
+            if row + 1 == rows {
+                last_amt
+            } else {
+                common_amt
+            }
+        })
         .collect();
     let bigs: Vec<Option<i128>> = (0..rows)
         .map(|row| match row {
@@ -150,7 +156,10 @@ async fn assert_served_avg_matches_scan(
         served, scanned,
         "avg({column}) folded from statistics must equal the scan"
     );
-    assert_eq!(scanned, expected, "avg({column}) must be the exact truncated quotient");
+    assert_eq!(
+        scanned, expected,
+        "avg({column}) must be the exact truncated quotient"
+    );
     Ok(())
 }
 

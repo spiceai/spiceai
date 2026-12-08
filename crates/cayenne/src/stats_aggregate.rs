@@ -898,10 +898,7 @@ mod tests {
     fn declines_decimal_avg_when_the_sum_is_not_a_decimal() {
         let exec = decimal_avg_aggregate(15, 2);
         assert_eq!(
-            folded_scalar(
-                &exec,
-                &decimal_stats(2, 0, ScalarValue::Float64(Some(1.5)))
-            ),
+            folded_scalar(&exec, &decimal_stats(2, 0, ScalarValue::Float64(Some(1.5)))),
             None
         );
     }
