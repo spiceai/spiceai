@@ -42,7 +42,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use object_store_cache::testing::{self, Eviction, ReadHook, Tuning};
+use object_store_cache::testing::{self, Eviction, ReadHook, Tuning, WritePath};
 use object_store_cache::{NodeCache, NodeCacheConfig, NodeCacheStats, Space};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -327,8 +327,8 @@ pub async fn upload(
 pub enum C {
     /// Point reads.
     Lookup,
-    /// Point reads of a file uploaded through the cache moments before
-    /// (`mix`: table `f`'s newest files), mostly its first reads.
+    /// The first read of a file uploaded through the cache (`mix`: table
+    /// `f`); the phase line records the file's age at that read.
     Fresh,
     /// Multi-block reads of an analytical query.
     Analytical,
@@ -461,6 +461,8 @@ impl Class {
 #[derive(Default)]
 pub struct Phase {
     classes: [Class; CLASSES.len()],
+    /// Per `fresh` read, µs from its file's commit to the read.
+    fresh_age_us: Mutex<Vec<u64>>,
     inflight: AtomicU64,
     idle: Notify,
     extra: Mutex<Map<String, Value>>,
@@ -475,6 +477,13 @@ impl Phase {
     /// Adds a field to the phase's line.
     pub fn note(&self, key: &str, v: Value) {
         self.extra.lock().insert(key.to_string(), v);
+    }
+
+    /// Records a `fresh` read's file age: the time since its commit.
+    pub fn record_fresh_age(&self, age: Duration) {
+        self.fresh_age_us
+            .lock()
+            .push(u64::try_from(age.as_micros()).unwrap_or(u64::MAX));
     }
 
     /// Adds `n` to a counter field of the phase's line.
@@ -591,6 +600,9 @@ struct Counters {
     at: Instant,
     remote: Snapshot,
     cache: Option<(Arc<NodeCache>, NodeCacheStats)>,
+    /// The cache's write-path diagnostics, taken at a phase line's end only:
+    /// a take drains the backlog peak and the commit samples.
+    write_path: Option<WritePath>,
 }
 
 /// Request tasks that panicked, across the run; a run with any fails.
@@ -811,6 +823,7 @@ impl Env {
             at: Instant::now(),
             remote: self.remote.stats.counters(),
             cache: self.cache.as_ref().map(|c| (Arc::clone(c), c.stats())),
+            write_path: None,
         }
     }
 
@@ -848,15 +861,19 @@ impl Env {
                 None => None,
             };
             let drained = ph.drained(limit).await;
-            let end = Counters {
+            let mut end = Counters {
                 at: Instant::now(),
                 remote: remote.stats.counters(),
                 cache: start
                     .cache
                     .as_ref()
                     .map(|(c, _)| (Arc::clone(c), c.stats())),
+                write_path: start
+                    .cache
+                    .as_ref()
+                    .map(|(c, _)| testing::take_write_path(c)),
             };
-            let later = prev.filter(|p| p.at > start.at);
+            let later = prev.clone().filter(|p| p.at > start.at);
             let base_remote = later.as_ref().map_or(start.remote, |p| p.remote);
             let base_cache = match (&later, &start.cache) {
                 (
@@ -885,6 +902,40 @@ impl Env {
                 _ => Value::Null,
             };
             line.insert("cache".into(), cache);
+            // Takes run one phase line after another, so each phase's counts
+            // run from the previous take of the same cache.
+            let wp_base = prev
+                .as_ref()
+                .filter(|p| match (&p.cache, &end.cache) {
+                    (Some((pc, _)), Some((c, _))) => Arc::ptr_eq(pc, c),
+                    _ => false,
+                })
+                .and_then(|p| p.write_path.clone())
+                .unwrap_or_default();
+            let wp = match (end.write_path.as_mut(), line.get("cache")) {
+                (Some(wp), Some(cache)) => write_path_line(wp, &wp_base, cache),
+                _ => Value::Null,
+            };
+            line.insert("write_path".into(), wp);
+            let mut ages: Vec<f64> = ph
+                .fresh_age_us
+                .lock()
+                .iter()
+                .map(|v| fl(*v) / 1000.0)
+                .collect();
+            if ph.class(C::Fresh).scheduled.load(Ordering::Relaxed) > 0 {
+                ages.sort_by(f64::total_cmp);
+                line.insert(
+                    "fresh_age".into(),
+                    json!({
+                        "n": ages.len(),
+                        "p50_ms": ages.get(ages.len() / 2),
+                        "p99_ms": pct(&ages, 0.99),
+                        "max_ms": ages.last(),
+                    }),
+                );
+                line.insert("fresh_store_reads".into(), json!(0));
+            }
             let mut classes = Map::new();
             for (i, (_, n)) in CLASSES.iter().enumerate() {
                 if ph.classes[i].scheduled.load(Ordering::Relaxed) > 0 {
@@ -1071,6 +1122,48 @@ impl Env {
             c.wait_idle().await;
         }
     }
+}
+
+/// The phase's write-path diagnostics: drops by site since `base` (`other`:
+/// queue-full drops no site claims), the backlog now and at its peak, upload
+/// lane waits, and commit-to-insert latency. Moves the commit samples out of
+/// `wp`, so the next phase's base keeps only counts.
+fn write_path_line(wp: &mut WritePath, base: &WritePath, cache: &Value) -> Value {
+    let d = |a: u64, b: u64| a.saturating_sub(b);
+    let fill = d(wp.dropped_fill_queue_bytes, base.dropped_fill_queue_bytes);
+    let backlog = d(
+        wp.dropped_backlog_full_bytes,
+        base.dropped_backlog_full_bytes,
+    );
+    let gap = d(
+        wp.dropped_partial_after_gap_bytes,
+        base.dropped_partial_after_gap_bytes,
+    );
+    let queue_full = cache
+        .get("dropped_queue_full_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut lat: Vec<f64> = std::mem::take(&mut wp.commit_to_insert_us)
+        .into_iter()
+        .map(|v| fl(v) / 1000.0)
+        .collect();
+    lat.sort_by(f64::total_cmp);
+    json!({
+        "dropped_fill_queue_bytes": fill,
+        "dropped_backlog_full_bytes": backlog,
+        "dropped_partial_after_gap_bytes": gap,
+        "dropped_other_queue_full_bytes": queue_full.saturating_sub(fill + backlog + gap),
+        "backlog_held_bytes": wp.backlog_held_bytes,
+        "backlog_peak_bytes": wp.backlog_peak_bytes,
+        "upload_lane_waits": d(wp.upload_lane_waits, base.upload_lane_waits),
+        "upload_lane_wait_ms": fl(d(wp.upload_lane_wait_us, base.upload_lane_wait_us)) / 1000.0,
+        "commit_to_insert": {
+            "n": lat.len(),
+            "p50_ms": lat.get(lat.len() / 2),
+            "p99_ms": pct(&lat, 0.99),
+            "max_ms": lat.last(),
+        },
+    })
 }
 
 fn cache_delta(s: &NodeCacheStats, s0: &NodeCacheStats) -> Value {

@@ -144,11 +144,17 @@ The layout study's mixed workload. At `--size-scale 1`:
 | `b` | 8 × 64 MiB | lookups, analytical reads (1 of 3 queries) |
 | `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
 | `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` (15) by uploads through the cache, then the old generation evicted (`evict_unreferenced`) and deleted |
-| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups on the newest 16, class `fresh` (mostly first reads after a commit) |
+| `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, through the cache; lookups read the newest file not read yet (class `fresh`), else one of the newest 16 (class `lookup`) |
 | `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
 
 Lookups at `--lookup-rate` (2,000/s) pick one of `b c d e f g` uniformly and a
-file 90 % of the time in its first quarter; sizes follow the recorded mix (62 %
+file 90 % of the time in its first quarter; a pick of `f` reads the newest
+committed file no lookup has read yet, class `fresh` (its age since the
+commit is recorded, `fresh_age`), and only when every file was read, one of
+the 16 newest, class `lookup`. So `fresh` is each file's first read whatever
+the write rate, and repeat reads of `f` count as `lookup`: `lookup` rows of
+`mix` results written before this change (when `fresh` was any read of the 16
+newest) are not comparable with later ones; sizes follow the recorded mix (62 %
 4–64 KiB, 35 % 64 KiB–1 MiB, 3 % 1–8 MiB), or 4–64 KiB with `--lookup-sizes
 small`. Analytical queries at `--query-rate` (0.5/s) read 4 runs of 1–16 MiB
 per file of their table, 8 in flight; class `query` is the whole query, class
@@ -233,7 +239,7 @@ One JSON line per run and phase:
 | `git`, `src` | the workspace commit and this crate's source hash |
 | `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, write-through backlog, write queue, concurrent writes, canary) |
 | `phase`, `secs` | |
-| `classes.<class>` | per request class (`lookup`, `fresh`, `analytical`, `query`, `scan`, `upload`, `metadata`): `offered` (requests sent), `completed` (= `n`, the latency samples), `errors` (of them `errors_not_found`), `timeouts`, `panicked`, `unfinished` (none of these when the line was written); `offered_rps` over the span of due times and `achieved_rps` over the span of completions (neither counts drain or settle; null below two requests; meaningful for the open-loop classes `lookup`, `query`, `upload`, not for the closed-loop `scan` and `analytical` reads, sent as soon as one in flight ends); `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`; `send_late_p99_ms`, `send_late_max_ms` (how late the load generator sent requests after they were due); `mib` |
+| `classes.<class>` | per request class (`lookup`, `fresh`, `analytical`, `query`, `scan`, `upload`, `metadata`): `offered` (requests sent), `completed` (= `n`, the latency samples), `errors` (of them `errors_not_found`), `timeouts`, `panicked`, `unfinished` (none of these when the line was written); `offered_rps` over the span of due times and `achieved_rps` over the span of completions (neither counts drain or settle; null below two requests; meaningful for the open-loop classes `lookup`, `fresh`, `query`, `upload`, not for the closed-loop `scan` and `analytical` reads, sent as soon as one in flight ends); `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`; `send_late_p99_ms`, `send_late_max_ms` (how late the load generator sent requests after they were due); `mib` |
 | `store_gets`, `store_get_bytes`, `store_heads`, `store_puts`, `store_put_bytes` | requests that reached the store in the phase |
 | `refetched_blocks`, `refetched_bytes` | of those GETs, blocks an earlier GET had fetched |
 | `cache` | the cache's counters in the phase (`null` on `--arm none`): `accesses`, `hits`, `hit_ratio` (blocks), `fetched_bytes`, `inserted_read_bytes`, `inserted_write_bytes`, `evicted_size_bytes`, `evicted_unreferenced_bytes`, `dropped_queue_full_bytes`, `dropped_no_room_bytes`, `dropped_changed_bytes`, errors and timeouts by kind; and at the phase's end `resident_bytes`, `used_bytes`, `capacity_bytes`, `entries` |
@@ -242,6 +248,8 @@ One JSON line per run and phase:
 | `run_canary_planted` | `--canary slow-read`, run-wide so far: `reads` delayed, `mean_us` and `max_us` of the delay actually planted (`null` without the canary) |
 | `open_secs` | `restart` phases: the reopen |
 | `table_e_refreshes_failed` | `mix`: refreshes not published because an upload failed |
+| `fresh_age`, `fresh_store_reads`, `fresh_never_read` | `mix`, with `fresh` reads: the files' age at their first read (`n`, `p50_ms`, `p99_ms`, `max_ms`); first reads that reached the store (a GET of the file; a repeat read racing the first can add one); committed files dropped unread after 4,096 waited |
+| `write_path` | the cache's write path in the phase (`null` on `--arm none`), from `object_store_cache::testing::take_write_path` (feature `test-util`; no metric or log carries it): queue-full drops by where (`dropped_fill_queue_bytes`: a read's fills, the fill queue full; `dropped_backlog_full_bytes`: uploaded bytes, the write-through backlog full; `dropped_partial_after_gap_bytes`: the rest of a block a backlog gap cut short; `dropped_other_queue_full_bytes`: the cache's queue-full count less those three, 0 unless a site is missed), `backlog_held_bytes` at the phase's end and `backlog_peak_bytes` since the previous phase's line, `upload_lane_waits` and `upload_lane_wait_ms` (upload blocks that found the upload lane, 64 blocks, full), and `commit_to_insert` (per upload whose last block was inserted: `n`, `p50_ms`, `p99_ms`, `max_ms` from the store's answer to that insert) |
 | `bulk_deletes_not_replayed`, `role`, `requests` | `replay` |
 
 A phase's line is written once the requests scheduled in it end, so a slow
@@ -303,13 +311,19 @@ repetition, one fresh process per run, into
 - **Wrong reads**: anything but 0 invalidates the results.
 - **PROBLEMS** (at the end): wrong reads in any line; `a14` opens whose
   digest differs from the `modeled` arm's, or that have no `modeled` run to
-  check against; lines missing a field a correctness check reads; and runs
+  check against; lines missing a field a correctness check reads; lines whose
+  `bin_sha256` is `unknown` (the binary could not be hashed); and runs
   `suite.toml` plans (arm, step, repetition) with no complete result (a run
   is complete with its `run_end` line). `report` still prints the report and
   then exits 1. A run with wrong reads itself fails, so `suite` stops at that
   run and writes no report; `report` on its directory then shows why.
 - **Tail latency and counters**: per workload group, phase, class, arm and
   repetition.
+- **Write path** (lines with `write_path`): per phase, arm and repetition,
+  MiB inserted from uploads, queue-full drops by where, the backlog at the
+  end and its peak, upload-lane waits, commit → insert P50/P99, and `fresh`
+  first reads with their age and how many reached the store. Values only, no
+  verdicts.
 - **Comparisons**: per phase, class and metric (P99, P99.9 when it has 10,000
   samples, max, refetched MiB, store GETs, P50; timeouts, errors not found
   and other, panicked, unfinished requests, undrained phases), each arm's

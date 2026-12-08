@@ -273,6 +273,7 @@ pub fn render(
         }
     }
     problems.extend(absent_fields(&rows));
+    problems.extend(unknown_binaries(&rows));
     // `run_wrong_reads` is run-wide so far: the largest line of a run is its
     // total, and runs add up.
     let mut per_run: BTreeMap<String, u64> = BTreeMap::new();
@@ -414,6 +415,7 @@ pub fn render(
         .collect();
     compare_section(&mut o, &values, &reference, &reps)?;
     a14_section(&mut o, &rows)?;
+    write_path_section(&mut o, &work)?;
     if !problems.is_empty() {
         writeln!(o, "## PROBLEMS: these results are not usable\n")?;
         for p in &problems {
@@ -942,6 +944,91 @@ fn absent_fields(rows: &[Row]) -> Vec<String> {
             lacking.len()
         )],
     }
+}
+
+/// Per phase line with the cache's write-path diagnostics: what bounded the
+/// fills it accepted (MiB inserted from uploads, queue-full drops by site),
+/// the write-through backlog, upload-lane waits, and how soon a commit's
+/// last block was inserted against how old files were at their first read.
+fn write_path_section(o: &mut String, rows: &[&Row]) -> Result<()> {
+    let mut lines: Vec<&&Row> = rows
+        .iter()
+        .filter(|r| r.v.get("write_path").is_some_and(|w| !w.is_null()))
+        .collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    lines.sort_by_key(|r| (r.group(), r.s("phase").to_string(), r.arm(), r.rep()));
+    writeln!(o, "## Write path\n")?;
+    writeln!(
+        o,
+        "Per phase: MiB inserted from uploads; queue-full MiB dropped by where (fill queue, write-through backlog full, \
+         part of a block after a backlog gap, other); the backlog at the phase's end and its peak; upload-lane waits; \
+         commit → last block inserted; `fresh` first reads: count, file age at the read, and how many reached the store.\n"
+    )?;
+    writeln!(
+        o,
+        "| group | phase | arm | rep | inserted write MiB | dropped MiB fill/backlog/gap/other | backlog MiB end/peak | lane waits | commit→insert P50/P99 ms (n) | fresh n | fresh age P50/P99 ms | fresh from store |"
+    )?;
+    writeln!(o, "|{}", "---|".repeat(12))?;
+    for r in lines {
+        let w = &r.v["write_path"];
+        let wu = |k: &str| w.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let c2i = &w["commit_to_insert"];
+        let age = r.v.get("fresh_age");
+        let fresh =
+            r.v.get("classes")
+                .and_then(|c| c.get("fresh"))
+                .and_then(|f| f.get("n"))
+                .and_then(Value::as_u64);
+        let inserted =
+            r.v.get("cache")
+                .and_then(|c| c.get("inserted_write_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        writeln!(
+            o,
+            "| {} | {} | {} | {} | {:.0} | {:.0}/{:.0}/{:.0}/{:.0} | {:.0}/{:.0} | {} | {}/{} ({}) | {} | {}/{} | {} |",
+            r.group(),
+            r.s("phase"),
+            r.arm(),
+            r.rep(),
+            mib(inserted),
+            mib(wu("dropped_fill_queue_bytes")),
+            mib(wu("dropped_backlog_full_bytes")),
+            mib(wu("dropped_partial_after_gap_bytes")),
+            mib(wu("dropped_other_queue_full_bytes")),
+            mib(wu("backlog_held_bytes")),
+            mib(wu("backlog_peak_bytes")),
+            wu("upload_lane_waits"),
+            ms(c2i.get("p50_ms").and_then(Value::as_f64)),
+            ms(c2i.get("p99_ms").and_then(Value::as_f64)),
+            c2i.get("n").and_then(Value::as_u64).unwrap_or(0),
+            fresh.map_or("–".to_string(), |n| n.to_string()),
+            ms(age.and_then(|a| a.get("p50_ms")).and_then(Value::as_f64)),
+            ms(age.and_then(|a| a.get("p99_ms")).and_then(Value::as_f64)),
+            r.v.get("fresh_store_reads")
+                .and_then(Value::as_u64)
+                .map_or("–".to_string(), |n| n.to_string()),
+        )?;
+    }
+    writeln!(o)?;
+    Ok(())
+}
+
+/// Lines whose binary could not be hashed: arms built differently would
+/// share the identity `unknown`, so their results cannot be told apart.
+fn unknown_binaries(rows: &[Row]) -> Vec<String> {
+    let n = rows
+        .iter()
+        .filter(|r| r.v.get("bin_sha256").and_then(Value::as_str) == Some("unknown"))
+        .count();
+    if n == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "{n} result lines have bin_sha256 \"unknown\": the binary that ran could not be hashed, so arms built differently cannot be told apart"
+    )]
 }
 
 /// `a14` opens of one cell with one seed read the same bytes in every arm and
@@ -1493,6 +1580,47 @@ mod tests {
             problems(&[v.to_string()], None),
             [
                 "1 result lines lack fields the correctness checks need (first: line 1 lacks run_wrong_reads, classes.lookup.unfinished)"
+            ]
+        );
+    }
+
+    /// A phase line's write-path diagnostics and `fresh` ages are reported
+    /// as a row of their own.
+    #[test]
+    fn write_path_is_reported() {
+        let mut v: Value = serde_json::from_str(&line("base", "", 0, "a", 1.0, 0)).expect("line");
+        let m = 1u64 << 20;
+        v["cache"] = json!({"inserted_write_bytes": 100 * m, "dropped_queue_full_bytes": 47 * m});
+        v["write_path"] = json!({
+            "dropped_fill_queue_bytes": 5 * m,
+            "dropped_backlog_full_bytes": 30 * m,
+            "dropped_partial_after_gap_bytes": 10 * m,
+            "dropped_other_queue_full_bytes": 2 * m,
+            "backlog_held_bytes": 3 * m,
+            "backlog_peak_bytes": 256 * m,
+            "upload_lane_waits": 7,
+            "commit_to_insert": {"n": 1200, "p50_ms": 1.5, "p99_ms": 40.0},
+        });
+        v["fresh_age"] = json!({"n": 900, "p50_ms": 2.25, "p99_ms": 9.0});
+        v["fresh_store_reads"] = json!(880);
+        v["classes"]["fresh"] = v["classes"]["lookup"].clone();
+        let text = render_lines(&[v.to_string()]).expect("render");
+        let row = "| warm | base | rep0 | 100 | 5/30/10/2 | 3/256 | 7 | 1.50/40.00 (1200) |";
+        assert!(text.contains("## Write path"), "{text}");
+        assert!(text.contains(row), "{text}");
+        assert!(text.contains("| 2.25/9.00 | 880 |"), "{text}");
+    }
+
+    /// A line whose binary could not be hashed is a problem: arms built
+    /// differently would share its identity.
+    #[test]
+    fn unknown_binary_is_a_problem() {
+        let mut v: Value = serde_json::from_str(&line("base", "", 0, "a", 1.0, 0)).expect("line");
+        v["bin_sha256"] = json!("unknown");
+        assert_eq!(
+            problems(&[v.to_string()], None),
+            [
+                "1 result lines have bin_sha256 \"unknown\": the binary that ran could not be hashed, so arms built differently cannot be told apart"
             ]
         );
     }

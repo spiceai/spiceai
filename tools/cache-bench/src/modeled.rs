@@ -235,6 +235,11 @@ impl ModeledStore {
         self
     }
 
+    /// Whether any GET of `location` reached this store.
+    pub fn fetched_any(&self, location: &Path) -> bool {
+        self.fetched.lock().contains_key(location)
+    }
+
     /// Counts the blocks of `r` an earlier GET fetched as refetched.
     fn count_refetch(&self, location: &Path, r: &Range<u64>) {
         if r.start >= r.end {

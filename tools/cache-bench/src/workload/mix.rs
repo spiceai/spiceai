@@ -23,7 +23,7 @@ limitations under the License.
 //! | `b` | 8 × 64 MiB | lookups and analytical reads (1 of 3 queries) |
 //! | `c`, `d`, `g` | 8 × 64, 16 × 16, 64 × 2 MiB | lookups |
 //! | `e` | 8 × 32 MiB | lookups; replaced every `--refresh-secs` through the cache |
-//! | `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick, lookups on the newest 16 (class `fresh`) |
+//! | `f` | grows | ingest: a 256 KiB data file and a 24 KiB deletion vector per tick; lookups take the newest file not read yet (class `fresh`, its age recorded), else one of the newest 16 |
 //! | `h` | 8 × 128 MiB | one cold full scan at a third of the measured window |
 //!
 //! Lookups pick one of `b c d e f g` uniformly and a file 90 % of the time in
@@ -104,6 +104,18 @@ fn scaled(mib: u64, scale: f64) -> u64 {
     (b - b % (4 * KIB)).max(64 * KIB)
 }
 
+/// Committed files of table `f` not read yet, newest last: beyond this many,
+/// the oldest are counted (`fresh_never_read`) and forgotten.
+const UNREAD_KEPT: usize = 4096;
+
+/// Table `f`'s committed files: the newest 16 for repeat lookups, and those
+/// no lookup read yet, with their commit time, for first reads.
+#[derive(Default)]
+struct Ingested {
+    newest: VecDeque<(Path, u64)>,
+    unread: VecDeque<(Path, u64, Instant)>,
+}
+
 /// 90 % of picks in the first quarter of `n`.
 fn skewed(rng: &mut Rng, n: u64) -> u64 {
     if rng.unit() < 0.9 {
@@ -143,7 +155,7 @@ pub async fn run(a: MixArgs) -> Result<()> {
     let end = m0 + Duration::from_secs_f64(a.secs);
     let never = Arc::new(AtomicBool::new(false));
     let e_gen = Arc::new(AtomicU64::new(0));
-    let newest_f: Arc<Mutex<VecDeque<(Path, u64)>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let newest_f: Arc<Mutex<Ingested>> = Arc::new(Mutex::new(Ingested::default()));
     let write_bps = a.write_mib_s * MIB as f64;
     let small = a.lookup_sizes == LookupSizes::Small;
     env.next_phase("warm");
@@ -175,14 +187,22 @@ pub async fn run(a: MixArgs) -> Result<()> {
                 async move {
                     let pick = rng.below(6);
                     let mut class = C::Lookup;
+                    let ph = env.phase();
                     let (path, size) = if pick == 4 {
                         #[expect(clippy::cast_possible_truncation, reason = "below 16")]
                         let nth = rng.below(16) as usize;
-                        let newest = newest_f.lock().iter().rev().nth(nth).cloned();
-                        if newest.is_some() {
-                            class = C::Fresh;
-                        }
-                        newest.unwrap_or_else(|| {
+                        let picked = {
+                            let mut f = newest_f.lock();
+                            match f.unread.pop_back() {
+                                Some((p, size, committed)) => {
+                                    class = C::Fresh;
+                                    ph.record_fresh_age(committed.elapsed());
+                                    Some((p, size))
+                                }
+                                None => f.newest.iter().rev().nth(nth).cloned(),
+                            }
+                        };
+                        picked.unwrap_or_else(|| {
                             let g = &tables[5];
                             (env.data_path(g.name, 0, skewed(&mut rng, g.files)), g.size)
                         })
@@ -200,8 +220,12 @@ pub async fn run(a: MixArgs) -> Result<()> {
                     };
                     let len = lookup_size(&mut rng, small).min(size);
                     let off = rng.below(size - len + 1);
-                    let ph = env.phase();
                     env.read(&ph, class, &path, off..off + len, due).await;
+                    // A first read is the only read of its file so far, so a
+                    // GET of the file is this read's.
+                    if class == C::Fresh && env.remote.fetched_any(&path) {
+                        ph.note_add("fresh_store_reads", 1);
+                    }
                 }
             },
         ));
@@ -339,10 +363,17 @@ pub async fn run(a: MixArgs) -> Result<()> {
                     ] {
                         // Only a written file is looked up.
                         if env.upload_as(&ph, &store, &p, size, at).await {
-                            let mut q = newest_f.lock();
-                            q.push_back((p, size));
-                            if q.len() > 16 {
-                                q.pop_front();
+                            let committed = Instant::now();
+                            let mut f = newest_f.lock();
+                            f.newest.push_back((p.clone(), size));
+                            if f.newest.len() > 16 {
+                                f.newest.pop_front();
+                            }
+                            f.unread.push_back((p, size, committed));
+                            if f.unread.len() > UNREAD_KEPT {
+                                f.unread.pop_front();
+                                drop(f);
+                                ph.note_add("fresh_never_read", 1);
                             }
                         }
                         at = Instant::now();
@@ -374,11 +405,12 @@ mod tests {
         a: MixArgs,
     }
 
-    /// Lookups on files just uploaded through the cache are their own class,
-    /// `fresh`, and with write-through on they are served without a GET of
-    /// those files: every first read after a commit is a hit.
+    /// The first read of each file uploaded through the cache is its own
+    /// class, `fresh`, with the file's age at that read, and the phase line
+    /// carries the cache's write-path diagnostics. The measured phase lasts
+    /// its `--secs`: nothing on the timing task waits for the binary's hash.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn fresh_lookups_are_their_own_class() {
+    async fn fresh_reads_are_first_reads_with_their_age() {
         let dir = tempfile::tempdir().expect("tempdir");
         let out = dir.path().join("r.jsonl");
         let flags = [
@@ -415,13 +447,35 @@ mod tests {
             .iter()
             .find(|l| l["phase"] == "measured")
             .expect("a measured phase");
+        let secs = measured["secs"].as_f64().expect("secs");
+        assert!((0.98..1.1).contains(&secs), "measured {secs} s: {measured}");
         let fresh = measured["classes"]["fresh"]["n"].as_u64().unwrap_or(0);
         let lookup = measured["classes"]["lookup"]["n"].as_u64().unwrap_or(0);
-        // One pick in six is table f; it falls back to table g only before
-        // the first upload, in the warm phase.
+        // About 29 files are committed per second and 200 lookups a second
+        // pick table f, so every committed file gets its first read and the
+        // other picks of f are repeat reads, class `lookup`.
         assert!(
-            fresh > 100 && lookup > 4 * fresh,
+            (15..=60).contains(&fresh) && lookup > 10 * fresh,
             "fresh {fresh}, lookup {lookup}: {measured}"
+        );
+        assert_eq!(
+            measured["fresh_age"]["n"].as_u64(),
+            Some(fresh),
+            "{measured}"
+        );
+        assert!(
+            measured["fresh_store_reads"].as_u64() <= Some(fresh),
+            "{measured}"
+        );
+        assert!(measured.get("fresh_never_read").is_none(), "{measured}");
+        let c2i = measured["write_path"]["commit_to_insert"]["n"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(c2i >= 15, "commit samples {c2i}: {measured}");
+        assert_eq!(
+            measured["write_path"]["dropped_other_queue_full_bytes"].as_u64(),
+            Some(0),
+            "{measured}"
         );
         assert_eq!(measured["run_wrong_reads"], 0);
     }
