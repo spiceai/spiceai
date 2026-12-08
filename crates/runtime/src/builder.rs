@@ -63,6 +63,16 @@ const CAYENNE_FOOTER_CACHE_MB_PARAM: &str = "cayenne_footer_cache_mb";
 /// the Cayenne accelerator.
 const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
 const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
+/// Turns the node disk cache for Cayenne data in an `s3://`
+/// `runtime.state.location` on (`enabled`) or leaves it off (`disabled`, the
+/// default); read by the Cayenne accelerator.
+const CAYENNE_VNEXT_DISK_CACHE_PARAM: &str = "cayenne_vnext_disk_cache";
+/// The node disk cache's budget in MiB, when the cache is enabled; read by
+/// the Cayenne accelerator.
+const CAYENNE_DISK_CACHE_MB_PARAM: &str = "cayenne_disk_cache_mb";
+/// The directory the node disk cache keeps its files in, when the cache is
+/// enabled; read by the Cayenne accelerator.
+const CAYENNE_DISK_CACHE_PATH_PARAM: &str = "cayenne_disk_cache_path";
 const CAYENNE_SORT_MERGE_MIN_ROWS_PARAM: &str = "cayenne_sort_merge_min_rows";
 const CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM: &str =
     "cayenne_sort_merge_memory_pool_fraction";
@@ -104,6 +114,9 @@ const KNOWN_CAYENNE_RUNTIME_PARAMS: &[&str] = &[
     CAYENNE_FOOTER_CACHE_MB_PARAM,
     CAYENNE_VNEXT_PARAM,
     CAYENNE_SEGMENT_CACHE_MB_PARAM,
+    CAYENNE_VNEXT_DISK_CACHE_PARAM,
+    CAYENNE_DISK_CACHE_MB_PARAM,
+    CAYENNE_DISK_CACHE_PATH_PARAM,
     CAYENNE_SORT_MERGE_MIN_ROWS_PARAM,
     CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM,
     CAYENNE_FILTER_PROPAGATION_PARAM,
@@ -444,16 +457,23 @@ impl RuntimeBuilder {
         let cayenne_segment_cache_mb =
             parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_SEGMENT_CACHE_MB_PARAM);
         log_applied_cayenne_param(CAYENNE_SEGMENT_CACHE_MB_PARAM, cayenne_segment_cache_mb);
-        // The cache decision must exist before a Cayenne table added through DDL can
-        // initialize, but an initially non-Cayenne Spicepod has no user-visible
-        // Cayenne cache to report at startup.
+        // The segment cache is installed process-wide before a Cayenne table added
+        // through DDL can initialize, but an initially non-Cayenne Spicepod has no
+        // user-visible segment cache to report at startup.
         let cayenne_configured = cayenne_configured_for_startup_log(self.app.as_ref());
         install_segment_cache(cayenne_segment_cache_mb, cayenne_configured);
-        let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
-
+        // `configure` registers the node disk cache decision: the first
+        // object-native catalog opens the cache and wraps its data store with
+        // it, so it is registered before a catalog can be added through DDL or a
+        // Spicepod reload.
         if let Some(engine) = &accelerator_engine {
-            engine.configure(&spicepod_rt.params);
+            engine.configure(&data_accelerator_api::EngineConfig {
+                runtime_params: &spicepod_rt.params,
+                state: spicepod_rt.state.as_ref(),
+                cluster_role: role.cluster_role().as_ref(),
+            });
         }
+        let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
 
         let cayenne_filter_propagation_enabled =
             cayenne_filter_propagation.is_some_and(CayenneFilterPropagation::is_enabled);

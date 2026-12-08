@@ -317,6 +317,7 @@ impl Runtime {
         self.initialize_views_accelerators(&valid_views).await;
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
+        self.refuse_invalid_datasets(&app, &valid_datasets).await;
         let startup_datasets = valid_datasets;
 
         // An executor runs the scheduler's spicepod, whose own startup logs these warnings.
@@ -379,10 +380,15 @@ impl Runtime {
                 }
                 // Error already logged in initialize_datasets_accelerators. The
                 // dataset keeps its error status while its load task retries.
-                Some(Err(err)) => match self.retried_initialization(ds, err) {
-                    Some(bootstrap) => bootstrap,
-                    None => continue,
-                },
+                Some(Err(err)) => {
+                    let Some(bootstrap) = self.retried_initialization(ds, err) else {
+                        self.accelerator_engine_registry
+                            .dataset_will_not_open(&ds.name)
+                            .await;
+                        continue;
+                    };
+                    bootstrap
+                }
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
                     continue;
@@ -1000,6 +1006,25 @@ impl Runtime {
         }
     }
 
+    /// Tell the accelerator engines that each dataset of `app` missing from
+    /// `valid` (its configuration is invalid) will not open, unless a table
+    /// for it is still registered, as one a Spicepod edit made invalid keeps
+    /// serving. Datasets an engine writes together with it then stop waiting
+    /// for it.
+    async fn refuse_invalid_datasets(&self, app: &App, valid: &[Arc<Dataset>]) {
+        let opening: HashSet<&TableReference> = valid.iter().map(|ds| &ds.name).collect();
+        for spicepod_ds in &app.datasets {
+            if let Ok(name) = Dataset::parse_table_reference(&spicepod_ds.name)
+                && !opening.contains(&name)
+                && !self.df.table_exists(&name)
+            {
+                self.accelerator_engine_registry
+                    .dataset_will_not_open(&name)
+                    .await;
+            }
+        }
+    }
+
     async fn load_dataset_with_retry(
         &self,
         ds: Arc<Dataset>,
@@ -1029,7 +1054,7 @@ impl Runtime {
             .max_duration(Some(Duration::from_secs(300)))
             .build();
         let bootstrap_status = tokio::sync::Mutex::new(bootstrap_status);
-        let _ = retry(retry_strategy, || async {
+        let outcome = retry(retry_strategy, || async {
             if self.status.is_shutdown() {
                 return Err(RetryError::permanent(
                     crate::Error::UnableToInitializeDataConnector {
@@ -1118,6 +1143,14 @@ impl Runtime {
             }
         })
         .await;
+        if let Err(err) = outcome
+            && gives_up_on_dataset(&err)
+            && !self.status.is_shutdown()
+        {
+            self.accelerator_engine_registry
+                .dataset_will_not_open(&ds.name)
+                .await;
+        }
     }
 
     fn snapshot_bootstrap_task_name(name: &TableReference) -> String {
@@ -2920,6 +2953,7 @@ impl Runtime {
         let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
         let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
+        self.refuse_invalid_datasets(new_app, &valid_datasets).await;
 
         // Only the datasets this diff loads or updates are initialized: `mode: file_create`
         // deletes the acceleration state on init, and an unchanged dataset keeps serving from
@@ -3028,6 +3062,9 @@ impl Runtime {
                         || still_loading.contains(&ds.name) =>
                 {
                     if !retries_initialization(err) {
+                        self.accelerator_engine_registry
+                            .dataset_will_not_open(&ds.name)
+                            .await;
                         continue;
                     }
                     // The superseded load may have registered the table. Unload it
@@ -3916,6 +3953,17 @@ fn preflight_dataset(
 /// lines, so a load failure does not hide those lines for the same dataset.
 fn load_failure_log_key(dataset: &TableReference) -> String {
     format!("load failure: {dataset}")
+}
+
+/// Whether `err`, ending a dataset's load retries, means the dataset will not
+/// open in this process: its configuration was refused or its load failed for
+/// good. Not when the runtime shut down, the configuration was replaced, or
+/// the load stopped for any other reason that a later load can undo.
+fn gives_up_on_dataset(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::PermanentDatasetFailure { .. } | Error::AcceleratorInitializationFailed { .. }
+    )
 }
 
 /// Report a refusal and return it as permanent.
@@ -6596,7 +6644,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             config
         }
 
-        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn configure(&self, _: &data_accelerator_api::EngineConfig<'_>) {}
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn inline_buffer_defaults(&self) -> (u64, u64) {
             (0, 0)
@@ -6653,6 +6701,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         // No other instance writes these accelerations.
         async fn release_writer_leases(&self) {}
+
+        fn dataset_will_not_open(&self, _dataset: &TableReference) {}
 
         async fn declare_change_consumer(
             &self,
