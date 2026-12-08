@@ -46,7 +46,7 @@
 <line x1="60" y1="218" x2="420" y2="218" stroke="#d4a72c" stroke-width="1"/>
 <text x="72" y="240.5" class="field">holder</text>
 <text x="72" y="261.5" class="field">generation</text>
-<text x="72" y="282.5" class="field">expiry</text>
+<text x="72" y="282.5" class="field">duration · renew time</text>
 <rect x="60" y="330" width="360" height="231" rx="8" fill="#fff4e5" stroke="#d4a72c" stroke-width="1.5"/>
 <text x="72" y="352" class="title">Head</text>
 <text x="408" y="352" class="kind" text-anchor="end">mutable · written only by CAS</text>

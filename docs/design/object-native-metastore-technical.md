@@ -1301,8 +1301,8 @@ their own (decision 11). The sweeps run in the writer's process.
 
 - Dropping a dataset writes a `dropped` marker in its folder and removes its
   name. The instance that dropped it then deletes its folder, data and log, in
-  batches, once T has passed, no scan of its tables runs and no restore point is
-  being taken from them. `mode: file_create` deletes the previous folder the
+  batches, once T plus a twelfth has passed and no restore point or export
+  holds its tables' deletions. Running scans do not extend this wait. `mode: file_create` deletes the previous folder the
   same way.
 - If that instance stops first, the next instance that opens the catalog
   deletes a folder that no name refers to once its marker is older than an
@@ -1401,9 +1401,9 @@ Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-g
   bucket, so a merge drops acknowledged commits, a replica's head may name
   objects that never arrived, and a lease cannot fence across buckets.
 - **On a versioned bucket, GC deletes without a version id,** so the delete
-  marker replicates and removes the replica's copy, then removes noncurrent
-  versions and expired delete markers. How it removes them is an
-  [open decision](#open-decisions).
+  marker replicates and removes the replica's copy. That leaves noncurrent
+  versions and delete markers in the bucket; removing them is not built, and
+  how is an [open decision](#open-decisions).
 
 ## Small writes
 

@@ -75,14 +75,15 @@ rules the metastore can enforce (decisions 10 to 14).
   against the exact state it follows.
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
-- **Across nodes, staleness is bounded.** A node sees another's commit once it
-  refreshes its cached head, which a query does when the copy is older than
-  the staleness bound S. While the destination is unreachable, a node keeps
-  answering from the last state it read, which can be older than S. Such a
-  query has no retention protection: GC may already have deleted objects it
-  needs, and then it fails with an error, never other rows (model:
-  `dataset-query-expiry*`). With maintenance beside the writer or concurrent
-  writers, nodes can briefly see different recent states.
+- **A replica's query sees every commit acknowledged before it started.** It
+  serves a state confirmed by a conditional GET of the head sent after the
+  query arrived, shared with the queries around it. A query whose GET has not
+  returned within S of its send fails with an error rather than answer from a
+  state it could not confirm, so while the destination is unreachable replicas
+  fail queries instead of serving old state (model: `reads-linearizable`,
+  `reads-bounded`). A query that runs past the retention T may find a file
+  reclaimed and fails with an error, never other rows (model:
+  `dataset-query-expiry*`).
 - **On the node that writes, a catalog read waits for an unknown commit
   outcome.** While a dataset's log resolves a commit whose outcome is unknown,
   a read of its catalog state waits for the resolution, for up to a minute,
@@ -104,8 +105,8 @@ rules the metastore can enforce (decisions 10 to 14).
 
 **Not goals of this work:**
 
-- **Linearizable reads, or read-your-writes across nodes.** See
-  [Future work](#future-work-not-planned).
+- **Linearizable reads on the writing node.** Its queries include buffered
+  writes (above). See [Future work](#future-work-not-planned).
 - **Atomic reads across datasets.** Writes across datasets are atomic
   (decision 3), but a query sees each dataset at its own snapshot, as today,
   so it can see one dataset's side of a transaction before the other's. Decision
@@ -171,22 +172,28 @@ Each run is one of five kinds:
 **Checking the code against the model.** The model checks the design; trace
 replay checks that the code follows it. A run writes its witnesses, its
 counterexamples and seeded random walks as traces: sequences of model actions.
-A replay test maps each action to the real operation (a commit, a lease
+A replay test maps the actions to real operations (a commit, a lease
 takeover, a checkpoint, a GC pass, a query, a restart, a file retirement) and
-drives it through the real code: the head log, leases and data-file retirement
-in `object_store_occ`, and the catalog, cross-dataset transactions, schema
-changes, source positions and the mem tier in Cayenne. It runs on real stores,
-an in-memory one and a durable local directory, through a fault-injecting
-store that loses responses, delivers a request twice, holds reads and offsets
-the store clock. After every action it checks the design's guarantees and
-compares the code's state with the model's.
+drives them through the real code: the head log, leases and data-file
+retirement in `object_store_occ`, and the catalog, cross-dataset transactions,
+schema changes, source positions and the mem tier in Cayenne. After every
+action it checks the design's guarantees and compares the code's state with
+the model's. Coverage differs by harness: some actions are counted or checked
+against the model's state rather than driven, the stores are an in-memory one
+and a durable local directory, and some harnesses put a fault-injecting store
+in front that loses responses, delivers a request twice, holds reads and
+offsets the store clock. Each harness's mapping is in its README
+([head log](../../crates/object_store_occ/tests/traces/README.md),
+[Cayenne](../../crates/cayenne/tests/traces/README.md)).
 
-Replays have negative controls. A control's trace, the failure the model finds
-once a safeguard is removed, must be refused by the code; with the matching
-safeguard removed from the code, the replay reports the broken guarantee, so a
-replay that passes is not vacuous. `cayenne-metastore-model list replayed`
-names the replayed runs, and a test keeps that list equal to the runs the
-trace files name. The replays run with those crates' tests.
+Replays also run the controls. A control's failing trace, the failure the
+model finds once a safeguard is removed, replayed against the code must be
+refused or must not reach that failure. The head-log replays also run each
+control with the matching safeguard removed from the replay harness and require
+the failure to appear, which shows those replays can fail.
+`cayenne-metastore-model list replayed` names the replayed runs, and a test
+keeps that list equal to the runs the trace files name. The replays run with
+those crates' tests.
 
 Replay has limits. Traces are files, regenerated by hand when the model
 changes. A restart is simulated at the storage boundary (tasks cancelled,
@@ -197,8 +204,11 @@ and by review.
 
 A statement here or in the
 [technical design](object-native-metastore-technical.md) that rests on the
-model names its runs, as `(model: <run>)`; `cayenne-metastore-model cite-check`
-fails CI when a cited run does not exist or such a statement names none. The
+model names its runs, as `(model: <run>)`. `cayenne-metastore-model cite-check`
+is a syntactic lint in CI: it fails when a cited run does not exist, or when a
+paragraph claims model checking in one of the few phrases it recognizes and
+cites no run. It cannot tell that an uncited sentence rests on the
+model, so review still has to. The
 merge queue runs the quick set of runs when the model changes, and the trunk
 tests run them all. A change to the protocol updates this design and the model
 together.
@@ -206,7 +216,10 @@ together.
 ## Scopes
 
 The design has three scopes, each removing the main limit the one before it
-leaves. The single writer is built. Maintenance beside the writer and
+leaves. The single writer is built, behind a flag and for the placements
+the technical design lists
+([Placement and the data path](object-native-metastore-technical.md#placement-and-the-data-path));
+the rest of its scope below is the target. Maintenance beside the writer and
 concurrent writers are settled in direction; what is open waits on a
 measurement or a model check, not a new design
 ([Open decisions](#open-decisions)). Delivery is tracked in
@@ -298,11 +311,11 @@ independent, without the user declaring a layout.
 **Delivers:** many appenders to one table (so SQS replicas share the work
 instead of standing by); writers over disjoint key sets; one ordered CDC
 writer per source partition; distributed query writes that commit once per
-job; writers in several regions over disjoint keys, against one bucket; and,
-last, `UPDATE`/`DELETE … WHERE`, `INSERT … SELECT` and transactions from any
-writer, serializable in commit order (decision 21). Until that last item, a
-read-dependent write re-plans whenever another commit wrote a table it reads:
-safe, but it can report a conflict under heavy ingestion.
+job; writers in several regions over disjoint keys, against one bucket; and
+`UPDATE`/`DELETE … WHERE`, `INSERT … SELECT` and transactions from any
+writer, serializable in commit order (decision 21). Without read validation
+(decision 21), a read-dependent write re-plans whenever another commit wrote a
+table it reads: safe, but it can report a conflict under heavy ingestion.
 
 **Limits it leaves:**
 
@@ -331,14 +344,12 @@ them possible.
   by decision 16.
 - **Atomic reads across datasets** through a catalog frontier of mutually
   consistent `(dataset, commit)` vectors. Kept possible by decision 3.
-- **Cross-node consistency.** Commit numbers returned with acknowledgements are
-  read-your-writes tokens (decision 4): a read that waits for the head to
-  reach a token sees that write, but may miss later commits that completed
-  before it started. A linearizable read sends a head GET after it starts and
-  serves at least the commit that GET returns (decision 1; model:
-  `reads-linearizable`, `reads-token-wait`; serving a GET sent before the query
-  started fails: `reads-tick-only`). Either kind of
-  strict read excludes the buffer, or the dataset publishes at commit (2).
+- **Commit tokens and strict reads on the writer.** Commit numbers returned
+  with acknowledgements could serve as read-your-writes tokens (decision 4): a
+  replica that waits for the head to reach a token sees that write without a
+  GET per query, but may miss later commits that completed before the query
+  started (model: `reads-token-wait`). A strict read on the writing node
+  excludes the buffer, or the dataset publishes at commit (decision 2).
 - **A lookup of a transaction's outcome by id.** When a transaction across
   datasets ends with *outcome unknown*, the client checks its own data, which
   works whenever the transaction wrote something it can find. A blind update
@@ -637,8 +648,8 @@ decides only which long queries can fail, never which rows a query returns.
   Data replicates in any direction. The state has one writable copy, because a
   conditional write is atomic only within one bucket; it may replicate one way,
   to a copy nothing writes, with no failover to it. On a versioned bucket, GC
-  deletes without a version id so the delete marker replicates, then removes
-  noncurrent versions.
+  deletes without a version id so the delete marker replicates. Removing the
+  noncurrent versions this leaves is not built; how is an open decision.
 - T and T_O are internal constants. Data files need no T_O: the orphan sweep
   under the writer lease protects their uploads (decision 11). An upload that cannot commit within T_O is
   split across commits; if that binds, a `PREPARE_UPLOAD` record can protect it
