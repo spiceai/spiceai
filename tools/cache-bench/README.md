@@ -153,13 +153,19 @@ seconds, `m`, `p` as `/<bucket>/<key>[?query]`, `r` Range, `in`, `out`, `c`):
 the format of the write-through study's logs
 (`/Volumes/envoy_ssd/agent-tasks/15971-node-disk-cache/write-through/runs/*/access*.log`).
 Replayed at their recorded start times divided by `--speed`: successful
-requests on data files and deletion vectors (ranged and whole GETs, HEADs,
-PUTs, multipart uploads with each part at its time, DELETEs). Metastore
-requests are left out. Objects read before the log uploads them are written
-first, sized by the furthest byte read. `--role writer` uploads through the
+requests on data files and deletion vectors (ranged, open-ended `bytes=N-`,
+suffix `bytes=-N` and whole GETs, HEADs, PUTs, multipart uploads with each
+part at its time, DELETEs). Metastore requests are left out. Bulk deletes
+(`POST /<bucket>?delete`) carry their keys in the request body, which the log
+does not record, so they are counted (`bulk_deletes_not_replayed`, and a
+warning; as `reader` the replay then never evicts the files the recorded run
+retired) but not replayed. Objects read before the log uploads them are
+written first, sized by the furthest byte read; a read sees an object at the
+size the latest upload before it left it. `--role writer` uploads through the
 cache; `--role reader` uploads past it (another node's files) and evicts
 deleted files as the reconciler does. `--limit-secs` replays the start only.
-Reads up to 1 MiB are class `lookup`, larger ones `analytical`. Limits: a log
+Reads up to 1 MiB are class `lookup`, larger ones `analytical`; HEADs and
+DELETEs are class `metadata`. Limits: a log
 taken with the cache off holds what reached the store below that run's memory
 cache; open-loop replay cannot slow the requests that depended on a slow one,
 so queueing is understated.
@@ -177,9 +183,13 @@ so queueing is understated.
 | `--single-flight on\|off` | `on` | `off`: concurrent reads of a missing block each fetch it |
 | `--merge on\|off` | `on` | `off`: one block per GET and one GET in flight (no merging of adjacent misses, no read-ahead) |
 
-They set `object_store_cache::testing::Tuning` (feature `test-util`, which
-this crate enables and `spiced` does not); the defaults are the shipped
-behaviour.
+They set `object_store_cache::testing::Tuning` (feature `test-util`); the
+defaults are the shipped behaviour. This crate enables `test-util` on
+`object-store-cache` as a normal dependency, so a workspace-wide build, lint
+or test compiles `object-store-cache` with it for every crate, `spiced`
+included. Release builds (`cargo build -p spiced`, the workspace's default
+member) do not, and with the feature on every knob still defaults to the
+shipped behaviour.
 
 ## Canaries
 
@@ -200,19 +210,28 @@ One JSON line per run and phase:
 | `git`, `src` | the workspace commit and this crate's source hash |
 | `store`, `profile`, `disk_mb`, `knobs` | the configuration (`knobs`: block, slab, eviction, write-through, single flight, merge, canary) |
 | `phase`, `secs` | |
-| `classes.<class>` | per request class (`lookup`, `analytical`, `query`, `scan`, `upload`): `offered`, `completed`, `offered_rps`, `achieved_rps`, `n`, `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`, `errors`, `timeouts`, `mib` |
+| `classes.<class>` | per request class (`lookup`, `analytical`, `query`, `scan`, `upload`, `metadata`): `offered` (requests sent), `completed` (= `n`, the latency samples), `errors` (of them `errors_not_found`), `timeouts`, `panicked`, `unfinished` (none of these when the line was written); `offered_rps` over the span of due times and `achieved_rps` over the span of completions (neither counts drain or settle; null below two requests); `p50_ms`, `p99_ms` (null below 1,000 samples), `p999_ms` (null below 10,000), `max_ms`, `over_20ms`; `send_late_p99_ms`, `send_late_max_ms` (how late the load generator sent requests after they were due); `mib` |
 | `store_gets`, `store_get_bytes`, `store_heads`, `store_puts`, `store_put_bytes` | requests that reached the store in the phase |
 | `refetched_blocks`, `refetched_bytes` | of those GETs, blocks an earlier GET had fetched |
 | `cache` | the cache's counters in the phase (`null` on `--arm none`): `accesses`, `hits`, `hit_ratio` (blocks), `fetched_bytes`, `inserted_read_bytes`, `inserted_write_bytes`, `evicted_size_bytes`, `evicted_unreferenced_bytes`, `dropped_queue_full_bytes`, `dropped_no_room_bytes`, `dropped_changed_bytes`, errors and timeouts by kind; and at the phase's end `resident_bytes`, `used_bytes`, `capacity_bytes`, `entries` |
-| `verified_bytes`, `wrong_reads` | bytes checked against the source so far, reads that did not match (must be 0) |
+| `run_verified_bytes`, `run_wrong_reads` | run-wide so far, not per phase: bytes checked against the source, reads that did not match (must be 0) |
 | `drained` | the phase's requests all ended before its line was written |
 | `open_secs` | `restart` phases: the reopen |
+| `table_e_refreshes_failed` | `mix`: refreshes not published because an upload failed |
+| `bulk_deletes_not_replayed`, `role`, `requests` | `replay` |
 
 A phase's line is written once the requests scheduled in it end, so a slow
-request is counted, not dropped at the boundary. The cache's own counters are
-read at phase boundaries, and it counts a read's accesses when the read starts
-and its hits when it ends, so a read in flight across a boundary can put a
-phase's `hit_ratio` slightly above 1 (seen: 1.0003).
+request is counted, not dropped at the boundary. Store and cache counters run
+from the later of the phase's start and the previous phase's last request to
+the phase's last request: a request in flight across a boundary counts in one
+phase, the earlier. The cache counts a read's accesses when the read starts
+and its hits when it ends, so a read in flight across a boundary can still put
+a phase's `hit_ratio` slightly above 1 (seen: 1.0003). Any request task that
+panics fails the run.
+
+Requests are sent from an OS sleep on Tokio's blocking pool, not Tokio's
+timer (which fires up to 1 ms late and would add that to every open-loop
+latency); `send_late_*` shows what is left.
 
 ## Suites
 
@@ -250,10 +269,14 @@ repetition, one fresh process per run, into
 - **Tail latency and counters**: per workload group, phase, class, arm and
   repetition.
 - **Noise floor (A/A)**: per phase, class and metric (P99, refetched MiB,
-  store GETs), the largest difference between an arm and its A/A copy in the
-  same repetition.
+  store GETs, P50), the median of the differences between an arm and its A/A
+  copy in the same repetition, so one disturbed run does not set it; the
+  largest difference is shown beside it.
 - **Comparisons**: each arm's median over repetitions (and range) against the
-  reference's, "no change" inside the noise floor.
+  reference's, "no change" inside the noise floor, and whether every
+  repetition of the arm lies outside the reference's range ("separate").
+  The P50 row is a sensitivity check (can the suite see the effect at all),
+  not a tail-latency result.
 
 Counters (store GETs, refetched MiB) are deterministic per seed up to timing
 and are the primary signal for a code A/B; latency is secondary.

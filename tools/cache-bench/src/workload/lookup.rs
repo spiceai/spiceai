@@ -62,7 +62,10 @@ pub struct LookupArgs {
 /// The lookup positions: `(file, offset, length)`, drawn from the seed.
 pub fn keys(a: &LookupArgs) -> Vec<(u64, u64, u64)> {
     let size = a.file_mib * MIB;
-    let (lo, hi) = (a.read_kib_min * KIB, a.read_kib_max.max(a.read_kib_min) * KIB);
+    let (lo, hi) = (
+        a.read_kib_min * KIB,
+        a.read_kib_max.max(a.read_kib_min) * KIB,
+    );
     let mut rng = Rng::for_client(a.common.seed, 0);
     (0..a.keys)
         .map(|_| {
@@ -75,6 +78,16 @@ pub fn keys(a: &LookupArgs) -> Vec<(u64, u64, u64)> {
 /// Runs the workload; returns the environment (closed phases written) for
 /// callers that check its counters.
 pub async fn run(a: LookupArgs) -> Result<Arc<Env>> {
+    anyhow::ensure!(
+        a.files >= 1 && a.file_mib >= 1,
+        "--files and --file-mib must be at least 1"
+    );
+    anyhow::ensure!(a.keys >= 1, "--keys must be at least 1");
+    anyhow::ensure!(a.rate > 0.0, "--rate must be above 0");
+    anyhow::ensure!(
+        a.read_kib_min >= 1 && a.read_kib_min <= a.file_mib * 1024,
+        "--read-kib-min must be between 1 and the file size"
+    );
     let env = Env::open(a.common.clone(), "lookup", 2048, None).await?;
     let size = a.file_mib * MIB;
     let paths: Vec<Path> = (0..a.files).map(|i| env.data_path("lk", 0, i)).collect();
@@ -136,9 +149,15 @@ async fn lookups(
             Rng::for_client(seed, i).below(n)
         };
         async move {
-            #[expect(clippy::cast_possible_truncation, reason = "key index below the key count")]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "key index below the key count"
+            )]
             let (file, off, len) = keys[k as usize];
-            #[expect(clippy::cast_possible_truncation, reason = "file index below the file count")]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "file index below the file count"
+            )]
             let path = &paths[file as usize];
             env.read(&ph, C::Lookup, path, off..off + len, due).await;
         }
@@ -171,8 +190,24 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let out = dir.path().join("r.jsonl");
         let flags = [
-            "t", "--store", "mem", "--profile", "none", "--files", "4", "--file-mib", "8",
-            "--keys", "512", "--rate", "5000", "--secs", "0.2", "--disk-mb", "64", "--cache-dir",
+            "t",
+            "--store",
+            "mem",
+            "--profile",
+            "none",
+            "--files",
+            "4",
+            "--file-mib",
+            "8",
+            "--keys",
+            "512",
+            "--rate",
+            "5000",
+            "--secs",
+            "0.2",
+            "--disk-mb",
+            "64",
+            "--cache-dir",
         ];
         let mut argv: Vec<String> = flags.iter().map(ToString::to_string).collect();
         argv.push(dir.path().join("cache").display().to_string());
@@ -200,7 +235,11 @@ mod tests {
         let key_bytes: u64 = keys.iter().map(|k| k.2).sum();
         let bytes = |l: &Value| {
             let m = l["classes"]["lookup"]["mib"].as_f64().expect("mib");
-            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "exact MiB fractions")]
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "exact MiB fractions"
+            )]
             let b = (m * 1_048_576.0) as u64;
             b
         };
@@ -214,11 +253,18 @@ mod tests {
         );
         for l in [warm, restart] {
             assert_eq!(l["store_gets"], 0, "{}: no GET once warm", l["phase"]);
-            assert!(l["classes"]["lookup"]["n"].as_u64() > Some(100), "{}: lookups ran", l["phase"]);
+            assert!(
+                l["classes"]["lookup"]["n"].as_u64() > Some(100),
+                "{}: lookups ran",
+                l["phase"]
+            );
             assert_eq!(l["classes"]["lookup"]["errors"], 0);
             assert_eq!(l["classes"]["lookup"]["timeouts"], 0);
         }
-        assert!(restart["open_secs"].as_f64().is_some(), "the cache was reopened");
+        assert!(
+            restart["open_secs"].as_f64().is_some(),
+            "the cache was reopened"
+        );
         assert_eq!(
             restart["cache"]["resident_bytes"].as_u64(),
             Some(blocks.len() as u64 * MIB),
@@ -228,8 +274,23 @@ mod tests {
         assert!(used <= 64 * MIB, "used {used} B within the 64 MiB budget");
         let last = &lines[lines.len() - 1];
         let all: u64 = lines.iter().map(bytes).sum();
-        assert_eq!(last["wrong_reads"], 0);
-        assert_eq!(last["verified_bytes"].as_u64(), Some(all), "every byte read was checked");
-        assert!(lines.iter().all(|l| l["drained"] == true));
+        assert_eq!(last["run_wrong_reads"], 0);
+        assert_eq!(
+            last["run_verified_bytes"].as_u64(),
+            Some(all),
+            "every byte read was checked"
+        );
+        for l in &lines {
+            let c = &l["classes"]["lookup"];
+            assert_eq!(l["drained"], true, "{}", l["phase"]);
+            assert_eq!(
+                c["offered"], c["completed"],
+                "{}: every lookup completed",
+                l["phase"]
+            );
+            for k in ["errors", "timeouts", "panicked", "unfinished"] {
+                assert_eq!(c[k], 0, "{}: {k}", l["phase"]);
+            }
+        }
     }
 }

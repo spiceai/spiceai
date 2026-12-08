@@ -18,8 +18,11 @@ limitations under the License.
 //! directory (or result files): the source snapshot check, then per workload,
 //! phase and request class the tail latency of every arm per repetition with
 //! its counters, the A/A noise floor, and each arm compared with the reference
-//! arm: "no change" when the difference is inside the noise floor. `a14` lines
-//! get a table of their own.
+//! arm: "no change" when the difference is inside the noise floor. The floor is
+//! the median of the per-repetition A/A differences, so one disturbed run does
+//! not set it; the largest difference is shown beside it, and each comparison
+//! says whether the arm's per-repetition range overlaps the reference's.
+//! `a14` lines get a table of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -133,12 +136,21 @@ fn range(v: &[f64]) -> Option<(f64, f64)> {
     Some((lo, hi))
 }
 
-/// The metrics compared between arms: latency at P99 (P50 where P99 lacks
-/// samples is not used), refetched MiB and store GETs per phase.
-const METRICS: &[&str] = &["P99 ms", "refetched MiB", "store GETs"];
+/// The metrics compared between arms: latency at P99, refetched MiB and store
+/// GETs per phase, and P50 as a sensitivity row (does the suite see the
+/// effect at all), not a tail-latency result.
+const METRICS: &[&str] = &[
+    "P99 ms",
+    "refetched MiB",
+    "store GETs",
+    "P50 ms (sensitivity)",
+];
 
 /// Per (group, phase, class), per metric, per arm: per-repetition values.
-type Values = BTreeMap<(String, String, String), BTreeMap<&'static str, BTreeMap<String, BTreeMap<String, f64>>>>;
+type Values = BTreeMap<
+    (String, String, String),
+    BTreeMap<&'static str, BTreeMap<String, BTreeMap<String, f64>>>,
+>;
 
 pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
     let (rows, dirs) = load_rows(paths)?;
@@ -162,11 +174,19 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
         || arms.iter().next().cloned().unwrap_or_default(),
         str::to_string,
     );
-    let wrong: u64 = work.iter().map(|r| r.u("wrong_reads")).max().unwrap_or(0);
+    let wrong: u64 = work
+        .iter()
+        .map(|r| r.u("run_wrong_reads").max(r.u("wrong_reads")))
+        .max()
+        .unwrap_or(0);
     writeln!(
         o,
         "Reads whose bytes differed from the object's: {wrong}{}.\n",
-        if wrong > 0 { " — RESULTS ARE INVALID" } else { "" }
+        if wrong > 0 {
+            " — RESULTS ARE INVALID"
+        } else {
+            ""
+        }
     )?;
 
     let mut values: Values = BTreeMap::new();
@@ -191,7 +211,12 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
         sorted.sort_by_key(|r| (r.s("phase").to_string(), r.arm(), r.rep()));
         for r in sorted {
             let cache = r.v.get("cache").filter(|c| !c.is_null());
-            let cu = |k: &str| cache.and_then(|c| c.get(k)).and_then(Value::as_u64).unwrap_or(0);
+            let cu = |k: &str| {
+                cache
+                    .and_then(|c| c.get(k))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
             let hit = cache
                 .and_then(|c| c.get("hit_ratio"))
                 .and_then(Value::as_f64)
@@ -226,7 +251,11 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
                 let key = (g.clone(), r.s("phase").to_string(), c.clone());
                 let m = values.entry(key).or_default();
                 if let Some(p99) = fv("p99_ms") {
-                    m.entry(METRICS[0]).or_default().entry(r.arm()).or_default().insert(r.rep(), p99);
+                    m.entry(METRICS[0])
+                        .or_default()
+                        .entry(r.arm())
+                        .or_default()
+                        .insert(r.rep(), p99);
                 }
                 m.entry(METRICS[1])
                     .or_default()
@@ -239,6 +268,13 @@ pub fn render(paths: &[PathBuf], reference: Option<&str>) -> Result<String> {
                     .entry(r.arm())
                     .or_default()
                     .insert(r.rep(), r.u("store_gets") as f64);
+                if let Some(p50) = fv("p50_ms") {
+                    m.entry(METRICS[3])
+                        .or_default()
+                        .entry(r.arm())
+                        .or_default()
+                        .insert(r.rep(), p50);
+                }
             }
         }
         writeln!(o)?;
@@ -254,10 +290,21 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
         .map(|r| r.s("src").to_string())
         .filter(|h| !h.is_empty())
         .collect();
-    let commits: BTreeSet<&str> = rows.iter().map(|r| r.s("git")).filter(|g| !g.is_empty()).collect();
-    writeln!(o, "Commits: {}.\n", commits.into_iter().collect::<Vec<_>>().join(", "))?;
+    let commits: BTreeSet<&str> = rows
+        .iter()
+        .map(|r| r.s("git"))
+        .filter(|g| !g.is_empty())
+        .collect();
+    writeln!(
+        o,
+        "Commits: {}.\n",
+        commits.into_iter().collect::<Vec<_>>().join(", ")
+    )?;
     writeln!(o, "## Sources\n")?;
-    writeln!(o, "| source hash in results | snapshot | recomputed hash | check |")?;
+    writeln!(
+        o,
+        "| source hash in results | snapshot | recomputed hash | check |"
+    )?;
     writeln!(o, "|---|---|---|---|")?;
     for h in &hashes {
         let found = dirs
@@ -277,14 +324,14 @@ fn sources_section(o: &mut String, rows: &[Row], dirs: &[PathBuf]) -> Result<()>
     Ok(())
 }
 
-/// The noise floor (largest difference between an arm and its A/A copy in
+/// The noise floor (median difference between an arm and its A/A copy in
 /// the same repetition, per metric), and each arm against the reference.
 fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<()> {
     let mut noise = String::new();
     let mut cmp = String::new();
     for ((g, phase, class), metrics) in values {
         for (metric, arms) in metrics {
-            let mut floor: Option<f64> = None;
+            let mut diffs_all: Vec<f64> = Vec::new();
             for (arm, per_rep) in arms {
                 let Some(base) = arm.strip_suffix(" (A/A)") else {
                     continue;
@@ -296,11 +343,16 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
                     .iter()
                     .filter_map(|(rep, v2)| a.get(rep).map(|v1| (v1 - v2).abs()))
                     .collect();
-                if let Some((_, hi)) = range(&diffs) {
-                    floor = Some(floor.map_or(hi, |f: f64| f.max(hi)));
-                    writeln!(noise, "| {g} | {phase} | {class} | {metric} | {base} | {} | {hi:.2} |", diffs.len())?;
+                if let (Some(med), Some((_, hi))) = (median(diffs.clone()), range(&diffs)) {
+                    writeln!(
+                        noise,
+                        "| {g} | {phase} | {class} | {metric} | {base} | {} | {med:.2} | {hi:.2} |",
+                        diffs.len()
+                    )?;
                 }
+                diffs_all.extend(diffs);
             }
+            let floor = median(diffs_all);
             let Some(refv) = arms.get(reference) else {
                 continue;
             };
@@ -315,19 +367,31 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
                 };
                 let delta = m - rm;
                 let verdict = match floor {
-                    Some(f) if delta.abs() <= f => format!("no change ({delta:+.2}, inside ±{f:.2})"),
+                    Some(f) if delta.abs() <= f => {
+                        format!("no change ({delta:+.2}, inside ±{f:.2})")
+                    }
                     Some(f) => format!(
                         "{} by {:.2}{}, beyond ±{f:.2}",
                         if delta < 0.0 { "lower" } else { "higher" },
                         delta.abs(),
-                        if rm == 0.0 { String::new() } else { format!(" ({:+.0} %)", 100.0 * delta / rm) }
+                        if rm == 0.0 {
+                            String::new()
+                        } else {
+                            format!(" ({:+.0} %)", 100.0 * delta / rm)
+                        }
                     ),
                     None => format!("{delta:+.2}; no A/A pair, no noise floor"),
                 };
-                let fmt_range = |v: &[f64]| range(v).map_or("–".to_string(), |(lo, hi)| format!("{lo:.2}–{hi:.2}"));
+                let fmt_range = |v: &[f64]| {
+                    range(v).map_or("–".to_string(), |(lo, hi)| format!("{lo:.2}–{hi:.2}"))
+                };
+                let ranges = match (range(&vals), range(&ref_vals)) {
+                    (Some((lo, hi)), Some((rlo, rhi))) if hi < rlo || lo > rhi => "separate",
+                    _ => "overlap",
+                };
                 writeln!(
                     cmp,
-                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {m:.2} ({}) | {rm:.2} ({}) | {verdict} |",
+                    "| {g} | {phase} | {class} | {metric} | {arm} vs {reference} | {m:.2} ({}) | {rm:.2} ({}) | {ranges} | {verdict} |",
                     fmt_range(&vals),
                     fmt_range(&ref_vals),
                 )?;
@@ -338,18 +402,32 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
     if noise.is_empty() {
         writeln!(o, "No A/A pair in these results.\n")?;
     } else {
-        writeln!(o, "Largest difference between an arm and its second run in the same repetition.\n")?;
-        writeln!(o, "| group | phase | class | metric | arm | pairs | noise floor |")?;
-        writeln!(o, "|---|---|---|---|---|---|---|")?;
+        writeln!(
+            o,
+            "Difference between an arm and its second run in the same repetition: the median is the \
+             noise floor (one disturbed run does not set it); the largest is shown beside it.\n"
+        )?;
+        writeln!(
+            o,
+            "| group | phase | class | metric | arm | pairs | median (floor) | largest |"
+        )?;
+        writeln!(o, "|---|---|---|---|---|---|---|---|")?;
         writeln!(o, "{noise}")?;
     }
     writeln!(o, "## Comparisons with `{reference}`\n")?;
     if cmp.is_empty() {
         writeln!(o, "Nothing to compare.\n")?;
     } else {
-        writeln!(o, "Median over repetitions (range in brackets); \"no change\" when the difference is inside the A/A noise floor.\n")?;
-        writeln!(o, "| group | phase | class | metric | comparison | arm | reference | verdict |")?;
-        writeln!(o, "|---|---|---|---|---|---|---|---|")?;
+        writeln!(
+            o,
+            "Median over repetitions (range in brackets); \"no change\" when the difference is inside the A/A \
+             noise floor; \"ranges\": whether every repetition of the arm lies outside the reference's range.\n"
+        )?;
+        writeln!(
+            o,
+            "| group | phase | class | metric | comparison | arm | reference | ranges | verdict |"
+        )?;
+        writeln!(o, "|---|---|---|---|---|---|---|---|---|")?;
         writeln!(o, "{cmp}")?;
     }
     Ok(())
@@ -358,21 +436,41 @@ fn compare_section(o: &mut String, values: &Values, reference: &str) -> Result<(
 fn a14_section(o: &mut String, rows: &[Row]) -> Result<()> {
     let mut cells: BTreeMap<(String, String), Vec<&Row>> = BTreeMap::new();
     for r in rows.iter().filter(|r| !r.s("cell").is_empty()) {
-        cells.entry((r.s("cell").to_string(), r.arm())).or_default().push(r);
+        cells
+            .entry((r.s("cell").to_string(), r.arm()))
+            .or_default()
+            .push(r);
     }
     if cells.is_empty() {
         return Ok(());
     }
     writeln!(o, "## a14 cold opens\n")?;
-    writeln!(o, "| cell | arm | opens | ready ms min–max | total ms min–max | GETs/open |")?;
+    writeln!(
+        o,
+        "| cell | arm | opens | ready ms min–max | total ms min–max | GETs/open |"
+    )?;
     writeln!(o, "|---|---|---|---|---|---|")?;
     for ((cell, arm), rs) in &cells {
-        let f = |k: &str| -> Vec<f64> { rs.iter().filter_map(|r| r.v.get(k).and_then(Value::as_f64)).collect() };
-        let fmt = |v: Vec<f64>| range(&v).map_or("–".to_string(), |(lo, hi)| format!("{} – {}", ms(Some(lo)), ms(Some(hi))));
+        let f = |k: &str| -> Vec<f64> {
+            rs.iter()
+                .filter_map(|r| r.v.get(k).and_then(Value::as_f64))
+                .collect()
+        };
+        let fmt = |v: Vec<f64>| {
+            range(&v).map_or("–".to_string(), |(lo, hi)| {
+                format!("{} – {}", ms(Some(lo)), ms(Some(hi)))
+            })
+        };
         let gets: u64 = rs.iter().map(|r| r.u("gets")).sum();
         #[expect(clippy::cast_precision_loss, reason = "request counts")]
         let per = gets as f64 / rs.len().max(1) as f64;
-        writeln!(o, "| {cell} | {arm} | {} | {} | {} | {per:.1} |", rs.len(), fmt(f("ready_ms")), fmt(f("total_ms")))?;
+        writeln!(
+            o,
+            "| {cell} | {arm} | {} | {} | {} | {per:.1} |",
+            rs.len(),
+            fmt(f("ready_ms")),
+            fmt(f("total_ms"))
+        )?;
     }
     writeln!(o)?;
     Ok(())

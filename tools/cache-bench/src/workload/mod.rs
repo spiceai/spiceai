@@ -240,7 +240,11 @@ pub fn seed_of(path: &Path) -> u64 {
 
 /// Uploads `size` bytes of `path`'s content to `store`: one `put` up to
 /// 16 MiB, multipart in 16 MiB parts above.
-pub async fn upload(store: &Arc<dyn ObjectStore>, path: &Path, size: u64) -> object_store::Result<()> {
+pub async fn upload(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    size: u64,
+) -> object_store::Result<()> {
     let seed = seed_of(path);
     if size <= PART {
         store
@@ -273,23 +277,52 @@ pub enum C {
     Scan,
     /// Uploads through the store.
     Upload,
+    /// HEADs and DELETEs (replay).
+    Metadata,
 }
 
-const CLASSES: [(C, &str); 5] = [
+const CLASSES: [(C, &str); 6] = [
     (C::Lookup, "lookup"),
     (C::Analytical, "analytical"),
     (C::Query, "query"),
     (C::Scan, "scan"),
     (C::Upload, "upload"),
+    (C::Metadata, "metadata"),
 ];
 
 #[derive(Default)]
 pub struct Class {
     lat_us: Mutex<Vec<u64>>,
+    /// Per request, how late the generator sent it after it was due.
+    late_us: Mutex<Vec<u64>>,
+    /// First and last due time, first and last completion.
+    window: Mutex<Window>,
     scheduled: AtomicU64,
     errors: AtomicU64,
+    /// Of `errors`, the object was not found.
+    not_found: AtomicU64,
     timeouts: AtomicU64,
+    /// Requests whose task panicked.
+    panicked: AtomicU64,
     bytes: AtomicU64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Window {
+    due: Option<(Instant, Instant)>,
+    done: Option<(Instant, Instant)>,
+}
+
+fn widen(w: &mut Option<(Instant, Instant)>, t: Instant) {
+    *w = Some(w.map_or((t, t), |(a, b)| (a.min(t), b.max(t))));
+}
+
+/// Events per second over `span` between the first and the last of `n`
+/// events; `None` below two events.
+fn rate_over(n: u64, span: Option<(Instant, Instant)>) -> Option<f64> {
+    let (a, b) = span?;
+    let secs = b.duration_since(a).as_secs_f64();
+    (n >= 2 && secs > 0.0).then(|| fl(n - 1) / secs)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts and µs for display")]
@@ -298,24 +331,50 @@ fn fl(v: u64) -> f64 {
 }
 
 impl Class {
-    pub fn count_error(&self) {
+    /// Counts a failed request; `not_found` when the object was missing.
+    pub fn count_error(&self, e: &object_store::Error) {
         self.errors.fetch_add(1, Ordering::Relaxed);
+        if matches!(e, object_store::Error::NotFound { .. }) {
+            self.not_found.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    fn summary(&self, secs: f64) -> Value {
-        let mut lat: Vec<f64> = self.lat_us.lock().iter().map(|v| fl(*v) / 1000.0).collect();
-        lat.sort_by(f64::total_cmp);
+    pub fn count_timeout(&self) {
+        self.timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a request completed now, due at `due`.
+    pub fn done(&self, due: Instant) {
+        let now = Instant::now();
+        let us = u64::try_from(now.saturating_duration_since(due).as_micros()).unwrap_or(u64::MAX);
+        self.lat_us.lock().push(us);
+        widen(&mut self.window.lock().done, now);
+    }
+
+    fn summary(&self) -> Value {
+        let ms = |v: &Mutex<Vec<u64>>| {
+            let mut m: Vec<f64> = v.lock().iter().map(|v| fl(*v) / 1000.0).collect();
+            m.sort_by(f64::total_cmp);
+            m
+        };
+        let lat = ms(&self.lat_us);
+        let late = ms(&self.late_us);
         let n = lat.len() as u64;
-        let (errors, timeouts) = (
-            self.errors.load(Ordering::Relaxed),
-            self.timeouts.load(Ordering::Relaxed),
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let (errors, timeouts, panicked) = (
+            load(&self.errors),
+            load(&self.timeouts),
+            load(&self.panicked),
         );
-        let scheduled = self.scheduled.load(Ordering::Relaxed);
+        let scheduled = load(&self.scheduled);
+        let w = *self.window.lock();
         json!({
             "offered": scheduled,
             "completed": n,
-            "offered_rps": fl(scheduled) / secs,
-            "achieved_rps": fl(n) / secs,
+            // Over the span of due times, and of completions: neither counts
+            // the phase's drain or settle.
+            "offered_rps": rate_over(scheduled, w.due),
+            "achieved_rps": rate_over(n, w.done),
             "n": n,
             "p50_ms": lat.get(lat.len() / 2),
             "p99_ms": pct(&lat, 0.99),
@@ -323,8 +382,14 @@ impl Class {
             "max_ms": lat.last(),
             "over_20ms": lat.iter().filter(|v| **v > 20.0).count(),
             "errors": errors,
+            "errors_not_found": load(&self.not_found),
             "timeouts": timeouts,
-            "mib": fl(self.bytes.load(Ordering::Relaxed)) / fl(MIB),
+            "panicked": panicked,
+            // Neither completed nor failed when the line was written.
+            "unfinished": scheduled.saturating_sub(n + errors + timeouts + panicked),
+            "send_late_p99_ms": pct(&late, 0.99),
+            "send_late_max_ms": late.last(),
+            "mib": fl(load(&self.bytes)) / fl(MIB),
         })
     }
 }
@@ -333,7 +398,7 @@ impl Class {
 /// was scheduled in, and the phase's line waits for its last request.
 #[derive(Default)]
 pub struct Phase {
-    classes: [Class; 5],
+    classes: [Class; 6],
     inflight: AtomicU64,
     idle: Notify,
     extra: Mutex<Map<String, Value>>,
@@ -350,17 +415,47 @@ impl Phase {
         self.extra.lock().insert(key.to_string(), v);
     }
 
-    /// Records a request of class `c` due at `due` as done now.
-    pub fn record_done(&self, c: C, due: Instant) {
-        let us = u64::try_from(due.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.class(c).lat_us.lock().push(us);
+    /// Adds `n` to a counter field of the phase's line.
+    pub fn note_add(&self, key: &str, n: u64) {
+        let mut extra = self.extra.lock();
+        let v = extra.entry(key.to_string()).or_insert(json!(0));
+        *v = json!(v.as_u64().unwrap_or(0) + n);
     }
 
-    /// Counts a scheduled request until the guard drops.
-    pub fn begin(self: &Arc<Self>, c: C) -> InFlight {
-        self.class(c).scheduled.fetch_add(1, Ordering::Relaxed);
+    /// Records the outcome of a request of class `c` due at `due` that ran
+    /// under a timeout.
+    pub fn finish<T>(
+        &self,
+        c: C,
+        due: Instant,
+        r: std::result::Result<object_store::Result<T>, tokio::time::error::Elapsed>,
+    ) {
+        let class = self.class(c);
+        match r {
+            Ok(Ok(_)) => class.done(due),
+            Ok(Err(e)) => class.count_error(&e),
+            Err(_) => class.count_timeout(),
+        }
+    }
+
+    /// Records a request of class `c` due at `due` as done now.
+    pub fn record_done(&self, c: C, due: Instant) {
+        self.class(c).done(due);
+    }
+
+    /// Counts a request of class `c` due at `due`, sent now, until the guard
+    /// drops; a guard dropped by a panic counts the request as panicked.
+    pub fn begin(self: &Arc<Self>, c: C, due: Instant) -> InFlight {
+        let class = self.class(c);
+        class.scheduled.fetch_add(1, Ordering::Relaxed);
+        let late = Instant::now().saturating_duration_since(due);
+        class
+            .late_us
+            .lock()
+            .push(u64::try_from(late.as_micros()).unwrap_or(u64::MAX));
+        widen(&mut class.window.lock().due, due);
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        InFlight(Arc::clone(self))
+        InFlight(Arc::clone(self), c)
     }
 
     async fn drained(&self, limit: Duration) -> bool {
@@ -377,10 +472,16 @@ impl Phase {
     }
 }
 
-pub struct InFlight(Arc<Phase>);
+pub struct InFlight(Arc<Phase>, C);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0
+                .class(self.1)
+                .panicked
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if self.0.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.idle.notify_waiters();
         }
@@ -415,16 +516,30 @@ pub struct Env {
     cache_dir: PathBuf,
     _tmp: Option<Arc<tempfile::TempDir>>,
     out: Arc<Mutex<Option<std::fs::File>>>,
-    current: Mutex<Option<(String, Arc<Phase>, PhaseStart)>>,
-    finals: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    current: Mutex<Option<(String, Arc<Phase>, Counters)>>,
+    /// The last ended phase's line writer; it returns the counters at the
+    /// phase's end, the next phase's baseline.
+    last_final: Mutex<Option<tokio::task::JoinHandle<Option<Counters>>>>,
     pub phase_now: Mutex<Arc<Phase>>,
 }
 
-#[derive(Clone, Copy)]
-struct PhaseStart {
+/// Store and cache counters at an instant.
+#[derive(Clone)]
+struct Counters {
     at: Instant,
     remote: Snapshot,
-    cache: Option<NodeCacheStats>,
+    cache: Option<(Arc<NodeCache>, NodeCacheStats)>,
+}
+
+/// Request tasks that panicked, across the run; a run with any fails.
+static PANICKED_TASKS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a request task's panic.
+pub fn note_join(r: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(e) = r {
+        PANICKED_TASKS.fetch_add(1, Ordering::Relaxed);
+        eprintln!("a request task failed: {e}");
+    }
 }
 
 /// Opens the node cache with `tuning`, retrying while an earlier cache on
@@ -503,7 +618,11 @@ impl Env {
             None => None,
         };
         let disk_bytes = common.disk_mb.unwrap_or(default_disk_mb) * MIB;
-        let namespace = format!("cache-bench://{}/{}", common.store.store.as_str(), common.root);
+        let namespace = format!(
+            "cache-bench://{}/{}",
+            common.store.store.as_str(),
+            common.root
+        );
         let datasets = datasets.unwrap_or_else(|| format!("{}/cayenne/v1/datasets", common.root));
         let mut env = Self {
             kind,
@@ -519,7 +638,7 @@ impl Env {
             _tmp: tmp,
             out: Arc::new(Mutex::new(out)),
             current: Mutex::new(None),
-            finals: Mutex::new(Vec::new()),
+            last_final: Mutex::new(None),
             phase_now: Mutex::new(Arc::new(Phase::default())),
             common,
         };
@@ -550,6 +669,12 @@ impl Env {
     /// `none` arm).
     pub async fn restart(&mut self, page_cache: PageCache) -> Result<Option<f64>> {
         self.end_phase();
+        // The ended phase's line reads the cache's counters before it closes,
+        // and its result holds the cache, whose directory lock the reopen needs.
+        let last = self.last_final.lock().take();
+        if let Some(h) = last {
+            h.await?;
+        }
         let Some(cache) = self.cache.take() else {
             return Ok(None);
         };
@@ -609,81 +734,117 @@ impl Env {
         Arc::clone(&self.phase_now.lock())
     }
 
+    fn counters(&self) -> Counters {
+        Counters {
+            at: Instant::now(),
+            remote: self.remote.stats.counters(),
+            cache: self.cache.as_ref().map(|c| (Arc::clone(c), c.stats())),
+        }
+    }
+
     /// Ends the current phase (its line is written once its requests end)
     /// and starts `name`.
     pub fn next_phase(&self, name: &str) {
         self.end_phase();
         let ph = Arc::new(Phase::default());
         *self.phase_now.lock() = Arc::clone(&ph);
-        *self.current.lock() = Some((
-            name.to_string(),
-            ph,
-            PhaseStart {
-                at: Instant::now(),
-                remote: self.remote.stats.counters(),
-                cache: self.cache.as_ref().map(|c| c.stats()),
-            },
-        ));
+        *self.current.lock() = Some((name.to_string(), ph, self.counters()));
     }
 
-    /// Ends the current phase; its line is written once its requests end.
+    /// Ends the current phase. Its line is written once its requests end,
+    /// with the store and cache counters up to then. Its baseline is the
+    /// later of its own start and the previous phase's end, so a request in
+    /// flight across a boundary counts in one phase only, the earlier.
     pub fn end_phase(&self) {
         let Some((name, ph, start)) = self.current.lock().take() else {
             return;
         };
         let secs = start.at.elapsed().as_secs_f64().max(1e-9);
-        let remote = self.remote.stats.counters().since(start.remote);
-        let cache = match (&self.cache, start.cache) {
-            (Some(c), Some(s0)) => Some(cache_delta(&c.stats(), &s0)),
-            _ => None,
-        };
         let mut line = self.header();
         line.insert("phase".into(), json!(name));
         line.insert("secs".into(), json!(secs));
-        for (k, v) in [
-            ("store_gets", remote.gets),
-            ("store_get_bytes", remote.get_bytes),
-            ("store_heads", remote.heads),
-            ("store_puts", remote.puts),
-            ("store_put_bytes", remote.put_bytes),
-            ("refetched_blocks", remote.refetched_blocks),
-            ("refetched_bytes", remote.refetched_bytes),
-        ] {
-            line.insert(k.into(), json!(v));
-        }
-        line.insert("cache".into(), cache.unwrap_or(Value::Null));
-        let out = Arc::clone(&self.out);
-        let check = Arc::clone(&self.check);
+        let (out, check, remote) = (
+            Arc::clone(&self.out),
+            Arc::clone(&self.check),
+            Arc::clone(&self.remote),
+        );
         let limit = Duration::from_millis(self.common.timeout_ms) + Duration::from_secs(5);
-        self.finals.lock().push(tokio::spawn(async move {
+        let prev = self.last_final.lock().take();
+        let handle = tokio::spawn(async move {
+            let prev = match prev {
+                Some(h) => h.await.ok().flatten(),
+                None => None,
+            };
             let drained = ph.drained(limit).await;
+            let end = Counters {
+                at: Instant::now(),
+                remote: remote.stats.counters(),
+                cache: start
+                    .cache
+                    .as_ref()
+                    .map(|(c, _)| (Arc::clone(c), c.stats())),
+            };
+            let later = prev.filter(|p| p.at > start.at);
+            let base_remote = later.as_ref().map_or(start.remote, |p| p.remote);
+            let base_cache = match (&later, &start.cache) {
+                (
+                    Some(Counters {
+                        cache: Some((pc, ps)),
+                        ..
+                    }),
+                    Some((c, _)),
+                ) if Arc::ptr_eq(pc, c) => Some(*ps),
+                (_, s) => s.as_ref().map(|(_, st)| *st),
+            };
+            let d = end.remote.since(base_remote);
+            for (k, v) in [
+                ("store_gets", d.gets),
+                ("store_get_bytes", d.get_bytes),
+                ("store_heads", d.heads),
+                ("store_puts", d.puts),
+                ("store_put_bytes", d.put_bytes),
+                ("refetched_blocks", d.refetched_blocks),
+                ("refetched_bytes", d.refetched_bytes),
+            ] {
+                line.insert(k.into(), json!(v));
+            }
+            let cache = match (&end.cache, base_cache) {
+                (Some((_, now)), Some(s0)) => cache_delta(now, &s0),
+                _ => Value::Null,
+            };
+            line.insert("cache".into(), cache);
             let mut classes = Map::new();
             for (i, (_, n)) in CLASSES.iter().enumerate() {
                 if ph.classes[i].scheduled.load(Ordering::Relaxed) > 0 {
-                    classes.insert((*n).to_string(), ph.classes[i].summary(secs));
+                    classes.insert((*n).to_string(), ph.classes[i].summary());
                 }
             }
             line.insert("classes".into(), Value::Object(classes));
             line.insert("drained".into(), json!(drained));
             line.insert(
-                "verified_bytes".into(),
+                "run_verified_bytes".into(),
                 json!(check.verified_bytes.load(Ordering::Relaxed)),
             );
             line.insert(
-                "wrong_reads".into(),
+                "run_wrong_reads".into(),
                 json!(check.wrong_reads.load(Ordering::Relaxed)),
             );
             line.extend(ph.extra.lock().clone());
-            write_line(&out, &Value::Object(line));
-        }));
+            let v = Value::Object(line);
+            if let Err(e) = tokio::task::spawn_blocking(move || write_line(&out, &v)).await {
+                eprintln!("writing a result line: {e}");
+            }
+            Some(end)
+        });
+        *self.last_final.lock() = Some(handle);
     }
 
     /// Ends the last phase and waits for every phase's line.
     pub async fn finish(&self) -> Result<()> {
         self.end_phase();
-        let finals: Vec<_> = self.finals.lock().drain(..).collect();
-        for f in finals {
-            f.await?;
+        let last = self.last_final.lock().take();
+        if let Some(h) = last {
+            h.await?;
         }
         if let Some(cache) = &self.cache {
             cache.wait_idle().await;
@@ -691,6 +852,10 @@ impl Env {
         let wrong = self.check.wrong_reads.load(Ordering::Relaxed);
         if wrong > 0 {
             bail!("{wrong} reads returned bytes other than the object's");
+        }
+        let panicked = PANICKED_TASKS.load(Ordering::Relaxed);
+        if panicked > 0 {
+            bail!("{panicked} request tasks panicked");
         }
         Ok(())
     }
@@ -704,7 +869,10 @@ impl Env {
         let mut m = Map::new();
         for (k, v) in [
             ("kind", json!(self.kind)),
-            ("name", json!(c.name.clone().unwrap_or_else(|| arm.to_string()))),
+            (
+                "name",
+                json!(c.name.clone().unwrap_or_else(|| arm.to_string())),
+            ),
             ("arm", json!(arm)),
             ("label", json!(c.label)),
             ("tag", json!(c.tag)),
@@ -714,7 +882,11 @@ impl Env {
             ("store", json!(c.store.store.as_str())),
             (
                 "profile",
-                json!(c.profile.clone().unwrap_or_else(|| c.store.default_profile().to_string())),
+                json!(
+                    c.profile
+                        .clone()
+                        .unwrap_or_else(|| c.store.default_profile().to_string())
+                ),
             ),
             ("disk_mb", json!(self.disk_bytes / MIB)),
             ("knobs", c.knobs()),
@@ -727,8 +899,15 @@ impl Env {
     /// Reads `range` of `path` as class `c`, recording into `ph` from
     /// `scheduled`, and checks the bytes. With the `refetch` canary every
     /// 1,000th lookup reads the store past the cache.
-    pub async fn read(&self, ph: &Arc<Phase>, c: C, path: &Path, range: Range<u64>, scheduled: Instant) {
-        let _guard = ph.begin(c);
+    pub async fn read(
+        &self,
+        ph: &Arc<Phase>,
+        c: C,
+        path: &Path,
+        range: Range<u64>,
+        scheduled: Instant,
+    ) {
+        let _guard = ph.begin(c, scheduled);
         let past_cache = c == C::Lookup
             && self.common.canary == Canary::Refetch
             && self.check.lookups.fetch_add(1, Ordering::Relaxed) % 1000 == 999;
@@ -739,11 +918,10 @@ impl Env {
         };
         let timeout = Duration::from_millis(self.common.timeout_ms);
         let r = tokio::time::timeout(timeout, store.get_range(path, range.clone())).await;
-        let us = u64::try_from(scheduled.elapsed().as_micros()).unwrap_or(u64::MAX);
         let class = ph.class(c);
         match r {
             Ok(Ok(got)) => {
-                class.lat_us.lock().push(us);
+                class.done(scheduled);
                 class.bytes.fetch_add(got.len() as u64, Ordering::Relaxed);
                 if got == object_bytes(seed_of(path), range) {
                     self.check
@@ -755,7 +933,7 @@ impl Env {
                 }
             }
             Ok(Err(e)) => {
-                class.errors.fetch_add(1, Ordering::Relaxed);
+                class.count_error(&e);
                 eprintln!("read of {path} failed: {e}");
             }
             Err(_) => {
@@ -769,7 +947,7 @@ impl Env {
     }
 
     /// Uploads `path` through `store` as class `Upload`, recording from
-    /// `scheduled`.
+    /// `scheduled`; returns whether it succeeded.
     pub async fn upload_as(
         &self,
         ph: &Arc<Phase>,
@@ -777,23 +955,25 @@ impl Env {
         path: &Path,
         size: u64,
         scheduled: Instant,
-    ) {
-        let _guard = ph.begin(C::Upload);
+    ) -> bool {
+        let _guard = ph.begin(C::Upload, scheduled);
         let timeout = Duration::from_millis(self.common.timeout_ms.max(60_000));
         let r = tokio::time::timeout(timeout, upload(store, path, size)).await;
-        let us = u64::try_from(scheduled.elapsed().as_micros()).unwrap_or(u64::MAX);
         let class = ph.class(C::Upload);
         match r {
             Ok(Ok(())) => {
-                class.lat_us.lock().push(us);
+                class.done(scheduled);
                 class.bytes.fetch_add(size, Ordering::Relaxed);
+                true
             }
             Ok(Err(e)) => {
-                class.errors.fetch_add(1, Ordering::Relaxed);
+                class.count_error(&e);
                 eprintln!("upload of {path} failed: {e}");
+                false
             }
             Err(_) => {
                 class.timeouts.fetch_add(1, Ordering::Relaxed);
+                false
             }
         }
     }
@@ -843,20 +1023,24 @@ fn write_line(out: &Mutex<Option<std::fs::File>>, v: &Value) {
     }
 }
 
-/// Calls `f(due)` at `rate` per second from `start` until `end` (or `stop`),
-/// each call its own task; returns once every call ended.
 /// Waits until `t`. Tokio's timer fires up to a millisecond late, and an
-/// open-loop latency counts from the due time, so the last 2 ms are spent
-/// yielding (one busy core per load generator) instead of on the timer.
+/// open-loop latency counts from the due time, so the wait is an OS sleep
+/// on the blocking pool (tens of µs late, no busy core); each request
+/// records how late it was sent (`send_late_*`).
 pub async fn wait_until(t: Instant) {
-    if let Some(early) = t.checked_sub(Duration::from_millis(2)) {
-        tokio::time::sleep_until(early.into()).await;
-    }
-    while Instant::now() < t {
-        tokio::task::yield_now().await;
+    let Some(wait) = t.checked_duration_since(Instant::now()) else {
+        return;
+    };
+    if tokio::task::spawn_blocking(move || std::thread::sleep(wait))
+        .await
+        .is_err()
+    {
+        tokio::time::sleep_until(t.into()).await;
     }
 }
 
+/// Calls `f(due)` at `rate` per second from `start` until `end` (or `stop`),
+/// each call its own task; returns once every call ended.
 pub async fn open_loop<F, Fut>(rate: f64, start: Instant, end: Instant, stop: Arc<AtomicBool>, f: F)
 where
     F: Fn(Instant) -> Fut,
@@ -875,14 +1059,24 @@ where
         wait_until(t).await;
         set.spawn(f(t));
         i += 1;
-        while set.try_join_next().is_some() {}
+        while let Some(r) = set.try_join_next() {
+            note_join(r);
+        }
     }
-    while set.join_next().await.is_some() {}
+    while let Some(r) = set.join_next().await {
+        note_join(r);
+    }
 }
 
 /// Reads `runs` (`(path, range)`) as class `c`, `in_flight` at a time, each
 /// timed from when it is sent.
-pub async fn reads_in_flight(env: &Arc<Env>, ph: &Arc<Phase>, c: C, runs: Vec<(Path, Range<u64>)>, in_flight: usize) {
+pub async fn reads_in_flight(
+    env: &Arc<Env>,
+    ph: &Arc<Phase>,
+    c: C,
+    runs: Vec<(Path, Range<u64>)>,
+    in_flight: usize,
+) {
     futures::stream::iter(runs)
         .for_each_concurrent(in_flight, |(p, r)| {
             let env = Arc::clone(env);
@@ -897,7 +1091,8 @@ pub async fn full_scan(env: &Arc<Env>, ph: &Arc<Phase>, objs: &[(Path, u64)]) {
     let runs = objs
         .iter()
         .flat_map(|(p, size)| {
-            (0..size.div_ceil(PART)).map(move |i| (p.clone(), i * PART..((i + 1) * PART).min(*size)))
+            (0..size.div_ceil(PART))
+                .map(move |i| (p.clone(), i * PART..((i + 1) * PART).min(*size)))
         })
         .collect();
     reads_in_flight(env, ph, C::Scan, runs, 8).await;

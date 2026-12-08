@@ -54,6 +54,13 @@ pub struct ScanHotArgs {
 }
 
 pub async fn run(a: ScanHotArgs) -> Result<()> {
+    anyhow::ensure!(a.file_mib >= 1, "--file-mib must be at least 1");
+    anyhow::ensure!(
+        a.hot_files >= 1 && a.hot_files < a.files,
+        "--hot-files must be at least 1 and below --files (the other files are scanned)"
+    );
+    anyhow::ensure!(a.keys >= 1, "--keys must be at least 1");
+    anyhow::ensure!(a.rate > 0.0, "--rate must be above 0");
     let env = Env::open(a.common.clone(), "scan-hot", 512, None).await?;
     let size = a.file_mib * MIB;
     let objs: Vec<(Path, u64)> = (0..a.files)
@@ -94,7 +101,8 @@ pub async fn run(a: ScanHotArgs) -> Result<()> {
                 let i = counter.fetch_add(1, Ordering::Relaxed);
                 async move {
                     #[expect(clippy::cast_possible_truncation, reason = "below the key count")]
-                    let (path, off, len) = &keys[Rng::for_client(seed, i).below(keys.len() as u64) as usize];
+                    let (path, off, len) =
+                        &keys[Rng::for_client(seed, i).below(keys.len() as u64) as usize];
                     let ph = env.phase();
                     env.read(&ph, C::Lookup, path, *off..off + len, due).await;
                 }

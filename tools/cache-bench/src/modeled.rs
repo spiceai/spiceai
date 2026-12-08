@@ -494,7 +494,9 @@ impl MultipartUpload for CountedUpload {
         let r = self.inner.complete().await;
         if r.is_ok() {
             self.stats.puts.fetch_add(1, Ordering::Relaxed);
-            self.stats.put_bytes.fetch_add(self.bytes, Ordering::Relaxed);
+            self.stats
+                .put_bytes
+                .fetch_add(self.bytes, Ordering::Relaxed);
         }
         r
     }

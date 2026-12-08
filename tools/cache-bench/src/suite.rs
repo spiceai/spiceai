@@ -230,7 +230,10 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
     let exe = std::env::current_exe()?;
     if args.dry_run {
         for r in &runs {
-            println!("{}", command_line(r.bin.as_deref().unwrap_or(&exe), &r.args));
+            println!(
+                "{}",
+                command_line(r.bin.as_deref().unwrap_or(&exe), &r.args)
+            );
         }
         println!("# {} runs into {}", runs.len(), results.display());
         return Ok(());
@@ -275,10 +278,7 @@ pub async fn suite(args: SuiteArgs) -> Result<()> {
         }
         eprintln!("  {}/{} runs done", i + 1, runs.len());
     }
-    let md = report::render(
-        std::slice::from_ref(&results),
-        Some(&suite.reference_arm()),
-    )?;
+    let md = report::render(std::slice::from_ref(&results), Some(&suite.reference_arm()))?;
     std::fs::write(results.join("report.md"), &md)?;
     print!("{md}");
     println!("{}", results.display());

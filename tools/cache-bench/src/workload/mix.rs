@@ -113,8 +113,13 @@ fn skewed(rng: &mut Rng, n: u64) -> u64 {
     }
 }
 
-#[expect(clippy::cast_precision_loss, reason = "byte counts as seconds of pacing")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "byte counts as seconds of pacing"
+)]
 pub async fn run(a: MixArgs) -> Result<()> {
+    anyhow::ensure!(a.size_scale > 0.0, "--size-scale must be above 0");
+    anyhow::ensure!(a.refresh_secs > 0.0, "--refresh-secs must be above 0");
     let env = Env::open(a.common.clone(), "mix", 6144, None).await?;
     let table = |name, files, mib| Table {
         name,
@@ -154,61 +159,80 @@ pub async fn run(a: MixArgs) -> Result<()> {
         );
         let counter = Arc::new(AtomicU64::new(0));
         let seed = a.common.seed;
-        tasks.spawn(open_loop(a.lookup_rate, start, end, Arc::clone(&never), move |due| {
-            let (env, tables, e_gen, newest_f) = (
-                Arc::clone(&env),
-                Arc::clone(&tables),
-                Arc::clone(&e_gen),
-                Arc::clone(&newest_f),
-            );
-            let mut rng = Rng::for_client(seed, counter.fetch_add(1, Ordering::Relaxed));
-            async move {
-                let pick = rng.below(6);
-                let (path, size) = if pick == 4 {
-                    #[expect(clippy::cast_possible_truncation, reason = "below 16")]
-                    let nth = rng.below(16) as usize;
-                    let newest = newest_f.lock().iter().rev().nth(nth).cloned();
-                    newest.unwrap_or_else(|| {
-                        let g = &tables[5];
-                        (env.data_path(g.name, 0, skewed(&mut rng, g.files)), g.size)
-                    })
-                } else {
-                    let tb = &tables[[1, 2, 3, 4, 0, 5][usize::try_from(pick).unwrap_or(0)]];
-                    let g = if tb.name == "e" { e_gen.load(Ordering::Relaxed) } else { 0 };
-                    (env.data_path(tb.name, g, skewed(&mut rng, tb.files)), tb.size)
-                };
-                let len = lookup_size(&mut rng, small).min(size);
-                let off = rng.below(size - len + 1);
-                let ph = env.phase();
-                env.read(&ph, C::Lookup, &path, off..off + len, due).await;
-            }
-        }));
+        tasks.spawn(open_loop(
+            a.lookup_rate,
+            start,
+            end,
+            Arc::clone(&never),
+            move |due| {
+                let (env, tables, e_gen, newest_f) = (
+                    Arc::clone(&env),
+                    Arc::clone(&tables),
+                    Arc::clone(&e_gen),
+                    Arc::clone(&newest_f),
+                );
+                let mut rng = Rng::for_client(seed, counter.fetch_add(1, Ordering::Relaxed));
+                async move {
+                    let pick = rng.below(6);
+                    let (path, size) = if pick == 4 {
+                        #[expect(clippy::cast_possible_truncation, reason = "below 16")]
+                        let nth = rng.below(16) as usize;
+                        let newest = newest_f.lock().iter().rev().nth(nth).cloned();
+                        newest.unwrap_or_else(|| {
+                            let g = &tables[5];
+                            (env.data_path(g.name, 0, skewed(&mut rng, g.files)), g.size)
+                        })
+                    } else {
+                        let tb = &tables[[1, 2, 3, 4, 0, 5][usize::try_from(pick).unwrap_or(0)]];
+                        let g = if tb.name == "e" {
+                            e_gen.load(Ordering::Relaxed)
+                        } else {
+                            0
+                        };
+                        (
+                            env.data_path(tb.name, g, skewed(&mut rng, tb.files)),
+                            tb.size,
+                        )
+                    };
+                    let len = lookup_size(&mut rng, small).min(size);
+                    let off = rng.below(size - len + 1);
+                    let ph = env.phase();
+                    env.read(&ph, C::Lookup, &path, off..off + len, due).await;
+                }
+            },
+        ));
     }
     // Analytical queries on a (2 of 3) or b.
     {
         let (env, tables) = (Arc::clone(&env), Arc::clone(&tables));
         let counter = Arc::new(AtomicU64::new(0));
         let seed = a.common.seed ^ 0xA7;
-        tasks.spawn(open_loop(a.query_rate, start, end, Arc::clone(&never), move |due| {
-            let (env, tables) = (Arc::clone(&env), Arc::clone(&tables));
-            let mut rng = Rng::for_client(seed, counter.fetch_add(1, Ordering::Relaxed));
-            async move {
-                let tb = &tables[usize::from(rng.below(3) >= 2)];
-                let mut runs = Vec::new();
-                for (p, size) in tb.paths(&env, 0) {
-                    for _ in 0..4 {
-                        let len = (MIB + rng.below(15 * MIB + 1)).min(size);
-                        let off = rng.below(size - len + 1);
-                        runs.push((p.clone(), off..off + len));
+        tasks.spawn(open_loop(
+            a.query_rate,
+            start,
+            end,
+            Arc::clone(&never),
+            move |due| {
+                let (env, tables) = (Arc::clone(&env), Arc::clone(&tables));
+                let mut rng = Rng::for_client(seed, counter.fetch_add(1, Ordering::Relaxed));
+                async move {
+                    let tb = &tables[usize::from(rng.below(3) >= 2)];
+                    let mut runs = Vec::new();
+                    for (p, size) in tb.paths(&env, 0) {
+                        for _ in 0..4 {
+                            let len = (MIB + rng.below(15 * MIB + 1)).min(size);
+                            let off = rng.below(size - len + 1);
+                            runs.push((p.clone(), off..off + len));
+                        }
                     }
+                    let ph = env.phase();
+                    let guard = ph.begin(C::Query, due);
+                    reads_in_flight(&env, &ph, C::Analytical, runs, 8).await;
+                    ph.record_done(C::Query, due);
+                    drop(guard);
                 }
-                let ph = env.phase();
-                let guard = ph.begin(C::Query);
-                reads_in_flight(&env, &ph, C::Analytical, runs, 8).await;
-                ph.record_done(C::Query, due);
-                drop(guard);
-            }
-        }));
+            },
+        ));
     }
     // h: one cold full scan at a third of the measured window.
     {
@@ -234,7 +258,7 @@ pub async fn run(a: MixArgs) -> Result<()> {
                 }
                 let g = e_gen.load(Ordering::Relaxed);
                 let mut sent = 0u64;
-                let mut uploads = JoinSet::new();
+                let mut uploads: JoinSet<bool> = JoinSet::new();
                 for (p, size) in e.paths(&env, g + 1) {
                     let due = c0 + Duration::from_secs_f64(sent as f64 / rate);
                     if due >= end {
@@ -245,28 +269,43 @@ pub async fn run(a: MixArgs) -> Result<()> {
                     uploads.spawn(async move {
                         let ph = env.phase();
                         let store = Arc::clone(&env.store);
-                        env.upload_as(&ph, &store, &p, size, due).await;
+                        env.upload_as(&ph, &store, &p, size, due).await
                     });
                     sent += size;
                 }
-                while uploads.join_next().await.is_some() {}
+                let mut all_written = true;
+                while let Some(r) = uploads.join_next().await {
+                    all_written &= r.unwrap_or(false);
+                }
                 if sent < e.files * e.size {
                     break;
+                }
+                // A generation is published only once all its files are
+                // written; otherwise the next refresh writes it again.
+                if !all_written {
+                    env.phase().note_add("table_e_refreshes_failed", 1);
+                    tokio::time::sleep_until((c0 + refresh).min(end).into()).await;
+                    continue;
                 }
                 e_gen.store(g + 1, Ordering::Relaxed);
                 if let Some(cache) = &env.cache {
                     let prefix = Path::from(format!("{}/e/data/g{g}", env.datasets));
-                    cache.evict_unreferenced(&env.namespace, &prefix, |_| false).await;
+                    cache
+                        .evict_unreferenced(&env.namespace, &prefix, |_| false)
+                        .await;
                 }
                 let deleted: Vec<_> = env
                     .store
-                    .delete_stream(futures::stream::iter(e.paths(&env, g).into_iter().map(|(p, _)| Ok(p))).boxed())
+                    .delete_stream(
+                        futures::stream::iter(e.paths(&env, g).into_iter().map(|(p, _)| Ok(p)))
+                            .boxed(),
+                    )
                     .collect()
                     .await;
                 if let Some(Err(e)) = deleted.into_iter().find(Result::is_err) {
                     eprintln!("retiring table e generation {g}: {e}");
                 }
-                tokio::time::sleep_until((c0 + refresh).into()).await;
+                tokio::time::sleep_until((c0 + refresh).min(end).into()).await;
             }
         });
     }
@@ -276,30 +315,44 @@ pub async fn run(a: MixArgs) -> Result<()> {
         let per_tick = (280 * KIB) as f64;
         let tick_rate = (write_bps / 2.0) / per_tick;
         let n = Arc::new(AtomicU64::new(0));
-        tasks.spawn(open_loop(tick_rate, start, end, Arc::clone(&never), move |due| {
-            let (env, newest_f) = (Arc::clone(&env), Arc::clone(&newest_f));
-            let i = n.fetch_add(1, Ordering::Relaxed);
-            async move {
-                let ph = env.phase();
-                let store = Arc::clone(&env.store);
-                for (p, size) in [
-                    (env.data_path("f", 0, i), 256 * KIB),
-                    (env.deletion_path("f", 0, i), 24 * KIB),
-                ] {
-                    env.upload_as(&ph, &store, &p, size, due).await;
-                    let mut q = newest_f.lock();
-                    q.push_back((p, size));
-                    if q.len() > 16 {
-                        q.pop_front();
+        tasks.spawn(open_loop(
+            tick_rate,
+            start,
+            end,
+            Arc::clone(&never),
+            move |due| {
+                let (env, newest_f) = (Arc::clone(&env), Arc::clone(&newest_f));
+                let i = n.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let ph = env.phase();
+                    let store = Arc::clone(&env.store);
+                    // The data file is due at the tick, the deletion vector when
+                    // the data file's upload ended: each upload's latency is its own.
+                    let mut at = due;
+                    for (p, size) in [
+                        (env.data_path("f", 0, i), 256 * KIB),
+                        (env.deletion_path("f", 0, i), 24 * KIB),
+                    ] {
+                        // Only a written file is looked up.
+                        if env.upload_as(&ph, &store, &p, size, at).await {
+                            let mut q = newest_f.lock();
+                            q.push_back((p, size));
+                            if q.len() > 16 {
+                                q.pop_front();
+                            }
+                        }
+                        at = Instant::now();
                     }
                 }
-            }
-        }));
+            },
+        ));
     }
     tokio::time::sleep_until(m0.into()).await;
     env.next_phase("measured");
     tokio::time::sleep_until(end.into()).await;
     env.end_phase();
-    while tasks.join_next().await.is_some() {}
+    while let Some(r) = tasks.join_next().await {
+        super::note_join(r);
+    }
     env.finish().await
 }
