@@ -810,6 +810,22 @@ fn envoy_config() -> serde_json::Value {
                         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
                         "stat_prefix": "s3",
                         "codec_type": "AUTO",
+                        "access_log": [{
+                            "name": "envoy.access_loggers.stdout",
+                            "typed_config": {
+                                "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                                "log_format": { "json_format": {
+                                    "t": "%START_TIME(%s.%3f)%",
+                                    "m": "%REQ(:METHOD)%",
+                                    "p": "%REQ(:PATH)%",
+                                    "r": "%REQ(RANGE)%",
+                                    "c": "%RESPONSE_CODE%",
+                                    "in": "%BYTES_RECEIVED%",
+                                    "out": "%BYTES_SENT%",
+                                    "d": "%DURATION%",
+                                } },
+                            },
+                        }],
                         "generate_request_id": false,
                         "stream_idle_timeout": "600s",
                         "common_http_protocol_options": { "idle_timeout": "3600s" },
