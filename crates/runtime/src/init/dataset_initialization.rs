@@ -1081,7 +1081,9 @@ mod tests {
             config
         }
 
-        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
+            self.inner.configure(config);
+        }
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn inline_buffer_defaults(&self) -> (u64, u64) {
             (0, 0)
@@ -1107,6 +1109,9 @@ mod tests {
             0
         }
         fn reset_shutdown(&self) {}
+        async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.shutdown().await
+        }
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,

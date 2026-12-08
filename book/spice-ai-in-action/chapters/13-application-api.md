@@ -95,4 +95,4 @@ The sales endpoint's definition should state whether it includes pending orders,
 
 **Exercise.** Implement a `sales_summary` function that derives its tenant from a supplied trusted context object, never a request body. Test an empty tenant result, an unavailable runtime, and an attempted SQL-like tenant string. Explain why parameterization solves only one of those cases.
 
-**Further reading.** See the [HTTP API reference](https://spiceai.org/docs/api), cookbook `clients/adbc/`, and the request parsing in `crates/runtime/src/http/v1/query.rs`. The local parameter result is recorded in `evidence/stable-sql.json`.
+**Further reading.** See the [HTTP API reference](https://spiceai.org/docs/api), cookbook `clients/adbc/`, and the request parsing in `crates/runtime-http/src/v1/query.rs`. The local parameter result is recorded in `evidence/stable-sql.json`.

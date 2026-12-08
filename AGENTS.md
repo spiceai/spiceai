@@ -118,7 +118,7 @@ make test-integration   # needs credentials (.env or `spice login`)
 - **Crate layering (CI-enforced)**: tiers, low to high, are `foundation` → `shared-utility` → `accelerator`, `connector` (siblings) → `model-engine` → `runtime` → `extension-utility` → `extension` → `binary`. Normal dependencies point down only, and `runtime` must not depend on connectors, accelerators, or model engines (`layers.toml`, checked by `scripts/check_crate_layers.py`). New crate → add it to `layers.toml`, and name it for the subsystem that satisfies the contract (`data-*`, `runtime-*`, `-api` for interface crates; foundation utils unprefixed). When a lower tier needs something from a higher one, push the type or trait down. See `docs/dev/crate_layering.md`.
 - **A capability is a crate, not a `[feature]`.** `cfg(feature)` and `dep:` gates belong only in `spiced` and `spice`. Don't add capability features to library crates (the ones in `runtime` and `data_components` are legacy).
 - Extension points: `docs/EXTENSIBILITY.md`. Acceleration wraps `AcceleratedTable` → `FederatedTable` → connector `TableProvider`.
-- **Cayenne doc**: when a PR changes `crates/cayenne` behavior, params, metastore schema, or CDC/compaction flows, update `docs/cayenne/cayenne.md` in the same PR where practical, wherever a reader would act on the change (ingestion, reads, sync, write/compaction, tiering, visibility; not bookkeeping). The doc must never describe behavior the code no longer has.
+- Update `docs/cayenne/cayenne.md` in separate documentation-only PRs, batching changes as needed to avoid merge conflicts with functionality PRs.
 
 ## Rust standards
 

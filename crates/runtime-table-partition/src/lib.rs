@@ -21,6 +21,7 @@ pub mod creator;
 pub mod expression;
 pub mod insert;
 pub mod provider;
+mod update;
 
 /// Represents a partition in a partitioned table.
 ///

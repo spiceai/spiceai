@@ -40,7 +40,10 @@ limitations under the License.
 //! Docker's address pools, which concurrent runs exhaust. The toxiproxy image
 //! has no shell, so it is configured through its HTTP API, not `source-exec`;
 //! Envoy takes its config on the command line. The harness's own requests go
-//! to the store directly.
+//! to the store directly. `stop-source` stops the proxy with the store, and
+//! `start-source` starts it again in the store's new namespace and configures
+//! it afresh; `pause-source` freezes the store alone, leaving the proxy
+//! accepting connections that get no answer.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -94,10 +97,17 @@ const PROXY_LISTEN: u16 = 9100;
 /// The proxy that delays requests by method, for `latency: s3-standard`.
 const ENVOY_IMAGE: &str = "envoyproxy/envoy:v1.31.5";
 
+/// The proxy `spiced` reaches the store through, with `latency:`.
+struct Proxy {
+    container: Container,
+    latency: Latency,
+    /// The source's name, for errors.
+    source: String,
+}
+
 pub struct ObjectStore {
     container: Container,
-    /// The proxy `spiced` reaches the store through, with `latency:`.
-    proxy: Option<Container>,
+    proxy: Option<Proxy>,
     /// Where part files are written before they are uploaded.
     staging: PathBuf,
     /// The secret key of [`USER`], this store's own (see [`store_secret`]).
@@ -154,26 +164,48 @@ impl ObjectStore {
             alias: None,
         })
         .await?;
-        match latency {
-            Latency::Fixed(latency) => {
-                configure_proxy(container.host_port(TOXIPROXY_API)?, latency)
-                    .await
-                    .with_context(|| {
-                        format!("Failed to put {latency:?} of latency in front of '{name}'")
-                    })?;
-            }
-            Latency::S3Standard => wait_for_envoy(container.host_port(PROXY_LISTEN)?, &proxy)
-                .await
-                .with_context(|| {
-                    format!("Failed to put S3 Standard latency in front of '{name}'")
-                })?,
-        }
-        Ok(Self {
+        let store = Self {
             container,
-            proxy: Some(proxy),
+            proxy: Some(Proxy {
+                container: proxy,
+                latency,
+                source: name.to_string(),
+            }),
             staging,
             secret,
-        })
+        };
+        store.configure_proxy().await?;
+        Ok(store)
+    }
+
+    /// Puts the proxy's latency in front of the store, when it has one, and
+    /// waits until requests reach the store through it.
+    async fn configure_proxy(&self) -> Result<()> {
+        let Some(proxy) = &self.proxy else {
+            return Ok(());
+        };
+        match proxy.latency {
+            Latency::Fixed(latency) => {
+                configure_proxy(self.container.host_port(TOXIPROXY_API)?, latency)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to put {latency:?} of latency in front of '{}'",
+                            proxy.source
+                        )
+                    })
+            }
+            Latency::S3Standard => {
+                wait_for_envoy(self.container.host_port(PROXY_LISTEN)?, &proxy.container)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to put S3 Standard latency in front of '{}'",
+                            proxy.source
+                        )
+                    })
+            }
+        }
     }
 
     /// The store itself, for the harness's own requests.
@@ -841,7 +873,7 @@ impl Source for ObjectStore {
 
     fn containers(&self) -> Vec<&Container> {
         std::iter::once(&self.container)
-            .chain(self.proxy.as_ref())
+            .chain(self.proxy.as_ref().map(|p| &p.container))
             .collect()
     }
 
@@ -850,10 +882,30 @@ impl Source for ObjectStore {
             return self.container.remove().await;
         };
         // The proxy first: it lives in the store's network namespace.
-        let proxy_removed = proxy.remove().await;
+        let proxy_removed = proxy.container.remove().await;
         let store_removed = self.container.remove().await;
         proxy_removed?;
         store_removed
+    }
+
+    /// The proxy stops first: it lives in the store's network namespace,
+    /// which goes away with the store.
+    async fn stop_server(&self) -> Result<()> {
+        if let Some(proxy) = &self.proxy {
+            proxy.container.stop().await?;
+        }
+        self.container.stop().await
+    }
+
+    /// The store starts with a new network namespace, so the proxy starts
+    /// after it, joining that one. A toxiproxy is configured again, since it
+    /// holds its configuration in memory only; Envoy is waited for.
+    async fn start_server(&self) -> Result<()> {
+        self.container.start_stopped().await?;
+        if let Some(proxy) = &self.proxy {
+            proxy.container.start_stopped().await?;
+        }
+        self.configure_proxy().await
     }
 
     async fn create_namespace(&self, namespace: &str) -> Result<super::Namespace> {

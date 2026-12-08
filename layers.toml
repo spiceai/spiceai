@@ -207,6 +207,9 @@ data-http-rate-control = "shared-utility"
 # orchestrator back in.
 runtime-table = "runtime"
 # Extensions that sit above the runtime crate (depend on `runtime`).
+# The HTTP API sits above `runtime` so editing a handler rebuilds only it and the
+# binary. `runtime` serves it through the `HttpApi` trait `spiced` hands it.
+runtime-http = "extension"
 spice-cloud = "extension"
 tpc-extension = "extension"
 # The three connectors that still depend on `runtime`, and why:
@@ -274,6 +277,7 @@ key-index = "foundation"
 libnfs = "foundation"
 llama-cpp = "foundation"
 ns_lookup = "foundation"
+"object-store-cache" = "foundation"
 object_store_occ = "foundation"
 object_store_sim = "foundation"
 object_store_spawn = "foundation"

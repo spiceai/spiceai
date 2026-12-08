@@ -1,0 +1,34 @@
+name: cluster-failed-dataset-empties-others
+duration: 39s
+description: >
+  On a cluster, one dataset that cannot load (its source table does not
+  exist) does not keep a healthy dataset beside it from being assigned and
+  served: the healthy dataset answers with its rows while the other reports
+  its error, as on one spiced (#15539).
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-failed-dataset-empties-others
+  datasets:
+    - { from: postgres:public.t, name: t, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file } }
+    - { from: postgres:public.missing, name: bad, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file } }
+
+defaults:
+  cluster: { executors: 1 }
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t SELECT generate_series(1, 10)" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['10']] }
+    eventually: 120s
+  - query: SELECT * FROM t
+  # The dataset that failed to load is not reported each assignment cycle as
+  # one that is not accelerated.
+  - assert-log: { lacks: 'not an accelerated table|Per-table diff failed' }

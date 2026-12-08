@@ -529,7 +529,7 @@ pub enum Error {
 
     #[snafu(display(
         "Acceleration mode `append` requires `time_column` parameter for source {}. Configure `time_column` parameter and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#time_column",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     AppendRequiresTimeColumn { from: String },
 
@@ -5222,7 +5222,10 @@ impl DataFusion {
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
-                runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
+                runtime_table::accelerated::SharedAcceleration::Replica {
+                    initial_load,
+                    writer: role.writer.clone(),
+                }
             } else {
                 let reloads = self.writer_role_changes.clone();
                 let name = dataset.name.clone();
@@ -5451,6 +5454,21 @@ impl DataFusion {
     pub(crate) fn set_runtime_state_location(&self, location: Option<String>) {
         self.snapshot_notifications
             .set_runtime_state_location(location);
+    }
+
+    /// Whether `acceleration` is one the cluster's executors serve whole, so this
+    /// scheduler marks it ready once it is registered.
+    ///
+    /// An enabled acceleration without `partition_by` is not partition-sharded: each
+    /// executor loads all of it and a query reads it from one executor. The scheduler
+    /// loads none of it and no partition acks arrive for it (those come only for
+    /// partitions), so without this it would stay `Refreshing` and `/v1/ready` would
+    /// never answer ready.
+    fn executors_serve_unpartitioned(&self, acceleration: Option<&Acceleration>) -> bool {
+        matches!(
+            self.cluster_config.effective_role(),
+            Some(crate::config::ClusterRole::Scheduler)
+        ) && acceleration.is_some_and(|acc| acc.enabled && acc.partition_by.is_empty())
     }
 
     /// The queue consumers shared by local snapshot bootstrap and refresh.
@@ -6678,7 +6696,7 @@ impl DataFusion {
             writers.insert(dataset.name.clone());
         }
         accelerated_tables.insert(dataset.name.clone());
-        if caching_ready {
+        if caching_ready || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
             self.runtime_status
                 .update_dataset(&dataset.name, status::ComponentStatus::Ready);
         }
@@ -7580,6 +7598,7 @@ impl DataFusion {
                 view.ready_state,
                 ReadyState::OnRegistration | ReadyState::OnSchemaResolved
             )
+            || self.executors_serve_unpartitioned(Some(acceleration))
         {
             self.runtime_status
                 .update_view(&view.name, status::ComponentStatus::Ready);
@@ -8002,7 +8021,13 @@ impl runtime_cluster::context::PartitionDiscoverer for DataFusion {
     {
         crate::cluster::partition::discovery::query_source_partitions(table, partition_by, self)
             .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .map_err(|e| match e {
+                // Passed on as itself, so the scheduler can tell it apart.
+                crate::cluster::partition::Error::DatasetNotLoaded { source } => {
+                    Box::new(source) as Box<dyn std::error::Error + Send + Sync>
+                }
+                e => Box::new(e) as Box<dyn std::error::Error + Send + Sync>,
+            })
     }
 }
 
