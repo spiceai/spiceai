@@ -83,9 +83,10 @@ steps:
     only: a
   - source-query: { api: count /v1/items }
     expect: { rows: [['1']] }
-  # Asked again by several clients at once while A's entry is being stored,
-  # each instance answers from its own entry and asks its origin nothing more,
-  # including for a repeat whose read was planned just before the store.
+  # Asked again by several clients at once while the entries may still be
+  # landing, each instance answers from its own entry and asks its origin
+  # nothing more, including for a repeat whose read was planned before its
+  # entry landed.
   - load:
       queries:
         - sql: SELECT content FROM cached WHERE request_path = '/items'

@@ -316,8 +316,8 @@ impl RecentPublications {
         }
     }
 
-    /// Whether `key` may have been published after revision `observed`. An
-    /// observation older than every remembered publication answers yes.
+    /// Whether `key` may have been published after revision `observed`. When a
+    /// publication after `observed` is no longer remembered, it answers yes.
     fn published_since(&self, key: u64, observed: u64) -> bool {
         observed < self.forgotten
             || self
@@ -466,9 +466,10 @@ impl CacheWriteSender {
         }
     }
 
-    /// Whether a write for `claim`'s key landed after this writer observed
-    /// storage, so an empty read planned under that observation may have
-    /// missed the write's rows.
+    /// Whether a write for `claim`'s key may have landed after this writer
+    /// observed storage, so an empty read planned under that observation may
+    /// have missed the write's rows. Without an observation, or for a batched
+    /// writer, it answers no.
     pub(super) fn key_published_since_scan(&self, claim: &CacheKeyClaim) -> bool {
         match self {
             Self::Sink(writer) => writer
@@ -2440,19 +2441,23 @@ mod tests {
     }
 
     #[test]
-    fn observation_older_than_remembered_publications_assumes_every_key_published() {
+    fn observation_before_a_forgotten_publication_assumes_every_key_published() {
         let freshness = Arc::new(CacheFreshness::default());
         let map = InFlightRevalidations::default();
-        let observed = freshness.observe().expect("an observation");
-        for index in 0..=REMEMBERED_PUBLICATIONS {
+        let before = freshness.observe().expect("an observation");
+        drop(publication(&freshness, claim(&map, "first")));
+        let after_first = freshness.observe().expect("an observation");
+        for index in 0..REMEMBERED_PUBLICATIONS {
             drop(publication(
                 &freshness,
                 claim(&map, &format!("request-{index}")),
             ));
         }
-        assert!(freshness.published_since("never published", observed));
-        let recent = freshness.observe().expect("an observation");
-        assert!(!freshness.published_since("never published", recent));
+        // "first" is no longer remembered.
+        assert!(freshness.published_since("never published", before));
+        // Every publication after `after_first` is, so it is answered per key.
+        assert!(!freshness.published_since("never published", after_first));
+        assert!(freshness.published_since("request-0", after_first));
     }
 
     #[test]

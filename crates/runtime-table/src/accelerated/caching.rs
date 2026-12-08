@@ -3630,7 +3630,7 @@ impl CacheRefreshHelper {
     }
 
     /// A scan, planned now, of the accelerator's rows for `request` in
-    /// `namespace_id`, before the entry restriction is applied.
+    /// `namespace_id`. Callers apply the entry restriction to its rows.
     async fn plan_stored_rows(
         accelerator: &Arc<dyn TableProvider>,
         session_state: &SessionState,
@@ -5774,9 +5774,69 @@ mod pool_tests {
         .expect("failed cache drains must settle");
     }
 
+    /// Storage whose next scan, once armed, waits until it is released.
+    #[derive(Debug)]
+    struct GatedScans {
+        inner: Arc<dyn TableProvider>,
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for GatedScans {
+        fn schema(&self) -> SchemaRef {
+            self.inner.schema()
+        }
+
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            self.inner.table_type()
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> DataFusionResult<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+            self.inner.supports_filters_pushdown(filters)
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.scan(state, projection, filters, limit).await
+        }
+
+        async fn insert_into(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            input: Arc<dyn ExecutionPlan>,
+            op: InsertOp,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            self.inner.insert_into(state, input, op).await
+        }
+
+        async fn delete_from(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            filters: Vec<Expr>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            self.inner.delete_from(state, filters).await
+        }
+    }
+
     /// An earlier fetch's write lands after a miss planned its empty read, and
     /// releases the key before the miss claims it, so the miss has no fetch to
-    /// follow. It serves the stored entry instead of asking the origin again.
+    /// follow. It serves its own stored entry, not another principal's or
+    /// another request's, to itself and to the lookups queued behind its claim,
+    /// instead of asking the origin again.
     #[tokio::test]
     async fn miss_serves_an_entry_stored_after_its_empty_read() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
@@ -5791,7 +5851,7 @@ mod pool_tests {
                 true,
             ),
         ]));
-        let fetched = |content: &str| {
+        let fetched = |query: Option<&str>, content: &str| {
             let now = i64::try_from(
                 SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
@@ -5803,7 +5863,7 @@ mod pool_tests {
                 Arc::clone(&schema),
                 vec![
                     Arc::new(StringArray::from(vec!["/items"])),
-                    Arc::new(StringArray::from(vec![None::<&str>])),
+                    Arc::new(StringArray::from(vec![query])),
                     // A GET's response is stored under an empty request body.
                     Arc::new(StringArray::from(vec![""])),
                     Arc::new(StringArray::from(vec![content])),
@@ -5812,95 +5872,160 @@ mod pool_tests {
             )
             .expect("fetched row")
         };
-        let memory_table = |batches: Vec<RecordBatch>| -> Arc<dyn TableProvider> {
-            Arc::new(
-                data_components::arrow::write::MemTable::try_new(
-                    Arc::clone(&schema),
-                    vec![batches],
+        let memory_table =
+            |schema: SchemaRef, batches: Vec<RecordBatch>| -> Arc<dyn TableProvider> {
+                Arc::new(
+                    data_components::arrow::write::MemTable::try_new(schema, vec![batches])
+                        .expect("real memory table"),
                 )
-                .expect("real memory table"),
-            )
+            };
+        let contents = |batches: &[RecordBatch]| -> Vec<String> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("content")
+                        .expect("content")
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("Utf8")
+                        .iter()
+                        .map(|value| value.expect("non-null content").to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
         };
-        let (target, _sink, _) = target_over(&pool, memory_table(Vec::new()));
+        let storage = Arc::new(GatedScans {
+            inner: memory_table(
+                Arc::new(
+                    extend_schema_with_cache_request(
+                        "pool_test",
+                        &extend_schema_with_cache_namespace("pool_test", &schema)
+                            .expect("namespaced storage"),
+                    )
+                    .expect("entry-tagged storage"),
+                ),
+                Vec::new(),
+            ),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let (target, _sink, _) = target_over(&pool, Arc::clone(&storage) as Arc<dyn TableProvider>);
         let filters = vec![col("request_path").eq(lit("/items"))];
         let namespace = CacheNamespace::Public;
+        let key = compute_cache_key_from_filters_and_namespace(&filters, namespace.storage_id());
 
-        // The miss plans its read of storage before the earlier write lands.
+        // The miss plans its read of storage before the earlier writes land.
         let lookup = target.writer.observe_cache_scan();
         let lookup_started_at = tokio::time::Instant::now();
 
-        let key = compute_cache_key_from_filters_and_namespace(&filters, namespace.storage_id());
-        let ClaimOutcome::Leader(claim) =
-            CacheKeyClaim::acquire(&target.in_flight, key.clone(), None)
-        else {
-            panic!("the earlier fetch claims the key first");
-        };
-        let batches = vec![fetched("stored")];
-        let charge = RetainedBufferCharge::for_batches(&pool, &batches).expect("input charge");
-        NativeCacheWrite::new(
-            target.writer.clone(),
-            CacheWriteRequest {
-                batches,
-                filters: filters.clone(),
-                cache_key: key,
-                namespace_id: namespace.storage_id().into(),
-                replaces_existing: false,
-                pages: RequestPages::Single,
-            },
-            claim,
-            Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            "pool_test".into(),
-            charge,
-        )
-        .expect("owned cache input")
-        .run()
-        .await
-        .expect("the earlier write lands");
+        // Another principal stores the same request and this namespace stores
+        // another request for the same path, then this namespace's earlier
+        // fetch stores its entry.
+        let another = CacheNamespace::Principal("another principal".into());
+        let page_two = vec![
+            col("request_path").eq(lit("/items")),
+            col("request_query").eq(lit("page=2")),
+        ];
+        for (namespace, filters, query, content) in [
+            (&another, &filters, None, "another principal's"),
+            (&namespace, &page_two, Some("page=2"), "another request's"),
+            (&namespace, &filters, None, "stored"),
+        ] {
+            let key = compute_cache_key_from_filters_and_namespace(filters, namespace.storage_id());
+            let ClaimOutcome::Leader(claim) =
+                CacheKeyClaim::acquire(&target.in_flight, key.clone(), None)
+            else {
+                panic!("the earlier fetch claims the key first");
+            };
+            let batches = vec![fetched(query, content)];
+            let charge = RetainedBufferCharge::for_batches(&pool, &batches).expect("input charge");
+            NativeCacheWrite::new(
+                target.writer.clone(),
+                CacheWriteRequest {
+                    batches,
+                    filters: filters.clone(),
+                    cache_key: key,
+                    namespace_id: namespace.storage_id().into(),
+                    replaces_existing: false,
+                    pages: RequestPages::Single,
+                },
+                claim,
+                Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                "pool_test".into(),
+                charge,
+            )
+            .expect("owned cache input")
+            .run()
+            .await
+            .expect("the earlier write lands");
+        }
         assert!(
             target.in_flight.lock().is_empty(),
             "a landed write releases its key"
         );
 
         let restriction = RequestEntryRestriction::new(&filters);
-        let response = CacheRefreshHelper::handle_cache_miss(
-            memory_table(vec![fetched("fetched again")]),
-            &context(&pool).state(),
-            "pool_test",
-            &filters,
-            None,
-            Arc::clone(&schema),
-            false,
-            false,
-            StaleIfError::Disabled,
-            Duration::from_secs(3600),
-            None,
-            &Handle::current(),
-            Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            lookup,
-            namespace,
-            Arc::clone(&target.in_flight),
-            lookup_started_at,
-            Some(&restriction),
-            Some(&target.accelerator),
-        )
+        let state = context(&pool).state();
+        let answered = tokio::sync::Notify::new();
+        let miss = async {
+            let response = CacheRefreshHelper::handle_cache_miss(
+                memory_table(Arc::clone(&schema), vec![fetched(None, "fetched again")]),
+                &state,
+                "pool_test",
+                &filters,
+                None,
+                Arc::clone(&schema),
+                false,
+                false,
+                StaleIfError::Disabled,
+                Duration::from_secs(3600),
+                None,
+                &Handle::current(),
+                Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                lookup,
+                namespace,
+                Arc::clone(&target.in_flight),
+                lookup_started_at,
+                Some(&restriction),
+                Some(&target.accelerator),
+            )
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("miss response");
+            answered.notify_one();
+            response
+        };
+        // A lookup queues behind the miss's claim while the miss reads storage.
+        let follower = async {
+            tokio::select! {
+                () = storage.entered.notified() => {}
+                () = answered.notified() => return None,
+            }
+            let ClaimOutcome::Follower(fetch) =
+                CacheKeyClaim::acquire(&target.in_flight, key.clone(), None)
+            else {
+                panic!("the miss holds its key while it reads storage");
+            };
+            storage.release.notify_one();
+            Some(fetch)
+        };
+        storage
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (response, follower) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(miss, follower)
+        })
         .await
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("miss response");
-        let contents: Vec<&str> = response
-            .iter()
-            .flat_map(|batch| {
-                batch
-                    .column_by_name("content")
-                    .expect("content")
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("Utf8")
-                    .iter()
-                    .map(|value| value.expect("non-null content"))
-            })
-            .collect();
-        assert_eq!(contents, vec!["stored"]);
+        .expect("the miss and the queued lookup finish");
+        assert_eq!(contents(&response), vec!["stored"]);
+        let follower = follower.expect("a lookup queues behind the miss while it reads storage");
+        let FetchState::Ready(replayed, Some(_)) = &*follower.state.borrow() else {
+            panic!("the queued lookup replays the stored entry with its memory charge");
+        };
+        assert_eq!(contents(replayed), vec!["stored"]);
     }
 
     #[tokio::test]
