@@ -3581,9 +3581,10 @@ mod tests {
         assert_eq!(slab_bytes(64 << 20, block), 8 << 20);
         assert_eq!(slab_bytes((64 << 20) + 4095, block), 8 << 20);
         assert_eq!(slab_bytes(1 << 20, block), entry_len(block));
-        // Rounds down to a page: 12 GiB + 511 bytes / 512 is 24 MiB + 0.
+        // Rounds down to a page: (12 GiB + 51200) / 512 is 24 MiB + 100.
+        assert_eq!(slab_bytes((12 << 30) + 512 * 100, block), 24 << 20);
         assert_eq!(
-            slab_bytes((12 << 30) + 4096 * 512 + 511, block),
+            slab_bytes((12 << 30) + 512 * 4096, block),
             (24 << 20) + 4096
         );
         assert_eq!(aligned_slab_bytes((8 << 20) + 4095, block), 8 << 20);

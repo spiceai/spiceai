@@ -126,7 +126,7 @@ use crate::Result;
 use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu, OtherVersionSnafu};
 use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
-/// Default slab size.
+/// Upper bound of the slab size a budget gets.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
 /// Write streams, each with its own active slab.
 const STREAMS: usize = 2;

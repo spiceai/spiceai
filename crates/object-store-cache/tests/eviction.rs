@@ -641,7 +641,7 @@ async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
             })
             .collect::<Vec<_>>()
     };
-    let (first, second, third) = (objects(1, 16), objects(2, 16), objects(3, 200));
+    let (first, second, third) = (objects(1, 16), objects(2, 96), objects(3, 200));
     for (p, bytes) in first.iter().chain(&second).chain(&third) {
         put(&store, p.as_ref(), bytes).await;
     }
@@ -682,22 +682,47 @@ async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
         read_check(&cached, p, 0..MIB, bytes).await;
     }
     store.fail.store(false, Ordering::SeqCst);
+    // More than the small budget is written, so the next open starts over it.
     fill(&cache, &second).await;
+    let sizes: Vec<u64> = slab_files()
+        .difference(&old)
+        .map(|f| {
+            std::fs::metadata(tmp.path().join(testing::SLAB_DIR).join(f))
+                .expect("stat slab")
+                .len()
+        })
+        .collect();
+    // 24 MiB slabs: longer than the small budget's 8 MiB, and none beyond 24.
     assert!(
-        slab_files().difference(&old).count() >= 1,
-        "new slabs: {:?}",
-        slab_files()
+        sizes.iter().any(|len| *len > 8 * MIB) && sizes.iter().all(|len| *len <= 24 * MIB),
+        "slab file lengths under the large budget: {sizes:?}"
     );
+    assert!(cache.stats().used_bytes > SMALL, "{:?}", cache.stats());
     drop(cached);
     drop(cache);
 
-    // Smaller budget again: old and new slabs are all reclaimed by new fills.
+    // Smaller budget again: the cache starts over budget, the 24 MiB slabs
+    // are reclaimed, and what stays of both older generations is right.
     let cache = open(tmp.path(), SMALL, MIB, roomy()).await;
+    assert!(cache.stats().used_bytes > SMALL, "{:?}", cache.stats());
     poll_until(Duration::from_secs(10), "reclaim to the budget", || {
         let stats = cache.stats();
         stats.used_bytes <= stats.low_watermark_bytes
     })
     .await;
+    let stats = cache.stats();
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    store.fail.store(true, Ordering::SeqCst);
+    let mut served = 0;
+    for (p, bytes) in first.iter().chain(&second) {
+        if let Ok(got) = cached.get_range(p, 0..MIB).await {
+            assert_same(&got, bytes, p.as_ref());
+            served += 1;
+        }
+    }
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(served > 0 && served == stats.entries, "{served} {stats:?}");
+    drop(cached);
     fill(&cache, &third).await;
     let stats = cache.stats();
     assert!(stats.used_bytes <= SMALL, "{stats:?}");
@@ -711,7 +736,7 @@ async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
     let cached = wrap(&cache, "s3://bucket/", &store);
     store.fail.store(true, Ordering::SeqCst);
     let mut served = 0;
-    for (p, bytes) in &third {
+    for (p, bytes) in first.iter().chain(&second).chain(&third) {
         if let Ok(got) = cached.get_range(p, 0..MIB).await {
             assert_same(&got, bytes, p.as_ref());
             served += 1;

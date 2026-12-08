@@ -2384,7 +2384,7 @@ impl ObjectStore for GeneratedStore {
     }
 }
 
-/// A read of an object far larger than 64 MiB (and than an eighth of the
+/// A read of an object far larger than 64 MiB (and than a slab of the
 /// budget) streams through the cache: when the caller holds its first chunk
 /// the store has produced at most one GET, a paused caller stops further
 /// fetches, every block is either admitted or counted as dropped bytes (a
