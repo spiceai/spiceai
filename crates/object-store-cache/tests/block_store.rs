@@ -126,7 +126,7 @@ async fn round_trip_survives_reopen() {
 /// The stream of entry `i`: every entry a fill, or, with `both`, uploads and
 /// fills in turn, so both streams' slabs are open.
 fn stream_of(i: u64, both: bool) -> Stream {
-    if both && i % 2 == 0 {
+    if both && i.is_multiple_of(2) {
         Stream::Upload
     } else {
         Stream::Fill

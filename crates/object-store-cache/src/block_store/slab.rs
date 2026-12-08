@@ -139,6 +139,7 @@ pub struct Layout {
 impl Layout {
     /// Two streams, each with slabs of `slab_bytes`.
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn uniform(slab_bytes: u64) -> Self {
         Self {
             upload_slab_bytes: slab_bytes,
@@ -1025,23 +1026,25 @@ impl SlabStore {
         self.unindexed_cause.as_deref()
     }
 
-    /// Opens (creating if needed) the layout under `dir` and rebuilds the index
-    /// from the slab indexes, scanning any slab without one. A slab whose
-    /// files do not verify is quarantined (see the module documentation).
+    /// [`Self::open_with_layout`] with two streams of `slab_bytes` slabs.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::open_with_layout`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn open(dir: &Path, slab_bytes: u64) -> Result<Arc<Self>> {
+        Self::open_with_layout(dir, Layout::uniform(slab_bytes)).await
+    }
+
+    /// Opens (creating if needed) the store under `dir`, with a slab size per
+    /// stream, and rebuilds the index from the slab indexes, scanning any
+    /// slab without one. A slab whose files do not verify is quarantined (see
+    /// the module documentation).
     ///
     /// # Errors
     ///
     /// An I/O error creating or listing the slab directory, or reading a
     /// slab's files; the files are kept for the next open.
-    pub async fn open(dir: &Path, slab_bytes: u64) -> Result<Arc<Self>> {
-        Self::open_with_layout(dir, Layout::uniform(slab_bytes)).await
-    }
-
-    /// [`Self::open`] with a slab size per stream.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::open`].
     pub async fn open_with_layout(dir: &Path, layout: Layout) -> Result<Arc<Self>> {
         let root = dir.join(SLAB_DIR);
         let r = root.clone();
