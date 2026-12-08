@@ -1007,7 +1007,7 @@ fn is_identity_projection(projection: &Expression, dtype: &DType) -> bool {
 }
 
 /// The conjuncts of a bound filter, in order: the operands of a tree of `AND`s.
-fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
+pub(crate) fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
     let mut conjuncts = Vec::new();
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {

@@ -28,7 +28,6 @@ use futures::stream;
 use object_store::path::Path;
 use roaring::RoaringTreemap;
 use vortex::array::MaskFuture;
-use vortex::array::expr::forms::conjuncts;
 use vortex::arrow::ArrowSessionExt;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -47,6 +46,7 @@ use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
 use crate::persistent::opener::natural_split_ranges_for_file;
 use crate::persistent::opener::open_vortex_file;
@@ -143,15 +143,13 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         let layout_reader =
             shared_layout_reader(&self.layout_readers, &self.file.object_meta.location, &vxf)?;
         let dtype = layout_reader.dtype();
-        let bound: Arc<[BoundExpression]> = conjuncts(
+        let bound: Arc<[BoundExpression]> = bound_conjuncts(
             &predicate
-                .optimize_recursive(dtype)
+                .bind(dtype)
+                .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}"))?
+                .optimize_recursive()
                 .map_err(|e| exec_datafusion_err!("Failed to optimize the Vortex filter: {e}"))?,
         )
-        .iter()
-        .map(|conjunct| conjunct.bind(dtype))
-        .collect::<VortexResult<Vec<_>>>()
-        .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}"))?
         .into();
         let ranges = natural_split_ranges_for_file(
             &self.natural_split_ranges,

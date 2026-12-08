@@ -64,6 +64,7 @@ use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
 
 use super::format::bounds_account_for_nan;
+use super::format::column_stats;
 use super::format::stat_bound_to_df;
 use crate::PrecisionExt as _;
 use crate::metrics::PARTITION_LABEL;
@@ -95,7 +96,7 @@ pub(crate) struct ProvenTrue {
 pub(crate) struct FileFacts<'a> {
     /// The file's columns, as the filter refers to them.
     pub schema: &'a SchemaRef,
-    /// The footer statistics, one entry per column of `schema`.
+    /// The footer statistics, looked up by the names of `schema`'s columns.
     pub stats: &'a FileStatistics,
     pub row_count: u64,
     pub session: &'a VortexSession,
@@ -247,10 +248,7 @@ pub(crate) fn proven_true(conjuncts: &[&PhysicalExprRef], file: &FileFacts<'_>) 
 
 /// Whether the footer records an exact null count of 0 for the column `name`.
 fn has_no_nulls(file: &FileFacts<'_>, name: &str) -> bool {
-    let Ok(index) = file.schema.index_of(name) else {
-        return false;
-    };
-    let Some(stats) = file.stats.stats_sets().get(index) else {
+    let Some((stats, _dtype)) = column_stats(file.stats, name) else {
         return false;
     };
     stats
@@ -292,10 +290,9 @@ fn exact_statistics(file: &FileFacts<'_>, needed: &HashSet<&str>) -> Statistics 
         .schema
         .fields()
         .iter()
-        .enumerate()
-        .map(|(index, field)| {
+        .map(|field| {
             if needed.contains(field.name().as_str()) {
-                column_statistics(file, index, field)
+                column_statistics(file, field)
             } else {
                 ColumnStatistics::new_unknown()
             }
@@ -308,19 +305,16 @@ fn exact_statistics(file: &FileFacts<'_>, needed: &HashSet<&str>) -> Statistics 
     }
 }
 
-fn column_statistics(file: &FileFacts<'_>, index: usize, field: &Field) -> ColumnStatistics {
+fn column_statistics(file: &FileFacts<'_>, field: &Field) -> ColumnStatistics {
     let unknown = ColumnStatistics::new_unknown();
-    let (Some(stats_set), Some(stats_dtype)) = (
-        file.stats.stats_sets().get(index),
-        file.stats.dtypes().get(index),
-    ) else {
+    let Some((stats_set, stats_dtype)) = column_stats(file.stats, field.name()) else {
         return unknown;
     };
     let null_count = stats_set
         .get_as::<u64>(Stat::NullCount, &PType::U64.into())
         .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
         .to_df();
-    if !bounds_account_for_nan(stats_set, stats_dtype) {
+    if !bounds_account_for_nan(&stats_set, &stats_dtype) {
         return ColumnStatistics {
             null_count,
             ..unknown
@@ -346,7 +340,7 @@ fn column_statistics(file: &FileFacts<'_>, index: usize, field: &Field) -> Colum
         stat_bound_to_df(
             stat,
             stats_set.get(stat),
-            stats_dtype,
+            &stats_dtype,
             &target_dtype,
             value_type,
         )
@@ -503,11 +497,16 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::stats::StatsSet;
     use vortex::dtype::DType;
+    use vortex::dtype::FieldName;
+    use vortex::dtype::FieldPath;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::expr::stats::Precision as VxPrecision;
     use vortex::expr::stats::Stat;
     use vortex::file::FileStatistics;
+    use vortex::layout::layouts::file_stats::AggregateStat;
+    use vortex::layout::layouts::file_stats::AggregateStats;
+    use vortex::scalar::Scalar;
     use vortex::scalar::ScalarValue as VxScalarValue;
     use vortex::session::VortexSession;
 
@@ -547,7 +546,41 @@ mod tests {
                 set
             })
             .collect();
-        FileStatistics::new(sets.into(), vec![dtype.clone(), dtype].into())
+        let aggregates: Vec<AggregateStats> = sets
+            .iter()
+            .map(|set| aggregate_stats(set, &dtype))
+            .collect();
+        FileStatistics::new(
+            aggregates.into(),
+            vec![dtype.clone(), dtype].into(),
+            vec![
+                FieldPath::from_name(FieldName::from("v")),
+                FieldPath::from_name(FieldName::from("w")),
+            ]
+            .into(),
+        )
+    }
+
+    /// The footer aggregates that record `set` for a column of `dtype`.
+    fn aggregate_stats(set: &StatsSet, dtype: &DType) -> AggregateStats {
+        AggregateStats::new(
+            set.iter()
+                .filter_map(|(stat, value)| {
+                    let aggregate_fn = stat.aggregate_fn()?;
+                    let stat_dtype = stat.dtype(dtype)?;
+                    let value = match value.clone() {
+                        VxPrecision::Exact(value) => {
+                            VxPrecision::Exact(Scalar::try_new(stat_dtype, Some(value)).ok()?)
+                        }
+                        VxPrecision::Inexact(value) => {
+                            VxPrecision::Inexact(Scalar::try_new(stat_dtype, Some(value)).ok()?)
+                        }
+                        VxPrecision::Absent => return None,
+                    };
+                    Some(AggregateStat::from_value(aggregate_fn, value))
+                })
+                .collect(),
+        )
     }
 
     fn proven(expr: &Expr, file_stats: &FileStatistics) -> bool {
