@@ -187,11 +187,18 @@ impl Inner {
     async fn begin_flight(&mut self, table: Option<&str>) -> CatalogResult<Option<Flight>> {
         self.ensure_accepting()?;
         self.writer()?;
+        // The due changes are applied here and leave `pending` below. If the
+        // caller stops waiting before the commit is prepared, they would stay
+        // applied with nothing to commit them: the log stops first, as a
+        // commit with an unknown outcome does, so a cancelled caller leaves it
+        // to be reopened from what committed. Cleared once prepared.
+        self.stop = Some(Stop::Unresolved);
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|buffer| due_for(buffer, table));
         self.pending = kept;
         if due.is_empty() {
+            self.stop = None;
             return Ok(None);
         }
         let mut tables = BTreeSet::new();
@@ -215,7 +222,10 @@ impl Inner {
             .prepare_group(vec![record.encode_to_vec().into()])
             .await;
         let attempt = match prepared {
-            Ok(attempt) => attempt,
+            Ok(attempt) => {
+                self.stop = None;
+                attempt
+            }
             Err(error) => {
                 // Nothing was sent. The changes are applied here and will
                 // never commit, so the log stops as an unknown outcome does,
