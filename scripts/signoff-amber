@@ -721,14 +721,27 @@ fetch_pinned() {
 
 # Install the pins of KIND into DEST: each file downloaded and checked, then
 # given to INSTALL (FILE DEST NAME), then AFTER (DEST), if named, runs once.
-# Nothing happens when DEST already holds exactly those pins. Its .pinned
-# record is written last, so a run cut short, or pins that changed, start
-# again from an empty DEST.
+# Nothing happens when DEST already holds exactly what this run would install:
+# its .pinned record names the pins, which of their packages the box has
+# installed (install_deb skips those), and the installer's code. It is written
+# last, so a run cut short, or anything in it that changed, starts again from
+# an empty DEST. Each record is also added to $state/provisioned, which the
+# target/ upkeep counts among the build's inputs.
 install_pinned() {
-  local kind="$1" dest="$2" install="$3" after="${4:-}" lines name sha url file
+  local kind="$1" dest="$2" install="$3" after="${4:-}" lines record name sha url file
   local downloads="$state/downloads"
+  [[ "$(uname -m)" == x86_64 ]] \
+    || { echo "✗ the pinned downloads are for x86_64 boxes, and this box is $(uname -m)"; return 1; }
   lines=$(pins_of "$kind") || { echo "✗ no pinned downloads for ${kind} — add them to pins() in scripts/signoff-amber"; return 1; }
-  [[ "$(cat "${dest}/.pinned" 2>/dev/null)" != "$lines" ]] || return 0
+  record=$(
+    printf '%s\n' "$lines"
+    while read -r _ name _ _; do
+      [[ "$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null)" != "install ok installed" ]] || echo "installed on the box: ${name}"
+    done <<<"$lines"
+    declare -f "$install" ${after:+"$after"} | sha256sum | cut -d' ' -f1
+  )
+  printf '%s %s\n%s\n' "$kind" "$dest" "$record" >>"$state/provisioned"
+  [[ "$(cat "${dest}/.pinned" 2>/dev/null)" != "$record" ]] || return 0
   rm -rf "${dest:?}" "${downloads:?}" && mkdir -p "$dest" "$downloads" || return 1
   while read -r _ name sha url; do
     file="${downloads}/${url##*/}"
@@ -737,7 +750,7 @@ install_pinned() {
     rm -f "${file:?}"
   done <<<"$lines"
   [[ -z "$after" ]] || "$after" "$dest" || { echo "✗ could not finish installing ${kind} in ${dest}"; return 1; }
-  printf '%s\n' "$lines" >"${dest}/.pinned"
+  printf '%s\n' "$record" >"${dest}/.pinned"
 }
 
 # Installers for install_pinned: FILE DEST NAME.
@@ -785,35 +798,40 @@ relocate_debs() {
 # checkout, before anything runs cargo: a missing tool must end the run with
 # no verdict, never as a `failure` posted on the commit.
 provision_tools() {
-  local native="$HOME/.local/native" multiarch channel pkgs pkg missing=0
+  local native="$HOME/.local/native" multiarch channel pkgs pkg missing=0 uncovered=""
+  # What this run provisions (install_pinned adds each record), and which of
+  # the box's own tools it uses: a change to either changes the build's inputs.
+  : >"$state/provisioned"
 
-  # Rust: the toolchain rust-toolchain.toml names, the box's own when it is
-  # that version. A checkout without one builds with the box's own cargo.
+  # Rust: the pinned toolchain rust-toolchain.toml names, never the box's own
+  # (a rustup proxy there would download one unpinned, and might lack the
+  # components). A checkout without one builds with the box's own cargo.
   channel=$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml 2>/dev/null)
-  if [[ -n "$channel" ]] && ! rustc --version 2>/dev/null | grep -q "^rustc ${channel} "; then
-    [[ "$(uname -m)" == x86_64 ]] \
-      || { echo "✗ the pinned build tools are for x86_64 boxes, and this box is $(uname -m)"; return 1; }
+  if [[ -n "$channel" ]]; then
     install_pinned "rust-${channel}" "$HOME/.local/rust/${channel}" install_rust_component || return 1
     export PATH="$HOME/.local/rust/${channel}/bin:$PATH"
+    rustc --version 2>/dev/null | grep -q "^rustc ${channel} " && cargo clippy --version >/dev/null 2>&1 \
+      && cargo fmt --version >/dev/null 2>&1 \
+      || { echo "✗ the pinned Rust ${channel} in $HOME/.local/rust/${channel} lacks rustc, clippy or rustfmt"; return 1; }
   fi
-  rustc --version 2>/dev/null | grep -q "^rustc ${channel}" \
-    || { echo "✗ no Rust toolchain ${channel} to build with"; return 1; }
+  rustc --version >/dev/null 2>&1 || { echo "✗ no Rust toolchain to build with"; return 1; }
   echo "Rust: $(rustc --version)"
 
   # The C toolchain, libraries and headers CI installs (.github/actions/setup-cc),
   # those the box lacks unpacked under $native.
   pkgs=$(sed -n 's/.*sudo apt-get install -y \(.*\)$/\1/p' .github/actions/setup-cc/action.yml 2>/dev/null | head -n 1)
   [[ -n "$pkgs" ]] || { echo "✗ could not read the Linux packages from .github/actions/setup-cc/action.yml"; return 1; }
+  # Each one the box has installed, or pinned: a package neither is an error
+  # here, not a build failure blamed on the branch.
   for pkg in $pkgs; do
-    [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" == "install ok installed" ]] || missing=1
+    [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" != "install ok installed" ]] || continue
+    missing=1
+    pins_of deb-native 2>/dev/null | awk -v p="$pkg" '$2 == p {f=1} END {exit !f}' || uncovered+=" $pkg"
   done
+  [[ -z "$uncovered" ]] \
+    || { echo "✗ setup-cc installs${uncovered}, which the box lacks and pins() does not pin (it pins for '${DEB_NATIVE_FOR}') — regenerate the deb-native pins in scripts/signoff-amber"; return 1; }
   if (( missing )); then
-    [[ "$pkgs" == "$DEB_NATIVE_FOR" ]] \
-      || { echo "✗ setup-cc installs '${pkgs}', but the pinned packages are for '${DEB_NATIVE_FOR}' — regenerate the deb-native pins in scripts/signoff-amber"; return 1; }
-    [[ "$(uname -m)" == x86_64 ]] \
-      || { echo "✗ the pinned build packages are for x86_64 boxes, and this box is $(uname -m)"; return 1; }
-    [[ "$(cat "${native}/.pinned" 2>/dev/null)" == "$(pins_of deb-native)" ]] \
-      || echo "Unpacking the pinned build packages into ${native}…"
+    [[ -e "${native}/.pinned" ]] || echo "Unpacking the pinned build packages into ${native}…"
     install_pinned deb-native "$native" install_deb relocate_debs || return 1
     multiarch=$(gcc -print-multiarch 2>/dev/null)
     [[ -n "$multiarch" ]] || multiarch="$(uname -m)-linux-gnu"
@@ -839,6 +857,7 @@ provision_tools() {
     chmod +x "$HOME/.local/protoc/36.2/bin/protoc" && export PATH="$HOME/.local/protoc/36.2/bin:$PATH" || return 1
   fi
   PROTOC=$(command -v protoc) && export PROTOC
+  echo "protoc: ${PROTOC}" >>"$state/provisioned"
   protoc --version 2>/dev/null | grep -q libprotoc || { echo "✗ protoc is not runnable"; return 1; }
   echo "protoc: $(protoc --version)"
 
@@ -851,6 +870,7 @@ provision_tools() {
     install_pinned "nextest-${want_nextest}" "$HOME/.local/nextest/${want_nextest}" install_tarball || return 1
     export PATH="$HOME/.local/nextest/${want_nextest}:$PATH"
   fi
+  echo "cargo-nextest: $(command -v cargo-nextest || echo cargo-managed)" >>"$state/provisioned"
   cargo nextest --version 2>/dev/null | grep -q " ${want_nextest}\b" \
     || { echo "✗ cargo-nextest ${want_nextest} is not runnable"; return 1; }
 }
@@ -1167,7 +1187,10 @@ keep_target_within_disk() {
   # and a cold gate leaves a 72 GiB target/ with ~41 GiB free.
   local margin=20 cold=85
   upkeep_script >"$upkeep" || return 1
-  { rustc -vV && python3 "$upkeep" build-inputs; } >"$state/build-inputs.now" 2>&1 \
+  # The provisioned tools and libraries too (provision_tools): a native
+  # library, header or generator that changed under an unchanged rustc must
+  # not leave cargo reusing what was built against the old one.
+  { rustc -vV && python3 "$upkeep" build-inputs && cat "$state/provisioned"; } >"$state/build-inputs.now" 2>&1 \
     || { echo "✗ could not read the toolchain and cargo profiles: $(tail -n 1 "$state/build-inputs.now")"; return 1; }
   # Each package's features as the gate resolves them: a feature change re-keys
   # units as a version change does, and Cargo.lock does not show it. Not known
@@ -1197,12 +1220,12 @@ keep_target_within_disk() {
       fi
     fi
     if [[ -f "$state/build-inputs.built" ]] && ! cmp -s "$state/build-inputs.built" "$state/build-inputs.now"; then
-      reason="the toolchain, a cargo profile or the cargo config changed"
+      reason="the toolchain, the provisioned build tools, a cargo profile or the cargo config changed"
     fi
     if (( unfinished )); then
       [[ ! -f "$state/lock.building" ]] || old+=("$state/lock.building" "$(features_file building)")
       if [[ -f "$state/build-inputs.building" ]] && ! cmp -s "$state/build-inputs.building" "$state/build-inputs.now"; then
-        reason="the toolchain, a cargo profile or the cargo config changed"
+        reason="the toolchain, the provisioned build tools, a cargo profile or the cargo config changed"
       fi
     fi
     if [[ -n "$reason" ]]; then
@@ -1373,9 +1396,13 @@ run() {
   local -a wrap=()
   if ! getent ahosts localhost. >/dev/null 2>&1; then
     local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
-    install_pinned deb-nss "$nss" install_deb relocate_debs \
-      || { echo "✗ could not install nss_wrapper (needed to resolve localhost.)"; return 1; }
-    nss_lib=$(find "$nss" -name 'libnss_wrapper.so' | head -n 1)
+    # The box's own when it has the package installed, else the pinned one.
+    nss_lib=$(dpkg-query -L libnss-wrapper 2>/dev/null | grep '/libnss_wrapper\.so$' | head -n 1)
+    if [[ -z "$nss_lib" ]]; then
+      install_pinned deb-nss "$nss" install_deb relocate_debs \
+        || { echo "✗ could not install nss_wrapper (needed to resolve localhost.)"; return 1; }
+      nss_lib=$(find "$nss" -name 'libnss_wrapper.so' | head -n 1)
+    fi
     [[ -n "$nss_lib" ]] || { echo "✗ no libnss_wrapper.so in ${nss}"; return 1; }
     { cat /etc/hosts; printf '127.0.0.1 localhost.\n::1 localhost.\n'; } >"$hosts" || return 1
     wrap=(env "LD_PRELOAD=${nss_lib}" "NSS_WRAPPER_HOSTS=${hosts}")

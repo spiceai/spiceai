@@ -507,6 +507,23 @@ else
   s=$(commit_signoff 'exit 1'); runner R4 "$s"
   check "fallback: anything else is a failure" "$(holds [ "$(verdict_of R4 verdict)" = failure ])" "$(cat "$W/box/.spiceai-signoff/runs/R4/verdict" 2>&1)"
 
+  # The provisioned tools are build inputs: a change in them (here, which
+  # protoc the box has) clears target/, and the same tools again keep it.
+  # target/ is ignored, as in the repository, so the checkout keeps it.
+  mkdir -p "$W/box/spiceai-signoff/target" "$W/bin2"; cp "$W/bin/protoc" "$W/bin2/protoc"
+  printf 'target/\n' >"$W/repo/.gitignore"
+  s=$(commit_signoff 'exit 0'); runner R13 "$s"
+  mkdir -p "$W/box/spiceai-signoff/target"
+  PATH="$W/bin2:$PATH" runner R14 "$s"
+  check "a change in the provisioned build tools clears target/" \
+    "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R14/log")" "$(tail -n 15 "$W/box/.spiceai-signoff/runs/R14/log")"
+  mkdir -p "$W/box/spiceai-signoff/target"
+  PATH="$W/bin2:$PATH" runner R15 "$s"
+  check "…and the same tools again keep it" \
+    "$(holds_not grep -q "Clearing target/" "$W/box/.spiceai-signoff/runs/R15/log")" "$(grep -i -E 'clear|target' "$W/box/.spiceai-signoff/runs/R15/log")"
+  # Back to the suite's own tools, as the tests below were built with.
+  runner R16 "$s"
+
   SIGNOFF_AMBER_MIN_DISK_GIB=999999 runner R8 "$s"; rc=$?
   if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R8/verdict" ]; then ok=0; else ok=1; fi
   check "a box with too small a disk is refused before the checks, with no verdict" "$ok" \
