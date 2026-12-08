@@ -1,16 +1,16 @@
 # Cayenne object-native metastore
 
 Status: **draft design for discussion.** This document states the direction:
-the product problem, the milestones, the key decisions with their
-alternatives, and the order of the work. It is not a specification. The
-[technical design](object-native-metastore-technical.md) holds the components,
-code changes, protocol details and the roadmap's exit proofs. The
+the product problem, the milestones, and the key decisions with their
+alternatives. It is not a specification. The
+[technical design](object-native-metastore-technical.md) holds the stored
+objects, the components and the protocol details. The
 [protocol model](../../crates/cayenne-metastore-model/README.md) holds the
 model checks, cited here by run name; any cited run can be stepped through in the
 [Stateright Explorer](../../crates/cayenne-metastore-model/README.md#exploring-runs-in-the-stateright-explorer)
 with `cayenne-metastore-model serve <run>`.
-[Enhancement #16245](https://github.com/spiceai/spiceai/issues/16245) holds the
-user-facing surface. All of them evolve together as implementation proceeds and unknowns are worked out.
+[Enhancement #16979](https://github.com/spiceai/spiceai/issues/16979) holds the
+user-facing surface, the rollout and its status. All of them evolve together as implementation proceeds and unknowns are worked out.
 
 ---
 
@@ -144,16 +144,17 @@ rules the metastore can enforce (decisions 1.10 to 1.14).
 
 ## Milestones
 
-The [technical roadmap](object-native-metastore-technical.md#implementation-roadmap)
-breaks Milestone 1 into steps. Each milestone removes the main limit the one before it leaves. Milestone 1 is  
-firm. Milestones 2 and 3 are settled in  direction; what is open waits on  
-a measurement or a model check, not a new design  
-([Open decisions](#open-decisions)).
+Each milestone removes the main limit the one before it leaves. Milestone 1 is
+firm. Milestones 2 and 3 are settled in direction; what is open waits on
+a measurement or a model check, not a new design
+([Open decisions](#open-decisions)). These are architecture milestones; the
+delivery milestones are tracked in
+[#16979](https://github.com/spiceai/spiceai/issues/16979).
 
 ### Milestone 1: one object-native metastore
 
-Enhancement [#16245](https://github.com/spiceai/spiceai/issues/16245) rolls the work out to users behind a developer flag that
-its last milestone removes; its milestones are not this document's.
+Enhancement [#16979](https://github.com/spiceai/spiceai/issues/16979) rolls the work out to users behind a flag,
+`runtime.params.cayenne_vnext`, that the rollout removes.
 
 **What:** every accelerated dataset's metastore and data files live in the
 destination, for every deployment: a laptop, an on-prem server with a local
@@ -172,7 +173,7 @@ reload.
 
 - SQLite as a metastore, with the metastore choice and its knobs, once the new
   path has proven its durability, re-bootstrap and operating behavior. The Turso
-  metastore goes earlier, with the accelerator deprecation.
+  metastore is already removed.
 - A database inside every instance, with its locking, tuning and upkeep (busy
   timeouts, write queueing, checkpointing, vacuum).
 - Copying acceleration state between instances: a replacement reads the
@@ -197,7 +198,7 @@ reload.
   instances started on one destination by accident never both consume the
   source. Each source consumes only while holding the lease, acknowledges
   after the commit, and replays after takeover
-  ([step 7](object-native-metastore-technical.md#step-7-standbys)).
+  ([Instances sharing a location](object-native-metastore-technical.md#instances-sharing-a-location)).
 
 **Limits it leaves:**
 
@@ -359,13 +360,15 @@ concurrency Milestones 2 and 3 can use.
   would depend on declared layout.
 
 **1.4 Data out of the log; checkpoints chunked and incremental.** Records carry
-small typed actions. Manifests, deletion-vector lists, table statistics and
-cold-tier manifests are immutable objects with fresh names; each reference
-carries the object's BLAKE3 digest, which checks its bytes. Per-file statistics
-are part of each file's entry, not objects of their own. A checkpoint is a small root
-plus sorted, size-bounded pages and rewrites only the pages that changed. The
-PK index is one of its collections, so it never needs history GC has removed.
-Opening a dataset reads the latest checkpoint plus the records after it.
+small typed actions. Large values (schemas, table statistics, the PK index) are
+immutable blobs named by their content; each reference carries the object's
+BLAKE3 digest, which checks its bytes. Per-file statistics are part of each
+file's entry, not objects of their own. Opening a dataset reads the latest
+checkpoint plus the records after it. Today a checkpoint is one object holding
+the whole state as one record. The target is a small root plus sorted,
+size-bounded pages that rewrites only the pages that changed, with the PK index
+as one of its collections, so it never needs history GC has removed; when to
+switch is an [open decision](object-native-metastore-technical.md#open-decisions).
 *Details:* [What the state holds](object-native-metastore-technical.md#what-the-state-holds).
 
 **1.5 Small writes are buffered; the inline tier is retired once its
@@ -378,10 +381,13 @@ is one round trip. The SQL inline tier goes only once this meets the bar
 measured against it, including a caching workload that depends on it today.
 *Details:* [Small writes](object-native-metastore-technical.md#small-writes).
 
-**1.6 File-level actions from day one.** Even with one writer, records use
-`AddFiles`, `RemoveFiles`, `ReplaceFiles` and `AddDeleteFiles`, and the
-current snapshot is derived state. It costs little now and lets Milestone 2
-run compaction beside other writers.
+**1.6 File-level actions before concurrent maintenance.** Records carry typed
+actions, never SQL. Today's actions mirror the catalog they replace and are
+scoped by snapshot (`AddFiles`, `RemoveFiles`, `AddDeleteFiles`,
+`SetCurrentSnapshot`), which is enough for one writer. Milestone 2 needs
+file-level actions, such as replacing a compaction's input files with its
+outputs, guarded by the inputs being live, so that compaction can run beside
+other writers and conflict only with commits that touch its inputs.
 
 **1.7 Not SlateDB.** SlateDB is a well-built LSM on object storage with one
 writer per database ("SlateDB ensures a single writer through a formally
@@ -428,9 +434,11 @@ store's clock, and readers never write.**
 A read returns the object it references or fails the query, so GC's timing
 decides only which long queries can fail, never which rows a query returns.
 
-- *Removed objects* are deleted a fixed retention T (about an hour) after GC
+- *Removed objects* are deleted a fixed retention T (one hour) after GC
   observes the removal. The log says what left, so no LIST is needed, as in
-  Delta Lake and Iceberg.
+  Delta Lake and Iceberg. Log objects below the checkpoint are read only by
+  opens and polls, so they keep a shorter retention (ten minutes), timed on the
+  store's clock.
 - *Pending removals are durable:* checkpoint roots carry them until the
   delete, and a takeover restarts their timers.
 - *Readers write nothing.* A query starts from a head confirmed within S of
@@ -450,8 +458,9 @@ decides only which long queries can fail, never which rows a query returns.
   a rate difference beyond that margin, breaks it. Model: `retention-deadline`,
   `standby-reads*`.
 - *Uploads that never committed* are collected by age on the store's clock.
-  Every object has a fresh name (its identity plus its owner: the leased unit
-  that created it and that unit's generation). GC deletes an unreferenced upload once the head's
+  Every object has a fresh name: a commit number, an attempt id, a content hash
+  or a write id, and with several writers also its owner, the leased unit that
+  created it and that unit's generation. GC deletes an unreferenced upload once the head's
   `LastModified` is T_O (about a day) past the upload's. A writer references
   only objects live in its CAS base or its own never-published uploads, and
   refuses an upload once its base's store time is T_O minus a margin past the
@@ -466,7 +475,8 @@ decides only which long queries can fail, never which rows a query returns.
   to a copy nothing writes, with no failover to it. On a versioned bucket, GC
   deletes without a version id so the delete marker replicates, then removes
   noncurrent versions.
-- T and T_O are internal constants. An upload that cannot commit within T_O is
+- T and T_O are internal constants. Data files need no T_O: the orphan sweep
+  under the writer lease protects their uploads (decision 1.12). An upload that cannot commit within T_O is
   split across commits; if that binds, a `PREPARE_UPLOAD` record can protect it
   by reference until it commits or a `RELEASE_UPLOAD` drops it.
 
@@ -509,8 +519,7 @@ deleted object or a query within the retention fails.
   no query reads an old snapshot on purpose, and a restore point holds the
   deletes it needs. The cost is about T × the bytes retired per hour: a 10 GB
   table refreshed in full every 5 minutes keeps about 120 GB more (arithmetic,
-  not measured). T for data files is an
-  [open decision](object-native-metastore-technical.md#open-decisions).
+  not measured).
 - *Alternative: local pins and a short grace only.* Rejected: it protects only
   scans on the writing instance, so a query on another instance, such as the
   old one during a rolling restart, could lose its files at once.
@@ -518,8 +527,8 @@ deleted object or a query within the retention fails.
 *Details:* [Data files: retirement and orphans](object-native-metastore-technical.md#data-files-retirement-and-orphans).
 
 **1.11 Staged writes are removed: data files are written once, at their final
-keys, and the commit names them, in one record.** Today an append or a keyed
-write puts its files in a staging folder with a write-ahead file, then copies
+keys, and the commit names them, in one record.** With the SQLite metastore, an
+append or a keyed write puts its files in a staging folder with a write-ahead file, then copies
 them into the snapshot folder. This decision removes the staging folder, the
 write-ahead file, the copy and the recovery code that finishes an interrupted
 move. Every write puts each data file and deletion vector at a unique key in
@@ -685,10 +694,11 @@ conflict.
 ## The datalake tier
 
 Today's datalake tier is about where data lives; that belongs to the
-object-native Enhancement ([#16245](https://github.com/spiceai/spiceai/issues/16245)). This design is about object-native
-metadata. Milestone 1 maps the tier as it is: a promotion is one record, the
-new cold manifest plus the removal of the promoted warm files, and its GC roots
-in the destination. Existing datalake locations keep working.
+object-native Enhancement ([#16979](https://github.com/spiceai/spiceai/issues/16979)). This design is about object-native
+metadata. Under the flag, `cayenne_datalake_location` is refused for now. The
+design maps the tier as it is: a promotion is one record, the new cold files
+plus the removal of the promoted warm files, and its GC roots in the
+destination.
 
 ## PostgreSQL CDC slots across the upgrade
 
@@ -731,5 +741,6 @@ list in the
 
 The surface (the flag, the folder layout, defaults, deprecations, the upgrade
 import, errors, logs and metrics) is in
-[Enhancement #16245](https://github.com/spiceai/spiceai/issues/16245). Nothing
-in this design adds a user decision beyond `runtime.state.location`.
+[Enhancement #16979](https://github.com/spiceai/spiceai/issues/16979). Nothing
+in this design adds a user decision beyond `runtime.state.location`; the
+rollout flag goes once the rollout ends.
