@@ -2,9 +2,9 @@
 
 This is the technical companion to the
 [direction document](object-native-metastore.md), which holds the goals, the
-milestones, decisions 1.1–1.14, 2.1–2.2 and 3.1–3.5, and every rejected
+scopes, decisions 1–21, and every rejected
 alternative. This document describes the design: the stored objects, the rules
-each component follows, and where Milestones 2 and 3 take them. It is not a
+each component follows, and where maintenance beside the writer and concurrent writers take them. It is not a
 full specification. Exact rules and their proofs live in the protocol model,
 [`crates/cayenne-metastore-model`](../../crates/cayenne-metastore-model/README.md);
 `cayenne-metastore-model serve <run>` opens any cited run's counterexample or
@@ -17,7 +17,7 @@ mechanism follows: the [head and the write path](#the-head-and-the-write-path),
 [readers](#readers), [dataset state](#dataset-state-and-checkpoints),
 [data files](#data-files) and [GC](#garbage-collection). The
 [stored format](#stored-format) is reference material. Then come
-[Milestones 2 and 3](#milestones-2-and-3-concurrent-writers) and one list of
+[concurrent writers](#concurrent-writers) and one list of
 [open decisions](#open-decisions). Where a rule is designed but not built yet,
 the text says so.
 
@@ -62,7 +62,7 @@ immutable objects that records reference.
 | **Batches, listed in the head**, hold the records no longer inline | A cold open fetches a few objects in parallel. Batch lengths vary, so readers fetch exactly what the head lists, without a LIST. A LIST is a slower, paged request that would add a dependent step to every cold open, and it shows objects no commit references, such as a late or duplicate batch create. |
 | **The copy rule**: when a batch is sealed, by whom, and when the head may drop its records | Each part keeps a lagging reader from losing or misreading records, and each is checked in the model with a negative control ([The copy rule](#the-copy-rule)). |
 | **The floor in the head** | Readers and GC learn where to start and what is reclaimable from the same atomic object as the commits. |
-| **Lease generation in the head** | A new writer's takeover CAS makes every older writer's next CAS fail, and tells it to stop rather than retry. With several writers (Milestones 2 and 3), each leased unit's generation is in the dataset state, and a takeover fences only that unit's older holder. |
+| **Lease generation in the head** | A new writer's takeover CAS makes every older writer's next CAS fail, and tells it to stop rather than retry. With several writers, each leased unit's generation is in the dataset state, and a takeover fences only that unit's older holder. |
 | **GC by rule, never by listing what is live** | Log objects below the floor are deleted after a retention on the store's clock; data files leave through a retirement record and a timed sweep; only the orphan sweep lists, and only to find garbage. Readers write nothing. |
 
 How the stored objects of one dataset relate. Each box is one object, with its
@@ -89,7 +89,7 @@ object it names.
   `MetadataCatalog` over one head log per dataset and one for the catalog's
   name registry, with no SQL. `runtime.params.cayenne_vnext` selects it in
   place of the SQLite metastore (`MetastoreBackend`), which it replaces once
-  it covers SQLite's uses (direction document, Milestone 1).
+  it covers SQLite's uses ([direction document](object-native-metastore.md#single-writer)).
 
 The older transactional WAL in `object_store_occ::wal` (`WalStateStore`) is a
 separate K/V library with one object per commit; the metastore does not use
@@ -139,7 +139,7 @@ bounded by the byte budget H:
 | `window` | The newest accepted records, ending at `commit`, oldest first, each as its original bytes. | One-request polls, two-round-trip commits, and records leave in batches. |
 | `batches` | The last commit number of each sealed batch, in order, covering `floor + 1` to the window's first commit − 1. A batch is named by its first commit. | Variable-length batches cannot be named by arithmetic, and readers fetch only what is listed. |
 | `floor` | The commit number of the newest published checkpoint. | Readers start from it, and GC reclaims below it. |
-| `lease` | The generation of the dataset's writer lease. Whoever takes the lease raises it, with one CAS of the head. | A stale writer learns it must stop, and a takeover changes the head even with nothing committed. Other leased units from Milestone 2 keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). |
+| `lease` | The generation of the dataset's writer lease. Whoever takes the lease raises it, with one CAS of the head. | A stale writer learns it must stop, and a takeover changes the head even with nothing committed. Other leased units, such as maintenance units, keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). |
 
 Each record holds the attempt id, the writer's lease generation, and its
 payload: the Cayenne actions, with their guards, and the BLAKE3 digest and
@@ -174,7 +174,7 @@ and downloaded 24, 99 and 391 KB per changed poll.
 ### The write path
 
 Writes accumulate in the writer's buffer and become durable in one remote commit
-at the next acknowledgement point (decision 1.2): a CDC apply's changes and its
+at the next acknowledgement point (decision 2): a CDC apply's changes and its
 source position share one record (`with_deferred_commits`,
 `commit_at_acknowledgement` in `crates/cayenne/src/catalog.rs`).
 A buffered write is queryable on the writing node once applied; other nodes see
@@ -203,7 +203,7 @@ previous one produced, so commits that arrive meanwhile can fold into the next
 record: throughput grows with commits per record, and a commit waits for at most
 one CAS ahead of its own. The head log takes a group of payloads in one record
 (`Writer::prepare_group`); Cayenne commits one record per CAS today. Across
-writers (Milestones 2 and 3), one CAS wins each version and the rest re-read and
+several writers, one CAS wins each version and the rest re-read and
 retry, so a dataset completes about one head replacement per round trip.
 
 **Local directories: each durable write does its own full flush.** A local
@@ -247,7 +247,7 @@ sequenceDiagram
         W->>SRC: ack source position / return COMMIT
     else 412 or another failure
         W->>S: GET head and resolve the attempt
-        Note over W: one writer: fenced, or resolve and continue<br/>Milestones 2–3: check guards and footprints against the winners, retry
+        Note over W: one writer: fenced, or resolve and continue<br/>several writers: check guards and footprints against the winners, retry
     end
     W-->>S: background: PUT wal/<first commit> when a batch becomes final, then checkpoints/<commit>
     Note over W,S: never ack before the head CAS succeeds
@@ -376,15 +376,15 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   writes only while its lease, timed from the renewal's send on a clock that
   keeps counting through a host suspend, cannot have lapsed; the gate closes a
   twelfth of the lease duration early to cover clock-rate differences
-  (direction document, decision 1.10). Past the gate, writes are refused with
+  (direction document, decision 14). Past the gate, writes are refused with
   an error naming the writer.
-- **With several writers (Milestones 2 and 3),** the head's `lease` stays the
+- **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
   turnover is a head commit that raises it, and `apply` refuses a record whose
   unit generation is below the state's. A takeover therefore fences only that
   unit's older owner; writers of other units just lose one race and retry
-  ([decision 2.2](object-native-metastore.md#milestones-2-and-3)).
+  ([decision 16](object-native-metastore.md#concurrency)).
 - **Safety comes from the head, not from lease timing.** A new generation in the
   head fences every older writer, so an instance told it is the writer, such as a
   restarted pod or a replacement node, takes over at once. A standby is not told:
@@ -411,7 +411,7 @@ source follows three rules:
 
 - *consume only while holding the lease:* a PostgreSQL standby does not attach
   to the slot, and an SQS standby does not poll;
-- *acknowledge the source only after the commit* (decision 1.2);
+- *acknowledge the source only after the commit* (decision 2);
 - *replay after takeover:* PostgreSQL resumes from the committed position; SQS
   redelivers undeleted messages, so the new holder skips files the log already
   records.
@@ -548,7 +548,7 @@ also trims the batch index. A writer's checkpoint costs no CAS of its own; a
 separate maintenance process would need one. Two checkpoints at one commit are
 identical, because `apply` is deterministic and a commit number names one state.
 
-**Where it is going: chunked, incremental checkpoints** (decision 1.4). A
+**Where it is going: chunked, incremental checkpoints** (decision 7). A
 one-object checkpoint rewrites the whole state at each checkpoint, so its cost
 grows with the dataset's file count, not with what changed. The direction is a
 small root plus sorted, size-bounded pages per collection (live files, deletion
@@ -570,7 +570,7 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 
 - **The table entry:** name, schema (a blob reference), primary key and
   on-conflict settings, the data path (relative to the location when it is
-  under it, [decision 1.14](object-native-metastore.md#milestone-1)), the
+  under it, [decision 13](object-native-metastore.md#data-files)), the
   current snapshot id and the `seq` high-water mark. `CreateTable`,
   `SetSchema`, `SetConfig`, `SetCurrentSnapshot` and `DropTable` change it,
   each guarded (the name is free, the table exists, the snapshot pointer is
@@ -625,7 +625,7 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,
   `RemoveInlinedData`, `AddInlinedDelete`, `SetInlinedDeletesPublished`,
   `RemoveInlinedDeletes`, `AddInsertRecords`, `ClearInsertRecords`), carried
-  over from the SQLite tables until decision 1.5 retires the inline tier
+  over from the SQLite tables until decision 8 retires the inline tier
   ([Small writes](#small-writes)).
 - **Retired files:** the keys of data files and deletion vectors that left the
   live set and are not deleted yet. `apply` retires every key that was live
@@ -634,7 +634,7 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   once they are deleted. No record may make a retired key live again
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Source positions,** keyed by (source, partition): `AdvanceSourcePosition`,
-  in the same record as the state it covers (decision 1.9). The connectors'
+  in the same record as the state it covers (decision 5). The connectors'
   checkpoint stores read this state and write into the next commit, so their
   API does not change.
 
@@ -644,9 +644,9 @@ live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
 clears them together.
 
-**Where it is going: file-level actions** (decision 1.6). Today's actions are
+**Where it is going: file-level actions** (decision 9). Today's actions are
 scoped by snapshot, as the SQLite catalog is. Running maintenance beside the
-writer (Milestone 2) needs actions that name files, such as replacing a
+writer needs actions that name files, such as replacing a
 compaction's input files with its outputs guarded by the inputs being live, and
 per-file group membership and applied cutoffs, so that a compaction conflicts
 only with commits that touch its inputs.
@@ -672,7 +672,7 @@ Model: `delete-coverage`, `delete-coverage-no-cold`, `dataset-prepare-cutoff-cap
 
 ## Commit numbers and sequence numbers
 
-Two numbers order things, and they are kept apart (decision 1.8):
+Two numbers order things, and they are kept apart (decision 4):
 
 | | Commit number (`commit`) | Sequence number (`seq`) |
 |---|---|---|
@@ -693,8 +693,8 @@ allocation nor stamping.
   monotonic and each commit carries everything drawn since the last.
   Maintenance (compaction, the bake, cold promotion) draws no `seq`: its outputs
   keep their inputs' ranges and record the cutoff they applied, the committed
-  `seq` they read. A new owner allocates above each high-water mark. In
-  Milestone 3, a writer that loses a race restores the rule before retrying
+  `seq` they read. A new owner allocates above each high-water mark. With
+  concurrent writers, a writer that loses a race restores the rule before retrying
   ([Lost races and `seq` order](#lost-races-and-seq-order)).
 - **Why per table.** A dataset-wide rule compares different allocators: when one
   partition's allocator is behind, a correctly allocated record touching both is
@@ -801,7 +801,7 @@ The rules each record follows:
 - **Visibility changes only through the head.** Prepared actions become visible
   only at the `Resolve` record, and readers never consult the decision object, so
   the state at every commit is a function of the records up to it. Reads are not
-  atomic across datasets (decision 1.3).
+  atomic across datasets (decision 3).
 - **Accepting a `Prepare`:** its CAS succeeds and its full guard set held at its
   base: its own guards plus **no unresolved `Prepare` whose footprint
   intersects it**. Committing requires every participant's accepted `Prepare`.
@@ -851,14 +851,14 @@ Some sources keep their position source-side, such as PostgreSQL's
 `confirmed_flush_lsn`; with the SQLite metastore the consumer-side ones live in
 the `spice_sys_*` tables, written separately from data. Here
 `AdvanceSourcePosition{source, partition, position}` rides in the same record as
-the state it covers (decision 1.9):
+the state it covers (decision 5):
 
 - recovery resumes from the position in the log, and the source is acknowledged
   as [the write path](#the-write-path) says;
 - a source-side position may trail the log, so on restart the source replays a
   little, and changes at or below the logged position are skipped, including
   changes already buffered at recovery or any head refresh;
-- in Milestone 3, each source partition's position lives in its writer's records.
+- with concurrent writers, each source partition's position lives in its writer's records.
 
 **Backfill versus live CDC.** A backfill (an initial snapshot, a re-bootstrap
 after slot loss, a repair) reflects the source as of its snapshot position P.
@@ -866,15 +866,15 @@ With one writer it commits before streaming resumes, so commit order is correct.
 Once a backfill runs alongside live CDC, commit order is wrong, so backfill
 output carries P and, for any key, a live change after P wins over backfilled
 data, whichever committed first. This is a narrow, internal form of
-source-version ordering, not the user-selected version column Milestone 3
-defers. It must be specified before parallel loaders exist.
+source-version ordering, not the user-selected version column concurrent
+writers defer. It must be specified before parallel loaders exist.
 
 Model: `source-positions`, `source-ack-before-acceptance`, `source-position-before-data`, `source-position-after-data`, `source-no-redelivery-skip`.
 
 ## Data files
 
-Decisions 1.11 to 1.14 set how data files are written and found, and decision
-1.10 reclaims them. This section gives the rules and the evidence for them;
+Decisions 10 to 13 set how data files are written and found, and decision
+14 reclaims them. This section gives the rules and the evidence for them;
 reclamation is under
 [Garbage collection](#data-files-retirement-and-orphans). The node disk cache
 in front of the location is
@@ -955,12 +955,12 @@ matters only for a production local mode, which is not planned.
   `file://`. A local `cayenne_file_path` is ignored with a warning: it names
   where an earlier release kept the acceleration, which is left there.
   `mode: memory` keeps its data and its metastore in memory.
-- **The table path is the placement record** (decision 1.14). The table entry
+- **The table path is the placement record** (decision 13). The table entry
   stores `datasets/<folder>/data` relative to the location
   (`path_is_relative`), and a reader resolves it against the URL the catalog was
   opened at (`state_reader::stored_path`, `resolved_path`). Any other data path
   is stored as given and keeps working where it is.
-- **Flat per table** (decision 1.11). Files are under `<table_id>/` and
+- **Flat per table** (decision 10). Files are under `<table_id>/` and
   deletion vectors under `<table_id>/deletions/`, not in a folder per snapshot.
   A manifest row stores the path relative to the table; a row written by an
   earlier build as `<snapshot_id>/<name>` keeps resolving. **Why:** a folder per
@@ -970,11 +970,11 @@ matters only for a production local mode, which is not planned.
   a time, and the copied files' caches go cold. Position deletes name their
   file, so they do not survive a copy: the folder blocks subset compaction of
   tables with position deletes
-  ([decision 1.11](object-native-metastore.md#milestone-1)).
+  ([decision 10](object-native-metastore.md#data-files)).
 
 ### The live set is committed state
 
-- **The rule** (decision 1.12). For a dataset in the location, the committed
+- **The rule** (decision 11). For a dataset in the location, the committed
   snapshot manifests are the only record of its files. Scans, compaction's
   choice of inputs, sizing, and every manifest a write records take their files
   from committed state or from what the writer itself wrote
@@ -1002,7 +1002,7 @@ write, the object-native placement did not show the file. The same test counted
 
 ### Writing at final keys
 
-- **An append writes once** (decision 1.11). An append into the current
+- **An append writes once** (decision 10). An append into the current
   snapshot (a refresh append, an `INSERT`) writes each Vortex file at
   `<table_id>/<write_id>_<n>.vortex` and commits by naming it in the current
   snapshot's manifest (`writes_at_final_keys`, `begin_final_key_write`,
@@ -1173,7 +1173,7 @@ hint (`statistics_to_inexact`).
 ## Garbage collection
 
 GC removes what no state within its retention needs, and uploads that never
-committed (decision 1.10). As Delta Lake's `VACUUM` and Iceberg's snapshot
+committed (decision 14). As Delta Lake's `VACUUM` and Iceberg's snapshot
 expiry are separate from orphan cleanup, GC has parts for the log, for data
 files, and for orphans. **Readers write nothing** in any of them.
 
@@ -1209,7 +1209,7 @@ list:
 Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector.
 
 **Blobs are not reclaimed yet.** A schema, statistics or PK-index blob that no
-state references any more stays in `objects/blobs/`. They follow decision 1.10
+state references any more stays in `objects/blobs/`. They follow decision 14
 once reclaimed: removed a retention after the removal is observed, never by a
 listing of what is live.
 
@@ -1228,9 +1228,9 @@ Model: `retention`, `retention-readers`, `retention-readers-response-time`, `ret
 ### Data files: retirement and orphans
 
 Data files and deletion vectors of datasets in the location follow a timed
-retention (decision 1.10). Their retirement record is the pending-removal list,
+retention (decision 14). Their retirement record is the pending-removal list,
 the sweep deletes by name rather than a listing, and orphans have a sweep of
-their own (decision 1.12). The sweeps run in the writer's process.
+their own (decision 11). The sweeps run in the writer's process.
 
 **The retirement record: per file.**
 
@@ -1379,7 +1379,7 @@ Model: the `data-files*` runs ([Data-files model](#data-files-model)).
 
 ### Uploads outside the retirement record
 
-Decision 1.10 also gives a rule for uploads that never committed and that no
+Decision 14 also gives a rule for uploads that never committed and that no
 retirement record or orphan sweep covers: every object has a fresh name, a
 writer refuses its own upload once its CAS base's store time is T_O (about a
 day) minus a margin past the upload's, and GC deletes an unreferenced object
@@ -1387,7 +1387,7 @@ once the head's `LastModified` is T_O past it, making an empty commit on an
 idle head so ages advance. It needs no head move or recheck, and no machine's
 clock. Nothing needs it today: data files use the orphan sweep under the lease,
 log objects are created by name from the commit they hold, and blobs are named
-by content. It applies to GC on a node other than the writer (Milestone 2).
+by content. It applies to GC on a node other than the writer.
 
 Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-gc-blind-commit` (an unconditional empty commit resurrects a removed object); pending removals rebuilt from a checkpoint: `retention-readers-checkpoint`, `retention-readers-remote-gc-checkpoint`, `retention-readers-checkpoint-root-omits`, `retention-readers-checkpoint-tail-only`, `retention-readers-remote-gc-keep-timestamps`; and `retention-writer-clock`, `retention-list-date`, `retention-reref-published`, `retention-readers-volatile-removals`, `retention-readers-sweep-removed`, `retention-readers-keep-timestamps`, `retention-no-age-check`, `retention-no-margin`, `retention-reuse-found`, `commits-storage-no-published-2-exhaust`.
 
@@ -1407,7 +1407,7 @@ Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-g
 
 ## Small writes
 
-Decision 1.5 sets the direction: small writes are buffered in the mem-tier and
+Decision 8 sets the direction: small writes are buffered in the mem-tier and
 written at the next commit, and the SQL inline tier, which the object-native
 state still carries as inline rows and deletes, is retired once its
 replacement meets the bar measured against it.
@@ -1431,7 +1431,7 @@ replacement meets the bar measured against it.
 - **The bar for retiring the inline tier,** from release-candidate testing with
   a caching dataset (string primary key, about 500 random lookups/s, about 99%
   misses): caching writes commit at the freshness and size bounds of decision
-  1.2, not per 500 ms batch per table; replacements add at most one
+  2, not per 500 ms batch per table; replacements add at most one
   deletion-vector file per table per commit; level-0 files and mem-tier
   segments are pruned in one batched pass per query; and point lookups on
   random string keys do not scan every file's key column.
@@ -1479,14 +1479,14 @@ Model: `window-storage*`.
   recognizable in the bucket and dropping one is one prefix. A file becomes
   visible when a record references it. No write moves or copies a file after
   its upload ([Writing at final keys](#writing-at-final-keys)).
-- **A data path outside the location is a full URL** (decision 1.14). No file
+- **A data path outside the location is a full URL** (decision 13). No file
   reference carries a location id; multiple data locations are out of scope.
 - **The root folder** `cayenne/v1/` sits beside `results-cache/`,
   `rate-control/`, `cluster/` and `snapshots/`. Its name is on-disk surface
   ([#16979](https://github.com/spiceai/spiceai/issues/16979)).
 
 **Where it is going: owners in names.** With several writers on one dataset
-(Milestones 2 and 3), two units could create objects at once. Each would then
+two units could create objects at once. Each would then
 name its objects with an owner, `<kind><unit>.<generation>`: the leased unit
 that created the object and that unit's lease generation, so successive holders
 and different units never write one name (model: `object-names`, and controls
@@ -1549,13 +1549,13 @@ H.
 
 Model: `unknown-action-refusal`, `unknown-action-skip`.
 
-## Milestones 2 and 3: concurrent writers
+## Concurrent writers
 
 The single-writer design assumes one writer only where it must. Each commit is a
 head CAS guarded against the exact version it replaces; unknown actions are
 refused ([Encoding](#encoding)), so later actions and footprints cannot silently
 downgrade; leases are keyed by name; each dataset is its own log; and within a
-table `seq` order is commit order. Milestone 2 adds file-level actions
+table `seq` order is commit order. Maintenance beside the writer adds file-level actions
 ([What the state holds](#what-the-state-holds)), per-unit generations in the
 dataset state, and owners in object names ([Layout](#layout)).
 
@@ -1563,7 +1563,7 @@ No table needs a declared layout for write safety: writers prove independence
 at commit time, and partitioning and sort order become read-layout choices
 compaction can change.
 
-### Milestone 2: maintenance on any node
+### Maintenance beside the writer
 
 One ingest writer per dataset stays. Compaction, the bake and cold promotion run
 on any node and commit by CAS, racing the writer, under leases over file sets: a
@@ -1579,7 +1579,7 @@ A maintenance record that loses a race re-validates against the new head (inputs
 live, coverage on its outputs, the `Prepare` cap, its lease) and retries, or
 re-plans. A losing ingest writer retries its unchanged actions with their
 original `seq`s. File-set leases avoid duplicate work; correctness rests on the
-publication-time guards. Fencing follows decision 2.2: a unit's lease turnover
+publication-time guards. Fencing follows decision 16: a unit's lease turnover
 is a head commit, a retry checks the unit's generation in the head it lost to,
 and the publication itself reads nothing but the head. The model's
 `remote-maintenance-minimal-lease-outside-head` and
@@ -1592,7 +1592,7 @@ Model: `remote-maintenance`, `remote-maintenance-prepare`, `remote-maintenance-m
 ### Lost races
 
 A loser reads the winners and checks its guards and footprint against theirs
-(decision 2.1). If nothing intersects, it takes the new head with the same
+(decision 15). If nothing intersects, it takes the new head with the same
 actions. This is safe because actions never carry values computed from what was
 read: derived pointers are assigned at application, and every read dependency is
 a declared guard or read footprint. `seq`s, stamped while buffering, are the
@@ -1621,9 +1621,9 @@ delete planned before them can still retry.
 
 Model: `position-delete*`.
 
-### Milestone 3: concurrent ingest writers
+### Concurrent ingest writers
 
-**Key footprints** (decision 3.1), checked cheapest first: PK hash buckets, when
+**Key footprints** (decision 17), checked cheapest first: PK hash buckets, when
 writers are assigned them; per-file min/max of each key column; and the commit's
 keys as sorted 64-bit digests, compared by one linear merge, O(n + m). Small
 digest lists ride in the record; larger ones are an object counted against the
@@ -1631,9 +1631,9 @@ head budget only by reference. Any uncertainty is a conflict, and a digest
 collision can only report a false conflict. Appenders' key ranges rarely
 overlap, so min/max decides the metric-appender case. Overlapping keys are
 resolved by abort and re-plan, or key-range ownership with a lease per range
-(decision 3.2).
+(decision 18).
 
-**Read-dependent writes are serializable** (decision 3.5). `UPDATE … WHERE`,
+**Read-dependent writes are serializable** (decision 21). `UPDATE … WHERE`,
 `DELETE … WHERE`, `INSERT … ON CONFLICT`, `INSERT … SELECT` from a dataset it
 writes, and every `BEGIN … COMMIT` are read-dependent; change-feed upserts,
 deletes and appends are blind. The guarantee (I12): **the state at every commit
@@ -1711,11 +1711,11 @@ flowchart LR
     Q -->|"R3 · scan files"| DF
 ```
 
-*Diagram 5: Milestones 2 and 3. Maintenance nodes and, in Milestone 3, several writers commit to one dataset head; each commit carries the footprint that proves its independence. Edge numbers give each actor's order (W = writer, M = maintenance, R = reader). Leases come first, then files and objects, then the record.*
+*Diagram 5: Concurrent writers. Maintenance nodes and, with concurrent ingest, several writers commit to one dataset head; each commit carries the footprint that proves its independence. Edge numbers give each actor's order (W = writer, M = maintenance, R = reader). Leases come first, then files and objects, then the record.*
 
 ### Lost races and `seq` order
 
-Decision 3.4, open until measured. A writer that loses to independent winners
+Decision 20, open until measured. A writer that loses to independent winners
 holds buffered `seq`s below theirs in shared tables, and the per-table rule must
 still hold. (A conflicting race re-plans instead.) Two options:
 
@@ -1755,7 +1755,7 @@ Model: `seq-order*`, `seq-order-no-shift`, `seq-order-non-uniform`, `read-rule2-
 
 ## Future: multi-region
 
-Not in any milestone. Regional read-only replicas are a separate Enhancement,
+Not planned. Regional read-only replicas are a separate Enhancement,
 and these rules change code when it is built. Replicating data, and the state one
 way, is already supported
 ([Versioned buckets and replication](#versioned-buckets-and-replication)).
@@ -1790,17 +1790,17 @@ The direction document links here; this is the one list.
 |---|---|
 | Partitioned datasets (`partition_by`), refused under the flag: how a partitioned table maps onto logs, and how a write across partitions stays atomic | A design for partitioned tables over the head log, with its protocol model |
 | What replaces per-dataset `mode: memory` (preferred: nothing; Cayenne holds a small table in memory) | Small tables against `mode: memory` on the same data and hardware (load time, resident memory, query P99 and P99.9), then [#16979](https://github.com/spiceai/spiceai/issues/16979) |
-| Chunked, incremental checkpoints: when the one-object checkpoint gives way to pages (decision 1.4), and whether pages need deltas | Checkpoint bytes per committed metadata byte, and open time, as file counts grow |
+| Chunked, incremental checkpoints: when the one-object checkpoint gives way to pages (decision 7), and whether pages need deltas | Checkpoint bytes per committed metadata byte, and open time, as file counts grow |
 | Whether sealed rows move from inline records to data files (about 11 MB of log per minute at 2,000 rows/s inline, against 2.2 MB with a 7× slower reopen as files) | Log bytes per minute under CDC |
 | One durable local store for data and the metastore: its flush tier, a shared directory flush per commit, and whether its flushes survive a power loss | Commit latency at P99 and P99.9 on macOS and Linux; a power-loss promise only with a production local mode |
 | An S3 Express directory bucket as the location | Request cost, latency and prefix count on real S3 Express ([#16135](https://github.com/spiceai/spiceai/issues/16135)) |
-| Decision 3.4: shift the buffer or stamp at commit | Shift time at P99 and P99.9 against a retry ([Lost races and `seq` order](#lost-races-and-seq-order)) |
+| Decision 20: shift the buffer or stamp at commit | Shift time at P99 and P99.9 against a retry ([Lost races and `seq` order](#lost-races-and-seq-order)) |
 | Small-file format: Vortex only, or also Arrow IPC | The full ingest-and-query workload, counting replicas and compaction debt |
 | An exact-key PK index on by default for caching datasets | The caching workload of [Small writes](#small-writes); a behavior change, so an Enhancement |
 | Versioned buckets: GC removes noncurrent versions by version id once replicated (preferred), or the docs require a lifecycle rule | Design review |
 | The backfill rule alongside live CDC | Specification, before parallel loaders exist |
 | Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
-| Source-version ordering (deferred, decision 3.2) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
+| Source-version ordering (deferred, decision 18) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
 | Multi-region: how an instance is declared a regional reader (for example `runtime.state.replica_of`); readers wait for replication by default, and reading from the source is out of scope | The regional read-only replicas Enhancement |
 | Multi-region: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
@@ -1835,9 +1835,9 @@ themselves are in the direction document.
    Not planned; no gain expected (code inspection only): files carry only
    per-file min/max `seq`, a mem-tier segment already carries one, and the
    allocator hands out blocks of 262,144 (`SEQ_RESERVE_BLOCK`). It would change
-   the allocator and every stamping site. Option (b) of decision 3.4 is the
+   the allocator and every stamping site. Option (b) of decision 20 is the
    closest step.
-7. **Other `seq` schemes** beyond decision 1.8's: maintenance drawing a fresh
+7. **Other `seq` schemes** beyond decision 4's: maintenance drawing a fresh
    `seq` (breaks the rule while the buffer holds lower ones; model:
    `seq-order-maintenance-draw`); packing a commit position and in-commit counter
    into the `i64` (a 2^20-per-commit limit, re-stamping after every commit);
