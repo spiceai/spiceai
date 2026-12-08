@@ -177,8 +177,9 @@ takeover, a checkpoint, a GC pass, a query, a restart, a file retirement) and
 drives them through the real code: the head log, leases and data-file
 retirement in `object_store_occ`, and the catalog, cross-dataset transactions,
 schema changes, source positions and the mem tier in Cayenne. After every
-action it checks the design's guarantees and compares the code's state with
-the model's. Coverage differs by harness: some actions are counted or checked
+action it checks the guarantees that harness covers; some harnesses also
+compare the code's state with the model's at each step, and others only at the
+end of a trace. Coverage differs by harness: some actions are counted or checked
 against the model's state rather than driven, the stores are an in-memory one
 and a durable local directory, and some harnesses put a fault-injecting store
 in front that loses responses, delivers a request twice, holds reads and

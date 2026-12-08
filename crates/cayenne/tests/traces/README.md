@@ -2,7 +2,7 @@
 
 Driver output of `cayenne-metastore-model` for the `transactions` family, replayed
 through two real dataset logs by
-`src/metastore/object_native/catalog/replay_tests.rs` (on `InMemory` and
+`src/metastore/object_native/transactions/replay_tests.rs` (on `InMemory` and
 `LocalConditionalPut::new_durable`). The module's doc comment gives the mapping
 from model actions to prototype calls and the guarantees checked after every
 action.
@@ -53,8 +53,10 @@ because it removes the records only after every `Prepare` it sent has returned
 
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
-decision or a removal, the prototype refuses it. With the matching safeguard
-removed from the prototype, each reports the broken guarantee instead:
+decision or a removal, the prototype refuses it. The checked-in tests replay
+only against the safe prototype. When each safeguard was removed from the
+prototype by hand, the control reported the broken guarantee below; that
+experiment is not a checked-in test, so it is not re-run:
 
 | Safeguard removed | Test | Reported |
 |---|---|---|
