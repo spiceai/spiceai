@@ -431,6 +431,13 @@ pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &
 /// and one that reorders values would let bounds on the column say nothing
 /// about bounds on the cast.
 fn cast_is_total_and_monotonic(from: &DataType, to: &DataType) -> bool {
+    // A cast into a dictionary fails on a batch with more distinct values than
+    // its keys index.
+    if let DataType::Dictionary(key, _) = to
+        && !dictionary_keys_index_every_value(from, key)
+    {
+        return false;
+    }
     let from = dictionary_value_type(from);
     let to = dictionary_value_type(to);
     if from == to || (is_string(from) && is_string(to)) {
@@ -464,6 +471,44 @@ fn is_integer_widening(from: &DataType, to: &DataType) -> bool {
         || (from.is_unsigned_integer() && to.is_unsigned_integer());
     let unsigned_to_signed = from.is_unsigned_integer() && to.is_signed_integer();
     (same_sign || unsigned_to_signed) && to_width > from_width
+}
+
+/// Whether dictionary keys of type `key` index every distinct value one batch
+/// of `from` can hold. A dictionary batch holds at most as many distinct values
+/// as its own keys index, an integer or boolean batch at most as many as its
+/// type has, and a `Utf8` or `Binary` batch, whose values share at most
+/// `i32::MAX` bytes, fewer than `2^31`; any other batch is unbounded.
+fn dictionary_keys_index_every_value(from: &DataType, key: &DataType) -> bool {
+    let Some(indexed) = dictionary_key_capacity(key) else {
+        return false;
+    };
+    let distinct = match from {
+        DataType::Dictionary(from_key, _) => dictionary_key_capacity(from_key),
+        DataType::Boolean => Some(2),
+        DataType::Utf8 | DataType::Binary => Some(1 << 31),
+        data_type if data_type.is_integer() => data_type
+            .primitive_width()
+            .and_then(|bytes| u32::try_from(bytes * 8).ok())
+            .and_then(|bits| 1_u128.checked_shl(bits)),
+        _ => None,
+    };
+    distinct.is_some_and(|distinct| distinct <= indexed)
+}
+
+/// How many values dictionary keys of type `key` index: a signed key indexes
+/// only its non-negative values.
+fn dictionary_key_capacity(key: &DataType) -> Option<u128> {
+    Some(match key {
+        DataType::Int8 => 1 << 7,
+        DataType::UInt8 => 1 << 8,
+        DataType::Int16 => 1 << 15,
+        DataType::UInt16 => 1 << 16,
+        DataType::Int32 => 1 << 31,
+        DataType::UInt32 => 1 << 32,
+        DataType::Int64 => 1 << 63,
+        DataType::UInt64 => 1 << 64,
+        _ => return None,
+    })
 }
 
 fn dictionary_value_type(data_type: &DataType) -> &DataType {
@@ -701,7 +746,33 @@ mod tests {
         let ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let s = DataType::Timestamp(TimeUnit::Second, None);
         let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let dict_of = |key: DataType, values: DataType| {
+            DataType::Dictionary(Box::new(key), Box::new(values))
+        };
+        let dict_i8 = dict_of(DataType::Int8, DataType::Utf8);
+        let dict_u8 = dict_of(DataType::UInt8, DataType::Utf8);
+        let dict_u32 = dict_of(DataType::UInt32, DataType::Utf8);
+        let dict_i64 = dict_of(DataType::Int64, DataType::Utf8);
+        let dict_i32_view = dict_of(DataType::Int32, DataType::Utf8View);
+        let dict_i16_ints = dict_of(DataType::Int16, DataType::Int16);
+        let dict_u16_ints = dict_of(DataType::UInt16, DataType::Int16);
         for (from, to, expected) in [
+            // Into a dictionary: only where its keys index every distinct value
+            // a batch of the input can hold.
+            (&DataType::Utf8, &dict, true),
+            (&DataType::Utf8, &dict_u32, true),
+            (&DataType::Utf8, &dict_i8, false),
+            (&DataType::Utf8, &dict_u8, false),
+            (&DataType::Utf8View, &dict, false),
+            (&DataType::Utf8View, &dict_i64, true),
+            (&DataType::LargeUtf8, &dict, false),
+            (&DataType::Utf8, &dict_i32_view, true),
+            (&dict, &dict_i8, false),
+            (&dict, &dict_u32, true),
+            (&dict_i8, &dict_u8, true),
+            (&dict_u8, &dict_i8, false),
+            (&DataType::Int16, &dict_i16_ints, false),
+            (&DataType::Int16, &dict_u16_ints, true),
             (&ns_utc, &us_utc, true),
             (&us_utc, &ns_utc, false),
             (&ns_utc, &ns_ny, true),

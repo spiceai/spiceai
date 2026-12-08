@@ -46764,6 +46764,11 @@ impl CayenneTableProvider {
             self.discard_inline_flush_staging(staging_snapshot_id).await;
             return Err(error);
         }
+        // The staged files' digests, hashed before the listing fence that scans
+        // also take, and recorded once the files are published, as an append
+        // records its own (empty for a file written at its final key, which its
+        // commit names).
+        let staged_digests = self.hash_staged_plain_append(staging_snapshot_id).await;
         drop(
             self.inline_flush_gates
                 .enter(super::inline_flush::InlineFlushStep::Commit)
@@ -46772,7 +46777,7 @@ impl CayenneTableProvider {
         // The listing fence alone, as every flush has published: a caller that
         // rewrites the current snapshot already holds the visibility lock, and
         // the fence orders this publish with every other one.
-        let _fence = self.listing_fence.write().await;
+        let fence = self.listing_fence.write().await;
         if self.get_current_snapshot_id() != target_snapshot_id
             || final_key_directory
                 .as_ref()
@@ -46886,6 +46891,19 @@ impl CayenneTableProvider {
                 table = %self.table_metadata.table_name,
                 %error,
                 "Failed to remove a published inline flush's staging directory; the next write's recovery removes it"
+            );
+        }
+        drop(fence);
+        // The rows are already visible, so a failure here does not fail the
+        // flush: post-write maintenance records the files, hashing them then.
+        if let Err(error) = self
+            .record_staged_plain_append_digests(&target_snapshot_id, staged_digests)
+            .await
+        {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to record the digests of a published inline flush's data files; post-write maintenance records them"
             );
         }
         Ok(())
