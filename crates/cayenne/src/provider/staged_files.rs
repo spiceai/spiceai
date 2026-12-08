@@ -780,7 +780,13 @@ impl CayenneTableProvider {
                     .as_ref()
                     .is_some_and(|files| Arc::ptr_eq(files, &self.uncommitted_files_shared()))
         });
-        let held = super::write_lock_held::held_guard();
+        // Only this table's own write lock: a caller holding another table's
+        // excludes none of this table's commits.
+        let held = if super::write_lock_held::holds(&self.write_lock_arc()) {
+            super::write_lock_held::held_guard()
+        } else {
+            None
+        };
         // Read before the batch queues, outside the write lock, so the round
         // that commits it does not wait on the store for it. Not when the
         // caller holds the lock: the batch then commits alone, under it.

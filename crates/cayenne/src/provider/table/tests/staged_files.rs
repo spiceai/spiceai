@@ -397,6 +397,42 @@ async fn a_committed_batch_is_one_sequence_and_survives_a_restart() {
     );
 }
 
+/// A batch committed by a caller holding another table's write lock waits
+/// for this table's own: the other table's hold excludes none of this
+/// table's commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_committed_under_another_tables_lock_waits_for_its_own() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_other_lock", &ctx).await;
+    let batch = fixture.stage(&[1, 2]).await;
+
+    let own = fixture.provider.write_lock_arc().lock_owned().await;
+    let other = Arc::new(tokio::sync::Mutex::new(()));
+    let other_hold = Arc::new(Arc::clone(&other).lock_owned().await);
+    let provider = fixture.provider.clone_for_write();
+    let commit = tokio::spawn(async move {
+        crate::provider::write_lock_held::scope(other_hold, provider.commit_staged_files(batch))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of([]),
+        "the batch committed while another caller held the table's write lock"
+    );
+    drop(own);
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(20), commit)
+        .await
+        .expect("the batch commits once the table's lock is free")
+        .expect("the commit's task")
+        .expect("the batch commits");
+    assert_eq!(committed, StagedCommit::Committed { rows: 2 });
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of([1, 2])
+    );
+}
+
 /// Two batches staged A then B and committed B then A take their sequences in
 /// commit order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
