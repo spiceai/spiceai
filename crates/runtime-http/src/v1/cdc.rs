@@ -152,40 +152,23 @@ pub(crate) async fn post(
 /// parsed name, which the runtime status keys its writer by; `None` when no
 /// `cdc:` dataset has that name.
 ///
-/// A push finds a dataset by the names the ingest registry keys it by: its
-/// parsed name, unquoted (`'"events"'` in a Spicepod is `events`), and that
-/// name's bare table name, so the writer accepts the push a refusal points
-/// to. Only datasets whose source is `cdc` (`from: cdc:…`, `cdc/…` or
-/// `cdc://…`) are registered, so only they are matched: a dataset of another
-/// kind never hides a `cdc` dataset's bare name. An exact
-/// name wins over another `cdc:` dataset's bare table name. The parsed
-/// name is returned as it is, never parsed again from its unquoted text,
-/// which would fold a quoted mixed-case name (`'"Events"'`) to lowercase.
+/// `name` resolves as the ingest registry resolves it, the way SQL does, so
+/// the writer accepts the push a refusal points to: `orders`, `public.orders`
+/// and `spice.public.orders` name one dataset, `shop.orders` another, and a
+/// quoted mixed-case name (`'"Mixed"'`) is found only quoted. Only datasets
+/// whose source is `cdc` (`from: cdc:…`, `cdc/…` or `cdc://…`) are
+/// registered, so only they are matched.
 #[cfg(feature = "debezium")]
 fn pushed_cdc_dataset(
     datasets: &[spicepod::component::dataset::Dataset],
     name: &str,
 ) -> Option<datafusion::common::TableReference> {
-    use datafusion::common::TableReference;
-
-    let registered: Vec<(TableReference, String)> = datasets
+    let pushed = cdc_ingest::registry_key(name);
+    datasets
         .iter()
         .filter(|dataset| is_cdc_source(&dataset.from))
-        .map(|dataset| {
-            let parsed = TableReference::parse_str(&dataset.name);
-            let key = parsed.to_string();
-            (parsed, key)
-        })
-        .collect();
-    registered
-        .iter()
-        .find(|(_, key)| key == name)
-        .or_else(|| {
-            registered
-                .iter()
-                .find(|(_, key)| key.rsplit('.').next() == Some(name))
-        })
-        .map(|(parsed, _)| parsed.clone())
+        .find(|dataset| cdc_ingest::registry_key(&dataset.name) == pushed)
+        .map(|dataset| datafusion::common::TableReference::parse_str(&dataset.name))
 }
 
 /// Whether `from` selects the `cdc` connector, as the runtime reads a
@@ -244,7 +227,7 @@ fn ingest_error_response(err: &IngestError) -> Response {
 mod tests {
     #[cfg(feature = "debezium")]
     #[test]
-    fn a_push_finds_its_cdc_dataset_by_the_name_the_registry_keys() {
+    fn a_push_finds_the_cdc_dataset_its_name_resolves_to() {
         use super::pushed_cdc_dataset;
         use datafusion::common::TableReference;
         use spicepod::component::dataset::Dataset;
@@ -257,54 +240,41 @@ mod tests {
             Dataset::new("cdc:lines", "lines"),
             Dataset::new("postgres:public.items", "items"),
             Dataset::new("cdc:items", "shop.items"),
-            Dataset::new("postgres:public.goods", "goods"),
             Dataset::new("cdc/slashed", "slashed"),
             Dataset::new("cdc://schemed", "schemed"),
             Dataset::new("cdcx:prefixed", "prefixed"),
         ];
-        // A quoted name is found by its unquoted text, and keeps its case.
+        let found = |name| pushed_cdc_dataset(&datasets, name);
+        // Names resolve as SQL resolves them.
+        assert_eq!(found("events"), Some(TableReference::bare("events")));
+        assert_eq!(found(r#""events""#), Some(TableReference::bare("events")));
+        assert_eq!(found("lines"), Some(TableReference::bare("lines")));
+        assert_eq!(found("public.lines"), Some(TableReference::bare("lines")));
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "events"),
-            Some(TableReference::bare("events"))
-        );
-        assert_eq!(
-            pushed_cdc_dataset(&datasets, "Mixed"),
-            Some(TableReference::bare("Mixed"))
-        );
-        // A qualified name, and its bare table name.
-        assert_eq!(
-            pushed_cdc_dataset(&datasets, "shop.orders"),
-            Some(TableReference::partial("shop", "orders"))
-        );
-        assert_eq!(
-            pushed_cdc_dataset(&datasets, "orders"),
-            Some(TableReference::partial("shop", "orders"))
-        );
-        // An exact name wins over another dataset's bare table name.
-        assert_eq!(
-            pushed_cdc_dataset(&datasets, "lines"),
+            found("spice.public.lines"),
             Some(TableReference::bare("lines"))
         );
-        // A dataset of another kind does not hide a `cdc:` dataset's bare name.
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "items"),
-            Some(TableReference::partial("shop", "items"))
-        );
-        // Only a `cdc:` dataset takes pushes, and only a dataset's names find it.
-        // Every spelling of the `cdc` source the runtime accepts.
-        assert_eq!(
-            pushed_cdc_dataset(&datasets, "slashed"),
-            Some(TableReference::bare("slashed"))
+            found("shop.orders"),
+            Some(TableReference::partial("shop", "orders"))
         );
         assert_eq!(
-            pushed_cdc_dataset(&datasets, "schemed"),
-            Some(TableReference::bare("schemed"))
+            found("spice.shop.orders"),
+            Some(TableReference::partial("shop", "orders"))
         );
-        assert_eq!(pushed_cdc_dataset(&datasets, "prefixed"), None);
-        assert_eq!(pushed_cdc_dataset(&datasets, "goods"), None);
-        assert_eq!(pushed_cdc_dataset(&datasets, "missing"), None);
-        assert_eq!(pushed_cdc_dataset(&datasets, "mixed"), None);
-        assert_eq!(pushed_cdc_dataset(&datasets, r#""events""#), None);
+        // A quoted mixed-case name is found only quoted, and keeps its case.
+        assert_eq!(found(r#""Mixed""#), Some(TableReference::bare("Mixed")));
+        assert_eq!(found("Mixed"), None);
+        assert_eq!(found("mixed"), None);
+        // A bare table name does not find a qualified dataset, even when the
+        // dataset it names is not a `cdc` dataset.
+        assert_eq!(found("orders"), None);
+        assert_eq!(found("items"), None);
+        // Every spelling of the `cdc` source the runtime accepts, and only it.
+        assert_eq!(found("slashed"), Some(TableReference::bare("slashed")));
+        assert_eq!(found("schemed"), Some(TableReference::bare("schemed")));
+        assert_eq!(found("prefixed"), None);
+        assert_eq!(found("missing"), None);
     }
 
     #[cfg(feature = "debezium")]

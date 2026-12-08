@@ -35,7 +35,9 @@ use data_components::debezium::avro::AvroDecodeOptions;
 use data_components::debezium::decode::{self, CdcFormat};
 use datafusion::{
     catalog::Session,
-    common::{Constraint, Constraints, DFSchema, project_schema},
+    common::{
+        Constraint, Constraints, DFSchema, ResolvedTableReference, TableReference, project_schema,
+    },
     datasource::{TableProvider, TableType},
     error::Result as DataFusionResult,
     logical_expr::Expr,
@@ -46,6 +48,7 @@ use snafu::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::component::dataset::{DatasetSpec, acceleration::RefreshMode};
+use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
 use data_connector_api::federated::FederatedTableProvider;
 
 use super::{
@@ -186,39 +189,38 @@ impl CdcIngestHandle {
     }
 }
 
-/// Process-wide registry of CDC ingest push targets, keyed by dataset name
-/// (as used in `/v1/datasets/{name}/cdc`).
-static REGISTRY: std::sync::LazyLock<DashMap<String, CdcIngestHandle>> =
+/// Process-wide registry of CDC ingest push targets, keyed by each dataset's
+/// resolved table reference.
+static REGISTRY: std::sync::LazyLock<DashMap<ResolvedTableReference, CdcIngestHandle>> =
     std::sync::LazyLock::new(DashMap::new);
+
+/// Resolves a dataset name the way SQL does: `orders`, `public.orders` and
+/// `spice.public.orders` name one dataset, and `archive.orders` another.
+#[must_use]
+pub fn registry_key(dataset_name: &str) -> ResolvedTableReference {
+    TableReference::parse_str(dataset_name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+}
 
 /// Look up a registered CDC ingest handle by dataset name.
 #[must_use]
 pub fn lookup(dataset_name: &str) -> Option<CdcIngestHandle> {
-    REGISTRY.get(dataset_name).map(|e| e.value().clone())
+    REGISTRY
+        .get(&registry_key(dataset_name))
+        .map(|e| e.value().clone())
 }
 
 fn register_handle(dataset_name: &str, handle: CdcIngestHandle) {
-    // Register under the full table reference and the bare table name so HTTP
-    // paths can use either `orders` or a catalog-qualified form.
-    REGISTRY.insert(dataset_name.to_string(), handle.clone());
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.insert(bare.to_string(), handle);
-    }
+    REGISTRY.insert(registry_key(dataset_name), handle);
 }
 
-/// Remove this dataset's registry entries, but only where the stored handle is
+/// Remove this dataset's registry entry, but only where the stored handle is
 /// still the one `tx` belongs to. On hot reload the replacement stream registers
 /// before the outgoing one finishes draining, so an unconditional remove-by-name
 /// would delete the *new* handle and 404 a healthy dataset.
 fn unregister_handle_owned(dataset_name: &str, tx: &mpsc::Sender<IngestWork>) {
-    REGISTRY.remove_if(dataset_name, |_, handle| handle.tx.same_channel(tx));
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.remove_if(bare, |_, handle| handle.tx.same_channel(tx));
-    }
+    REGISTRY.remove_if(&registry_key(dataset_name), |_, handle| {
+        handle.tx.same_channel(tx)
+    });
 }
 
 /// Unregisters on drop, so the entry cannot outlive the stream that owns it —
@@ -275,12 +277,7 @@ pub struct TestHandle {
 
 #[cfg(test)]
 fn unregister_handle(dataset_name: &str) {
-    REGISTRY.remove(dataset_name);
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.remove(bare);
-    }
+    REGISTRY.remove(&registry_key(dataset_name));
 }
 
 /// Commit hook that acks the HTTP caller after the change batch is applied.
@@ -463,7 +460,7 @@ impl DataConnector for CdcIngest {
             schema,
             primary_keys,
             constraints,
-            dataset_name: dataset.name.to_string(),
+            dataset_name: dataset.name.to_quoted_string(),
             schema_registry_url: self.schema_registry_url.clone(),
             avro_schema_json: self.avro_schema_json.clone(),
         }))
@@ -771,6 +768,40 @@ mod tests {
 
         // changes_schema is used by the real path; keep a smoke check.
         let _ = changes_schema(&data_schema);
+    }
+
+    #[test]
+    fn a_dataset_is_found_only_by_names_that_resolve_to_it() {
+        let handle = |tx| CdcIngestHandle {
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            primary_keys: vec!["id".to_string()],
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx,
+        };
+        let found = |name: &str, tx: &mpsc::Sender<IngestWork>| {
+            lookup(name).is_some_and(|h| h.tx.same_channel(tx))
+        };
+        let (orders_tx, _orders_rx) = mpsc::channel::<IngestWork>(1);
+        let (archive_tx, _archive_rx) = mpsc::channel::<IngestWork>(1);
+        let (dotted_tx, _dotted_rx) = mpsc::channel::<IngestWork>(1);
+
+        register_handle("archive.route_orders", handle(archive_tx.clone()));
+        let by_table_name = lookup("route_orders").is_some();
+        register_handle("route_orders", handle(orders_tx.clone()));
+        register_handle("\"archive.route_orders\"", handle(dotted_tx.clone()));
+        let results = [
+            found("route_orders", &orders_tx),
+            found("spice.public.route_orders", &orders_tx),
+            found("archive.route_orders", &archive_tx),
+            found("\"archive.route_orders\"", &dotted_tx),
+        ];
+        unregister_handle("route_orders");
+        unregister_handle("archive.route_orders");
+        unregister_handle("\"archive.route_orders\"");
+
+        assert!(!by_table_name);
+        assert_eq!(results, [true; 4]);
     }
 
     #[tokio::test]
