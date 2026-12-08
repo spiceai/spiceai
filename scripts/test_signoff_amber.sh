@@ -239,14 +239,18 @@ chmod +x "$W/bin/amber-cli" "$W/bin/gh"
 # `cargo metadata` goes to the real cargo: the runner's target/ upkeep
 # resolves the stub workspace's features with it (the runner half requires one).
 real_cargo=$(command -v cargo || true)
-printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\nexit 0\n' \
+printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { [ -z "${STUB_NO_NEXTEST:-}" ] || exit 101; echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\nexit 0\n' \
   "${real_cargo:-false}" >"$W/bin/cargo"
 printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
-# The toolchain the box has already: rustup does nothing, protoc answers, and
-# apt finds every package installed (its simulated install plans nothing).
-printf '#!/bin/sh\nexit 0\n' >"$W/bin/rustup"
+# The box image's own protoc. A download (curl) gets bytes that match no pin,
+# and is logged: the runner must refuse them.
 printf '#!/bin/sh\necho "libprotoc 36.2"\n' >"$W/bin/protoc"
-printf '#!/bin/sh\necho "$*" >>"%s/apt.log"\nexit 0\n' "$W" >"$W/bin/apt-get"
+cat >"$W/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_W:?}/curl.log"
+out=""; while [[ $# -gt 0 ]]; do [[ "$1" != -o ]] || out="$2"; shift; done
+[[ -z "$out" ]] || echo tampered >"$out"
+STUB
 # The box's disk: 256 GiB, STUB_FREE_GIB (default 200) of it free, so the
 # runner's free-space floor sees a known disk rather than this machine's.
 cat >"$W/bin/df" <<'STUB'
@@ -257,7 +261,7 @@ case "$*" in
   *) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nstub 268435456 %s %s 1%% /\n' "$(((256 - f) * 1048576))" "$((f * 1048576))" ;;
 esac
 STUB
-chmod +x "$W/bin/cargo" "$W/bin/getent" "$W/bin/df" "$W/bin/rustup" "$W/bin/protoc" "$W/bin/apt-get"
+chmod +x "$W/bin/cargo" "$W/bin/getent" "$W/bin/df" "$W/bin/protoc" "$W/bin/curl"
 # rustup's proxies find their toolchains through HOME, which the suite replaces.
 [ -n "${RUSTUP_HOME:-}" ] || [ ! -d "$HOME/.rustup" ] || export RUSTUP_HOME="$HOME/.rustup"
 [ -n "${CARGO_HOME:-}" ] || [ ! -d "$HOME/.cargo" ] || export CARGO_HOME="$HOME/.cargo"
@@ -282,7 +286,8 @@ git clone -q "$url" "$W/repo" 2>/dev/null
 mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest" "$W/repo/.github/actions/setup-cc"
 cp "$subject" "$signoff" "$W/repo/scripts/"
 echo 'curl -LsSf https://get.nexte.st/0.9.89/linux | tar zxf -' >"$W/repo/.github/actions/setup-nextest/action.yml"
-printf '      run: |\n        sudo apt-get install -y cmake libssl-dev\n' >"$W/repo/.github/actions/setup-cc/action.yml"
+# setup-cc: a package every Debian system has installed, so none is unpacked.
+printf '      run: |\n        sudo apt-get install -y bash\n' >"$W/repo/.github/actions/setup-cc/action.yml"
 # A one-crate workspace, so the runner's target/ upkeep reads real cargo
 # profiles, a lockfile and resolved features, as in the repository.
 mkdir -p "$W/repo/src"; : >"$W/repo/src/lib.rs"
@@ -367,6 +372,12 @@ done
 check "…and neither got past the disk preflight" \
   "$(holds_not grep -qs "Checked out" "$W/box/.spiceai-signoff/runs/$id1/log" "$W/box/.spiceai-signoff/runs/$id2/log")" \
   "$(cat "$W/box/.spiceai-signoff/runs/$id1/log" 2>&1)"
+
+# Every pin is KIND NAME SHA256 URL, the hash 64 hex digits, the URL https.
+bash -c "source '$subject'; runner_script" | awk '/^pins\(\) \{/,/^PINS$/' | sed '1,2d;$d' >"$W/pins"
+bad=$(awk 'NF != 4 || length($3) != 64 || $3 ~ /[^0-9a-f]/ || $4 !~ /^https:\/\// || $1 !~ /^(rust-|protoc-|nextest-|deb-)/' "$W/pins")
+check "every pinned download has a SHA-256 and an https URL ($(grep -c . "$W/pins") pins)" \
+  "$(holds [ -z "$bad" -a "$(grep -c . "$W/pins")" -gt 10 ])" "${bad:-too few pins: $(cat "$W/pins")}"
 
 # A door that names the service by AMBER_SITE_URL (a fleet reached through
 # Amber's site), with no AMBER_URL: amber-cli reads the door itself.
@@ -510,6 +521,20 @@ else
     && grep -q "only 40 GiB free on the box with target/ cleared, and a cold sign-off needs 85 GiB" "$W/box/.spiceai-signoff/runs/R11/log"; then ok=0; else ok=1; fi
   check "a disk without room for a cold build is refused before the checks, with no verdict" "$ok" \
     "rc=$rc; $(tail -2 "$W/box/.spiceai-signoff/runs/R11/log" 2>&1)"
+
+  # A download whose bytes match no pin is refused: the run ends before the
+  # checks with no verdict, and leaves no install a later run would trust.
+  nx="$W/box/.local/nextest/0.9.89"; mkdir -p "$nx"; echo stale >"$nx/cargo-nextest"; echo stale >"$nx/.pinned"
+  : >"$W/curl.log"
+  STUB_NO_NEXTEST=1 runner R12 "$s"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R12/verdict" ] \
+    && grep -q "has SHA-256 .*, not the pinned d90785677e767a0b8b50fbaffc465f3ab2d67d1f692137898130ae9d338070b9 — not using it" "$W/box/.spiceai-signoff/runs/R12/log"; then ok=0; else ok=1; fi
+  check "a download that does not match its pinned SHA-256 is refused, with no verdict" "$ok" \
+    "rc=$rc; $(tail -3 "$W/box/.spiceai-signoff/runs/R12/log" 2>&1)"
+  check "…fetched from its pinned URL only" \
+    "$(holds [ "$(grep -c . "$W/curl.log")" -eq 1 ] && grep -q "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.89/cargo-nextest-0.9.89-x86_64-unknown-linux-gnu.tar.gz" "$W/curl.log")" "$(cat "$W/curl.log")"
+  check "…and leaves nothing behind for a later run to trust" \
+    "$(holds [ ! -e "$nx/.pinned" -a ! -e "$nx/cargo-nextest" ] && ! ls "$W/box/.spiceai-signoff/downloads/" 2>/dev/null | grep -q .)" "$(ls -la "$nx" "$W/box/.spiceai-signoff/downloads" 2>&1)"
 
   mkdir -p "$W/box/.spiceai-signoff/runs/R5"; runner R5 "$s"; rc=$?
   check "an existing run directory is refused" "$(( rc == 0 ))" "rc=$rc"
