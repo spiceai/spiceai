@@ -249,7 +249,10 @@ impl StateSlot {
     /// Wait for the reservation and hold it until the returned guard drops.
     pub(super) async fn reserve(self: &Arc<Self>) -> Reservation<'_> {
         use std::sync::atomic::Ordering;
-        let lease = self.take().await;
+        // Never during a commit in flight, even in a deferred scope: the
+        // commit's return of the head writer waits for no reservation, and
+        // the reservation holder's own take waits for that return.
+        let lease = self.take_as(false, false).await;
         self.reserved.store(true, Ordering::Release);
         drop(lease);
         Reservation { slot: self }

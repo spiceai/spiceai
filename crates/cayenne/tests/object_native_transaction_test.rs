@@ -775,3 +775,61 @@ async fn a_commit_still_in_flight_at_the_deadline_is_aborted() {
         Vec::<String>::new()
     );
 }
+
+/// A transaction across datasets started in a deferred scope while one of its
+/// datasets has a group commit in flight: once the commit's head write
+/// returns, both the commit and the transaction finish.
+#[tokio::test]
+async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() {
+    let (faults, _store, catalog, orders, audit) = setup().await;
+    let head = catalog
+        .dataset_log("orders")
+        .expect("orders has a log")
+        .child("head");
+    faults.arm(Op::Cas, move |path: &Path| path == &head, Fault::Hold);
+    let flight = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog
+                    .set_sidecar_value("spice_sys_applied_lsn/orders", Some(b"1".to_vec()))
+                    .await?;
+                catalog.commit_pending_for(&orders).await
+            })
+            .await
+        }
+    });
+    let held = tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_held(None))
+        .await
+        .expect("the group commit sends its head write");
+    let transaction = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let orders = orders.clone();
+        let audit = audit.clone();
+        async move {
+            cayenne::catalog::with_deferred_commits(async {
+                catalog.commit_publications(&across(&orders, &audit)).await
+            })
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    faults.clear_rules();
+    faults.deliver(held).await.expect("the held head write lands");
+    faults.respond(held).expect("release its response");
+    let flight = tokio::time::timeout(std::time::Duration::from_secs(20), flight)
+        .await
+        .expect("the group commit finishes once its head write returns")
+        .expect("the group commit's task");
+    flight.expect("the group commit commits");
+    let transaction = tokio::time::timeout(std::time::Duration::from_secs(20), transaction)
+        .await
+        .expect("the transaction finishes once the group commit does")
+        .expect("the transaction's task");
+    transaction.expect("the transaction commits");
+    assert_eq!(
+        published(&catalog, &orders, &audit).await,
+        [Some(5), Some(6)]
+    );
+}
