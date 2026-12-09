@@ -157,6 +157,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
+
+use super::sorted_runs::SortedScanOrdering;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::WriteShardConfig;
@@ -10786,6 +10788,54 @@ impl CayenneTableProvider {
         .await
     }
 
+    /// Reserve the memory a delta write's sort needs, or return `None` when the
+    /// pool cannot grant it now: the delta is then written unsorted and records
+    /// no order, as a table without sort columns writes it, rather than failing
+    /// or waiting.
+    ///
+    /// The sort serves maintenance — it lets compaction and ordered scans merge
+    /// files instead of sorting them — so it draws on the compaction memory pool
+    /// where one is carved. Without one it draws on the query pool, holding its
+    /// reservation there for the length of the write. Holding the reservation
+    /// before reading a row means nothing else in the pool can starve the sort
+    /// partway through; it spills within the reservation, going past it only
+    /// to hold a batch wider than the reservation (see
+    /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
+    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
+        let task_ctx = SessionContext::new_with_config_rt(
+            util::session_state::session_config(),
+            super::compaction::compaction_runtime_env()
+                .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
+        )
+        .task_ctx();
+        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
+        let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
+        match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+            Ok(sort) => Ok(Some(sort)),
+            Err(DataFusionError::ResourcesExhausted(reason)) => {
+                tracing::debug!(
+                    table = self.table_metadata.table_name.as_str(),
+                    "Writing this delta unsorted, so it records no sort order: no memory for its sort. {reason}"
+                );
+                Ok(None)
+            }
+            Err(source) => Err(Error::DataFusion { source }),
+        }
+    }
+
+    /// The order this table's files are sorted runs in: the operator's
+    /// `cayenne_sort_columns` over `schema`, or `None` when the table has none,
+    /// or only an inferred sort key (see [`super::sorted_runs`]).
+    pub(crate) fn sorted_file_order(
+        &self,
+        schema: &arrow_schema::Schema,
+    ) -> Option<vortex_datafusion::SortedFileOrder> {
+        if !self.context.sort_columns_are_authoritative() {
+            return None;
+        }
+        super::sorted_runs::sorted_file_order(self.context.sort_columns(), schema)
+    }
+
     /// [`Self::write_to_snapshot`], range-partitioning the rows on a key instead
     /// of hashing it.
     ///
@@ -10870,6 +10920,7 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
+            sorted_input,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -10897,6 +10948,15 @@ impl CayenneTableProvider {
         // that needs no permit, and holding the process-global budget across it
         // would stall other tables' encodes for the duration.
         self.ensure_local_snapshot_dir(snapshot_id).await?;
+
+        // A delta of a table with `cayenne_sort_columns` is written sorted when
+        // its sort's memory can be reserved now (see
+        // [`Self::reserve_write_sort`]).
+        let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
+        let write_sort = match self.sorted_file_order(&write_schema) {
+            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
+            _ => None,
+        };
 
         // Bound aggregate encode concurrency across all tables. Per-table
         // `cayenne_write_concurrency` is sized in isolation (a conservative unset
@@ -11011,6 +11071,42 @@ impl CayenneTableProvider {
                 Some(config) => Arc::new(self.context.file_format().with_write_shard(config)),
                 None => Arc::clone(self.context.file_format()),
             },
+        };
+        // A table with `cayenne_sort_columns` writes every delta as sorted runs:
+        // the write sorts its own rows, which are few, so compaction and an
+        // `ORDER BY` merge its files instead of sorting them again. A
+        // maintenance write is a sorted run only when its caller says its input
+        // is already in order. Either way the sink checks every row before the
+        // file records the order.
+        //
+        // The delta's sort memory was reserved above, before the encode
+        // permits (see [`Self::reserve_write_sort`]). When the pool couldn't
+        // spare it, the write goes out unsorted and records no order — the
+        // files a table without sorted runs writes — rather than failing the
+        // refresh: compaction sorts those rows later, and a scan over them
+        // sorts instead of merging. The sort runs on the rows as they will be written —
+        // cast to the table schema, missing columns filled — so the order it
+        // makes is the order the file records.
+        let (stream, write_format) = if let Some((order, sort)) = write_sort {
+            let cast_schema = Arc::clone(&write_schema);
+            let cast = RecordBatchStreamAdapter::new(
+                Arc::clone(&write_schema),
+                stream.map(move |batch| {
+                    arrow_tools::record_batch::try_cast_to(batch?, Arc::clone(&cast_schema))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                }),
+            );
+            let sorted = sort
+                .sort_stream(Box::pin(cast), self.context.sort_columns())
+                .map_err(|source| Error::DataFusion { source })?;
+            (sorted, Arc::new(write_format.with_sorted_files(order)))
+        } else if sorted_input
+            && !is_delta
+            && let Some(order) = self.sorted_file_order(&write_schema)
+        {
+            (stream, Arc::new(write_format.with_sorted_files(order)))
+        } else {
+            (stream, write_format)
         };
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
@@ -19670,10 +19766,17 @@ impl CayenneTableProvider {
         let task_ctx = ctx.task_ctx();
         let input = util::stream_utils::stream_plan(data);
         let ordered = self.order_rewrite_plan(input, &order, &task_ctx)?;
+        // One sorted stream written serially: each file holds a slice of it in
+        // the sort columns' order, which the writer checks and attests.
+        let write_policy = if matches!(order, RewriteOrder::Sorted(_)) {
+            rewrite_write_policy(true).with_sorted_input()
+        } else {
+            rewrite_write_policy(true)
+        };
         Ok((
             datafusion_physical_plan::execute_stream(ordered, task_ctx)?,
             1,
-            rewrite_write_policy(true),
+            write_policy,
         ))
     }
 
@@ -25155,6 +25258,15 @@ impl CayenneTableProvider {
         } else {
             rewrite_write_policy(rewrite_is_sorted)
         };
+        // Output in the table's configured order is a sorted run: each file is
+        // a contiguous slice of one ordered stream.
+        let write_policy = if matches!(order, RewriteOrder::Sorted(_))
+            && rewrite_sort_columns == self.context.sort_columns()
+        {
+            write_policy.with_sorted_input()
+        } else {
+            write_policy
+        };
         let target_size_bytes = self.context.target_file_size_bytes();
         let write_result = self
             .write_to_snapshot(
@@ -25638,7 +25750,14 @@ impl CayenneTableProvider {
     ) -> Result<SendableRecordBatchStream> {
         let state = ctx.state();
         let plan = self
-            .plan_scan_from_view(&state, None, &[], None, scan_view)
+            .plan_scan_from_view(
+                &state,
+                None,
+                &[],
+                None,
+                scan_view,
+                super::sorted_runs::MAX_REWRITE_SORTED_RUNS,
+            )
             .await?;
         let task_ctx = ctx.task_ctx();
         let ordered = self.order_rewrite_plan(plan, order, &task_ctx)?;
@@ -25669,7 +25788,14 @@ impl CayenneTableProvider {
     ) -> Result<(Arc<dyn ExecutionPlan>, u64)> {
         let (scan_view, generation_before) = self.rewrite_scan_view(ctx).await?;
         let plan = self
-            .plan_scan_from_view(&ctx.state(), None, &[], None, scan_view)
+            .plan_scan_from_view(
+                &ctx.state(),
+                None,
+                &[],
+                None,
+                scan_view,
+                super::sorted_runs::MAX_REWRITE_SORTED_RUNS,
+            )
             .await?;
         Ok((plan, generation_before))
     }
@@ -25682,8 +25808,12 @@ impl CayenneTableProvider {
     /// takes the coalesced partitions — see `util::stream_utils::sort_plan`. A
     /// whole-table pass therefore uses every core of its runtime rather than
     /// the one draining the result where memory allows, which is what bounds
-    /// how long the rewrite of a position-delete table holds `write_lock`. The order equals a single sort of every row; only rows with
-    /// equal keys may land in a different relative order.
+    /// how long the rewrite of a position-delete table holds `write_lock`. A
+    /// lexicographic order merges the partitions already in it — the table's
+    /// sorted runs — and sorts only the rest (see
+    /// [`super::sorted_runs::merge_sorted_runs`]). The order equals a single
+    /// sort of every row; only rows with equal keys may land in a different
+    /// relative order.
     ///
     /// `task_ctx` must be the rewrite session's own: its memory pool is the
     /// bounded compaction/query pool the scan runs under, which is what makes
@@ -25697,9 +25827,11 @@ impl CayenneTableProvider {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match order {
             RewriteOrder::Unordered => Ok(plan),
-            RewriteOrder::Sorted(sort_columns) => {
-                Ok(util::stream_utils::sort_plan(plan, sort_columns, task_ctx)?)
-            }
+            RewriteOrder::Sorted(sort_columns) => Ok(super::sorted_runs::merge_sorted_runs(
+                plan,
+                sort_columns,
+                task_ctx,
+            )?),
             RewriteOrder::Curve(indices) => {
                 let columns = plan.schema().fields().len();
                 // One set of bounds for every partition, so all keys share one
@@ -37884,7 +38016,7 @@ impl CayenneTableProvider {
                     scan.state.config(),
                     // Protected-snapshot scans are union branches, never the
                     // provably-sorted main branch -> no sorted ordering.
-                    false,
+                    SortedScanOrdering::None,
                     // Match the main file scan's view types so the union branches agree.
                     Some(Arc::clone(&scan.read_schema)),
                     Arc::clone(&scan.file_statistics_schema),
@@ -38077,7 +38209,7 @@ impl CayenneTableProvider {
             // never the provably-sorted main branch (so no sorted ordering), and
             // they read with the stored Utf8/Binary types (only the query path
             // requests view types).
-            false,
+            SortedScanOrdering::None,
             // Internal reads read the stored types (None -> Utf8/Binary).
             None,
             self.table_schema(),
@@ -38103,11 +38235,10 @@ impl CayenneTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         scan_config: &SessionConfig,
-        // When true, advertise the sort-column `output_ordering` on the file
-        // branch — ONLY the main `scan()` path sets this, and only after proving
-        // the file set is globally sorted with no unsorted union branches. All
-        // other callers (protected-snapshot scans, internal reads) pass `false`.
-        allow_sorted_ordering: bool,
+        // Whether to advertise the sort-column `output_ordering` on the file
+        // branch, and on what proof: see [`SortedScanOrdering`]. Protected-snapshot
+        // scans and internal reads pass `SortedScanOrdering::None`.
+        sorted_ordering: SortedScanOrdering,
         // Reference schema the Vortex decode targets: `None` -> stored
         // Utf8/Binary (internal reads); the query path passes the view-typed read
         // schema so the scan output matches the advertised `TableProvider::schema()`.
@@ -38168,7 +38299,7 @@ impl CayenneTableProvider {
         // built from the SAME `parse_sort_entry` the writer used, so the advertised
         // direction/nulls placement is byte-identical to the physical order. If any
         // sort column is absent from the scan schema, advertise NOTHING.
-        if allow_sorted_ordering
+        if !matches!(sorted_ordering, SortedScanOrdering::None)
             && let Some(file_sort_order) =
                 Self::sort_columns_to_file_sort_order(self.context.sort_columns(), &scan_schema)
         {
@@ -38297,10 +38428,63 @@ impl CayenneTableProvider {
         // (`allow_sorted_ordering`); for every other scan it is empty and this is a
         // no-op identical to the prior behavior.
         let mut ordering_is_sound = false;
-        if state
-            .config_options()
-            .execution
-            .split_file_groups_by_statistics
+        if let SortedScanOrdering::Runs {
+            order,
+            max_partitions,
+        } = &sorted_ordering
+            // Regrouping files into runs would break the hash partitioning a
+            // partition-grouped scan declares on its partition columns.
+            && !grouped_by_partition
+            && let Some(first_output_ordering) = output_ordering.first()
+        {
+            // Every file is its own sorted run, so any grouping in which a
+            // partition reads its files in order is sound: one file to a
+            // partition always is, and files whose statistics do not overlap
+            // may share one.
+            let store = state.runtime_env().object_store(&table_url)?;
+            let attested = self
+                .context
+                .file_format()
+                .files_attest_sorted(
+                    state,
+                    &store,
+                    partitioned_file_lists
+                        .iter()
+                        .flat_map(FileGroup::iter)
+                        .map(|file| file.object_meta.clone())
+                        .collect(),
+                    order,
+                )
+                .await?;
+            if attested {
+                let groups = super::sorted_runs::group_sorted_runs(
+                    &scan_schema,
+                    &partitioned_file_lists,
+                    first_output_ordering,
+                    options.target_partitions,
+                );
+                // A merge reads every run at once and cannot spill, so the runs
+                // must also fit the memory the scan's pool has free.
+                let most_runs = (*max_partitions).max(options.target_partitions).min(
+                    util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref()),
+                );
+                if groups.len() <= most_runs {
+                    partitioned_file_lists = groups;
+                    ordering_is_sound = true;
+                } else {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        runs = groups.len(),
+                        max_partitions,
+                        "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
+                    );
+                }
+            }
+        } else if matches!(sorted_ordering, SortedScanOrdering::GlobalSnapshot)
+            && state
+                .config_options()
+                .execution
+                .split_file_groups_by_statistics
             && let Some(first_output_ordering) = output_ordering.first()
         {
             match FileScanConfig::split_groups_by_statistics_with_target_partitions(
@@ -40819,6 +41003,10 @@ impl CayenneTableProvider {
     /// one capture, and its `scan_guard` pins the captured snapshot dirs, so the plan
     /// can be built after any lock the capture was taken under is released: it reads
     /// exactly the captured state whatever lands meanwhile.
+    /// `max_sorted_runs` caps the sorted-run partitions the scan may advertise
+    /// an order over: [`super::sorted_runs::MIN_QUERY_SORTED_RUNS`] for a
+    /// query, [`super::sorted_runs::MAX_REWRITE_SORTED_RUNS`] for a rewrite,
+    /// which merges more runs.
     async fn plan_scan_from_view(
         &self,
         state: &dyn Session,
@@ -40826,6 +41014,7 @@ impl CayenneTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         scan_view: Arc<ScanView>,
+        max_sorted_runs: usize,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let warm_files = scan_view.raw.warm_files.clone();
         let mem_tier_any_rows = scan_view.raw.mem_tier_shards.iter().any(|s| !s.is_empty());
@@ -41048,6 +41237,30 @@ impl CayenneTableProvider {
             && !mem_tier_any_rows
             && protected_map.is_empty()
             && inlined_batches.is_empty();
+        // Without that proof, the files may still each be a sorted run (see
+        // `sorted_runs`): then each partition advertises the order, and the
+        // branches of the union below that are not in it are the ones sorted. A
+        // selective scan reads too few rows for an order to pay for the footer
+        // reads that prove it.
+        // The global proof is consumed only by grouping files on their statistics,
+        // which the session may have turned off; the runs proof needs no setting.
+        let sorted_ordering = if allow_sorted_ordering
+            && state
+                .config_options()
+                .execution
+                .split_file_groups_by_statistics
+        {
+            SortedScanOrdering::GlobalSnapshot
+        } else if !is_pk_selective_scan
+            && let Some(order) = self.sorted_file_order(&file_statistics_schema)
+        {
+            SortedScanOrdering::Runs {
+                order,
+                max_partitions: max_sorted_runs,
+            }
+        } else {
+            SortedScanOrdering::None
+        };
         // View-typed schema for the query scan output (string/binary -> view),
         // matching the advertised `TableProvider::schema()`. This is the schema
         // CAPTURED with the scan snapshot (above), threaded into every union branch
@@ -41067,7 +41280,7 @@ impl CayenneTableProvider {
                 scan_filters,
                 limit,
                 scan_listing_config,
-                allow_sorted_ordering,
+                sorted_ordering,
                 Some(Arc::clone(&read_schema)),
                 Arc::clone(&file_statistics_schema),
                 is_pk_selective_scan,
@@ -41386,7 +41599,14 @@ impl TableProvider for CayenneTableProvider {
                 hook().await;
             }
         }
-        self.plan_scan_from_view(state, projection, filters, limit, scan_view)
+        self.plan_scan_from_view(
+            state,
+            projection,
+            filters,
+            limit,
+            scan_view,
+            super::sorted_runs::MIN_QUERY_SORTED_RUNS,
+        )
             .await
     }
 
@@ -56287,6 +56507,76 @@ mod tests {
         assert_eq!(custom_writer, cores, "compaction-writer session");
     }
 
+    /// A delta whose stream lacks a nullable sort column is sorted as it is
+    /// written — the missing column filled with NULLs — so the file records the
+    /// order its rows are in, instead of failing the sink's order check.
+    #[tokio::test]
+    async fn a_delta_missing_a_sort_column_is_written_sorted() {
+        use arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let ctx = SessionContext::new();
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "delta_missing_sort_column",
+            Arc::clone(&schema),
+            VortexConfig {
+                sort_columns: vec!["k".to_string(), "id".to_string()],
+                inline_max_rows: 0,
+                ..VortexConfig::default()
+            },
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+
+        let narrow = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&narrow),
+            vec![Arc::new(Int64Array::from(vec![5_i64, 1, 4, 2, 3]))],
+        )
+        .expect("batch");
+        let snapshot_id = provider.get_current_snapshot_id();
+        let (rows, _, _) = provider
+            .write_to_snapshot(
+                single_batch_stream(batch),
+                provider.target_file_size_bytes(),
+                &snapshot_id,
+                1,
+                None,
+                super::super::delta_encoding::WritePolicy::DELTA,
+            )
+            .await
+            .expect("the delta is sorted on the columns it is written with");
+        assert_eq!(rows, 5);
+
+        let plan = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan plan");
+        assert!(
+            plan.properties().output_ordering().is_some(),
+            "the delta's file records its order"
+        );
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    }
+
     #[tokio::test]
     async fn test_declared_sort_order_does_not_serialize_an_unsorted_write() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -63469,24 +63759,21 @@ mod tests {
 
     /// [sound `output_ordering`] A snapshot freshly produced by the sorted compaction
     /// rewrite, with no unsorted union branches, advertises `output_ordering` by the
-    /// sort columns; a subsequent append delta-adds an UNSORTED file in place and
-    /// MUST clear the attestation so ordering is no longer advertised. Also locks the
-    /// bare-column `SortOptions` (ascending, NULLs-last) the writer sorted by.
+    /// sort columns. A subsequent append writes its rows as a sorted run of their
+    /// own, which overlaps the rewritten files: the scan keeps advertising the order
+    /// only per partition, a run to each, and an `ORDER BY` merges the runs rather
+    /// than sorting them, returning every row in order. Also locks the bare-column
+    /// `SortOptions` (ascending, NULLs-last) the writer sorted by.
     #[tokio::test]
-    async fn test_sorted_rewrite_advertises_output_ordering_then_append_clears_it() {
+    async fn test_sorted_rewrite_advertises_output_ordering_then_append_adds_a_run() {
         use arrow::array::Int64Array;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
-        // Statistics-based file grouping must be on for the sorted file set to be
-        // grouped into a non-overlapping run (the soundness precondition).
-        let mut config = datafusion::prelude::SessionConfig::new();
-        config
-            .options_mut()
-            .execution
-            .split_file_groups_by_statistics = true;
-        let ctx = SessionContext::new_with_config(config);
+        // The session default, as `spiced` runs it: statistics-based file grouping
+        // is off, so the order is advertised from the files' own attestations.
+        let ctx = SessionContext::new();
         // `inline_max_rows: 0` forces writes to files (not the inline memtable), so
         // the rewrite actually sorts them and the inline-branch gate stays clear.
         let (provider, _tmp) = create_cayenne_table_with_config(
@@ -63544,9 +63831,83 @@ mod tests {
             .await
             .expect("scan plan after append");
         assert!(
-            plan_after.properties().output_ordering().is_none(),
-            "after an append delta-adds an unsorted file, output_ordering must NOT be advertised"
+            plan_after.properties().output_ordering().is_some(),
+            "the appended file is a sorted run, so each partition is still ordered"
         );
+        // Each partition is in order on its own; the two runs overlap ([1, 5] and
+        // [0, 9]), so no partition may read both.
+        let task_ctx = ctx.task_ctx();
+        let mut runs = Vec::new();
+        for partition in 0..plan_after
+            .properties()
+            .output_partitioning()
+            .partition_count()
+        {
+            let batches = datafusion::physical_plan::common::collect(
+                plan_after
+                    .execute(partition, Arc::clone(&task_ctx))
+                    .expect("execute partition"),
+            )
+            .await
+            .expect("collect partition");
+            let ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert!(
+                ids.is_sorted(),
+                "partition {partition} is out of order: {ids:?}"
+            );
+            if !ids.is_empty() {
+                runs.push(ids);
+            }
+        }
+        runs.sort();
+        assert_eq!(runs, vec![vec![0, 9], vec![1, 2, 3, 4, 5]]);
+
+        // An ORDER BY merges the runs instead of sorting them.
+        let provider = Arc::new(provider);
+        ctx.register_table("ordering_lifecycle", Arc::clone(&provider) as _)
+            .expect("register");
+        let df = ctx
+            .sql("SELECT id FROM ordering_lifecycle ORDER BY id")
+            .await
+            .expect("plan");
+        let physical = df
+            .clone()
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let shown = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(shown.contains("SortPreservingMergeExec"), "{shown}");
+        assert!(!shown.contains("SortExec:"), "{shown}");
+        let batches = df.collect().await.expect("collect");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        // The oracle: every inserted id, sorted.
+        let mut expected = vec![5_i64, 1, 4, 2, 3, 0, 9];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
     }
 
     /// Retirement releases both of the caches a Vortex file occupies, in one
