@@ -1862,7 +1862,13 @@ async fn grouped_count_distinct_through_a_spilling_repartition()
         }
         Ok(Transformed::no(node))
     })?;
-    Ok((batches.iter().map(|batch| batch.num_rows()).sum(), spills))
+    Ok((
+        batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum(),
+        spills,
+    ))
 }
 
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
@@ -1882,8 +1888,8 @@ async fn a_spilling_repartition_finishes_when_two_inputs_spill_at_once() {
         )
         .await
         {
-            Err(_) => panic!(
-                "attempt {attempt}: the grouped COUNT(DISTINCT) never finished; \
+            Err(elapsed) => panic!(
+                "attempt {attempt}: the grouped COUNT(DISTINCT) never finished ({elapsed}); \
                  the RepartitionExec spill pool deadlocked"
             ),
             Ok(Ok((rows, spills))) => {
