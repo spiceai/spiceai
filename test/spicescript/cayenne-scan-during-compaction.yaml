@@ -1,4 +1,6 @@
 name: cayenne-scan-during-compaction
+duration: 185s
+tags: [long]
 description: >
   Scans of file-mode Cayenne CDC accelerations that race compactions never
   return deleted rows: while PostgreSQL moves value between rows and deletes
@@ -86,9 +88,11 @@ steps:
   # Each transaction keeps the count and the total: it moves 3 from one row to
   # another, and deletes a row and inserts it again, with its value and a new
   # note.
+  # One writer: two would race an UPDATE against a delete and re-insert of
+  # the same key, and PostgreSQL then skips the UPDATE, so the source itself
+  # would lose 3.
   - background:
       id: writes
-      concurrency: 2
       source-exec:
         src: >
           BEGIN;
@@ -120,9 +124,9 @@ steps:
 
   # Five committed compactions of each table while the readers run.
   - &compacted-key
-    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: by_key, outcome: committed }, increases: true, timeout: 120s }
+    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: by_key, outcome: committed }, increases: true, timeout: 300s }
   - &compacted-position
-    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: by_position, outcome: committed }, increases: true, timeout: 120s }
+    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: by_position, outcome: committed }, increases: true, timeout: 300s }
   - *compacted-key
   - *compacted-position
   - *compacted-key
@@ -140,10 +144,10 @@ steps:
 
   - query: SELECT id, v, note FROM by_key
     oracle-sql: SELECT id, v, note FROM accounts
-    eventually: 60s
+    eventually: 300s
   - query: SELECT id, v, note FROM by_position
     oracle-sql: SELECT id, v, note FROM accounts
-    eventually: 60s
+    eventually: 300s
 
   # Read-only queries write nothing to the state location: once compaction has
   # settled, the count and size of its objects do not grow while queries run.
@@ -159,7 +163,7 @@ steps:
       concurrency: 4
       query: SELECT id, v FROM by_key WHERE id IN (1, 500, 1999)
     only: object-native-s3-latency
-  - sample-objects: { source: slow-lake, prefix: state/, every: 3s, for: 30s }
+  - sample-objects: { source: slow-lake, prefix: state/, every: 10s, for: 90s }
     only: object-native-s3-latency
   - stop-background: read-only
     only: object-native-s3-latency

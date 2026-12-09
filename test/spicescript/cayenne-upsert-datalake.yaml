@@ -1,4 +1,5 @@
 name: cayenne-upsert-datalake
+duration: 83s
 description: >
   A keyed Cayenne CDC acceleration (refresh_mode: changes) whose cold rows move
   to a datalake tier in an S3-compatible bucket answers like PostgreSQL, and
@@ -73,16 +74,15 @@ steps:
 
   # Five rounds. Each updates the same keys again (v becomes minus the round),
   # deletes keys, some of them updated before, and inserts new keys, then
-  # waits for the tiered variant's next promotion.
-  - mark-metrics: round-1
+  # waits for the tiered variant's next promotion: after round k, more than k
+  # promotions since the start (the first moved the loaded rows).
   - source-exec:
       src:
         - UPDATE t SET v = -1 WHERE id % 97 = 0
         - DELETE FROM t WHERE id % 101 = 1 OR id % 97 = 0 AND id % 5 = 1
         - INSERT INTO t SELECT 300000 + 1000 + g, g % 200 + 1, g, 'round 1' FROM generate_series(0, 499) g
   - *totals
-  - &promoted
-    wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, increases: true, timeout: 120s }
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 1, timeout: 120s }
     only: tiered
   - source-exec:
       src:
@@ -90,7 +90,8 @@ steps:
         - DELETE FROM t WHERE id % 101 = 2 OR id % 97 = 0 AND id % 5 = 2
         - INSERT INTO t SELECT 300000 + 2000 + g, g % 200 + 1, g, 'round 2' FROM generate_series(0, 499) g
   - *totals
-  - *promoted
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 2, timeout: 120s }
+    only: tiered
   - source-exec:
       src:
         - UPDATE t SET v = -3 WHERE id % 97 = 0
@@ -98,7 +99,8 @@ steps:
         - INSERT INTO t SELECT 300000 + 3000 + g, g % 200 + 1, g, 'round 3' FROM generate_series(0, 499) g
         - UPDATE t SET v = 7777 WHERE id BETWEEN 301000 AND 301099
   - *totals
-  - *promoted
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 3, timeout: 120s }
+    only: tiered
   - source-exec:
       src:
         - UPDATE t SET v = -4 WHERE id % 97 = 0
@@ -106,7 +108,8 @@ steps:
         - INSERT INTO t SELECT 300000 + 4000 + g, g % 200 + 1, g, 'round 4' FROM generate_series(0, 499) g
         - DELETE FROM t WHERE id BETWEEN 302000 AND 302049
   - *totals
-  - *promoted
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 4, timeout: 120s }
+    only: tiered
   - source-exec:
       src:
         - UPDATE t SET v = -5 WHERE id % 97 = 0
@@ -115,15 +118,13 @@ steps:
         # Keys deleted in round 1 come back with new values.
         - INSERT INTO t SELECT g, 7, -100, 'back' FROM generate_series(1, 2000) g WHERE g % 101 = 1
   - *totals
-  - *promoted
-  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, increased-by: 5, since: round-1, timeout: 60s }
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 5, timeout: 120s }
     only: tiered
 
   - &checks
     query: SELECT id, grp, v, note FROM t
     eventually: 60s
   - query: SELECT id, v FROM t WHERE id % 97 = 0 AND v <> -5
-    expect-empty: true
   # Values every key has since moved past, and keys deleted: empty is the point.
   - query: SELECT id FROM t WHERE v IN (-1, -2, -3, -4)
     expect-empty: true

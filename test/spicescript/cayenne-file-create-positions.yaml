@@ -1,5 +1,6 @@
 name: cayenne-file-create-positions
-duration: 336s
+duration: 100s
+tags: [long]
 description: >
   A file-mode Cayenne acceleration fed by Kafka, MySQL binlog CDC or PostgreSQL
   CDC, restarted as `mode: file_create`, is rebuilt with every source row, not

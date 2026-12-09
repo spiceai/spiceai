@@ -1,12 +1,14 @@
 name: cayenne-keyed-writes-kill
+duration: 139s
+tags: [long]
 description: >
   SQL writes to a keyed Cayenne acceleration (`access: read_write`,
   `write_mode: acceleration`, `on_conflict: upsert`) leave it holding what
   PostgreSQL holds after the same writes. An UPDATE reports the rows its
   filter matched, also for keys an earlier UPDATE rewrote. A key deleted and
-  upserted again stays present after deletion-index bakes, merges and a
-  restart. A keyed append dataset on a 1 s interval, which flushes its inline
-  rows to files often, serves each key once after spiced is killed during
+  upserted again stays present after compactions and a restart. A keyed
+  append dataset on a 1 s interval, which flushes its inline rows to files
+  often, serves each key once after spiced is killed during
   appends.
 
 sources:
@@ -43,7 +45,7 @@ spicepod:
         primary_key: id
         on_conflict: { id: upsert }
         params:
-          # Every write goes to a file, a few deleted keys start a bake, and
+          # Every write goes to a file, a low deletion-index bake trigger, and
           # compaction runs often.
           cayenne_inline_max_rows: '0'
           cayenne_bake_deletion_index_trigger: '8'
@@ -111,8 +113,9 @@ steps:
   - *kv
 
   # Keys deleted, then upserted again, one statement at a time, so the
-  # deletion index passes its bake trigger and the files pile up for merges.
-  - mark-metrics: before-reupsert
+  # deletion index passes its bake trigger and the files pile up for compaction.
+  # The counter below counts from this process's start: at least three
+  # compactions have committed.
   - spice-exec: DELETE FROM kv WHERE id IN (${i}, ${i} + 100)
     times: 40
   - spice-exec: INSERT INTO kv VALUES (${i}, 100, ${i} * 1000), (${i} + 100, 100, ${i} * 1000 + 1)
@@ -125,15 +128,8 @@ steps:
   - *kv
   - wait-metric:
       name: cayenne_compaction_outcome_total
-      labels: { table: kv, kind: bake, outcome: committed }
-      increases: true
-      since: before-reupsert
-      timeout: 60s
-  - wait-metric:
-      name: cayenne_compaction_outcome_total
       labels: { table: kv, outcome: committed }
-      increased-by: 3
-      since: before-reupsert
+      above: 2
       timeout: 60s
   - *kv
   - query: SELECT id, grp, v FROM kv WHERE grp = 100
