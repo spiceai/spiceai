@@ -18,14 +18,23 @@ limitations under the License.
 //! aggregate cache (see [`super::file_aggregate_cache`]).
 //!
 //! [`CayenneFileAggregateExec`] wraps a partial `AggregateExec` over a Cayenne
-//! scan. When it runs, the first partition to start reads the plan beneath the
-//! aggregate once more and splits the scan's data files three ways:
+//! scan. The first partition to start decides, from the table's admission
+//! state alone, whether the run consults the cache at all: only from the
+//! second run of the plan's shape, and only until one of the shape's files
+//! held a state too large to keep (see [`super::file_aggregate_cache`]). A run
+//! that does not consult it executes the wrapped aggregate directly, as if it
+//! were not wrapped, so a one-off query or a high-cardinality grouping pays
+//! neither the file split below nor a wait for it.
+//!
+//! A run that consults the cache has the first partition read the plan
+//! beneath the aggregate once more and split the scan's data files three
+//! ways:
 //!
 //! * Files with a cached state for this plan shape: their states are emitted
 //!   as they are.
-//! * Files of an admitted shape without one: each is aggregated by a copy of
-//!   the plan that scans only that file (one partition per byte range the scan
-//!   had split it into), and its state is kept once every range has finished.
+//! * Files without one: each is aggregated by a copy of the plan that scans
+//!   only that file (one partition per byte range the scan had split it
+//!   into), and its state is kept once every range has finished.
 //! * Every other file, and the table's in-memory rows: read by a copy of the
 //!   plan whose scan lists only those files.
 //!
@@ -33,14 +42,13 @@ limitations under the License.
 //! cached states and per-file work from one queue shared by every partition,
 //! so the work spreads over the partitions however it is split. The final
 //! aggregate above merges the states as it merges any partial states. A plan
-//! the run does not recognize, a first run of a shape, and a run that finds
-//! nothing to take from or put into the cache execute the wrapped aggregate
-//! unchanged.
+//! the run does not recognize, and a run that finds nothing to take from or
+//! put into the cache, execute the wrapped aggregate unchanged.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
@@ -130,22 +138,65 @@ const PROOF_CONCURRENCY: usize = 16;
 pub(crate) fn wrap_partial_aggregate(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    match_plan(plan)?;
-    Some(Arc::new(CayenneFileAggregateExec::new(Arc::clone(plan))))
+    let admission = Admission::of(&match_plan(plan)?)?;
+    Some(Arc::new(CayenneFileAggregateExec::new(
+        Arc::clone(plan),
+        Some(admission),
+    )))
 }
 
 /// See the module documentation.
 pub(crate) struct CayenneFileAggregateExec {
     /// The partial `AggregateExec`.
     input: Arc<dyn ExecutionPlan>,
-    /// How this execution runs, decided by the first partition to start.
+    /// The table's cache and the shape this plan is admitted and cached
+    /// under; `None` when the plan can no longer be keyed (a rewrite replaced
+    /// its child), so every run executes the aggregate directly.
+    admission: Option<Admission>,
+    /// Whether this execution consults the cache, decided once by the first
+    /// partition to start, without waiting on anything.
+    consult: Arc<OnceLock<bool>>,
+    /// How a consulting execution runs, decided by the first partition to
+    /// start.
     run: Arc<OnceCell<Run>>,
 }
 
+/// What decides whether a run consults the cache, known when the plan is
+/// built.
+struct Admission {
+    cache: Arc<FileAggregateCache>,
+    /// The plan's shape: its canonical form and the conjuncts of its scan's
+    /// filter that are not ranges. A file is cached only when its statistics
+    /// prove every range conjunct TRUE for all its rows, so its state is the
+    /// aggregate of the rows the other conjuncts keep, whatever the range's
+    /// bounds: a window whose bound moves on every run keeps one shape.
+    shape: Arc<ShapeKey>,
+}
+
+impl Admission {
+    /// `None` when a filter conjunct is not deterministic.
+    fn of(matched: &Matched) -> Option<Self> {
+        let conjuncts = filter_conjuncts(&matched.source);
+        if !conjuncts.iter().all(is_deterministic) {
+            return None;
+        }
+        let fixed = conjuncts
+            .into_iter()
+            .filter(|conjunct| !is_range_conjunct(conjunct))
+            .collect();
+        Some(Self {
+            cache: Arc::clone(&matched.cache),
+            shape: Arc::new(ShapeKey::new(Arc::clone(&matched.plan), fixed)),
+        })
+    }
+}
+
 impl CayenneFileAggregateExec {
-    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+    fn new(input: Arc<dyn ExecutionPlan>, admission: Option<Admission>) -> Self {
         Self {
             input,
+            admission,
+            consult: Arc::default(),
             run: Arc::default(),
         }
     }
@@ -154,7 +205,8 @@ impl CayenneFileAggregateExec {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
             DataFusionError::Internal("CayenneFileAggregateExec needs one child".to_string())
         })?;
-        Ok(Arc::new(Self::new(input)))
+        let admission = match_plan(&input).and_then(|matched| Admission::of(&matched));
+        Ok(Arc::new(Self::new(input, admission)))
     }
 }
 
@@ -241,12 +293,25 @@ impl ExecutionPlan for CayenneFileAggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let consult = *self.consult.get_or_init(|| {
+            self.admission
+                .as_ref()
+                .is_some_and(|admission| admission.cache.consult(&admission.shape))
+        });
+        let Some(shape) = self
+            .admission
+            .as_ref()
+            .filter(|_| consult)
+            .map(|admission| Arc::clone(&admission.shape))
+        else {
+            return self.input.execute(partition, context);
+        };
         let schema = self.schema();
         let input = Arc::clone(&self.input);
         let run = Arc::clone(&self.run);
         let stream = futures::stream::once(async move {
             let started = run
-                .get_or_init(|| Run::start(Arc::clone(&input), Arc::clone(&context)))
+                .get_or_init(|| Run::start(Arc::clone(&input), Arc::clone(&context), shape))
                 .await;
             match started {
                 Run::Unchanged => input.execute(partition, context),
@@ -293,10 +358,14 @@ enum Run {
 }
 
 impl Run {
-    async fn start(input: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>) -> Self {
+    async fn start(
+        input: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+        shape: Arc<ShapeKey>,
+    ) -> Self {
         // Anything the cache cannot settle runs the aggregate unchanged, which
         // reports any real failure of the scan itself.
-        match plan_cached_run(&input, &context).await {
+        match plan_cached_run(&input, &context, &shape).await {
             Ok(Some(run)) => Self::Cached(Arc::new(run)),
             Ok(None) | Err(_) => Self::Unchanged,
         }
@@ -870,19 +939,18 @@ enum Plan {
     /// Read by the ordinary scan; `unproven` when its statistics did not prove
     /// the filter's range conjuncts.
     Ordinary { unproven: bool },
-    /// Cacheable under `shapes[shape]`, with its deletion digest.
-    Cacheable {
-        shape: usize,
-        deletions: DeletedRows,
-    },
+    /// Cacheable under the plan's shape, with its deletion digest.
+    Cacheable { deletions: DeletedRows },
 }
 
-/// The cached run for `input`, or `None` when it runs unchanged: its plan is
-/// not one the cache keys, its filter is not deterministic, or no file is
-/// taken from or put into the cache.
+/// The cached run for `input`, whose files are cached under `shape`, or
+/// `None` when it runs unchanged: its plan is not one the cache keys, its
+/// filter is not deterministic, or no file is taken from or put into the
+/// cache.
 async fn plan_cached_run(
     input: &Arc<dyn ExecutionPlan>,
     context: &Arc<TaskContext>,
+    shape: &Arc<ShapeKey>,
 ) -> Result<Option<CachedRun>> {
     let Some(matched) = match_plan(input) else {
         return Ok(None);
@@ -890,78 +958,79 @@ async fn plan_cached_run(
     let Some(classified) = classify_files(&matched, context).await? else {
         return Ok(None);
     };
-    take_from_cache(input, &matched, classified)
+    take_from_cache(input, &matched, classified, shape)
 }
 
-/// The scan's files, what a run does with each, and the plan shapes of the
-/// cacheable ones.
+/// The scan's files and what a run does with each.
 struct Classified {
     files: Vec<ScanFile>,
     plans: Vec<Plan>,
-    shapes: Vec<Arc<ShapeKey>>,
 }
 
-/// Proves the scan's filter conjuncts on every file of the scan and sorts the
-/// files into those the ordinary scan reads and those the cache may serve,
-/// with the shape each of those is cached under. `None` when the filter is
-/// not deterministic or two files share a name.
+/// The top-level conjuncts of the scan's filter.
+fn filter_conjuncts(source: &VortexSource) -> Vec<PhysicalExprRef> {
+    source
+        .filter()
+        .map(|predicate| split_conjunction(&predicate).into_iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Proves the scan's range conjuncts on every file of the scan and sorts the
+/// files into those the ordinary scan reads and those the cache may serve.
+/// Only range conjuncts decide which files are cached, so a filter without one
+/// opens no file here. `None` when the filter is not deterministic or two
+/// files share a name.
 async fn classify_files(
     matched: &Matched,
     context: &Arc<TaskContext>,
 ) -> Result<Option<Classified>> {
-    let conjuncts: Vec<PhysicalExprRef> = matched
-        .source
-        .filter()
-        .map(|predicate| split_conjunction(&predicate).into_iter().cloned().collect())
-        .unwrap_or_default();
+    let conjuncts = filter_conjuncts(&matched.source);
     if !conjuncts.iter().all(is_deterministic) {
         return Ok(None);
     }
-    let ranges: Vec<bool> = conjuncts.iter().map(is_range_conjunct).collect();
+    let ranges: Vec<PhysicalExprRef> = conjuncts.into_iter().filter(is_range_conjunct).collect();
     let Some(mut files) = scan_files(&matched.config) else {
         return Ok(None);
     };
-    let object_store = context
-        .runtime_env()
-        .object_store(&matched.config.object_store_url)?;
 
-    // Boxed before they are streamed: a closure inside the stream would make
-    // this future's `Send` bound depend on a higher-ranked lifetime the
-    // compiler cannot prove.
-    let mut proving: Vec<BoxFuture<'_, Result<Vec<bool>>>> = Vec::with_capacity(files.len());
-    for file in &files {
-        let Some(split) = file.splits.first() else {
-            return Ok(None);
-        };
-        proving.push(
-            matched
-                .source
-                .conjuncts_proven_true(
-                    Arc::clone(&object_store),
-                    &matched.config,
-                    split,
-                    &conjuncts,
-                )
-                .boxed(),
-        );
-    }
-    let proofs: Vec<Result<Vec<bool>>> = futures::stream::iter(proving)
-        .buffered(PROOF_CONCURRENCY)
-        .collect()
-        .await;
+    let proofs: Vec<Result<Vec<bool>>> = if ranges.is_empty() {
+        files.iter().map(|_| Ok(Vec::new())).collect()
+    } else {
+        let object_store = context
+            .runtime_env()
+            .object_store(&matched.config.object_store_url)?;
+        // Boxed before they are streamed: a closure inside the stream would
+        // make this future's `Send` bound depend on a higher-ranked lifetime
+        // the compiler cannot prove.
+        let mut proving: Vec<BoxFuture<'_, Result<Vec<bool>>>> = Vec::with_capacity(files.len());
+        for file in &files {
+            let Some(split) = file.splits.first() else {
+                return Ok(None);
+            };
+            proving.push(
+                matched
+                    .source
+                    .conjuncts_proven_true(
+                        Arc::clone(&object_store),
+                        &matched.config,
+                        split,
+                        &ranges,
+                    )
+                    .boxed(),
+            );
+        }
+        futures::stream::iter(proving)
+            .buffered(PROOF_CONCURRENCY)
+            .collect()
+            .await
+    };
 
-    let mut shapes: Vec<Arc<ShapeKey>> = Vec::new();
     let mut plans: Vec<Plan> = Vec::with_capacity(files.len());
     for (file, proof) in files.iter_mut().zip(proofs) {
-        let Ok(proven) = proof else {
-            plans.push(Plan::Ordinary { unproven: true });
-            continue;
-        };
-        if ranges
-            .iter()
-            .zip(&proven)
-            .any(|(&range, &proven)| range && !proven)
-        {
+        let proven = proof.is_ok_and(|proven| {
+            proven.len() == ranges.len() && proven.iter().all(|&proven| proven)
+        });
+        if !proven {
             plans.push(Plan::Ordinary { unproven: true });
             continue;
         }
@@ -969,42 +1038,21 @@ async fn classify_files(
             plans.push(Plan::Ordinary { unproven: false });
             continue;
         };
-        let residual: Vec<PhysicalExprRef> = conjuncts
-            .iter()
-            .zip(&proven)
-            .filter(|&(_, &proven)| !proven)
-            .map(|(conjunct, _)| Arc::clone(conjunct))
-            .collect();
-        let key = ShapeKey::new(Arc::clone(&matched.plan), residual);
-        let shape = if let Some(shape) = shapes.iter().position(|shape| **shape == key) {
-            shape
-        } else {
-            shapes.push(Arc::new(key));
-            shapes.len() - 1
-        };
-        plans.push(Plan::Cacheable { shape, deletions });
+        plans.push(Plan::Cacheable { deletions });
     }
-    Ok(Some(Classified {
-        files,
-        plans,
-        shapes,
-    }))
+    Ok(Some(Classified { files, plans }))
 }
 
-/// Takes each cacheable file of an admitted shape from the cache, or plans
-/// the fill of its entry, and plans the ordinary scan of every other file.
-/// `None` when no file is taken.
+/// Takes each cacheable file from the cache under `shape`, or plans the fill
+/// of its entry, and plans the ordinary scan of every other file. `None` when
+/// no file is taken.
 fn take_from_cache(
     input: &Arc<dyn ExecutionPlan>,
     matched: &Matched,
     classified: Classified,
+    shape: &Arc<ShapeKey>,
 ) -> Result<Option<CachedRun>> {
-    let Classified {
-        files,
-        plans,
-        shapes,
-    } = classified;
-    let admitted = matched.cache.admit(&shapes);
+    let Classified { files, plans } = classified;
     let schema = input.schema();
     let concurrency = matched.source.resolved_scan_concurrency(&matched.config);
     let mut fills: Vec<Item> = Vec::new();
@@ -1012,18 +1060,12 @@ fn take_from_cache(
     let mut taken: HashSet<Path> = HashSet::new();
     let mut unproven_files = 0_u64;
     for (file, plan) in files.iter().zip(plans) {
-        let (shape, deletions) = match plan {
+        let deletions = match plan {
             Plan::Ordinary { unproven } => {
                 unproven_files += u64::from(unproven);
                 continue;
             }
-            Plan::Cacheable { shape, deletions } => (shape, deletions),
-        };
-        let Some(shape) = shapes
-            .get(shape)
-            .filter(|_| admitted.get(shape).copied().unwrap_or(false))
-        else {
-            continue;
+            Plan::Cacheable { deletions } => deletions,
         };
         let lookup = matched.cache.lookup(
             file_name(&file.location),

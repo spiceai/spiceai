@@ -641,10 +641,14 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
     let first = table.run(&window_a, "first run").await?;
     assert_eq!(
         (first.runs, first.hits, first.fills),
-        (FIFTEEN_MINUTE_STATEMENTS, 0, 0),
-        "every 15-minute statement consults the cache, and a shape's first run caches nothing: {first:?}"
+        (0, 0, 0),
+        "a shape's first run executes the aggregate without consulting the cache: {first:?}"
     );
     let second = table.run(&window_a, "second run").await?;
+    assert_eq!(
+        second.runs, FIFTEEN_MINUTE_STATEMENTS,
+        "every 15-minute statement consults the cache from its second run: {second:?}"
+    );
     assert_eq!(second.hits, 0, "nothing was cached before: {second:?}");
     assert_eq!(
         second.fills,
@@ -762,6 +766,82 @@ impl Accumulator for Int64Sum {
     fn size(&self) -> usize {
         std::mem::size_of_val(self)
     }
+}
+
+/// A shape one of whose files holds a state too large to keep stops consulting
+/// the cache: its first run executes the aggregate directly, its second fills
+/// and gives the shape up, and every later run executes the aggregate directly
+/// again, without splitting or opening the scan's files first. Every answer is
+/// the oracle's.
+async fn an_oversized_shape_stops_consulting_the_cache(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    table.insert(rows(0..100_000)?).await?;
+    // Tens of thousands of (body, attributes) groups of ~100 bytes each: far
+    // more than one file's state may hold.
+    let sql = "SELECT body, attributes, count(*) AS n FROM otel_logs GROUP BY body, attributes \
+               ORDER BY body NULLS FIRST, attributes NULLS FIRST";
+    let plan = rendered(&table.ctx, &format!("EXPLAIN {sql}"))
+        .await?
+        .into_iter()
+        .map(|row| row.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !plan.contains("CayenneFileAggregateExec") {
+        return Err(format!("precondition: the partial aggregate must be wrapped:\n{plan}").into());
+    }
+    let expected = rendered(&table.oracle()?, sql).await?;
+    if expected.len() < 50_000 {
+        return Err(format!(
+            "precondition: the grouping must be high-cardinality, the oracle has {} groups",
+            expected.len()
+        )
+        .into());
+    }
+    let mut runs = Vec::new();
+    for run in 1..=3 {
+        let before = table.table.file_aggregate_cache_counters();
+        let actual = rendered(&table.ctx, sql).await?;
+        let after = table.table.file_aggregate_cache_counters();
+        if actual != expected {
+            return Err(format!(
+                "run {run} answered {} rows, the oracle {}; first difference at row {:?}",
+                actual.len(),
+                expected.len(),
+                actual.iter().zip(&expected).position(|(a, e)| a != e)
+            )
+            .into());
+        }
+        runs.push((
+            after.runs - before.runs,
+            after.fills - before.fills,
+            after.hits - before.hits,
+            after.oversized - before.oversized,
+        ));
+    }
+    assert_eq!(
+        runs[0],
+        (0, 0, 0, 0),
+        "(consulted, fills, hits, oversized) of the first run: it executes the aggregate directly"
+    );
+    assert!(
+        runs[1].0 == 1 && runs[1].1 >= 1 && runs[1].3 >= 1,
+        "(consulted, fills, hits, oversized) of the second run: it consults the cache, fills, and gives the shape up: {:?}",
+        runs[1]
+    );
+    assert_eq!(
+        runs[2],
+        (0, 0, 0, 0),
+        "(consulted, fills, hits, oversized) of the third run: a given-up shape executes the aggregate directly"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_oversized_shape_stops_consulting_the_cache_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        an_oversized_shape_stops_consulting_the_cache,
+    )
 }
 
 /// An aggregate that declares repeated evaluation may change its result is

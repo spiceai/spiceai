@@ -46,14 +46,14 @@ limitations under the License.
 //!   access plan. A scan with key deletions, protected snapshots, a cold tier
 //!   or a limit never offers the cache (see
 //!   [`super::scan::CayenneAccelerationExec::with_file_aggregate_cache`]).
-//! * The rows the scan's filter keeps: the filter's top-level conjuncts the
-//!   file's own footer statistics do not prove TRUE for every row, by their
-//!   structural `Hash`/`Eq`. A conjunct proven TRUE for every row of the file
-//!   keeps every row, so leaving it out changes nothing; this is what lets a
-//!   window whose bound moves on every run reuse the state of a file wholly
-//!   inside it. A file whose range conjuncts (`<`, `<=`, `>`, `>=`) are not
-//!   all proven, such as the file the window's edge cuts through, is computed
-//!   and never cached.
+//! * The rows the scan's filter keeps: the filter's top-level conjuncts other
+//!   than ranges (`<`, `<=`, `>`, `>=`), by their structural `Hash`/`Eq`. A
+//!   file is cached only when its own footer statistics prove every range
+//!   conjunct TRUE for all its rows, and a conjunct TRUE for every row keeps
+//!   every row, so leaving the ranges out changes nothing; this is what lets
+//!   a window whose bound moves on every run reuse the state of a file wholly
+//!   inside it. A file whose range conjuncts are not all proven, such as the
+//!   file the window's edge cuts through, is computed and never cached.
 //! * The plan: the partial aggregate (its groups, its aggregate functions with
 //!   their arguments, orderings and flags, its input and output schemas), the
 //!   scan's file schema, and the projections, filters and casts between them,
@@ -70,8 +70,11 @@ limitations under the License.
 //! (`count`, `sum`, `min`, `max`, `avg`, the variance and standard deviation
 //! family, `bool_and`/`bool_or`, `approx_distinct`, `approx_median`,
 //! `approx_percentile_cont`), with no `DISTINCT`, `FILTER` or grouping sets.
-//! A plan shape is admitted only from its second run, so a one-off query costs
-//! no memory and no extra work.
+//! A plan shape — the plan and the conjuncts other than ranges — is cached
+//! only from its second run: a run before that, and every run of a shape
+//! that stopped being cached, executes the aggregate as if it were not
+//! wrapped, deciding so without reading any file, so a one-off query costs no
+//! memory and no extra work.
 //!
 //! # Memory
 //!
@@ -406,8 +409,6 @@ impl SeenShapes {
 pub struct FileAggregateCacheCounters {
     /// Runs of a cacheable partial aggregate that consulted the cache.
     pub runs: u64,
-    /// Plan shapes whose files a run cached, summed over runs.
-    pub shapes_admitted: u64,
     /// Files answered from a cached entry.
     pub hits: u64,
     /// Files computed on their own to fill an entry.
@@ -431,7 +432,6 @@ pub struct FileAggregateCacheCounters {
 #[derive(Default)]
 struct Counters {
     runs: AtomicU64,
-    shapes_admitted: AtomicU64,
     hits: AtomicU64,
     fills: AtomicU64,
     inserts: AtomicU64,
@@ -551,7 +551,6 @@ impl FileAggregateCache {
             .count() as u64;
         FileAggregateCacheCounters {
             runs: load(&self.counters.runs),
-            shapes_admitted: load(&self.counters.shapes_admitted),
             hits: load(&self.counters.hits),
             fills: load(&self.counters.fills),
             inserts: load(&self.counters.inserts),
@@ -562,19 +561,16 @@ impl FileAggregateCache {
         }
     }
 
-    /// Records one run of each of `shapes` and returns, for each, whether the
-    /// run caches its files.
-    pub(crate) fn admit(&self, shapes: &[Arc<ShapeKey>]) -> Vec<bool> {
-        self.counters.runs.fetch_add(1, Ordering::Relaxed);
-        let admitted: Vec<bool> = {
-            let mut seen = self.seen.lock();
-            shapes.iter().map(|shape| seen.record(shape)).collect()
-        };
-        let count = admitted.iter().filter(|&&admitted| admitted).count() as u64;
-        self.counters
-            .shapes_admitted
-            .fetch_add(count, Ordering::Relaxed);
-        admitted
+    /// Records one run of `shape` and returns whether the run consults the
+    /// cache: from the shape's second run, until one of its files' states was
+    /// too large to keep. Reads no file, so a run that does not consult the
+    /// cache costs one lookup here.
+    pub(crate) fn consult(&self, shape: &Arc<ShapeKey>) -> bool {
+        let consult = self.seen.lock().record(shape);
+        if consult {
+            self.counters.runs.fetch_add(1, Ordering::Relaxed);
+        }
+        consult
     }
 
     /// Records files a run read with its ordinary scan: `fresh` in all, of
