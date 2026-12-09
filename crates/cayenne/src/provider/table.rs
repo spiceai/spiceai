@@ -22634,7 +22634,7 @@ impl CayenneTableProvider {
                     .lock()
                     .remove(&inlined_id);
             } else {
-                // The shared catalog transaction inserted THIS tombstone as
+                // The catalog commit inserted THIS tombstone as
                 // `published = 0`; committing its row does not activate it.
                 // Publish it locally now, atomically with the replacement
                 // snapshot, and queue the durable flip exactly like the

@@ -141,10 +141,13 @@ impl PreparedResolvedAppend {
         prepared.publish_as_protected_snapshot = true;
         // The replacement snapshot and its inline tombstone become durable in
         // the same transaction. Restart must not depend on a later flag update.
+        // The commit and the publish below run under the listing fence taken
+        // above, so nothing is left to activate or flip at the publish.
         if let Some(payload) = prepared.durable_payload.as_mut()
             && let Some(tombstone) = payload.inline_tombstone.as_mut()
         {
             tombstone.published = true;
+            prepared.tombstone_activation = super::on_conflict::TombstoneActivation::Committed;
         }
         let sequence = prepared.snapshot_sequence;
         // Named in the record that makes the snapshot live, so no crash leaves
