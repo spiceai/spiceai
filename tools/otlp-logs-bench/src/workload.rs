@@ -135,7 +135,9 @@ pub struct WorkloadConfig {
     pub grpc_keepalive: Option<Duration>,
 }
 
-/// How long a connection may leave an HTTP/2 PING unanswered before its exports fail.
+/// How long a connection may leave an HTTP/2 PING unanswered before its exports
+/// fail. A PING goes out every keepalive interval, so a stall fails its exports
+/// within the interval plus this.
 const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn grpc_endpoint(url: String, keepalive: Option<Duration>) -> Result<Endpoint> {
@@ -228,6 +230,7 @@ pub async fn run_workload(
     let raw_bytes = Arc::new(AtomicU64::new(0));
     let export_latencies: Arc<Mutex<Vec<ExportSample>>> =
         Arc::new(Mutex::new(Vec::with_capacity(8192)));
+    let failed_export_latencies: Arc<Mutex<Vec<ExportSample>>> = Arc::new(Mutex::new(Vec::new()));
 
     let start = Instant::now();
 
@@ -244,6 +247,7 @@ pub async fn run_workload(
         let acked_rows = Arc::clone(&acked_rows);
         let raw_bytes = Arc::clone(&raw_bytes);
         let export_latencies = Arc::clone(&export_latencies);
+        let failed_export_latencies = Arc::clone(&failed_export_latencies);
         let keepalive = cfg.grpc_keepalive;
 
         writer_tasks.push(tokio::spawn(async move {
@@ -255,29 +259,31 @@ pub async fn run_workload(
             };
             let mut grpc = Grpc::new(channel);
             let mut local_lats = Vec::with_capacity(512);
+            let mut local_failed = Vec::new();
 
             while !stop.load(Ordering::Relaxed) {
                 let slot = next_slot.fetch_add(1, Ordering::Relaxed);
                 let batch = ring.get(slot);
                 let t0 = Instant::now();
-                match send_pre_encoded_export(&mut grpc, batch.payload.clone()).await {
-                    Ok(()) => {
-                        local_lats.push(ExportSample {
-                            sent_at_secs: t0.duration_since(start).as_secs_f64(),
-                            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                            node,
-                            rows: batch.rows,
-                        });
-                        acked_exports.fetch_add(1, Ordering::Relaxed);
-                        acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
-                        raw_bytes.fetch_add(batch.raw_bytes, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        failed_exports.fetch_add(1, Ordering::Relaxed);
-                    }
+                let sent = send_pre_encoded_export(&mut grpc, batch.payload.clone()).await;
+                let sample = ExportSample {
+                    sent_at_secs: t0.duration_since(start).as_secs_f64(),
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    node,
+                    rows: batch.rows,
+                };
+                if sent.is_ok() {
+                    local_lats.push(sample);
+                    acked_exports.fetch_add(1, Ordering::Relaxed);
+                    acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
+                    raw_bytes.fetch_add(batch.raw_bytes, Ordering::Relaxed);
+                } else {
+                    local_failed.push(sample);
+                    failed_exports.fetch_add(1, Ordering::Relaxed);
                 }
             }
             export_latencies.lock().await.extend(local_lats);
+            failed_export_latencies.lock().await.extend(local_failed);
         }));
     }
 
@@ -395,7 +401,8 @@ pub async fn run_workload(
     let total_acked_rows = acked_rows.load(Ordering::Relaxed);
     let total_probe_rows = probe_rows.load(Ordering::Relaxed);
     let total_raw_bytes = raw_bytes.load(Ordering::Relaxed);
-    let export_samples = export_latencies.lock().await.clone();
+    let export_samples = std::mem::take(&mut *export_latencies.lock().await);
+    let failed_export_samples = std::mem::take(&mut *failed_export_latencies.lock().await);
 
     let total_attempts = total_acked_exports + total_failed_exports;
     #[expect(clippy::cast_precision_loss, reason = "counts fit comfortably in f64")]
@@ -427,6 +434,7 @@ pub async fn run_workload(
                 .collect::<Vec<_>>(),
         ),
         export_samples,
+        failed_export_samples,
     };
 
     let freshness = FreshnessMetrics {

@@ -677,6 +677,7 @@ fn make_mock(
             max_ms: export_p99 * 1.45,
         },
         export_samples: Vec::new(),
+        failed_export_samples: Vec::new(),
     };
     let freshness = FreshnessMetrics {
         probe_latency: LatencySummary {

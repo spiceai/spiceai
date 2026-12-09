@@ -40,7 +40,8 @@ cargo run --release -p otlp-logs-bench -- run \
   --spiced-arg=--allow-insecure-connections
 
 # Send HTTP/2 keepalive PINGs every 5 s, so an export whose connection stops
-# answering fails with `Unavailable` after 20 s instead of holding its writer
+# answering fails with `Unavailable` within 25 s (5 s + a 20 s PING timeout)
+# instead of holding its writer
 cargo run --release -p otlp-logs-bench -- run \
   --spiced target/release/spiced \
   --nodes 3 --write-mode all-nodes --grpc-keepalive-secs 5 \

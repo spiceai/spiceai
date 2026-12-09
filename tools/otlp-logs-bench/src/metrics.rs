@@ -264,19 +264,25 @@ pub struct IngestMetrics {
     pub sustained_raw_mib_per_sec: f64,
     pub error_rate_pct: f64,
     pub export_latency: LatencySummary,
-    /// Every acknowledged export, in the order the writers recorded them, so a
-    /// report can draw latency distributions and throughput over time. Empty in
-    /// results written before it was recorded.
+    /// Every acknowledged export, so a report can draw latency distributions
+    /// and throughput over time. Grouped by writer, not in time order: sort by
+    /// `sent_at_secs` for a timeline. Empty in results written before it was
+    /// recorded.
     #[serde(default)]
     pub export_samples: Vec<ExportSample>,
+    /// Every export that failed, with how long it took to fail (for example a
+    /// connection whose HTTP/2 PING went unanswered), grouped as above. Its
+    /// records may still have been stored: a failure is not a known rejection.
+    #[serde(default)]
+    pub failed_export_samples: Vec<ExportSample>,
 }
 
-/// One acknowledged export.
+/// One export: when it was sent, and how long it took to be answered.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ExportSample {
     /// When it was sent, in seconds after the timed ingest began.
     pub sent_at_secs: f64,
-    /// How long it took to be acknowledged, in milliseconds.
+    /// How long it took to be answered, in milliseconds.
     pub latency_ms: f64,
     /// Which of the nodes taking writes it was sent to, by index: always 0
     /// when only the writer takes them.
@@ -379,6 +385,7 @@ mod tests {
                 max_ms: 300.0,
             },
             export_samples: Vec::new(),
+            failed_export_samples: Vec::new(),
         };
         let freshness = FreshnessMetrics {
             probe_latency: LatencySummary {
