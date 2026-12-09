@@ -215,6 +215,108 @@ async fn sidecar_substrait_connector_roundtrip() -> anyhow::Result<()> {
     }).await
 }
 
+/// A float literal with more digits than a `Float64` holds compares with a
+/// decimal by its SQL spelling. Substrait carries only the `Float64`, so the
+/// sidecar evaluates that comparison itself: sent upstream, `4.0700000000000003`
+/// would arrive as `4.07` and select the row holding 4.07.
+#[tokio::test]
+async fn a_lossy_float_literal_selects_the_row_its_spelling_names() -> anyhow::Result<()> {
+    test_request_context()
+        .scope(async {
+            let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str(API_KEY)]))
+                as Arc<dyn FlightBasicAuth + Send + Sync>;
+            let (_channel, upstream, metrics_port) =
+                start_spice_test_app_with_metrics_port(Some(auth), None, None, None).await?;
+            let endpoint = format!("http://127.0.0.1:{}", metrics_port - 1);
+            // DECIMAL(38, 17): 4.07, 4.0700000000000003 and 4.06999999999999999.
+            let prices = arrow::array::Decimal128Array::from(vec![
+                407_000_000_000_000_000_i128,
+                407_000_000_000_000_030,
+                406_999_999_999_999_999,
+            ])
+            .with_precision_and_scale(38, 17)?;
+            upstream.ctx.register_batch(
+                "remote_prices",
+                RecordBatch::try_from_iter(vec![
+                    (
+                        "id",
+                        Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef,
+                    ),
+                    ("price", Arc::new(prices) as arrow::array::ArrayRef),
+                ])?,
+            )?;
+
+            let mut dataset = Dataset::new("spice.ai:remote_prices", "prices".to_string());
+            dataset.params = Some(Params::from_string_map(HashMap::from([
+                ("spiceai_endpoint".to_string(), endpoint),
+                ("spiceai_api_key".to_string(), API_KEY.to_string()),
+            ])));
+            let sidecar = Arc::new(
+                Runtime::builder()
+                    .with_app(
+                        AppBuilder::new("sidecar_lossy_float")
+                            .with_dataset(dataset)
+                            .build(),
+                    )
+                    .with_runtime_config(Config {
+                        cluster: ClusterConfig::default().with_role(Role::Sidecar),
+                        ..Config::default()
+                    })
+                    .build()
+                    .await,
+            );
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                Arc::clone(&sidecar).load_components(),
+            )
+            .await?;
+
+            // Expected ids follow from the stored decimals: only 4.07000000000000030
+            // equals 4.0700000000000003, and only 4.07000000000000000 equals 4.07.
+            for (sql, expected, evaluated_upstream) in [
+                (
+                    "SELECT id FROM prices WHERE price = 4.0700000000000003 ORDER BY id",
+                    vec![2_i64],
+                    false,
+                ),
+                (
+                    "SELECT id FROM prices WHERE price = 4.07 ORDER BY id",
+                    vec![1],
+                    true,
+                ),
+            ] {
+                let batches = rows(&sidecar, sql).await?;
+                let ids: Vec<i64> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("id is Int64")
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                assert_eq!(ids, expected, "{sql}");
+
+                let explain =
+                    pretty_format_batches(&rows(&sidecar, &format!("EXPLAIN {sql}")).await?)?
+                        .to_string();
+                assert!(explain.contains("SubstraitExec"), "{explain}");
+                assert_eq!(
+                    !explain.contains("FilterExec"),
+                    evaluated_upstream,
+                    "{sql}\n{explain}"
+                );
+            }
+
+            sidecar.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
 /// A Flight proxy in front of an upstream Spice runtime that counts the
 /// Substrait tickets it forwards by kind, and plays an upstream of a chosen
 /// [`ticket_proxy::Mode`]; the mode can change while it runs.
