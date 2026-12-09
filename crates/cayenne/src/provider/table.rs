@@ -30504,7 +30504,6 @@ impl CayenneTableProvider {
     #[inline]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "release no-op stub mirrors the async debug-build signature so \
                   call sites `.await` it unconditionally"
     )]
@@ -41610,7 +41609,7 @@ impl CayenneTableProvider {
 
     /// Bound on capture retries across a live schema-evolution (odd/torn generation)
     /// or a write that advanced `scan_input_version` while the capture ran. Each
-    /// retry yields; exceeding this fails the scan loud rather than spinning.
+    /// structural overlap waits for the mutation to settle before another attempt.
     const MAX_STRUCTURAL_CAPTURE_RETRIES: u32 = 32;
 
     /// Tick period of the background [`Self::run_scan_view_evictor`] sweep.
@@ -41975,6 +41974,27 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
+        let mut attempts = 0;
+        loop {
+            if let Some(view) = self
+                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts)
+                .await?
+            {
+                return Ok(view);
+            }
+            self.structural_version.wait_until_stable().await;
+        }
+    }
+
+    /// Returns `None` when a structural mutation overlapped the capture. A
+    /// writer may need build admission, so the caller waits outside this scope.
+    async fn try_capture_scan_view(
+        &self,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+        requested_at: Instant,
+        attempts: &mut u32,
+    ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
         // current input after admission, and can reuse a view completed while
         // it waited when the ordinary version check permits it and, for
@@ -42022,7 +42042,7 @@ impl CayenneTableProvider {
             .lock_owned()
             .await;
         if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
-            return Ok(view);
+            return Ok(Some(view));
         }
         // Stamped before the read is sent: the view holds at least every
         // commit the head named by then. The suspend-counting reading taken
@@ -42052,9 +42072,8 @@ impl CayenneTableProvider {
         // across a write that advanced `scan_input_version` while we captured.
         // Stamping the capture with a post-write version would make
         // `UntilInvalidated` serve the pre-write rows until the next write.
-        let mut attempts: u32 = 0;
         loop {
-            attempts += 1;
+            *attempts += 1;
             // Stamped BEFORE the capture, so it never postdates the state the
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
@@ -42085,18 +42104,15 @@ impl CayenneTableProvider {
                 Some((v0, Ok(raw))) => (v0, raw),
                 Some((_v0, Err(error))) => return Err(error),
                 None => {
-                    // A live schema-evolution was in flight or raced the capture. Yield
-                    // and re-capture at the settled generation (bounded — fail loud
-                    // rather than spin if it never settles).
-                    if attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
+                    // Return the build permit before waiting for the writer.
+                    if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                         return Err(datafusion_common::DataFusionError::Execution(format!(
                             "Scan of table {} could not capture a stable scan view across \
                              {attempts} retries (persistent schema-evolution or write churn?)",
                             self.table_metadata.table_name
                         )));
                     }
-                    tokio::task::yield_now().await;
-                    continue;
+                    return Ok(None);
                 }
             };
 
@@ -42105,7 +42121,7 @@ impl CayenneTableProvider {
 
             let order_after = self.scan_input_version.load(Ordering::Acquire);
             if order_before != order_after {
-                if attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
+                if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
                          {attempts} retries (persistent schema-evolution or write churn?)",
@@ -42130,7 +42146,7 @@ impl CayenneTableProvider {
             // Another scan may have published while we captured — serve it
             // without taking the in-flight mutex.
             if let Some(view) = self.scan_view_cache.serve_if_key(&key, order, captured_at) {
-                return Ok(current(view));
+                return Ok(Some(current(view)));
             }
 
             // Dedup or spawn under the in-flight lock; await AFTER releasing it.
@@ -42178,7 +42194,7 @@ impl CayenneTableProvider {
             };
 
             return match action {
-                ScanViewAction::Serve(view) => Ok(current(view)),
+                ScanViewAction::Serve(view) => Ok(Some(current(view))),
                 ScanViewAction::Await {
                     build,
                     key,
@@ -42202,7 +42218,7 @@ impl CayenneTableProvider {
                         captured_at,
                         Arc::clone(&view),
                     );
-                    Ok(current(view))
+                    Ok(Some(current(view)))
                 }
             };
         }
@@ -50290,6 +50306,8 @@ impl CayenneTableProvider {
 fn conform_scan_to_planned_schema(
     plan: Arc<dyn ExecutionPlan>,
     planned: &SchemaRef,
+    provider: &CayenneTableProvider,
+    captured: &SchemaRef,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let input = plan.schema();
     let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
@@ -50301,9 +50319,64 @@ fn conform_scan_to_planned_schema(
                 field.name()
             ))
         })?;
+        // Arrow's checked integral casts reject overflow, but a checked cast
+        // from float to integer still silently discards a fractional part.
+        // Precision-reducing casts must never reshape a newly committed value.
+        let from = built.data_type();
+        let to = field.data_type();
+        let exact_type = from == to
+            || (from.is_integer() && to.is_integer())
+            || (!from.is_nested()
+                && !to.is_nested()
+                && arrow_tools::schema_evolution::is_widening_cast(from, to))
+            || matches!(
+                (from, to),
+                (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+                    | (
+                        DataType::Binary | DataType::LargeBinary,
+                        DataType::BinaryView
+                    )
+            );
+        let captured_field = captured.field_with_name(field.name())?;
+        let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
+        if (!exact_type && !check_decimals)
+            || (captured_field.is_nullable() && !field.is_nullable())
+        {
+            let origin = provider.weak_self.get().map(|weak| {
+                let erased: std::sync::Weak<dyn TableProvider> =
+                    std::sync::Weak::<CayenneTableProvider>::clone(weak);
+                erased
+            });
+            return Err(DataFusionError::External(Box::new(
+                runtime_datafusion::error::ScanSchemaChanged {
+                    table: provider.table_metadata.table_name.clone(),
+                    column: field.name().clone(),
+                    old_type: to.clone(),
+                    new_type: from.clone(),
+                    old_nullable: field.is_nullable(),
+                    new_nullable: captured_field.is_nullable(),
+                    planned: Arc::clone(planned),
+                    captured: Arc::new(arrow_schema::Schema::new(
+                        planned
+                            .fields()
+                            .iter()
+                            .map(|planned| captured.field_with_name(planned.name()).cloned())
+                            .collect::<std::result::Result<Vec<_>, _>>()?,
+                    )),
+                    origin,
+                },
+            )));
+        }
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-        let expr = if built.data_type() == field.data_type() {
+        let expr: Arc<dyn PhysicalExpr> = if built.data_type() == field.data_type() {
             column
+        } else if check_decimals {
+            Arc::new(super::exact_decimal_cast::ExactDecimalCast::new(
+                column,
+                to.clone(),
+                provider.table_metadata.table_name.clone(),
+                field.name().clone(),
+            ))
         } else {
             Arc::new(datafusion_physical_expr::expressions::CastExpr::new(
                 column,
@@ -51558,7 +51631,7 @@ impl TableProvider for CayenneTableProvider {
             Some(indices) => Arc::new(planned_schema.project(indices)?),
             None => planned_schema,
         };
-        conform_scan_to_planned_schema(plan, &planned)
+        conform_scan_to_planned_schema(plan, &planned, self, &captured_schema)
     }
 
     // Filter-pushdown exactness contract (read before changing the arms below):
@@ -84851,6 +84924,249 @@ mod tests {
             .load(Ordering::Relaxed);
         assert!(carried > 0, "{case}: no build carried a segment forward");
         assert!(extended > 0, "{case}: no build extended a previous merge");
+    }
+
+    /// A reader binds the integer column, then the writer widens it and publishes
+    /// a fractional row before that reader captures its files and memory segments.
+    #[tokio::test]
+    async fn stale_scan_cannot_truncate_a_row_inserted_after_column_widening() {
+        use arrow::array::{Float64Array, Int64Array};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let schema = |kind| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", kind, true),
+            ]))
+        };
+        let narrow = schema(DataType::Int32);
+        let wide = schema(DataType::Float64);
+        let key = vec!["id".to_owned()];
+        let (provider, _catalog, _dir) = create_cdc_table_with_schema(
+            "w",
+            ctx.runtime_env(),
+            Arc::clone(&narrow),
+            key.clone(),
+            VortexConfig::default(),
+            OnConflict::Upsert(ColumnReference::new(key.clone())),
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let (entered, at_admission) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *provider.test_pre_scan_view_admission_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                entered.send(()).expect("report scan binding");
+                resume.await.expect("resume after the insert");
+            })
+        }));
+        let state = ctx.state();
+        let mut scan = Box::pin(provider.scan(&state, None, &[], None));
+        tokio::select! {
+            result = &mut scan => panic!("expected the scan to park before capture, got {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(10), at_admission) => {
+                entered.expect("scan reaches admission").expect("binding signal");
+            }
+        }
+        let SchemaEvolution::Widening(plan) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &key,
+            },
+        ) else {
+            panic!("integer to double is a legal widening");
+        };
+        provider
+            .evolve_schema_live(&plan)
+            .await
+            .expect("publish wider schema");
+        let inserted = RecordBatch::try_new(
+            Arc::clone(&wide),
+            vec![
+                Arc::new(Int64Array::from(vec![4])),
+                Arc::new(Float64Array::from(vec![1.5])),
+            ],
+        )
+        .expect("fractional input");
+        provider
+            .write_cdc_append_stream(single_batch_stream(inserted), &ctx.task_ctx())
+            .await
+            .expect("stage id 4")
+            .finish()
+            .await
+            .expect("publish id 4");
+
+        release.send(()).expect("release narrow reader");
+        let captured_scan = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("stale scan returns");
+        let fresh = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan from the wide schema");
+        assert_eq!(fresh.schema().fields(), wide.fields());
+        let batches = collect(fresh, ctx.task_ctx())
+            .await
+            .expect("scan after widening");
+        let rows = arrow::compute::concat_batches(&wide, &batches).expect("combine rows");
+        assert_eq!(
+            &rows,
+            &RecordBatch::try_new(
+                Arc::clone(&wide),
+                vec![
+                    Arc::new(Int64Array::from(vec![4])),
+                    Arc::new(Float64Array::from(vec![1.5])),
+                ]
+            )
+            .expect("expected committed row")
+        );
+        match captured_scan {
+            Ok(plan) => {
+                let schema = plan.schema();
+                let batches = collect(plan, ctx.task_ctx())
+                    .await
+                    .expect("execute stale plan");
+                let rows = arrow::util::pretty::pretty_format_batches(&batches)
+                    .expect("render returned rows");
+                panic!("scan of a newly widened column returned {schema:?} with rows\n{rows}");
+            }
+            Err(DataFusionError::External(error)) => {
+                let drift = error
+                    .downcast_ref::<runtime_datafusion::error::ScanSchemaChanged>()
+                    .expect("typed schema-change refusal");
+                assert_eq!(
+                    drift.to_string(),
+                    "Column 'k' of table 'w' changed from Int32 (nullable: true) to Float64 (nullable: true) during query planning. Plan the query again with the current schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                );
+                assert_eq!(drift.table, "w");
+                assert_eq!(drift.column, "k");
+                assert_eq!(drift.old_type, DataType::Int32);
+                assert_eq!(drift.new_type, DataType::Float64);
+                assert_eq!(drift.planned.fields(), narrow.fields());
+                assert_eq!(drift.captured.fields(), wide.fields());
+                let expected: Arc<dyn TableProvider> = provider;
+                assert!(Arc::ptr_eq(
+                    &expected,
+                    &drift
+                        .origin
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .expect("same provider")
+                ));
+            }
+            Err(error) => panic!("expected a typed schema-change refusal, got {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_capture_waits_for_live_schema_evolution_without_holding_admission() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_position_based_table_with_vortex_config(
+            "scan_during_evolution",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let schema = provider.table_schema();
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish writing seed rows");
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("added", DataType::Int32, true)));
+        let evolved = Schema::new(fields);
+        let SchemaEvolution::Widening(plan) = classify(
+            &schema,
+            &evolved,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("adding a nullable column must widen the schema");
+        };
+
+        // Park a real evolution during publication, after its structural guard
+        // has gone odd. A scan can run for any number of polls in this window.
+        let statistics = provider.table_statistics_persistence_lock.lock().await;
+        let (entered, at_fence) = tokio::sync::oneshot::channel();
+        *provider.test_schema_statistics_lock_probe.lock() =
+            Some((entered, Arc::new(AtomicBool::new(false))));
+        let writer = Arc::clone(&provider);
+        let evolution = tokio::spawn(async move { writer.evolve_schema_live(&plan).await });
+        tokio::time::timeout(Duration::from_secs(10), at_fence)
+            .await
+            .expect("evolution reaches publication")
+            .expect("writer at fence");
+
+        let mut scan =
+            Box::pin(provider.scan_view_at_current_input(ScanViewReuse::UntilInvalidated));
+        assert!(
+            futures::poll!(&mut scan).is_pending(),
+            "scan waits for the new schema"
+        );
+        let admission = provider
+            .scan_view_cache
+            .build_lock
+            .try_lock()
+            .expect("a scan waiting for a mutation must release build admission");
+        drop(admission);
+        drop(statistics);
+        evolution
+            .await
+            .expect("join evolution")
+            .expect("publish the new schema");
+        let view = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("publication wakes the scan")
+            .expect("capture a stable view");
+        assert_eq!(
+            view.structural_version,
+            provider.structural_version.current()
+        );
+        assert_eq!(provider.table_schema().as_ref(), &evolved);
+        let physical_plan = provider
+            .plan_scan_from_view(
+                &ctx.state(),
+                None,
+                &[],
+                None,
+                view,
+                ViewScanFor::Query {
+                    read_deadline: None,
+                },
+            )
+            .await
+            .expect("plan the captured view");
+        assert_eq!(physical_plan.schema().fields(), evolved.fields());
+        let batches = collect(physical_plan, ctx.task_ctx())
+            .await
+            .expect("read seed rows through the captured view");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids = batch.column(0).as_primitive::<Int64Type>();
+            let values = batch.column(1).as_primitive::<Int64Type>();
+            assert_eq!(batch.column(2).null_count(), batch.num_rows());
+            rows.extend(ids.iter().zip(values.iter()));
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, vec![(Some(1), Some(10)), (Some(2), Some(20))]);
     }
 
     /// [`ScanViewReuse::UntilInvalidated`] — the full/append path. A scan through

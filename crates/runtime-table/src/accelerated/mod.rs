@@ -2421,6 +2421,15 @@ impl AcceleratedTable {
         &self.accelerator
     }
 
+    /// The storage provider when this scan can only be served directly from it.
+    #[must_use]
+    pub fn direct_scan_provider(&self) -> Option<&Arc<dyn TableProvider>> {
+        (self.refresh_mode != RefreshMode::Caching
+            && matches!(self.zero_results_action, ZeroResultsAction::ReturnEmpty)
+            && self.scan_readiness() == ScanReadiness::Accelerated)
+            .then_some(self.get_accelerator_ref())
+    }
+
     /// Get the list of synchronized child accelerators for caching mode.
     #[must_use]
     pub fn synchronized_children(&self) -> caching::SynchronizedChildren {
