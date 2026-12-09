@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The record format of the object-native Cayenne metastore prototype.
+//! The record format of the object-native Cayenne metastore.
 //!
 //! A record is the list of typed actions one metastore transaction committed.
 //! Large values (schemas, statistics, PK-index blobs, bloom filters) are
@@ -703,7 +703,7 @@ pub mod action {
         Prepare(super::Prepare),
         #[prost(message, tag = "38")]
         Resolve(super::Resolve),
-        // Tags 39 and 40 held retirement by snapshot in prototype builds; a
+        // Tags 39 and 40 held retirement by snapshot in earlier builds; a
         // record with them decodes with no kind and is refused.
         /// Files whose deletion is pending. A record that takes a file out of
         /// the live set retires it without this action; only a checkpoint
