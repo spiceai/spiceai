@@ -215,11 +215,14 @@ impl ReplicationClient {
     /// After calling this, [`recv()`](Self::recv) will return remaining buffered
     /// events, then `Ok(None)` once the worker exits cleanly.
     ///
-    /// The worker sends `CopyDone` and exits once the server confirms the end
+    /// The worker sends `CopyDone` and waits for the server to confirm the end
     /// of the stream, by which point `PostgreSQL` has released the replication
-    /// slot, or after 5 seconds without that confirmation. A worker still
-    /// opening its connection exits at once. Use
-    /// [`shutdown()`](Self::shutdown) to wait for the exit.
+    /// slot. After 5 seconds without that confirmation it closes the connection
+    /// anyway, and `PostgreSQL` releases the slot once it notices. A worker
+    /// still opening its connection exits without starting the stream. With
+    /// [`feedback_while_backpressured`](crate::ReplicationConfig::feedback_while_backpressured)
+    /// off, a worker blocked on a full event channel acts on the stop only
+    /// once events are received or the client is dropped.
     #[inline]
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
