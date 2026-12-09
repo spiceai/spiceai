@@ -1527,7 +1527,10 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
     for byte in &mut bytes[start..end] {
         *byte ^= 0xFF;
     }
-    fixture.data_store.write(&flushed.path, bytes.into()).await?;
+    fixture
+        .data_store
+        .write(&flushed.path, bytes.into())
+        .await?;
     drop(ctx);
     drop(table);
     drop(hold);
