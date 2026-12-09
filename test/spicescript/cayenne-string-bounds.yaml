@@ -1,5 +1,5 @@
 name: cayenne-string-bounds
-duration: 5s
+duration: 16s
 description: >
   MIN and MAX of strings longer than the 64 bytes a Vortex file keeps of a
   string column's bounds answer with the whole value, right after the load and
@@ -7,7 +7,12 @@ description: >
   persists each file's statistics the first time it scans the file and reads
   them back after a restart; they must come back inexact, or the restarted
   runtime answers MIN and MAX from the cut bounds. Federated, the same queries
-  check that the oracle and Spice agree without the acceleration.
+  check that the oracle and Spice agree without the acceleration. Dataset s
+  gets three append refreshes, each of which writes its own data file with
+  strings of one prefix (`a`, `m`, `z`), longer than 64 bytes. Equality, range
+  and join filters on the string column answer as the source does, and an
+  equality filter on a `z` value prunes the two other files by their string
+  bounds.
 
 sources:
   src: { kind: postgres }
@@ -18,6 +23,8 @@ variants:
   cayenne:
     datasets:
       '*': { acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_inline_max_rows: '0' } } }
+      # Each append refresh writes a data file of its own.
+      s: { acceleration: { refresh_mode: append } }
   federated: {}
 
 spicepod:
@@ -26,6 +33,7 @@ spicepod:
   name: cayenne-string-bounds
   datasets:
     - { from: 'postgres:public.w', name: w, params: '${sources.src.params}' }
+    - { from: 'postgres:public.s', name: s, params: '${sources.src.params}', time_column: ts }
 
 defaults:
   # A cluster buckets each acceleration on this column (--cluster).
@@ -44,6 +52,8 @@ steps:
           (2, 'm'),
           (3, 'z' || repeat('y', 120)),
           (4, NULL);
+        CREATE TABLE s (id int PRIMARY KEY, v text, ts timestamp);
+        INSERT INTO s SELECT i, 'a' || repeat('x', 70) || lpad(i::text, 3, '0'), TIMESTAMP '2024-01-01' FROM generate_series(1, 20) i;
   - start: {}
   - query: SELECT min(s) AS lo, max(s) AS hi, count(s) AS n, count(*) AS total FROM w
   - query: SELECT length(min(s)) AS lo_len, length(max(s)) AS hi_len FROM w
@@ -53,3 +63,35 @@ steps:
   - restart: {}
   - query: SELECT min(s) AS lo, max(s) AS hi, count(s) AS n, count(*) AS total FROM w
   - query: SELECT length(min(s)) AS lo_len, length(max(s)) AS hi_len FROM w
+
+  # Two more loads, each with a later `ts` and its own prefix, so the
+  # acceleration holds three data files whose string bounds do not overlap.
+  - source-exec:
+      src: INSERT INTO s SELECT i, 'm' || repeat('x', 70) || lpad(i::text, 3, '0'), TIMESTAMP '2024-01-02' FROM generate_series(21, 40) i
+  - refresh: s
+    only: cayenne
+  - source-exec:
+      src: INSERT INTO s SELECT i, 'z' || repeat('x', 70) || lpad(i::text, 3, '0'), TIMESTAMP '2024-01-03' FROM generate_series(41, 60) i
+  - refresh: s
+    only: cayenne
+  - query: SELECT * FROM s
+    eventually: 30s
+
+  # The cut 64-byte bounds must not prune a file that holds a matching value.
+  - query: SELECT id, v FROM s WHERE v = 'z' || repeat('x', 70) || '045'
+  - query: SELECT id, v FROM s WHERE v = 'a' || repeat('x', 70) || '020'
+  - query: SELECT id FROM s WHERE v > 'm' || repeat('x', 70) || '030'
+  - query: SELECT id FROM s WHERE v <= 'a' || repeat('x', 70) || '020'
+  - query: SELECT id FROM s WHERE v >= 'm' AND v < 'n'
+  - query: SELECT a.id, b.id AS other FROM s a JOIN s b ON a.v = b.v WHERE a.id % 7 = 0
+  # Cayenne prunes files when it lists them, so the plan names only the files
+  # it scans. Without a string filter it scans all three; the equality filter
+  # reads only the `z` file, as the two others are pruned by their bounds.
+  - explain: SELECT id, v FROM s WHERE id > 0
+    analyze: true
+    contains: ['files_scanned=3,']
+    only: cayenne
+  - explain: SELECT id, v FROM s WHERE v = 'z' || repeat('x', 70) || '045'
+    analyze: true
+    contains: ['files_scanned=1,']
+    only: cayenne
