@@ -21,7 +21,9 @@ use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunObject, SearchRequest, Snapshot, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
-use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+use object_store::{
+    ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
+};
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, TokenStream};
 
 fn analyzer() -> TextAnalyzer {
@@ -87,7 +89,7 @@ fn build_run(files: &[(&str, &[&str])]) -> Vec<u8> {
     encode_run(&files).expect("encode index").bytes
 }
 
-async fn upload(store: &InMemory, name: &str, bytes: Vec<u8>) -> RunObject {
+async fn upload(store: &dyn ObjectStore, name: &str, bytes: Vec<u8>) -> RunObject {
     let path = Path::from(name);
     let size_bytes = bytes.len() as u64;
     store.put(&path, bytes.into()).await.expect("upload run");
@@ -95,7 +97,7 @@ async fn upload(store: &InMemory, name: &str, bytes: Vec<u8>) -> RunObject {
 }
 
 async fn execute(
-    store: &InMemory,
+    store: &dyn ObjectStore,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     query: &str,
@@ -123,7 +125,7 @@ fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
 #[tokio::test]
 async fn query_matches_snapshot() {
     const DELETED_ROW: usize = 3;
-    let store = InMemory::new();
+    let root = tempfile::tempdir().expect("create file store directory");
     let a = [
         "Connection timeout",
         "timeout connection",
@@ -133,14 +135,18 @@ async fn query_matches_snapshot() {
         "timeout timeout",
     ];
     let b = ["timeout retry connection", "connection", "retry"];
-    let first = upload(
-        &store,
-        "first",
-        build_run(&[("a", &a), ("retired", &["connection timeout"])]),
-    )
-    .await;
-    let second = upload(&store, "second", build_run(&[("a", &a), ("b", &b)])).await;
-    let runs = [first, second];
+    let runs = {
+        let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+        let first = upload(
+            &store,
+            "first",
+            build_run(&[("a", &a), ("retired", &["connection timeout"])]),
+        )
+        .await;
+        let second = upload(&store, "second", build_run(&[("a", &a), ("b", &b)])).await;
+        [first, second]
+    };
+    let store = LocalFileSystem::new_with_prefix(root.path()).expect("reopen file store");
     let files = BTreeMap::from([
         (
             "a".to_owned(),
@@ -336,8 +342,40 @@ async fn missing_coverage_returns_an_error() {
 }
 
 #[tokio::test]
+async fn truncated_file_run_returns_a_read_error() {
+    let root = tempfile::tempdir().expect("create file store directory");
+    let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let mut bytes = build_run(&[("a", &["red"])]);
+    let published_size = bytes.len() as u64;
+    bytes.truncate(bytes.len() - 1);
+    let mut run = upload(&store, "truncated", bytes).await;
+    run.size_bytes = published_size;
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 1,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 3,
+    };
+    let request = SearchRequest {
+        query: "red",
+        column: "body",
+        limit: 1,
+    };
+    assert!(matches!(
+        search(&store, &[run], &snapshot, &mut analyzer(), &request).await,
+        Err(Error::Read { path, .. }) if path == Path::from("truncated")
+    ));
+}
+
+#[tokio::test]
 async fn top_hits_include_later_batches_and_preserve_tie_order() {
-    let store = InMemory::new();
+    let root = tempfile::tempdir().expect("create file store directory");
+    let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
     let mut rows = vec!["red"; 300];
     rows[299] = "red red";
     let runs = [upload(&store, "run", build_run(&[("a", &rows)])).await];
