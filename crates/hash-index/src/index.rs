@@ -161,6 +161,7 @@ pub struct StreamingHash128 {
 }
 
 impl StreamingHash128 {
+    /// A hash of no bytes yet.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -169,6 +170,7 @@ impl StreamingHash128 {
         }
     }
 
+    /// Adds `bytes` after every byte written so far.
     pub fn write(&mut self, bytes: &[u8]) {
         self.hasher.write(bytes);
         self.len += bytes.len() as u64;
