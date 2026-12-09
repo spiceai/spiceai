@@ -162,7 +162,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Staleness bound for a head confirmation | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | 1 s, counted from the confirming GET's send |
+| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -440,18 +441,23 @@ same way; see
 
 ## Readers
 
-- **A replica confirms the head when a query needs it.** By default every query
-  serves at least each commit acknowledged before it started: it waits for the
-  first scan view whose head read was sent after the query arrived, and shares
-  that read with the queries around it. A confirmation is a conditional GET
+- **A replica confirms the head when a query needs it.** Every query serves at
+  least each commit acknowledged S (the view lag, 1 s) before it started: it
+  reuses a scan view whose head read was sent at most S before the query
+  arrived, judged on a clock that counts host suspend (on Linux and macOS), or
+  else waits for the first view whose head read was sent after it arrived, and
+  shares that read with the queries around it. While queries use the table, a
+  background refresh confirms the head every S/2, so a queried table costs a
+  replica about two head reads a second whatever its query rate. With S = 0
+  every query waits for a read sent after it arrived. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets.
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
-  confirming read has not returned within S of its send fails rather than answer
+  confirming read has not returned within G of its send fails rather than answer
   from a state it could not confirm (`HEAD_CONFIRM_DEADLINE`). Model:
-  `reads-bounded`, `reads-linearizable`; counting from the response fails:
+  `reads-bounded` (S = 1), `reads-linearizable` (S = 0); counting from the response fails:
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
@@ -1215,10 +1221,12 @@ listing of what is live.
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within S, **counted from when the
-confirming GET was sent**. Every data file that state references was live at
-the confirmation, so the sweep deletes it no earlier than T after a later
-removal, and the query can read for at least T − S. After that it gets its rows
+A query starts from a state confirmed current within max(S, G), **counted from
+when the confirming GET was sent**: a reused view's GET was sent at most S
+before the query arrived, and a query that waits for a GET is answered within
+G of its send. Every data file that state references was live at the
+confirmation, so the sweep deletes it no earlier than T after a later removal,
+and the query can read for at least T − max(S, G). After that it gets its rows
 or an error, never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.

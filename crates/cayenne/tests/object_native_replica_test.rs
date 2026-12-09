@@ -698,17 +698,26 @@ async fn a_replica_refreshes_its_view_in_the_background_while_queried() {
 }
 
 /// By default a replica serves its view for a second rather than read the
-/// dataset head for every query: a run of queries right after a commit reads
-/// the head at most once, and the commit shows within the lag. This holds
+/// dataset head for every query: with the background refresh running, a run
+/// of queries right after a commit reads the head a fixed number of times per
+/// lag, not once per query, and the commit shows within the lag. This holds
 /// whatever view lag the table allows its writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
     const QUERIES: usize = 20;
+    let lag = CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG;
+    assert_eq!(
+        lag,
+        std::time::Duration::from_secs(1),
+        "the default view lag decided for replicas (#17042)"
+    );
     for reuse in [
         ScanViewReuse::UntilInvalidated,
         ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
     ] {
-        let (a, b, _table, requests) = writer_and_replica_with(reuse, None).await;
+        let (a, b, table, requests) = writer_and_replica_with(reuse, None).await;
+        // The production path: the background refresh runs while B is queried.
+        table.init_scan_view_cache();
         assert_eq!(
             b.count_and_sum().await,
             expected(1..=100),
@@ -721,7 +730,7 @@ async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
         for _ in 0..QUERIES {
             let query_started = std::time::Instant::now();
             let answer = b.count_and_sum().await;
-            if query_started >= acknowledged + std::time::Duration::from_secs(1) {
+            if query_started >= acknowledged + lag {
                 assert_eq!(
                     answer,
                     expected(1..=200),
@@ -734,13 +743,14 @@ async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
                 );
             }
         }
-        // The view's lag runs out at most once per lag the run lasts, and
-        // once more for the lag already running when it started. The lag is
-        // the one-second default decided for replicas (#17042).
+        // Head reads do not grow with the query count: the background refresh
+        // reads once per half lag and a query at most once per lag, each once
+        // more for the period already running when the run started.
         let polls = head_polls(&requests, from);
-        let lags = started.elapsed().as_millis() / 1_000;
+        let lags = usize::try_from(started.elapsed().as_millis() / lag.as_millis())
+            .expect("lags fit in usize");
         assert!(
-            polls <= 1 + usize::try_from(lags).expect("lags fit in usize"),
+            polls <= 2 + 3 * lags,
             "{reuse:?}: {QUERIES} queries in {:?} read the head {polls} times",
             started.elapsed()
         );

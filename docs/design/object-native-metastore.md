@@ -74,20 +74,21 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   against the exact state it follows.
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
-- **A replica's query sees every commit acknowledged at least 1 s before it
-  started.** It serves a state confirmed by a conditional GET of the head sent
-  at most 1 s (the replica's view lag) before the query arrived, or else sent
-  after it arrived and shared with the queries around it. A background
-  refresh confirms the head every half lag while the table is queried, so a
-  queried table costs each replica about two head reads a second, however
-  many queries it serves; the lag is measured on a clock that counts host
-  suspend. A query with no such state whose GET has not returned within S of
-  its send fails with an error rather than answer from a state it could not
-  confirm, so while the destination is unreachable replicas fail queries once
-  their state is older than the lag, instead of serving old state (model:
-  `reads-linearizable` and `reads-bounded`, which model a zero lag). A query
-  that runs past the retention T may find a file reclaimed and fails with an
-  error, never other rows (model: `dataset-query-expiry*`).
+- **A replica's query sees every commit acknowledged at least S (the view
+  lag, 1 s) before it started.** It serves a state confirmed by a conditional
+  GET of the head sent at most S before the query arrived, or else sent after
+  it arrived and shared with the queries around it. A background refresh
+  confirms the head every S/2 while the table is queried, so a queried table
+  costs each replica about two head reads a second, however many queries it
+  serves; S is measured on a clock that counts host suspend on Linux and
+  macOS (`Instant` elsewhere). A query with no such state whose GET has not
+  returned within G (the head-read deadline, 10 s) of its send fails with an
+  error rather than answer from a state it could not confirm, so while the
+  destination is unreachable replicas fail queries once their state is older
+  than S, instead of serving old state (model: `reads-bounded`, a staleness
+  bound of one tick, and `reads-linearizable`, S = 0). A query that runs past
+  the retention T may find a file reclaimed and fails with an error, never
+  other rows (model: `dataset-query-expiry*`).
 - **On the node that writes, a catalog read waits for an unknown commit
   outcome.** While a dataset's log resolves a commit whose outcome is unknown,
   a read of its catalog state waits for the resolution, for up to a minute,
@@ -103,8 +104,9 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   `unknown-outcome-stale-read-2-exhaust`).
 - **Read-your-writes can be provided, and so can weaker levels.** A node that
   confirms the latest head before it serves sees every write acknowledged
-  before the query started, wherever it was made; replicas do this by default
-  (above). The writing node serves its own state instead, including buffered
+  before the query started, wherever it was made; replicas do this with a zero
+  view lag, and by default serve every write acknowledged at least the lag
+  (1 s) before the query (above). The writing node serves its own state instead, including buffered
   writes, which are queryable before they commit, as today. So a read there
   can see a value that a crash, a fence or an unresolved commit then drops; that
   value was never acknowledged. The writer could serve only committed state
@@ -637,8 +639,9 @@ decides only which long queries can fail, never which rows a query returns.
   store's clock.
 - *Pending removals are durable:* checkpoint roots carry them until the
   delete, and a takeover restarts their timers.
-- *Readers write nothing.* A query starts from a head confirmed within S of
-  when its GET was sent, so every object it needs survives at least T − S.
+- *Readers write nothing.* A query starts from a head whose GET was sent at
+  most max(S, G) earlier (the view lag, or the head-read deadline when it
+  waits for a GET), so every object it needs survives at least T − max(S, G).
   One that outlives that may fail, with an error saying to rerun it; it never
   gets other rows. A read-only node needs only read access. A replica's scan
   stops before any read once T has passed on its own clock since its GET was
@@ -708,7 +711,7 @@ deleted object or a query within the retention fails.
   writer that restarts more often than T never reaches T, so its retired files
   are not deleted until it stays up for T. A durable removal time is deferred.
 - *Every instance polls its heads,* so a query on any instance, the writer's or
-  another's, reads its files for at least T − S.
+  another's, reads its files for at least T − max(S, G).
 - *Orphans* follow decision D2, not T_O.
 - *Why about an hour.* Delta Lake keeps removed files for 7 days and Iceberg
   keeps snapshots for 5 days by default, because both serve time travel. Here

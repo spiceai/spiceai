@@ -181,14 +181,14 @@ steps:
     only: a
   - source-exec: { src: "INSERT INTO events_model VALUES (1, 'one')" }
     only: a
-  # A replica serves a write within its one-second view lag; 5 s bounds that
+  # A replica serves a write within its one-second view lag; 2 s bounds that
   # with room for the query itself.
   - query: SELECT k, v FROM aa1
     oracle-sql: SELECT k, v FROM aa1_model
-    eventually: 5s
+    eventually: 2s
   - query: SELECT id, v FROM events
     oracle-sql: SELECT id, v FROM events_model
-    eventually: 5s
+    eventually: 2s
 
   # The transaction refused on A commits on B. Read on B only: a replica's read
   # right after an UPDATE can serve two rows for its key (#17121), and that

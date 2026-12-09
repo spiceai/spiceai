@@ -96,7 +96,7 @@ steps:
 
   # A applies a change (no delete, which would commit at once). Once A answers
   # with it, the change is committed, so B answers with it too once its view is
-  # past the one-second lag: 5 s bounds that with room for the query itself.
+  # past the one-second lag: 2 s bounds that with room for the query itself.
   - source-exec:
       src: |
         INSERT INTO orders SELECT i, 'N', i FROM generate_series(1001, 1100) AS i;
@@ -108,13 +108,13 @@ steps:
     eventually: 60s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
-    eventually: 5s
+    eventually: 2s
     only: b
   - query: SELECT r_id, r_name FROM regions ORDER BY r_id
     eventually: 60s
     only: a
   - query: SELECT r_id, r_name FROM regions ORDER BY r_id
-    eventually: 5s
+    eventually: 2s
     only: b
 
   # Another change, then A dies right after answering with it. B, still a
@@ -130,7 +130,7 @@ steps:
   - kill-spiced: {}
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
-    eventually: 5s
+    eventually: 2s
     only: b
 
   # B takes over from the last commit and serves every row once.
