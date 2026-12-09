@@ -498,6 +498,8 @@ impl DeletionSink for FileBasedDeletionSink {
             Some(self.write_lock.lock().await)
         };
         self.provider.ensure_publication_outcome_known()?;
+        // The delete runs until this drops (`crate::provider::hand_over`).
+        let _permit = self.provider.admit_write()?;
         // Materialize pending inline rows in THIS hold so retention sees the
         // same files the later listing scan will delete (#14217).
         self.provider

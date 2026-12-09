@@ -10,7 +10,7 @@ version.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-cayenne = { path = "../../crates/cayenne", features = ["partition-table-provider"] }
+cayenne = { path = "../../crates/cayenne" }
 clap = { workspace = true, features = ["derive", "env"] }
 data_components = { path = "../../crates/data_components" }
 datafusion = { workspace = true }

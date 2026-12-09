@@ -40,7 +40,9 @@ use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{DdlStatement, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{
+    DdlStatement, EmptyRelation, Extension, LogicalPlan, UserDefinedLogicalNodeCore,
+};
 use datafusion::logical_expr::{Expr, UserDefinedLogicalNode};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::physical_plan::ExecutionPlan;
@@ -64,6 +66,8 @@ pub struct DdlExtensionNode {
     pub op: DdlNodeOp,
     /// The handler that will convert this node to a physical plan.
     pub handler: Arc<dyn CatalogDdlHandler>,
+    /// The query of a `CREATE TABLE ... AS`, whose rows the new table receives.
+    query: Option<LogicalPlan>,
     output_schema: DFSchemaRef,
 }
 
@@ -74,8 +78,16 @@ impl DdlExtensionNode {
         Self {
             op,
             handler,
+            query: None,
             output_schema: ddl_output_schema(),
         }
+    }
+
+    /// Set the query whose rows a `CREATE TABLE ... AS` writes to the new table.
+    #[must_use]
+    pub fn with_query(mut self, query: LogicalPlan) -> Self {
+        self.query = Some(query);
+        self
     }
 }
 
@@ -96,6 +108,7 @@ impl Hash for DdlExtensionNode {
         self.op.catalog_name().hash(state);
         self.op.schema_name().hash(state);
         self.op.table_name().hash(state);
+        self.query.hash(state);
     }
 }
 impl PartialEq for DdlExtensionNode {
@@ -104,6 +117,7 @@ impl PartialEq for DdlExtensionNode {
             && self.op.catalog_name() == other.op.catalog_name()
             && self.op.schema_name() == other.op.schema_name()
             && self.op.table_name() == other.op.table_name()
+            && self.query == other.query
     }
 }
 impl Eq for DdlExtensionNode {}
@@ -119,7 +133,7 @@ impl UserDefinedLogicalNodeCore for DdlExtensionNode {
         "DdlExtension"
     }
     fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![]
+        self.query.iter().collect()
     }
     fn schema(&self) -> &DFSchemaRef {
         &self.output_schema
@@ -137,14 +151,11 @@ impl UserDefinedLogicalNodeCore for DdlExtensionNode {
             self.op.table_name().unwrap_or(""),
         )
     }
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<Expr>,
-        _inputs: Vec<LogicalPlan>,
-    ) -> DFResult<Self> {
+    fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> DFResult<Self> {
         Ok(Self {
             op: self.op.clone(),
             handler: Arc::clone(&self.handler),
+            query: inputs.into_iter().next(),
             output_schema: DFSchemaRef::clone(&self.output_schema),
         })
     }
@@ -301,6 +312,14 @@ impl AnalyzerRule for DdlAnalyzerRule {
                     DdlNodeOp::CreateTable(Box::new(params)),
                     Arc::clone(&self.handler),
                 );
+                // A `CREATE TABLE` without a query plans its columns as an empty relation.
+                let node = match create.input.as_ref() {
+                    LogicalPlan::EmptyRelation(EmptyRelation {
+                        produce_one_row: false,
+                        ..
+                    }) => node,
+                    query => node.with_query(query.clone()),
+                };
                 Ok(LogicalPlan::Extension(Extension {
                     node: Arc::new(node),
                 }))
@@ -387,7 +406,7 @@ impl ExtensionPlanner for DdlExtensionPlanner {
         _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
@@ -409,11 +428,24 @@ impl ExtensionPlanner for DdlExtensionPlanner {
         let catalog_list = Arc::<dyn CatalogProviderList>::clone(session_state.catalog_list());
 
         let exec = match &ddl_node.op {
-            DdlNodeOp::CreateTable(params) => {
-                ddl_node
-                    .handler
-                    .create_table_exec(*params.clone(), catalog_list, session_state)?
-            }
+            DdlNodeOp::CreateTable(params) => match physical_inputs {
+                [] => ddl_node.handler.create_table_exec(
+                    *params.clone(),
+                    catalog_list,
+                    session_state,
+                )?,
+                [query] => ddl_node.handler.create_table_as_exec(
+                    *params.clone(),
+                    Arc::clone(query),
+                    catalog_list,
+                    session_state,
+                )?,
+                _ => {
+                    return Err(DataFusionError::Internal(
+                        "CREATE TABLE plans at most one query".to_string(),
+                    ));
+                }
+            },
             DdlNodeOp::DropTable(params) => ddl_node
                 .handler
                 .drop_table_exec(params.clone(), catalog_list)?,

@@ -50,7 +50,7 @@ pub(super) struct StateSlot {
     /// and how long a read waits for the read-back. A read bounds even its wait
     /// for the state by it, since the recovery holds the state across storage
     /// requests that may hang.
-    pub(super) reading_back: Mutex<Option<(String, std::time::Duration)>>,
+    pub(super) reading_back: Mutex<Option<(Stop, String, std::time::Duration)>>,
     /// Runs in [`Self::published`] between its reservation check and its load,
     /// so a test can take a reservation there.
     #[cfg(test)]
@@ -146,7 +146,7 @@ impl StateSlot {
     fn publish(&self, inner: &Inner) {
         *self.reading_back.lock() = match inner.stop {
             Some(stop @ (Stop::Unresolved | Stop::Fenced)) => {
-                Some((inner.stop_message(stop), inner.config.read_back_wait))
+                Some((stop, inner.stop_message(stop), inner.config.read_back_wait))
             }
             _ => None,
         };

@@ -283,6 +283,24 @@ impl CayenneTransaction {
             guards
         };
 
+        // The commit is a write of each written table until it returns
+        // (`super::hand_over`): refused, before anything changed, once a
+        // provider opened over a participant's pins has taken it over.
+        let mut permits = Vec::with_capacity(participants.len());
+        for p in &participants {
+            if p.stage.is_none() {
+                continue;
+            }
+            match p.provider.admit_write() {
+                Ok(permit) => permits.push(permit),
+                Err(e) => {
+                    drop(write_guards);
+                    rollback_staged(participants).await;
+                    return Err(e);
+                }
+            }
+        }
+
         // 2. Heal interrupted writes on written tables, then OCC-validate all.
         let mut hard_err: Option<Error> = None;
         for p in &participants {
@@ -368,12 +386,17 @@ impl CayenneTransaction {
             }
         }
 
-        // 4. All written tables must share one metastore database.
+        // 4. All written tables must share one metastore database. Each
+        // provider reaches it through a catalog of its own
+        // (`super::hand_over::FencedCatalog`), so they are compared by the one
+        // they wrap.
         let shared_catalog = Arc::clone(prepared[0].provider().catalog());
-        if prepared[1..]
-            .iter()
-            .any(|pc| !Arc::ptr_eq(pc.provider().catalog(), &shared_catalog))
-        {
+        if prepared[1..].iter().any(|pc| {
+            !super::hand_over::same_catalog(
+                pc.provider().catalog().as_ref(),
+                shared_catalog.as_ref(),
+            )
+        }) {
             drop(write_guards);
             rollback_prepared(prepared).await;
             return Err(Error::Internal {
@@ -428,6 +451,7 @@ impl CayenneTransaction {
         drop(fence_guards);
         drop(visibility_guards);
         drop(write_guards);
+        drop(permits);
         Ok(summary)
     }
 }

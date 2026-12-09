@@ -2520,6 +2520,7 @@ impl vortex_datafusion::VortexWriteObserver for RunObserver {
         _file_path: &object_store::path::Path,
         _size: u64,
         _footer: &vortex::file::Footer,
+        _partition: Option<&[datafusion::scalar::ScalarValue]>,
     ) {
     }
 
