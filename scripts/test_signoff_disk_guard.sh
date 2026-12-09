@@ -1777,7 +1777,9 @@ assert_describe "still publishes the crash verdict for a run that did not reach 
 # more than the characters GitHub counts, so this errs strict and never lax.
 # DESCRIBE_SETUP, when set, is shell run after sourcing the subject and before
 # the verdict: sourcing resets the pull request's base to trunk, so a verdict
-# worded for another base has to set it there.
+# worded for another base has to set it there. DESCRIBE_EXPECT, when set, is
+# text the verdict must carry, so a setup that did not take fails rather than
+# measuring trunk's wording.
 assert_describe_fits() {
   local name="$1" check_status="$2"
   shift 2
@@ -1815,6 +1817,10 @@ assert_describe_fits() {
     fail_test "$name: the verdict must carry the whole login: '${output}'"
     return
   fi
+  if [[ -n "${DESCRIBE_EXPECT:-}" && "$output" != *"${DESCRIBE_EXPECT}"* ]]; then
+    fail_test "$name: the verdict must say '${DESCRIBE_EXPECT}': '${output}'"
+    return
+  fi
   # Fitting is not enough: the helper cuts an over-long message at a word
   # boundary, which keeps the verdict inside the cap while silently dropping
   # its tail — the remedy. The verdict at the longest login has to be the
@@ -1847,9 +1853,14 @@ assert_describe_fits "the unloadable-binary verdict fits with the longest login"
   SIGNOFF_DISK_WATCH=1 SIGNOFF_ARTIFACT_HIT=1 STUB_FREE_KB="$(gib_to_kb 200)"
 assert_describe_fits "the missing-target verdict fits with the longest login" 71 \
   STUB_FREE_KB="$(gib_to_kb 200)"
-# A pull request into a release branch names that branch in the remedy.
-DESCRIBE_SETUP='LINT_BASE_BRANCH=release/1.10; ' \
+# A pull request into a release branch names that branch in the remedy, and a
+# base too long to fit beside the longest login gives way to a fixed phrase
+# rather than being cut to a bare "merge".
+DESCRIBE_SETUP='LINT_BASE_BRANCH=release/1.10; ' DESCRIBE_EXPECT='checks did not run, merge release/1.10 in (' \
   assert_describe_fits "the missing-target verdict on a release base fits with the longest login" 71 \
+  STUB_FREE_KB="$(gib_to_kb 200)"
+DESCRIBE_SETUP='LINT_BASE_BRANCH=feature-missing-make-target; ' DESCRIBE_EXPECT='checks did not run, merge the base in (' \
+  assert_describe_fits "the missing-target verdict on a long base fits with the longest login" 71 \
   STUB_FREE_KB="$(gib_to_kb 200)"
 assert_describe_fits "the stale-lockfile verdict fits with the longest login" 72 \
   STUB_FREE_KB="$(gib_to_kb 200)"

@@ -798,6 +798,10 @@ warn_status_not_recorded() {
 # suite asserts every verdict fits it, and a second copy of the number is a
 # guard that can pass while the real cut still truncates.
 readonly STATUS_DESC_MAX_CHARS=140
+# The longest login GitHub issues. failure_status_desc puts the signer's login
+# after the message, so a message sized for this login reads the same for
+# every signer.
+readonly GITHUB_LOGIN_MAX_CHARS=39
 
 # A failure verdict with its attribution, cut to fit the cap. The
 # `(triggered by <user>)` suffix is last in every verdict, so a plain slice at
@@ -807,9 +811,15 @@ readonly STATUS_DESC_MAX_CHARS=140
 # makes the attribution the part that can never be lost, whatever a future arm
 # says. `${#}` and the slice count in the same units the shell does, so this
 # agrees with the cut in post_commit_status by construction.
+# The attribution failure_status_desc puts after a failure message.
+failure_status_suffix() {
+  printf ' (triggered by %s)' "$1"
+}
+
 failure_status_desc() {
   local message="$1" user="$2"
-  local suffix=" (triggered by ${user})"
+  local suffix
+  suffix="$(failure_status_suffix "$user")"
   local budget=$((STATUS_DESC_MAX_CHARS - ${#suffix}))
   if ((budget < 0)); then
     budget=0
@@ -1715,7 +1725,18 @@ describe_check_failure() {
       # like a lint denial sends the author to read a 14k-line log to discover
       # that nothing was wrong with the diff (#12813). The remedy belongs in the
       # description itself, which is all most readers see.
-      SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "Gate make target missing after ${elapsed}s — checks did not run, $(missing_target_remedy short)" "$user")"
+      # A branch name has no spaces, so failure_status_desc's cut at a word
+      # would leave a bare "merge" where a long base name ran past the cap.
+      # Such a name gives way to a phrase that always fits; the summary and
+      # the message below still name it.
+      local missing_lead="Gate make target missing after ${elapsed}s — checks did not run, "
+      local missing_remedy missing_suffix
+      missing_remedy="$(missing_target_remedy short)"
+      missing_suffix="$(failure_status_suffix "")"
+      if ((${#missing_lead} + ${#missing_remedy} + ${#missing_suffix} + GITHUB_LOGIN_MAX_CHARS > STATUS_DESC_MAX_CHARS)); then
+        missing_remedy="merge the base in"
+      fi
+      SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "${missing_lead}${missing_remedy}" "$user")"
       SIGNOFF_FAILURE_SUMMARY="### Sign-off"$'\n'"**Could not run** after ${elapsed}s — this branch's \`Makefile\` has no rule for a target the gate invokes, so **the checks did not run and the branch was not evaluated**. Nothing here is a statement about the code. $(missing_target_remedy summary)"$'\n'
       SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — $(missing_target_remedy clause) and sign off again"
       ;;
