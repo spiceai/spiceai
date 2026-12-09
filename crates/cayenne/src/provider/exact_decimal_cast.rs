@@ -101,8 +101,11 @@ impl PhysicalExpr for ExactDecimalCast {
         };
         let cast = |array: &arrow::array::ArrayRef, target: &DataType| {
             cast_with_options(array.as_ref(), target, &options).map_err(|error| match error {
-                // Arrow includes the overflowing row value in a cast error.
-                arrow_schema::ArrowError::CastError(_) => self.inexact(input.data_type()),
+                // Arrow includes row values in cast and precision errors.
+                arrow_schema::ArrowError::CastError(_)
+                | arrow_schema::ArrowError::InvalidArgumentError(_) => {
+                    self.inexact(input.data_type())
+                }
                 other => DataFusionError::from(other),
             })
         };
