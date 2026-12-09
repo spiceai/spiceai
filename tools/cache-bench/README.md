@@ -152,9 +152,7 @@ file 90 % of the time in its first quarter; a pick of `f` reads the newest
 committed file no lookup has read yet, class `fresh` (its age since the
 commit is recorded, `fresh_age`), and only when every file was read, one of
 the 16 newest, class `lookup`. So `fresh` is each file's first read whatever
-the write rate, and repeat reads of `f` count as `lookup`: `lookup` rows of
-`mix` results written before this change (when `fresh` was any read of the 16
-newest) are not comparable with later ones; sizes follow the recorded mix (62 %
+the write rate, and repeat reads of `f` count as `lookup`; sizes follow the recorded mix (62 %
 4–64 KiB, 35 % 64 KiB–1 MiB, 3 % 1–8 MiB), or 4–64 KiB with `--lookup-sizes
 small`. Analytical queries at `--query-rate` (0.5/s) read 4 runs of 1–16 MiB
 per file of their table, 8 in flight; class `query` is the whole query, class

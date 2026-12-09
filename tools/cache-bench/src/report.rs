@@ -964,11 +964,11 @@ fn write_path_section(o: &mut String, rows: &[&Row]) -> Result<()> {
         o,
         "Per phase: MiB inserted from uploads; queue-full MiB dropped by where (fill queue, write-through backlog full, \
          part of a block after a backlog gap, other); the backlog at the phase's end and its peak; upload-lane waits; \
-         commit → last block inserted; `fresh` first reads: count, file age at the read, and how many reached the store.\n"
+         commit → last block inserted (n of the phase's committed uploads, so a falling n shows slow uploads dropping out); `fresh` first reads: count, file age at the read, and how many reached the store.\n"
     )?;
     writeln!(
         o,
-        "| group | phase | arm | rep | inserted write MiB | dropped MiB fill/backlog/gap/other | backlog MiB end/peak | lane waits | commit→insert P50/P99 ms (n) | fresh n | fresh age P50/P99 ms | fresh from store |"
+        "| group | phase | arm | rep | inserted write MiB | dropped MiB fill/backlog/gap/other | backlog MiB end/peak | lane waits | commit→insert P50/P99 ms (n / uploads) | fresh n | fresh age P50/P99 ms | fresh from store |"
     )?;
     writeln!(o, "|{}", "---|".repeat(12))?;
     for r in lines {
@@ -981,6 +981,11 @@ fn write_path_section(o: &mut String, rows: &[&Row]) -> Result<()> {
                 .and_then(|c| c.get("fresh"))
                 .and_then(|f| f.get("n"))
                 .and_then(Value::as_u64);
+        let uploads =
+            r.v.get("classes")
+                .and_then(|c| c.get("upload"))
+                .and_then(|u| u.get("n"))
+                .and_then(Value::as_u64);
         let inserted =
             r.v.get("cache")
                 .and_then(|c| c.get("inserted_write_bytes"))
@@ -988,7 +993,7 @@ fn write_path_section(o: &mut String, rows: &[&Row]) -> Result<()> {
                 .unwrap_or(0);
         writeln!(
             o,
-            "| {} | {} | {} | {} | {:.0} | {:.0}/{:.0}/{:.0}/{:.0} | {:.0}/{:.0} | {} | {}/{} ({}) | {} | {}/{} | {} |",
+            "| {} | {} | {} | {} | {:.0} | {:.0}/{:.0}/{:.0}/{:.0} | {:.0}/{:.0} | {} | {}/{} ({}/{}) | {} | {}/{} | {} |",
             r.group(),
             r.s("phase"),
             r.arm(),
@@ -1004,6 +1009,7 @@ fn write_path_section(o: &mut String, rows: &[&Row]) -> Result<()> {
             ms(c2i.get("p50_ms").and_then(Value::as_f64)),
             ms(c2i.get("p99_ms").and_then(Value::as_f64)),
             c2i.get("n").and_then(Value::as_u64).unwrap_or(0),
+            uploads.map_or("–".to_string(), |n| n.to_string()),
             fresh.map_or("–".to_string(), |n| n.to_string()),
             ms(age.and_then(|a| a.get("p50_ms")).and_then(Value::as_f64)),
             ms(age.and_then(|a| a.get("p99_ms")).and_then(Value::as_f64)),
@@ -1604,8 +1610,9 @@ mod tests {
         v["fresh_age"] = json!({"n": 900, "p50_ms": 2.25, "p99_ms": 9.0});
         v["fresh_store_reads"] = json!(880);
         v["classes"]["fresh"] = v["classes"]["lookup"].clone();
+        v["classes"]["upload"] = json!({"n": 1500});
         let text = render_lines(&[v.to_string()]).expect("render");
-        let row = "| warm | base | rep0 | 100 | 5/30/10/2 | 3/256 | 7 | 1.50/40.00 (1200) |";
+        let row = "| warm | base | rep0 | 100 | 5/30/10/2 | 3/256 | 7 | 1.50/40.00 (1200/1500) |";
         assert!(text.contains("## Write path"), "{text}");
         assert!(text.contains(row), "{text}");
         assert!(text.contains("| 2.25/9.00 | 880 |"), "{text}");

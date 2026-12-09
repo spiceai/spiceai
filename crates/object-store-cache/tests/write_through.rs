@@ -2150,6 +2150,60 @@ async fn write_path_diagnostics_split_drops_by_site() {
     );
 }
 
+/// Each queue-full drop site counts exactly its own bytes. With a two-block
+/// backlog and entry writes stalled: a part of three blocks never fits, so
+/// the backlog site drops it whole and nothing is cut short; a half-block
+/// part, then a three-block part, then a one-block part drops the big part at
+/// the backlog, and the half block the gap cuts plus the half block that
+/// follows it at the after-gap site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_path_drop_sites_count_exact_bytes() {
+    let block: u64 = 64 * 1024;
+    let cases: [(&str, &[u64], u64, u64); 2] = [
+        ("whole", &[3 * block], 3 * block, 0),
+        ("cut", &[block / 2, 3 * block, block], 3 * block, block),
+    ];
+    for (name, sizes, backlog, after_gap) in cases {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+        let gated = Arc::new(FaultStore::new(slabs));
+        gated.gate_puts.store(true, Ordering::SeqCst);
+        let cache = testing::with_block_store(
+            config(tmp.path()),
+            Tuning {
+                block_bytes: block,
+                max_get_bytes: 8 * block,
+                write_through_backlog_bytes: 2 * block,
+                ..Tuning::default()
+            },
+            Arc::clone(&gated) as Arc<dyn BlockStore>,
+        )
+        .expect("cache");
+        let store = Arc::new(UploadStore::default());
+        let cached = wrap(&cache, &store);
+        let p = Path::from(format!("t/{name}.vortex"));
+        let parts: Vec<Bytes> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| data(200 + i as u64, *n))
+            .collect();
+        let mut up = upload_parts(&cached, &p, &parts).await;
+        up.complete().await.expect("complete");
+        gated.open_gate();
+        cache.wait_idle().await;
+        let d = testing::take_write_path(&cache);
+        assert_eq!(
+            (
+                d.dropped_backlog_full_bytes,
+                d.dropped_partial_after_gap_bytes
+            ),
+            (backlog, after_gap),
+            "{name}: {d:?}"
+        );
+        assert_eq!(d.dropped_fill_queue_bytes, 0, "{name}: {d:?}");
+    }
+}
+
 /// With entry writes stalled and room in the backlog, an upload of more
 /// blocks than the upload lane holds waits for the lane, and the waits are
 /// counted; nothing is dropped.

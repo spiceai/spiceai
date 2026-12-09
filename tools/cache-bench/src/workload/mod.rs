@@ -187,7 +187,7 @@ pub struct Common {
 }
 
 impl Common {
-    fn tuning(&self) -> Tuning {
+    fn tuning(&self) -> Result<Tuning> {
         let mut t = Tuning {
             block_bytes: self.block_kib * KIB,
             slab_bytes: self.slab_mib.map(|m| m * MIB),
@@ -200,7 +200,9 @@ impl Common {
             ..Tuning::default()
         };
         if let Some(m) = self.write_through_backlog_mib {
-            t.write_through_backlog_bytes = m * MIB;
+            t.write_through_backlog_bytes = m.checked_mul(MIB).with_context(|| {
+                format!("--write-through-backlog-mib {m} is too large: it must fit in bytes (u64)")
+            })?;
         }
         if let Some(n) = self.write_queue {
             t.write_queue = n;
@@ -215,7 +217,7 @@ impl Common {
         if self.canary == Canary::SlowRead {
             t.read_hook = Some(ReadHook(Arc::new(plant_slow_read)));
         }
-        t
+        Ok(t)
     }
 
     fn knobs(&self) -> Value {
@@ -736,7 +738,7 @@ impl Env {
     /// Cayenne does; returns the seconds the open took.
     async fn attach(&mut self) -> Result<f64> {
         let t = Instant::now();
-        let cache = open_cache(&self.cache_dir, self.disk_bytes, self.common.tuning()).await?;
+        let cache = open_cache(&self.cache_dir, self.disk_bytes, self.common.tuning()?).await?;
         let secs = t.elapsed().as_secs_f64();
         let binding = cayenne::disk_cache::DiskCacheBinding::new(
             Arc::clone(&cache),
@@ -1373,7 +1375,11 @@ mod tests {
         let parse = |extra: &[&str]| {
             let mut argv = vec!["t"];
             argv.extend_from_slice(extra);
-            Cli::try_parse_from(argv).expect("arguments").c.tuning()
+            Cli::try_parse_from(argv)
+                .expect("arguments")
+                .c
+                .tuning()
+                .expect("tuning")
         };
         let t = parse(&[
             "--write-through-backlog-mib",
@@ -1394,5 +1400,12 @@ mod tests {
         );
         assert_eq!(t.write_queue, shipped.write_queue);
         assert_eq!(t.concurrent_writes, shipped.concurrent_writes);
+        let huge = (u64::MAX / MIB + 1).to_string();
+        let err = Cli::try_parse_from(["t", "--write-through-backlog-mib", &huge])
+            .expect("arguments")
+            .c
+            .tuning()
+            .expect_err("overflow");
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }
