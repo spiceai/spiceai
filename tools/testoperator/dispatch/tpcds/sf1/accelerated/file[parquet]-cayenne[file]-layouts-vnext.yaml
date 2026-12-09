@@ -1,5 +1,7 @@
 # file[parquet]-cayenne[file]-layouts.yaml on `cayenne_vnext` (bench only).
-# Layouts with `partition` are left out: `cayenne_vnext` refuses `partition_by`.
+# Every layout of that file runs here, `partition` included: under
+# `cayenne_vnext` a partitioned acceleration is one table whose files record
+# their key.
 schedule: weekly
 tests:
   bench:
@@ -12,4 +14,6 @@ tests:
     - primary_key,indexes
     - sort,time_column
     - cluster
+    - partition
     - primary_key,indexes,sort,time_column
+    - primary_key,indexes,sort,time_column,partition

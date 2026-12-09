@@ -2085,6 +2085,29 @@ impl AcceleratedTable {
                         }
                         (result, _) => result,
                     };
+                    // A write's outcome could not be learned, so the table
+                    // refuses every write and query until it is reloaded, and
+                    // nothing it had not saved can be saved any more: its close
+                    // fails, whatever the error. None of those changes was
+                    // acknowledged to its source or its writer, and the table
+                    // that replaces this one reads what its catalog committed,
+                    // so the failure is expected, and failing the drain would
+                    // keep the dataset fenced until a restart. A close that
+                    // fails while every table still serves keeps the failure.
+                    let storage_result = match storage_result {
+                        Err(error)
+                            if write::dual_write::cayenne_refuses_work_until_reload(
+                                &accelerator,
+                            )
+                            .await =>
+                        {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is reopened from what its location committed, so the changes it had not saved are dropped: {error}"
+                            );
+                            Ok(())
+                        }
+                        result => result,
+                    };
                     // The accelerator's own background maintenance — compaction,
                     // sweeps, checkpoints — is not a change producer, so nothing
                     // above stops it, and the generation that replaces this one

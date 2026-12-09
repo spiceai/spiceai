@@ -93,6 +93,7 @@ pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
+pub(crate) mod hand_over;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod lookup_index;
@@ -108,6 +109,7 @@ pub(crate) mod on_conflict;
 pub mod orphan_sweep;
 pub(crate) mod overwrite;
 pub(crate) mod overwrite_postpass;
+pub mod partition_key;
 pub mod partitioned_wal;
 pub(crate) mod pk_deletion_mode;
 pub(crate) mod pk_index;
@@ -152,6 +154,7 @@ pub use compaction::{
     set_compaction_runtime_env, set_compaction_runtime_handle,
 };
 pub use context::CayenneContext;
+pub use hand_over::WritePermit;
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
     clear_global_mem_tier_pool_account, global_mem_tier_pool_account_bytes, global_mem_tier_total,
@@ -250,6 +253,23 @@ pub enum Error {
     /// An accelerator option is incompatible with the table schema.
     #[snafu(display("Invalid configuration for table '{table}': {message}"))]
     InvalidConfiguration { table: String, message: String },
+
+    /// A table is opened with a partition key other than the one it records.
+    /// The accelerator words it for the dataset; this text names the table.
+    #[snafu(display(
+        "Failed to open table '{table}': its files are partitioned by [{}], but it is configured to partition by [{}]. A table's partition key cannot change in place, so the table must be rebuilt with the new key",
+        stored.join(", "),
+        configured.join(", ")
+    ))]
+    PartitionKeyChanged {
+        table: String,
+        /// The key the table records, as `partition_by` entries
+        /// ([`crate::metadata::partition_by_entry`]); empty when it has none.
+        stored: Vec<String>,
+        /// The key it was opened with, as `partition_by` entries; empty when it
+        /// has none.
+        configured: Vec<String>,
+    },
 
     /// A `mode: memory` (in-RAM) table reached its configured memory limit. Memory
     /// mode never spills to disk, so the write is rejected rather than silently

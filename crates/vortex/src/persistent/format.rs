@@ -309,6 +309,25 @@ pub struct WriteShardConfig {
     /// of leaving one encoder the remainder. Bounds read off the rows being
     /// rewritten keep their split however the rows fall.
     pub range_bounds_estimated: bool,
+    /// The table's partition key: one expression per field, each written over
+    /// the table's columns. When set, every file the write produces holds rows of
+    /// exactly one value of the key, and the write observer receives that value
+    /// with the file (see [`crate::VortexWriteObserver::file_written`]). Each
+    /// open file has an encoder of its own, so `max_open_partition_files`, not
+    /// `write_concurrency`, is the write's encode fan-out, and the shard key
+    /// does not apply.
+    pub partition_by: Vec<datafusion_expr::Expr>,
+    /// Most partition files a write keeps open or finishing at once: its
+    /// concurrent encoders, which bound its encode and upload buffers. A caller
+    /// that budgets encoders across writes sets it to the encoders this write
+    /// was granted. At least 1; read only with `partition_by`.
+    pub max_open_partition_files: usize,
+    /// Most bytes of rows a write holds in memory, reserved from its memory
+    /// pool, for keys that arrive when `max_open_partition_files` are open, so a
+    /// write that interleaves more keys than that still writes each key in
+    /// large pieces rather than a file per key per batch. 0 holds none. Read
+    /// only with `partition_by`.
+    pub max_buffered_partition_bytes: usize,
 }
 
 /// Vortex implementation of a `DataFusion` [`FileFormat`].
@@ -906,21 +925,54 @@ impl VortexFormat {
     }
 
     /// Resolve the programmatic [`WriteShardConfig`] into a [`ShardSpec`] for
-    /// the write schema. `None` / `write_concurrency <= 1` ⇒ `Single`; an empty
-    /// key list ⇒ `RoundRobin`; otherwise `Hash` on the named columns. Unknown
-    /// column names fall back to `RoundRobin` rather than failing the write.
-    fn build_shard_spec(&self, schema: &SchemaRef, target_partitions: usize) -> ShardSpec {
+    /// the write schema. A partition key ⇒ `Partitioned`; `None` /
+    /// `write_concurrency <= 1` ⇒ `Single`; an empty key list ⇒ `RoundRobin`;
+    /// otherwise `Hash` on the named columns. Unknown shard key column names
+    /// fall back to `RoundRobin` rather than failing the write, since sharding
+    /// only spreads the encode; a partition key that does not plan over the
+    /// write schema fails the write, since its files would not be split by key.
+    fn build_shard_spec(
+        &self,
+        schema: &SchemaRef,
+        target_partitions: usize,
+    ) -> DFResult<ShardSpec> {
         let Some(write_shard) = self.write_shard.as_ref() else {
-            return ShardSpec::Single;
+            return Ok(ShardSpec::Single);
         };
+        if !write_shard.partition_by.is_empty() {
+            let df_schema = datafusion_common::DFSchema::try_from(Arc::clone(schema))?;
+            let props = datafusion_expr::execution_props::ExecutionProps::new();
+            let exprs = write_shard
+                .partition_by
+                .iter()
+                .map(|expr| {
+                    datafusion_physical_expr::create_physical_expr(
+                        expr,
+                        &df_schema,
+                        &props,
+                        &datafusion_expr::physical_planning_context::PhysicalPlanningContext::default(),
+                    )
+                    .map_err(|e| {
+                        internal_datafusion_err!(
+                            "Failed to plan the partition expression '{expr}' over the written columns: {e}"
+                        )
+                    })
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            return Ok(ShardSpec::Partitioned {
+                exprs,
+                max_open_files: write_shard.max_open_partition_files.max(1),
+                max_buffered_bytes: write_shard.max_buffered_partition_bytes,
+            });
+        }
         let partitions = write_shard
             .write_concurrency
             .clamp(1, target_partitions.max(1));
         if partitions <= 1 {
-            return ShardSpec::Single;
+            return Ok(ShardSpec::Single);
         }
         if write_shard.shard_key_columns.is_empty() {
-            return ShardSpec::RoundRobin(partitions);
+            return Ok(ShardSpec::RoundRobin(partitions));
         }
         let mut exprs: Vec<PhysicalExprRef> =
             Vec::with_capacity(write_shard.shard_key_columns.len());
@@ -936,7 +988,7 @@ impl VortexFormat {
                     "Vortex write shard key column not found in output schema; \
                      falling back to round-robin sharding (files will not be key-clustered)"
                 );
-                return ShardSpec::RoundRobin(partitions);
+                return Ok(ShardSpec::RoundRobin(partitions));
             }
         }
         // Range-partition when the caller supplied bounds: same row-wise split
@@ -950,20 +1002,20 @@ impl VortexFormat {
             && !bounds.is_empty()
             && let Some(expr) = exprs.first()
         {
-            return ShardSpec::Range {
+            return Ok(ShardSpec::Range {
                 expr: Arc::clone(expr),
                 hash_exprs: exprs,
                 bounds: bounds.clone(),
                 partitions,
                 run_sort_bytes: self.shard_run_sort_bytes(write_shard),
                 hash_fallback: write_shard.range_bounds_estimated,
-            };
+            });
         }
-        ShardSpec::Hash {
+        Ok(ShardSpec::Hash {
             exprs,
             partitions,
             run_sort_bytes: self.shard_run_sort_bytes(write_shard),
-        }
+        })
     }
 }
 
@@ -1230,7 +1282,7 @@ impl FileFormat for VortexFormat {
 
         let schema = Arc::clone(conf.output_schema());
         let target_partitions = state.config().target_partitions().max(1);
-        let shard_spec = self.build_shard_spec(&schema, target_partitions);
+        let shard_spec = self.build_shard_spec(&schema, target_partitions)?;
         let sink = Arc::new(VortexSink::new(
             conf,
             schema,
@@ -2121,6 +2173,7 @@ mod tests {
             range_bounds,
             run_sort_bytes: None,
             range_bounds_estimated: false,
+            ..WriteShardConfig::default()
         })
     }
 
@@ -2129,7 +2182,7 @@ mod tests {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         let format = VortexFormat::new(VortexSession::default());
         assert!(matches!(
-            format.build_shard_spec(&schema, 8),
+            format.build_shard_spec(&schema, 8).expect("shard spec"),
             ShardSpec::Single
         ));
     }
@@ -2138,7 +2191,10 @@ mod tests {
     fn build_shard_spec_clamps_write_concurrency_to_target_partitions() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         // Asking for 100 shards with target_partitions=4 must clamp to 4.
-        match shard_format(100, &["k"]).build_shard_spec(&schema, 4) {
+        match shard_format(100, &["k"])
+            .build_shard_spec(&schema, 4)
+            .expect("shard spec")
+        {
             ShardSpec::Hash { partitions, .. } => assert_eq!(partitions, 4),
             _ => panic!("expected Hash with clamped partitions=4"),
         }
@@ -2149,7 +2205,9 @@ mod tests {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         // write_concurrency 8 but target_partitions 1 → clamp to 1 → Single.
         assert!(matches!(
-            shard_format(8, &["k"]).build_shard_spec(&schema, 1),
+            shard_format(8, &["k"])
+                .build_shard_spec(&schema, 1)
+                .expect("shard spec"),
             ShardSpec::Single
         ));
     }
@@ -2158,7 +2216,9 @@ mod tests {
     fn build_shard_spec_no_keys_is_round_robin() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         assert!(matches!(
-            shard_format(4, &[]).build_shard_spec(&schema, 8),
+            shard_format(4, &[])
+                .build_shard_spec(&schema, 8)
+                .expect("shard spec"),
             ShardSpec::RoundRobin(4)
         ));
     }
@@ -2169,7 +2229,10 @@ mod tests {
     fn build_shard_spec_bounds_select_range() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         let bounds = vec![ScalarValue::Int64(Some(10)), ScalarValue::Int64(Some(20))];
-        match shard_format_with_bounds(3, &["k"], Some(bounds)).build_shard_spec(&schema, 8) {
+        match shard_format_with_bounds(3, &["k"], Some(bounds))
+            .build_shard_spec(&schema, 8)
+            .expect("shard spec")
+        {
             ShardSpec::Range {
                 partitions, bounds, ..
             } => {
@@ -2190,7 +2253,10 @@ mod tests {
             ("j", arrow_schema::DataType::Int64),
         ]);
         let bounds = vec![ScalarValue::Int64(Some(10))];
-        match shard_format_with_bounds(2, &["k", "j"], Some(bounds)).build_shard_spec(&schema, 8) {
+        match shard_format_with_bounds(2, &["k", "j"], Some(bounds))
+            .build_shard_spec(&schema, 8)
+            .expect("shard spec")
+        {
             ShardSpec::Range {
                 expr, hash_exprs, ..
             } => {
@@ -2219,7 +2285,9 @@ mod tests {
     fn build_shard_spec_key_without_bounds_hashes() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         assert!(matches!(
-            shard_format_with_bounds(4, &["k"], None).build_shard_spec(&schema, 8),
+            shard_format_with_bounds(4, &["k"], None)
+                .build_shard_spec(&schema, 8)
+                .expect("shard spec"),
             ShardSpec::Hash { .. }
         ));
     }
@@ -2230,7 +2298,9 @@ mod tests {
         // "missing" is absent from the schema → degrade to round-robin (warns),
         // never silently produce a Hash over a bogus column.
         assert!(matches!(
-            shard_format(4, &["missing"]).build_shard_spec(&schema, 8),
+            shard_format(4, &["missing"])
+                .build_shard_spec(&schema, 8)
+                .expect("shard spec"),
             ShardSpec::RoundRobin(4)
         ));
     }
@@ -2242,7 +2312,10 @@ mod tests {
             ("d_id", arrow_schema::DataType::Int64),
             ("payload", arrow_schema::DataType::Utf8),
         ]);
-        match shard_format(4, &["w_id", "d_id"]).build_shard_spec(&schema, 8) {
+        match shard_format(4, &["w_id", "d_id"])
+            .build_shard_spec(&schema, 8)
+            .expect("shard spec")
+        {
             ShardSpec::Hash {
                 exprs, partitions, ..
             } => {
@@ -2256,6 +2329,57 @@ mod tests {
             }
             _ => panic!("expected Hash over the composite key"),
         }
+    }
+
+    /// A partition key selects the per-key split whatever the concurrency, and
+    /// plans its expressions over the written columns by name.
+    #[test]
+    fn build_shard_spec_partition_key_selects_partitioned() {
+        let schema = schema_with(&[
+            ("payload", arrow_schema::DataType::Utf8),
+            ("tenant", arrow_schema::DataType::Utf8),
+        ]);
+        let format =
+            VortexFormat::new(VortexSession::default()).with_write_shard(WriteShardConfig {
+                write_concurrency: 1,
+                partition_by: vec![datafusion_expr::col("tenant")],
+                max_open_partition_files: 0,
+                ..WriteShardConfig::default()
+            });
+        match format.build_shard_spec(&schema, 8).expect("shard spec") {
+            ShardSpec::Partitioned {
+                exprs,
+                max_open_files,
+                max_buffered_bytes: _,
+            } => {
+                assert_eq!(exprs.len(), 1);
+                assert_eq!(exprs[0].to_string(), "tenant@1");
+                assert_eq!(max_open_files, 1, "the bound is at least one file");
+            }
+            other => panic!("expected Partitioned, got {other:?}"),
+        }
+    }
+
+    /// A partition key that names a column the write does not have fails the
+    /// write: its files would not be split by key.
+    #[test]
+    fn build_shard_spec_unplannable_partition_key_fails() {
+        let schema = schema_with(&[("payload", arrow_schema::DataType::Utf8)]);
+        let format =
+            VortexFormat::new(VortexSession::default()).with_write_shard(WriteShardConfig {
+                partition_by: vec![datafusion_expr::col("tenant")],
+                max_open_partition_files: 8,
+                ..WriteShardConfig::default()
+            });
+        let error = format
+            .build_shard_spec(&schema, 8)
+            .expect_err("a partition key over a missing column must fail");
+        assert!(
+            error.to_string().contains(
+                "Failed to plan the partition expression 'tenant' over the written columns"
+            ),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
