@@ -231,7 +231,7 @@ mod tests {
         let target = DataType::Decimal128(10, 2);
         let schema = Arc::new(Schema::new(vec![Field::new(
             "amount",
-            captured.clone(),
+            captured,
             true,
         )]));
         let expression = ExactDecimalCast::new(
