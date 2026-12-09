@@ -28029,7 +28029,11 @@ impl CayenneTableProvider {
                     Err(e) => {
                         tracing::warn!(
                             table = table.table_metadata.table_name.as_str(),
-                            "Auto-checkpoint of inline memtable failed: {e}"
+                            "{}",
+                            super::inline_flush::checkpoint_failed_warning(
+                                &table.table_metadata.table_name,
+                                &e
+                            )
                         );
                         true
                     }
@@ -46842,8 +46846,11 @@ impl CayenneTableProvider {
             {
                 Ok(Some(registered)) if registered == sequence_number => {
                     tracing::warn!(
-                        "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
-                        self.table_metadata.table_name
+                        "{}",
+                        super::inline_flush::flush_committed_despite_error_warning(
+                            &self.table_metadata.table_name,
+                            &error
+                        )
                     );
                 }
                 Ok(_) => {
@@ -46983,8 +46990,11 @@ impl CayenneTableProvider {
             match self.inline_entries_remaining(&capture.entry_ids).await {
                 Ok(0) => {
                     tracing::warn!(
-                        "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
-                        self.table_metadata.table_name
+                        "{}",
+                        super::inline_flush::flush_committed_despite_error_warning(
+                            &self.table_metadata.table_name,
+                            &error
+                        )
                     );
                 }
                 Ok(remaining) if remaining == capture.entry_ids.len() => {

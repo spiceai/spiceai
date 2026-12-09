@@ -172,12 +172,12 @@ pub enum CatalogError {
     NotImplemented { function: String },
 
     #[snafu(display(
-        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source."
+        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source. A `sink` dataset has no source, so clearing deletes its rows: run the version of Spice that wrote them instead, or restore a backup."
     ))]
     SchemaMismatch { table: String },
 
     #[snafu(display(
-        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. See: https://spiceai.org/docs/components/data-accelerators"
+        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. A `sink` dataset has no source, so clearing deletes its rows: upgrade Spice instead, or restore a backup. See: https://spiceai.org/docs/components/data-accelerators"
     ))]
     IncompatibleSchemaVersion { found: i64, supported: i64 },
 

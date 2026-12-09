@@ -17,12 +17,32 @@ limitations under the License.
 //! The inline flush: moving the rows held inline in the metastore into a
 //! Vortex data file. The flush itself is
 //! [`super::table::CayenneTableProvider::checkpoint_inlined_data`]; this module
-//! holds the gates a test uses to stop a flush at one of its steps.
+//! holds the gates a test uses to stop a flush at one of its steps, and the
+//! texts of the warnings a flush logs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
+
+/// The warning for a flush whose commit reported an error although it
+/// committed: its rows are in the data file and no longer buffered.
+pub(crate) fn flush_committed_despite_error_warning(
+    dataset: &str,
+    error: &impl std::fmt::Display,
+) -> String {
+    format!(
+        "Dataset '{dataset}': moving recently written rows into a data file reported an error, but the move completed, so every row is stored exactly once and no action is needed. If this message repeats, check the free space and health of the volume that holds the dataset's acceleration. Cause: {error}"
+    )
+}
+
+/// The warning for an automatic checkpoint pass that failed: the rows it was
+/// moving stay buffered, and the next write starts another pass.
+pub(crate) fn checkpoint_failed_warning(dataset: &str, error: &impl std::fmt::Display) -> String {
+    format!(
+        "Dataset '{dataset}': failed to move recently written rows into data files, so they stay in the dataset's write buffer, where queries still read them; Spice retries on the next write. If this message repeats, check the free space and health of the volume that holds the dataset's acceleration. See: https://spiceai.org/docs/components/data-accelerators Cause: {error}"
+    )
+}
 
 /// A step of an inline flush, or of the automatic checkpoint pass that runs
 /// it, a test can hold it in
@@ -144,5 +164,26 @@ impl InlineFlushHold {
     /// Returns an error when the table was dropped first.
     pub async fn wait_until_encoding(&mut self) -> Result<(), watch::error::RecvError> {
         self.wait_until_reached().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checkpoint_failed_warning, flush_committed_despite_error_warning};
+
+    #[test]
+    fn the_committed_despite_error_warning_names_the_dataset_and_says_no_action_is_needed() {
+        assert_eq!(
+            flush_committed_despite_error_warning("otel_logs", &"disk I/O error"),
+            "Dataset 'otel_logs': moving recently written rows into a data file reported an error, but the move completed, so every row is stored exactly once and no action is needed. If this message repeats, check the free space and health of the volume that holds the dataset's acceleration. Cause: disk I/O error"
+        );
+    }
+
+    #[test]
+    fn the_checkpoint_failed_warning_names_the_dataset_its_impact_and_the_docs() {
+        assert_eq!(
+            checkpoint_failed_warning("otel_logs", &"database or disk is full"),
+            "Dataset 'otel_logs': failed to move recently written rows into data files, so they stay in the dataset's write buffer, where queries still read them; Spice retries on the next write. If this message repeats, check the free space and health of the volume that holds the dataset's acceleration. See: https://spiceai.org/docs/components/data-accelerators Cause: database or disk is full"
+        );
     }
 }
