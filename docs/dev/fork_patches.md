@@ -116,14 +116,14 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `e9c2f4d85232c705faa002feeda6f91b14b8b2e6` | `spiceai-55` |
+| [datafusion](#datafusion) | `94cf16c4038eadd2452cd6f8bf383100b22ef8f8` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `9aaad84db93327729964c647345a91da0d1d5943` | `spiceai-0.11.0-df-55` |
+| [iceberg-rust](#iceberg-rust) | `e346482a8afec23659874ad51d110332e51facda` | `spiceai-0.11.0-df-55` |
 | [llama.cpp](#llamacpp) | `75f065a6a4942bef1b1bf5bdef459102c98204e1` | `spiceai-v1.1.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -271,7 +271,13 @@ quoted identifier as an escape. On top of #320, #316 applies a lifted `HAVING` t
 scalar subquery, #317 refuses `count(DISTINCT t.*)`, #322 refuses `count(t.*)` on the nullable side of an
 outer join, #323 keeps the preserved rows of a NATURAL outer join with no common column, and #324 backports
 apache/datafusion#27583, which turns off the memory-limited fallback of `NestedLoopJoinExec`; none of these
-changes a manifest, and the pin is #324's commit (`e9c2f4d85232c705faa002feeda6f91b14b8b2e6`).
+changes a manifest. On top of #324, #325 groups on dictionary columns through their keys, sorts
+`approx_percentile_cont`'s batches with a radix sort, keeps every group findable after `GroupValuesColumn`
+emits its first groups, and keeps statistics through a cast that only changes dictionary encoding; it adds
+`half` to `functions-aggregate-common`'s manifest and two benches to it and `functions-aggregate`'s. On top
+of #325, #326 backports apache/datafusion#24891, which keeps a spilling `RepartitionExec` from waiting
+forever when its spill pool holds two open files. The pin is #326's commit
+(`94cf16c4038eadd2452cd6f8bf383100b22ef8f8`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -435,6 +441,11 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | SQL planning: the planner records the relations an outer join can fill with NULLs (the nullable side of LEFT, RIGHT and FULL joins and the function side of `LEFT JOIN LATERAL`) and refuses `count(t.*)` and its window form on such a relation (`sql/src/select.rs`, `query.rs`, `planner.rs`, `expr/function.rs`; spiceai/datafusion#322) | `count(t.*)` is planned as `count(1)`, so it counts the rows the join fills with NULLs for `t`: an `a` row with no `b` row counts 1 where it counts 0 | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::count_of_a_wildcard_on_the_nullable_side_of_an_outer_join_is_refused`; in the fork, the `count_wildcard` cases in `aggregate.slt` |
 | SQL planning: a NATURAL join whose sides share no column name joins `ON true` for every join type but inner, which stays a cross join (`sql/src/relation/join.rs`; spiceai/datafusion#323) | Every such join is planned as a CROSS JOIN: a NATURAL LEFT, RIGHT or FULL join with an empty side returns no rows, and a NATURAL semi or anti join returns both sides' columns, one row per pair | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_natural_outer_join_with_no_common_column_keeps_its_preserved_rows`; in the fork, `natural_join_no_common_columns.slt` and `sql/tests/sql_integration.rs::natural_join_without_common_columns` |
 | `NestedLoopJoinExec` has no memory-limited (spilling) fallback: a build side over the memory limit fails with `ResourcesExhausted` (`ENABLE_MEMORY_LIMITED_EXECUTION = false` in `physical-plan/src/joins/nested_loop_join.rs`; backport of apache/datafusion#27583; spiceai/datafusion#324) | Spice always sets a memory limit and allows temporary files, so a nested loop join whose build side exceeds the free part of the pool takes the fallback. On `DataFusion` 55 that fallback can run the build side twice (a panic on a `RepartitionExec`, lost rows from file scans), emit wrong unmatched rows for a LEFT-type join over several probe partitions, drop unmatched probe rows after the last chunk, and overrun the limit | silent (wrong data / panic) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_nested_loop_join_over_the_memory_limit_fails_instead_of_spilling`; in the fork, `nested_loop_join_spill.slt` and `nested_loop_join.rs::test_nlj_memory_limited_execution_is_disabled` |
+| GROUP BY over dictionary columns groups on their keys: a dictionary column is a `GroupValuesColumn` column type (backports of apache/datafusion#23187, #24418, #25238, #25185 and #25652, in `56.0.0`), a GROUP BY on one dictionary column goes through a key-to-group table (port of apache/datafusion#27272), and a GROUP BY of dictionary and integer columns packs into one integer key (spiceai/datafusion#325) | A GROUP BY over Cayenne's dictionary-encoded string columns hashes and compares each row's value instead of its key | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
+| `approx_percentile_cont` and `approx_median` sort each batch with a radix sort where one can pay (`tdigest::sort_total_order`; spiceai/datafusion#325) | Each batch update falls back to the comparison sort | silent (perf) | **GAP** — a perf-only row; in the fork, the comparison-sort reference test checks the answers match |
+| `GroupValuesColumn`'s `EmitTo::First` keeps every remaining group findable (fork fix for apache/datafusion#25233, which upstream has not fixed; spiceai/datafusion#325) | Compacting the collision lists after an emit can overwrite a list not yet visited, so two keys claim one group and later rows are aggregated into the wrong group | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::group_values_column_keeps_every_group_after_emitting_its_first_groups`; in the fork, `emit_first_keeps_groups_that_share_a_hash` |
+| Statistics through a cast that only changes dictionary encoding keep NULL and distinct counts, bounds and a byte-size estimate, exact only where the keys index every value; projection statistics recognise a lossless cast by the input schema (backport of apache/datafusion#25517, in `56.0.0`; spiceai/datafusion#325) | Losing all of it drops a column's statistics at such a cast, so plans that read them get worse. Losing only the exactness restriction would let an exact statistic answer a `COUNT` over a cast that runs out of keys | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
+| A spilling `RepartitionExec` whose spill pool holds two open files reads whichever file has the next batch (`SpillPoolReader` in `physical-plan/src/spill/spill_pool.rs`; backport of apache/datafusion#24891; spiceai/datafusion#326) | When two input tasks spill to one output partition at once, the reader waits on the oldest file for a batch that sits in the newer one, and the writers wait for the reader: the query or Cayenne compaction pass never finishes and returns no error, and the refreshes queued behind a compaction pass stop with it | silent (hang) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_spilling_repartition_finishes_when_two_inputs_spill_at_once`; in the fork, `memory_limit::repartition_mem_limit` and `spill_pool.rs`'s scenario fuzzer |
 
 ## arrow-rs
 
@@ -704,6 +715,7 @@ upstream's new REST auth API.
 | Parallel file scanning with eager task bucketing (fork PR #43) | Iceberg scans lose file-level parallelism | silent (perf) | **GAP** |
 | A successful REST catalog response that fails to parse is left out of the error (fork PR #62) | A `loadTable` answer that fails to parse copies its whole body, with the storage credentials it vends in `config`, into the error that becomes the dataset status, the `/v1/datasets?status=true` response and the log line; a token response does the same with its access token | silent (credential exposure) | `crates/data_components/src/iceberg/catalog/rest/catalog.rs::response_errors::a_load_table_answer_that_fails_to_parse_leaves_its_credentials_out_of_the_error`; the token response by the fork's `auth::oauth2::tests::test_a_token_response_that_fails_to_parse_leaves_the_token_out_of_the_error` |
 | A REST catalog checks each endpoint its `GET /v1/config` response substitutes (`uri`, `oauth2-server-uri`) with an `EndpointOverrideCheck` before using it (`RestCatalogBuilder::with_endpoint_override_check`, fork PR #63) | A REST catalog's `/v1/config` override can send every later catalog request, with the catalog's bearer token or OAuth2 client credentials, to a private, loopback, or link-local address, and an error body from that address becomes the dataset status | silent (credential exposure) | `crates/runtime/src/catalogconnector/iceberg.rs::tests::config_endpoint_override::a_catalog_uri_override_to_an_internal_host_is_refused_without_a_request`, with `…::a_token_endpoint_override_to_an_internal_host_is_refused_without_a_request`, `…::a_token_endpoint_default_to_an_internal_host_is_refused_without_a_request` and `…::a_catalog_uri_override_naming_an_internal_host_is_refused_without_a_request`; the hook is compile-guarded by `get_rest_catalog`, which calls it, and guarded by the fork's `catalog::tests::test_endpoint_override_check_is_asked_about_each_changed_endpoint` and `…::test_endpoint_override_check_refusal_fails_before_any_request_to_the_endpoint` |
+| A REST catalog renews its OAuth2 client-credentials token before the `expires_in` the token endpoint gave, a tenth of the lifetime and at most 5 minutes early, and keeps the current token while a renewal fails before it expires (fork PR #64) | A catalog configured with `iceberg_oauth2_credential` keeps its first token: once it expires (after one hour for Databricks Unity Catalog), every catalog refresh, table load and DDL fails with `403`/`401` until `spiced` restarts | silent (catalog failure) | `crates/runtime/src/catalogconnector/iceberg.rs::tests::oauth2_token_renewal::a_catalog_keeps_working_after_its_oauth2_token_expires`; the renewal window, renewal before expiry and the failed-renewal fallback by the fork's `auth::oauth2::tests::test_a_token_is_renewed_a_tenth_of_its_lifetime_and_at_most_five_minutes_before_it_expires`, `…::test_a_token_due_for_renewal_is_renewed_before_it_expires` and `…::test_a_failed_renewal_keeps_the_current_token_until_it_expires` |
 | `IcebergTableProvider::try_new` made public | No construction path from Spice | build | compile-guarded by `crates/data_components/src/iceberg/provider.rs`, which calls it |
 | `IcebergTableProvider::catalog` and `::table_ident` exposed (fork PR #49, on `spiceai-0.11.0-df-55`) | The Iceberg REST `loadTable` cannot load the table a provider reads, so no table can be served to an Iceberg client as itself | build | compile-guarded by `crates/runtime-http/src/v1/iceberg/passthrough.rs`, which calls both; what is served is guarded by `…::tests::an_iceberg_table_read_unchanged_is_served_as_itself` |
 | Extended file metadata (`FileIO::lister`, `FileMetadata::mode`) — **carries no code** | Nothing. Recorded so the next audit does not go looking: upstream moved opendal out of the core crate, and re-adding a `Lister` and an `EntryMode` there would put the dependency back and break every `Storage` impl. Spice reaches neither — its Hadoop catalog uses its own opendal `Operator::lister()` — so the commit on the branch is a README whitespace change kept for provenance | none | not applicable |
@@ -1035,7 +1047,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**78 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1233,7 +1245,9 @@ without becoming a flaky timing test:
     stops, and which a test here could count once one serves `ai` from a stub model;
     `datafusion`'s ordered final aggregate draining the groups left at end of input
     with one `EmitTo::All` (spiceai/datafusion#277; its partial half is upstream from
-    `55.3.0`), whose loss shows as TPC-DS Q78's runtime (`emitting_time`).
+    `55.3.0`), whose loss shows as TPC-DS Q78's runtime (`emitting_time`);
+    `datafusion`'s GROUP BY on dictionary keys, `approx_percentile_cont`'s radix sort, and the
+    statistics kept through a cast that only changes dictionary encoding (spiceai/datafusion#325).
 
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
