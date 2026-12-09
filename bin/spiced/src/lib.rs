@@ -1044,8 +1044,8 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         // the executor fetches the app definition from the scheduler — same
         // as `otel_config` above. Executors emit metrics through the cluster
         // on-demand reader and inherit attribution from the scheduler-side
-        // pipeline, so the empty-resource case here is consistent with the
-        // surrounding executor config flow.
+        // pipeline, so a resource without properties here is consistent with
+        // the surrounding executor config flow.
         let resource_attributes =
             telemetry_properties(telemetry_config.get().map(|c| &c.properties));
         let metric_prefix = telemetry_config.get().and_then(|c| c.metric_prefix.clone());
@@ -1833,13 +1833,9 @@ fn init_metrics(
         metric_prefix,
     } = init;
 
-    // Apply user-configured `runtime.telemetry.properties` as OpenTelemetry
-    // resource attributes so they appear as dimensions/tags on every metric
-    // exported by any of the readers attached below (Prometheus scrape,
-    // cluster on-demand OTLP, OTEL push). Standard env vars such as
-    // `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` are still merged in
-    // by `Resource::builder()`; explicit attributes here take precedence over
-    // env-derived ones with the same key.
+    // Every OTLP reader attached below (cluster on-demand, OTEL push) exports
+    // this resource; `exporter_resource` documents its precedence. The
+    // Prometheus scrape omits resource attributes (`without_target_info`).
     let mut provider_builder =
         SdkMeterProvider::builder().with_resource(exporter_resource(resource_attributes));
 
