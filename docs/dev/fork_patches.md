@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `e9c2f4d85232c705faa002feeda6f91b14b8b2e6` | `spiceai-55` |
+| [datafusion](#datafusion) | `94cf16c4038eadd2452cd6f8bf383100b22ef8f8` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -271,7 +271,13 @@ quoted identifier as an escape. On top of #320, #316 applies a lifted `HAVING` t
 scalar subquery, #317 refuses `count(DISTINCT t.*)`, #322 refuses `count(t.*)` on the nullable side of an
 outer join, #323 keeps the preserved rows of a NATURAL outer join with no common column, and #324 backports
 apache/datafusion#27583, which turns off the memory-limited fallback of `NestedLoopJoinExec`; none of these
-changes a manifest, and the pin is #324's commit (`e9c2f4d85232c705faa002feeda6f91b14b8b2e6`).
+changes a manifest. On top of #324, #325 groups on dictionary columns through their keys, sorts
+`approx_percentile_cont`'s batches with a radix sort, keeps every group findable after `GroupValuesColumn`
+emits its first groups, and keeps statistics through a cast that only changes dictionary encoding; it adds
+`half` to `functions-aggregate-common`'s manifest and two benches to it and `functions-aggregate`'s. On top
+of #325, #326 backports apache/datafusion#24891, which keeps a spilling `RepartitionExec` from waiting
+forever when its spill pool holds two open files. The pin is #326's commit
+(`94cf16c4038eadd2452cd6f8bf383100b22ef8f8`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -435,6 +441,11 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | SQL planning: the planner records the relations an outer join can fill with NULLs (the nullable side of LEFT, RIGHT and FULL joins and the function side of `LEFT JOIN LATERAL`) and refuses `count(t.*)` and its window form on such a relation (`sql/src/select.rs`, `query.rs`, `planner.rs`, `expr/function.rs`; spiceai/datafusion#322) | `count(t.*)` is planned as `count(1)`, so it counts the rows the join fills with NULLs for `t`: an `a` row with no `b` row counts 1 where it counts 0 | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::count_of_a_wildcard_on_the_nullable_side_of_an_outer_join_is_refused`; in the fork, the `count_wildcard` cases in `aggregate.slt` |
 | SQL planning: a NATURAL join whose sides share no column name joins `ON true` for every join type but inner, which stays a cross join (`sql/src/relation/join.rs`; spiceai/datafusion#323) | Every such join is planned as a CROSS JOIN: a NATURAL LEFT, RIGHT or FULL join with an empty side returns no rows, and a NATURAL semi or anti join returns both sides' columns, one row per pair | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_natural_outer_join_with_no_common_column_keeps_its_preserved_rows`; in the fork, `natural_join_no_common_columns.slt` and `sql/tests/sql_integration.rs::natural_join_without_common_columns` |
 | `NestedLoopJoinExec` has no memory-limited (spilling) fallback: a build side over the memory limit fails with `ResourcesExhausted` (`ENABLE_MEMORY_LIMITED_EXECUTION = false` in `physical-plan/src/joins/nested_loop_join.rs`; backport of apache/datafusion#27583; spiceai/datafusion#324) | Spice always sets a memory limit and allows temporary files, so a nested loop join whose build side exceeds the free part of the pool takes the fallback. On `DataFusion` 55 that fallback can run the build side twice (a panic on a `RepartitionExec`, lost rows from file scans), emit wrong unmatched rows for a LEFT-type join over several probe partitions, drop unmatched probe rows after the last chunk, and overrun the limit | silent (wrong data / panic) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_nested_loop_join_over_the_memory_limit_fails_instead_of_spilling`; in the fork, `nested_loop_join_spill.slt` and `nested_loop_join.rs::test_nlj_memory_limited_execution_is_disabled` |
+| GROUP BY over dictionary columns groups on their keys: a dictionary column is a `GroupValuesColumn` column type (backports of apache/datafusion#23187, #24418, #25238, #25185 and #25652, in `56.0.0`), a GROUP BY on one dictionary column goes through a key-to-group table (port of apache/datafusion#27272), and a GROUP BY of dictionary and integer columns packs into one integer key (spiceai/datafusion#325) | A GROUP BY over Cayenne's dictionary-encoded string columns hashes and compares each row's value instead of its key | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
+| `approx_percentile_cont` and `approx_median` sort each batch with a radix sort where one can pay (`tdigest::sort_total_order`; spiceai/datafusion#325) | Each batch update falls back to the comparison sort | silent (perf) | **GAP** — a perf-only row; in the fork, the comparison-sort reference test checks the answers match |
+| `GroupValuesColumn`'s `EmitTo::First` keeps every remaining group findable (fork fix for apache/datafusion#25233, which upstream has not fixed; spiceai/datafusion#325) | Compacting the collision lists after an emit can overwrite a list not yet visited, so two keys claim one group and later rows are aggregated into the wrong group | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::group_values_column_keeps_every_group_after_emitting_its_first_groups`; in the fork, `emit_first_keeps_groups_that_share_a_hash` |
+| Statistics through a cast that only changes dictionary encoding keep NULL and distinct counts, bounds and a byte-size estimate, exact only where the keys index every value; projection statistics recognise a lossless cast by the input schema (backport of apache/datafusion#25517, in `56.0.0`; spiceai/datafusion#325) | Losing all of it drops a column's statistics at such a cast, so plans that read them get worse. Losing only the exactness restriction would let an exact statistic answer a `COUNT` over a cast that runs out of keys | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
+| A spilling `RepartitionExec` whose spill pool holds two open files reads whichever file has the next batch (`SpillPoolReader` in `physical-plan/src/spill/spill_pool.rs`; backport of apache/datafusion#24891; spiceai/datafusion#326) | When two input tasks spill to one output partition at once, the reader waits on the oldest file for a batch that sits in the newer one, and the writers wait for the reader: the query or Cayenne compaction pass never finishes and returns no error, and the refreshes queued behind a compaction pass stop with it | silent (hang) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_spilling_repartition_finishes_when_two_inputs_spill_at_once`; in the fork, `memory_limit::repartition_mem_limit` and `spill_pool.rs`'s scenario fuzzer |
 
 ## arrow-rs
 
@@ -1036,7 +1047,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**78 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1234,7 +1245,9 @@ without becoming a flaky timing test:
     stops, and which a test here could count once one serves `ai` from a stub model;
     `datafusion`'s ordered final aggregate draining the groups left at end of input
     with one `EmitTo::All` (spiceai/datafusion#277; its partial half is upstream from
-    `55.3.0`), whose loss shows as TPC-DS Q78's runtime (`emitting_time`).
+    `55.3.0`), whose loss shows as TPC-DS Q78's runtime (`emitting_time`);
+    `datafusion`'s GROUP BY on dictionary keys, `approx_percentile_cont`'s radix sort, and the
+    statistics kept through a cast that only changes dictionary encoding (spiceai/datafusion#325).
 
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
