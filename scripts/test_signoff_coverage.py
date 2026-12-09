@@ -36,7 +36,7 @@ class SignoffCoverageTest(unittest.TestCase):
         self.run_ok("git", "init", "-q", "-b", "trunk")
         self.run_ok("git", "config", "user.name", "signoff test")
         self.run_ok("git", "config", "user.email", "signoff@example.invalid")
-        self.write(".gitignore", "target/\nstatus\ndescription\nrefresh\nprobe.sh\n")
+        self.write(".gitignore", "target/\nstatus\ndescription\nrefresh\nprobe.sh\npulls.json\n")
         self.write("crates/probe/src/expected.snap", "expected\n")
         self.write("crates/probe/src/lib.rs", '''#[test]
 fn snapshot_matches() {
@@ -89,6 +89,14 @@ VCS=git
 require_tools() { :; }
 ensure_clean_and_pushed() { :; }
 repo_slug() { echo audit/fixture; }
+gh() {
+    # The pull request lookup reads pulls.json, and fails without it.
+    if [[ "$1 $2 $3" == "api repos/audit/fixture/commits/$(git rev-parse HEAD)/pulls --jq" ]]; then
+        [[ -f pulls.json ]] && jq -r "$4" pulls.json
+        return
+    fi
+    command gh "$@"
+}
 post_commit_status() { printf '%s\\n' "$3" > status; printf '%s\\n' "$4" > description; }
 refresh_attestation_check() { printf '%s\\n' "$*" > refresh; }
 "$2" "${@:3}"
@@ -282,6 +290,47 @@ inherits = "dev"
         self.assertIn("no Rust changes (lint/test skipped)", result.stdout)
         self.assertFalse((self.root / "target").exists())
 
+    def test_release_base_still_runs_rust_checks_changed_against_trunk(self):
+        # A docs-only change on a release branch has no Rust change against the
+        # release branch, but its pull request still brings the release branch's
+        # own Rust changes, which a retarget to trunk would carry there under the
+        # same `signoff` status. So the skip also needs a clean diff against trunk.
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
+        self.write("crates/probe/src/lib.rs", "#[test] fn release_only() { assert_eq!(2, 1); }\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
+        }]))
+        result = self.signoff()
+        self.assert_rejected(result)
+        self.assertIn("The pull request's base branch is 'release/1.0'", result.stdout)
+        self.assertIn("release_only ... FAILED", result.stdout)
+
+    def test_release_base_skips_rust_when_trunk_agrees(self):
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
+        self.write("docs/release.md", "Release notes.\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
+        }]))
+        result = self.signoff()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "status").read_text().strip(), "success")
+        self.assertIn("No Rust-affecting files changed vs trunk or release/1.0", result.stdout)
+        self.assertFalse((self.root / "target").exists())
+
     def test_verify_reports_failure_without_a_status(self):
         self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
         self.commit()
@@ -425,7 +474,7 @@ cargo check --offline --lib "${flags[@]}" ${features:+--features "$features"}
         # A release branch takes commits trunk never sees (backports), so a pull
         # request into it, diffed against trunk, also names every crate those
         # commits touched. The base comes from the open pull request whose head
-        # is the signed-off commit, and only trunk or a release branch counts.
+        # is the signed-off commit, and counts only when Attestation runs for it.
         self.run_ok("git", "checkout", "-q", "trunk")
         self.write("Cargo.toml",
                    '[workspace]\nresolver = "2"\nmembers = ["crates/alpha", "crates/beta"]\n')
@@ -437,6 +486,9 @@ cargo check --offline --lib "${flags[@]}" ${features:+--features "$features"}
         self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
         self.write("crates/alpha/src/lib.rs", "pub fn one() -> u8 { 2 - 1 }\n")
         self.commit()
+        # The other base branches Attestation runs for, at the same commit.
+        for name in ("release-1.0", "feature-x"):
+            self.run_ok("git", "branch", name)
         self.run_ok("git", "checkout", "-q", "-B", "change")
         self.write("crates/beta/src/lib.rs", "pub fn one() -> u8 { 3 - 2 }\n")
         self.commit()
@@ -462,6 +514,8 @@ printf 'base=%s\\npackages=%s\\n' "$LINT_BASE_BRANCH" "$packages"
         both = ["alpha", "beta"]
         cases = (
             ("release base", [pull("release/1.0")], "release/1.0", ["beta"]),
+            ("release- base", [pull("release-1.0")], "release-1.0", ["beta"]),
+            ("feature- base", [pull("feature-x")], "feature-x", ["beta"]),
             ("trunk base", [pull("trunk")], "trunk", both),
             ("no pull request", [], "trunk", both),
             ("lookup fails", None, "trunk", both),

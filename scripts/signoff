@@ -68,10 +68,10 @@
 #                     classified as signalled and publishes no verdict (#13843).
 #
 # Targeted pre-lint diffs against the base branch: the base of the open pull
-# request whose head is the signed-off commit when that base is trunk or a
-# release branch, and trunk otherwise (no pull request, a failed lookup, or a
-# stacked pull request's parent branch).
-# When the branch has no Rust-affecting changes vs the base (.rs, Cargo.toml,
+# request whose head is the signed-off commit when Attestation runs for that
+# base (trunk, release-*, release/*, feature-*), and trunk otherwise (no pull
+# request, a failed lookup, or a stacked pull request's parent branch).
+# When the branch has no Rust-affecting changes vs trunk, nor vs that base (.rs, Cargo.toml,
 # Cargo.lock, rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config,
 # the lint guards, the root Makefile), Rust lint/build/tests are skipped
 # (both local and remote); the sign-off status is still posted.
@@ -342,16 +342,17 @@ ensure_clean_and_pushed() {
 
 # --- branch → package mapping (targeted pre-lint) ----------------------------
 
-# The branch that the targeted pre-lint and the Rust-changes skip diff against.
-# resolve_lint_base_branch sets it before the checks run; trunk is the default.
+# The base branch of the pull request being signed off: the targeted pre-lint
+# diffs against it, and the Rust-changes skip needs a clean diff against it as
+# well as against trunk. resolve_lint_base_branch sets it before the checks run;
+# trunk is the default.
 LINT_BASE_BRANCH="trunk"
 
-# True for a branch whose every commit passed the merge gate: trunk and the
-# release branches. Only such a base may stand in for trunk. A diff against it
-# leaves out nothing that was never checked, which the Rust-changes skip relies
-# on. A stacked pull request's parent branch has no such guarantee.
+# True for a base branch that `.github/workflows/pr.yml` runs Attestation for,
+# the only pull requests a sign-off is for: trunk, release-*, release/* and
+# feature-*. As in those branch filters, the part after the prefix has no `/`.
 is_gated_base_branch() {
-  [[ "$1" == "trunk" || "$1" =~ ^release/[0-9A-Za-z._-]+$ ]]
+  [[ "$1" == "trunk" || "$1" =~ ^(release-|release/|feature-)[0-9A-Za-z._-]+$ ]]
 }
 
 # Set LINT_BASE_BRANCH to the base of the open pull request whose head is the
@@ -359,8 +360,9 @@ is_gated_base_branch() {
 # a release branch is diffed against the release branch: against trunk, its diff
 # also holds every change the release branch took since it was cut, so the
 # targeted pre-lint selects most of the workspace. Keeps trunk when there is no
-# such pull request, the lookup fails, open pull requests disagree on the base,
-# or the base is not a gated branch.
+# such pull request (as just after a push, before GitHub links the commit to
+# it), the lookup fails, open pull requests disagree on the base, or the base is
+# not a gated branch.
 resolve_lint_base_branch() {
   local revision="$1" sha repo bases base_list
   sha=$(revision_sha "$revision" 2>/dev/null) || return 0
@@ -371,10 +373,10 @@ resolve_lint_base_branch() {
   [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 0
   bases=$(gh api "repos/${repo}/commits/${sha}/pulls" \
     --jq "[.[] | select(.state == \"open\" and .head.sha == \"${sha}\" and .base.repo.full_name == \"${repo}\") | .base.ref] | unique | join(\" \")" \
-    2>/dev/null) || { debug "could not look up the pull request for ${sha:0:12} — diffing against trunk"; return 0; }
+    2>/dev/null) || { info "Could not look up the pull request for ${sha:0:12} — diffing against trunk"; return 0; }
   read -ra base_list <<<"$bases"
   if (( ${#base_list[@]} == 0 )); then
-    debug "no open pull request has ${sha:0:12} as its head — diffing against trunk"
+    info "No open pull request has ${sha:0:12} as its head yet — diffing against trunk"
     return 0
   fi
   if (( ${#base_list[@]} > 1 )); then
@@ -382,36 +384,41 @@ resolve_lint_base_branch() {
     return 0
   fi
   if ! is_gated_base_branch "${base_list[0]}"; then
-    info "The pull request's base branch '${base_list[0]}' is not trunk or a release branch — diffing against trunk"
+    info "The pull request's base branch '${base_list[0]}' is not one Attestation runs for — diffing against trunk"
     return 0
   fi
   LINT_BASE_BRANCH="${base_list[0]}"
+  if [[ "$LINT_BASE_BRANCH" != "trunk" ]]; then
+    info "The pull request's base branch is '${LINT_BASE_BRANCH}': the targeted pre-lint diffs against it, and the Rust checks are skipped only with no Rust change against it or trunk"
+  fi
 }
 
-# Resolve LINT_BASE_BRANCH to a local git/jj ref usable with merge-base / jj diff.
-# Fails if the ref isn't present locally (caller may fall back to API).
+# Resolve a base branch (default LINT_BASE_BRANCH) to a local git/jj ref usable
+# with merge-base / jj diff. Fails if the ref isn't present locally (caller may
+# fall back to API).
 resolve_local_base_ref() {
+  local base="${1:-$LINT_BASE_BRANCH}"
   if [[ "$VCS" == "jj" ]]; then
     if jj --color=never --no-pager log \
-      -r "remote_bookmarks(exact:\"${LINT_BASE_BRANCH}\", remote=exact:\"${TARGET_REMOTE}\")" \
+      -r "remote_bookmarks(exact:\"${base}\", remote=exact:\"${TARGET_REMOTE}\")" \
       --no-graph -T 'commit_id' -n 1 >/dev/null 2>&1; then
-      echo "${LINT_BASE_BRANCH}@${TARGET_REMOTE}"
+      echo "${base}@${TARGET_REMOTE}"
       return 0
     fi
-    if jj --color=never --no-pager log -r "bookmarks(exact:\"${LINT_BASE_BRANCH}\")" \
+    if jj --color=never --no-pager log -r "bookmarks(exact:\"${base}\")" \
       --no-graph -T 'commit_id' -n 1 >/dev/null 2>&1; then
-      echo "$LINT_BASE_BRANCH"
+      echo "$base"
       return 0
     fi
     return 1
   fi
 
-  if git rev-parse --verify "refs/remotes/${TARGET_REMOTE}/${LINT_BASE_BRANCH}" >/dev/null 2>&1; then
-    echo "${TARGET_REMOTE}/${LINT_BASE_BRANCH}"
+  if git rev-parse --verify "refs/remotes/${TARGET_REMOTE}/${base}" >/dev/null 2>&1; then
+    echo "${TARGET_REMOTE}/${base}"
     return 0
   fi
-  if git rev-parse --verify "refs/heads/${LINT_BASE_BRANCH}" >/dev/null 2>&1; then
-    echo "$LINT_BASE_BRANCH"
+  if git rev-parse --verify "refs/heads/${base}" >/dev/null 2>&1; then
+    echo "$base"
     return 0
   fi
   return 1
@@ -421,7 +428,7 @@ resolve_local_base_ref() {
 # Prints one filename per line. Returns non-zero if the API call fails or the
 # compare is truncated beyond usefulness (caller skips targeted lint).
 github_compare_files() {
-  local head_sha="$1"
+  local head_sha="$1" base="${2:-$LINT_BASE_BRANCH}"
   local repo payload
 
   repo=$(repo_slug) || return 1
@@ -432,7 +439,7 @@ github_compare_files() {
   # Emit the file count, then both paths of each rename and other filenames.
   # Keep stderr so auth/rate-limit/network errors from `gh` are visible when
   # the compare fallback fails (caller still degrades to full workspace lint).
-  payload=$(gh api "repos/${repo}/compare/${LINT_BASE_BRANCH}...${head_sha}" \
+  payload=$(gh api "repos/${repo}/compare/${base}...${head_sha}" \
     --jq 'if (.files | type) != "array" then error("compare response has no file list") else (.files | length), (.files[] | .filename, .previous_filename // empty) end') \
     || return 1
 
@@ -451,16 +458,17 @@ github_compare_files() {
   printf '%s\n' "$rest"
 }
 
-# List paths changed on this branch relative to the merge-base with LINT_BASE_BRANCH.
+# List paths changed on this branch relative to the merge-base with a base branch
+# (default LINT_BASE_BRANCH).
 # With a dirty tree (signoff -f), includes uncommitted working-tree changes when
 # using local git. Falls back to the GitHub compare API on shallow clones
 # (remote sign-off).
 changed_files_vs_base() {
-  local revision="$1"
+  local revision="$1" base="${2:-$LINT_BASE_BRANCH}"
   local base_ref base_sha head_sha files
 
   if [[ "$VCS" == "jj" ]]; then
-    if base_ref=$(resolve_local_base_ref); then
+    if base_ref=$(resolve_local_base_ref "$base"); then
       # `jj diff --from A --to B` is the branch delta; working-copy edits on an
       # empty @ parent are already in `revision` when current_revision selected @.
       # Name-only emits rename destinations. The reverse diff supplies their
@@ -471,13 +479,13 @@ changed_files_vs_base() {
       } | sort -u || return 1
       return 0
     fi
-    debug "JJ ${LINT_BASE_BRANCH} not local — trying GitHub compare API"
+    debug "JJ ${base} not local — trying GitHub compare API"
     head_sha=$(revision_sha "$revision") || return 1
-    github_compare_files "$head_sha"
+    github_compare_files "$head_sha" "$base"
     return
   fi
 
-  if base_ref=$(resolve_local_base_ref) \
+  if base_ref=$(resolve_local_base_ref "$base") \
     && base_sha=$(git merge-base HEAD "$base_ref" 2>/dev/null); then
     # No second revision → working tree vs the base (covers committed + dirty -f).
     # Untracked files are invisible to `git diff` but still need package mapping
@@ -489,9 +497,9 @@ changed_files_vs_base() {
     return 0
   fi
 
-  debug "merge-base with ${LINT_BASE_BRANCH} unavailable (shallow clone?) — trying GitHub compare API"
+  debug "merge-base with ${base} unavailable (shallow clone?) — trying GitHub compare API"
   head_sha=$(git rev-parse HEAD) || return 1
-  files=$(github_compare_files "$head_sha") || return 1
+  files=$(github_compare_files "$head_sha" "$base") || return 1
   printf '%s\n' "$files"
 }
 
@@ -891,20 +899,47 @@ post_pending_status() {
 # and docs/dev/ci_signoff.md explains why each path is here.
 RUST_AFFECTING_PATH_PATTERN='(^(crates|bin|tools|vendor)/|\.(rs|snap|proto)$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|(^|/)\.?(clippy|rustfmt)\.toml$|(^|/)nextest\.toml$|(^|/)layers\.toml$|^scripts/(test_)?check_(crate_layers|table_layers|runtime_http_features|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs)\.py$|^scripts/cayenne_data_path_fs_allowlist\.json$|^scripts/(test_)?rust_guard_common\.py$|^scripts/(test_)?nextest_build_targets\.py$|^docs/dev/fork_patches\.md$|^(Makefile|version\.txt)$|^test/tpc-bench/(Makefile|mysql-null-spec\.awk)$|^test/tls/|^test/spicepods/tpch/sf1/accelerated/postgres\[catalog\]\[changes\]\.yaml$|^test/source_versions\.json$|^\.schema/spicepod\.schema\.json$)'
 
-# True when the branch delta vs LINT_BASE_BRANCH can affect Rust lint/build/tests.
-# Prints nothing. Exit 0 = has Rust-affecting changes (or unknown — run checks).
-# Exit 1 = no such paths in the changed set → safe to skip.
+# The bases the Rust-changes skip diffs against: trunk, and the pull request's
+# base branch when that is another branch.
+rust_skip_bases() {
+  if [[ "$LINT_BASE_BRANCH" == "trunk" ]]; then
+    echo "trunk"
+  else
+    echo "trunk ${LINT_BASE_BRANCH}"
+  fi
+}
+
+# True when the branch delta vs trunk, or vs the pull request's base branch, can
+# affect Rust lint/build/tests. Both: a pull request into a release branch can be
+# clean against it and still carry the release branch's own Rust changes, and
+# the `signoff` status belongs to the commit, not to the base, so Attestation
+# still accepts it after the pull request is retargeted to trunk. Prints nothing.
+# Exit 0 = has Rust-affecting changes (or unknown — run checks).
+# Exit 1 = no such paths in either changed set → safe to skip.
 # Unknown (diff unavailable) returns 0 so we never skip when we can't tell.
 branch_has_rust_changes() {
   local revision="$1"
+  local base bases
+  read -ra bases <<<"$(rust_skip_bases)"
+  for base in "${bases[@]}"; do
+    if branch_has_rust_changes_vs "$revision" "$base"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# branch_has_rust_changes against one base branch.
+branch_has_rust_changes_vs() {
+  local revision="$1" base="$2"
   local files
 
-  if ! files=$(changed_files_vs_base "$revision"); then
-    debug "could not list changed files — assuming Rust changes (will run checks)"
+  if ! files=$(changed_files_vs_base "$revision" "$base"); then
+    debug "could not list changed files vs ${base} — assuming Rust changes (will run checks)"
     return 0
   fi
   if ! has_content "$files"; then
-    debug "no changed files vs ${LINT_BASE_BRANCH} — no Rust changes"
+    debug "no changed files vs ${base} — no Rust changes"
     return 1
   fi
   # Feed grep a here-string rather than a pipe: `grep -q` exits at the first
@@ -916,10 +951,10 @@ branch_has_rust_changes() {
   # it needs a large diff whose first matching path lands early, which is why it
   # survived on smaller branches. Same hazard as the `| head -n1` note below.
   if grep -qE "$RUST_AFFECTING_PATH_PATTERN" <<<"$files"; then
-    debug "Rust-affecting files present — will run Rust checks"
+    debug "Rust-affecting files changed vs ${base} — will run Rust checks"
     return 0
   fi
-  debug "no Rust-affecting files in changed set — can skip Rust lint/build/tests"
+  debug "no Rust-affecting files changed vs ${base}"
   return 1
 }
 
@@ -2070,10 +2105,15 @@ run_checks() {
   # Non-Rust-only changes (docs, YAML, scripts, …): still attest, but skip the
   # expensive lint/build/test gate. Unknown diffs fall through and run checks.
   if [[ -n "$revision" ]] && ! branch_has_rust_changes "$revision"; then
-    info "No Rust-affecting files changed vs ${LINT_BASE_BRANCH} — skipping Rust lint, build, and unit tests"
+    local skip_base skip_text="" skip_markdown=""
+    for skip_base in $(rust_skip_bases); do
+      skip_text+="${skip_text:+ or }${skip_base}"
+      skip_markdown+="${skip_markdown:+ or }\`${skip_base}\`"
+    done
+    info "No Rust-affecting files changed vs ${skip_text} — skipping Rust lint, build, and unit tests"
     # Name the pattern rather than a subset of what it matches: the two drift apart
     # every time a path is added to the gate.
-    append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs \`${LINT_BASE_BRANCH}\` matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
+    append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs ${skip_markdown} matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
     SIGNOFF_CHECK_SUMMARY="no Rust changes (lint/test skipped)"
     return 0
   fi
@@ -3301,7 +3341,7 @@ Maintainers:
   scripts/signoff install --yes  Apply it (needs admin on the repo)
 
 Checks (when verify is on):
-  0. If the branch has no Rust-affecting files vs its base (.rs, Cargo.toml/lock,
+  0. If the branch has no Rust-affecting files vs trunk or its base (.rs, Cargo.toml/lock,
      rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config, the lint
      guards, the root Makefile) → skip Rust lint/build/tests (still posts
      status)
