@@ -1,0 +1,88 @@
+name: otlp-receiver-limits
+duration: 2s
+description: >
+  The OTLP/HTTP receiver (`POST /v1/metrics`) counts the JSON values of a
+  JSON export before it decodes it. A small export is stored in the `sink`
+  dataset named after its metric. An export of more than 4,194,304 JSON values
+  (here 4,194,305 empty resource entries, about 12 MB once inflated from a
+  gzip body) is refused with a 400
+  that asks the client to split the export, and spiced keeps serving. The
+  large body comes from a client in a container, since a script cannot spell
+  it out.
+
+sources:
+  # A client that reaches spiced on the host and builds the large body.
+  client:
+    kind: docker
+    image: docker.io/library/python:3.12-alpine
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-receiver-limits
+  datasets:
+    # The dataset is named after the metric it stores.
+    - from: sink
+      name: requests
+      access: read_write
+      acceleration: { enabled: true }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"requests","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5,"attributes":[{"key":"region","value":{"stringValue":"us"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT region, value, time_unix_nano FROM requests
+    expect: { rows: [[us, '1.5', '1700000000000000000']] }
+    eventually: 10s
+
+  # 4,194,305 `{}` entries: each one is a JSON value, so the body is over the
+  # cap however the enclosing values are counted. It is sent gzip-compressed
+  # (about 25 KB), as an export that decodes to many times its size would be;
+  # the receiver inflates it to about 12 MB. The client prints the status and
+  # the part of the message that names the cap.
+  - source-query:
+      client: |
+        python3 - <<'PY'
+        import gzip, re, socket
+        body = gzip.compress(b'{"resourceMetrics":[' + b",".join([b"{}"] * 4194305) + b"]}")
+        head = (
+            "POST /v1/metrics HTTP/1.1\r\n"
+            "Host: ${instance.host_from_container}:${instance.http_port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Encoding: gzip\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode()
+        s = socket.create_connection(("${instance.host_from_container}", ${instance.http_port}))
+        s.settimeout(120)
+        try:
+            s.sendall(head + body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The answer may come before the whole body is read.
+        answer = b""
+        try:
+            while chunk := s.recv(65536):
+                answer += chunk
+        except ConnectionResetError:
+            pass
+        text = answer.decode(errors="replace")
+        print(text.split(" ", 2)[1] if text.startswith("HTTP/") else "no answer")
+        m = re.search(r"more than \d+ JSON values; split the export into smaller requests", text)
+        print(m.group(0) if m else " ".join(text.split())[:300])
+        PY
+    expect:
+      rows:
+        - ['400']
+        - ['more than 4194304 JSON values; split the export into smaller requests']
+
+  # spiced still serves, and the stored metric is unchanged.
+  - wait-ready: { timeout: 10s }
+  - query: SELECT region, value, time_unix_nano FROM requests
+    expect: { rows: [[us, '1.5', '1700000000000000000']] }

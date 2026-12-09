@@ -9,11 +9,18 @@ description: >
   dataset add` with flags adds one inline with its params, file mode and a
   `refresh_sql`. Both
   load again after a restart, and `spice refresh` with a one-off
-  `--refresh-sql` refreshes with it once. Needs no Docker, so it runs on the
-  macOS runners.
+  `--refresh-sql` refreshes with it once. `--set` types each value by the
+  spicepod schema, so `acceleration.enabled=true` writes a boolean; a
+  `string:` value on that boolean field is refused with an error that names
+  the field, and the spicepod is not changed; `--enable` on a dataset, which
+  has no `enabled` field, is refused. The interactive prompts ask for
+  `spiceai_region` when `from` is a Spice Cloud dataset. Needs no Docker, so
+  it runs on the macOS runners.
 
 sources:
   src: { kind: files }
+  # Reads the files the CLI writes, as text, to check their contents.
+  reader: { kind: duckdb }
 
 defaults:
   # The CLI adds datasets as the script runs, which a cluster's executors,
@@ -102,3 +109,47 @@ steps:
   - query: SELECT id, block_number FROM blocks ORDER BY id
     expect: { rows: [['1', '101'], ['2', '102']] }
   - assert-log: { clean: true }
+
+  # `--set` types values by the schema: a boolean for `acceleration.enabled`,
+  # a string for a param.
+  - spice: [dataset, configure, blocks, --set, acceleration.enabled=false, --set, 'params.file_format=csv']
+  - spice: [dataset, configure, blocks, --set, acceleration.enabled=true, --set, 'params.file_format=csv']
+  - source-query:
+      reader: &blocks-yaml >-
+        SELECT regexp_extract(content, 'acceleration:\n *enabled: ([^\n]*)', 1) AS enabled,
+        regexp_extract(content, '\n *file_format: ([^\n]*)', 1) AS file_format
+        FROM read_text('${instance.dir}/spicepod.yaml')
+    expect: { rows: [['true', 'csv']] }
+  # A string on the boolean field is refused, names the field, and leaves the
+  # spicepod as it was.
+  - spice: [dataset, configure, blocks, --set, 'acceleration.enabled=string:true']
+    expect-error: true
+    output-contains: acceleration.enabled
+  - source-query: { reader: *blocks-yaml }
+    expect: { rows: [['true', 'csv']] }
+  # A dataset has no `enabled` field, so `--enable` is refused.
+  - spice: [dataset, configure, blocks, --enable]
+    expect-error: true
+    output-contains: enabled
+  - source-query: { reader: *blocks-yaml }
+    expect: { rows: [['true', 'csv']] }
+  - restart: {}
+  - query: SELECT id, block_number FROM blocks ORDER BY id
+    expect: { rows: [['1', '101'], ['2', '102']] }
+
+  # The interactive prompts for a Spice Cloud dataset: name, description,
+  # from, region (the default, us-east-1) and acceleration. spiced is not
+  # restarted, because the dataset would connect to Spice Cloud.
+  - spice: [dataset, configure]
+    input: |
+      cloud
+      Taxi trips
+      spice.ai:spiceai/quickstart/datasets/taxi_trips
+
+      n
+    output-contains: 'spiceai_region'
+  - source-query:
+      reader: >-
+        SELECT regexp_extract(content, '\n *spiceai_region: ([^\n]*)', 1) AS region
+        FROM read_text('${instance.dir}/datasets/cloud/dataset.yaml')
+    expect: { rows: [['us-east-1']] }
