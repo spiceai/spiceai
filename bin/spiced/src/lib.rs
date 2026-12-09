@@ -1726,8 +1726,8 @@ fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<Key
 /// Precedence, highest first: `runtime.telemetry.properties`, then the
 /// environment (`OTEL_SERVICE_NAME` over `OTEL_RESOURCE_ATTRIBUTES`), then
 /// defaults for `service.name` (`spiced`), `service.version` and
-/// `service.instance.id` (`SPICE_INSTANCE_ID`, else the host name), so
-/// instances can be told apart.
+/// `service.instance.id` (`util::instance_id`: `SPICE_INSTANCE_ID`, else the
+/// host name), so instances can be told apart.
 /// Metrics and logs share it, so a backend can join one to the other.
 fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
     let from_env = EnvResourceDetector::new().detect();
@@ -1833,9 +1833,10 @@ fn init_metrics(
         metric_prefix,
     } = init;
 
-    // Every OTLP reader attached below (cluster on-demand, OTEL push) exports
-    // this resource; `exporter_resource` documents its precedence. The
-    // Prometheus scrape omits resource attributes (`without_target_info`).
+    // Every reader attached below except the Prometheus scrape carries this
+    // resource: OTEL push, cluster on-demand OTLP, Cloud Connect and
+    // `runtime.metrics`. `exporter_resource` documents its precedence; the
+    // scrape omits resource attributes (`without_target_info`).
     let mut provider_builder =
         SdkMeterProvider::builder().with_resource(exporter_resource(resource_attributes));
 
