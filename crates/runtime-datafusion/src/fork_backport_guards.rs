@@ -1575,3 +1575,231 @@ async fn similar_to_matches_the_whole_string_with_sql_wildcards() {
         "{error}"
     );
 }
+
+/// spiceai/datafusion#313. With a `HAVING` over an aggregate without `GROUP BY`,
+/// an outer row with no inner row keeps the aggregate's row when the `HAVING`
+/// holds for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_all_over_an_aggregate_with_a_having_compares_with_its_row() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE set_cmp_having_outer(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, 40)",
+            "CREATE TABLE set_cmp_having_inner(k INT, v INT) AS VALUES (1, 5), (1, 10), (2, 30)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT k FROM set_cmp_having_outer o WHERE o.v >= ALL (SELECT max(i.v) FROM set_cmp_having_inner i WHERE i.k = o.k HAVING count(*) = 0)",
+            &["1", "2"][..],
+        ),
+        (
+            "SELECT k FROM set_cmp_having_outer o WHERE NOT (o.v < ANY (SELECT max(i.v) FROM set_cmp_having_inner i WHERE i.k = o.k HAVING count(*) < 2))",
+            &["1"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// spiceai/datafusion#316. Decorrelation lifts the `HAVING` of a correlated scalar
+/// subquery over an aggregate without `GROUP BY` out of the subquery. Every value
+/// of the subquery is answered under that `HAVING`, also a constant, a value that
+/// is NULL over no rows, and an outer row with no inner row; a group whose
+/// `HAVING` is NULL is dropped; two such subqueries plan in one query; and a `HAVING` that reads an outer column over `count` is
+/// refused rather than answered 0 for a group it rejects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_subquery_applies_its_having_to_every_value() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE scalar_having_outer(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, 40)",
+            "CREATE TABLE scalar_having_inner(k INT, v INT) AS VALUES (1, 5), (1, 10), (2, 30)",
+            "CREATE TABLE scalar_having_inner_nulls(k INT, v INT) AS VALUES (1, NULL), (2, 10)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT o.k, (SELECT max(i.v) FROM scalar_having_inner i WHERE i.k = o.k HAVING count(*) < 2) FROM scalar_having_outer o",
+            &["1,NULL", "2,30", "3,NULL"][..],
+        ),
+        (
+            "SELECT o.k, (SELECT true FROM scalar_having_inner i WHERE i.k = o.k HAVING count(*) = 0) FROM scalar_having_outer o",
+            &["1,NULL", "2,NULL", "3,true"][..],
+        ),
+        (
+            "SELECT o.k, (SELECT count(*) FROM scalar_having_inner_nulls i WHERE i.k = o.k HAVING count(*) = 0 OR max(i.v) > 5) FROM scalar_having_outer o",
+            &["1,NULL", "2,1", "3,0"][..],
+        ),
+        (
+            "SELECT o.k, (SELECT count(*) FROM scalar_having_inner i WHERE i.k = o.k HAVING count(*) < 2) AS a, \
+             (SELECT count(*) FROM scalar_having_inner i WHERE i.k = o.k HAVING count(*) < 3) AS b FROM scalar_having_outer o",
+            &["1,NULL,2", "2,1,1", "3,0,0"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+
+    let error = answer(
+        &ctx,
+        "SELECT o.k, (SELECT count(*) FROM scalar_having_inner i WHERE i.k = o.k HAVING count(*) < o.k) FROM scalar_having_outer o",
+    )
+    .await
+    .expect_err("a HAVING that reads an outer column over count must be refused");
+    assert!(
+        error.contains("a HAVING or filter above a count-like aggregate reads outer columns"),
+        "{error}"
+    );
+}
+
+/// spiceai/datafusion#317. `count(DISTINCT t.*)` was planned as
+/// `count(DISTINCT 1)` and returned 1 for any non-empty input. It is refused, in
+/// an aggregate and in a window, and the form the message names counts the
+/// distinct rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn count_distinct_of_a_wildcard_is_refused() {
+    let ctx = spice_session(|_| {});
+    for sql in [
+        "SELECT count(DISTINCT t.*) FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) AS t(a, b)",
+        "SELECT count(DISTINCT t.*) OVER () FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) AS t(a, b)",
+    ] {
+        let error = answer(&ctx, sql)
+            .await
+            .expect_err("count(DISTINCT t.*) must be refused, not answered as count(DISTINCT 1)");
+        assert!(
+            error.contains("count(DISTINCT t.*) is not supported"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(DISTINCT (t.a, t.b)) FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b'), (2, NULL), (NULL, NULL)) AS t(a, b)"
+        )
+        .await,
+        Ok(owned(&["4"]))
+    );
+}
+
+/// spiceai/datafusion#322. `count(t.*)` is planned as `count(1)`, so on the
+/// nullable side of an outer join it also counted the rows the join fills with
+/// NULLs: an `a` row with no `b` row counted 1 where it counts 0. It is refused
+/// there, also in a window and on the function side of `LEFT JOIN LATERAL`; on
+/// the preserved side and in an inner join it counts every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn count_of_a_wildcard_on_the_nullable_side_of_an_outer_join_is_refused() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE count_wildcard_a(id INT) AS VALUES (1), (2), (3)",
+            "CREATE TABLE count_wildcard_b(aid INT, x INT) AS VALUES (1, 10), (1, 10), (2, NULL)",
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT a.id, count(b.*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id GROUP BY a.id",
+        "SELECT count(a.*) FROM count_wildcard_a AS a RIGHT JOIN count_wildcard_b AS b ON b.aid = a.id",
+        "SELECT count(a.*) FROM count_wildcard_a AS a FULL JOIN count_wildcard_b AS b ON b.aid = a.id",
+        "SELECT a.id, count(b.*) OVER (PARTITION BY a.id) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id",
+        "SELECT a.id, count(s.*) FROM count_wildcard_a AS a LEFT JOIN LATERAL generate_series(1, a.id - 1) AS s ON true GROUP BY a.id",
+    ] {
+        let error = answer(&ctx, sql)
+            .await
+            .expect_err("count(t.*) on the nullable side of an outer join must be refused");
+        assert!(
+            error.contains("is on the nullable side of an outer join"),
+            "{sql}: {error}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT count(a.*), count(*), count(b.aid) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id",
+            "4,4,3",
+        ),
+        (
+            "SELECT count(b.*) FROM count_wildcard_a AS a JOIN count_wildcard_b AS b ON b.aid = a.id",
+            "3",
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#323. A NATURAL join whose sides share no column name was
+/// planned as a CROSS JOIN whatever its join type, so a NATURAL outer join with
+/// an empty side returned no rows. It keeps its preserved rows, with NULLs, as
+/// `ON true` does; the inner join is still a cross join.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_natural_outer_join_with_no_common_column_keeps_its_preserved_rows() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE natural_no_common_a(x INT) AS VALUES (1), (2)",
+            "CREATE TABLE natural_no_common_b(y INT) AS VALUES (10)",
+            "CREATE TABLE natural_no_common_empty(y INT)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT * FROM natural_no_common_a NATURAL LEFT JOIN natural_no_common_empty",
+            &["1,NULL", "2,NULL"][..],
+        ),
+        (
+            "SELECT * FROM natural_no_common_empty NATURAL RIGHT JOIN natural_no_common_a",
+            &["NULL,1", "NULL,2"][..],
+        ),
+        (
+            "SELECT * FROM natural_no_common_a NATURAL FULL JOIN natural_no_common_empty",
+            &["1,NULL", "2,NULL"][..],
+        ),
+        (
+            "SELECT * FROM natural_no_common_a NATURAL JOIN natural_no_common_b",
+            &["1,10", "2,10"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// spiceai/datafusion#324, a backport of apache/datafusion#27583. A nested loop
+/// join whose build side does not fit in the memory limit fails with
+/// `ResourcesExhausted`. The memory-limited fallback it ran instead on
+/// `DataFusion` 55 can run the build side twice, emit wrong unmatched rows and
+/// overrun the limit. Spice always sets a memory limit and allows temporary
+/// files, so without the patch every nested loop join can take that fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_loop_join_over_the_memory_limit_fails_instead_of_spilling() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    run_statements(&ctx, &["SET datafusion.runtime.memory_limit = '150K'"]).await;
+    for join in ["INNER", "LEFT", "RIGHT"] {
+        let sql = format!(
+            "SELECT count(*) FROM generate_series(1, 100000) AS t1(v1) {join} JOIN \
+             generate_series(1, 1) AS t2(v2) ON (t1.v1 + t2.v2) > 0"
+        );
+        let error = answer(&ctx, &sql)
+            .await
+            .expect_err("a nested loop join over the memory limit must fail, not spill");
+        assert!(error.contains("Resources exhausted"), "{sql}: {error}");
+    }
+}

@@ -29,7 +29,7 @@ use serde_json::json;
 
 use super::{Source, TextResult};
 use crate::{
-    docker::{Container, ContainerSpec, free_port, healthcheck},
+    docker::{Container, ContainerSpec, free_port, free_port_on, healthcheck},
     generate::Dialect,
     script::SourceSpec,
 };
@@ -51,7 +51,12 @@ impl Generic {
         let shares_host = spec.host_network && cfg!(target_os = "linux");
         let mut host_ports = HashMap::new();
         for port in &spec.ports {
-            host_ports.insert(*port, free_port()?);
+            let host_port = if shares_host {
+                free_port_on(std::net::Ipv4Addr::UNSPECIFIED.into())?
+            } else {
+                free_port()?
+            };
+            host_ports.insert(*port, host_port);
         }
         let ports = |text: &str| {
             let mut text = text.to_string();

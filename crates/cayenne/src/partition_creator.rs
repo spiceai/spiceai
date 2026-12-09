@@ -258,6 +258,14 @@ impl CayennePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for CayennePartitionCreator {
+    fn dataset_name(&self) -> &str {
+        &self.table_name
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &self.primary_key
+    }
+
     /// Cayenne owns its partition storage, so a partitioned Cayenne table can be
     /// written to directly — but only the accelerator asks for that, via
     /// [`Self::with_direct_partition_writes`]. A table created through

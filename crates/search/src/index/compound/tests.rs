@@ -65,6 +65,8 @@ struct MockIndex {
     deletes_partial_key: bool,
     /// What this mock reports from `Index::group_pruning`.
     group_pruning: GroupPruning,
+    /// What this mock reports from `Index::follows_committed_accelerator`.
+    follows_committed: bool,
     events: Arc<Mutex<Vec<String>>>,
 }
 
@@ -86,6 +88,7 @@ impl MockIndex {
             write_complete_fatal: false,
             deletes_partial_key: false,
             group_pruning: GroupPruning::Complete,
+            follows_committed: false,
             events: Arc::clone(events),
         }
     }
@@ -205,6 +208,10 @@ impl Index for MockIndex {
 
     fn write_complete_failure_is_fatal(&self) -> bool {
         self.write_complete_fatal
+    }
+
+    fn follows_committed_accelerator(&self) -> bool {
+        self.follows_committed
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1605,4 +1612,107 @@ mod warm_memory {
         let plan = idx.list_table_provider().expect("list plan builds");
         assert_eq!(collect_ids(plan).await, [] as [i64; 0]);
     }
+}
+
+/// Drive every write-lifecycle call a replica replay (or a stray delete) can make.
+async fn drive_write_lifecycle(index: &dyn SearchIndex) {
+    index
+        .on_write_start(WriteWindow::ReplaceAll)
+        .await
+        .expect("write start succeeds");
+    index.write(input_batch(2)).await.expect("write succeeds");
+    index
+        .compute_index(vec![input_batch(1)])
+        .await
+        .expect("compute succeeds");
+    index
+        .delete_by_keys(input_batch(1))
+        .await
+        .expect("delete succeeds");
+    index.truncate().await.expect("truncate succeeds");
+    index.on_write_failed().await.expect("rollback succeeds");
+    index
+        .on_write_complete()
+        .await
+        .expect("write complete succeeds");
+}
+
+fn local_and_shared_tiers(events: &Arc<Mutex<Vec<String>>>) -> (MockIndex, MockIndex) {
+    let mut local = MockIndex::new("local", events);
+    local.follows_committed = true;
+    let shared = MockIndex::new("shared", events);
+    (local, shared)
+}
+
+/// On a replica, a compound whose local tier follows the committed acceleration writes only
+/// that tier: the shared tier (Elasticsearch, S3 Vectors) is the writer's, and a replica write
+/// from its own snapshot would race the writer's newer updates.
+#[tokio::test]
+async fn a_replica_writes_only_the_tier_that_follows_the_committed_acceleration() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let (local, shared) = local_and_shared_tiers(&events);
+    let idx = compound(local, shared, CompoundReadMode::FallbackToSecondary);
+    assert!(idx.follows_committed_accelerator());
+
+    idx.replica_has_no_stream();
+    drive_write_lifecycle(&idx).await;
+
+    let events = events.lock().expect("event log mutex").clone();
+    assert!(
+        events.iter().any(|event| event.starts_with("local:")),
+        "the following tier is written: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event.starts_with("shared:")),
+        "the shared tier is never written from a replica: {events:?}"
+    );
+}
+
+/// Off a replica the compound still writes through to both tiers.
+#[tokio::test]
+async fn a_writer_compound_writes_both_tiers() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let (local, shared) = local_and_shared_tiers(&events);
+    let idx = compound(local, shared, CompoundReadMode::FallbackToSecondary);
+
+    drive_write_lifecycle(&idx).await;
+
+    let events = events.lock().expect("event log mutex").clone();
+    for tier in ["local:", "shared:"] {
+        assert!(
+            events.iter().any(|event| event.starts_with(tier)),
+            "{tier} is written: {events:?}"
+        );
+    }
+}
+
+/// The vector view of a replica compound keeps the replica mode, whether it was built before
+/// or after the replica was marked.
+#[tokio::test]
+async fn the_vector_view_of_a_replica_compound_skips_the_shared_tier() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let (mut local, mut shared) = local_and_shared_tiers(&events);
+    local.dimension = Some(2);
+    shared.dimension = Some(2);
+    let idx = Arc::new(compound(
+        local,
+        shared,
+        CompoundReadMode::FallbackToSecondary,
+    ));
+    let before = Arc::clone(&idx)
+        .as_vector_index()
+        .expect("both tiers are vector indexes");
+
+    idx.replica_has_no_stream();
+    let after = Arc::clone(&idx)
+        .as_vector_index()
+        .expect("both tiers are vector indexes");
+    drive_write_lifecycle(before.as_ref()).await;
+    drive_write_lifecycle(after.as_ref()).await;
+
+    let events = events.lock().expect("event log mutex").clone();
+    assert!(
+        !events.iter().any(|event| event.starts_with("shared:")),
+        "the shared tier is never written from a replica: {events:?}"
+    );
 }
