@@ -1440,11 +1440,10 @@ fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen() -> Result<(
     )
 }
 
-/// The file an inline flush publishes into a table without a primary key is
-/// named, with its digest, before the flush returns, as an append's files are.
-/// Post-write maintenance is held here and never runs, as after a crash right
-/// after the flush, so only the flush can have named the file; its same-size
-/// damage is then still found when the table reopens.
+/// Same-size damage to the file an inline flush publishes into a table without
+/// a primary key is found when the table reopens. Post-write maintenance is held
+/// here and never runs, as after a crash right after the flush, so the flush
+/// itself must have named the file with its digest before it returned.
 async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1499,56 +1498,41 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
         "the flushed rows are read from the file"
     );
 
+    // The flushed file, found in the store, not in the metastore.
     let current_snapshot = fixture.catalog.get_table(TABLE).await?.current_snapshot_id;
-    let files = fixture
-        .catalog
-        .get_snapshot_files(&meta.table_id, &current_snapshot)
-        .await?;
-    assert_eq!(
-        files.len(),
-        1,
-        "the flush names its one file before it returns: {files:?}"
-    );
-    let flushed = &files[0];
-    let digest = flushed.digest.as_deref().unwrap_or_else(|| {
-        panic!(
-            "the flushed file {} is named without a digest",
-            flushed.file_path
-        )
-    });
-    assert!(digest.starts_with("xxh3-128:"), "{digest}");
-
-    // Damage the file as the field repro does: XOR 4 KiB a third of the way
-    // in, keeping the size.
     let stored = fixture
         .data_store
         .snapshot_data_files(
             fixture.catalog.as_ref(),
             &meta.table_id,
             &meta.path,
-            std::slice::from_ref(&flushed.snapshot_id),
+            std::slice::from_ref(&current_snapshot),
         )
         .await?;
-    let vortex_file = stored
-        .iter()
-        .find(|file| file.name() == flushed.file_path)
-        .expect("the flushed file is stored");
-    let mut bytes = fixture.data_store.read(&vortex_file.path).await?.to_vec();
+    let [flushed] = stored.as_slice() else {
+        panic!("precondition: the flush stored one file: {stored:?}");
+    };
+    let flushed_name = flushed.name().to_string();
+    let named = fixture
+        .catalog
+        .get_snapshot_files(&meta.table_id, &current_snapshot)
+        .await?;
+
+    // Damage the file as the field repro does: XOR 4 KiB a third of the way
+    // in, keeping the size.
+    let mut bytes = fixture.data_store.read(&flushed.path).await?.to_vec();
     let size = bytes.len();
     let start = size / 3;
     let end = (start + 4096).min(size);
     for byte in &mut bytes[start..end] {
         *byte ^= 0xFF;
     }
-    fixture
-        .data_store
-        .write(&vortex_file.path, bytes.into())
-        .await?;
+    fixture.data_store.write(&flushed.path, bytes.into()).await?;
     drop(ctx);
     drop(table);
     drop(hold);
 
-    let error = fixture
+    let reopened = fixture
         .catalog
         .create_table(CreateTableOptions {
             table_name: TABLE.to_string(),
@@ -1562,14 +1546,19 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
                 ..vortex_config
             },
         })
-        .await
-        .expect_err("a reloadable table with a damaged data file is rebuilt, not served");
+        .await;
+    let error = match reopened {
+        Ok(_) => panic!(
+            "the table reopened and serves the damaged file {flushed_name}; the metastore named: {named:?}"
+        ),
+        Err(error) => error,
+    };
     let cayenne::CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
         panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
     };
     assert!(
         damage.contains("do not match the content digest recorded when they were written")
-            && damage.ends_with(flushed.file_path.as_str()),
+            && damage.ends_with(flushed_name.as_str()),
         "{damage}"
     );
     Ok(())

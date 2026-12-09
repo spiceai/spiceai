@@ -785,7 +785,7 @@ mod tests {
             (&dict, &dict_u32, file_rows, true),
             (&dict_i8, &dict_u8, file_rows, true),
             (&dict_u8, &dict_i8, file_rows, false),
-            (&DataType::Boolean, &dict_i8, file_rows, true),
+            (&DataType::Boolean, &dict_of(DataType::Int8, DataType::Boolean), file_rows, true),
             (&DataType::Int16, &dict_i16_ints, file_rows, false),
             (&DataType::Int16, &dict_i16_ints, 1 << 15, true),
             (&DataType::Int16, &dict_u16_ints, file_rows, true),
