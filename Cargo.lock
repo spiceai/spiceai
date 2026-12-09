@@ -18526,6 +18526,7 @@ dependencies = [
  "connector-smb",
  "connector-snowflake",
  "connector-spark",
+ "container-images",
  "cpu-budget",
  "csv",
  "data-accelerator-api",
