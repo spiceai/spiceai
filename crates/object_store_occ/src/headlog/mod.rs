@@ -1,7 +1,7 @@
 // Copyright 2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prototype inline head log. Acceptance is exclusively the head CAS.
+//! Inline head log. Acceptance is exclusively the head CAS.
 //!
 //! Persist [`PreparedAttempt`] before calling [`Writer::commit`]. After an error,
 //! retain it and call [`Writer::resolve`]; never replace an undecided logical write.
@@ -685,8 +685,9 @@ impl Writer {
         )))
     }
 
-    /// Upload immutable caller data into this writer's generation. No garbage
-    /// collection runs in this prototype, so pending uploads cannot be retired.
+    /// Upload immutable caller data into this writer's generation. The
+    /// [`Collector`] never deletes uploads: objects a caller's payloads refer to
+    /// are the caller's to collect.
     /// # Errors
     /// Returns an error on an invalid name, different existing bytes, or storage failure.
     pub async fn upload(&mut self, name: &str, bytes: Bytes) -> Result<ObjectRef> {

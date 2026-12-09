@@ -6180,6 +6180,14 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MemPartitionCreator {
+        fn dataset_name(&self) -> &'static str {
+            "test"
+        }
+
+        fn primary_key(&self) -> &[String] {
+            &[]
+        }
+
         fn accepts_direct_partition_writes(&self) -> bool {
             self.direct_writes
         }

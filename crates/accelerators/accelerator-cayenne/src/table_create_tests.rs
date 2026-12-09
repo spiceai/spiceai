@@ -859,3 +859,55 @@ async fn shut_down_accelerator_releases_dir_while_still_referenced() {
     );
     drop((first, first_table));
 }
+
+/// regression test: an `UPDATE` of a partitioned table's primary key, planned
+/// before an `INSERT` creates another partition, checks its new key against
+/// that partition when it runs. Partitioned by `v`, so the row inserted after
+/// planning is in a partition the plan never saw.
+#[tokio::test]
+async fn a_partitioned_key_update_checks_a_partition_created_after_it_was_planned() {
+    let base = tempfile::tempdir().expect("directory");
+    let mut source = dataset(base.path(), "orders", "disabled", Mode::File);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.primary_key = Some(
+        datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+            "id".to_string(),
+        ]),
+    );
+    acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+        name: "v".into(),
+        expression: "v".into(),
+    }];
+    source.set_acceleration(acceleration);
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 1..2).await;
+    let ctx = SessionContext::new();
+    ctx.register_table("orders", Arc::clone(&table))
+        .expect("register");
+
+    let update = ctx
+        .sql("UPDATE orders SET id = 2 WHERE id = 1")
+        .await
+        .expect("plan the update")
+        .create_physical_plan()
+        .await
+        .expect("plan the update");
+    ctx.sql("INSERT INTO orders VALUES (2, 20)")
+        .await
+        .expect("plan the insert")
+        .collect()
+        .await
+        .expect("insert into a new partition");
+
+    let error = collect(update, ctx.task_ctx())
+        .await
+        .expect_err("the new key is stored in the partition created after planning")
+        .to_string();
+    assert!(
+        error.contains(
+            "Failed to update dataset 'orders': the new 'id' of 1 row matches a key already stored, so nothing was changed."
+        ),
+        "{error}"
+    );
+    assert_eq!(scanned_ids(&table).await, vec![1, 2]);
+}
