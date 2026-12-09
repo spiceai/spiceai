@@ -48,6 +48,16 @@ pub struct LatencySummary {
 impl LatencySummary {
     #[must_use]
     pub fn from_durations(samples: &[Duration]) -> Self {
+        Self::from_millis(
+            &samples
+                .iter()
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[must_use]
+    pub fn from_millis(samples: &[f64]) -> Self {
         if samples.is_empty() {
             return Self {
                 count: 0,
@@ -58,7 +68,7 @@ impl LatencySummary {
                 max_ms: 0.0,
             };
         }
-        let mut sorted: Vec<f64> = samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
+        let mut sorted: Vec<f64> = samples.to_vec();
         sorted.sort_by(f64::total_cmp);
         let n = sorted.len();
         let pct = |p: f64| -> f64 {
@@ -233,6 +243,9 @@ pub struct RunMetadata {
     pub services: usize,
     pub seed: u64,
     pub partition_by: Vec<String>,
+    /// HTTP/2 keepalive interval on the OTLP gRPC connections, when enabled.
+    #[serde(default)]
+    pub grpc_keepalive_secs: Option<u64>,
     pub cpu_per_node: Option<usize>,
     pub total_cores: usize,
     pub host_os: String,
@@ -251,6 +264,25 @@ pub struct IngestMetrics {
     pub sustained_raw_mib_per_sec: f64,
     pub error_rate_pct: f64,
     pub export_latency: LatencySummary,
+    /// Every acknowledged export, in the order the writers recorded them, so a
+    /// report can draw latency distributions and throughput over time. Empty in
+    /// results written before it was recorded.
+    #[serde(default)]
+    pub export_samples: Vec<ExportSample>,
+}
+
+/// One acknowledged export.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ExportSample {
+    /// When it was sent, in seconds after the timed ingest began.
+    pub sent_at_secs: f64,
+    /// How long it took to be acknowledged, in milliseconds.
+    pub latency_ms: f64,
+    /// Which of the nodes taking writes it was sent to, by index: always 0
+    /// when only the writer takes them.
+    pub node: usize,
+    /// Log records it carried.
+    pub rows: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -346,6 +378,7 @@ mod tests {
                 p999_ms: None,
                 max_ms: 300.0,
             },
+            export_samples: Vec::new(),
         };
         let freshness = FreshnessMetrics {
             probe_latency: LatencySummary {

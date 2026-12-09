@@ -143,6 +143,12 @@ struct RunArgs {
     #[arg(long = "spiced-arg", allow_hyphen_values = true)]
     spiced_args: Vec<String>,
 
+    /// Send an HTTP/2 PING on every OTLP gRPC connection (writers, probe, warmup) this
+    /// often, and fail an export with `Unavailable` when its connection leaves a PING
+    /// unanswered for 20 s. Off by default, so a stalled connection holds its writer.
+    #[arg(long)]
+    grpc_keepalive_secs: Option<u64>,
+
     /// Optional `partition_by` expressions on the `otel_logs` dataset (repeatable).
     #[arg(long)]
     partition_by: Vec<String>,
@@ -302,6 +308,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
             needle_token,
             write_mode,
             post_query_runs: args.post_query_runs,
+            grpc_keepalive: args.grpc_keepalive_secs.map(Duration::from_secs),
         },
         s3_backend.as_ref().map(|s| s.counters.as_ref()),
     )
@@ -414,6 +421,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         services: args.services,
         seed: args.seed,
         partition_by: args.partition_by.clone(),
+        grpc_keepalive_secs: args.grpc_keepalive_secs,
         cpu_per_node: args.cpu_per_node,
         total_cores,
         host_os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),

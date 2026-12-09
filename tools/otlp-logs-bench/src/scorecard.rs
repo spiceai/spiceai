@@ -676,6 +676,7 @@ fn make_mock(
             p999_ms: None,
             max_ms: export_p99 * 1.45,
         },
+        export_samples: Vec::new(),
     };
     let freshness = FreshnessMetrics {
         probe_latency: LatencySummary {
@@ -783,6 +784,7 @@ fn make_mock(
             services: 64,
             seed: 42,
             partition_by: vec![],
+            grpc_keepalive_secs: None,
             cpu_per_node: Some(total_cores / nodes.max(1)),
             total_cores,
             host_os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
