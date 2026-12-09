@@ -426,6 +426,16 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                     problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
                 }
             }
+            for (name, pattern) in &step.headers_match {
+                let seen: Vec<&str> = got
+                    .iter()
+                    .filter(|(k, _)| k == name)
+                    .map(|(_, v)| v.as_str())
+                    .collect();
+                if !seen.iter().any(|v| pattern.is_match(v)) {
+                    problems.push(format!("header {name}: expected /{pattern}/, got {seen:?}"));
+                }
+            }
             for name in &step.lacks_headers {
                 if let Some((_, v)) = got.iter().find(|(k, _)| k == name) {
                     problems.push(format!("header {name} should be absent, got '{v}'"));
