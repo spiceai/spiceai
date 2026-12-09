@@ -1550,11 +1550,10 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
             },
         })
         .await;
-    let error = match reopened {
-        Ok(_) => panic!(
+    let Err(error) = reopened else {
+        panic!(
             "the table reopened and serves the damaged file {flushed_name}; the metastore named: {named:?}"
-        ),
-        Err(error) => error,
+        );
     };
     let cayenne::CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
         panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
