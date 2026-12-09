@@ -16,5 +16,8 @@ snafu.workspace = true
 tantivy.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+insta.workspace = true
+
 [lints]
 workspace = true

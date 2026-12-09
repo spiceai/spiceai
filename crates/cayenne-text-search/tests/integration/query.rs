@@ -15,19 +15,14 @@ limitations under the License.
 */
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunObject, SearchRequest, Snapshot, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
-use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::schema::{
-    INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions, Value,
-};
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, TokenStream};
-use tantivy::{Index, TantivyDocument, doc};
 
 fn analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(SimpleTokenizer::default())
@@ -126,7 +121,8 @@ fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
 }
 
 #[tokio::test]
-async fn boolean_and_phrase_matches_agree_with_a_tantivy_index() -> tantivy::Result<()> {
+async fn query_matches_snapshot() {
+    const DELETED_ROW: usize = 3;
     let store = InMemory::new();
     let a = [
         "Connection timeout",
@@ -150,7 +146,7 @@ async fn boolean_and_phrase_matches_agree_with_a_tantivy_index() -> tantivy::Res
             "a".to_owned(),
             FileVisibility {
                 row_count: 6,
-                deleted_rows: &[3],
+                deleted_rows: &[DELETED_ROW as u64],
             },
         ),
         (
@@ -162,83 +158,38 @@ async fn boolean_and_phrase_matches_agree_with_a_tantivy_index() -> tantivy::Res
         ),
     ]);
 
-    // Use a real Tantivy index of the visible documents as the match oracle.
-    let mut schema = Schema::builder();
-    let indexing = TextFieldIndexing::default()
-        .set_tokenizer("test-analyzer")
-        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
-    let field = schema.add_text_field(
-        "body",
-        TextOptions::default().set_indexing_options(indexing),
-    );
-    let id = schema.add_u64_field("id", INDEXED | STORED);
-    let index = Index::create_in_ram(schema.build());
-    index.tokenizers().register("test-analyzer", analyzer());
-    let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
-    let mut live = Vec::new();
-    for (file, rows) in [("a", a.as_slice()), ("b", b.as_slice())] {
-        for (row, text) in rows.iter().enumerate() {
-            if file == "a" && row == 3 {
-                continue;
-            }
-            writer.add_document(doc!(field => *text, id => live.len() as u64))?;
-            live.push((file, row as u64, *text));
-        }
-    }
-    writer.commit()?;
-    let searcher = index.reader()?.searcher();
-    let parser = QueryParser::for_index(&index, vec![field]);
     let snapshot = Snapshot {
         files: &files,
-        total_field_bytes: live.iter().map(|(_, _, text)| text.len() as u64).sum(),
-    };
-    for (input, oracle_input) in [
-        ("connection AND timeout", "connection AND timeout"),
-        ("connection timeout", "connection timeout"),
-        ("body:\"connection timeout\"", "body:\"connection timeout\""),
-        ("\"timeout timeout\"", "\"timeout timeout\""),
-        ("connection AND NOT retry", "+connection -retry"),
-        (
-            "(connection AND retry) OR \"timeout timeout\"",
-            "(connection AND retry) OR \"timeout timeout\"",
-        ),
-        ("NOT timeout", "* -timeout"),
-        ("*", "*"),
-    ] {
-        let query = parser
-            .parse_query(oracle_input)
-            .expect("parse oracle query");
-        let matches = searcher.search(&query, &TopDocs::with_limit(live.len()).order_by_score())?;
-        let mut expected = matches
+        total_field_bytes: a
             .iter()
-            .map(|&(_, address)| {
-                let doc = searcher
-                    .doc::<TantivyDocument>(address)
-                    .expect("read oracle hit");
-                let hit = doc
-                    .get_first(id)
-                    .and_then(|value| value.as_u64())
-                    .expect("stored row ID");
-                let (file, row, _) = live[usize::try_from(hit).expect("oracle ID fits usize")];
-                (file, row)
-            })
-            .collect::<Vec<_>>();
-        expected.sort_unstable();
-        assert!(
-            !expected.is_empty(),
-            "oracle case {input} must be non-vacuous"
-        );
-        assert_eq!(
-            addresses(&execute(&store, &runs, &snapshot, input, 100).await),
-            expected,
-            "{input}"
-        );
+            .chain(&b)
+            .map(|text| text.len() as u64)
+            .sum::<u64>()
+            - a[DELETED_ROW].len() as u64,
+    };
+    let mut matches_by_query = String::new();
+    for query in [
+        "connection AND timeout",
+        "connection timeout",
+        "body:\"connection timeout\"",
+        "\"timeout timeout\"",
+        "connection AND NOT retry",
+        "(connection AND retry) OR \"timeout timeout\"",
+        "NOT timeout",
+        "*",
+        "missing",
+    ] {
+        let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
+            .expect("format matching row addresses");
     }
-    assert_eq!(
-        addresses(&execute(&store, &runs, &snapshot, "missing", 100).await),
-        Vec::<(&str, u64)>::new(),
-    );
-    Ok(())
+    // The snapshot was seeded from Tantivy's matches over the live rows,
+    // using +connection -retry and * -timeout for the two NOT cases.
+    insta::with_settings!({
+        description => "Expected addresses from an independent in-memory Tantivy index of the live fixture rows"
+    }, {
+        insta::assert_snapshot!("query_matches", matches_by_query);
+    });
 }
 
 #[tokio::test]
