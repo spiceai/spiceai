@@ -365,5 +365,79 @@ mod tests {
                 "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
             );
         }
+
+        /// A push to the instance its dataset's lease names as writer, before
+        /// that dataset's change stream starts, waits for the stream instead
+        /// of being answered 404. The body cannot be decoded, which the push
+        /// learns only from the stream it waited for.
+        #[tokio::test]
+        async fn a_push_to_the_writer_waits_for_its_change_stream() {
+            let dataset = "test_push_to_writer";
+            let app = app::AppBuilder::new("cdc_push_to_writer")
+                .with_dataset(spicepod::component::dataset::Dataset::new(
+                    "cdc:orders",
+                    dataset,
+                ))
+                .build();
+            let rt = runtime::Runtime::builder().build().await;
+            let df = rt.datafusion();
+            let (_lease, writer) = tokio::sync::watch::channel(Some(Arc::<str>::from(
+                util::instance_id::instance_id(),
+            )));
+            df.runtime_status().set_dataset_writer(
+                &datafusion::common::TableReference::parse_str(dataset),
+                writer,
+            );
+            let context = Arc::new(
+                runtime_request_context::RequestContext::builder(
+                    runtime_request_context::Protocol::Http,
+                )
+                .with_extension(
+                    runtime::datafusion::request_context_extension::DataFusionContextExtension::new(
+                        df,
+                    ),
+                )
+                .build(),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let push = tokio::spawn(context.scope(post(
+                Extension(Arc::new(RwLock::new(Some(Arc::new(app))))),
+                Path(dataset.to_string()),
+                headers,
+                Bytes::from_static(b"{"),
+            )));
+
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let waited = !push.is_finished();
+            let registration = runtime::dataconnector::cdc_ingest::register_test_handle(
+                dataset,
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+                vec!["id".to_string()],
+            );
+            let response = tokio::time::timeout(std::time::Duration::from_secs(10), push)
+                .await
+                .expect("the push ends once its change stream starts")
+                .expect("join");
+            drop(registration);
+
+            assert!(waited, "the push waits for its change stream");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("response body")
+                .to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+            assert!(
+                body["message"].as_str().is_some_and(|m| m
+                    .starts_with("Failed to decode CDC body for dataset 'test_push_to_writer'")),
+                "{body}"
+            );
+        }
     }
 }
