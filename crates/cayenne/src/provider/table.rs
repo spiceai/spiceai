@@ -3656,18 +3656,21 @@ pub struct CayenneTableProvider {
     /// Shared across writer clones (like `pending_inline_tombstones`).
     inlined_locally_published: Arc<ParkingMutex<HashSet<String>>>,
     /// Active inline tombstones whose replacement rows are not yet published in
-    /// memory: a keyed write into a new protected snapshot at final keys
-    /// commits its tombstone active in the record that names the replacement's
-    /// files ([`CayenneCdcWrite::finish`]). The catalog serves that record to
-    /// readers from when it is buffered, before its head write, and the write's
-    /// publish adds the replacement to the scanned snapshots only after the
-    /// commit. `load_inlined_deletion_maps` skips these, so an inline-view
+    /// memory: a write into a new protected snapshot (a keyed CDC write at
+    /// final keys, [`CayenneCdcWrite::finish`]; a resolved append; a
+    /// transaction) commits its tombstone active in the record that names the
+    /// replacement's files, and its publish adds the replacement to the
+    /// scanned snapshots only after the commit. The catalog may serve that
+    /// record to readers before then (a buffered CDC record before its head
+    /// write). `load_inlined_deletion_maps` skips these, so an inline-view
     /// rebuild in that gap does not hide the old inline row before its
-    /// replacement is scanned. An id is added before the record is buffered and
-    /// removed by the publish, under the listing fence, with the tombstone's
-    /// removal delta and the generation bump. An id whose publish never runs
-    /// stays: if its record committed, the table refuses writes until it is
-    /// reloaded, and until then readers see the rows from before the write.
+    /// replacement is scanned. An id is added before the record is buffered or
+    /// committed ([`Self::hold_tombstone_until_publish`]) and removed by the
+    /// publish, under the listing fence, with the tombstone's removal delta and
+    /// the generation bump, or when the write did not commit
+    /// ([`Self::release_uncommitted_tombstone`]). An id whose publish never
+    /// runs stays: if its record committed, the table refuses writes until it
+    /// is reloaded, and until then readers see the rows from before the write.
     ///
     /// Shared across writer clones.
     inlined_tombstones_awaiting_publish: Arc<ParkingMutex<HashSet<String>>>,

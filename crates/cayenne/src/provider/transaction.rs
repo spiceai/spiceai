@@ -257,6 +257,19 @@ impl CayenneTransaction {
     /// cross-database participant set; or the underlying catalog / object-store
     /// error if preparing or committing the fused write fails.
     pub async fn commit(&self) -> Result<TransactionCommit> {
+        // A task of its own, so a caller that goes away (a client disconnect)
+        // cannot drop the commit between its durable catalog commit and the
+        // publish that makes it visible on this instance.
+        let txn = self.clone();
+        tokio::spawn(async move { txn.commit_in_task().await })
+            .await
+            .map_err(|source| Error::TaskPanicked {
+                table: "<transaction>".to_string(),
+                source,
+            })?
+    }
+
+    async fn commit_in_task(&self) -> Result<TransactionCommit> {
         if self.has_unregistered_read() {
             rollback_staged(self.take_all()).await;
             return Err(Error::Internal {

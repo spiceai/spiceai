@@ -112,12 +112,10 @@ pub(crate) enum TombstoneActivation {
     /// durable flip.
     AtPublish,
     /// It commits active, in the record that makes the replacement live, and
-    /// the publish neither activates it in memory nor queues a flip. A keyed
-    /// CDC write into a new protected snapshot at final keys publishes outside
-    /// the listing fence, so its id is in the table's
-    /// `inlined_tombstones_awaiting_publish` until the publish; a resolved
-    /// append and a transaction commit and publish under the fence, so theirs
-    /// is not.
+    /// the publish neither activates it in memory nor queues a flip. Its id is
+    /// in the table's `inlined_tombstones_awaiting_publish` from before the
+    /// commit until the publish, which removes it; a write that did not commit
+    /// removes it too, and one whose outcome is unknown keeps it.
     Committed,
 }
 

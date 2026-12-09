@@ -23,7 +23,9 @@ limitations under the License.
 
 use super::*;
 use crate::metadata::ObjectStoreConfig;
-use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::metastore::object_native::{
+    Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
 use crate::provider::transaction::{CayenneTransaction, test_seams};
 use arrow::array::Int64Array;
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -42,7 +44,7 @@ fn schema() -> SchemaRef {
 
 /// A keyed table in the object-native location of an in-memory store, holding
 /// ids `1..=100` with `v = id * 10`, all inline.
-async fn inline_table() -> CayenneTableProvider {
+async fn inline_table() -> (CayenneTableProvider, Arc<dyn ObjectStore>, String) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog = ObjectNativeCatalog::open_or_create_at(
         Arc::clone(&bucket),
@@ -70,7 +72,7 @@ async fn inline_table() -> CayenneTableProvider {
             on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
                 "id".to_string(),
             ]))),
-            base_path: data_url,
+            base_path: data_url.clone(),
             partition_column: None,
             vortex_config: VortexConfig {
                 inline_max_rows: 1_000,
@@ -94,7 +96,7 @@ async fn inline_table() -> CayenneTableProvider {
         100,
         "precondition: every row is inline"
     );
-    provider
+    (provider, bucket, data_url)
 }
 
 /// `(count(*), count(DISTINCT id), sum(v))` through a full scan.
@@ -200,7 +202,7 @@ fn transaction_held_after_commit(
 /// meanwhile, so every query returns exactly one row for the key: the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_writer_query_is_served_between_a_transactions_commit_and_its_publish() {
-    let provider = inline_table().await;
+    let (provider, _bucket, _data_url) = inline_table().await;
     let before = (100, 100, (1..=100).map(|id| id * 10).sum::<i64>());
     assert_eq!(rows_keys_sum(&provider).await, before, "before");
     assert_eq!(cached_inline_rows_of_id_1(&provider), 1, "before: cached");
@@ -344,15 +346,17 @@ async fn an_unknown_outcome_keeps_serving_the_rows_before_the_write() {
             // More rows than the inline limit, so they go to a data file and
             // the rows they replace are hidden by an inline tombstone.
             let ctx = SessionContext::new();
-            let source = Arc::new(datafusion::datasource::memory::MemTable::try_new(
-                schema(),
-                vec![
-                    datafusion::physical_plan::common::collect(zeroed(1..=1_100))
-                        .await
-                        .expect("rows"),
-                ],
-            )
-            .expect("source"));
+            let source = Arc::new(
+                datafusion::datasource::memory::MemTable::try_new(
+                    schema(),
+                    vec![
+                        datafusion::physical_plan::common::collect(zeroed(1..=1_100))
+                            .await
+                            .expect("rows"),
+                    ],
+                )
+                .expect("source"),
+            );
             let input = source
                 .scan(&ctx.state(), None, &[], None)
                 .await
@@ -384,4 +388,93 @@ async fn an_unknown_outcome_keeps_serving_the_rows_before_the_write() {
             "{path}: the rows before the write"
         );
     }
+}
+
+/// `count(*)` of the rows with `id = 1`.
+async fn rows_of_id_1(provider: &CayenneTableProvider) -> i64 {
+    let ctx = SessionContext::new();
+    ctx.register_table(TABLE, Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql(&format!("SELECT count(*) FROM {TABLE} WHERE id = 1"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count")
+        .value(0)
+}
+
+/// The table opened from the store alone by a new catalog with `access`.
+async fn opened(
+    bucket: &Arc<dyn ObjectStore>,
+    data_url: &str,
+    access: Access,
+) -> CayenneTableProvider {
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(bucket),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        LOCATION,
+        NativeCatalogConfig {
+            access,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("open the object-native catalog");
+    catalog.init().await.expect("init the catalog");
+    let ctx = SessionContext::new();
+    CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::parse(data_url).expect("data url"),
+            store: Arc::clone(bucket),
+        })
+        .open(TABLE)
+        .await
+        .expect("open the table")
+}
+
+/// A transaction whose caller goes away after its catalog commit (a client
+/// that disconnects) still publishes, so the table keeps one row per key: on
+/// the writer after an inline checkpoint, on a replica, and when reopened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_dropped_after_its_commit_still_publishes() {
+    let (provider, bucket, data_url) = inline_table().await;
+    let (task, committed, release) = transaction_held_after_commit(&provider);
+    tokio::time::timeout(std::time::Duration::from_secs(30), committed)
+        .await
+        .expect("the transaction reaches its commit")
+        .expect("the pause ran");
+    task.abort();
+    assert!(
+        task.await.expect_err("the caller is gone").is_cancelled(),
+        "the caller is dropped after the commit"
+    );
+    drop(release);
+
+    // Once whatever the commit left running is done, flush the inline rows to
+    // a data file, as maintenance does.
+    let write_guard = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        provider.write_lock_arc().lock_owned(),
+    )
+    .await
+    .expect("the write lock is released");
+    provider
+        .checkpoint_inlined_data()
+        .await
+        .expect("checkpoint the inline rows");
+    drop(write_guard);
+
+    assert_eq!(rows_of_id_1(&provider).await, 1, "the writer");
+    let replica = opened(&bucket, &data_url, Access::Replica).await;
+    assert_eq!(rows_of_id_1(&replica).await, 1, "a replica");
+    provider.quiesce().await;
+    let reopened = opened(&bucket, &data_url, Access::Writer).await;
+    assert_eq!(rows_of_id_1(&reopened).await, 1, "reopened");
 }
