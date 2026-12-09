@@ -138,6 +138,11 @@ struct RunArgs {
     #[arg(long)]
     cpu_per_node: Option<usize>,
 
+    /// An extra argument for every `spiced` node, after the harness's own (repeat
+    /// for several, e.g. `--spiced-arg=--allow-insecure-connections`).
+    #[arg(long = "spiced-arg", allow_hyphen_values = true)]
+    spiced_args: Vec<String>,
+
     /// Optional `partition_by` expressions on the `otel_logs` dataset (repeatable).
     #[arg(long)]
     partition_by: Vec<String>,
@@ -260,6 +265,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         &state_cfg,
         &args.partition_by,
         args.cpu_per_node,
+        &args.spiced_args,
     )
     .await?;
 

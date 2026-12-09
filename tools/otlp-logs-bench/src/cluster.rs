@@ -130,6 +130,7 @@ impl LocalCluster {
         state: &StateLocationConfig,
         partition_by: &[String],
         cpu_per_node: Option<usize>,
+        spiced_args: &[String],
     ) -> Result<Self> {
         let work_root = tempfile::Builder::new()
             .prefix("otlp-logs-bench-")
@@ -176,6 +177,7 @@ impl LocalCluster {
             if let Some(cpus) = cpu_per_node {
                 cmd.arg("--cpu").arg(cpus.to_string());
             }
+            cmd.args(spiced_args);
 
             let child = cmd.spawn().with_context(|| {
                 format!(

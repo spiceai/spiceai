@@ -33,6 +33,12 @@ cargo run --release -p otlp-logs-bench -- run \
   --spiced target/release/spiced \
   --nodes 3 --cpu-per-node 4 --write-mode all-nodes
 
+# Pass extra flags or switches to every spiced node (repeatable)
+cargo run --release -p otlp-logs-bench -- run \
+  --spiced target/release/spiced \
+  --nodes 3 --write-mode all-nodes \
+  --spiced-arg=--allow-insecure-connections
+
 # Re-render a saved result
 cargo run -p otlp-logs-bench -- show results-20261208-e97c439b.json
 
