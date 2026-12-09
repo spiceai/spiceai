@@ -676,18 +676,7 @@ pub(crate) fn routes(
     // `Mcp-Param-*` is not answered with a closed list that omits them. This
     // rewrite then replaces `Access-Control-Allow-Headers` with the closed
     // MCP set plus requested `Mcp-Param-*` names — not every requested header.
-    router
-        .layer(middleware::from_fn(allow_mcp_param_cors_headers))
-        // Outermost, so responses that match no route (404, 405) and CORS
-        // preflights name the instance too.
-        .layer(middleware::from_fn(name_instance))
-}
-
-/// Names this instance on every response (`Spice-Instance-Id`).
-async fn name_instance(req: Request<Body>, next: Next) -> axum::response::Response {
-    let mut response = next.run(req).await;
-    runtime_request_context::attach_instance_id(response.headers_mut());
-    response
+    router.layer(middleware::from_fn(allow_mcp_param_cors_headers))
 }
 
 async fn track_metrics(
@@ -750,6 +739,11 @@ async fn track_metrics(
             let response = next.run(req).await;
             let (mut parts, body) = response.into_parts();
             runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
+            // A caller authentication refused never proved who it is, so it
+            // does not learn which instance answered.
+            if parts.status != http::StatusCode::UNAUTHORIZED {
+                runtime_request_context::attach_instance_id(&mut parts.headers);
+            }
             let body = axum::body::Body::new(util::cancel_guard_body::CancelGuardBody::new(
                 body,
                 cancel_guard,
