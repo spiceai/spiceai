@@ -41607,7 +41607,7 @@ impl TableProvider for CayenneTableProvider {
             scan_view,
             super::sorted_runs::MIN_QUERY_SORTED_RUNS,
         )
-            .await
+        .await
     }
 
     // Filter-pushdown exactness contract (read before changing the arms below):
