@@ -274,6 +274,7 @@ pub mod ducklake;
 mod federation;
 pub mod glue;
 pub mod iceberg;
+pub mod iceberg_namespace;
 #[cfg(feature = "mssql")]
 pub mod mssql;
 #[cfg(feature = "mysql")]

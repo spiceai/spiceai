@@ -47,7 +47,7 @@ coverage is redundant.
 
 ## HTTP audit
 
-Keep `runtime/tests/http`, including its submodules. `http-connector.yaml` is
+Keep `runtime-http/tests/http`, including its submodules. `http-connector.yaml` is
 already broad; porting the whole module would duplicate most setup.
 
 | Integration behavior | Existing scenario coverage | Remaining gap |

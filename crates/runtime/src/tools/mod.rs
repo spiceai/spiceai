@@ -19,7 +19,7 @@ pub use tools::SpiceModelTool;
 
 pub mod builtin;
 pub mod factory;
-pub(crate) mod registry;
+pub mod registry;
 pub mod utils;
 
 #[cfg(test)]

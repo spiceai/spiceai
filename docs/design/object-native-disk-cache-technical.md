@@ -1,7 +1,8 @@
 # Cayenne object-native disk cache: technical design
 
-Status: draft. User-facing surface: Enhancement
-[#15971](https://github.com/spiceai/spiceai/issues/15971).
+Status: implemented, off by default
+([#16893](https://github.com/spiceai/spiceai/pull/16893)). User-facing surface:
+Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
 ## Summary
 
@@ -60,7 +61,8 @@ The cache sits between each dataset's scoped store and the metered location
 store, so it sees only byte-range reads and writes of objects; the Vortex
 reader and its memory caches are unchanged. Because the cache sits above the
 meter, `state_store_request_duration_ms{feature="cayenne_data"}` counts only
-real store traffic: misses. The metastore's own store (heads, batches,
+real store traffic: for reads of cacheable files, only misses; writes,
+deletes, listings, HEADs and other paths pass through unchanged. The metastore's own store (heads, batches,
 checkpoints) is separate and does not pass through the cache.
 
 One cache serves the whole process: one directory, one budget and one
@@ -107,7 +109,7 @@ Non-goals for v1:
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
 | **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the cache for exact segments recovers most of it: 3,419–3,530 q/s at 92×. The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
-| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. This PR does not meet it yet: both share one slab | [On-disk format](#on-disk-format) |
+| **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. Not met yet: both share one slab ([Limitations](#limitations)) | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
 | **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
 | **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the cache; leaving it to space eviction | What the cache holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
@@ -255,9 +257,12 @@ reclaim removes them.
   upload, or an overlapping delete, rename or copy evicts the path again,
   removing the blocks queued and written.
 - **Crash.** Blocks written before a crash have no size on record, so they
-  are never served, and the next reconcile removes them. An overwrite of the
-  path followed by a crash mid-upload could serve them once a read learns the
-  new size; Cayenne's write-once names exclude it.
+  are not served until a read learns the object's size from the store. The
+  next reconcile removes them if the file is not in committed state; a file
+  whose upload completed and committed keeps them, and its write-once name
+  means they hold its bytes. An overwrite of the path followed by a crash
+  mid-upload could serve stale blocks once a read learns the new size;
+  Cayenne's write-once names exclude it.
 
 Uploads claim no blocks, so a read during an upload fetches from the store
 rather than wait. A reconcile leaves alone a path still uploading.
@@ -320,7 +325,7 @@ A container sees the node's disk, not its own storage limit, so there the
 default comes from memory, and it applies only when the cache directory is on
 a mount of its own; in-memory and network filesystems are refused. The rules
 are under [Sizing and mount rules](#sizing-and-mount-rules); the parameters
-and log texts are in #15971.
+and log texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
 #### Watermarks
 
@@ -341,7 +346,8 @@ removed entries not yet reclaimed. The volume is re-read every 5 s, by a
 background task and by entry writes. A write that would cross `high`, or a
 check that finds the cache above it, reclaims down to `low`. Admission is
 checked and reserved in one step. A volume whose space cannot be read keeps
-the last watermarks, or, before the first measurement, admits nothing. The
+the last watermarks, or, before the first measurement, holds the cache at its
+current size: it never assumes the budget is free. The
 reserve exists because acceleration files, logs and spill files share the
 volume.
 
@@ -383,7 +389,8 @@ never a failed query or a wrong row.
 
 | Failure | What happens |
 |---|---|
-| Directory unwritable, locked by another process, or unreadable at open | No cache for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
+| Directory unwritable, locked by another cache in this or another process, or unreadable at open | No cache for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
+| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | No cache for the run, one WARN even for the default: the volume may be in memory or remote |
 | Directory unwritable or deleted while running | Entry writes fail and are counted; reads go to the store |
 | Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims |
 | Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_disk_cache_timeouts` |
@@ -490,10 +497,10 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
   benchmark).
 - **Restarts need a volume that outlives the process.** On an `emptyDir` or
   a container's writable layer a pod restart starts cold.
-- **Outage benefit is writer-only.** A reader confirms the dataset head on
-  the metastore before it serves, so a store outage stops a reader whatever
-  is resident. The reader role is not reachable from a Spicepod today (the
-  writer lease cannot be configured).
+- **Outage benefit is writer-only.** A replica confirms the dataset head on
+  the metastore before it serves, so a store outage stops a replica's queries
+  whatever is resident. Every instance on a shared location other than the
+  writer lease's holder is a replica.
 - **A file this instance uploaded reports the Unix epoch as its modification
   time**, because an upload records none. Query reads reach the cache through
   `get_opts` (the Vortex reader's ranged reads), which uses only the size and
@@ -558,6 +565,8 @@ everything under `.spice/data/cache/` is disposable:
 <dir>/slabs/slab-<id>.del     tombstones for entries removed from the slab
 ```
 
+An open also removes a `<dir>/staging` directory that earlier versions left.
+
 `<id>` is a zero-padded `u32`, never reused. A slab holds up to 256 MiB, or a
 quarter of the budget when that is less. One active slab takes appends; a
 full one is sealed and never appended to again. The directory is mode `0700`
@@ -610,9 +619,10 @@ is verified before it is served.
 
 Opening the cache rebuilds the in-memory index from the slabs:
 
-1. **Lock** `<dir>/lock` (non-blocking, exclusive). A second cache fails with
-   "locked". The lock dies with the process. A `DISCARD` marker empties the
-   directory first.
+1. **Lock** `<dir>/lock` (non-blocking, exclusive). A second cache, in this
+   or another process, fails with "locked". The lock dies with the process. A
+   `DISCARD` marker empties the directory first, and a legacy `staging`
+   directory is removed.
 2. **List.** `*.tmp` files are removed, and any `.idx` or `.del` whose `.dat`
    is gone, so a later slab never inherits it.
 3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. The slab
@@ -644,12 +654,15 @@ kubelet; hence the memory-based default there (read from the Kubernetes
 documentation, not observed on a cluster). In a container the default is on
 only when the cache directory is on a mount of its own (a persistent volume,
 host path or Docker volume). On the container's root filesystem (`/` when it
-is `overlay`, `aufs` or `fuse-overlayfs`, or any root when a container
-runtime left its mark) or a Kubernetes `emptyDir`, both the node's disk, the
-default stays off with one INFO line, and a path without a size gets the
-eighth of memory. In-memory filesystems (tmpfs, ramfs) and network or remote
-filesystems (NFS, SMB, Ceph, Lustre, 9p, virtiofs, FUSE but not `fuseblk`)
-are refused; detection reads `/proc/self/mountinfo` and is Linux-only. A
+is `overlay` or `aufs`, or any root when a container runtime left its mark) or
+a Kubernetes `emptyDir`, both the node's disk, the default stays off with one
+INFO line, and a path without a size gets the eighth of memory. In-memory
+filesystems (tmpfs, ramfs) and network or remote filesystems (NFS, SMB, Ceph,
+Lustre, 9p, virtiofs, and FUSE, `fuse` or `fuse.<subtype>` such as
+`fuse.fuse-overlayfs`, but not `fuseblk`) are refused, with a WARN when the
+cache was configured explicitly. Detection reads `/proc/self/mountinfo` and is
+Linux-only; when it cannot tell the directory's filesystem type, the cache
+stays off with a WARN. A
 container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 `/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
 `/` counts as the container's root only when it is an image filesystem, so a
@@ -659,7 +672,7 @@ is made once at startup (`disk_cache_decision`, `budget_for_mount` and
 mount classification in `disk_cache_volume`,
 `crates/data-accelerator-api/src/storage.rs`) and the cache opens when the
 first object-native catalog is created. The parameters, defaults and log
-texts are specified in #15971.
+texts are specified in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
 ### Concurrency
 

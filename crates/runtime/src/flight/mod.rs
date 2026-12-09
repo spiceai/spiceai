@@ -248,7 +248,7 @@ impl Service {
         sql: &str,
         parameters: Option<datafusion::common::ParamValues>,
     ) -> Result<(Schema, Option<Schema>), Status> {
-        let read_only = crate::http::v1::current_principal_requires_read_only().await;
+        let read_only = crate::auth::write_access::current_principal_requires_read_only().await;
         let query = QueryBuilder::new(sql, datafusion)
             .parameters(parameters)
             .read_only(read_only)
@@ -1358,7 +1358,7 @@ pub async fn start(
         // bind doesn't show up as a phantom "Flight listening" line.
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
         if serves_anonymous_requests {
-            crate::http::log_anonymous_access("Flight", &bind_address);
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
         }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         let incoming = runtime_tls::flight_incoming::tls_incoming(
@@ -1379,7 +1379,7 @@ pub async fn start(
         // bind-time failures to the caller.
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
         if serves_anonymous_requests {
-            crate::http::log_anonymous_access("Flight", &bind_address);
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
         }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         server
@@ -1388,7 +1388,7 @@ pub async fn start(
     } else {
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
         if serves_anonymous_requests {
-            crate::http::log_anonymous_access("Flight", &bind_address);
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
         }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         server.serve(bind_address).await

@@ -130,7 +130,7 @@ pub enum Error {
 
     #[snafu(display(
         "Failed to register dataset {dataset_name} (s3): `refresh_mode: changes` needs `from` to name an S3 prefix, but '{}' contains a wildcard. Point `from` at the prefix that holds the objects (for example 's3://bucket/events/') and narrow it with `s3_changes_key_prefix`. See: {S3_DOCS}",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     FromIsGlob { dataset_name: String, from: String },
 
