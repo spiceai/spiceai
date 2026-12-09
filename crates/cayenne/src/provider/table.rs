@@ -206,12 +206,6 @@ pub(super) const OBJECT_STORE_MOVE_CONCURRENCY: usize = 16;
 /// milliseconds; the timeout only guards against a wedged background task.
 const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a delta write waits for its sort's memory before writing unsorted
-/// (see `CayenneTableProvider::reserve_write_sort`).
-const WRITE_SORT_RESERVE_WAIT: Duration = Duration::from_secs(2);
-
-/// How often a delta write waiting for its sort's memory retries.
-const WRITE_SORT_RESERVE_POLL: Duration = Duration::from_millis(10);
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
 /// instead ([`CayenneTableProvider::prune_deletion_index_after_bake`]). A lost
@@ -14283,24 +14277,20 @@ impl CayenneTableProvider {
         .await
     }
 
-    /// The order this table's files are sorted runs in: the operator's
-    /// `cayenne_sort_columns` over `schema`, or `None` when the table has none,
-    /// or only an inferred sort key (see [`super::sorted_runs`]).
-    /// Reserve the memory a delta write's sort needs, returning the task context
-    /// the sort runs in, or `None` when the memory is not there: the delta is
-    /// then written unsorted and records no order, as a table without sort
-    /// columns writes it, rather than failing.
+    /// Reserve the memory a delta write's sort needs, or return `None` when the
+    /// pool cannot grant it now: the delta is then written unsorted and records
+    /// no order, as a table without sort columns writes it, rather than failing
+    /// or waiting.
     ///
     /// The sort serves maintenance — it lets compaction and ordered scans merge
     /// files instead of sorting them — so it draws on the compaction memory pool
-    /// where one is carved, never taking from queries more than the unsorted
-    /// write did. Holding the whole reservation before reading a row means
-    /// nothing else in the pool can starve the sort partway through; it spills
-    /// within the reservation. A refused reservation is retried for up to
-    /// [`WRITE_SORT_RESERVE_WAIT`], long enough for an overlapping append or a
-    /// finishing query to return its memory, and short enough that a delta never
-    /// waits out a whole compaction pass.
-    async fn reserve_write_sort(&self) -> Result<Option<Arc<datafusion_execution::TaskContext>>> {
+    /// where one is carved. Without one it draws on the query pool, holding its
+    /// reservation there for the length of the write. Holding the reservation
+    /// before reading a row means nothing else in the pool can starve the sort
+    /// partway through; it spills within the reservation, going past it only
+    /// to hold a batch wider than the reservation (see
+    /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
+    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
             util::session_state::session_config(),
             super::compaction::compaction_runtime_env()
@@ -14309,25 +14299,22 @@ impl CayenneTableProvider {
         .task_ctx();
         let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
         let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
-        let deadline = std::time::Instant::now() + WRITE_SORT_RESERVE_WAIT;
-        loop {
-            match util::stream_utils::reserved_task_context(&task_ctx, name.as_str(), bytes) {
-                Ok(sort_ctx) => return Ok(Some(sort_ctx)),
-                Err(DataFusionError::ResourcesExhausted(reason)) => {
-                    if std::time::Instant::now() >= deadline {
-                        tracing::debug!(
-                            table = self.table_metadata.table_name.as_str(),
-                            "Writing this delta unsorted, so it records no sort order: no memory for its sort. {reason}"
-                        );
-                        return Ok(None);
-                    }
-                    tokio::time::sleep(WRITE_SORT_RESERVE_POLL).await;
-                }
-                Err(source) => return Err(Error::DataFusion { source }),
+        match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+            Ok(sort) => Ok(Some(sort)),
+            Err(DataFusionError::ResourcesExhausted(reason)) => {
+                tracing::debug!(
+                    table = self.table_metadata.table_name.as_str(),
+                    "Writing this delta unsorted, so it records no sort order: no memory for its sort. {reason}"
+                );
+                Ok(None)
             }
+            Err(source) => Err(Error::DataFusion { source }),
         }
     }
 
+    /// The order this table's files are sorted runs in: the operator's
+    /// `cayenne_sort_columns` over `schema`, or `None` when the table has none,
+    /// or only an inferred sort key (see [`super::sorted_runs`]).
     pub(crate) fn sorted_file_order(
         &self,
         schema: &arrow_schema::Schema,
@@ -14461,16 +14448,12 @@ impl CayenneTableProvider {
         // would stall other tables' encodes for the duration.
         self.ensure_local_snapshot_dir(snapshot_id).await?;
 
-        // A delta of a table with `cayenne_sort_columns` is written sorted, and
-        // its sort's memory is reserved here, ahead of the encode permits, so a
-        // write waiting for memory holds nothing other tables' writes need (see
+        // A delta of a table with `cayenne_sort_columns` is written sorted when
+        // its sort's memory can be reserved now (see
         // [`Self::reserve_write_sort`]).
         let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
         let write_sort = match self.sorted_file_order(&write_schema) {
-            Some(order) if is_delta => self
-                .reserve_write_sort()
-                .await?
-                .map(|sort_ctx| (order, sort_ctx)),
+            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
             _ => None,
         };
 
@@ -14625,22 +14608,26 @@ impl CayenneTableProvider {
         // is already in order. Either way the sink checks every row before the
         // file records the order.
         //
-        // The sort serves maintenance — it lets compaction and ordered scans
-        // merge files instead of sorting them — so it draws on the compaction
-        // memory pool where one is carved, never taking from queries more than
-        // the unsorted write did. It reserves its memory before it reads a
-        // row, so nothing else in the pool can starve it partway through, and
-        // it spills within that reservation. When the pool can't spare it, the
-        // write goes out unsorted and records no order — the files a table
-        // without sorted runs writes — rather than failing the refresh:
-        // compaction sorts those rows later, and a scan over them sorts
-        // instead of merging.
-        // The delta's sort memory was reserved (or refused) above, before the
-        // encode permits.
-        let (stream, write_format) = if let Some((order, sort_ctx)) = write_sort {
-            let sorted =
-                util::stream_utils::sort_stream(stream, self.context.sort_columns(), &sort_ctx)
-                    .map_err(|source| Error::DataFusion { source })?;
+        // The delta's sort memory was reserved above, before the encode
+        // permits (see [`Self::reserve_write_sort`]). When the pool couldn't
+        // spare it, the write goes out unsorted and records no order — the
+        // files a table without sorted runs writes — rather than failing the
+        // refresh: compaction sorts those rows later, and a scan over them
+        // sorts instead of merging. The sort runs on the rows as they will be written —
+        // cast to the table schema, missing columns filled — so the order it
+        // makes is the order the file records.
+        let (stream, write_format) = if let Some((order, sort)) = write_sort {
+            let cast_schema = Arc::clone(&write_schema);
+            let cast = RecordBatchStreamAdapter::new(
+                Arc::clone(&write_schema),
+                stream.map(move |batch| {
+                    arrow_tools::record_batch::try_cast_to(batch?, Arc::clone(&cast_schema))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                }),
+            );
+            let sorted = sort
+                .sort_stream(Box::pin(cast), self.context.sort_columns())
+                .map_err(|source| Error::DataFusion { source })?;
             (sorted, Arc::new(write_format.with_sorted_files(order)))
         } else if sorted_input
             && !is_delta
@@ -47520,6 +47507,9 @@ impl CayenneTableProvider {
             order,
             max_partitions,
         } = &sorted_ordering
+            // Regrouping files into runs would break the hash partitioning a
+            // partition-grouped scan declares on its partition columns.
+            && !grouped_by_partition
             && let Some(first_output_ordering) = output_ordering.first()
         {
             // Every file is its own sorted run, so any grouping in which a
@@ -67407,6 +67397,76 @@ mod tests {
         assert_eq!(internal, cores, "internal session");
         assert_eq!(compaction, cores, "compaction session");
         assert_eq!(custom_writer, cores, "compaction-writer session");
+    }
+
+    /// A delta whose stream lacks a nullable sort column is sorted as it is
+    /// written — the missing column filled with NULLs — so the file records the
+    /// order its rows are in, instead of failing the sink's order check.
+    #[tokio::test]
+    async fn a_delta_missing_a_sort_column_is_written_sorted() {
+        use arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let ctx = SessionContext::new();
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "delta_missing_sort_column",
+            Arc::clone(&schema),
+            VortexConfig {
+                sort_columns: vec!["k".to_string(), "id".to_string()],
+                inline_max_rows: 0,
+                ..VortexConfig::default()
+            },
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+
+        let narrow = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&narrow),
+            vec![Arc::new(Int64Array::from(vec![5_i64, 1, 4, 2, 3]))],
+        )
+        .expect("batch");
+        let snapshot_id = provider.get_current_snapshot_id();
+        let (rows, _, _) = provider
+            .write_to_snapshot(
+                single_batch_stream(batch),
+                provider.target_file_size_bytes(),
+                &snapshot_id,
+                1,
+                None,
+                super::super::delta_encoding::WritePolicy::DELTA,
+            )
+            .await
+            .expect("the delta is sorted on the columns it is written with");
+        assert_eq!(rows, 5);
+
+        let plan = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan plan");
+        assert!(
+            plan.properties().output_ordering().is_some(),
+            "the delta's file records its order"
+        );
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     }
 
     #[tokio::test]

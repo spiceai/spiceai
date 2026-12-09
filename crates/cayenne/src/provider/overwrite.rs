@@ -1175,8 +1175,10 @@ impl CayenneTableProvider {
             encode_budget: write.write_policy.encode_budget,
             routing: ShardRouting::Key,
             max_shards: write.write_policy.max_shards,
-            // The survivors arrive out of order (see above), so the fold never
-            // writes a sorted run, whatever order the replace was written in.
+            // The survivors arrive out of order (see above), whatever order
+            // the replace was written in. A maintenance fold therefore writes
+            // no sorted run; a delta fold sorts its survivors as every delta
+            // write does.
             sorted_input: false,
         };
         let in_flight = if self.context().is_coupled_writer() {
