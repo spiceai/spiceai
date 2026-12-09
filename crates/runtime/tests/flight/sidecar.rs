@@ -273,6 +273,8 @@ async fn a_lossy_float_literal_selects_the_row_its_spelling_names() -> anyhow::R
 
             // Expected ids follow from the stored decimals: only 4.07000000000000030
             // equals 4.0700000000000003, and only 4.07000000000000000 equals 4.07.
+            // Every case is checked before failing, so each one shows its result.
+            let mut failures = Vec::new();
             for (sql, expected, evaluated_upstream) in [
                 (
                     "SELECT id FROM prices WHERE price = 4.0700000000000003 ORDER BY id",
@@ -283,6 +285,21 @@ async fn a_lossy_float_literal_selects_the_row_its_spelling_names() -> anyhow::R
                     "SELECT id FROM prices WHERE price = 4.07 ORDER BY id",
                     vec![1],
                     true,
+                ),
+                (
+                    "SELECT id FROM prices WHERE price IN (4.0700000000000003, 9.5) ORDER BY id",
+                    vec![2],
+                    false,
+                ),
+                (
+                    "SELECT id FROM prices WHERE price IN (4.07, 9.5) ORDER BY id",
+                    vec![1],
+                    true,
+                ),
+                (
+                    "SELECT id FROM prices WHERE price BETWEEN 4.0700000000000003 AND 4.08 ORDER BY id",
+                    vec![2],
+                    false,
                 ),
             ] {
                 let batches = rows(&sidecar, sql).await?;
@@ -298,18 +315,28 @@ async fn a_lossy_float_literal_selects_the_row_its_spelling_names() -> anyhow::R
                             .to_vec()
                     })
                     .collect();
-                assert_eq!(ids, expected, "{sql}");
+                if ids != expected {
+                    failures.push(format!("{sql}: ids {ids:?}, expected {expected:?}"));
+                }
 
                 let explain =
                     pretty_format_batches(&rows(&sidecar, &format!("EXPLAIN {sql}")).await?)?
                         .to_string();
-                assert!(explain.contains("SubstraitExec"), "{explain}");
-                assert_eq!(
-                    !explain.contains("FilterExec"),
-                    evaluated_upstream,
-                    "{sql}\n{explain}"
-                );
+                if !explain.contains("SubstraitExec") {
+                    failures.push(format!("{sql}: not federated\n{explain}"));
+                }
+                if explain.contains("FilterExec") == evaluated_upstream {
+                    let expected_at = if evaluated_upstream {
+                        "upstream"
+                    } else {
+                        "in the sidecar"
+                    };
+                    failures.push(format!(
+                        "{sql}: predicate not evaluated {expected_at}\n{explain}"
+                    ));
+                }
             }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 
             sidecar.shutdown().await;
             Ok(())

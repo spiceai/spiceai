@@ -160,14 +160,15 @@ impl SubstraitProducer for SpiceProducer {
         // Substrait carries a literal's value, not its field metadata, so the
         // upstream would read a different expression: the SQL spelling of a float
         // with more digits than a `Float64` holds (`4.0700000000000003`), which a
-        // comparison with a decimal is evaluated by, or a named argument. Such an
-        // expression is evaluated in the sidecar, which has the metadata.
+        // comparison with a decimal is evaluated by, or the name of a named
+        // argument, which the JSON and user-defined SQL functions bind options by.
+        // Such an expression is evaluated in the sidecar, which has the metadata.
         if let Expr::Literal(_, Some(metadata)) = expression
             && !metadata.is_empty()
         {
-            return Err(DataFusionError::NotImplemented(
-                "A literal with field metadata is evaluated in the sidecar".into(),
-            ));
+            return Err(DataFusionError::NotImplemented(format!(
+                "Substrait cannot carry the SQL spelling or argument name of the literal {expression}, so the sidecar evaluates it"
+            )));
         }
         let mut encoded = datafusion_substrait::logical_plan::producer::to_substrait_rex(
             self, expression, schema,
