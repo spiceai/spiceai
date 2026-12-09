@@ -70,7 +70,7 @@ pub mod cte_materialization;
 pub mod dataset_storage;
 pub mod definition;
 pub mod disk_cache;
-/// Storage format for Cayenne full-text index runs.
+/// Metastore placement of Cayenne full-text index runs.
 #[doc(hidden)]
 pub mod full_text_index;
 pub mod logical_optimizer;

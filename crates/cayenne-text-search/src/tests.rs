@@ -81,18 +81,19 @@ fn encoding_matches_v1_fixture() {
             }],
         }],
     };
-    let run = encode_run("table-id", &BODY, &[file_b, file_a]).expect("encode input files");
+    let run = encode_run(&[file_b, file_a]).expect("encode input files");
     let expected = fixture();
     assert_eq!(run.bytes, expected);
-    assert_eq!(run.record.table_id, "table-id");
-    assert_eq!(run.record.row_count, 3);
-    assert_eq!(run.record.size_bytes, 334);
+    assert_eq!(run.row_count, 3);
+    assert_eq!(run.bytes.len() as u64, 334);
     let digest = blake3::hash(&expected).to_hex();
-    assert_eq!(run.record.run_name, format!("{digest}.fts"));
+    assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
-    assert_eq!(run.record.index_key, key);
+    let key_bytes =
+        b"cayenne:full-text-index\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
+    assert_eq!(key, format!("fts-v1-{}", blake3::hash(key_bytes).to_hex()));
     assert_eq!(
-        object_path(&Path::from("root/table-id"), &run.record).as_ref(),
+        object_path(&Path::from("root/table-id"), &key, &run.run_name()).as_ref(),
         format!("root/table-id/_fts_index/{key}/{digest}.fts")
     );
     assert_ne!(
@@ -175,25 +176,21 @@ fn malformed_headers_fail_before_requesting_body_ranges() {
 
 #[test]
 fn file_without_tokens_still_has_one_length_per_row() {
-    let run = encode_run(
-        "table-id",
-        &BODY,
-        &[IndexedFile {
-            name: "a.vortex",
-            rows: &[
-                IndexedRow {
-                    byte_len: 0,
-                    tokens: &[],
-                },
-                IndexedRow {
-                    byte_len: 5,
-                    tokens: &[],
-                },
-            ],
-        }],
-    )
+    let run = encode_run(&[IndexedFile {
+        name: "a.vortex",
+        rows: &[
+            IndexedRow {
+                byte_len: 0,
+                tokens: &[],
+            },
+            IndexedRow {
+                byte_len: 5,
+                tokens: &[],
+            },
+        ],
+    }])
     .expect("encode file with no tokens");
-    let header = Header::decode(&run.bytes, run.record.size_bytes).expect("decode header");
+    let header = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode header");
     assert_eq!(header.terms.len(), 0);
     assert_eq!(header.positions, 64..64);
     assert_eq!(header.files[0].row_lengths, 64..80);
@@ -205,26 +202,22 @@ fn file_without_tokens_still_has_one_length_per_row() {
 
 #[test]
 fn rejects_repeated_positions_for_a_term_in_one_row() {
-    let error = encode_run(
-        "table-id",
-        &BODY,
-        &[IndexedFile {
-            name: "a.vortex",
-            rows: &[IndexedRow {
-                byte_len: 3,
-                tokens: &[
-                    Token {
-                        term: "red",
-                        position: 0,
-                    },
-                    Token {
-                        term: "red",
-                        position: 0,
-                    },
-                ],
-            }],
+    let error = encode_run(&[IndexedFile {
+        name: "a.vortex",
+        rows: &[IndexedRow {
+            byte_len: 3,
+            tokens: &[
+                Token {
+                    term: "red",
+                    position: 0,
+                },
+                Token {
+                    term: "red",
+                    position: 0,
+                },
+            ],
         }],
-    )
+    }])
     .err();
     assert_eq!(
         error,

@@ -73,6 +73,7 @@ members = [
     "crates/cayenne",
     "crates/cayenne-metastore-actions",
     "crates/cayenne-metastore-model",
+    "crates/cayenne-text-search",
     "crates/runtime-object-store",
     "crates/runtime-otel-push",
     "crates/runtime-state-location",
