@@ -1134,5 +1134,55 @@
       "group": "cayenne",
       "may-pass": true
     }
+  ],
+  "view-redefined-file-acceleration": [
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 30 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices #2",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #3",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices #3",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #4",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    }
   ]
 }
