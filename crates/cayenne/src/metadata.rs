@@ -2414,17 +2414,17 @@ pub struct TableStatistics {
 /// A persisted secondary index run of a table, recorded in the metastore.
 ///
 /// The run's bytes live in the table's object store at
-/// `<table>/_lookup_index/<index_key>/<run_name>`: the metastore records which
-/// runs exist, so opening a table reads the runs it lists rather than listing
-/// the directory, and a file the metastore does not list is an orphan.
+/// `<table>/_lookup_index/<index_key>/<run_name>` for lookup indexes or at
+/// [`crate::full_text_index::object_path`] for full-text indexes. The metastore
+/// is the authority on committed runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexRunRecord {
     /// Table the run indexes (`UUIDv7`).
     pub table_id: String,
-    /// The index key's directory: a digest of the key's columns, their stored
-    /// types and the run format.
+    /// The index key's directory, derived from the indexed columns and the
+    /// index's encoding and analysis configuration.
     pub index_key: String,
-    /// The run's file name, a digest of its content.
+    /// The run's file name, derived from its contents.
     pub run_name: String,
     /// Rows the run indexes.
     pub row_count: u64,
