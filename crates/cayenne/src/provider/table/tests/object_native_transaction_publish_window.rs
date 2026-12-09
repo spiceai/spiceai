@@ -390,24 +390,30 @@ async fn an_unknown_outcome_keeps_serving_the_rows_before_the_write() {
     }
 }
 
-/// `count(*)` of the rows with `id = 1`.
-async fn rows_of_id_1(provider: &CayenneTableProvider) -> i64 {
+/// `(count(*), sum(v))` of the rows with `id = 1`: `(1, 0)` once the
+/// transaction's replacement is served, `(1, 10)` while the old row is.
+async fn rows_of_id_1(provider: &CayenneTableProvider) -> (i64, i64) {
     let ctx = SessionContext::new();
     ctx.register_table(TABLE, Arc::new(provider.clone_for_write()))
         .expect("register");
     let batches = ctx
-        .sql(&format!("SELECT count(*) FROM {TABLE} WHERE id = 1"))
+        .sql(&format!(
+            "SELECT count(*), CAST(coalesce(sum(v), -1) AS BIGINT) FROM {TABLE} WHERE id = 1"
+        ))
         .await
         .expect("plan")
         .collect()
         .await
         .expect("scan");
-    batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("count")
-        .value(0)
+    let value = |column: usize| {
+        batches[0]
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("an int64 column")
+            .value(0)
+    };
+    (value(0), value(1))
 }
 
 /// The table opened from the store alone by a new catalog with `access`.
@@ -471,10 +477,10 @@ async fn a_transaction_dropped_after_its_commit_still_publishes() {
         .expect("checkpoint the inline rows");
     drop(write_guard);
 
-    assert_eq!(rows_of_id_1(&provider).await, 1, "the writer");
+    assert_eq!(rows_of_id_1(&provider).await, (1, 0), "the writer");
     let replica = opened(&bucket, &data_url, Access::Replica).await;
-    assert_eq!(rows_of_id_1(&replica).await, 1, "a replica");
+    assert_eq!(rows_of_id_1(&replica).await, (1, 0), "a replica");
     provider.quiesce().await;
     let reopened = opened(&bucket, &data_url, Access::Writer).await;
-    assert_eq!(rows_of_id_1(&reopened).await, 1, "reopened");
+    assert_eq!(rows_of_id_1(&reopened).await, (1, 0), "reopened");
 }
