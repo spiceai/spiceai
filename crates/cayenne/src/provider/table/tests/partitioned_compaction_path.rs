@@ -413,14 +413,27 @@ async fn a_sorted_keyed_table_merges_only_the_keys_that_hold_two_files_and_keeps
     .await;
 }
 
-/// A table with a primary key writes its subset merge under the sized write
-/// policy rather than the serial one, and each key's rows must still reach its
-/// file in order.
+/// A table with a primary key and the spicepod's sort columns writes its subset
+/// merge on one writer, as a table without one does, so each key's file is a
+/// sorted run.
 #[tokio::test]
 async fn a_sorted_keyed_table_with_a_primary_key_keeps_its_merged_files_sorted() {
     merges_only_the_keys_that_hold_two_files_in_order(
         "sorted_keyed_primary_key_subset",
         Layout::SortedByV,
+        Rows::PrimaryKey,
+    )
+    .await;
+}
+
+/// A table with a primary key and clustering writes its subset merge under the
+/// sized write policy rather than the serial one, and each key's rows must
+/// still reach its file in order.
+#[tokio::test]
+async fn a_clustered_keyed_table_with_a_primary_key_keeps_its_merged_files_clustered() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "clustered_keyed_primary_key_subset",
+        Layout::ClusteredByV,
         Rows::PrimaryKey,
     )
     .await;

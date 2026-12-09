@@ -28082,8 +28082,9 @@ impl CayenneTableProvider {
         {
             let policy = super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL;
             // One ordered stream written serially: each file holds a slice of
-            // it in the sort columns' order, which the writer checks before
-            // the file records it.
+            // it, or a key's subsequence of it on a partitioned table, in the
+            // sort columns' order, which the writer checks before the file
+            // records it.
             let policy = if sorted_run_output {
                 policy.with_sorted_input()
             } else {
@@ -33783,8 +33784,10 @@ impl CayenneTableProvider {
         } else {
             rewrite_write_policy(rewrite_is_sorted)
         };
-        // Output in the table's configured order is a sorted run: each file is
-        // a contiguous slice of one ordered stream.
+        // Output in the table's configured order is a sorted run: each file
+        // holds rows of one ordered stream in its order, a contiguous slice of
+        // it, or a key's subsequence of it on a partitioned table, which is why
+        // a partitioned snapshot is never marked sorted (below).
         let write_policy = if matches!(order, RewriteOrder::Sorted(_))
             && rewrite_sort_columns == self.context.sort_columns()
         {
