@@ -43,8 +43,8 @@ use datafusion::common::TableReference;
 use runtime::Runtime;
 
 use super::{
-    compare, dim_schema, fact_schema, make_dim, make_fact, micro_queries, standalone_duckdb,
-    standalone_sqlite, write_parquet,
+    REGIONS, compare, dim_schema, fact_schema, make_dim, make_fact, micro_queries,
+    standalone_duckdb, standalone_sqlite, write_parquet,
 };
 use crate::configure_test_datafusion;
 use crate::utils::{
@@ -181,27 +181,21 @@ fn make_fact_changed() -> RecordBatch {
 /// `make_dim(DIM_ROWS)` after the source changed: every id divisible by 3 moves to the
 /// region `MEA`, and id 0 is deleted.
 fn make_dim_changed() -> RecordBatch {
-    let base = make_dim(DIM_ROWS);
-    let regions = base
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("region is Utf8");
-    let mut ids = Vec::new();
-    let mut changed = Vec::new();
-    for id in 1..DIM_ROWS as i64 {
-        ids.push(id);
-        changed.push(if id % 3 == 0 {
-            "MEA"
-        } else {
-            regions.value(usize::try_from(id).expect("id fits usize"))
-        });
-    }
+    let ids: Vec<i64> = (1..DIM_ROWS as i64).collect();
+    let regions: Vec<&str> = (1..DIM_ROWS)
+        .map(|i| {
+            if i % 3 == 0 {
+                "MEA"
+            } else {
+                REGIONS[i % REGIONS.len()]
+            }
+        })
+        .collect();
     RecordBatch::try_new(
         dim_schema(),
         vec![
             Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(changed)),
+            Arc::new(StringArray::from(regions)),
         ],
     )
     .expect("changed dim")
@@ -271,12 +265,7 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
         .await
         .unwrap_or_else(|e| panic!("{e}"));
 
-    if engine == "cayenne" {
-        assert_cayenne_storage(&rt, storage).await;
-    }
-    if layout == Layout::BucketById {
-        assert_bucket_partitions(&rt).await;
-    }
+    assert_layout(&rt, engine, storage, layout).await;
 
     let mut fails =
         compare_every_surface(&format!("{subject}/loaded"), &clients, &duckdb, &sqlite).await;
@@ -292,18 +281,17 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
             .await
             .unwrap_or_else(|e| panic!("refresh {name}: {e}"))
             .unwrap_or_else(|| panic!("refresh {name} must return a completion notifier"));
-        tokio::time::timeout(Duration::from_mins(2), notifier.wait())
+        let outcome = tokio::time::timeout(Duration::from_mins(2), notifier.wait())
             .await
             .unwrap_or_else(|_| panic!("the refresh of {name} must finish within 2 minutes"));
+        assert!(
+            outcome.is_answered(),
+            "the refresh of {name} must succeed: {outcome:?}"
+        );
     }
     remove_sources(dir.path());
 
-    if engine == "cayenne" {
-        assert_cayenne_storage(&rt, storage).await;
-    }
-    if layout == Layout::BucketById {
-        assert_bucket_partitions(&rt).await;
-    }
+    assert_layout(&rt, engine, storage, layout).await;
 
     fails.extend(
         compare_every_surface(
@@ -318,6 +306,17 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
         fails.is_empty(),
         "Spice {subject} acceleration vs standalone oracles failures: {fails:#?}"
     );
+}
+
+/// Fails unless the acceleration is stored as `storage` and laid out as `layout`, so the
+/// queries that follow ran on that path.
+async fn assert_layout(rt: &Arc<Runtime>, engine: &str, storage: Storage, layout: Layout) {
+    if engine == "cayenne" {
+        assert_cayenne_storage(rt, storage).await;
+    }
+    if layout == Layout::BucketById {
+        assert_bucket_partitions(rt).await;
+    }
 }
 
 /// Deletes the `t` and `d` source files, so a query that read the source instead of the
