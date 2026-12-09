@@ -116,6 +116,7 @@ pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
 pub(crate) mod scan_file_statistics;
 pub(crate) mod sink;
+pub(crate) mod sorted_runs;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
 pub(crate) mod streaming;
